@@ -1,0 +1,356 @@
+/// What begins with the first word of a group, and what is done with it at its end.
+namespace doc_rtf
+
+struct EndedStory { open: OpenStory, text: doc_files.wml.Finished }
+
+/// Starts text of its own. False if there is too much of it inside each other, or if this group has begun it already.
+fn Reader.begin_story(mut r: Reader, kind: Opened) -> bool {
+    if r.stories.len() >= MAX_STORIES {
+        r.state.dest = .Skip
+        return false
+    }
+    r.state.dest = .Text
+    if !r.begin_once(kind) { return false }
+    r.reset_para()
+    r.state.number = .None
+    r.set_plain()
+    let next_id = std.num.max(r.stories[r.top()].story.next_id(), r.next_id)
+    r.stories.push(OpenStory.new(next_id))
+    true
+}
+
+fn Reader.end_story(mut r: Reader) -> EndedStory {
+    // Its last paragraph often has no end of its own.
+    if r.stories[r.top()].story.has_text() { r.end_para(r.para_look().tables_around(), .None) }
+    let open = r.stories.pop() catch { NotFound => OpenStory.new(0) }
+    let story = std.mem.replace(mut open.story, doc_files.wml.Story.new(0))
+    // The body is there until the end.
+    if r.stories.is_empty() { r.stories.push(OpenStory.new(0)) }
+    let text = story.finish()
+    r.next_id = std.num.max(r.next_id, text.next_id)
+    r.written += text.xml.len()
+    EndedStory { open, text }
+}
+
+fn Reader.begin_words(mut r: Reader, kind: WordsKind) {
+    // There is one place for them, and words in words are nothing that people see.
+    if r.state.dest == .Words || r.state.dest == .ShapeValue {
+        r.state.dest = .Skip
+        return
+    }
+    r.words.clear()
+    r.state.dest = .Words
+    r.begin(.Words(kind))
+}
+
+fn Reader.begin_style(mut r: Reader) {
+    r.words.clear()
+    r.style = NewStyle {}
+    r.begin(.Style)
+    r.reset_para()
+    r.set_plain()
+}
+
+fn Reader.end_font(mut r: Reader) {
+    let name = std.mem.take(mut r.words)
+    r.tables.add_font(r.font, name, r.font_page)
+}
+
+fn Reader.end_group(mut r: Reader, kind: Opened, outer: State) {
+    match kind {
+        .Font => r.end_font()
+        .Style => {
+            let name = std.mem.take(mut r.words)
+            r.tables.add_style(r.style, name, r.paras[r.state.para], r.texts[r.state.text].look.chars)
+        }
+        .Level => r.end_level(outer)
+        .Use => r.tables.add_use(std.mem.replace(mut r.list_use, NewUse {}))
+        .Words(words) => r.end_words(words, outer)
+        .Picture => r.end_picture(outer)
+        .Shape => r.end_shape(outer)
+        .BoxText => {
+            let text = r.end_story().text
+            if !r.shapes.is_empty() { r.shapes[r.shapes.len() - 1].text = .Some(text) }
+        }
+        .Field => r.end_field()
+        .Band => {
+            let ended = r.end_story()
+            if r.parts.bands.len() >= MAX_BANDS { return }
+            r.pages.add_band(ended.open.band, ended.open.pages, r.parts.bands.len())
+            r.parts.bands.push(doc_files.wml.Band { kind: ended.open.band, text: ended.text })
+        }
+        .Note => r.end_note(outer)
+        .Comment => {
+            let ended = r.end_story()
+            let next = std.mem.replace(mut r.next_comment, no_comment())
+            let id = ended.open.comment
+            if id >= r.parts.comments.len() { return }
+            next.text = ended.text
+            r.parts.comments[id] = move next
+            r.stories[r.top()].story.comment_reference(id)
+        }
+        .NestedRow => r.row = 0
+        // Taken over when the state of the outer group is back.
+        .OldNumber => {}
+    }
+}
+
+fn Reader.end_level(mut r: Reader, outer: State) {
+    let new = std.mem.replace(mut r.level, doc_files.wml.ListLevel {})
+    let level = finished_level(move new, r.paras[r.state.para].para, r.texts[r.state.text].look.chars)
+    if outer.dest == .Lists { return r.tables.add_level(move level) }
+    let count = r.list_use.changes.len()
+    if count > 0 { r.list_use.changes[count - 1].look = .Some(level) }
+}
+
+fn Reader.end_note(mut r: Reader, outer: State) {
+    let ended = r.end_story()
+    let kind = ended.open.note ?? .Footnote
+    // A mark that someone typed is in front of the note, raised like a number would be.
+    let is_raised = r.texts[outer.text].look.chars.vertical == .Some("superscript")
+    let is_custom = ended.open.number.is_none() && !ended.open.has_number && is_raised
+    let id: u64 = 0
+    if kind == .Footnote {
+        r.parts.footnotes.push(ended.text)
+        id = r.parts.footnotes.len()
+    } else {
+        r.parts.endnotes.push(ended.text)
+        id = r.parts.endnotes.len()
+    }
+    r.state = outer
+    let mark: doc_files.wml.NoteMark = if is_custom { .Custom } else { .Number }
+    let top = r.top()
+    if ended.open.number is .Some(look) { return r.stories[top].story.note_reference(kind, id, mark, look) }
+    let at = r.made_look()
+    r.stories[top].story.note_reference(kind, id, mark, r.texts[at].made)
+}
+
+/// The first characters of a mark, without those that don't show.
+fn marker_of(words: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in words.chars() {
+        if c < 32 && c != 9 { continue }
+        if count == MAX_MARKER { break }
+        out.push(std.text.from_scalar(c))
+        count += 1
+    }
+    out
+}
+
+/// At most [[MAX_MARKER]] characters.
+fn number_part(words: str) -> str {
+    let end: u64 = 0
+    for _ in 0..MAX_MARKER {
+        if end >= words.len() { break }
+        end += 1
+        while end < words.len() && !words.is_char_boundary(end) { end += 1 }
+    }
+    let out: view str = words[0..end]
+    out.to_owned()
+}
+
+fn Reader.end_words(mut r: Reader, kind: WordsKind, outer: State) {
+    let words = std.mem.take(mut r.words)
+    let name = trimmed(words)
+    let top = r.top()
+    match kind {
+        .LevelText => r.level.text = level_text(words)
+        .Before => r.old_number.before = number_part(words)
+        .After => r.old_number.after = number_part(words)
+        .Marker => r.stories[top].marker = marker_of(words)
+        .Code => {
+            r.state = outer
+            r.end_code(words)
+        }
+        .BeginBookmark => {
+            let id = r.bookmarks.len()
+            if id >= MAX_WORDS || r.bookmarks.contains(name) { return }
+            let _ = r.bookmarks.insert(name.to_owned(), id)
+            r.stories[top].story.begin_bookmark(id, name)
+        }
+        .EndBookmark => if r.bookmarks.get_cloned(name) is .Some(id) { r.stories[top].story.end_bookmark(id) }
+        .Initials => r.next_comment.initials = name.to_owned()
+        .Author => r.next_comment.by.author = name.to_owned()
+        .CommentDate => r.next_comment.by.date = if whole_number(name) is .Some(time) { doc_files.wml.date((time & 0xffffffff).to_u32()) } else { .None }
+        .CommentPlace => r.place_comment(name)
+        .BeginComment => {
+            let id = r.parts.comments.len()
+            if id >= MAX_WORDS || r.comment_places.contains(name) { return }
+            let _ = r.comment_places.insert(name.to_owned(), id)
+            r.parts.comments.push(no_comment())
+            r.stories[top].story.begin_comment(id)
+        }
+        .EndComment => if r.comment_places.get_cloned(name) is .Some(id) { r.stories[top].story.end_comment(id) }
+        .PropertyName => r.property = name.to_owned()
+        .PropertyValue => {
+            let property = std.mem.take(mut r.property)
+            if !r.pictures.is_empty() {
+                if property == "wzDescription" { r.pictures[r.pictures.len() - 1].alt = words }
+            } else if !r.shapes.is_empty() { r.shapes[r.shapes.len() - 1].set(property, words) }
+        }
+        .Title => r.parts.properties.title = name.to_owned()
+        .Creator => r.parts.properties.author = name.to_owned()
+        .Subject => r.parts.properties.subject = name.to_owned()
+        .Keywords => r.parts.properties.keywords = name.to_owned()
+    }
+}
+
+/// Makes the comment that is open the one for this place in the text.
+fn Reader.place_comment(mut r: Reader, name: str) {
+    let .Some(id) = r.comment_places.get_cloned(name) else { return }
+    // Another comment for the same place stays one of its own.
+    if id >= r.parts.comments.len() || !r.parts.comments[id].text.xml.is_empty() { return }
+    let top = r.top()
+    let own = r.stories[top].comment
+    // The one that was made for a comment without a place isn't needed.
+    if own + 1 == r.parts.comments.len() && own != id { r.parts.comments.truncate(own) }
+    r.stories[top].comment = id
+}
+
+/// Knows what kind of field it is, now that its code is read.
+fn Reader.end_code(mut r: Reader, code: str) {
+    let at = r.made_look()
+    let top = r.top()
+    let count = r.stories[top].fields.len()
+    if count == 0 || r.stories[top].fields[count - 1].has_result { return }
+    if symbol_in(code) is .Some(symbol) {
+        if symbol.code < 65536 {
+            let unit = if symbol.code >= 0x20 && symbol.code <= 0xff { 0xf000 + symbol.code } else { symbol.code }
+            r.stories[top].story.symbol(symbol.font, unit.to_u16(), r.texts[at].made)
+        }
+        r.stories[top].fields[count - 1].value = .Some("")
+        return
+    }
+    let name: view str = field_name(code)
+    if std.text.eq_ignore_ascii_case(name, "FORMCHECKBOX") {
+        let field: view Field = r.stories[top].fields[count - 1]
+        // 25 stands for a value that was never chosen.
+        let is_chosen = field.chosen.is_some() && field.chosen != .Some(25)
+        let is_on = (if is_chosen { field.chosen } else { field.usual }) == .Some(1)
+        r.stories[top].fields[count - 1].value = .Some(if is_on { "\u{2612}" } else { "\u{2610}" })
+    }
+    if name.is_empty() || doc_files.wml.is_plain_field(name) { return }
+    r.stories[top].fields[count - 1].is_kept = true
+    r.stories[top].story.begin_field(r.texts[at].made)
+    r.stories[top].story.text(code, r.texts[at].made)
+}
+
+fn Reader.begin_result(mut r: Reader) {
+    let at = r.made_look()
+    let top = r.top()
+    let count = r.stories[top].fields.len()
+    if count == 0 { return }
+    r.stories[top].fields[count - 1].has_result = true
+    if r.stories[top].fields[count - 1].is_kept { return r.stories[top].story.separate_field(r.texts[at].made) }
+    if r.stories[top].fields[count - 1].value.is_some() { r.state.dest = .Skip }
+}
+
+fn Reader.end_field(mut r: Reader) {
+    let at = r.made_look()
+    let top = r.top()
+    let field = r.stories[top].fields.pop() catch { NotFound => return }
+    if field.is_kept { return r.stories[top].story.end_field(r.texts[at].made) }
+    if field.value is .Some(value) { r.stories[top].story.text(value, r.texts[at].made) }
+}
+
+/// A field that has a word of its own.
+fn Reader.short_field(mut r: Reader, code: str, result: str) {
+    let at = r.made_look()
+    let top = r.top()
+    r.stories[top].story.begin_field(r.texts[at].made)
+    r.stories[top].story.text(code, r.texts[at].made)
+    r.stories[top].story.separate_field(r.texts[at].made)
+    r.stories[top].story.text(result, r.texts[at].made)
+    r.stories[top].story.end_field(r.texts[at].made)
+}
+
+fn Reader.write_drawing(mut r: Reader, drawing: doc_files.wml.Drawing) {
+    let at = r.made_look()
+    let top = r.top()
+    r.stories[top].story.drawing(drawing, r.texts[at].made)
+}
+
+fn Reader.end_picture(mut r: Reader, outer: State) {
+    let picture = r.pictures.pop() catch { NotFound => return }
+    let .Some(drawing) = picture.finish(mut r.parts.media) else {
+        r.skipped += 1
+        return
+    }
+    if outer.dest == .ShapeValue {
+        if !r.shapes.is_empty() { r.shapes[r.shapes.len() - 1].picture = .Some(drawing) }
+        return
+    }
+    if outer.dest != .Text { return }
+    r.write_marker()
+    r.write_drawing(drawing)
+    r.check_size()
+}
+
+fn Reader.end_shape(mut r: Reader, outer: State) {
+    let shape = r.shapes.pop() catch { NotFound => return }
+    if !r.shapes.is_empty() { shape.place_in(r.shapes[r.shapes.len() - 1]) }
+    if outer.dest != .Text && outer.dest != .Shape { return }
+    let top = r.top()
+    let text: Option<str> = if shape.text.take() is .Some(finished) { .Some(r.stories[top].story.take_in(move finished)) } else { .None }
+    if shape.finish(move text) is .Some(drawing) { r.write_drawing(drawing) }
+    r.check_size()
+}
+
+/// The first word of the code of a field.
+fn field_name(code: str) -> view str {
+    let (from, _) = trimmed_range(code)
+    let to = from
+    while to < code.len() {
+        let c = std.text.decode_char(code, to)
+        if std.text.is_whitespace(c.c) { break }
+        to += c.len
+    }
+    code[from..to]
+}
+
+/// What follows the first word.
+fn after_name(code: str) -> view str {
+    let (from, _) = trimmed_range(code)
+    code[from + field_name(code).len()..code.len()]
+}
+
+struct FieldSymbol { font: str, code: u64 }
+
+/// The number of a character, also with `0x` in front.
+fn symbol_code(text: str) -> Option<u64> {
+    if !text.starts_with("0x") {
+        let number = whole_number(text)?
+        return if number >= 0 && number <= 0xffffffff { .Some(number.to_u64()) } else { .None }
+    }
+    if text.len() == 2 { return .None }
+    let out: u64 = 0
+    for i in 2..text.len() {
+        out = out * 16 + hex_digit(text.byte(i))?.to_u64()
+        if out > 0xffffffff { return .None }
+    }
+    .Some(out)
+}
+
+/// The font that is named behind `\f`.
+fn symbol_font(code: str) -> view str {
+    let at = code.find("\\f") catch { NotFound => return "Symbol" }
+    let rest: view str = code[at + 2..code.len()]
+    let (from, _) = trimmed_range(rest)
+    let font = field_name(rest)
+    if from < rest.len() && rest.byte(from) == '"' {
+        let end = rest.find_from("\"", from + 1) catch { NotFound => rest.len() }
+        font = rest[from + 1..end]
+    }
+    if font.is_empty() { "Symbol" } else { font }
+}
+
+/// The font and character of a field for a symbol. None if it is another field.
+fn symbol_in(code: str) -> Option<FieldSymbol> {
+    let name: view str = field_name(code)
+    if !std.text.eq_ignore_ascii_case(name, "SYMBOL") { return .None }
+    let rest: view str = after_name(code)
+    let number: view str = field_name(rest)
+    let font: view str = symbol_font(rest)
+    .Some(FieldSymbol { code: symbol_code(number)?, font: font.to_owned() })
+}

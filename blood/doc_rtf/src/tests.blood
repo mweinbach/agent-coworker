@@ -1,0 +1,317 @@
+/// The tests of the version in Rust. The files that they share with the comparison are in the folder of its fixtures.
+namespace doc_rtf
+
+const QUOTED: str = "A quoted paragraph with a border at the left, shading, double line spacing, and enough words in it to need a second line on the page."
+
+/// The document of one of the files named `rust_…`.
+fn from_rust(name: str) -> Converted needs { std.sys.Fs } fails { std.sys.IoError, doc_files.Error } { read(source("rust_$name")?)? }
+
+fn xml_of(text: str) -> str fails { doc_files.Error } { read(std.bytes.of_str(text))?.parts.body.xml.clone() }
+
+/// The body of a file with fonts and colors to refer to.
+fn body(text: str) -> str fails { doc_files.Error } {
+    let head = r"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}{\f1\fcharset204 Arial Cyr;}{\f2\fcharset2 Symbol;}{\f3\fcharset128 MS Mincho;}}{\colortbl;\red192\green0\blue0;\red255\green255\blue0;}"
+    xml_of("$head$text}")?
+}
+
+/// The words, with a line for each paragraph.
+fn words(xml: str) -> str {
+    let out = ""
+    for paragraph in xml.split("</w:p>") {
+        let texts = paragraph.split("<w:t xml:space=\"preserve\">")
+        for i in 1..texts.len() { out.push(texts[i].split("</w:t>")[0]) }
+        out.push("\n")
+    }
+    let end = std.text.rskip_bytes(out, out.len()) { b => b == 10 }
+    let shown: view str = out[0..end]
+    shown.to_owned()
+}
+
+fn position(text: str, part: str) -> u64 { text.find(part) catch { NotFound => text.len() } }
+
+/// The part before some text, from the last place where something opens. Empty if there is none.
+fn around(xml: str, text: str, open: str) -> str {
+    let before: view str = xml[0..position(xml, ">$text<")]
+    if before.len == xml.len() { return "" }
+    let pieces = before.to_owned().split(open)
+    "$open${pieces[pieces.len() - 1]}"
+}
+
+/// Those of the parts that a text doesn't have.
+fn missing(text: str, parts: [str]) -> str {
+    let out = ""
+    for part in parts { if !text.contains(part) { out.push("$part is missing in $text\n") } }
+    out
+}
+
+fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+fn message_of(bytes: [u8]) -> str {
+    let _ = read(bytes) catch { doc_files.Error { message } => return message }
+    ""
+}
+
+test "only files of this format are read" {
+    assert !is_rtf(b"plain")
+    assert !is_rtf(b"PK\x03\x04")
+    for bytes in [std.bytes.of_str(r"{\rtf1}"), std.bytes.of_str(r"{\rtf1")] {
+        assert is_rtf(bytes)
+        assert doc_files.Docx.open(read(bytes)?.parts.build()?)?.body_blocks().len() == 1
+    }
+    assert !is_rtf(read(std.bytes.of_str(r"{\rtf1 x}"))?.parts.build()?)
+}
+
+test "a file like Word's reads as it looks there" {
+    provide { std.sys.Host } {
+        let made = from_rust("word")?
+        let xml = made.parts.body.xml
+        assert words(xml).starts_with("The plan\nSome bold, styled, marked, Привет and 日本 text. More\n$QUOTED\nChecked words. Added. See the site.\n")
+        let title = around(xml, "The plan", "<w:p>")
+        assert missing(title, ["<w:pStyle w:val=\"Heading1\"/></w:pPr>", "w:name=\"plan\"/>"]) == ""
+        assert around(xml, "styled", "<w:r>").contains("<w:rPr><w:rStyle w:val=\"Emphasis\"/></w:rPr>")
+        assert around(xml, "marked", "<w:r>").contains("<w:highlight w:val=\"yellow\"/>")
+        assert missing(around(xml, QUOTED, "<w:p>"), [
+            "w:line=\"480\" w:lineRule=\"auto\"",
+            "w:before=\"120\"",
+            "<w:ind w:left=\"720\" w:right=\"720\"/>",
+            "<w:left w:val=\"single\" w:sz=\"12\" w:space=\"4\" w:color=\"C00000\"/>",
+            "w:fill=\"DDEBF7\"",
+            "<w:jc w:val=\"both\"/>",
+        ]) == ""
+    }
+}
+
+test "notes, comments and changes of a file like Word's" {
+    provide { std.sys.Host } {
+        let made = from_rust("word")?
+        let xml = made.parts.body.xml
+        assert words(made.parts.footnotes[0].xml) == " A first note."
+        assert words(made.parts.endnotes[0].xml) == " An end note."
+        assert made.parts.endnote_format == .Some("lowerRoman")
+        assert made.parts.comments.len() == 1
+        let comment: view doc_files.wml.Comment = made.parts.comments[0]
+        assert words(comment.text.xml) == "Is this right?"
+        assert comment.by.author == "Ada Lane" && comment.initials == "AL"
+        assert comment.by.date == .Some("2024-03-05T10:30:00Z")
+        let checked: view str = xml[position(xml, "<w:commentRangeStart")..position(xml, "<w:commentRangeEnd")]
+        assert words(checked.to_owned()) == "Checked"
+        assert missing(xml, ["<w:ins w:id=\"", "Removed.</w:delText>", "https://example.com/a"]) == ""
+    }
+}
+
+test "sections and headers of a file like Word's" {
+    provide { std.sys.Host } {
+        let made = from_rust("word")?
+        let xml = made.parts.body.xml
+        let bands: Vec<str> = []
+        for band in made.parts.bands { bands.push(if band.kind == .Header { "header: ${words(band.text.xml)}" } else { "footer: ${words(band.text.xml)}" }) }
+        assert bands == ["header: First page header", "header: Right header", "header: Left header", "footer: Page 1", "header: Wide header"]
+        assert !xml.contains("<w:lnNumType") && !xml.contains("<w:docGrid")
+        assert made.parts.is_even_and_odd
+        // The last one is apart.
+        assert count(xml, "<w:sectPr>") == 2
+        assert xml.contains("<w:cols w:num=\"2\" w:sep=\"1\" w:space=\"720\"/>")
+        assert made.parts.section.contains("w:orient=\"landscape\"")
+        assert xml.contains("Text in a box<") && !xml.contains("box again")
+        assert made.parts.properties.title == "Yearly plan"
+    }
+}
+
+/// The place of a style by its name.
+fn style_at(parts: doc_files.wml.Parts, name: str) -> u64 {
+    for i in 0..parts.styles.len() { if parts.styles[i].name == name { return i } }
+    parts.styles.len()
+}
+
+test "styles say only what differs from the one below" {
+    provide { std.sys.Host } {
+        let made = from_rust("word")?
+        let heading: view doc_files.wml.Style = made.parts.styles[style_at(made.parts, "heading 1")]
+        assert heading.based_on == .Some("Normal")
+        assert heading.chars.size == .Some(32)
+        // The same as below it.
+        assert heading.chars.fonts.latin.is_none()
+        assert heading.para.outline == .Some(0)
+        // There is space below the other.
+        assert heading.para.after == .Some(0)
+        assert made.parts.styles[style_at(made.parts, "Normal")].is_default
+        assert made.parts.styles[style_at(made.parts, "Emphasis")].chars.italic == .Some(true)
+    }
+}
+
+/// The number in quotes at a place in the list of a paragraph: 0 for its level, 1 for its list.
+fn list_number(xml: str, text: str, at: u64) -> u64 {
+    let around = around(xml, text, "<w:p>").split("<w:numPr>")
+    assert around.len() == 2
+    let value = around[1].split("\"")[at * 2 + 1]
+    std.num.parse_u64(value) catch { std.Malformed { .. } => 99, std.Overflow { .. } => 99 }
+}
+
+/// The level that a paragraph is on.
+fn level_of(parts: doc_files.wml.Parts, text: str) -> doc_files.wml.ListLevel {
+    let list = parts.list_uses[list_number(parts.body.xml, text, 1) - 1].list
+    parts.lists[list].levels[list_number(parts.body.xml, text, 0)].clone()
+}
+
+test "lists keep their numbers" {
+    provide { std.sys.Host } {
+        let made = from_rust("word")?
+        let first = level_of(made.parts, "First")
+        assert first.text == "%1." && first.format == "decimal"
+        let inner = level_of(made.parts, "Inner")
+        assert inner.text == "%2)" && inner.format == "lowerLetter"
+        assert inner.para.left == .Some(1440) && inner.para.first == .Some(-360)
+        assert level_of(made.parts, "A dot").text == "\u{f0b7}"
+        let changes = made.parts.list_uses[list_number(made.parts.body.xml, "Starts at five", 1) - 1].changes.clone()
+        assert changes.len() == 1 && changes[0].level == 0 && changes[0].start == .Some(5) && changes[0].look.is_none()
+        let old = level_of(made.parts, "Old dot")
+        assert old.text == "\u{f0b7}" && old.format == "bullet"
+        assert old.chars.fonts.latin == .Some("Symbol")
+    }
+}
+
+test "a list that the file doesn't describe leaves the mark that it brings" {
+    let xml = body(r"\pard\ls9{\listtext 3.\tab}Three\par")?
+    assert words(xml) == "3.Three"
+    assert xml.contains("<w:tab/>") && !xml.contains("<w:numPr>")
+}
+
+test "tables keep merged cells and tables inside" {
+    provide { std.sys.Host } {
+        let xml = from_rust("word")?.parts.body.xml.clone()
+        assert count(xml, "<w:tbl>") == 2
+        assert around(xml, "One", "<w:tr>").contains("<w:vMerge/>")
+        assert around(xml, "Wide", "<w:tc>").contains("<w:gridSpan w:val=\"2\"/>")
+        let head = around(xml, "City", "<w:tr>")
+        assert missing(head, ["<w:tblHeader/>", "w:fill=\"DDEBF7\"", "<w:vAlign w:val=\"center\"/>"]) == ""
+        assert around(xml, "in1", "<w:tbl>").contains("<w:insideV w:val=\"double\"")
+        let inside: view str = xml[position(xml, ">in2<")..position(xml, ">after<")]
+        let inside = inside.to_owned()
+        // In the same cell.
+        assert count(inside, "</w:tbl>") == 1 && count(inside, "</w:tc>") == 1
+    }
+}
+
+test "text is read in the code page of its font" {
+    provide { std.sys.Host } {
+        assert words(body(r"{\f1 \'e4\'e0} {\f3 \'93\'fa\'96\'7b} \'e9")?) == "да 日本 é"
+        assert words(from_rust("cyrillic")?.parts.body.xml) == "да"
+        assert words(from_rust("mac")?.parts.body.xml) == "café"
+        assert body(r"{\f2 \'b7}")?.contains("<w:sym w:font=\"Symbol\" w:char=\"F0B7\"/>")
+        // One stands in for the character, however it is written.
+        assert words(body(r"\u8364?5 \u8220\ldblquote x\uc0\u8221 \u-10179\u-8704 y")?) == "€5 “x”😀y"
+        // The text alone comes the same way.
+        let alone = r"{\rtf1\ansi{\fonttbl{\f1\fcharset204 A;}}{\f1 \'e4\'e0} \'e9\par}"
+        assert plain_text(std.bytes.of_str(alone), 1000) == "да é\n"
+    }
+}
+
+test "formatting ends with its group and can be turned off" {
+    let xml = body(r"\b one {\b0\i two} three\plain  four")?
+    assert around(xml, "one ", "<w:r>").contains("<w:b/>")
+    let two = around(xml, "two", "<w:r>")
+    assert two.contains("<w:i/>") && !two.contains("<w:b")
+    assert around(xml, " three", "<w:r>").contains("<w:b/>")
+    assert !around(xml, " four", "<w:r>").contains("<w:b")
+}
+
+test "text that is not bold in a bold style says so" {
+    provide { std.sys.Host } {
+        let xml = from_rust("styles")?.parts.body.xml.clone()
+        assert !around(xml, "Bold ", "<w:r>").contains("<w:b")
+        assert around(xml, "not", "<w:r>").contains("<w:b w:val=\"0\"/>")
+        assert !around(xml, "Bold ", "<w:p>").contains("<w:jc")
+        assert around(xml, "Left", "<w:p>").contains("<w:jc w:val=\"left\"/>")
+    }
+}
+
+test "pictures come along and the others are counted" {
+    provide { std.sys.Host } {
+        let made = from_rust("pictures")?
+        assert made.notes == ["1 picture is left out because it can't be read."]
+        assert words(made.parts.body.xml) == "AB"
+        assert missing(made.parts.body.xml, ["cx=\"457200\" cy=\"457200\"", "<a:srcRect l=\"50000\""]) == ""
+    }
+}
+
+test "a picture in a group of shapes has its place on the scale of the group" {
+    provide { std.sys.Host } {
+        assert missing(from_rust("group_of_shapes")?.parts.body.xml, [
+            "<wp:positionH relativeFrom=\"page\"><wp:posOffset>1270000</wp:posOffset>",
+            "<wp:positionV relativeFrom=\"page\"><wp:posOffset>317500</wp:posOffset>",
+            "<wp:extent cx=\"635000\" cy=\"317500\"/>",
+            "descr=\"A boat\"",
+        ]) == ""
+    }
+}
+
+test "fields keep their code and form boxes show their state" {
+    provide { std.sys.Host } {
+        let xml = from_rust("fields")?.parts.body.xml.clone()
+        assert missing(xml, ["<w:sym w:font=\"Symbol\" w:char=\"F0B7\"/>", "IF 1 = 1"]) == ""
+        assert words(xml) == "☒ first"
+        assert count(xml, "w:fldCharType=\"begin\"") == 1
+    }
+}
+
+/// TextEdit leaves out what others repeat, and has ways of its own for lists.
+test "files of Apple's programs look as they do there" {
+    provide { std.sys.Host } {
+        let xml = from_rust("apple")?.parts.body.xml.clone()
+        let dot = around(xml, "Dot", "<w:p>")
+        assert missing(dot, ["w:left=\"720\"", "w:hanging=\"500\"", "w:ascii=\"Georgia\""]) == ""
+        assert !xml.contains("•")
+        assert around(xml, "marked", "<w:r>").contains("w:fill=\"FFFF00\"")
+        assert !around(xml, "not", "<w:r>").contains("<w:shd")
+        assert missing(around(xml, "a", "<w:tc>"), ["<w:tcW w:w=\"4000\"", "<w:left w:w=\"80\""]) == ""
+        assert around(xml, "in", "<w:tbl>").contains("w:type=\"pct\"")
+    }
+}
+
+test "equations show their text and a note says so" {
+    provide { std.sys.Host } {
+        let made = from_rust("equation")?
+        assert words(made.parts.body.xml) == "A x=ab end"
+        assert made.notes == ["Equations show as plain text."]
+    }
+}
+
+/// The version in Rust asks for this as Markdown, which comes with another package.
+test "a document can be read as Word files are" {
+    provide { std.sys.Host } {
+        let docx = doc_files.Docx.open(from_rust("word")?.parts.build()?)?
+        let found: Vec<str> = []
+        for block in docx.body_blocks() {
+            if block.para() is .Some(para) { found.push(if para.label is .Some(label) { "${label.text} ${para.text}" } else { para.text.clone() }) }
+            if block.table() is .Some(table) {
+                for row in table.rows { for cell in row.cells { if cell.blocks[0].para() is .Some(para) { found.push("| ${para.text}") } } }
+            }
+        }
+        for line in ["The plan", "1. First", "a) Inner", "2. Second", "5. Starts at five", "| City", "| Tall", "| One"] { assert found.contains(line) }
+        assert docx.notes("footnotes").list.len() == 1
+        assert docx.sections().len() == 3
+    }
+}
+
+test "rich text reads as plain lines" {
+    provide { std.sys.Host } {
+        assert doc_files.wml.tidy(plain_text(source("rust_plain")?, 1000)) == "Café bold\n€5 —😀\na | b |\n"
+        assert doc_files.wml.tidy(plain_text(source("rust_half_code")?, 1000)) == "\n"
+    }
+}
+
+test "text at the very end of a file is there" { assert plain_text(std.bytes.of_str(r"{\rtf1 one\par two"), 1000) == "one\ntwo" }
+
+/// The version in Rust loses all but the last.
+test "several things that begin in one group all end with it" {
+    let made = read(std.bytes.of_str(r"{\rtf1 a{\footnote\footnote x}b{\header\footer y}\par}"))?
+    assert words(made.parts.body.xml) == "ab"
+    assert made.parts.footnotes.len() == 1 && words(made.parts.footnotes[0].xml) == "x"
+    let old = read_within(std.bytes.of_str(r"{\rtf1 a{\footnote\footnote x}b\par}"), Limits { endings: Endings.Last })?
+    assert words(old.parts.body.xml) != "ab"
+}
+
+test "looks follow styles and fonts that come late" {
+    let xml = xml_of(r"{\rtf1 a{\stylesheet{\s0\b Normal;}} b\par}")?
+    assert around(xml, " b", "<w:r>").contains("<w:b w:val=\"0\"/>")
+}

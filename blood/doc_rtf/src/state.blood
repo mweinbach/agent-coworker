@@ -1,0 +1,340 @@
+/// What the reader keeps while it goes through a file.
+namespace doc_rtf
+
+/// Deeper than any real file. Groups in groups past this read as if they weren't nested.
+const MAX_GROUPS: u64 = 10000
+/// Text apart from the body, such as a note in a text box in a header.
+const MAX_STORIES: u64 = 8
+const MAX_FIELDS: u64 = 30
+/// Tables in tables.
+const MAX_TABLES: u64 = 10
+const MAX_BANDS: u64 = 2000
+/// Names, addresses and other words that aren't text of the document.
+const MAX_WORDS: u64 = 20000
+/// Characters of a mark that a paragraph brings along, and of the text around an old number.
+const MAX_MARKER: u64 = 200
+const MAX_AUTHOR: u64 = 1000
+/// Rows that nothing was in.
+const MAX_EMPTY_ROWS: u64 = 10000
+/// Characters that stand in for one of Unicode.
+const MAX_SPARE: i64 = 16
+
+/// Where text goes.
+@derive(Copy, Eq)
+enum Dest {
+    Text
+    Skip
+    /// Kept in [[Reader.words]] until its group ends.
+    Words
+    Fonts
+    Colors
+    Styles
+    Authors
+    /// The definitions of lists.
+    Lists
+    /// A level of a list.
+    Level
+    Uses
+    OldNumber
+    Picture
+    Shape
+    ShapeValue
+    Form
+    /// Only some of the groups in it count.
+    Groups
+}
+
+/// What the words of a group are.
+@derive(Copy, Eq)
+enum WordsKind {
+    LevelText
+    Before
+    After
+    Marker
+    Code
+    BeginBookmark
+    EndBookmark
+    Initials
+    Author
+    CommentDate
+    CommentPlace
+    BeginComment
+    EndComment
+    PropertyName
+    PropertyValue
+    Title
+    Creator
+    Subject
+    Keywords
+}
+
+/// What has to end when a group does.
+@derive(Copy, Eq)
+enum Opened {
+    Font
+    Style
+    Level
+    Use
+    Words(WordsKind)
+    Picture
+    Shape
+    BoxText
+    Field
+    Band
+    Note
+    Comment
+    NestedRow
+    OldNumber
+}
+
+/// The look of text, and what it comes to in a paragraph of the style [[TextLook.made_for]], with the styles as they were
+/// after [[TextLook.made_after]] changes.
+struct TextLook {
+    look: CharLook = CharLook {},
+    made: doc_files.wml.Look = doc_files.wml.Look.plain(),
+    made_for: Option<i64> = .None,
+    made_after: u64 = 0,
+}
+
+/// What is in force in a group.
+///
+/// The looks are in the pools of the reader. A group shares those of the group around it until it changes them: what is in a
+/// pool from `text_from` (and so on) is its own.
+@derive(Copy)
+struct State {
+    dest: Dest = Dest.Text,
+    /// Characters after one of Unicode that stand in for it.
+    spare: i32 = 1,
+    opened_from: u64 = 0,
+    text: u64 = 0,
+    text_from: u64 = 0,
+    para: u64 = 0,
+    para_from: u64 = 0,
+    number: Option<u32> = .None,
+    number_from: u64 = 0,
+}
+
+/// A field that is open.
+struct Field {
+    /// Whether the new document has the field, or only its result.
+    is_kept: bool = false,
+    has_result: bool = false,
+    /// What to show if there is no result.
+    value: Option<str> = .None,
+    /// What was chosen in a field of a form, and what it starts with.
+    chosen: Option<i64> = .None,
+    usual: Option<i64> = .None,
+}
+
+/// How much came since the last row in one depth of tables.
+@derive(Copy)
+struct RowCount { cells: u64 = 0, paras: u64 = 0 }
+
+/// Text that is read on its own.
+struct OpenStory {
+    story: doc_files.wml.Story,
+    /// For a note, which kind.
+    note: Option<doc_files.wml.NoteKind> = .None,
+    /// Whether the note has its number in its own text.
+    has_number: bool = false,
+    /// The look of the number in front of the note.
+    number: Option<doc_files.wml.Look> = .None,
+    comment: u64 = 0,
+    band: doc_files.wml.BandKind = doc_files.wml.BandKind.Header,
+    /// The pages that a header or footer is for.
+    pages: str = "",
+    fields: Vec<Field> = [],
+    /// The text of a list mark that belongs in front of the next text.
+    marker: str = "",
+    /// Whether the mark of the paragraph began with a tab.
+    has_tab: bool = false,
+    paras: u64 = 0,
+    empty_rows: u64 = 0,
+    /// By the depth of the table.
+    rows: Vec<RowCount> = [],
+}
+
+fn OpenStory.new(next_id: u64) -> OpenStory {
+    let rows: Vec<RowCount> = []
+    for _ in 0..=MAX_TABLES { rows.push(RowCount {}) }
+    OpenStory { story: doc_files.wml.Story.new(next_id), rows }
+}
+
+/// The border of paragraphs that the next words are about.
+@derive(Copy, Eq)
+enum ParaBorder {
+    One(Side)
+    Around
+}
+
+/// The last numbering of the older kind, and its list.
+struct LastNumber { number: OldNumber, place: doc_files.wml.ListPlace }
+
+/// What ends with a group in which several things begin.
+@derive(Copy, Eq)
+enum Endings {
+    All
+    /// Only the last. The version in Rust does this, and loses what the others hold. Only the comparison with it asks for this.
+    Last
+}
+
+@derive(Copy)
+struct Limits {
+    /// Bytes of XML in the body.
+    body: u64 = doc_files.MAX_BODY,
+    endings: Endings = Endings.All,
+}
+
+struct Reader {
+    limits: Limits,
+    state: State = State {},
+    stack: Vec<State> = [],
+    /// Groups that were too deep to keep.
+    deeper: u64 = 0,
+    opened: Vec<Opened> = [],
+    texts: Vec<TextLook> = [TextLook {}],
+    paras: Vec<ParaLook> = [ParaLook {}],
+    numbers: Vec<OldNumber> = [],
+
+    tables: Tables = Tables {},
+    /// The code page of the whole file.
+    page: u16 = code_pages.WESTERN,
+    /// Text whose code page isn't looked up yet.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    words: str = "",
+    units: Units = Units {},
+    /// Whether the next word begins a group that a reader may leave out.
+    is_optional: bool = false,
+
+    red: Option<u8> = .None,
+    green: Option<u8> = .None,
+    blue: Option<u8> = .None,
+    /// The font of text that names none.
+    usual_font: i64 = 0,
+    font: i64 = 0,
+    font_page: Option<u16> = .None,
+    style: NewStyle = NewStyle {},
+    level: doc_files.wml.ListLevel = doc_files.wml.ListLevel {},
+    list_use: NewUse = NewUse {},
+    old_number: OldNumber = OldNumber {},
+    last_number: Option<LastNumber> = .None,
+
+    /// The body, and what is read inside of it.
+    stories: Vec<OpenStory>,
+    next_id: u64 = 1000,
+    /// Bytes of XML in stories that are done.
+    written: u64 = 0,
+    is_full: bool = false,
+    pages: Pages = Pages {},
+    /// The rows that are read, for each depth of tables, and the one that the next words are about.
+    rows: Vec<NewRow>,
+    row: u64 = 0,
+    writer: Writer = Writer.Word,
+    border: Option<ParaBorder> = .None,
+    pictures: Vec<NewPicture> = [],
+    shapes: Vec<NewShape> = [],
+    property: str = "",
+    skipped: u64 = 0,
+    has_objects: bool = false,
+    has_equations: bool = false,
+    comment_places: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    next_comment: doc_files.wml.Comment = no_comment(),
+    bookmarks: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// The look of the automatic number of a note, if that was the text just before.
+    number: Option<doc_files.wml.Look> = .None,
+    parts: doc_files.wml.Parts = doc_files.wml.Parts {},
+}
+
+fn no_comment() -> doc_files.wml.Comment {
+    doc_files.wml.Comment { by: doc_files.wml.Stamp { author: "" }, text: doc_files.wml.Finished {} }
+}
+
+fn Reader.new(limits: Limits) -> Reader {
+    let rows: Vec<NewRow> = []
+    for _ in 0..MAX_TABLES { rows.push(NewRow {}) }
+    let r = Reader { limits, stories: [OpenStory.new(1000)], rows }
+    r.set_usual_font()
+    r
+}
+
+fn Reader.text_look(r: Reader) -> view TextLook { r.texts[r.state.text] }
+
+fn Reader.para_look(r: Reader) -> view ParaLook { r.paras[r.state.para] }
+
+/// The place of the text that is read now. The body is there until the end.
+fn Reader.top(r: Reader) -> u64 { r.stories.len() - 1 }
+
+/// Makes the look of text one of this group, and gives its place.
+fn Reader.own_text(mut r: Reader) -> u64 {
+    if r.state.text < r.state.text_from {
+        r.texts.push(r.texts[r.state.text].clone())
+        r.state.text = r.texts.len() - 1
+    }
+    r.state.text
+}
+
+fn Reader.own_para(mut r: Reader) -> u64 {
+    if r.state.para < r.state.para_from {
+        r.paras.push(r.paras[r.state.para].clone())
+        r.state.para = r.paras.len() - 1
+    }
+    r.state.para
+}
+
+fn Reader.set_text(mut r: Reader, move look: CharLook) {
+    let new = TextLook { look }
+    if r.state.text >= r.state.text_from {
+        r.texts[r.state.text] = move new
+        return
+    }
+    r.texts.push(move new)
+    r.state.text = r.texts.len() - 1
+}
+
+fn Reader.reset_para(mut r: Reader) {
+    if r.state.para >= r.state.para_from {
+        r.paras[r.state.para] = ParaLook {}
+        return
+    }
+    r.paras.push(ParaLook {})
+    r.state.para = r.paras.len() - 1
+}
+
+fn Reader.set_number(mut r: Reader, move number: OldNumber) {
+    r.numbers.truncate(r.state.number_from)
+    r.numbers.push(move number)
+    r.state.number = .Some((r.numbers.len() - 1).to_u32())
+}
+
+/// The formatting that text starts with and goes back to.
+fn Reader.set_plain(mut r: Reader) { r.set_text(CharLook { chars: r.tables.chars.clone(), font: r.usual_font }) }
+
+fn Reader.set_usual_font(mut r: Reader) {
+    r.tables.changes += 1
+    r.tables.chars = doc_files.wml.Chars.usual(r.tables.font_name(r.usual_font))
+    r.set_plain()
+}
+
+/// Whether something of this kind began in this group.
+fn Reader.is_open(r: Reader, kind: Opened) -> bool {
+    for i in r.state.opened_from..r.opened.len() { if r.opened[i] == kind { return true } }
+    false
+}
+
+/// Notes that something ends with this group.
+fn Reader.begin(mut r: Reader, kind: Opened) {
+    if r.limits.endings == .Last { r.opened.truncate(r.state.opened_from) }
+    for i in r.state.opened_from..r.opened.len() {
+        // There is one place for words, and the last ones count.
+        if r.opened[i] is .Words(_) && kind is .Words(_) { r.opened[i] = kind }
+        if r.opened[i] == kind { return }
+    }
+    r.opened.push(kind)
+}
+
+/// The same for what a group can hold once. False if it already does.
+fn Reader.begin_once(mut r: Reader, kind: Opened) -> bool {
+    if r.limits.endings == .All && r.is_open(kind) { return false }
+    r.begin(kind)
+    true
+}

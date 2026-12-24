@@ -1,0 +1,56 @@
+/// Small helpers for names and words in a file.
+namespace doc_rtf
+
+/// Where `text` starts without the white space at its start, and where it ends without that at its end.
+fn trimmed_range(text: str) -> (u64, u64) {
+    let (from, to) = (0u64, text.len())
+    while from < to {
+        let c = std.text.decode_char(text, from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    while to > from {
+        let start = text.floor_char_boundary(to - 1)
+        if !std.text.is_whitespace(std.text.decode_char(text, start).c) { break }
+        to = start
+    }
+    (from, to)
+}
+
+/// `text` without white space around it. `.trim()` only knows that of ASCII.
+fn trimmed(text: str) -> view str {
+    let (from, to) = trimmed_range(text)
+    text[from..to]
+}
+
+/// `text` without all the semicolons at its end.
+fn before_semicolons(text: str) -> view str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == ';' { end -= 1 }
+    text[0..end]
+}
+
+/// At most `most` bytes from the start of `text`.
+fn shortened(text: str, most: u64) -> str {
+    let end = if text.len() <= most { text.len() } else { text.floor_char_boundary(most) }
+    let out: view str = text[0..end]
+    out.to_owned()
+}
+
+/// The whole number that `text` is, with `+` or `-` in front if it has one. None if it is something else, or doesn't fit.
+fn whole_number(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    let is_negative = bytes.len > 0 && bytes[0] == '-'
+    let start: u64 = if is_negative || (bytes.len > 0 && bytes[0] == '+') { 1 } else { 0 }
+    if bytes.len == start { return .None }
+    let out: i64 = 0
+    for i in start..bytes.len {
+        if !is_digit(bytes[i]) { return .None }
+        let digit = (bytes[i] - '0').to_i64()
+        // Counted below zero, where there is one number more.
+        if out < (std.i64.MIN + digit) / 10 { return .None }
+        out = out * 10 - digit
+    }
+    if is_negative { return .Some(out) }
+    if out == std.i64.MIN { .None } else { .Some(-out) }
+}

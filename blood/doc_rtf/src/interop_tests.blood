@@ -1,0 +1,241 @@
+/// Compares with the documents that Rust makes, see `crates/cowork-office/src/blood_interop/doc_rtf.rs`.
+namespace doc_rtf
+
+/// The tests of Rust take less than the program does.
+const LIKE_RUST: Limits = Limits { body: 8388608, endings: Endings.Last }
+
+/// Damaged files for each of the others.
+const DAMAGED: u64 = 40
+
+const BYTES: str = "{}\\ ;-09'*abcf\n"
+
+const PIECES: [str; 32] = [
+    "{",
+    "}",
+    "\\par ",
+    "\\cell ",
+    "\\row ",
+    "{\\pict ",
+    "\\'",
+    "\\'93",
+    "\\u-10179 ",
+    "\\u8364 ",
+    "\\uc0 ",
+    "\\bin5 ",
+    "{\\field ",
+    "{\\*\\fldinst PAGE",
+    "{\\footnote ",
+    "{\\header ",
+    "\\trowd",
+    "\\cellx1000 ",
+    "{\\shp{\\*\\shpinst",
+    "{\\shptxt ",
+    "\\plain ",
+    "\\pard",
+    "\\itap2 ",
+    "\\intbl ",
+    "\\nestcell ",
+    "\\nestrow ",
+    "\\ls2 ",
+    "\\f3 ",
+    "\\s1 ",
+    "\\sect ",
+    "999999999999",
+    "-",
+]
+
+fn hex_text(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+fn part_shown(name: str, bytes: [u8]) -> str {
+    if name.ends_with(".xml") || name.ends_with(".rels") { return std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "no text" } }
+    hex_text(bytes)
+}
+
+/// Long texts are kept as their SHA-256.
+fn kept(text: str) -> str { if text.len() > 1500 { "${text.len()} bytes, ${hex_text(std.crypto.sha256(std.bytes.of_str(text)))}" } else { text.clone() } }
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { try { v.at(i)? } catch { NotFound => std.json.Value.Null } }
+
+fn text_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+fn source(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { office_fixtures.bytes("interop/doc_rtf/source/$name.rtf")? }
+
+/// What this package makes of a file.
+struct Made { notes: Vec<str> = [], names: Vec<str> = [], texts: Vec<str> = [], problem: str = "" }
+
+fn made_of(bytes: [u8], limits: Limits) -> Made {
+    try {
+        let read = read_within(bytes, limits)?
+        let out = Made { notes: read.notes.clone() }
+        let package = office_files.Package.open(read.parts.build()?, .Word)?
+        out.names = package.names()
+        out.names.sort()
+        for name in out.names { out.texts.push(part_shown(name, package.read(name)?)) }
+        out
+    } catch {
+        doc_files.Error { message } => Made { problem: message },
+        office_files.Error { message } => Made { problem: message },
+    }
+}
+
+/// The text without the formatting. Rust loses text at the very end of a file, so a group ends after it.
+fn text_like_rust(bytes: [u8]) -> str { plain_text(spliced(bytes, bytes.len, bytes.len, b"  }"), doc_files.MAX_BODY) }
+
+/// Files whose plain text differs on purpose, see the end of the text about this package.
+fn has_other_text(file: str) -> bool { file == "rust_code_pages" || file == "unicode" || file == "unicode_words" || file == "deep" }
+
+/// Notes where the document of a file is not that of Rust.
+fn compare_file(mut wrong: Vec<str>, texts: std.json.Value, wanted: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = text_in(field(wanted, "file"))
+    let bytes = source(file)?
+    let text = kept(text_like_rust(bytes))
+    let wanted_text = text_in(item(texts, field(wanted, "text").as_u64() ?? 0))
+    if text != wanted_text && !has_other_text(file) { wrong.push("$file, text: ${office_fixtures.difference(text, wanted_text)}") }
+    let made = made_of(bytes, LIKE_RUST)
+    let problem = text_in(field(wanted, "problem"))
+    if made.problem != problem {
+        wrong.push("$file: ${made.problem}")
+        return
+    }
+    let notes: Vec<str> = []
+    for i in 0..field(wanted, "notes").len() { notes.push(text_in(item(field(wanted, "notes"), i))) }
+    if made.notes != notes { wrong.push("$file says ${std.text.join(made.notes, " ")}") }
+    let parts = field(wanted, "parts")
+    if made.names.len() != parts.len() { wrong.push("$file has ${made.names.len()} parts, not ${parts.len()}") }
+    for i in 0..made.names.len() {
+        let name = made.names[i]
+        let own = kept(made.texts[i])
+        let part = text_in(item(texts, field(parts, name).as_u64() ?? 0))
+        if own != part { wrong.push("$file, $name: ${office_fixtures.difference(own, part)}") }
+    }
+}
+
+fn fixture_json(name: str) -> std.json.Value needs { std.sys.Fs } {
+    office_fixtures.json("interop/doc_rtf/$name") catch { std.sys.IoError { .. } => .Null, std.Malformed { .. } => .Null, std.json.Bad { .. } => .Null }
+}
+
+test "files become the documents of Rust" {
+    provide { std.sys.Host } {
+        let all = fixture_json("documents.json")
+        let files = field(all, "files")
+        assert files.len() == 54
+        let wrong: Vec<str> = []
+        for i in 0..files.len() { compare_file(mut wrong, field(all, "texts"), item(files, i))? }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+/// The numbers that Rust damages the files with.
+@derive(Copy)
+struct Chance { state: u64 }
+
+@overflow(wrap)
+fn Chance.below(mut c: Chance, end: u64) -> u64 {
+    c.state = c.state * 6364136223846793005 + 1442695040888963407
+    (c.state >> 33) % end
+}
+
+/// Puts bytes in place of others.
+fn spliced(bytes: [u8], from: u64, to: u64, piece: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len + piece.len)
+    out.push_bytes(bytes[0..from])
+    out.push_bytes(piece)
+    out.push_bytes(bytes[to..bytes.len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn damaged(whole: Vec<u8>, seed: u64) -> Vec<u8> {
+    let c = Chance { state: seed }
+    let bytes = whole.clone()
+    for _ in 0..c.below(8) + 1 {
+        let len = bytes.len()
+        let at = 5 + c.below(std.num.max(len, 6) - 5)
+        match c.below(4) {
+            0 => {
+                let from = 5 + c.below(std.num.max(len, 6) - 5)
+                let furthest = std.num.max(at, from)
+                let count = std.num.min(c.below(40), if len > furthest { len - furthest } else { 0 })
+                let moved = bytes.slice(std.num.min(from, len), std.num.min(from + count, len))
+                for i in 0..moved.len() { bytes[at + i] = moved[i] }
+            }
+            1 => {
+                let new = BYTES.byte(c.below(BYTES.len()))
+                if at < len { bytes[at] = new }
+            }
+            2 => {
+                let end = std.num.min(at + c.below(30), len)
+                bytes = spliced(bytes, std.num.min(at, end), end, [])
+            }
+            _ => {
+                let piece = PIECES[c.below(PIECES.len)]
+                let place = std.num.min(at, len)
+                bytes = spliced(bytes, place, place, std.bytes.of_str(piece))
+            }
+        }
+    }
+    bytes
+}
+
+/// All that this package makes of a file, as one text.
+fn everything(name: str, bytes: [u8]) -> str {
+    let out = if has_other_text(name) { "" } else { text_like_rust(bytes) }
+    let made = made_of(bytes, LIKE_RUST)
+    for note in made.notes { out.push("\n$note") }
+    for i in 0..made.names.len() { out.push("\n${made.names[i]}\n${made.texts[i]}") }
+    if made.problem != "" { out.push("\n${made.problem}") }
+    out
+}
+
+/// Damaged files that become something else than in Rust. Takes every fourth source, so that the tests stay short.
+fn compare_damaged(first: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = fixture_json("damaged.json")
+    let files = fixture_json("documents.json")
+    let files = field(files, "files")
+    let wrong: Vec<str> = []
+    let checked: u64 = 0
+    let at = first
+    while at < files.len() {
+        let name = text_in(field(item(files, at), "file"))
+        at += 4
+        // Slow, and there is little in it to damage.
+        if name == "deep" { continue }
+        let whole = source(name)?
+        let wanted = text_in(field(all, name)).split(" ")
+        assert wanted.len() == DAMAGED
+        for seed in 0..DAMAGED {
+            // Rust keeps the look of text from before a font table that comes late.
+            if name == "fields" && seed == 9 { continue }
+            let made = hex_text(std.crypto.sha256(std.bytes.of_str(everything(name, damaged(whole, seed)))))
+            if !made.starts_with(wanted[seed]) { wrong.push("$name-$seed") }
+            checked += 1
+        }
+    }
+    assert checked > 400
+    std.text.join(wrong, " ")
+}
+
+test "damaged files become the documents of Rust, part one" {
+    provide { std.sys.Host } { assert compare_damaged(0)? == "" }
+}
+
+test "damaged files become the documents of Rust, part two" {
+    provide { std.sys.Host } { assert compare_damaged(1)? == "" }
+}
+
+test "damaged files become the documents of Rust, part three" {
+    provide { std.sys.Host } { assert compare_damaged(2)? == "" }
+}
+
+test "damaged files become the documents of Rust, part four" {
+    provide { std.sys.Host } { assert compare_damaged(3)? == "" }
+}

@@ -1,0 +1,364 @@
+/// The tables at the start of a file: fonts, colors, styles and lists.
+namespace doc_rtf
+
+const MAX_COLORS: u64 = 10000
+const MAX_FONTS: u64 = 10000
+const MAX_STYLES: u64 = 4096
+const MAX_LISTS: u64 = 5000
+const MAX_LEVELS: u64 = 9
+/// Styles that are based on each other past this many are taken for a loop.
+const MAX_CHAIN: u64 = 32
+/// In bytes. All text that is open has the name of its font.
+const MAX_FONT_NAME: u64 = 255
+
+struct Font { name: Option<str>, page: Option<u16> }
+
+/// The list that a style puts its paragraphs in.
+@derive(Copy, Eq)
+struct StyleList { number: i64, level: u64 }
+
+struct StyleEntry {
+    kind: doc_files.wml.StyleKind,
+    id: str,
+    name: str,
+    base: Option<i64>,
+    next: Option<i64>,
+    para: doc_files.wml.Para,
+    list: Option<StyleList>,
+    chars: doc_files.wml.Chars,
+}
+
+/// A style as its group says it.
+@derive(Copy)
+struct NewStyle {
+    number: i64 = 0,
+    is_character: bool = false,
+    /// Styles for tables and sections, whose formatting the text repeats.
+    is_other: bool = false,
+    base: Option<i64> = .None,
+    next: Option<i64> = .None,
+}
+
+/// How a list differs in one of its uses, while its group is read.
+struct NewUse { number: i64 = 0, list: i64 = 0, changes: Vec<doc_files.wml.LevelChange> = [] }
+
+struct Tables {
+    fonts: std.BTreeMap<i64, Font> = std.BTreeMap.new(),
+    colors: Vec<doc_files.wml.Paint> = [],
+    /// In the order of the file.
+    styles: Vec<StyleEntry> = [],
+    /// The place of each style by its number.
+    style_places: std.BTreeMap<i64, u64> = std.BTreeMap.new(),
+    ids: doc_files.wml.StyleIds = doc_files.wml.StyleIds.new(),
+    lists: Vec<doc_files.wml.List> = [],
+    /// The place of each list by the number that the file gives it.
+    list_places: std.BTreeMap<i64, u64> = std.BTreeMap.new(),
+    uses: Vec<doc_files.wml.ListUse> = [],
+    /// The place of each use, counted from 1, by its number.
+    use_places: std.BTreeMap<i64, u64> = std.BTreeMap.new(),
+    /// The formatting of text that nothing says more about.
+    chars: doc_files.wml.Chars = doc_files.wml.Chars {},
+    /// How often [[Tables.styles]] and [[Tables.chars]] changed.
+    changes: u64 = 0,
+    authors: Vec<str> = [],
+}
+
+/// The family of a font. Programs for the Mac write the name of the exact font, such as `Times-Bold`.
+fn family(name: str) -> str {
+    let dash = name.find("-") catch { NotFound => name.len() }
+    let base: view str = name[0..dash]
+    let face: view str = if dash < name.len() { name[dash + 1..name.len()] } else { "" }
+    let end = face.len()
+    while end >= 2 && face[0..end].ends_with("MT") { end -= 2 }
+    match face[0..end] {
+        "" | "Roman" | "Regular" | "Bold" | "Italic" | "Oblique" | "BoldItalic" | "BoldOblique" => {}
+        _ => return name.clone()
+    }
+    match base {
+        "ArialMT" => "Arial"
+        "TimesNewRomanPS" | "TimesNewRomanPSMT" => "Times New Roman"
+        "CourierNewPS" | "CourierNewPSMT" => "Courier New"
+        "HelveticaNeue" => "Helvetica Neue"
+        _ => base.to_owned()
+    }
+}
+
+fn Tables.add_font(mut t: Tables, number: i64, text: str, page: Option<u16>) {
+    let whole: view str = trimmed(before_semicolons(trimmed(text)))
+    let name = shortened(whole, MAX_FONT_NAME)
+    // Groups in the group of a font end it too, and then nothing is left at its own end.
+    if name.is_empty() && t.fonts.contains(number) { return }
+    if t.fonts.len() >= MAX_FONTS { return }
+    let _ = t.fonts.insert(number, Font { name: if name.is_empty() { .None } else { .Some(family(name)) }, page })
+}
+
+fn Tables.font_name(t: Tables, number: i64) -> Option<str> {
+    let .Some(font) = t.fonts.get_view(number) else { return .None }
+    font.name.clone()
+}
+
+fn Tables.font_page(t: Tables, number: i64) -> Option<u16> {
+    let .Some(font) = t.fonts.get_view(number) else { return .None }
+    font.page
+}
+
+fn Tables.is_east_asian(t: Tables, number: i64) -> bool {
+    match t.font_page(number) ?? 0 {
+        932 | 936 | 949 | 950 => true
+        _ => false
+    }
+}
+
+fn Tables.add_color(mut t: Tables, color: doc_files.wml.Paint) { if t.colors.len() < MAX_COLORS { t.colors.push(color) } }
+
+fn Tables.color(t: Tables, number: i64) -> doc_files.wml.Paint {
+    if number >= 0 && number.to_u64() < t.colors.len() { t.colors[number.to_u64()] } else { .Auto }
+}
+
+/// The name that people see. Other names for the style follow a comma.
+fn style_name(text: str, new: NewStyle) -> str {
+    let whole = before_semicolons(trimmed(text))
+    let comma = whole.find(",") catch { NotFound => whole.len() }
+    let name = trimmed(whole[0..comma])
+    if !name.is_empty() { return name.to_owned() }
+    if new.number == 0 && !new.is_character { "Normal" } else { "Style" }
+}
+
+fn Tables.add_style(mut t: Tables, new: NewStyle, text: str, look: ParaLook, chars: doc_files.wml.Chars) {
+    if new.is_other || t.styles.len() >= MAX_STYLES || t.style_places.contains(new.number) { return }
+    let name = style_name(text, new)
+    t.changes += 1
+    let _ = t.style_places.insert(new.number, t.styles.len())
+    let id = t.ids.next(name)
+    t.styles.push(StyleEntry {
+        kind: if new.is_character { .Character } else { .Paragraph },
+        id,
+        name,
+        base: if new.base == .Some(new.number) { .None } else { new.base },
+        next: if new.is_character || new.next == .Some(new.number) { .None } else { new.next },
+        para: look.para.clone(),
+        list: if look.list is .Some(number) { .Some(StyleList { number, level: look.level }) } else { .None },
+        chars: chars.clone(),
+    })
+}
+
+/// The place of a style of this kind.
+fn Tables.style_place(t: Tables, number: Option<i64>, kind: doc_files.wml.StyleKind) -> Option<u64> {
+    let place = t.style_places.get_cloned(number?)?
+    if t.styles[place].kind == kind { .Some(place) } else { .None }
+}
+
+/// The place of a paragraph style, or of the one for paragraphs that name none.
+fn Tables.para_style(t: Tables, number: i64) -> Option<u64> {
+    let own = t.style_place(.Some(number), .Paragraph)
+    if own.is_some() { own } else { t.style_place(.Some(0), .Paragraph) }
+}
+
+fn Tables.has_list(t: Tables, number: i64) -> bool {
+    let .Some(place) = t.style_place(.Some(number), .Paragraph) else { return false }
+    t.styles[place].list.is_some()
+}
+
+fn Tables.char_style(t: Tables, number: Option<i64>) -> Option<u64> {
+    let place = t.style_place(number, .Character)?
+    // This one means no style.
+    if t.styles[place].name == "Default Paragraph Font" { .None } else { .Some(place) }
+}
+
+fn Tables.add_list(mut t: Tables) { if t.lists.len() < MAX_LISTS { t.lists.push(doc_files.wml.List {}) } }
+
+fn Tables.name_list(mut t: Tables, id: i64) { if !t.lists.is_empty() { let _ = t.list_places.insert(id, t.lists.len() - 1) } }
+
+fn Tables.add_level(mut t: Tables, move level: doc_files.wml.ListLevel) {
+    if t.lists.is_empty() { return }
+    let last = t.lists.len() - 1
+    if t.lists[last].levels.len() < MAX_LEVELS { t.lists[last].levels.push(move level) }
+}
+
+/// Keeps a list of the file under the number that paragraphs have for it.
+fn Tables.add_use(mut t: Tables, move new: NewUse) {
+    let .Some(list) = t.list_places.get_cloned(new.list) else { return }
+    if t.uses.len() >= MAX_LISTS { return }
+    t.uses.push(doc_files.wml.ListUse { list, changes: std.mem.take(mut new.changes) })
+    let _ = t.use_places.insert(new.number, t.uses.len())
+}
+
+/// Keeps a list that only paragraphs describe.
+fn Tables.add_own_list(mut t: Tables, move list: doc_files.wml.List) -> Option<u64> {
+    if t.uses.len() >= MAX_LISTS { return .None }
+    t.uses.push(doc_files.wml.ListUse { list: t.lists.len() })
+    t.lists.push(move list)
+    .Some(t.uses.len())
+}
+
+fn Tables.list_use(t: Tables, number: i64) -> Option<u64> { t.use_places.get_cloned(number) }
+
+fn Tables.is_loop(t: Tables, entry: StyleEntry) -> bool {
+    let next = entry.base
+    for _ in 0..MAX_CHAIN {
+        let .Some(place) = t.style_place(next, entry.kind) else { return false }
+        next = t.styles[place].base
+    }
+    true
+}
+
+/// The style for the new document. It says what differs from the one that it is based on.
+fn Tables.style(t: Tables, entry: StyleEntry, is_first: bool) -> doc_files.wml.Style {
+    let base: Option<u64> = if t.is_loop(entry) { .None } else { t.style_place(entry.base, entry.kind) }
+    let is_character = entry.kind == .Character
+    let next = t.style_place(entry.next, entry.kind)
+    let nothing = doc_files.wml.Chars {}
+    let para = if base is .Some(at) { entry.para.beyond(t.styles[at].para) } else { entry.para.beyond(doc_files.wml.Para {}) }
+    let chars = if base is .Some(at) { entry.chars.beyond(t.styles[at].chars, .None) } else {
+        if is_character { entry.chars.beyond(nothing, .None) } else { entry.chars.beyond(t.chars, .None) }
+    }
+    if entry.list is .Some(place) {
+        para.list = if t.list_use(place.number) is .Some(list) { .Some(doc_files.wml.ListPlace { list, level: place.level }) } else { .None }
+    }
+    doc_files.wml.Style {
+        kind: entry.kind,
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        based_on: if base is .Some(at) { .Some(t.styles[at].id.clone()) } else { .None },
+        next: if next is .Some(at) { .Some(t.styles[at].id.clone()) } else { .None },
+        is_default: if is_character { entry.name == "Default Paragraph Font" } else { is_first },
+        para,
+        chars,
+    }
+}
+
+fn Tables.finish_styles(t: Tables) -> Vec<doc_files.wml.Style> {
+    let out: Vec<doc_files.wml.Style> = []
+    let first = t.style_place(.Some(0), .Paragraph)
+    for i in 0..t.styles.len() { out.push(t.style(t.styles[i], first == .Some(i))) }
+    if first.is_none() { out.push(doc_files.wml.Style { kind: .Paragraph, id: "Normal", name: "Normal", is_default: true }) }
+    out
+}
+
+/// Applies a control word about a level of a list. False if it is about the text or the paragraph of the level.
+fn level_word(mut level: doc_files.wml.ListLevel, word: str, number: i64) -> bool {
+    match word {
+        // The second of each pair is the same for newer readers.
+        "levelnfc" | "levelnfcn" => level.format = doc_files.wml.number_format(if number >= 0 && number < 256 { number.to_u64() } else { 0 })
+        "leveljc" | "leveljcn" => level.align = match number {
+            1 => "center"
+            2 => "right"
+            _ => "left"
+        }
+        "levelfollow" => level.follow = match number {
+            1 => "space"
+            2 => "nothing"
+            _ => "tab"
+        }
+        "levelstartat" => level.start = number
+        "levellegal" => level.is_legal = number != 0
+        "levelnorestart" => level.restart = if number != 0 { .Some(0) } else { .None }
+        _ => return false
+    }
+    true
+}
+
+/// The text of a number, from how a file has it: its length, and then characters, of which the lowest stand for the numbers of
+/// the levels.
+fn level_text(text: str) -> str {
+    let out = ""
+    let left: Option<u32> = .None
+    for c in text.chars() {
+        let .Some(count) = left else {
+            left = .Some(c)
+            continue
+        }
+        if count == 0 { break }
+        left = .Some(count - 1)
+        if c <= 8 { out.push("%${c + 1}") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// The level, with what counts of the look of its paragraph and text.
+fn finished_level(move level: doc_files.wml.ListLevel, para: doc_files.wml.Para, chars: doc_files.wml.Chars) -> doc_files.wml.ListLevel {
+    level.para = doc_files.wml.Para { left: para.left, first: para.first, tabs: para.tabs.clone() }
+    level.chars = chars.clone()
+    level
+}
+
+/// The numbering that older files put in front of each paragraph.
+@derive(Eq)
+struct OldNumber {
+    /// 1 to 9 for the level of an outline, or none for a list without levels.
+    level: Option<u64> = .None,
+    format: Option<str> = .None,
+    start: Option<i64> = .None,
+    is_hanging: bool = false,
+    indent: i64 = 0,
+    font: Option<str> = .None,
+    is_symbol: bool = false,
+    before: str = "",
+    after: str = "",
+}
+
+fn OldNumber.apply(mut n: OldNumber, word: str, value: Option<i64>, tables: Tables) {
+    let number = value ?? 0
+    match word {
+        "pnlvl" => {
+            n.level = .Some(std.num.clamp(number, 1, 9).to_u64())
+            if n.format.is_none() { n.format = .Some("decimal") }
+        }
+        "pnlvlbody" => if n.format.is_none() { n.format = .Some("decimal") }
+        "pnlvlblt" => n.format = .Some("bullet")
+        "pnlvlcont" => n.format = .None
+        "pndec" => n.format = .Some("decimal")
+        "pnucltr" => n.format = .Some("upperLetter")
+        "pnlcltr" => n.format = .Some("lowerLetter")
+        "pnucrm" => n.format = .Some("upperRoman")
+        "pnlcrm" => n.format = .Some("lowerRoman")
+        "pnord" => n.format = .Some("ordinal")
+        "pnordt" => n.format = .Some("ordinalText")
+        "pncard" => n.format = .Some("cardinalText")
+        "pnstart" => n.start = .Some(number)
+        "pnindent" => n.indent = number
+        "pnhang" => n.is_hanging = true
+        "pnf" => {
+            n.font = tables.font_name(number)
+            n.is_symbol = tables.font_page(number) == .Some(code_pages.SYMBOLS)
+        }
+        _ => {}
+    }
+}
+
+/// The level that a paragraph has in the list, from 0. None if there is no list.
+fn OldNumber.place(n: OldNumber) -> Option<u64> { if n.format.is_none() { .None } else { .Some((n.level ?? 1) - 1) } }
+
+fn OldNumber.mark(n: OldNumber) -> str {
+    let mark = "${n.before}${n.after}"
+    if !n.is_symbol { return mark }
+    let out = ""
+    // Fonts with symbols have their characters in the private area of Unicode.
+    for c in mark.chars() { out.push(std.text.from_scalar(if c >= 0x21 && c <= 0xff { 0xf000 + c } else { c })) }
+    out
+}
+
+fn OldNumber.list(n: OldNumber) -> doc_files.wml.List {
+    let level = n.place() ?? 0
+    let format = n.format.clone() ?? "decimal"
+    let text = if format == "bullet" { n.mark() } else { "${n.before}%${level + 1}${n.after}" }
+    let list = doc_files.wml.List {}
+    for _ in 0..=level {
+        list.levels.push(doc_files.wml.ListLevel {
+            start: n.start ?? 1,
+            format: format.clone(),
+            text: text.clone(),
+            chars: doc_files.wml.Chars { fonts: if n.font is .Some(font) { doc_files.wml.Fonts.all(font) } else { doc_files.wml.Fonts {} } },
+        })
+    }
+    list
+}
+
+/// How far to indent a paragraph that says nothing about it. Its first line goes back by as much.
+fn OldNumber.hanging(n: OldNumber) -> Option<i64> {
+    let by = std.num.clamp(n.indent, 0, 5000)
+    if n.is_hanging && by > 0 { .Some(by) } else { .None }
+}
+
+/// The code page for the character set of a font.
+fn page_of(charset: i64) -> Option<u16> { if charset >= 0 && charset < 256 { code_pages.page_of_charset(charset.to_u8()) } else { .None } }

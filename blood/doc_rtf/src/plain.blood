@@ -1,0 +1,179 @@
+/// The text alone, for documents that are too long to show with their formatting.
+namespace doc_rtf
+
+/// Whether a word begins a group with something that isn't text of the document.
+fn is_hidden_from_text(word: str) -> bool {
+    match word {
+        "colortbl" | "stylesheet" | "info" | "pict" | "object" | "header" | "headerl" | "headerr" | "headerf" | "footer" | "footerl" | "footerr"
+        | "footerf" | "listtable" | "listoverridetable" | "rsidtbl" | "themedata" | "fldinst" | "filetbl" | "revtbl" | "nonshppict" => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+struct PlainState {
+    is_skipped: bool = false,
+    is_in_fonts: bool = false,
+    font: i64 = 0,
+    /// Characters after one of Unicode that stand in for it.
+    spare: i64 = 1,
+}
+
+/// Puts together the characters that take two numbers.
+@derive(Copy)
+struct Units { first: Option<u32> = .None }
+
+/// The character that is complete with this number. Files have them as signed 16-bit ones.
+fn Units.push(mut u: Units, number: i64) -> Option<u32> {
+    let unit = (number & 0xffff).to_u32()
+    let first = u.first.take()
+    if unit >= 0xd800 && unit < 0xdc00 {
+        u.first = .Some(unit)
+        return .None
+    }
+    if unit < 0xdc00 || unit > 0xdfff { return .Some(unit) }
+    .Some(0x10000 + ((first? - 0xd800) << 10) + (unit - 0xdc00))
+}
+
+/// How many of the characters to come stand in for one before them.
+@derive(Copy)
+struct StandIns { left: i64 = 0 }
+
+/// Takes them off the start of text, and gives where the rest begins.
+fn StandIns.skip(mut s: StandIns, from: u64, to: u64) -> u64 {
+    let count = std.num.min(s.left.to_u64(), to - from)
+    s.left -= count.to_i64()
+    from + count
+}
+
+/// Whether what comes next is one of them.
+fn StandIns.take_one(mut s: StandIns) -> bool {
+    if s.left == 0 { return false }
+    s.left -= 1
+    true
+}
+
+/// Text while it is read.
+struct PlainText {
+    out: str = "",
+    state: PlainState = PlainState {},
+    stack: Vec<PlainState> = [],
+    /// Groups that were too deep to keep.
+    deeper: u64 = 0,
+    page: u16 = code_pages.WESTERN,
+    pages: std.BTreeMap<i64, u16> = std.BTreeMap.new(),
+    /// Text whose code page isn't looked up yet.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    units: Units = Units {},
+}
+
+fn PlainText.flush(mut p: PlainText) {
+    if p.bytes.len() == 0 { return }
+    let own = p.pages.get_cloned(p.state.font) ?? p.page
+    // The names of symbols mean more than the places that they have in their font.
+    p.out.push(code_pages.decode_page(p.bytes.view_of(), if own == code_pages.SYMBOLS { p.page } else { own }))
+    p.bytes.clear()
+}
+
+fn PlainText.open(mut p: PlainText) { if p.stack.len() < MAX_GROUPS { p.stack.push(p.state) } else { p.deeper += 1 } }
+
+fn PlainText.close(mut p: PlainText) {
+    if p.deeper > 0 {
+        p.deeper -= 1
+        return
+    }
+    p.state = p.stack.pop() catch { NotFound => p.state }
+}
+
+fn PlainText.word(mut p: PlainText, word: str, value: Option<i64>) {
+    match word {
+        "uc" => p.state.spare = std.num.clamp(value ?? 1, 0, MAX_SPARE)
+        "ansicpg" => if value is .Some(number) { p.page = page_number(number) ?? p.page }
+        "fonttbl" => {
+            p.state.is_skipped = true
+            p.state.is_in_fonts = true
+        }
+        "f" => p.state.font = value ?? 0
+        "fcharset" => {
+            if !p.state.is_in_fonts { return }
+            if page_of(value ?? -1) is .Some(page) { let _ = p.pages.insert(p.state.font, page) }
+        }
+        _ => {
+            if is_hidden_from_text(word) { p.state.is_skipped = true }
+            if p.state.is_skipped { return }
+            if said(word) is .Some(text) { return p.out.push(text) }
+            match word {
+                "par" | "row" | "sect" | "page" | "nestrow" => p.out.push("\n")
+                "cell" | "nestcell" => p.out.push(" | ")
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The text of a file, about `limit` bytes of it at most. Cells end with ` | `.
+pub fn plain_text(bytes: [u8], limit: u64) -> str {
+    let p = PlainText {}
+    let tokens = Tokens {}
+    let spare = StandIns {}
+    loop {
+        let token = tokens.next(bytes)
+        if token == .Text {
+            let from = spare.skip(tokens.from, tokens.to)
+            if !p.state.is_skipped { p.bytes.push_bytes(bytes[from..tokens.to]) }
+            continue
+        }
+        if token is .Byte(byte) {
+            if !spare.take_one() && !p.state.is_skipped { p.bytes.push_byte(byte) }
+            continue
+        }
+        p.flush()
+        if p.out.len() > limit { break }
+        match token {
+            .Open => {
+                p.open()
+                spare.left = 0
+            }
+            .Close => {
+                p.close()
+                spare.left = 0
+            }
+            .Optional => p.state.is_skipped = true
+            .Char(c) => if !spare.take_one() && !p.state.is_skipped { p.out.push(std.text.from_scalar(c)) }
+            .Word => {
+                if tokens.word == "u" {
+                    if p.units.push(tokens.value ?? 0) is .Some(c) { if !p.state.is_skipped { p.out.push(std.text.from_scalar(c)) } }
+                    spare.left = p.state.spare
+                } else if spare.left == 0 || said(tokens.word).is_none() { p.word(tokens.word, tokens.value) } else { spare.left -= 1 }
+            }
+            .End => break
+            _ => {}
+        }
+    }
+    p.out
+}
+
+/// The text that a control word stands for.
+fn said(word: str) -> Option<str> {
+    .Some(match word {
+        "line" | "lbr" | "softline" => "\n"
+        "tab" => "\t"
+        "emdash" => "\u{2014}"
+        "endash" => "\u{2013}"
+        "lquote" => "\u{2018}"
+        "rquote" => "\u{2019}"
+        "ldblquote" => "\u{201c}"
+        "rdblquote" => "\u{201d}"
+        "bullet" => "\u{2022}"
+        "enspace" => "\u{2002}"
+        "emspace" => "\u{2003}"
+        "qmspace" => "\u{2005}"
+        "zwj" => "\u{200d}"
+        "zwnj" => "\u{200c}"
+        "zwbo" => "\u{200b}"
+        "zwnbo" => "\u{2060}"
+        "ltrmark" => "\u{200e}"
+        "rtlmark" => "\u{200f}"
+        _ => return .None
+    })
+}

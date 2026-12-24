@@ -1,0 +1,130 @@
+/// Splits a file into control words, groups and text. Nothing is copied but short words.
+namespace doc_rtf
+
+@derive(Copy, Eq)
+enum Token {
+    Open
+    Close
+    /// A control word, in [[Tokens.word]] with its number in [[Tokens.value]].
+    Word
+    /// Marks a group that a reader leaves out if it doesn't know its first word.
+    Optional
+    /// Bytes of text in the code page of their font, from [[Tokens.from]] to [[Tokens.to]].
+    Text
+    /// The same for a byte that is written as a code.
+    Byte(u8)
+    /// A character that has a symbol of its own.
+    Char(u32)
+    /// Bytes as they are, from [[Tokens.from]] to [[Tokens.to]].
+    Binary
+    End
+}
+
+const MAX_NUMBER: i64 = 2147483647
+const MIN_NUMBER: i64 = -2147483648
+
+struct Tokens {
+    /// What is before it is read.
+    at: u64 = 0,
+    from: u64 = 0,
+    to: u64 = 0,
+    word: str = "",
+    /// Numbers that don't fit in 32 bits are the closest that do.
+    value: Option<i64> = .None,
+}
+
+fn is_letter(b: u8) -> bool { (b | 0x20) >= 'a' && (b | 0x20) <= 'z' }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether the byte is part of the text. Line ends only make a file easier to look at.
+@inline
+fn is_text(b: u8) -> bool { (b >= 32 || b == 9) && b != '\\' && b != '{' && b != '}' }
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if is_digit(b) { return .Some(b - '0') }
+    let low = b | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+/// The number at `at`, which moves behind it.
+fn read_number(file: [u8], mut at: u64) -> Option<i64> {
+    let is_negative = at < file.len && file[at] == '-'
+    if is_negative { at += 1 }
+    let start = at
+    let number: i64 = 0
+    while at < file.len && is_digit(file[at]) {
+        // There may be any number of digits.
+        if number <= MAX_NUMBER { number = number * 10 + (file[at] - '0').to_i64() }
+        at += 1
+    }
+    if at == start { return .None }
+    .Some(if is_negative { std.num.max(-number, MIN_NUMBER) } else { std.num.min(number, MAX_NUMBER) })
+}
+
+fn Tokens.named(mut t: Tokens, word: str) -> Token {
+    t.word = word.clone()
+    t.value = .None
+    .Word
+}
+
+fn Tokens.read_word(mut t: Tokens, file: [u8]) -> Token {
+    let start = t.at
+    let at = start
+    while at < file.len && is_letter(file[at]) { at += 1 }
+    t.word = std.bytes.to_str_ascii(file[start..at]) ?? ""
+    t.value = read_number(file, mut at)
+    if at < file.len && file[at] == ' ' { at += 1 }
+    t.at = at
+    if t.word != "bin" { return .Word }
+    let length = std.num.max(t.value ?? 0, 0).to_u64()
+    t.from = at
+    t.to = at + std.num.min(length, file.len - at)
+    t.at = t.to
+    .Binary
+}
+
+/// What follows a backslash. None for a symbol that means nothing here.
+fn Tokens.read_control(mut t: Tokens, file: [u8]) -> Option<Token> {
+    if t.at >= file.len { return .None }
+    let next = file[t.at]
+    if is_letter(next) { return .Some(t.read_word(file)) }
+    t.at += 1
+    .Some(match next {
+        '\'' => {
+            if file.len - t.at < 2 { return .None }
+            t.at += 2
+            .Byte(hex_digit(file[t.at - 2])? * 16 + hex_digit(file[t.at - 1])?)
+        }
+        '*' => .Optional
+        '~' => .Char(0xa0)
+        '_' => .Char(0x2011)
+        '-' => .Char(0xad)
+        '\\' | '{' | '}' => .Byte(next)
+        '\r' | '\n' => t.named("par")
+        '\t' => t.named("tab")
+        _ => return .None
+    })
+}
+
+fn Tokens.next(mut t: Tokens, file: [u8]) -> Token {
+    while t.at < file.len {
+        let byte = file[t.at]
+        if is_text(byte) {
+            let end = t.at + 1
+            while end < file.len && is_text(file[end]) { end += 1 }
+            t.from = t.at
+            t.to = end
+            t.at = end
+            return .Text
+        }
+        t.at += 1
+        match byte {
+            '{' => return .Open
+            '}' => return .Close
+            '\\' => if t.read_control(file) is .Some(token) { return token }
+            _ => {}
+        }
+    }
+    .End
+}

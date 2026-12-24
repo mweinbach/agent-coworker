@@ -1,0 +1,161 @@
+/// Damaged files and files that lie. Every file can be read: nothing may trap, hang or grow without end.
+namespace doc_rtf
+
+fn repeated(text: str, times: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * times)
+    for _ in 0..times { out.push_str(text) }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+/// Reads a file in every way. A document that isn't too long has to be one that opens. Gives its words.
+fn try_file(bytes: [u8]) -> str {
+    let _ = plain_text(bytes, 100000)
+    try {
+        let docx = doc_files.Docx.open(read(bytes)?.parts.build()?)?
+        let out = ""
+        for block in docx.body_blocks() { if block.para() is .Some(para) { out.push("${para.text}\n") } }
+        out
+    } catch { doc_files.Error { message } => {
+        assert message == doc_files.TOO_LONG
+        message
+    } }
+}
+
+fn try_text(text: str) -> str { try_file(std.bytes.of_str("{\\rtf1 $text")) }
+
+test "a file that ends anywhere does no harm" {
+    provide { std.sys.Host } {
+        let whole = source("rust_word")?
+        let at: u64 = 0
+        while at < whole.len() {
+            let _ = try_file(whole.view_of()[0..at])
+            at += 7
+        }
+    }
+}
+
+/// Damages one file in many ways, more than for the comparison with Rust, and with all that begins in a group ending with it.
+fn try_damaged(name: str, first: u64, rounds: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let whole = source(name)?
+    for seed in first..first + rounds { let _ = try_file(damaged(whole, seed)) }
+}
+
+test "damaged files do no harm" { provide { std.sys.Host } { try_damaged("rust_word", 1000, 400)? } }
+
+test "damaged tables do no harm" { provide { std.sys.Host } { for name in ["tables", "table_cut", "table_borders"] { try_damaged(name, 2000, 150)? } } }
+
+test "damaged notes, fields and shapes do no harm" {
+    provide { std.sys.Host } { for name in ["notes", "comments_and_changes", "headers", "fields", "shapes", "pictures", "lists", "older_lists"] { try_damaged(name, 3000, 60)? } }
+}
+
+test "what repeats without end does no harm" {
+    for text in [
+        repeated("{", 200000),
+        repeated(r"{\footnote x", 20000),
+        repeated(r"{\shp{\*\shpinst{\shptxt x", 20000),
+        repeated(r"{\field{\*\fldinst PAGE}{\fldrslt ", 20000),
+        repeated(r"{\header x\par}", 20000),
+        repeated(r"\cellx1", 100000),
+        repeated(r"\tx1", 100000),
+        repeated(r"\trowd\cellx-99999999999999999999\cellx99999999999\intbl a\cell b\cell\row ", 3000),
+        repeated(r"\par", 200000),
+        repeated(r"{\b a}{\i b}", 100000),
+    ] { let _ = try_text(text) }
+}
+
+test "lists and tables without end do no harm" {
+    for text in [
+        repeated(r"\ls1{\listtext 9223372036854775807.}a\par ", 2000),
+        repeated(r"\pard{\*\pn\pnlvlbody\pnstart2}a\par\pard{\*\pn\pnlvlblt}b\par", 20000),
+        r"\bin99999999999 ",
+        repeated(r"\itap99999\intbl a\nestcell\nestrow ", 3000),
+        repeated(r"{\intbl\itap3 a\nestcell", 5000),
+        repeated(r"\row", 100000),
+        repeated(r"\trowd\cellx1000\intbl\row", 30000),
+        repeated(r"\cell", 100000),
+        repeated(r"\nestrow\cell\row\nestcell", 20000),
+    ] { let _ = try_text(text) }
+}
+
+test "a million groups inside each other do no harm" {
+    let open = repeated("{", 1000000)
+    // The text comes back where it was before the groups.
+    assert try_text("a$open b${repeated("}", 1000000)}c\\par}") == "a bc\n"
+    let _ = try_text(repeated("{\\b\\s1{\\i\\qc", 500000))
+    assert try_text(repeated("}", 1000000)) == "\n"
+}
+
+test "what begins again and again in one group does no harm" {
+    for word in ["footnote", "header", "annotation", "field", "pict", "shp", "shptxt", "object", "info", "stylesheet", "fonttbl", "listtable", "nesttableprops", "bkmkstart", "pn"] {
+        let _ = try_text("{${repeated("\\$word", 50000)} x}y\\par")
+        let _ = try_text("${repeated("{\\$word", 50000)} x")
+        let _ = try_text("${repeated("{\\*\\$word x}", 20000)} y")
+    }
+}
+
+test "numbers of any length are limits, not traps" {
+    let digits = repeated("9", 100)
+    let known = [
+        "fs", "f", "cf", "li", "fi", "ri", "sb", "sa", "sl", "tx", "tb", "cellx", "trleft", "trgaph", "clwWidth", "trrh", "brdrw", "brsp", "expndtw", "charscalex", "up", "dn", "u", "uc", "ls", "ilvl",
+        "itap", "s", "cs", "cols", "colsx", "colno", "colw", "paperw", "margl", "pgwsxn", "marglsxn", "headery", "pgnstarts", "outlinelevel", "absw", "absh", "posx", "posnegy", "dfrmtxtx", "dropcapli",
+        "shading", "cfpat", "cbpat", "highlight", "lang", "revauth", "revdttm", "shpleft", "shpright", "picw", "pich", "picwgoal", "picscalex", "piccropl", "trwWidth", "clshdng", "ansicpg", "deff", "deftab",
+    ]
+    for word in known {
+        for number in [digits.clone(), "-$digits", "2147483647", "-2147483648", "-32768", "65536", "0"] {
+            let _ = try_text("\\trowd\\cellx500\\$word$number\\brdrl\\brdrs\\$word$number a\\cell\\row\\pard\\$word$number\\slmult1 b\\par{\\pict\\$word$number 00}{\\shp\\$word$number{\\shptxt c}}")
+        }
+    }
+    assert try_text("\\bin$digits a\\par b") == "\n"
+    assert try_text("a\\bin-5 b\\par") == "ab\n"
+}
+
+test "styles and lists that name themselves or nothing do no harm" {
+    let text = r"{\stylesheet{\s1\sbasedon1\snext1\b A;}{\s2\sbasedon3 B;}{\s3\sbasedon2 C;}{\s4\sbasedon99\snext98 D;}{\s1 Again;}}{\*\listoverridetable{\listoverride\listid7\ls1}{\listoverride\ls2}}"
+    assert try_text("$text\\pard\\s1\\ls1 a\\par\\pard\\s2\\ls2\\ilvl99 b\\par\\pard\\s4\\ls3\\ilvl-4 c\\par\\pard\\s77 d\\par") == "a\nb\nc\nd\n"
+    // One above the other, and as many as a file can have.
+    let many = "{\\stylesheet"
+    for i in 1..20000 { many.push("{\\s$i\\sbasedon${i + 1}\\b Name $i;}") }
+    assert try_text("$many}\\pard\\s1 a\\par") == "a\n"
+}
+
+test "characters that are cut in half do no harm" {
+    let fonts = r"{\fonttbl{\f0\fcharset128 A;}{\f1\fcharset204 B;}{\f2\fcharset2 C;}}"
+    assert try_text("$fonts\\'93\\par x") != ""
+    assert try_text("$fonts\\'93\\f1\\'fa\\f0\\'96\\'7b\\par").ends_with("本\n")
+    assert try_text("$fonts\\f1\\'e4\\ansicpg1251\\'e4\\f0\\'93{\\f1\\'e4}\\'fa\\par") != ""
+    assert try_text(r"\u-10179 ?x\par") == "x\n"
+    assert try_text(r"\uc-3\u8364 x\par\uc99\u8364 abcdefghijklmnopqrstuvwxyz\par") == "€x\n€qrstuvwxyz\n"
+    // The characters that stand in for one end with the group.
+    assert try_text(r"\uc5{\u8364 a}b\par") == "€b\n"
+    assert try_text("{\\rtf1 \\'zz\\'\\par") != ""
+}
+
+test "pictures that claim to be huge or come in pieces do no harm" {
+    let head = "89504e470d0a1a0a0000000d49484452ffffffffffffffff0806000000"
+    for text in ["{\\pict\\pngblip\\picw999999999\\pich999999999 $head}a\\par", "{\\pict\\pngblip 8{\\b 9}5 0\\par 4{\\pict e}47}a\\par", "{\\pict\\pngblip\\bin5 abc", "{\\pict\\dibitmap0 28000000ffffff7fffffff7f010020}a\\par"] {
+        let _ = try_text(text)
+    }
+    let made = read(std.bytes.of_str("{\\rtf1 {\\pict\\pngblip}{\\pict\\wmetafile8 0}{\\pict 1}a\\par}"))?
+    assert made.notes == ["3 pictures are left out because they can't be read."]
+}
+
+/// How long the parts of a text may be that is kept in memory for each group or list.
+test "names and numbers that are too long are cut" {
+    let long = repeated("y", 100000)
+    let made = read(std.bytes.of_str("{\\rtf1{\\fonttbl{\\f0 $long;}}{\\*\\revtbl{$long;}}\\pard{\\*\\pn\\pnlvlbody{\\pntxtb $long}}\\revised\\revauth0 a\\par}"))?
+    for level in made.parts.lists[0].levels { assert level.text.len() < 300 }
+    assert made.parts.body.xml.len() < 5000
+    let _ = try_text("{\\fonttbl{\\f0 $long;}}${repeated("{\\f0\\b x", 9000)}")
+}
+
+test "a document that is too long is not cut short" {
+    let text = std.bytes.of_str("{\\rtf1 ${repeated(r"{\b a}{\i b}", 150000)}")
+    // As short as in the tests of Rust, since the limit of the program takes long to reach.
+    let message = ""
+    let _ = read_within(text, Limits { body: 8388608 }) catch { doc_files.Error { message: found } => {
+        message = found
+        Converted { parts: doc_files.wml.Parts {}, notes: [] }
+    } }
+    assert message == doc_files.TOO_LONG
+    assert plain_text(text, doc_files.MAX_BODY).len() == 300000
+}

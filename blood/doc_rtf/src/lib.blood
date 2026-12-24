@@ -1,5 +1,30 @@
-/// `doc_rtf`: reads Rich Text Format, and makes Word documents of it.
+/// Reads Rich Text Format, and makes Word documents of it.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// A file is a run of control words, groups and text. [[Tokens]] splits it up, and [[Reader]] goes through it with the
+/// formatting that is in force. What isn't understood is left out. Files come from strangers and from the clipboard: every
+/// file can be read, in a time that grows with its size, and memory has a bound.
+///
+/// Different from the version in Rust on purpose:
+/// - All that begins in one group ends with it. Rust only ends the last, and loses the text around `{\footnote\footnote x}`.
+/// - The look of text follows styles and fonts that come after it. Rust keeps the one that it worked out before.
+/// - [[plain_text]] has the text at the very end of a file that was cut off, takes words such as `\ldblquote` once when they
+///   stand in for a character before them, and comes back out of groups that are too deep to keep.
+/// - Names of fonts are cut to 255 bytes, those of authors to 1,000, and the text around an older number to 200 characters.
+/// - A row only has as many cells as have contents, and after 10,000 rows with nothing in them the others are left out.
+/// - Two characters after `\'` have to be digits, so `+5` is none. More code pages are known, see `code_pages`.
+/// - The numbers for places in a group of shapes end at 2^30, and `\sl` and `\dn` with the lowest number do no harm.
 namespace doc_rtf
+
+/// A document, and what did not come along.
+pub struct Converted {
+    /// [[doc_files.wml.Parts.build]] makes the file of it.
+    pub parts: doc_files.wml.Parts,
+    /// Sentences for people, in a fixed order.
+    pub notes: Vec<str>,
+}
+
+/// Whether these are the bytes of an RTF file.
+pub fn is_rtf(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"{\\rtf") }
+
+/// Reads a file. It only fails if the document would be longer than a program can open.
+pub fn read(bytes: [u8]) -> Converted fails { doc_files.Error } { read_within(bytes, Limits {})? }

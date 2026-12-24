@@ -1,0 +1,404 @@
+/// The control words.
+namespace doc_rtf
+
+/// Whether a word begins a group with something that isn't text of the document.
+fn is_hidden(word: str) -> bool {
+    match word {
+        "rsidtbl" | "themedata" | "filetbl" | "nonshppict" | "nonesttables" | "xe" | "tc" | "tcn" | "rxe" | "txe" | "objdata" | "objclass"
+        | "shprslt" | "keycode" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep" | "aftnsepc" | "aftncn" | "NeXTGraphic" => true
+        // The same equation as a picture.
+        "mmathPict" => true
+        _ => false
+    }
+}
+
+/// The number of a code page, if it is one that there could be.
+fn page_number(number: i64) -> Option<u16> { if number >= 0 && number < 65536 { .Some(number.to_u16()) } else { .None } }
+
+fn Reader.take_word(mut r: Reader, word: str, value: Option<i64>) {
+    if r.state.dest == .Skip {
+        // The same text once more, in Unicode.
+        if word == "ud" { r.state.dest = .Text }
+        return
+    }
+    if is_hidden(word) {
+        r.state.dest = .Skip
+        return
+    }
+    if r.begins_group(word) { return }
+    // In the list of styles, this only marks the kinds that came later.
+    if r.is_optional && r.state.dest != .Styles {
+        // Whoever wrote this did not expect every reader to know it.
+        r.state.dest = .Skip
+        return
+    }
+    let number = value ?? 0
+    match r.state.dest {
+        .Text => r.text_word(word, value)
+        .Fonts => r.font_word(word, number)
+        .Colors => r.color_word(word, std.num.clamp(number, 0, 255).to_u8())
+        .Styles => r.style_word(word, value)
+        .Lists | .Level => {
+            if word == "listid" { r.tables.name_list(number) } else if !level_word(mut r.level, word, number) { let _ = r.format_word(word, value) }
+        }
+        .Uses => r.use_word(word, number)
+        .OldNumber => r.old_number.apply(word, value, r.tables)
+        .Picture => if !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].apply(word, value) }
+        .Shape => if !r.shapes.is_empty() { r.shapes[r.shapes.len() - 1].apply(word, value) }
+        .Form => r.form_word(word, value)
+        // The font says which code page the words are in.
+        .Words => if said(word) is .Some(text) { r.put(text) } else { let _ = r.format_word(word, value) }
+        _ => {}
+    }
+}
+
+fn Reader.font_word(mut r: Reader, word: str, number: i64) {
+    match word {
+        "f" => {
+            r.font = number
+            r.font_page = .None
+        }
+        "fcharset" => r.font_page = page_of(number)
+        "cpg" => r.font_page = page_number(number)
+        _ => {}
+    }
+}
+
+fn Reader.color_word(mut r: Reader, word: str, part: u8) {
+    match word {
+        "red" => r.red = .Some(part)
+        "green" => r.green = .Some(part)
+        "blue" => r.blue = .Some(part)
+        _ => {}
+    }
+}
+
+fn Reader.style_word(mut r: Reader, word: str, value: Option<i64>) {
+    let number = value ?? 0
+    match word {
+        "s" => r.style.number = number
+        "cs" => {
+            r.style.number = number
+            r.style.is_character = true
+            // A character style only says what it adds.
+            r.set_text(CharLook {})
+        }
+        "ts" | "tsrowd" | "ds" => r.style.is_other = true
+        "sbasedon" => r.style.base = if number == 222 { .None } else { value }
+        "snext" => r.style.next = value
+        _ => { let _ = r.format_word(word, value) }
+    }
+}
+
+fn Reader.use_word(mut r: Reader, word: str, number: i64) {
+    let count = r.list_use.changes.len()
+    match word {
+        "listid" => r.list_use.list = number
+        "ls" => r.list_use.number = number
+        "lfolevel" => if count < MAX_LEVELS { r.list_use.changes.push(doc_files.wml.LevelChange { level: count }) }
+        "levelstartat" => if count > 0 { r.list_use.changes[count - 1].start = .Some(number) }
+        _ => {}
+    }
+}
+
+fn Reader.form_word(mut r: Reader, word: str, value: Option<i64>) {
+    let top = r.top()
+    let count = r.stories[top].fields.len()
+    if count == 0 { return }
+    match word {
+        "ffres" => r.stories[top].fields[count - 1].chosen = value
+        "ffdefres" => r.stories[top].fields[count - 1].usual = value
+        _ => {}
+    }
+}
+
+/// Words about how text and paragraphs look. False if it isn't one.
+fn Reader.format_word(mut r: Reader, word: str, value: Option<i64>) -> bool {
+    match word {
+        "plain" => {
+            r.set_plain()
+            return true
+        }
+        "pard" => {
+            r.reset_para()
+            r.state.number = .None
+            r.border = .None
+            return true
+        }
+        _ => {}
+    }
+    if r.border_word(word, value ?? 0) { return true }
+    // Apple's programs end the background of text by going back to this color, which is white.
+    let number: Option<i64> = if r.writer == .Apple && word == "cb" && value == .Some(1) { .None } else { value }
+    // The looks that the group shares are copied before it is known whether the word changes them.
+    let (text, para) = (r.state.text, r.state.para)
+    let at = r.own_text()
+    if r.texts[at].look.apply(word, number, r.tables) {
+        r.texts[at].made_for = .None
+        return true
+    }
+    if at != text {
+        r.texts.truncate(at)
+        r.state.text = text
+    }
+    let place = r.own_para()
+    if r.paras[place].apply(word, number, r.tables) { return true }
+    if place != para {
+        r.paras.truncate(place)
+        r.state.para = para
+    }
+    false
+}
+
+fn para_border(word: str) -> Option<ParaBorder> {
+    .Some(match word {
+        "brdrt" => .One(.Top)
+        "brdrl" => .One(.Left)
+        "brdrb" => .One(.Bottom)
+        "brdrr" => .One(.Right)
+        "brdrbtw" => .One(.InsideH)
+        "box" => .Around
+        _ => return .None
+    })
+}
+
+fn Reader.border_word(mut r: Reader, word: str, number: i64) -> bool {
+    if !word.starts_with("b") { return false }
+    let named = para_border(word)
+    if named.is_some() {
+        r.border = named
+        r.pages.border = .None
+        for row in mut r.rows { row.border = .None }
+        return true
+    }
+    let .Some(open) = r.border else { return false }
+    let .Some(border) = BorderWord.of(word, number, r.tables) else { return false }
+    let at = r.own_para()
+    match open {
+        .One(side) => border.apply_to(mut r.paras[at].para.borders, side)
+        .Around => for side in [Side.Top, Side.Left, Side.Bottom, Side.Right] { border.apply_to(mut r.paras[at].para.borders, side) }
+    }
+    true
+}
+
+/// Words that say what a group holds. False if it isn't one.
+fn Reader.begins_group(mut r: Reader, word: str) -> bool {
+    match word {
+        "fonttbl" => {
+            r.state.dest = .Fonts
+            r.begin(.Font)
+            r.words.clear()
+        }
+        "colortbl" => r.state.dest = .Colors
+        "stylesheet" => r.state.dest = .Styles
+        "revtbl" => {
+            r.state.dest = .Authors
+            r.words.clear()
+        }
+        "info" | "picprop" => r.state.dest = .Groups
+        "title" | "author" | "subject" | "keywords" => {
+            if r.state.dest != .Groups { return false }
+            r.begin_words(match word {
+                "title" => .Title
+                "author" => .Creator
+                "subject" => .Subject
+                _ => .Keywords
+            })
+        }
+        "bkmkstart" => r.begin_words(.BeginBookmark)
+        "bkmkend" => r.begin_words(.EndBookmark)
+        "header" | "headerr" => r.begin_band(.Header, "default")
+        "headerl" => r.begin_band(.Header, "even")
+        "headerf" => r.begin_band(.Header, "first")
+        "footer" | "footerr" => r.begin_band(.Footer, "default")
+        "footerl" => r.begin_band(.Footer, "even")
+        "footerf" => r.begin_band(.Footer, "first")
+        "footnote" => {
+            let number = r.number.take()
+            if !r.begin_story(.Note) { return true }
+            let top = r.top()
+            r.stories[top].note = .Some(.Footnote)
+            r.stories[top].number = number
+        }
+        "nesttableprops" => {
+            r.begin(.NestedRow)
+            r.begin_row(std.num.max(r.para_look().tables_around(), 2))
+        }
+        "upr" => r.state.dest = .Skip
+        _ => return r.begins_list(word) || r.begins_field(word) || r.begins_comment(word) || r.begins_shape(word) || r.begins_equation(word)
+    }
+    true
+}
+
+fn Reader.begin_band(mut r: Reader, kind: doc_files.wml.BandKind, pages: str) {
+    if !r.begin_story(.Band) { return }
+    let top = r.top()
+    r.stories[top].band = kind
+    r.stories[top].pages = pages.clone()
+}
+
+fn Reader.begins_list(mut r: Reader, word: str) -> bool {
+    match word {
+        "listtable" => r.state.dest = .Lists
+        "list" => {
+            if r.state.dest != .Lists { return false }
+            r.tables.add_list()
+        }
+        "listname" | "listpicture" | "levelnumbers" => r.state.dest = .Skip
+        "listlevel" => {
+            r.state.dest = .Level
+            r.begin(.Level)
+            r.reset_para()
+            r.set_text(CharLook {})
+            r.level = doc_files.wml.ListLevel {}
+        }
+        "leveltext" => r.begin_words(.LevelText)
+        "listoverridetable" => r.state.dest = .Uses
+        "listoverride" => {
+            r.begin(.Use)
+            r.list_use = NewUse {}
+        }
+        "listtext" | "pntext" => r.begin_words(.Marker)
+        "pn" => {
+            r.state.dest = .OldNumber
+            r.begin(.OldNumber)
+            r.old_number = OldNumber {}
+        }
+        "pntxtb" | "pntxta" => {
+            if r.state.dest != .OldNumber { return false }
+            r.begin_words(if word == "pntxtb" { .Before } else { .After })
+        }
+        _ => return false
+    }
+    true
+}
+
+fn Reader.begins_field(mut r: Reader, word: str) -> bool {
+    match word {
+        "field" => {
+            // Of a field in the code of another, the result counts.
+            if r.state.dest == .Words { return true }
+            let top = r.top()
+            if r.stories[top].fields.len() < MAX_FIELDS && r.begin_once(.Field) { r.stories[top].fields.push(Field {}) }
+        }
+        "fldrslt" => if r.state.dest != .Words { r.begin_result() }
+        "fldinst" => r.begin_words(.Code)
+        "formfield" => r.state.dest = .Form
+        _ => return false
+    }
+    true
+}
+
+fn Reader.begins_comment(mut r: Reader, word: str) -> bool {
+    match word {
+        "atnid" => r.begin_words(.Initials)
+        "atnauthor" => r.begin_words(.Author)
+        "atndate" => r.begin_words(.CommentDate)
+        "atnref" => r.begin_words(.CommentPlace)
+        "atrfstart" => r.begin_words(.BeginComment)
+        "atrfend" => r.begin_words(.EndComment)
+        "annotation" => {
+            if !r.begin_story(.Comment) { return true }
+            let top = r.top()
+            r.stories[top].comment = r.parts.comments.len()
+            r.parts.comments.push(no_comment())
+        }
+        _ => return false
+    }
+    true
+}
+
+fn Reader.begins_shape(mut r: Reader, word: str) -> bool {
+    match word {
+        "pict" => {
+            r.state.dest = .Picture
+            if r.begin_once(.Picture) { r.pictures.push(NewPicture {}) }
+        }
+        "shp" | "do" | "shpgrp" => {
+            r.state.dest = .Shape
+            if r.begin_once(.Shape) { r.shapes.push(NewShape { is_group: word == "shpgrp" }) }
+        }
+        "sn" => r.begin_words(.PropertyName)
+        "sv" => {
+            r.begin_words(.PropertyValue)
+            if r.state.dest == .Words { r.state.dest = .ShapeValue }
+        }
+        "shptxt" | "dptxbxtext" => { let _ = r.begin_story(.BoxText) }
+        "object" => r.has_objects = true
+        "shppict" | "shpinst" | "sp" | "result" => {}
+        _ => return false
+    }
+    true
+}
+
+fn Reader.begins_equation(mut r: Reader, word: str) -> bool {
+    if !word.starts_with("m") { return false }
+    if word == "moMath" { r.has_equations = true } else if word.ends_with("Pr") {
+        // How the parts of an equation are put together.
+        r.state.dest = .Skip
+    } else if word != "moMathPara" { return false }
+    true
+}
+
+fn Reader.text_word(mut r: Reader, word: str, value: Option<i64>) {
+    if said(word) is .Some(text) { return r.put_text(text) }
+    let number = value ?? 0
+    match word {
+        "par" => r.end_para(r.para_look().tables_around(), .None)
+        "sect" => r.end_section()
+        "page" => r.write("\u{c}")
+        "column" => r.write("\u{b}")
+        "cell" => r.end_cell(1)
+        "row" => r.end_row(1)
+        "nestcell" => r.end_cell(std.num.max(r.para_look().tables_around(), 2))
+        "nestrow" => r.end_row(std.num.max(r.para_look().tables_around(), 2))
+        "uc" => r.state.spare = std.num.clamp(number, 0, MAX_SPARE).to_i32()
+        "ansicpg" => r.page = page_number(number) ?? r.page
+        "mac" => r.page = 10000
+        "pc" => r.page = 437
+        "pca" => r.page = 850
+        "cocoartf" => r.writer = .Apple
+        "deff" => r.usual_font = number
+        "chftn" => r.note_number()
+        "ftnalt" => {
+            let top = r.top()
+            r.stories[top].note = .Some(.Endnote)
+        }
+        "chpgn" => r.short_field(" PAGE ", "1")
+        "sectnum" => r.short_field(" SECTION ", "1")
+        "chdate" => r.short_field(" DATE ", "")
+        "chtime" => r.short_field(" TIME ", "")
+        "facingp" => r.parts.is_even_and_odd = true
+        "margmirror" => r.parts.has_mirrored_margins = true
+        "deftab" => r.parts.tab_width = .Some(number)
+        "revisions" => r.parts.is_tracking = true
+        _ => r.layout_word(word, value)
+    }
+}
+
+/// Words about tables, pages, paragraphs and text.
+fn Reader.layout_word(mut r: Reader, word: str, value: Option<i64>) {
+    if word == "trowd" && r.writer == .Apple { r.begin_row(r.para_look().tables_around()) }
+    if word.len() > 5 && word.contains("brdr") {
+        let is_of_page = word.starts_with("pgbrdr")
+        if is_of_page || word.contains("lbrdr") || word.contains("trbrdr") { r.border = .None }
+        if is_of_page { r.rows[r.row].border = .None }
+    }
+    if r.rows[r.row].apply(word, value, r.tables) || r.pages.apply(word, value, r.tables) || r.format_word(word, value) { return }
+    let footnotes = note_format(word, "ftn")
+    if footnotes.is_some() { r.parts.footnote_format = footnotes }
+    let endnotes = note_format(word, "aftn")
+    if endnotes.is_some() { r.parts.endnote_format = endnotes }
+}
+
+/// The automatic number of a note: in its own text, or in front of it.
+fn Reader.note_number(mut r: Reader) {
+    let at = r.made_look()
+    let top = r.top()
+    let .Some(kind) = r.stories[top].note else {
+        r.number = .Some(r.texts[at].made.clone())
+        return
+    }
+    r.stories[top].has_number = true
+    r.stories[top].story.note_mark(kind, r.texts[at].made)
+}

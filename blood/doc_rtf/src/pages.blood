@@ -1,0 +1,192 @@
+/// The setup of pages, of the whole document and of each section.
+namespace doc_rtf
+
+/// The setup that is read, and what each section starts with.
+struct Pages {
+    usual: doc_files.wml.Section = doc_files.wml.Section {},
+    page: doc_files.wml.Section = doc_files.wml.Section {},
+    /// The border of the page that the next words are about.
+    border: Option<Side> = .None,
+    /// The column whose width comes next, from 0.
+    column: u64 = 0,
+    /// The distance between lines. It only counts if the section asks for it.
+    pitch: i64 = 0,
+}
+
+/// The number format of pages, by its word.
+fn page_format(word: str) -> Option<str> {
+    .Some(match word {
+        "pgndec" => "decimal"
+        "pgnucrm" => "upperRoman"
+        "pgnlcrm" => "lowerRoman"
+        "pgnucltr" => "upperLetter"
+        "pgnlcltr" => "lowerLetter"
+        _ => return .None
+    })
+}
+
+/// The number format of notes, by its word without `start`.
+fn note_format(word: str, start: str) -> Option<str> {
+    if !word.starts_with(start) { return .None }
+    .Some(match word[start.len()..word.len()] {
+        "nar" => "decimal"
+        "nalc" => "lowerLetter"
+        "nauc" => "upperLetter"
+        "nrlc" => "lowerRoman"
+        "nruc" => "upperRoman"
+        "nchi" => "chicago"
+        _ => return .None
+    })
+}
+
+/// The setup of the section. The next one starts with the same, but with its own headers.
+fn Pages.end_section(mut p: Pages) -> str {
+    let xml = p.page.xml()
+    p.page.bands.clear()
+    xml
+}
+
+/// Applies a word for the whole document. False if it is about something else.
+fn document_word(mut page: doc_files.wml.Section, word: str, number: i64) -> bool {
+    match word {
+        "paperw" => page.width = number
+        "paperh" => page.height = number
+        "margt" => page.margins.top = number
+        "margl" => page.margins.left = number
+        "margb" => page.margins.bottom = number
+        "margr" => page.margins.right = number
+        "gutter" => page.gutter = number
+        "landscape" => page.is_landscape = true
+        _ => return false
+    }
+    true
+}
+
+fn Pages.border_word(mut p: Pages, word: str, number: i64, tables: Tables) -> bool {
+    let side: Option<Side> = match word {
+        "pgbrdrt" => .Some(.Top)
+        "pgbrdrl" => .Some(.Left)
+        "pgbrdrb" => .Some(.Bottom)
+        "pgbrdrr" => .Some(.Right)
+        _ => .None
+    }
+    if side.is_some() {
+        p.border = side
+        return true
+    }
+    let .Some(open) = p.border else { return false }
+    let .Some(border) = BorderWord.of(word, number, tables) else { return false }
+    border.apply_to(mut p.page.borders, open)
+    true
+}
+
+fn Pages.set_column(mut p: Pages, word: str, number: i64) {
+    let count = p.page.columns
+    if p.column >= count { return }
+    let missing = count - p.page.uneven.len()
+    p.page.uneven.reserve(missing)
+    for _ in 0..missing { p.page.uneven.push(doc_files.wml.Column { width: 0, space: 0 }) }
+    if word == "colw" { p.page.uneven[p.column].width = number } else { p.page.uneven[p.column].space = number }
+}
+
+fn Pages.column_word(mut p: Pages, word: str, number: i64) -> bool {
+    match word {
+        "cols" => {
+            p.page.columns = std.num.clamp(number, 1, 45).to_u64()
+            p.page.uneven.clear()
+        }
+        "colsx" => p.page.column_gap = number
+        "linebetcol" => p.page.has_column_line = true
+        "colno" => p.column = std.num.max(number - 1, 0).to_u64()
+        "colw" | "colsr" => p.set_column(word, number)
+        _ => return false
+    }
+    true
+}
+
+/// Words about the numbers of lines. Word writes some of them also for pages without any.
+fn Pages.line_word(mut p: Pages, word: str, number: i64) -> bool {
+    let short = std.num.clamp(number, 0, 32767)
+    if word == "linemod" {
+        p.page.line_numbers = if short > 0 { .Some(doc_files.wml.LineNumbers { every: short, start: 1, distance: 0, restart: "newPage" }) } else { .None }
+        return true
+    }
+    match word {
+        "linex" | "linestarts" | "linerestart" | "lineppage" | "linecont" => {}
+        _ => return false
+    }
+    let .Some(lines) = p.page.line_numbers.take() else { return true }
+    match word {
+        "linex" => lines.distance = number
+        "linestarts" => lines.start = short
+        "linerestart" => lines.restart = "newSection"
+        "lineppage" => lines.restart = "newPage"
+        _ => lines.restart = "continuous"
+    }
+    p.page.line_numbers = .Some(lines)
+    true
+}
+
+fn Pages.start_section(mut p: Pages) {
+    let bands = std.mem.take(mut p.page.bands)
+    p.page = p.usual.clone()
+    p.page.bands = bands
+    p.border = .None
+    p.column = 0
+}
+
+/// Applies a control word. False if it says nothing about pages.
+fn Pages.apply(mut p: Pages, word: str, value: Option<i64>, tables: Tables) -> bool {
+    let number = value ?? 0
+    if document_word(mut p.usual, word, number) {
+        let _ = document_word(mut p.page, word, number)
+        return true
+    }
+    if p.column_word(word, number) || p.border_word(word, number, tables) || p.line_word(word, number) { return true }
+    match word {
+        "sectd" => p.start_section()
+        "sbknone" => p.page.start = "continuous"
+        "sbkcol" => p.page.start = "nextColumn"
+        "sbkpage" => p.page.start = "nextPage"
+        "sbkeven" => p.page.start = "evenPage"
+        "sbkodd" => p.page.start = "oddPage"
+        "pgwsxn" => p.page.width = number
+        "pghsxn" => p.page.height = number
+        "margtsxn" => p.page.margins.top = number
+        "marglsxn" => p.page.margins.left = number
+        "margbsxn" => p.page.margins.bottom = number
+        "margrsxn" => p.page.margins.right = number
+        "guttersxn" => p.page.gutter = number
+        "lndscpsxn" => p.page.is_landscape = true
+        "headery" => p.page.header = number
+        "footery" => p.page.footer = number
+        "titlepg" => p.page.has_title_page = true
+        "rtlsect" => p.page.is_rtl = true
+        "vertalc" => p.page.vertical = .Some("center")
+        "vertalj" => p.page.vertical = .Some("both")
+        "vertalb" => p.page.vertical = .Some("bottom")
+        "pgnstarts" => p.page.page_start = if number >= 0 { .Some(number.to_u64()) } else { .None }
+        "pgnrestart" => p.page.page_start = .Some(p.page.page_start ?? 1)
+        "pgncont" => p.page.page_start = .None
+        "sectlinegrid" => p.pitch = number
+        "sectspecifyl" | "sectspecifycl" => p.page.grid = if p.pitch > 0 { .Some(doc_files.wml.Grid { kind: "lines", pitch: p.pitch }) } else { .None }
+        _ => return p.format_word(word)
+    }
+    true
+}
+
+fn Pages.format_word(mut p: Pages, word: str) -> bool {
+    let page = page_format(word)
+    let footnote = note_format(word, "sftn")
+    let endnote = note_format(word, "saftn")
+    if page.is_some() { p.page.page_format = page } else if footnote.is_some() { p.page.footnote_format = footnote } else if endnote.is_some() {
+        p.page.endnote_format = endnote
+    } else { return false }
+    true
+}
+
+/// Keeps a header or footer for this section. The last one for the same pages counts.
+fn Pages.add_band(mut p: Pages, kind: doc_files.wml.BandKind, pages: str, band: u64) {
+    p.page.bands.retain({ b => b.kind != kind || b.pages != pages })
+    p.page.bands.push(doc_files.wml.BandUse { kind, pages: pages.clone(), band })
+}

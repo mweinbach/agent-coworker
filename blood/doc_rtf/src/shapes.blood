@@ -1,0 +1,324 @@
+/// Pictures, shapes and text boxes.
+namespace doc_rtf
+
+const EMU_PER_TWIP: i64 = 635
+const EMU_PER_PIXEL: i64 = 9525
+/// One picture: 64 MB. All of them together have a limit in [[doc_files.wml.Media]].
+const MAX_PICTURE: u64 = 67108864
+const MAX_PROPERTIES: u64 = 500
+/// The largest number in the scale of a group.
+const MAX_SCALE: i64 = 1073741824
+
+/// One direction of a picture: its width or its height, with what is cut off at both ends.
+@derive(Copy)
+struct PictureSide { size: i64 = 0, goal: i64 = 0, scale: i64 = 100, cut_start: i64 = 0, cut_end: i64 = 0 }
+
+/// A picture while its group is read.
+struct NewPicture {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The first of two digits.
+    half: Option<u8> = .None,
+    is_metafile: bool = false,
+    is_bitmap: bool = false,
+    across: PictureSide = PictureSide {},
+    down: PictureSide = PictureSide {},
+    alt: str = "",
+}
+
+fn NewPicture.apply(mut p: NewPicture, word: str, value: Option<i64>) {
+    let number = value ?? 0
+    match word {
+        "wmetafile" => p.is_metafile = true
+        "dibitmap" => p.is_bitmap = true
+        "picw" => p.across.size = number
+        "pich" => p.down.size = number
+        "picwgoal" => p.across.goal = number
+        "pichgoal" => p.down.goal = number
+        "picscalex" => p.across.scale = number
+        "picscaley" => p.down.scale = number
+        "piccropl" => p.across.cut_start = number
+        "piccropt" => p.down.cut_start = number
+        "piccropr" => p.across.cut_end = number
+        "piccropb" => p.down.cut_end = number
+        _ => {}
+    }
+}
+
+fn NewPicture.push(mut p: NewPicture, bytes: [u8]) { if p.bytes.len() + bytes.len <= MAX_PICTURE { p.bytes.push_bytes(bytes) } }
+
+/// Takes digits, of which two make a byte. Everything else between them doesn't count.
+fn NewPicture.push_digits(mut p: NewPicture, text: [u8]) {
+    let half = p.half
+    for b in text {
+        let .Some(value) = hex_digit(b) else { continue }
+        let .Some(first) = half else {
+            half = .Some(value)
+            continue
+        }
+        if p.bytes.len() < MAX_PICTURE { p.bytes.push_byte(first << 4 | value) }
+        half = .None
+    }
+    p.half = half
+}
+
+/// The size of a picture in one direction as it shows, and which share is cut off at both ends, in 100,000ths.
+@derive(Copy)
+struct ShownSide { size: i64, cut_start: i64, cut_end: i64 }
+
+/// `own` is the size that the picture itself says, or 0.
+fn PictureSide.shown(s: PictureSide, own: i64) -> ShownSide {
+    let goal = std.num.max(s.goal, 0) * EMU_PER_TWIP
+    let whole = if goal > 0 { goal } else if own > 0 { own } else { 914400 }
+    let (start, end) = (s.cut_start * EMU_PER_TWIP, s.cut_end * EMU_PER_TWIP)
+    let left = std.num.max(whole - start - end, 1)
+    // A cut that leaves nothing is a mistake in the file.
+    ShownSide {
+        size: left * std.num.clamp(s.scale, 1, 10000) / 100,
+        cut_start: std.num.clamp(start * 100000 / whole, -100000, 99000),
+        cut_end: std.num.clamp(end * 100000 / whole, -100000, 99000),
+    }
+}
+
+/// The picture as it stands in the text. None if it is of a kind that can't be shown.
+fn NewPicture.finish(move p: NewPicture, mut media: doc_files.wml.Media) -> Option<doc_files.wml.Drawing> {
+    let bytes = std.bytes.Bytes.into_vec(std.mem.replace(mut p.bytes, std.bytes.Bytes.new()))
+    if p.is_bitmap {
+        bytes = doc_files.wml.bitmap_file(bytes)?
+    } else if p.is_metafile && !std.bytes.starts_with(bytes, b"\xd7\xcd\xc6\x9a") {
+        // The size is in hundredths of a millimeter.
+        bytes = doc_files.wml.placeable(bytes, [0, 0, p.across.size, p.down.size], 2540)
+    }
+    if bytes.len() < 30 { return .None }
+    let pixels = office_files.image_size(bytes) ?? office_files.PixelSize { width: 0, height: 0 }
+    let index = media.add(move bytes)?
+    let across = p.across.shown(pixels.width.to_i64() * EMU_PER_PIXEL)
+    let down = p.down.shown(pixels.height.to_i64() * EMU_PER_PIXEL)
+    let is_cut = across.cut_start + across.cut_end < 99000 && down.cut_start + down.cut_end < 99000
+    let crop = doc_files.wml.Sides { top: down.cut_start, left: across.cut_start, bottom: down.cut_end, right: across.cut_end }
+    let content = doc_files.wml.Picture { media: index, crop: if is_cut { crop } else { doc_files.wml.Sides {} } }
+    .Some(doc_files.wml.Drawing { width: across.size, height: down.size, content: .Picture(content), alt: std.mem.take(mut p.alt) })
+}
+
+/// Where something starts and ends, in twips.
+@derive(Copy, Eq)
+struct Area { left: i64 = 0, top: i64 = 0, right: i64 = 0, bottom: i64 = 0 }
+
+@derive(Copy, Eq)
+struct OldSize { width: i64 = 0, height: i64 = 0 }
+
+/// A shape while its group is read.
+struct NewShape {
+    area: Area = Area {},
+    /// What its place across and down counts from.
+    from_across: Option<str> = .None,
+    from_down: Option<str> = .None,
+    wrap: i64 = 0,
+    side: i64 = 0,
+    is_behind: bool = false,
+    order: i64 = 0,
+    is_locked: bool = false,
+    properties: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    text: Option<doc_files.wml.Finished> = .None,
+    picture: Option<doc_files.wml.Drawing> = .None,
+    /// Older drawings give a size and not where they end.
+    size: Option<OldSize> = .None,
+    old_kind: Option<i64> = .None,
+    /// Several shapes as one. Those in it are shown, each on its own.
+    is_group: bool = false,
+}
+
+/// Where `own` is on the page, if `from` to `to` in the scale of its group is `start` to `end` there.
+fn placed(own: i64, scale: (i64, i64), page: (i64, i64)) -> i64 {
+    // With numbers up to these, nothing below is more than 64 bits hold.
+    let (from, to) = (std.num.clamp(scale.0, -MAX_SCALE, MAX_SCALE), std.num.clamp(scale.1, -MAX_SCALE, MAX_SCALE))
+    let along = std.num.clamp(own, -MAX_SCALE, MAX_SCALE) - from
+    std.num.clamp(page.0 + along * (page.1 - page.0) / std.num.max(to - from, 1), MIN_NUMBER, MAX_NUMBER)
+}
+
+/// Finds where the shape is, if `outer` is the group that it is in. A group has a scale of its own for what is in it.
+fn NewShape.place_in(mut s: NewShape, outer: NewShape) {
+    if !outer.is_group { return }
+    let (left, right) = (outer.number("groupLeft"), outer.number("groupRight"))
+    if left is .Some(from) && right is .Some(to) {
+        let page = (outer.area.left, outer.area.right)
+        if s.number("relLeft") is .Some(own) { s.area.left = placed(own, (from, to), page) }
+        if s.number("relRight") is .Some(own) { s.area.right = placed(own, (from, to), page) }
+    }
+    let (top, bottom) = (outer.number("groupTop"), outer.number("groupBottom"))
+    if top is .Some(from) && bottom is .Some(to) {
+        let page = (outer.area.top, outer.area.bottom)
+        if s.number("relTop") is .Some(own) { s.area.top = placed(own, (from, to), page) }
+        if s.number("relBottom") is .Some(own) { s.area.bottom = placed(own, (from, to), page) }
+    }
+    s.from_across = outer.from_across.clone()
+    s.from_down = outer.from_down.clone()
+    s.wrap = outer.wrap
+    s.side = outer.side
+    s.is_behind = outer.is_behind
+    s.order = std.num.max(s.order, outer.order)
+}
+
+fn NewShape.apply(mut s: NewShape, word: str, value: Option<i64>) {
+    let number = value ?? 0
+    match word {
+        "shpleft" | "dpx" => s.area.left = number
+        "shptop" | "dpy" => s.area.top = number
+        "shpright" => s.area.right = number
+        "shpbottom" => s.area.bottom = number
+        "dpxsize" => s.size = .Some(OldSize { width: number, ..s.size ?? OldSize {} })
+        "dpysize" => s.size = .Some(OldSize { height: number, ..s.size ?? OldSize {} })
+        "shpbxpage" | "dobxpage" => s.from_across = .Some("page")
+        "shpbxmargin" | "dobxmargin" => s.from_across = .Some("margin")
+        "shpbxcolumn" | "dobxcolumn" => s.from_across = .Some("column")
+        "shpbypage" | "dobypage" => s.from_down = .Some("page")
+        "shpbymargin" | "dobymargin" => s.from_down = .Some("margin")
+        "shpbypara" | "dobypara" => s.from_down = .Some("paragraph")
+        "shpwr" => s.wrap = number
+        "shpwrk" => s.side = number
+        "shpfblwtxt" => s.is_behind = number != 0
+        "shpz" | "dodhgt" => s.order = number
+        "shplockanchor" | "dolockanchor" => s.is_locked = true
+        "dprect" | "dptxbx" => s.old_kind = .Some(1)
+        "dpellipse" => s.old_kind = .Some(3)
+        "dpline" => s.old_kind = .Some(20)
+        _ => {}
+    }
+}
+
+fn NewShape.set(mut s: NewShape, name: str, move value: str) {
+    if s.properties.len() < MAX_PROPERTIES { let _ = s.properties.insert(name.clone(), move value) }
+}
+
+/// A property that is a number. None also for one that doesn't fit.
+fn NewShape.number(s: NewShape, name: str) -> Option<i64> {
+    let .Some(text) = s.properties.get_view(name) else { return .None }
+    whole_number(trimmed(text))
+}
+
+fn NewShape.is_on(s: NewShape, name: str, usual: bool) -> bool { if s.number(name) is .Some(v) { v != 0 } else { usual } }
+
+fn NewShape.color(s: NewShape, name: str, usual: drawing.Color) -> drawing.Color {
+    let value = s.number(name) ?? -1
+    // Numbers past the colors stand for ones of the system.
+    if value < 0 || value > 0xffffff { return usual }
+    let code = value.to_u64()
+    drawing.Color.rgb((code & 255).to_u8(), ((code >> 8) & 255).to_u8(), (code >> 16).to_u8())
+}
+
+fn dash_name(code: i64) -> Option<str> {
+    .Some(match code {
+        1 => "sysDash"
+        2 => "sysDot"
+        3 => "sysDashDot"
+        4 => "sysDashDotDot"
+        5 => "dot"
+        6 => "dash"
+        7 => "lgDash"
+        8 => "dashDot"
+        9 => "lgDashDot"
+        10 => "lgDashDotDot"
+        _ => return .None
+    })
+}
+
+/// The number of the kind of shape, as in the other old formats.
+fn NewShape.kind(s: NewShape) -> u64 {
+    let own = s.number("shapeType") ?? -1
+    if own >= 0 && own < 65536 { return own.to_u64() }
+    (s.old_kind ?? 1).to_u64()
+}
+
+fn NewShape.look(s: NewShape, move text: Option<str>) -> doc_files.wml.Shape {
+    let kind = s.kind()
+    let is_line = kind == 20 || (kind >= 32 && kind <= 40)
+    let width = std.num.clamp(s.number("lineWidth") ?? 9525, 0, 1000000)
+    let line = doc_files.wml.Outline { color: s.color("lineColor", drawing.Color.rgb(0, 0, 0)), width }
+    doc_files.wml.Shape {
+        preset: doc_files.wml.preset(kind),
+        fill: if s.is_on("fFilled", !is_line) { .Some(s.color("fillColor", drawing.Color.rgb(255, 255, 255))) } else { .None },
+        line: if s.is_on("fLine", true) { .Some(line) } else { .None },
+        dash: dash_name(s.number("lineDashing") ?? 0),
+        text,
+        insets: doc_files.wml.Sides {
+            top: s.number("dyTextTop") ?? 45720,
+            left: s.number("dxTextLeft") ?? 91440,
+            bottom: s.number("dyTextBottom") ?? 45720,
+            right: s.number("dxTextRight") ?? 91440,
+        },
+        align: match s.number("anchorText") ?? 0 {
+            1 | 4 => "ctr"
+            2 | 5 => "b"
+            _ => "t"
+        },
+    }
+}
+
+/// What a property says that a place counts from.
+fn NewShape.from(s: NewShape, name: str, names: [str; 4], said: Option<str>) -> str {
+    let code = s.number(name) ?? -1
+    if code >= 0 && code < 4 { names[code.to_u64()].clone() } else { said.clone() ?? names[2].clone() }
+}
+
+/// The code of an alignment. 0 is for none.
+fn NewShape.code(s: NewShape, name: str) -> u64 { std.num.clamp(s.number(name) ?? 0, 0, MAX_NUMBER).to_u64() }
+
+fn position_of(align: Option<str>, twips: i64) -> doc_files.wml.Position { if align is .Some(name) { .Align(name.clone()) } else { .Offset(twips * EMU_PER_TWIP) } }
+
+fn NewShape.anchor(s: NewShape, area: Area) -> doc_files.wml.Anchor {
+    doc_files.wml.Anchor {
+        horizontal: doc_files.wml.Place {
+            from: s.from("posrelh", ["margin", "page", "column", "character"], s.from_across),
+            position: position_of(doc_files.wml.across(s.code("posh")), area.left),
+        },
+        vertical: doc_files.wml.Place {
+            from: s.from("posrelv", ["margin", "page", "paragraph", "line"], s.from_down),
+            position: position_of(doc_files.wml.down(s.code("posv")), area.top),
+        },
+        wrap: match s.wrap {
+            1 => "TopAndBottom"
+            2 => "Square"
+            4 => "Tight"
+            5 => "Through"
+            _ => "None"
+        },
+        side: match s.side {
+            1 => "left"
+            2 => "right"
+            3 => "largest"
+            _ => "bothSides"
+        },
+        is_behind: s.is_behind || s.is_on("fBehindDocument", false),
+        distance: doc_files.wml.Sides {
+            top: s.number("dyWrapDistTop") ?? 0,
+            left: s.number("dxWrapDistLeft") ?? 114300,
+            bottom: s.number("dyWrapDistBottom") ?? 0,
+            right: s.number("dxWrapDistRight") ?? 114300,
+        },
+        order: std.num.max(s.order, 0).to_u64(),
+        is_locked: s.is_locked,
+    }
+}
+
+/// The finished shape. `text` is that of its box.
+fn NewShape.finish(mut s: NewShape, move text: Option<str>) -> Option<doc_files.wml.Drawing> {
+    if s.is_group || s.is_on("fHidden", false) { return .None }
+    let area = s.area
+    if s.size is .Some(size) {
+        area.right = std.num.clamp(area.left + size.width, MIN_NUMBER, MAX_NUMBER)
+        area.bottom = std.num.clamp(area.top + size.height, MIN_NUMBER, MAX_NUMBER)
+    }
+    let picture = s.picture.take()
+    // A frame for a picture that can't be shown.
+    if picture.is_none() && s.number("shapeType") == .Some(75) { return .None }
+    let out = picture ?? doc_files.wml.Drawing { width: 1, height: 1, content: .Shape(s.look(move text)) }
+    out.width = std.num.max((area.right - area.left) * EMU_PER_TWIP, 1)
+    out.height = std.num.max((area.bottom - area.top) * EMU_PER_TWIP, 1)
+    // In 65,536ths of a degree.
+    let turn = std.num.clamp(s.number("rotation") ?? 0, -23592960, 23592960)
+    out.rotation = turn * 60000 / 65536
+    out.is_flipped_h = s.is_on("fFlipH", false)
+    out.is_flipped_v = s.is_on("fFlipV", false)
+    if s.properties.get_cloned("wzDescription") is .Some(alt) { out.alt = alt }
+    out.anchor = .Some(s.anchor(area))
+    .Some(out)
+}

@@ -1,0 +1,473 @@
+/// The formatting of text and paragraphs.
+///
+/// The format says at each place all that is other than its own defaults, also what a style says already.
+namespace doc_rtf
+
+const MAX_TABS: u64 = 64
+
+/// Shading, put together from the words for its colors.
+@derive(Copy)
+struct Shading {
+    /// Hundredths of a percent.
+    share: i64 = 0,
+    front: doc_files.wml.Paint = doc_files.wml.Paint.Auto,
+    back: doc_files.wml.Paint = doc_files.wml.Paint.Auto,
+}
+
+struct Pattern { share: i64, name: str }
+
+const PATTERNS: [Pattern; 24] = [
+    Pattern { share: 500, name: "pct5" }, Pattern { share: 1000, name: "pct10" }, Pattern { share: 1250, name: "pct12" },
+    Pattern { share: 1500, name: "pct15" }, Pattern { share: 2000, name: "pct20" }, Pattern { share: 2500, name: "pct25" },
+    Pattern { share: 3000, name: "pct30" }, Pattern { share: 3500, name: "pct35" }, Pattern { share: 3750, name: "pct37" },
+    Pattern { share: 4000, name: "pct40" }, Pattern { share: 4500, name: "pct45" }, Pattern { share: 5000, name: "pct50" },
+    Pattern { share: 5500, name: "pct55" }, Pattern { share: 6000, name: "pct60" }, Pattern { share: 6250, name: "pct62" },
+    Pattern { share: 6500, name: "pct65" }, Pattern { share: 7000, name: "pct70" }, Pattern { share: 7500, name: "pct75" },
+    Pattern { share: 8000, name: "pct80" }, Pattern { share: 8500, name: "pct85" }, Pattern { share: 8750, name: "pct87" },
+    Pattern { share: 9000, name: "pct90" }, Pattern { share: 9500, name: "pct95" }, Pattern { share: 10000, name: "solid" },
+]
+
+/// The closest pattern that there is.
+fn pattern_name(share: i64) -> str {
+    if share < 250 { return "clear" }
+    let near: u64 = 0
+    for i in 1..PATTERNS.len() { if (PATTERNS[i].share - share).abs() < (PATTERNS[near].share - share).abs() { near = i } }
+    PATTERNS[near].name.clone()
+}
+
+fn Shading.shade(s: Shading) -> Option<doc_files.wml.Shade> {
+    let pattern = pattern_name(s.share)
+    if pattern == "clear" && s.back == .Auto { return .None }
+    .Some(doc_files.wml.Shade { pattern, front: s.front, back: s.back })
+}
+
+/// The kind of line that a word such as `brdrdot` is for.
+fn border_style(word: str) -> Option<str> {
+    .Some(match word {
+        "brdrs" | "brdrsh" | "brdrhair" => "single"
+        "brdrth" => "thick"
+        "brdrdb" => "double"
+        "brdrdot" => "dotted"
+        "brdrdash" => "dashed"
+        "brdrdashsm" => "dashSmallGap"
+        "brdrdashd" => "dotDash"
+        "brdrdashdd" => "dotDotDash"
+        "brdrtriple" => "triple"
+        "brdrtnthsg" => "thickThinSmallGap"
+        "brdrthtnsg" => "thinThickSmallGap"
+        "brdrtnthtnsg" => "thinThickThinSmallGap"
+        "brdrtnthmg" => "thickThinMediumGap"
+        "brdrthtnmg" => "thinThickMediumGap"
+        "brdrtnthtnmg" => "thinThickThinMediumGap"
+        "brdrtnthlg" => "thickThinLargeGap"
+        "brdrthtnlg" => "thinThickLargeGap"
+        "brdrtnthtnlg" => "thinThickThinLargeGap"
+        "brdrwavy" => "wave"
+        "brdrwavydb" => "doubleWave"
+        "brdrdashdotstr" => "dashDotStroked"
+        "brdremboss" => "threeDEmboss"
+        "brdrengrave" => "threeDEngrave"
+        "brdroutset" => "outset"
+        "brdrinset" => "inset"
+        "brdrnone" | "brdrnil" | "brdrtbl" => "nil"
+        _ => return .None
+    })
+}
+
+/// What a word says about a border.
+struct BorderWord { word: str, style: Option<str>, number: i64, color: doc_files.wml.Paint }
+
+/// None for a word that is about something else.
+fn BorderWord.of(word: str, number: i64, tables: Tables) -> Option<BorderWord> {
+    // Every word comes by here.
+    if !word.starts_with("br") { return .None }
+    let style = border_style(word)
+    if style.is_none() && word != "brdrw" && word != "brsp" && word != "brdrcf" { return .None }
+    .Some(BorderWord { word: word.clone(), style, number, color: tables.color(number) })
+}
+
+fn BorderWord.apply(b: BorderWord, mut edge: Option<doc_files.wml.Border>) {
+    let border = edge.take() ?? doc_files.wml.Border { style: "single", size: 4 }
+    match b.word {
+        "brdrw" => border.size = (std.num.clamp(b.number, 0, 240) * 2 / 5).to_u8()
+        "brsp" => border.space = (std.num.clamp(b.number, 0, 620) / 20).to_u8()
+        "brdrcf" => border.color = b.color
+        _ => {
+            border.style = b.style.clone() ?? "single"
+            if b.word == "brdrsh" { border.has_shadow = true }
+        }
+    }
+    edge = .Some(border)
+}
+
+/// A side of something that has borders.
+@derive(Copy, Eq)
+enum Side { Top, Left, Bottom, Right, InsideH, InsideV }
+
+fn BorderWord.apply_to(b: BorderWord, mut edges: doc_files.wml.Edges, side: Side) {
+    match side {
+        .Top => b.apply(mut edges.top)
+        .Left => b.apply(mut edges.left)
+        .Bottom => b.apply(mut edges.bottom)
+        .Right => b.apply(mut edges.right)
+        .InsideH => b.apply(mut edges.inside_h)
+        .InsideV => b.apply(mut edges.inside_v)
+    }
+}
+
+fn underline_name(word: str) -> Option<str> {
+    .Some(match word {
+        "ul" => "single"
+        "ulw" => "words"
+        "uld" => "dotted"
+        "uldash" => "dash"
+        "uldashd" => "dotDash"
+        "uldashdd" => "dotDotDash"
+        "uldb" => "double"
+        "ulth" => "thick"
+        "ulwave" => "wave"
+        "ulldash" => "dashLong"
+        "ulthd" => "dottedHeavy"
+        "ulthdash" => "dashedHeavy"
+        "ulthdashd" => "dashDotHeavy"
+        "ulthdashdd" => "dashDotDotHeavy"
+        "ulthldash" => "dashLongHeavy"
+        "ulhwave" => "wavyHeavy"
+        "ululdbwave" => "wavyDouble"
+        _ => return .None
+    })
+}
+
+/// Which characters the next font and the words after it are for.
+@derive(Copy, Eq)
+enum Script {
+    Main
+    Low
+    High
+    EastAsian
+    /// Text that runs from right to left.
+    Complex
+}
+
+/// Who changed something, by the number of the author, and when.
+@derive(Copy, Eq)
+struct Revision { author: i64 = 0, time: i64 = 0 }
+
+/// The formatting of text, as the control words so far make it.
+struct CharLook {
+    chars: doc_files.wml.Chars = doc_files.wml.Chars {},
+    /// The number of the main font.
+    font: i64 = 0,
+    /// The number of a character style.
+    style: Option<i64> = .None,
+    script: Script = Script.Main,
+    shading: Shading = Shading {},
+    inserted: Option<Revision> = .None,
+    deleted: Option<Revision> = .None,
+}
+
+/// The highlight pen with this color, if there is one.
+fn pen_of(color: doc_files.wml.Paint) -> Option<str> {
+    let .Color(c) = color else { return .None }
+    let code = (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+    .Some(doc_files.wml.highlight_name(match code {
+        0x000000 => 1
+        0x0000ff => 2
+        0x00ffff => 3
+        0x00ff00 => 4
+        0xff00ff => 5
+        0xff0000 => 6
+        0xffff00 => 7
+        0xffffff => 8
+        0x000080 => 9
+        0x008080 => 10
+        0x008000 => 11
+        0x800080 => 12
+        0x800000 => 13
+        0x808000 => 14
+        0x808080 => 15
+        0xc0c0c0 => 16
+        _ => return .None
+    }))
+}
+
+fn inside(number: i64, low: i64, high: i64) -> Option<i64> { if number >= low && number <= high { .Some(number) } else { .None } }
+
+/// The size of a number, within 32 bits.
+fn size_of(number: i64) -> i64 { std.num.min(number.abs(), MAX_NUMBER) }
+
+fn nonzero(number: i64) -> Option<i64> { if number != 0 { .Some(number) } else { .None } }
+
+fn CharLook.set_font(mut c: CharLook, number: i64, tables: Tables) {
+    c.font = number
+    let font = tables.font_name(number)
+    if font.is_none() { return }
+    c.chars.fonts.latin = font.clone()
+    c.chars.fonts.other = font.clone()
+    if c.script == .EastAsian || tables.is_east_asian(number) { c.chars.fonts.east_asia = font.clone() }
+    if c.chars.rtl == .Some(true) { c.chars.fonts.complex = font }
+}
+
+/// The font for the characters of one script.
+fn CharLook.set_script_font(mut c: CharLook, number: i64, tables: Tables) {
+    let font = tables.font_name(number)
+    if font.is_none() { return }
+    match c.script {
+        .Main => {}
+        .Low => c.chars.fonts.latin = font
+        .High => c.chars.fonts.other = font
+        .EastAsian => c.chars.fonts.east_asia = font
+        .Complex => c.chars.fonts.complex = font
+    }
+}
+
+/// Applies a control word. False if it says nothing about text.
+fn CharLook.apply(mut c: CharLook, word: str, value: Option<i64>, tables: Tables) -> bool {
+    let is_on = value != .Some(0)
+    let number = value ?? 0
+    let is_rtl = c.chars.rtl == .Some(true)
+    match word {
+        "b" => {
+            c.chars.bold = .Some(is_on)
+            if is_rtl { c.chars.bold_complex = .Some(is_on) }
+        }
+        "i" => {
+            c.chars.italic = .Some(is_on)
+            if is_rtl { c.chars.italic_complex = .Some(is_on) }
+        }
+        "ab" if c.script == .Complex => c.chars.bold_complex = .Some(is_on)
+        "ai" if c.script == .Complex => c.chars.italic_complex = .Some(is_on)
+        "caps" => c.chars.caps = .Some(is_on)
+        "scaps" => c.chars.small_caps = .Some(is_on)
+        "strike" => c.chars.strike = .Some(is_on)
+        "striked" => c.chars.double_strike = .Some(is_on)
+        "outl" => c.chars.outline = .Some(is_on)
+        "shad" => c.chars.shadow = .Some(is_on)
+        "embo" => c.chars.emboss = .Some(is_on)
+        "impr" => c.chars.imprint = .Some(is_on)
+        "v" => c.chars.hidden = .Some(is_on)
+        "super" => c.chars.vertical = .Some(if is_on { "superscript" } else { "baseline" })
+        "sub" => c.chars.vertical = .Some(if is_on { "subscript" } else { "baseline" })
+        "nosupersub" => c.chars.vertical = .None
+        "up" => c.chars.raised = nonzero(value ?? 6)
+        "dn" => c.chars.raised = nonzero(std.num.min(-(value ?? 6), MAX_NUMBER))
+        "ulnone" => c.chars.underline = .None
+        "ulc" => c.chars.underline_color = .Some(tables.color(number))
+        "fs" => {
+            let size = inside(number, 2, 3276)
+            if size.is_some() { c.chars.size = size }
+            if is_rtl { c.chars.size_complex = c.chars.size }
+        }
+        "afs" if c.script == .Complex => {
+            let size = inside(number, 2, 3276)
+            if size.is_some() { c.chars.size_complex = size }
+        }
+        "f" => c.set_font(number, tables)
+        "af" => c.set_script_font(number, tables)
+        "loch" => c.script = .Low
+        "hich" => c.script = .High
+        "dbch" => c.script = .EastAsian
+        "rtlch" | "ltrch" => {
+            c.chars.rtl = if word == "rtlch" { .Some(true) } else { .None }
+            c.script = .Main
+        }
+        "fcs" => c.script = if number == 1 { .Complex } else { .Main }
+        "cf" => {
+            let color = tables.color(number)
+            c.chars.color = if color == .Auto { .None } else { .Some(color) }
+        }
+        "highlight" | "cb" | "chcbpat" => {
+            let color = tables.color(number)
+            c.chars.highlight = if word == "highlight" { pen_of(color) } else { .None }
+            if c.chars.highlight.is_none() {
+                c.shading.back = color
+                c.chars.shade = c.shading.shade()
+            }
+        }
+        "chcfpat" => {
+            c.shading.front = tables.color(number)
+            c.chars.shade = c.shading.shade()
+        }
+        "chshdng" => {
+            c.shading.share = number
+            c.chars.shade = c.shading.shade()
+        }
+        "expndtw" => c.chars.spacing = nonzero(number)
+        // The same in quarters of a point, for readers that don't know the other.
+        "expnd" => c.chars.spacing = nonzero(std.num.clamp(number * 5, MIN_NUMBER, MAX_NUMBER))
+        "charscalex" => c.chars.scale = if number == 100 { .None } else { inside(number, 1, 65535) }
+        "kerning" => c.chars.kern = inside(number, 1, 65535)
+        "lang" => c.chars.language = if number >= 0 && number < 65536 { code_pages.language_name(number.to_u16()) } else { .None }
+        "cs" => c.style = .Some(number)
+        "revised" => c.inserted = if is_on { .Some(Revision {}) } else { .None }
+        "deleted" => c.deleted = if is_on { .Some(Revision {}) } else { .None }
+        "revauth" => c.inserted = .Some(Revision { author: number, ..c.inserted ?? Revision {} })
+        "revdttm" => c.inserted = .Some(Revision { time: number, ..c.inserted ?? Revision {} })
+        "revauthdel" => c.deleted = .Some(Revision { author: number, ..c.deleted ?? Revision {} })
+        "revdttmdel" => c.deleted = .Some(Revision { time: number, ..c.deleted ?? Revision {} })
+        _ => {
+            let kind = underline_name(word)
+            if kind.is_none() { return false }
+            c.chars.underline = if is_on { kind } else { .None }
+        }
+    }
+    true
+}
+
+/// How the text of the next tab stop stands, and what leads to it.
+struct NextTab { align: str = "left", leader: str = "none" }
+
+/// The formatting of a paragraph, as the control words so far make it.
+struct ParaLook {
+    para: doc_files.wml.Para = doc_files.wml.Para {},
+    style: i64 = 0,
+    is_in_table: bool = false,
+    /// How many tables it is in, if the file says so.
+    depth: Option<i64> = .None,
+    /// The number of its list.
+    list: Option<i64> = .None,
+    level: u64 = 0,
+    shading: Shading = Shading {},
+    tab: NextTab = NextTab {},
+    line: i64 = 0,
+    /// Whether the line height is a share of the usual one.
+    is_line_share: bool = false,
+}
+
+fn ParaLook.add_tab(mut p: ParaLook, position: i64, align: str) {
+    let next = std.mem.replace(mut p.tab, NextTab {})
+    if p.para.tabs.len() < MAX_TABS { p.para.tabs.push(doc_files.wml.Tab { position, align: align.clone(), leader: next.leader }) }
+}
+
+fn ParaLook.set_line(mut p: ParaLook) {
+    p.para.line = if p.line == 0 { .None } else if p.is_line_share { .Some(doc_files.wml.LineHeight { value: size_of(p.line), rule: "auto" }) } else {
+        .Some(doc_files.wml.LineHeight { value: size_of(p.line), rule: if p.line < 0 { "exact" } else { "atLeast" } })
+    }
+}
+
+/// Applies a word about the place of a paragraph on the page. False if it is about something else.
+fn frame_word(mut place: Option<doc_files.wml.Frame>, word: str, number: i64) -> bool {
+    let was = place.take()
+    let f = was.clone() ?? doc_files.wml.Frame {}
+    match word {
+        "absw" => f.width = if number > 0 { .Some(number) } else { .None }
+        "absh" => f.height = height_of(number)
+        "phmrg" => f.horizontal = .Some("margin")
+        "phpg" => f.horizontal = .Some("page")
+        "phcol" => f.horizontal = .Some("text")
+        "pvmrg" => f.vertical = .Some("margin")
+        "pvpg" => f.vertical = .Some("page")
+        "pvpara" => f.vertical = .Some("text")
+        "posx" | "posnegx" => f.x = .Some(.Offset(number))
+        "posy" | "posnegy" => f.y = .Some(.Offset(number))
+        "posxc" => f.x = .Some(.Align("center"))
+        "posxr" => f.x = .Some(.Align("right"))
+        "posxl" => f.x = .Some(.Align("left"))
+        "posyc" => f.y = .Some(.Align("center"))
+        "posyt" => f.y = .Some(.Align("top"))
+        "posyb" => f.y = .Some(.Align("bottom"))
+        "dfrmtxtx" => f.space_h = .Some(number)
+        "dfrmtxty" => f.space_v = .Some(number)
+        "nowrap" => f.wrap = .Some("notBeside")
+        "dropcapli" => {
+            let is_in_margin = if f.drop_cap is .Some(cap) { cap.is_in_margin } else { false }
+            f.drop_cap = .Some(doc_files.wml.DropCap { lines: std.num.clamp(number, 1, 10), is_in_margin })
+        }
+        "dropcapt" => {
+            let lines = if f.drop_cap is .Some(cap) { cap.lines } else { 3 }
+            f.drop_cap = .Some(doc_files.wml.DropCap { lines, is_in_margin: number == 2 })
+        }
+        _ => {
+            place = was
+            return false
+        }
+    }
+    place = .Some(f)
+    true
+}
+
+/// A height of a row or a frame. Below zero it can't grow.
+fn height_of(number: i64) -> Option<doc_files.wml.Height> {
+    if number == 0 { return .None }
+    .Some(doc_files.wml.Height { twips: size_of(number), is_exact: number < 0 })
+}
+
+/// Applies a control word. False if it says nothing about paragraphs.
+fn ParaLook.apply(mut p: ParaLook, word: str, value: Option<i64>, tables: Tables) -> bool {
+    let is_on = value != .Some(0)
+    let number = value ?? 0
+    match word {
+        "s" => p.style = number
+        "ql" => p.para.align = .None
+        "qc" => p.para.align = .Some("center")
+        "qr" => p.para.align = .Some("right")
+        "qj" => p.para.align = .Some("both")
+        "qd" => p.para.align = .Some("distribute")
+        "li" => p.para.left = .Some(number)
+        "ri" => p.para.right = .Some(number)
+        "fi" => p.para.first = .Some(number)
+        "sb" => p.para.before = .Some(number)
+        "sa" => p.para.after = .Some(number)
+        "sbauto" => p.para.before_auto = .Some(is_on)
+        "saauto" => p.para.after_auto = .Some(is_on)
+        "sl" => {
+            p.line = number
+            p.set_line()
+        }
+        "slmult" => {
+            p.is_line_share = number == 1
+            p.set_line()
+        }
+        "keep" => p.para.keep_lines = .Some(is_on)
+        "keepn" => p.para.keep_next = .Some(is_on)
+        "pagebb" => p.para.page_break_before = .Some(is_on)
+        "widctlpar" => p.para.widow_control = .Some(true)
+        "nowidctlpar" => p.para.widow_control = .Some(false)
+        "contextualspace" => p.para.contextual = .Some(is_on)
+        "noline" => p.para.no_line_numbers = .Some(true)
+        "hyphpar" => p.para.no_hyphens = .Some(!is_on)
+        "outlinelevel" => p.para.outline = inside(number, 0, 8)
+        "rtlpar" => p.para.rtl = .Some(true)
+        "ltrpar" => p.para.rtl = .None
+        "cbpat" => {
+            p.shading.back = tables.color(number)
+            p.para.shade = p.shading.shade()
+        }
+        "cfpat" => {
+            p.shading.front = tables.color(number)
+            p.para.shade = p.shading.shade()
+        }
+        "shading" => {
+            p.shading.share = number
+            p.para.shade = p.shading.shade()
+        }
+        "tqr" => p.tab.align = "right"
+        "tqc" => p.tab.align = "center"
+        "tqdec" => p.tab.align = "decimal"
+        "tldot" => p.tab.leader = "dot"
+        "tlmdot" => p.tab.leader = "middleDot"
+        "tlul" => p.tab.leader = "underscore"
+        "tlth" => p.tab.leader = "heavy"
+        "tlhyph" | "tleq" => p.tab.leader = "hyphen"
+        "tx" => {
+            let align = p.tab.align.clone()
+            p.add_tab(number, align)
+        }
+        "tb" => p.add_tab(number, "bar")
+        "intbl" => p.is_in_table = is_on
+        "itap" => p.depth = .Some(number)
+        "ls" => p.list = nonzero(number)
+        "ilvl" => p.level = std.num.clamp(number, 0, 8).to_u64()
+        _ => {
+            if !(word.starts_with("p") || word.starts_with("d") || word.starts_with("a") || word == "nowrap") { return false }
+            return frame_word(mut p.para.frame, word, number)
+        }
+    }
+    true
+}
+
+/// How many tables the paragraph is in.
+fn ParaLook.tables_around(p: ParaLook) -> u64 {
+    let depth = std.num.clamp(p.depth ?? 0, 0, 100).to_u64()
+    if p.is_in_table { std.num.max(depth, 1) } else { depth }
+}

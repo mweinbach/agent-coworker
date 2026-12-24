@@ -1,0 +1,191 @@
+/// The rows of tables.
+namespace doc_rtf
+
+const MAX_CELLS: u64 = 500
+
+/// The border that the next words are about.
+@derive(Copy, Eq)
+struct RowBorder { is_of_cell: bool, side: Side }
+
+/// What a row and its cells say, from `trowd` on. It holds until the next one.
+struct NewRow {
+    row: doc_files.wml.Row = doc_files.wml.Row {},
+    gap: i64 = 0,
+    /// Where each cell ends.
+    ends: Vec<i64> = [],
+    /// The cell whose end comes next.
+    cell: doc_files.wml.Cell = doc_files.wml.Cell {},
+    shading: Shading = Shading {},
+    border: Option<RowBorder> = .None,
+    float: Option<doc_files.wml.FloatingTable> = .None,
+    padding: doc_files.wml.Margins = doc_files.wml.Margins {},
+    /// The unit of the width. 2 is for fiftieths of a percent.
+    width_unit: i64 = 0,
+    width: i64 = 0,
+}
+
+/// The side that a word is for, if it is one of those that say so.
+fn row_side(word: str) -> Option<RowBorder> {
+    let is_of_cell = word.starts_with("clbrdr")
+    if !is_of_cell && !word.starts_with("trbrdr") { return .None }
+    let side: Side = match word[6..word.len()] {
+        "t" => .Top
+        "l" => .Left
+        "b" => .Bottom
+        "r" => .Right
+        "h" => .InsideH
+        "v" => .InsideV
+        _ => return .None
+    }
+    .Some(RowBorder { is_of_cell, side })
+}
+
+fn NewRow.border_word(mut r: NewRow, word: str, number: i64, tables: Tables) -> bool {
+    let named = row_side(word)
+    if named.is_some() {
+        r.border = named
+        return true
+    }
+    if word.starts_with("clbrdr") || word.starts_with("trbrdr") { return false }
+    let .Some(open) = r.border else { return false }
+    let .Some(border) = BorderWord.of(word, number, tables) else { return false }
+    if open.is_of_cell { border.apply_to(mut r.cell.borders, open.side) } else { border.apply_to(mut r.row.table.borders, open.side) }
+    true
+}
+
+/// Ends the cell that the words before were about.
+fn NewRow.end_cell(mut r: NewRow, end: i64) {
+    let cell = std.mem.replace(mut r.cell, doc_files.wml.Cell {})
+    r.shading = Shading {}
+    r.border = .None
+    if r.ends.len() >= MAX_CELLS { return }
+    r.row.cells.push(move cell)
+    r.ends.push(end)
+}
+
+fn NewRow.cell_word(mut r: NewRow, word: str, number: i64, tables: Tables) -> bool {
+    match word {
+        "clmgf" => r.cell.is_merged_left = false
+        "clmrg" => r.cell.is_merged_left = true
+        "clvmgf" => r.cell.merge = .Some(.Start)
+        "clvmrg" => r.cell.merge = .Some(.Continue)
+        "clcbpat" => {
+            r.shading.back = tables.color(number)
+            r.cell.shade = r.shading.shade()
+        }
+        "clcfpat" => {
+            r.shading.front = tables.color(number)
+            r.cell.shade = r.shading.shade()
+        }
+        "clshdng" => {
+            r.shading.share = number
+            r.cell.shade = r.shading.shade()
+        }
+        "clvertalt" => r.cell.align = .None
+        "clvertalc" => r.cell.align = .Some("center")
+        "clvertalb" => r.cell.align = .Some("bottom")
+        "cltxtbrl" => r.cell.flow = .Some("tbRl")
+        "cltxbtlr" => r.cell.flow = .Some("btLr")
+        "cltxlrtbv" => r.cell.flow = .Some("lrTbV")
+        "cltxtbrlv" => r.cell.flow = .Some("tbRlV")
+        "clNoWrap" => r.cell.is_unwrapped = true
+        "clpadt" => r.cell.margins.top = .Some(number)
+        "clpadl" => r.cell.margins.left = .Some(number)
+        "clpadb" => r.cell.margins.bottom = .Some(number)
+        "clpadr" => r.cell.margins.right = .Some(number)
+        "cellx" => r.end_cell(number)
+        _ => return false
+    }
+    true
+}
+
+fn NewRow.table_word(mut r: NewRow, word: str, number: i64) -> bool {
+    match word {
+        "trleft" => r.row.left = number
+        "trgaph" => r.gap = std.num.clamp(number, 0, 5000)
+        "trhdr" => r.row.is_header = true
+        "trkeep" => r.row.cant_split = true
+        "trrh" => r.row.height = height_of(number)
+        "trqc" => r.row.table.align = .Some("center")
+        "trqr" => r.row.table.align = .Some("right")
+        "trql" => r.row.table.align = .None
+        "rtlrow" => r.row.table.is_rtl = true
+        "ltrrow" => r.row.table.is_rtl = false
+        "trautofit" => r.row.table.has_autofit = number != 0
+        "trftsWidth" => r.width_unit = number
+        "trwWidth" => r.width = number
+        "trpaddt" => r.padding.top = .Some(number)
+        "trpaddl" => r.padding.left = .Some(number)
+        "trpaddb" => r.padding.bottom = .Some(number)
+        "trpaddr" => r.padding.right = .Some(number)
+        _ => {
+            if !word.starts_with("t") { return false }
+            return float_word(mut r.float, word, number)
+        }
+    }
+    true
+}
+
+/// Applies a word about the place of a table that text flows around. False if it is about something else.
+fn float_word(mut place: Option<doc_files.wml.FloatingTable>, word: str, number: i64) -> bool {
+    let was = place.take()
+    let f = was.clone() ?? doc_files.wml.FloatingTable { horizontal: "text", vertical: "text" }
+    match word {
+        "tphmrg" => f.horizontal = "margin"
+        "tphpg" => f.horizontal = "page"
+        "tphcol" => f.horizontal = "text"
+        "tpvmrg" => f.vertical = "margin"
+        "tpvpg" => f.vertical = "page"
+        "tpvpara" => f.vertical = "text"
+        "tposx" | "tposnegx" => f.x = .Some(.Offset(number))
+        "tposy" | "tposnegy" => f.y = .Some(.Offset(number))
+        "tposxc" => f.x = .Some(.Align("center"))
+        "tposxr" => f.x = .Some(.Align("right"))
+        "tposxl" => f.x = .Some(.Align("left"))
+        "tposyc" => f.y = .Some(.Align("center"))
+        "tposyt" => f.y = .Some(.Align("top"))
+        "tposyb" => f.y = .Some(.Align("bottom"))
+        "tdfrmtxtTop" => f.distance.top = number
+        "tdfrmtxtLeft" => f.distance.left = number
+        "tdfrmtxtBottom" => f.distance.bottom = number
+        "tdfrmtxtRight" => f.distance.right = number
+        _ => {
+            place = was
+            return false
+        }
+    }
+    place = .Some(f)
+    true
+}
+
+/// Applies a control word. False if it says nothing about tables.
+fn NewRow.apply(mut r: NewRow, word: str, value: Option<i64>, tables: Tables) -> bool {
+    if word == "trowd" {
+        r = NewRow {}
+        return true
+    }
+    let number = value ?? 0
+    r.border_word(word, number, tables) || r.cell_word(word, number, tables) || r.table_word(word, number)
+}
+
+@derive(Copy, Eq)
+enum Writer { Word, Apple }
+
+/// The row with at most `most` cells. Those past it have no text, and nothing would show them.
+fn NewRow.finish(r: NewRow, writer: Writer, most: u64) -> doc_files.wml.Row {
+    let cells: Vec<doc_files.wml.Cell> = []
+    let start = r.row.left
+    for i in 0..std.num.min(r.row.cells.len(), most) {
+        let cell = r.row.cells[i].clone()
+        // Word has the words for the top and the left of cells the wrong way around.
+        if writer == .Word { cell.margins = doc_files.wml.Margins { top: cell.margins.left, left: cell.margins.top, ..cell.margins } }
+        cell.width = std.num.clamp(r.ends[i] - start, MIN_NUMBER, MAX_NUMBER)
+        start = std.num.max(start, r.ends[i])
+        cells.push(move cell)
+    }
+    let table = r.row.table.clone()
+    table.margins = doc_files.wml.Margins { left: .Some(r.padding.left ?? r.gap), right: .Some(r.padding.right ?? r.gap), ..r.padding }
+    table.percent = if r.width_unit == 2 && r.width > 0 { .Some(r.width) } else { .None }
+    if r.float is .Some(place) { if place.x.is_some() || place.y.is_some() { table.float = .Some(place.clone()) } }
+    doc_files.wml.Row { left: r.row.left, cells, height: r.row.height, is_header: r.row.is_header, cant_split: r.row.cant_split, table }
+}

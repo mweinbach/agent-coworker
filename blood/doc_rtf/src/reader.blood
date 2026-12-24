@@ -1,0 +1,374 @@
+/// Goes through a file with the formatting that is in force.
+namespace doc_rtf
+
+fn read_within(file: [u8], limits: Limits) -> Converted fails { doc_files.Error } {
+    let r = Reader.new(limits)
+    let tokens = Tokens {}
+    let spare = StandIns {}
+    loop {
+        let token = tokens.next(file)
+        match token {
+            .Text => r.take_text(file[spare.skip(tokens.from, tokens.to)..tokens.to])
+            .Byte(byte) => if !spare.take_one() { r.take_text([byte]) }
+            .Word => {
+                if tokens.word == "u" {
+                    r.flush()
+                    if r.units.push(tokens.value ?? 0) is .Some(c) { r.put(std.text.from_scalar(c)) }
+                    spare.left = r.state.spare.to_i64()
+                } else if spare.left > 0 && said(tokens.word).is_some() { spare.left -= 1 } else {
+                    r.flush()
+                    r.take_word(tokens.word, tokens.value)
+                    r.is_optional = false
+                }
+            }
+            .Char(c) => if !spare.take_one() {
+                r.flush()
+                r.put(std.text.from_scalar(c))
+                r.is_optional = false
+            }
+            .Optional => {
+                r.flush()
+                r.is_optional = true
+            }
+            .Open => {
+                spare.left = 0
+                r.flush()
+                r.open_group()
+            }
+            .Close => {
+                spare.left = 0
+                r.flush()
+                if r.deeper > 0 { r.deeper -= 1 } else { r.close_group() }
+                r.is_optional = false
+            }
+            .Binary => {
+                if r.state.dest == .Picture && !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].push(file[tokens.from..tokens.to]) }
+                r.is_optional = false
+            }
+            .End => break
+        }
+        if r.is_full { fail doc_files.Error { message: doc_files.TOO_LONG } }
+    }
+    r.finish()?
+}
+
+fn Reader.open_group(mut r: Reader) {
+    if r.stack.len() >= MAX_GROUPS {
+        r.deeper += 1
+        return
+    }
+    let is_in_style = r.is_open(.Style)
+    r.stack.push(r.state)
+    r.state.opened_from = r.opened.len()
+    r.state.text_from = r.texts.len()
+    r.state.para_from = r.paras.len()
+    r.state.number_from = r.numbers.len()
+    if r.state.dest == .Styles && !is_in_style { r.begin_style() }
+    if r.state.dest == .Fonts { r.begin(.Font) }
+    r.is_optional = false
+}
+
+fn Reader.close_group(mut r: Reader) {
+    let outer = r.stack.pop() catch { NotFound => return }
+    // Some of what ends goes back to the outer state early.
+    let inner = r.state
+    let had_fonts = inner.dest == .Fonts && outer.dest != .Fonts
+    let had_number = r.end_opened(inner.opened_from, outer)
+    r.texts.truncate(inner.text_from)
+    r.paras.truncate(inner.para_from)
+    r.numbers.truncate(inner.number_from)
+    r.state = outer
+    if had_fonts { r.set_usual_font() }
+    // The numbering is said in a group of its own, but counts for what follows.
+    if had_number { r.set_number(std.mem.replace(mut r.old_number, OldNumber {})) }
+}
+
+/// Ends all that began since `from`. True if an old number is among it.
+fn Reader.end_opened(mut r: Reader, from: u64, outer: State) -> bool {
+    let had_number = false
+    while r.opened.len() > from {
+        let last = r.opened[r.opened.len() - 1]
+        r.opened.truncate(r.opened.len() - 1)
+        if last == .OldNumber { had_number = true }
+        r.end_group(last, outer)
+    }
+    had_number
+}
+
+/// Stops when there is more text than a program would open.
+fn Reader.check_size(mut r: Reader) {
+    let open: u64 = 0
+    for s in r.stories { open += s.story.size() }
+    if r.stories[0].story.size() > r.limits.body || r.written + open > r.limits.body * 2 { r.is_full = true }
+}
+
+fn Reader.take_text(mut r: Reader, bytes: [u8]) {
+    if r.state.dest == .Skip { return }
+    if r.state.dest == .Picture && !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].push_digits(bytes) } else { r.bytes.push_bytes(bytes) }
+}
+
+/// Takes in the text so far. It is in the code page of the font in force.
+fn Reader.flush(mut r: Reader) {
+    if r.bytes.len() == 0 { return }
+    let page = if r.state.dest == .Fonts { r.font_page } else { r.tables.font_page(r.text_look().look.font) }
+    // Names are never in symbols.
+    if page == .Some(code_pages.SYMBOLS) && r.state.dest != .Text { page = .None }
+    let text = code_pages.decode_page(r.bytes.view_of(), page ?? r.page)
+    r.bytes.clear()
+    r.put(text)
+}
+
+fn Reader.put(mut r: Reader, text: str) {
+    match r.state.dest {
+        .Text => r.put_text(text)
+        .Words | .ShapeValue | .Fonts | .Styles => {
+            if r.words.len() + text.len() <= MAX_WORDS { r.words.push(text) }
+            // Not every file has a group for each font.
+            if r.state.dest == .Fonts && text.ends_with(";") { r.end_font() }
+        }
+        .Colors => for b in std.bytes.of_str(text) { if b == ';' { r.end_color() } }
+        .Authors => r.put_authors(text)
+        _ => {}
+    }
+}
+
+fn Reader.end_color(mut r: Reader) {
+    let is_set = r.red.is_some() || r.green.is_some() || r.blue.is_some()
+    r.tables.add_color(if is_set { .Color(drawing.Color.rgb(r.red ?? 0, r.green ?? 0, r.blue ?? 0)) } else { .Auto })
+    r.red = .None
+    r.green = .None
+    r.blue = .None
+}
+
+/// Takes names of authors, of which each ends with a semicolon.
+fn Reader.put_authors(mut r: Reader, text: str) {
+    let from: u64 = 0
+    while from < text.len() {
+        let end = text.find_from(";", from) catch { NotFound => text.len() }
+        if r.words.len() < MAX_AUTHOR { r.words.push(shortened(text[from..end], MAX_AUTHOR)) }
+        if end < text.len() && r.tables.authors.len() < MAX_WORDS {
+            let name = std.mem.take(mut r.words)
+            r.tables.authors.push(trimmed(name).to_owned())
+        }
+        from = end + 1
+    }
+}
+
+/// Where the character at `at` ends, if it is one of a font with symbols, which are in the private area of Unicode.
+fn symbol_at(b: [u8], at: u64) -> Option<u16> {
+    if b[at] != 0xef || at + 2 >= b.len || b[at + 1] < 0x80 || b[at + 1] > 0x83 { return .None }
+    let code = 0xf000 + (b[at + 1] & 3).to_u16() * 64 + (b[at + 2] & 63).to_u16()
+    if code < 0xf020 { .None } else { .Some(code) }
+}
+
+fn is_shown(b: u8) -> bool { b >= 32 || b == 9 || b == 10 }
+
+@derive(Copy)
+struct TextKinds { has_shown: bool, has_other: bool }
+
+/// Whether there is something to show, and something that needs a closer look.
+fn kinds_in(b: [u8]) -> TextKinds {
+    let (has_shown, has_other) = (false, false)
+    for i in 0..b.len {
+        if !is_shown(b[i]) || (b[i] == 0xef && symbol_at(b, i).is_some()) { has_other = true }
+        if is_shown(b[i]) { has_shown = true }
+    }
+    TextKinds { has_shown, has_other }
+}
+
+fn Reader.put_text(mut r: Reader, text: str) {
+    let kinds = kinds_in(text)
+    if !kinds.has_shown { return }
+    r.number = .None
+    r.write_marker()
+    if kinds.has_other { r.write_parts(text) } else { r.write(text) }
+    r.check_size()
+}
+
+/// Writes text in the look that is in force.
+fn Reader.write(mut r: Reader, text: str) {
+    let at = r.made_look()
+    let top = r.top()
+    r.stories[top].story.text(text, r.texts[at].made)
+}
+
+/// Writes text with characters of a font with symbols, or with ones that don't show.
+fn Reader.write_parts(mut r: Reader, text: str) {
+    let font = r.text_look().look.chars.fonts.latin.clone()
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..b.len {
+        let .Some(code) = symbol_at(b, i) else { continue }
+        let .Some(name) = font else { continue }
+        r.write(text[from..i])
+        let at = r.made_look()
+        let top = r.top()
+        r.stories[top].story.symbol(name, code, r.texts[at].made)
+        from = i + 3
+    }
+    let rest = ""
+    for i in from..b.len {
+        if is_shown(b[i]) { continue }
+        rest.push(text[from..i])
+        from = i + 1
+    }
+    rest.push(text[from..text.len()])
+    r.write(rest)
+}
+
+/// Shows the list mark that came with the paragraph, if there is no list that makes one.
+fn Reader.write_marker(mut r: Reader) {
+    let top = r.top()
+    if r.stories[top].marker.is_empty() { return }
+    let marker = std.mem.take(mut r.stories[top].marker)
+    if r.has_place_in_list() {
+        // The number stands at the first tab stop and not at the start of the line.
+        r.stories[top].has_tab = r.writer == .Apple && marker.starts_with("\t")
+    } else { r.write(marker) }
+}
+
+fn Reader.stamp(r: Reader, by: Option<Revision>) -> Option<doc_files.wml.Stamp> {
+    let revision = by?
+    let author = if revision.author >= 0 && revision.author.to_u64() < r.tables.authors.len() { r.tables.authors[revision.author.to_u64()].clone() } else { "" }
+    .Some(doc_files.wml.Stamp { author, date: doc_files.wml.date((revision.time & 0xffffffff).to_u32()) })
+}
+
+/// Makes the formatting of text here, as far as the styles don't say it. Gives the place of the look that has it.
+fn Reader.made_look(mut r: Reader) -> u64 {
+    let at = r.state.text
+    let style = r.para_look().style
+    if r.texts[at].made_for == .Some(style) && r.texts[at].made_after == r.tables.changes { return at }
+    let own: view CharLook = r.texts[at].look
+    let para = r.tables.para_style(style)
+    let run = r.tables.char_style(own.style)
+    let over: Option<view doc_files.wml.Chars> = if run is .Some(place) { .Some(r.tables.styles[place].chars) } else { .None }
+    let chars = own.chars.beyond(if para is .Some(place) { r.tables.styles[place].chars } else { r.tables.chars }, over)
+    if run is .Some(place) { chars.style = .Some(r.tables.styles[place].id.clone()) }
+    let change = doc_files.wml.Change { inserted: r.stamp(own.inserted), deleted: r.stamp(own.deleted) }
+    r.texts[at].made = doc_files.wml.Look.new(chars, move change)
+    r.texts[at].made_for = .Some(style)
+    r.texts[at].made_after = r.tables.changes
+    at
+}
+
+/// Whether the paragraph is in a list.
+fn Reader.has_place_in_list(r: Reader) -> bool {
+    if r.para_look().list is .Some(number) { return r.tables.list_use(number).is_some() }
+    let .Some(at) = r.state.number else { return false }
+    r.numbers[at.to_u64()].place().is_some()
+}
+
+/// The list and level of the paragraph. An old number makes a list of its own.
+fn Reader.list_place(mut r: Reader) -> Option<doc_files.wml.ListPlace> {
+    if r.para_look().list is .Some(number) { return .Some(doc_files.wml.ListPlace { list: r.tables.list_use(number)?, level: r.para_look().level }) }
+    let at = (r.state.number?).to_u64()
+    if r.last_number is .Some(last) { if last.number == r.numbers[at] { return .Some(last.place) } }
+    let level = r.numbers[at].place()?
+    let list = r.tables.add_own_list(r.numbers[at].list())?
+    let place = doc_files.wml.ListPlace { list, level }
+    r.last_number = .Some(LastNumber { number: r.numbers[at].clone(), place })
+    .Some(place)
+}
+
+/// The formatting of the paragraph that ends, before its style.
+fn Reader.own_para_props(mut r: Reader) -> doc_files.wml.Para {
+    let own = r.para_look().para.clone()
+    own.list = r.list_place()
+    let top = r.top()
+    if r.stories[top].has_tab {
+        r.stories[top].has_tab = false
+        if !own.tabs.is_empty() {
+            own.first = .Some(std.num.clamp(own.tabs[0].position - (own.left ?? 0), MIN_NUMBER, MAX_NUMBER))
+            own.tabs = own.tabs.slice(1, own.tabs.len())
+        }
+    }
+    let .Some(at) = r.state.number else {
+        r.last_number = .None
+        return own
+    }
+    if own.left.is_some() { return own }
+    if r.numbers[at].hanging() is .Some(by) {
+        own.left = .Some(by)
+        own.first = .Some(-by)
+    }
+    own
+}
+
+fn Reader.end_para(mut r: Reader, depth: u64, section: Option<str>) {
+    r.write_marker()
+    let own = r.own_para_props()
+    let number = r.para_look().style
+    let style = r.tables.para_style(number)
+    let para = if style is .Some(place) { own.beyond(r.tables.styles[place].para) } else { own.beyond(doc_files.wml.Para {}) }
+    if own.list.is_some() {
+        // The indents of a list win over those of the style, so its own have to be said.
+        para.left = .Some(own.left ?? 0)
+        para.first = .Some(own.first ?? 0)
+    }
+    if style is .Some(place) { para.style = .Some(r.tables.styles[place].id.clone()) }
+    // The list of the style doesn't count here.
+    if own.list.is_none() && r.tables.has_list(number) { para.list = .Some(doc_files.wml.ListPlace { list: 0, level: 0 }) }
+    let at = r.made_look()
+    let top = r.top()
+    r.stories[top].story.end_para(depth, para, r.texts[at].made, section)
+    r.stories[top].paras += 1
+    r.check_size()
+}
+
+fn Reader.end_cell(mut r: Reader, depth: u64) {
+    r.end_para(depth, .None)
+    if depth > MAX_TABLES { return }
+    let top = r.top()
+    r.stories[top].story.end_cell(depth)
+    r.stories[top].rows[depth].cells += 1
+}
+
+/// Makes the next words about a row in this many tables.
+fn Reader.begin_row(mut r: Reader, depth: u64) { r.row = std.num.clamp(depth, 1, MAX_TABLES) - 1 }
+
+fn Reader.end_row(mut r: Reader, depth: u64) {
+    r.begin_row(depth)
+    let at = r.row
+    r.row = 0
+    if depth > MAX_TABLES { return }
+    let top = r.top()
+    let count = r.stories[top].rows[depth]
+    r.stories[top].rows[depth] = RowCount { cells: 0, paras: r.stories[top].paras }
+    if count.paras == r.stories[top].paras {
+        r.stories[top].empty_rows += 1
+        if r.stories[top].empty_rows > MAX_EMPTY_ROWS { return }
+    }
+    // Text after the last cell is one more.
+    let row = r.rows[at].finish(r.writer, count.cells + 1)
+    // The widths are as if the table had the whole page for itself.
+    if r.writer == .Apple && depth > 1 { row.table.percent = .Some(5000) }
+    r.stories[top].story.end_row(depth, move row)
+    r.check_size()
+}
+
+fn Reader.end_section(mut r: Reader) {
+    if r.stories.len() > 1 { return r.end_para(0, .None) }
+    let page = r.pages.end_section()
+    r.end_para(0, .Some(page))
+}
+
+fn Reader.finish(move r: Reader) -> Converted fails { doc_files.Error } {
+    r.flush()
+    // A file that was cut off keeps what is there.
+    while !r.stack.is_empty() { r.close_group() }
+    let last = r.state
+    if r.limits.endings == .All { let _ = r.end_opened(0, last) }
+    let section = r.pages.end_section()
+    let body = r.end_story().text
+    if r.is_full { fail doc_files.Error { message: doc_files.TOO_LONG } }
+    let notes = doc_files.wml.left_out(r.skipped, r.has_objects)
+    if r.has_equations { notes.push("Equations show as plain text.") }
+    let parts = std.mem.replace(mut r.parts, doc_files.wml.Parts {})
+    parts.body = body
+    parts.section = section
+    parts.styles = r.tables.finish_styles()
+    parts.chars = std.mem.replace(mut r.tables.chars, doc_files.wml.Chars {})
+    parts.lists = std.mem.take(mut r.tables.lists)
+    parts.list_uses = std.mem.take(mut r.tables.uses)
+    Converted { parts, notes }
+}

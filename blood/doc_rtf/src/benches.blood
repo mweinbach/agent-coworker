@@ -1,0 +1,45 @@
+/// How quick long files are. `blood bench -k doc_rtf`.
+namespace doc_rtf
+
+priv const HEAD: str = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times New Roman;}}{\colortbl;\red192\green0\blue0;}{\stylesheet{\s0\f0\fs24 Normal;}}"
+
+/// A file that has the same piece again and again.
+fn long_file(piece: str, times: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEAD.len() + piece.len() * times + 1)
+    out.push_str(HEAD)
+    for _ in 0..times { out.push_str(piece) }
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn read_again_and_again(mut b: std.perf.Bencher, file: Vec<u8>) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let made = read(file) catch { doc_files.Error { .. } => return 0 }
+        acc = acc.wrapping_add(made.parts.body.xml.len())
+    }
+    acc
+}
+
+/// About 1,000 pages of text.
+pub fn bench_read_a_thousand_pages(mut b: std.perf.Bencher) -> u64 {
+    let words = "the plan for next year says that costs of the new house grow slower than rent and people like it when rooms have light "
+    read_again_and_again(mut b, long_file("\\pard\\plain\\s0\\sa120\\f0\\fs24 $words{\\b bold} $words{\\i\\cf1 red} caf\\'e9 $words\\par\n", 7000))
+}
+
+/// A table with 50,000 cells.
+pub fn bench_read_a_long_table(mut b: std.perf.Bencher) -> u64 {
+    let (row, cells) = (r"\trowd\trgaph108\trleft-108", "")
+    for i in 1..11 {
+        row.push("\\clbrdrt\\brdrs\\brdrw10\\clbrdrb\\brdrs\\brdrw10\\cellx${i * 900}")
+        cells.push("$i.5\\cell ")
+    }
+    read_again_and_again(mut b, long_file("$row\\pard\\plain\\intbl\\f0\\fs20 $cells\\row\n", 5000))
+}
+
+/// Pictures of 50 KB, as hexadecimal.
+pub fn bench_read_pictures(mut b: std.perf.Bencher) -> u64 {
+    let digits = "89504e470d0a1a0a0000000d4948445200000064000000aa0802000000"
+    for _ in 0..800 { digits.push("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n") }
+    read_again_and_again(mut b, long_file("\\pard{\\pict\\pngblip\\picwgoal1500\\pichgoal2550 $digits}\\par\n", 200))
+}

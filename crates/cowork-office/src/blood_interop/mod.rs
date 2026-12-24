@@ -24,6 +24,7 @@ mod pictures;
 mod previews;
 mod raster;
 mod shaping;
+mod sheet_drawings;
 mod sheet_edit;
 mod sheet_files;
 mod sheet_layout;
@@ -43,6 +44,7 @@ mod slide_shows;
 mod text;
 mod vba;
 mod vba_projects;
+mod workbooks;
 
 use std::path::PathBuf;
 

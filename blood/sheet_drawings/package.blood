@@ -1,0 +1,22 @@
+/// `sheet_drawings`: changes charts, shapes and pictures of workbooks in the parts of their files.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_drawings"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_pictures" }
+        Dep { name: "office_files" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "sheet_files" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

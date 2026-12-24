@@ -38,4 +38,7 @@ priv fn check_office() {
     check_slide_shows()
     check_doc_session()
     check_documents()
+    check_sheet_drawings()
+    check_sheet_edit()
+    check_workbooks()
 }

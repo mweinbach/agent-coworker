@@ -45,6 +45,9 @@ Package {
         Dep { name: "slide_shows" }
         Dep { name: "doc_session" }
         Dep { name: "documents" }
+        Dep { name: "sheet_drawings" }
+        Dep { name: "sheet_edit" }
+        Dep { name: "workbooks" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

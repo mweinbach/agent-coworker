@@ -1,0 +1,5 @@
+/// `workbooks`: workbooks of all formats: opening, reading as text for models, and pages.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace workbooks

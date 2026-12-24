@@ -1,0 +1,5 @@
+/// `sheet_edit`: changes to an open workbook by operations, all or nothing, with new values for its formulas.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_edit

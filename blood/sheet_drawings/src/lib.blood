@@ -1,0 +1,5 @@
+/// `sheet_drawings`: changes charts, shapes and pictures of workbooks in the parts of their files.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_drawings

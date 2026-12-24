@@ -22,7 +22,7 @@ pub enum What {
     Run(str)
     /// Runs what listens to an event.
     Event(Event)
-    /// Runs the macros whose time has come.
+    /// Runs the first macro whose time has come. While others are due, [[Reply.next_timer]] is 0.
     Timer
     /// Runs the macro that took over a key.
     Key(Key)

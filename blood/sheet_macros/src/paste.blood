@@ -40,7 +40,20 @@ fn paste_special(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, targe
     how.skips_empty = truth_of(mut m, ask, given[2], false)?
     how.turns = truth_of(mut m, ask, given[3], false)?
     let own = m.app.clipboard ?? fail vba.Fault.application(NO_COPIED_CELLS)
-    let source = own.range
+    // Values are written when all of them can be.
+    if what == PASTE_VALUES || what == PASTE_WIDTHS {
+        paste_parts(mut m, ask, own.range, target, what, how)?
+    } else {
+        let start = m.app.book.begin(ask)?
+        let done = try paste_parts(mut m, ask, own.range, target, what, how)
+        if done is .Err(fault) { fail m.app.book.gave_up(ask, move start, fault)? }
+    }
+    // The pasted cells are selected, as after pasting by hand.
+    if m.app.book.ranges.sheet(target)? == m.app.active { select_range(mut m, target)? }
+}
+
+fn paste_parts(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range, what: i32, given: PasteHow) fails { vba.Fault } {
+    let how = given
     let has_operation = how.operation != NO_OPERATION
     let is_plain = !has_operation && !how.skips_empty && !how.turns
     match what {
@@ -69,8 +82,6 @@ fn paste_special(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, targe
         PASTE_CHECKS if !how.turns => paste_checks(mut m, ask, source, target)?
         _ => { fail vba.Fault.new(1004) }
     }
-    // The pasted cells are selected, as after pasting by hand.
-    if m.app.book.ranges.sheet(target)? == m.app.active { select_range(mut m, target)? }
 }
 
 /// Gives cells the looks of other cells whose rows are its columns.
@@ -180,10 +191,17 @@ fn paste_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source
     if cells.rows.len() > sheet_model.MAX_ROWS.to_u64() || cells.rows[0].len() > sheet_model.MAX_COLS.to_u64() { fail vba.Fault.application(NO_ROOM) }
     let size = sheet_model.Area.new(0, 0, cells.rows.len().to_u32() - 1, cells.rows[0].len().to_u32() - 1)
     let sheet = m.app.book.ranges.sheet(target)?
+    let lookup = m.app.book.lookup_steps(m.app.book.index(sheet)?)
+    let places: Vec<sheet_model.Area> = []
     for given in m.app.book.ranges.all(target)? {
         let place = target_of(size, given)?
         vba.charge_steps(mut m, ask, std.num.min(place.cells(), 1 << 30))?
+        places.push(place)
+    }
+    m.app.book.guard_writes(sheet, places)?
+    for place in places {
         for row in place.top..=place.bottom {
+            if lookup > 0 { vba.charge_steps(mut m, ask, lookup * place.cols().to_u64())? }
             for col in place.left..=place.right {
                 let r = (row - place.top) % size.rows()
                 let c = (col - place.left) % size.cols()

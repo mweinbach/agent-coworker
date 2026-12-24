@@ -749,10 +749,11 @@ fn write_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
         return
     }
     let grid: Option<Grid> = if value is .Array(array) { .Some(grid_of(m.heap, array)?) } else { .None }
+    let lookup = guard_range(mut m, ask, range, "Too many cells at once. Name the cells that need a value.")?
     for area in m.app.book.ranges.all(range)? {
-        if area.cells() > MAX_WRITE { fail vba.Fault.application("Too many cells at once. Name the cells that need a value.") }
         vba.charge_steps(mut m, ask, area.cells() / 4)?
         for row in area.top..=area.bottom {
+            if lookup > 0 { vba.charge_steps(mut m, ask, lookup * area.cols().to_u64())? }
             for col in area.left..=area.right {
                 let item = value
                 if grid is .Some(g) {
@@ -770,6 +771,23 @@ fn write_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
             }
         }
     }
+}
+
+/// Fails before the first cell of a range is written when that is not possible for all of them. Gives the steps that each cell
+/// costs besides.
+fn guard_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, too_many: str) -> u64 fails { vba.Fault } {
+    let areas = m.app.book.ranges.all(range)?
+    let cells: u64 = 0
+    for area in areas {
+        if area.cells() > MAX_WRITE { fail vba.Fault.application(too_many) }
+        cells += area.cells()
+    }
+    let index = index_of(m, range)?
+    let lookup = m.app.book.lookup_steps(index)
+    // Looking at the locks costs as much as writing.
+    if m.app.book.is_guarded(index) { vba.charge_steps(mut m, ask, cells / 8 + lookup * cells)? }
+    m.app.book.guard_writes(m.app.book.ranges.sheet(range)?, areas)?
+    lookup
 }
 
 /// Where the name that a web page would give a cell is kept while the macro runs.
@@ -791,10 +809,11 @@ fn write_formulas(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rang
     }
     let id = m.app.book.ranges.sheet(range)?
     let origin = m.app.book.ranges.first(range)?
+    let lookup = guard_range(mut m, ask, range, "Too many cells at once. Name the cells that need a formula.")?
     for area in m.app.book.ranges.all(range)? {
-        if area.cells() > MAX_WRITE { fail vba.Fault.application("Too many cells at once. Name the cells that need a formula.") }
         vba.charge_steps(mut m, ask, area.cells())?
         for row in area.top..=area.bottom {
+            if lookup > 0 { vba.charge_steps(mut m, ask, lookup * area.cols().to_u64())? }
             for col in area.left..=area.right {
                 let text = "="
                 if is_r1c1 {

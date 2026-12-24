@@ -75,6 +75,18 @@
 /// - A change of the values of a pivot table that fails changes nothing. In Rust a part of it can stay.
 /// - Number formats have at most 255 characters, like in Excel, and a macro can give at most 10,000 values another name.
 /// - What a message names, such as an address that is no range, is cut like the text of a message box.
+/// - An operation for a table that is not there is refused while a sheet is protected. In Rust the sheet that is shown counts.
+/// - A statement of a range that is not possible, such as a merge that reaches into a table, leaves everything as it was. In Rust what was
+///   done before the error stays, and values and contents are lost.
+/// - Values, formulas, ClearContents and Replace for cells of which one is locked write none of them, and merged cells are as open as
+///   their first one. Locked cells can't be cleared when they are empty either, also not in rows that are locked as a whole.
+/// - Cells of a protected sheet can't be inserted or deleted, only whole rows and columns when the protection allows it, as in Excel.
+/// - A date or percentage in an open cell of a protected sheet gets no format. In Rust it is written, and then the statement fails.
+/// - Looking through many merged cells, tables and arrays for each cell counts steps.
+/// - Deleting several sheets that would leave none to see deletes none. In Rust all but the last are gone. After the shown sheet was
+///   deleted, one that is not hidden is shown. FillAcrossSheets changes no sheet when one of them is protected.
+/// - [[What.Timer]] runs one planned macro, and `next_timer` is 0 while others are due. In Rust one task runs all that are due, an error
+///   in one drops the others, and none can call off the next one.
 ///
 /// And with the other things of a sheet:
 /// - FollowHyperlink gets the link that was followed. In Rust it gets the list of links, so `ByVal Target As Hyperlink`, which is how

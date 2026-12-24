@@ -1,0 +1,101 @@
+/// Statements that need several steps, and locks: what is not possible changes nothing at all.
+namespace sheet_macros
+
+/// Runs a macro that ignores errors on two sheets with these changes, and gives what it prints.
+fn heard_after(ops: str, code: str) -> str fails { sheet_files.Error, sheet_edit.Error, std.json.Bad } {
+    let bytes = with_ops(sheet_files.blank_xlsx(["Data", "Other"])?, std.json.Value.parse("[$SIX_VALUES$ops]")?)?
+    let heard = Heard {}
+    let program = code_of(modules_with("Sub Main()\nOn Error Resume Next\n$code\nEnd Sub"))
+    let done = try program.run(move bytes, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, RUN_LIMITS, 7)
+    if done is .Err(fault) { heard.lines.push("stopped: ${fault.text}") }
+    std.text.join(heard.lines, "|")
+}
+
+const SIX_VALUES: str = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[1,2],[3,4],[5,6]]}"
+const OPEN_CELLS: str = ",{\"op\":\"format\",\"range\":\"Data!A1:B2\",\"locked\":false}"
+const LOCK_DATA: str = ",{\"op\":\"protect_sheet\",\"sheet\":\"Data\"}"
+/// The error, and the cells "A1:B3".
+const SHOW_SIX: str = "Debug.Print Err.Number & \":\" & [A1] & [B1] & [A2] & [B2] & [A3] & [B3]"
+
+test "a statement that is not possible leaves all cells as they were" {
+    let table = ",{\"op\":\"add_table\",\"range\":\"Data!A1:B3\",\"name\":\"T\"}"
+    let merged = ",{\"op\":\"merge\",\"range\":\"Data!B3:C3\"}"
+    let locked = "$OPEN_CELLS$LOCK_DATA"
+    let list: Vec<(str, str)> = [
+        (locked.clone(), "Range(\"A1:B2\").Merge")
+        (locked.clone(), "Range(\"A1:B2\").Merge True")
+        (locked.clone(), "Range(\"A1:B1\").Delete xlUp")
+        (locked.clone(), "Range(\"A2:B2\").Insert xlDown")
+        (locked.clone(), "Range(\"A1:A3\").Value = 9")
+        (locked.clone(), "Range(\"A1:A2,A3\").Value = 9")
+        (locked.clone(), "Range(\"A1:A3\").Value = [{9;9;9}]")
+        (locked.clone(), "Range(\"A1:A3\").Formula = \"=1\"")
+        (locked.clone(), "Range(\"A1:A3\").FormulaR1C1 = \"=1\"")
+        (locked.clone(), "Range(\"A1:B3\").ClearContents")
+        (locked.clone(), "Range(\"A1:A2,A3\").ClearContents")
+        (locked.clone(), "Range(\"A1:A2,A3\").Clear")
+        (locked.clone(), "Range(\"A1:B3\").Replace \"*\", \"7\"")
+        (locked.clone(), "Sheets(2).Range(\"A1:A3\").Value = 8\nSheets(2).Range(\"A1:A3\").Copy\nRange(\"A1\").PasteSpecial xlPasteValues")
+        (locked, "Sheets(2).Range(\"A1\").Copy Range(\"A1:B2,B3\")")
+        (table, "Range(\"A2:B3\").Merge")
+        (merged.clone(), "Range(\"A1:B1\").Delete xlUp")
+        (merged, "Range(\"B1\").Delete xlUp")
+    ]
+    for (ops, code) in list { assert "$code: ${heard_after(ops, "$code\n$SHOW_SIX")?}" == "$code: 1004:123456" }
+}
+
+test "what a statement did before it failed is taken back, and nothing else" {
+    // Row 9 may be deleted, and row 2 not. The values before that wait in memory, and the range in the variable follows its rows.
+    let ops = ",{\"op\":\"set\",\"range\":\"Data!A12\",\"values\":[[12]]},{\"op\":\"format\",\"range\":\"Data!A1\",\"locked\":false},{\"op\":\"format\",\"range\":\"Data!9:9\",\"locked\":false}
+        ,{\"op\":\"protect_sheet\",\"sheet\":\"Data\",\"allow\":[\"delete_rows\",\"format_cells\"]}"
+    let code = "Dim r As Range, two As Range
+Set r = Range(\"A12\")
+Set two = Range(\"B9:B11,C12\")
+Range(\"A1\").Value = 7
+Range(\"D1\").Font.Bold = True
+Range(\"2:2,9:9\").Delete
+$SHOW_SIX
+Debug.Print r.Address; two.Address; r.Value; Range(\"D1\").Font.Bold
+Err.Clear
+Rows(9).Delete
+Debug.Print Err.Number; r.Address; two.Address; r.Value; Range(\"A1\").Value"
+    assert heard_after(ops, code)? == "1004:723456|$$A$$12$$B$$9:$$B$$11,$$C$$12 12 True| 0 $$A$$11$$B$$9:$$B$$10,$$C$$11 12  7 "
+}
+
+test "protected sheets take values without a format" {
+    // What the cell shows depends on a format that cells of this sheet may not get.
+    let locked = "$OPEN_CELLS$LOCK_DATA"
+    assert heard_after(locked, "Range(\"A1\").Value = Date\n$SHOW_SIX")? == "0:4600023456"
+    assert heard_after(locked, "Range(\"A1\").Value = \"5%\"\n$SHOW_SIX\nDebug.Print Range(\"A1\").NumberFormat")? == "0:0.0523456|General"
+    let open = "$OPEN_CELLS,{\"op\":\"protect_sheet\",\"sheet\":\"Data\",\"allow\":[\"format_cells\"]}"
+    assert heard_after(open, "Range(\"A1\").Value = \"5%\"\nDebug.Print Err.Number; Range(\"A1\").NumberFormat")? == " 0 0%"
+}
+
+test "merged cells are as open as their first cell" {
+    let ops = "$OPEN_CELLS,{\"op\":\"merge\",\"range\":\"Data!D1:D2\"},{\"op\":\"format\",\"range\":\"Data!D1\",\"locked\":false}$LOCK_DATA"
+    assert heard_after(ops, "Range(\"D1:D2\").Value = 5\nDebug.Print Err.Number; [D1]")? == " 0  5 "
+}
+
+test "a table that is not there is on no sheet" {
+    let b = protected_book(r#"{"op":"protect_sheet","sheet":"Other"}"#)?
+    // "Data" is shown and open, but nobody knows whether the table was on "Other".
+    let list = [
+        r#"{"op":"change_table","name":"Gone"}"#, r#"{"op":"resize_table","name":"Gone","range":"A1:B9"}"#, r#"{"op":"add_table_column","name":"Gone"}"#
+        r#"{"op":"delete_table_column","name":"Gone"}"#, r#"{"op":"delete_table","name":"Gone"}"#
+    ]
+    for op in list { assert "$op: ${refusal(b, op)?}" == "$op: There is no table \"Gone\"." }
+}
+
+test "a table is found by its name in capital letters of any language" {
+    let b = open_book()?
+    let ops = [r#"{"op":"set","range":"Other!A1","values":[["a"],[1]]}"#, r#"{"op":"add_table","range":"Other!A1:A2","name":"Größen"}"#, r#"{"op":"protect_sheet","sheet":"Other"}"#]
+    for op in ops { b.apply({ r => no_answer(r) }, std.json.Value.parse(op)?)? }
+    assert refusal(b, r#"{"op":"delete_table","name":"GRÖßEN"}"#)? == LOCKED.replace("Data", "Other")
+}
+
+test "a row that is locked as a whole keeps large areas closed" {
+    let ops = ",{\"op\":\"format\",\"range\":\"Data!A:C\",\"locked\":false},{\"op\":\"format\",\"range\":\"Data!9:9\",\"locked\":true}$LOCK_DATA"
+    // More cells than are looked at one by one.
+    assert heard_after(ops, "Range(\"A:C\").ClearContents\n$SHOW_SIX")? == "1004:123456"
+    assert heard_after(ops, "Range(\"A1:C8\").ClearContents\n$SHOW_SIX")? == "0:"
+}

@@ -105,9 +105,14 @@ fn result_text(name: str, outcome: Result<Outcome, vba.Fault>, heard: Heard, boo
     out.finish()
 }
 
+/// Macros whose changes are the same as in Rust in other operations: here a statement that needs several of them has its own, so
+/// that it can be taken back. Their cells are compared.
+const OTHER_OPS: [str; 3] = ["errors", "merge", "tables_of_the_file"]
+
 /// Compares what Blood and Rust made, and adds what differs.
 fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: str) {
     for key in ["lines", "shown", "fault", "ops", "cells", "sheet", "selection", "notes", "refused", "canceled", "keys", "timer"] {
+        if key == "ops" && is_in(name, OTHER_OPS) { continue }
         let a = if made.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
         let b = if wanted.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
         if a != b { wrong.push("$name $key: ${office_fixtures.difference(a, b)}\n") }

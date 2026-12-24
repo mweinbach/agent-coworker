@@ -162,6 +162,7 @@ fn sheets_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.T
             if name == "move" || name == "copy" {
                 if try { args.bind(["before", "after"])? } is .Ok(given) { if given[0].is_missing() { sheets.reverse() } }
             }
+            if name == "delete" && !leaves_one(m.app.book, sheets) { fail vba.Fault.application("A workbook needs at least one visible sheet.") }
             for id in sheets { let _ = sheet_get(mut m, ask, id, name, mut args)? }
             .Empty
         }
@@ -253,8 +254,11 @@ fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
         }
         "delete" => {
             before_delete(mut m, ask, id)?
+            // Code for the event can have moved it.
+            let place = m.app.book.index(id)?
             m.app.book.delete_sheet(ask, id)?
-            if m.app.active == id { m.app.active = m.app.book.ids[std.num.min(index, m.app.book.ids.len() - 1)] }
+            if m.app.active == id { m.app.active = shown_near(m.app.book, place) }
+            m.app.chosen_sheets.retain() { own => own != id }
             .Bool(true)
         }
         "move" => {
@@ -329,6 +333,23 @@ fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
 
 /// Where the setting of a sheet for what can be selected on it is kept.
 fn selection_key(sheet: u32) -> str { "enableselection $sheet" }
+
+/// The sheet that is shown instead of one that was at a place: the next one that is not hidden, or the last one before it.
+fn shown_near(b: Book, place: u64) -> u32 {
+    let found: Option<u64> = .None
+    for i in 0..b.ids.len() {
+        if b.editor.book.sheets[i].visibility != .Visible { continue }
+        found = .Some(i)
+        if i >= place { break }
+    }
+    b.ids[found ?? 0]
+}
+
+/// Whether a sheet that can be seen stays when these are deleted.
+fn leaves_one(b: Book, sheets: [u32]) -> bool {
+    for i in 0..b.ids.len() { if b.editor.book.sheets[i].visibility == .Visible && !sheets.any({ own => own == b.ids[i] }) { return true } }
+    false
+}
 
 /// How a sheet is chosen: brought to the front of those that are selected together, selected alone, or added to the others.
 @derive(Copy, Eq)
@@ -438,7 +459,7 @@ fn tab_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, na
     m.app.book.apply(ask, move op.done())?
 }
 
-/// The name of a copy of a sheet, which has at most 31 characters.
+/// The name of a copy of a sheet, which has at most 31 characters. Those with a number above 65,535 count twice.
 fn copy_name(b: Book, source: str) -> str {
     let number: u64 = 2
     while true {
@@ -446,9 +467,10 @@ fn copy_name(b: Book, source: str) -> str {
         let out = ""
         let room = 31 - end.len()
         for c in source.chars() {
-            if room == 0 { break }
+            let width: u64 = if c > 0xffff { 2 } else { 1 }
+            if room < width { break }
             std.text.push_char(mut out, c)
-            room -= 1
+            room -= width
         }
         out.push(end)
         if b.editor.book.sheet_index(out).is_none() { return out }
@@ -475,9 +497,14 @@ fn fill_sheets(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheets:
         _ => { fail vba.Fault.new(5) }
     }
     let from = m.app.book.ranges.sheet(range)?
+    let areas = m.app.book.ranges.all(range)?
+    let start = m.app.book.begin(ask)?
     for id in sheets {
         if id == from { continue }
-        for area in m.app.book.ranges.all(range)? { m.app.book.copy_cells(ask, CopyEnd { id: from, area }, CopyEnd { id, area }, what)? }
+        for area in areas {
+            let done = try m.app.book.copy_cells(ask, CopyEnd { id: from, area }, CopyEnd { id, area }, what)
+            if done is .Err(fault) { fail m.app.book.gave_up(ask, move start, move fault)? }
+        }
     }
     .Empty
 }

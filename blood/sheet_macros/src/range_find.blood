@@ -266,8 +266,12 @@ fn replace(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Rang
     let search = Search { pattern: Pattern.new(what, !has_case)?, looks_in: LOOK_IN_FORMULAS }
     search.is_whole = long_of(mut m, ask, given[2], if was_whole { 1 } else { 2 })? == 1
     let sheet = m.app.book.ranges.sheet(range)?
-    for at in matches(mut m, ask, range, search)? {
-        vba.charge_steps(mut m, ask, 1)?
+    let found = matches(mut m, ask, range, search)?
+    let lookup = m.app.book.lookup_steps(index_of(m, range)?)
+    vba.charge_steps(mut m, ask, found.len() * (1 + lookup))?
+    for at in found { m.app.book.guard_writes(sheet, [sheet_model.Area.cell(at.row, at.col)])? }
+    for at in found {
+        vba.charge_steps(mut m, ask, 1 + lookup)?
         let index = m.app.book.index(sheet)?
         let .Some(cell) = m.app.book.editor.book.sheets[index].rows.cell(at.row, at.col) else { continue }
         let text = new.clone()

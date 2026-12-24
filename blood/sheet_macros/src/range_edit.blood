@@ -4,7 +4,27 @@ namespace sheet_macros
 const NO_COPIED_CELLS: str = "There are no copied cells to paste. Macros cannot use the clipboard."
 const NO_ROOM: str = "The copied cells do not fit there."
 
+/// Members that need several operations. All of them are possible, or none is done. [[paste_special]] is one more.
+const SEVERAL_STEPS: [str; 14] = [
+    "copy", "cut", "clear", "clearformats", "insert", "delete", "autofill", "filldown", "fillup", "fillright", "fillleft", "merge", "unmerge"
+    "autofit"
+]
+
 fn range_do(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    // Without a destination, cells are only remembered.
+    let is_kept = is_in(name, ["copy", "cut"]) && args.values.is_empty()
+    if is_kept || !is_in(name, SEVERAL_STEPS) { return range_step(mut m, ask, range, name, mut args)? }
+    let id = m.app.book.ranges.sheet(range)?
+    let start = m.app.book.begin(ask)?
+    if is_in(name, ["insert", "delete"]) && (m.app.clipboard.is_some() || m.app.book.ranges.areas(range).len() > 1) {
+        vba.charge_steps(mut m, ask, m.app.book.ranges.slots.len() / 8)?
+        start.ranges = m.app.book.ranges.known(id)
+    }
+    let done = try range_step(mut m, ask, range, name, mut args)
+    match done { .Ok(value) => value, .Err(fault) => { fail m.app.book.gave_up(ask, move start, fault)? } }
+}
+
+fn range_step(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     let id = m.app.book.ranges.sheet(range)?
     match name {
         "select" | "activate" => {
@@ -34,7 +54,17 @@ fn range_do(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
         "pastespecial" => paste_special(mut m, ask, range, mut args)?
         "clear" => clear_cells(mut m, ask, range, "all")?
         "clearformats" => clear_cells(mut m, ask, range, "formats")?
-        "clearcontents" => { for area in m.app.book.ranges.all(range)? { clear_contents(mut m, ask, id, area)? } }
+        "clearcontents" => {
+            let areas = m.app.book.ranges.all(range)?
+            let index = m.app.book.index(id)?
+            if m.app.book.is_guarded(index) {
+                let cells: u64 = 0
+                for area in areas { cells += std.num.min(area.cells(), MAX_CHECKED) }
+                vba.charge_steps(mut m, ask, cells / 8 + cells * m.app.book.lookup_steps(index))?
+            }
+            m.app.book.guard_writes(id, areas)?
+            for area in areas { clear_contents(mut m, ask, id, area)? }
+        }
         "insert" => insert_cells(mut m, ask, range, mut args)?
         "delete" => delete_cells(mut m, ask, range, mut args)?
         "autofill" => auto_fill(mut m, ask, range, mut args)?
@@ -299,7 +329,7 @@ fn clear_contents(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: 
         return
     }
     let filled = filled_cells(m, index, area)
-    vba.charge_steps(mut m, ask, filled.len())?
+    vba.charge_steps(mut m, ask, filled.len() * (1 + m.app.book.lookup_steps(index)))?
     for at in filled { m.app.book.write(ask, id, at.row, at.col, .Empty)? }
 }
 
@@ -335,6 +365,8 @@ fn insert_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
                 -4161 | -4159 => false
                 _ => { fail vba.Fault.new(1004) }
             }
+            // Protected sheets may allow whole rows and columns to come and go, but never other cells.
+            m.app.book.guard_part(id, "")?
             push_away(mut m, ask, id, area, is_down)?
             is_columns = !is_down
         }
@@ -426,6 +458,7 @@ fn delete_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
             m.app.book.shift(ask, id, whole_lines(area, true))?
             continue
         }
+        m.app.book.guard_part(id, "")?
         if delete_table_rows(mut m, ask, id, area)? { continue }
         let is_up = match long_of(mut m, ask, given[0], if area.rows() > area.cols() { -4159 } else { -4162 })? {
             -4162 | -4121 => true

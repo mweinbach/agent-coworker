@@ -1,0 +1,63 @@
+/// Sheets that are deleted, copied and filled, and macros that were planned.
+namespace sheet_macros
+
+const SHOW_SHEETS: str = "Dim s\nDebug.Print Err.Number & \":\" & ActiveSheet.Name\nFor Each s In Sheets\nDebug.Print s.Name & s.Visible\nNext"
+
+test "a sheet that can be seen is shown after one was deleted" {
+    // Data, Hidden, Other: the one after the deleted sheet is hidden.
+    let add = "Sheets.Add(After:=Sheets(1)).Name = \"Hidden\"\nSheets(\"Hidden\").Visible = False\n"
+    assert heard_after("", "${add}Sheets(\"Data\").Activate\nSheets(\"Data\").Delete\n$SHOW_SHEETS")? == "0:Other|Hidden0|Other-1"
+    assert heard_after("", "${add}Sheets(\"Other\").Activate\nSheets(\"Other\").Delete\n$SHOW_SHEETS")? == "0:Data|Data-1|Hidden0"
+}
+
+test "deleting all sheets that can be seen deletes none" {
+    let all = "1004:Data|Data-1|Other-1"
+    for code in ["Sheets.Delete", "Worksheets(Array(\"Data\", \"Other\")).Delete"] { assert heard_after("", "$code\n$SHOW_SHEETS")? == all }
+    // A hidden sheet doesn't count.
+    let hidden = "Sheets.Add(After:=Sheets(2)).Name = \"Hidden\"\nSheets(\"Hidden\").Visible = False\nSheets(\"Data\").Activate\n"
+    assert heard_after("", "${hidden}Sheets(Array(\"Data\", \"Other\")).Delete\n$SHOW_SHEETS")? == "$all|Hidden0"
+    assert heard_after("", "${hidden}Sheets(Array(\"Data\", \"Hidden\")).Delete\n$SHOW_SHEETS")? == "0:Other|Other-1"
+}
+
+test "the copy of a sheet with a long name of wide letters has a name that fits" {
+    // 15 letters that count twice. 4 places are for the number, and one of the other 27 stays free.
+    let name = ",{\"op\":\"rename_sheet\",\"sheet\":\"Data\",\"name\":\"${"\u{1F600}".repeat(15)}\"}"
+    let copy = "Sheets(1).Copy After:=Sheets(2)\nDebug.Print Err.Number; Sheets.Count; Len(Sheets(3).Name); Right(Sheets(3).Name, 4)"
+    assert heard_after(name, copy)? == " 0  3  17  (2)"
+}
+
+test "filling sheets of which one is protected changes none" {
+    let more = "Sheets.Add(After:=Sheets(2)).Name = \"Last\"\nSheets(\"Last\").Protect\nSheets(\"Data\").Activate\n"
+    let fill = "Sheets(Array(\"Data\", \"Other\", \"Last\")).FillAcrossSheets Sheets(\"Data\").Range(\"A1:B3\")\n"
+    assert heard_after("", "$more${fill}Debug.Print Err.Number & \":\" & Sheets(\"Other\").Range(\"A1\") & \",\" & Sheets(\"Last\").Range(\"A1\")")? == "1004:,"
+    let open = more.replace("Sheets(\"Last\").Protect\n", "")
+    assert heard_after("", "$open${fill}Debug.Print Err.Number & \":\" & Sheets(\"Other\").Range(\"A1\") & \",\" & Sheets(\"Last\").Range(\"B3\")")? == "0:1,6"
+}
+
+/// Plans two macros for times that have passed, and sends the time twice. Gives for each task if it went well, when the next macro
+/// wants to start, and all that was printed until then.
+fn planned(first: str) -> Vec<str> fails { sheet_files.Error, office_files.Error, vba_projects.Error } {
+    let code = "Sub Plan()\nDim t\nt = Now\nApplication.OnTime t - 1 / 86400, \"Second\"\nApplication.OnTime t - 2 / 86400, \"First\"\nEnd Sub
+Sub First()\nDebug.Print \"first\"\n$first\nEnd Sub\nSub Second()\nDebug.Print \"second\"\nEnd Sub"
+    let bytes = with_modules(sheet_files.blank_xlsx(["Data"])?, [("Module1", .Standard, code)])?
+    let heard = Heard {}
+    let s = new_session(true, RUN_LIMITS, 7)
+    let out: Vec<str> = []
+    for step in 0..3 {
+        let what: What = if step == 0 { .Run("Plan") } else { .Timer }
+        let task = Task { bytes: bytes.clone(), file_name: "a.xlsm", sheet: "Data", what }
+        let reply = s.perform({ (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move task)
+        let next = match reply.next_timer { .Some(wait) => "$wait", .None => "none" }
+        out.push("${reply.result.is_ok()} $next ${std.text.join(heard.lines, ",")}")
+    }
+    out
+}
+
+test "planned macros run one after the other, each on its own" {
+    assert planned("")? == ["true 0 ", "true 0 first", "true none first,second"]
+    // An error ends only the macro that has it.
+    assert planned("Error 5")? == ["true 0 ", "false 0 first", "true none first,second"]
+    // The first one can call off the second.
+    let off = "Dim t\nt = Now\nApplication.OnTime t - 1 / 86400, \"Second\", , False"
+    assert planned(off)? == ["true 0 ", "true none first", "true none first"]
+}

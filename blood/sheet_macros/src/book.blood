@@ -418,7 +418,8 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
     b.keep_written(WrittenCell { id, row, cell, typed })
     if new_format is .Some(format) {
         let at = b.formats.place(b.editor.book.style(style).number_format)
-        if b.formats.at(at).is_general() {
+        // Where cells may not be formatted, the value is written without the format.
+        if b.formats.at(at).is_general() && b.may(index, "format_cells") {
             let look = std.json.object()
             look.push("number_format", json_text(format))
             b.look(ask, id, own, move look.finish())?

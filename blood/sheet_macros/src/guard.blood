@@ -77,11 +77,16 @@ fn is_same_protection(own: Trust, before: Option<sheet_model.Protection>, now: O
     sheet_parts.fits_password(hash, text) catch { sheet_parts.Error { .. } => false }
 }
 
+/// Whether a sheet has no protection or allows something, by its name in the operations.
+fn Book.may(b: Book, index: u64, part: str) -> bool {
+    if !b.is_guarded(index) { return true }
+    if b.editor.book.sheets[index].protection is .Some(own) { own.allows(part) } else { true }
+}
+
 /// Fails unless a protected sheet allows something, by its name in the operations.
 fn Book.guard_part(b: Book, id: u32, part: str) fails { vba.Fault } {
     let index = b.index(id)?
-    if !b.is_guarded(index) { return }
-    if b.editor.book.sheets[index].protection is .Some(own) { if own.allows(part) { return } }
+    if b.may(index, part) { return }
     fail sheet_locked(b.editor.book.sheets[index].name)
 }
 
@@ -90,6 +95,34 @@ fn Book.guard_cells(b: Book, index: u64, area: sheet_model.Area) fails { vba.Fau
     if !b.is_guarded(index) || (b.is_open(index, area) && !b.is_in_fixed_pivot(index, area)) { return }
     fail sheet_locked(b.editor.book.sheets[index].name)
 }
+
+/// Fails before the first of many cells is written when one of them is locked, so that none is written then.
+fn Book.guard_writes(b: Book, id: u32, areas: [sheet_model.Area]) fails { vba.Fault } {
+    let index = b.index(id)?
+    if !b.is_guarded(index) { return }
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
+    for area in areas {
+        if b.is_open(index, area) && !b.is_in_fixed_pivot(index, area) { continue }
+        if area.cells() > MAX_CHECKED { fail sheet_locked(sheet.name) }
+        // Some cells can be open for another reason than others, and merged cells are only their first one.
+        for row in area.top..area.bottom + 1 {
+            for col in area.left..area.right + 1 {
+                if sheet.merge_at(row, col) is .Some(m) { if m.top != row || m.left != col { continue } }
+                b.guard_cells(index, sheet_model.Area.cell(row, col))?
+            }
+        }
+    }
+}
+
+/// What it costs to look a cell up in the lists of a sheet that has many merged cells, and the like. Usually nothing.
+fn Book.lookup_steps(b: Book, index: u64) -> u64 {
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
+    let ranges = if b.is_guarded(index) { sheet.edit_ranges.len() } else { 0 }
+    (sheet.merges.len() + sheet.tables.len() + ranges + b.arrays.len()) / PLACES_OF_STEP
+}
+
+/// Places in a list that are looked through in one step.
+const PLACES_OF_STEP: u64 = 32
 
 fn Book.is_unlocked(b: Book, style: u32) -> bool { b.editor.book.style(style).unlocked }
 
@@ -117,7 +150,14 @@ fn Book.every_style(b: Book, index: u64, area: sheet_model.Area, passes: sheet_m
         if !passes(b.editor.book.style(style)) { return false }
     }
     for place in sheet.rows.range(area.top, area.bottom) {
-        for cell in sheet.rows.row(place).cells_in(area.left, area.right) { if !passes(b.editor.book.style(cell.style)) { return false } }
+        let stored: u32 = 0
+        for cell in sheet.rows.row(place).cells_in(area.left, area.right) {
+            if !passes(b.editor.book.style(cell.style)) { return false }
+            stored += 1
+        }
+        // The look of the row is that of its other cells.
+        if stored == area.cols() { continue }
+        if sheet.rows.row(place).style is .Some(style) { if !passes(b.editor.book.style(style)) { return false } }
     }
     true
 }
@@ -164,8 +204,9 @@ fn Book.named_index(b: Book, sheet: Option<str>) -> Option<u64> {
     .Some(at.to_u64())
 }
 
-/// The sheet that an operation is about when it does not change the contents of cells.
-fn Book.guarded_index(b: Book, op: std.json.Value, name: str) -> Option<u64> {
+/// The sheet that an operation is about when it does not change the contents of cells. None when there is no such sheet, so that
+/// the operation is not possible anyway. Fails for a table that is not there: nobody knows which sheet it would change.
+fn Book.guarded_index(b: Book, op: std.json.Value, name: str) -> Option<u64> fails { vba.Fault } {
     for key in ["range", "columns", "rows", "to", "at"] {
         let .Some(text) = field_text(op, key) else { continue }
         let range = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => { continue } }
@@ -175,8 +216,9 @@ fn Book.guarded_index(b: Book, op: std.json.Value, name: str) -> Option<u64> {
     if sheet.is_none() && name.contains("table") {
         if field_text(op, "name") is .Some(table) {
             for i in 0..b.editor.book.sheets.len() {
-                for own in b.editor.book.sheets[i].tables { if std.text.eq_ignore_ascii_case(own.name, table) { return .Some(i) } }
+                for own in b.editor.book.sheets[i].tables { if sheet_formulas.same_name(own.name, table) { return .Some(i) } }
             }
+            for i in 0..b.ids.len() { if b.is_guarded(i) { fail vba.Fault.application("There is no table \"$table\".") } }
         }
     }
     b.named_index(sheet)
@@ -199,7 +241,7 @@ fn Book.guard(b: Book, op: std.json.Value) fails { vba.Fault } {
     let is_look = part.is_none() && field_is(op, "what", "formats")
     if is_look { part = .Some("format_cells") }
     if part is .Some(own) {
-        if !b.guard_pivots(op, name)? { if b.guarded_index(op, name) is .Some(index) { b.guard_part(b.ids[index], own)? } }
+        if !b.guard_pivots(op, name)? { if b.guarded_index(op, name)? is .Some(index) { b.guard_part(b.ids[index], own)? } }
         if is_look { b.guard_formats(op)? }
         if name == "format" {
             if place_in(op, "range") is .Some(place) { if b.named_index(place.sheet) is .Some(index) { b.guard_lock(index, place.area, op)? } }
@@ -225,7 +267,11 @@ fn Book.guard_revision(mut b: Book, at: u64) fails { vba.Fault } {
         let range = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => { continue } }
         if range.sheet.is_some() { sheet = range.sheet.clone() }
     }
-    let .Some(own) = sheet else { return }
+    let .Some(own) = sheet else {
+        // An operation that was taken out has no sheet.
+        if b.log[at].is_null() { return }
+        fail vba.Fault.application("What this changes is on a sheet that is not known, and others are protected.")
+    }
     // The sheet can have another name since then.
     b.work += (b.log.len() - at) / 16
     for i in at + 1..b.log.len() {

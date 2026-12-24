@@ -138,17 +138,21 @@ fn on_key(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vb
     .Empty
 }
 
-/// Runs the macros whose time has come.
+/// Runs the first macro whose time has come. The others stay planned, and [[Excel.next_timer]] says that it is their turn at once: each
+/// one can still be called off, and none is lost when this one fails.
 fn run_timers(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
     let now = time_now(ask) + SAME_TIME
-    let due: Vec<Timer> = []
-    let rest: Vec<Timer> = []
-    for timer in std.mem.take(mut m.app.schedule.timers) { if timer.at <= now { due.push(timer.clone()) } else { rest.push(timer.clone()) } }
-    m.app.schedule.timers = rest
-    due.sort_by() { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
-    for timer in due {
+    while true {
+        let first: Option<u64> = .None
+        for i in 0..m.app.schedule.timers.len() {
+            let at = m.app.schedule.timers[i].at
+            if at <= now { if first is .Some(own) { if at < m.app.schedule.timers[own].at { first = .Some(i) } } else { first = .Some(i) } }
+        }
+        let .Some(place) = first else { return }
+        let timer = m.app.schedule.timers.remove(place) catch { std.NotFound { .. } => { return } }
         if now > (timer.latest ?? now) + SAME_TIME { continue }
         let _ = run_named(mut m, ask, timer.name, [])?
+        return
     }
 }
 

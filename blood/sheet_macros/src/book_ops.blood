@@ -158,6 +158,11 @@ fn Book.revise(mut b: Book, ask: vba.Request -> vba.Reply, at: u64, move op: std
     b.log[at] = op
     if at >= b.applied { return }
     b.settle_headers(ask)?
+    b.rewind(ask, at)?
+}
+
+/// Takes the editor back to before an operation that it has seen, and applies the log from there on as it is now.
+fn Book.rewind(mut b: Book, ask: vba.Request -> vba.Reply, at: u64) fails { vba.Fault } {
     b.drop_draft()
     // The last state that had not seen the operation.
     while !b.points.is_empty() {
@@ -177,6 +182,45 @@ fn Book.revise(mut b: Book, ask: vba.Request -> vba.Reply, at: u64, move op: std
     b.formulas = sheet_formulas.Formulas.new()
     b.points.clear()
     b.run_ops(ask, .None)?
+}
+
+/// Where a statement began that needs several operations. When one of them is not possible, [[Book.take_back]] undoes the others.
+struct Beginning {
+    logged: u64
+    touched: Vec<sheet_formulas.Place>
+    /// The cells of ranges, when the statement moves whole rows or columns more than once.
+    ranges: Vec<KnownRange>
+}
+
+/// The cells of a range at a time.
+struct KnownRange { slot: u32, turn: u32, areas: Vec<sheet_model.Area> }
+
+/// Remembers how everything is before a statement that needs several operations.
+fn Book.begin(mut b: Book, ask: vba.Request -> vba.Reply) -> Beginning fails { vba.Fault } {
+    b.settle_headers(ask)?
+    b.flush()
+    Beginning { logged: b.log.len(), touched: b.touched.clone(), ranges: [] }
+}
+
+/// Makes the workbook what it was at the beginning of a statement.
+fn Book.take_back(mut b: Book, ask: vba.Request -> vba.Reply, move start: Beginning) fails { vba.Fault } {
+    let Beginning { logged, touched, ranges } = start
+    b.written.clear()
+    b.typed_texts.clear()
+    b.looks.clear()
+    b.log.truncate(logged)
+    // Another stamp than any before.
+    b.writes += 1
+    b.touched = touched
+    b.ranges.put_back(ranges)
+    if b.applied > logged { b.rewind(ask, logged)? } else { b.run_ops(ask, .None)? }
+}
+
+/// Undoes a statement that failed, and gives its error.
+fn Book.gave_up(mut b: Book, ask: vba.Request -> vba.Reply, move start: Beginning, move fault: vba.Fault) -> vba.Fault fails { vba.Fault } {
+    // Nothing is left of a macro that has to stop.
+    if fault.kind != .Limit && fault.kind != .Stopped { b.take_back(ask, move start)? }
+    fault
 }
 
 /// Gives an operation in the log another value for a key.

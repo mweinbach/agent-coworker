@@ -175,6 +175,34 @@ fn Ranges.free_unheld(mut r: Ranges) {
     }
 }
 
+/// The cells of all ranges of a sheet, for [[Ranges.put_back]].
+fn Ranges.known(r: Ranges, sheet: u32) -> Vec<KnownRange> {
+    let out: Vec<KnownRange> = []
+    for i in 0..r.slots.len() {
+        if r.slots[i].sheet != sheet || r.slots[i].count == 0 { continue }
+        let own = Range { slot: i.to_u32(), turn: r.slots[i].turn }
+        out.push(KnownRange { slot: own.slot, turn: own.turn, areas: r.areas(own) })
+    }
+    out
+}
+
+/// Gives ranges the cells again that they had, unless nobody holds them any more.
+fn Ranges.put_back(mut r: Ranges, known: [KnownRange]) {
+    for own in known {
+        if !r.is_alive(Range { slot: own.slot, turn: own.turn }) { continue }
+        r.set_areas(own.slot.to_u64(), own.areas)
+    }
+}
+
+/// Gives a range other cells, which can be none.
+fn Ranges.set_areas(mut r: Ranges, slot: u64, areas: [sheet_model.Area]) {
+    r.more -= r.slots[slot].more.len()
+    r.slots[slot].more.clear()
+    r.slots[slot].count = areas.len.to_u32()
+    for i in 0..areas.len { if i == 0 { r.slots[slot].first = areas[0] } else { r.slots[slot].more.push(areas[i]) } }
+    r.more += r.slots[slot].more.len()
+}
+
 /// Lets all ranges of a sheet follow rows or columns that were added or removed.
 fn Ranges.shift(mut r: Ranges, sheet: u32, shift: sheet_formulas.Shift) {
     for slot in mut r.slots {

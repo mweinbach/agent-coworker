@@ -1,0 +1,232 @@
+/// Slides that are made up, and slides that are damaged: a stage has to stay the slide, and nothing may trap.
+namespace slide_shows
+
+@derive(Copy)
+struct Random { state: u64 }
+
+fn Random.next(mut r: Random, below: u64) -> u64 {
+    r.state = r.state * 48271 % 2147483647
+    r.state % below
+}
+
+fn Random.is_one_in(mut r: Random, count: u64) -> bool { r.next(count) == 0 }
+
+/// One of these.
+fn Random.pick(mut r: Random, all: [str]) -> str { all[r.next(all.len)].clone() }
+
+const LOOKS: [str; 8] = [
+    "", "<a:noFill/>", RED, BLUE_WITH_LINE, PALE, GRADIENT, "$OLD_BOX$SHADOW", "<a:noFill/><a:ln w=\"38100\"><a:solidFill><a:srgbClr val=\"AA5500\"/></a:solidFill><a:prstDash val=\"dash\"/></a:ln>",
+]
+
+const LETTERS: [str; 13] = ["a", " ", "\t", "fi", "é", "e\u{301}", "漢", "ש", "\u{200d}", "👩‍👩‍👧", "word ", "\u{a0}", "-"]
+
+fn Random.text(mut r: Random, most: u64) -> str {
+    let out = ""
+    for _ in 0..r.next(most) { out.push(r.pick(LETTERS)) }
+    out
+}
+
+/// What the text of the random slides may have.
+@derive(Copy, Eq)
+enum Letters {
+    /// Only letters,
+    Plain
+    /// or lines and colors, which are cut at the edges of letters.
+    Decorated
+}
+
+fn Random.paragraphs(mut r: Random, letters: Letters) -> str {
+    let out = ""
+    for _ in 0..r.next(4) {
+        out.push("<a:p>")
+        if r.is_one_in(3) { out.push("<a:pPr marL=\"342900\" indent=\"-342900\" algn=\"${r.pick(["l", "ctr", "r", "just"])}\"><a:buChar char=\"•\"/></a:pPr>") }
+        for _ in 0..r.next(3) {
+            let more = r.pick(["", " b=\"1\"", " i=\"1\"", " sz=\"1200\"", " baseline=\"30000\""]).replace("sz=\"1200\"", "cap=\"all\"")
+            let inside = r.pick(["", RED, PALE])
+            if letters == .Decorated {
+                more.push(r.pick(["", " u=\"sng\"", " strike=\"sngStrike\""]))
+                inside.push(r.pick(["", "<a:highlight><a:srgbClr val=\"FFFF00\"/></a:highlight>"]))
+            }
+            out.push(run(more, inside, r.text(12)))
+        }
+        out.push("</a:p>")
+    }
+    out
+}
+
+fn Random.place(mut r: Random) -> str {
+    let more = r.pick(["", "", " rot=\"1800000\"", " rot=\"5400000\"", " flipH=\"1\"", " flipV=\"1\" rot=\"-2700000\""])
+    // Some are outside of the slide, or have no size.
+    let (x, y) = (r.next(1100).to_f64() - 150.0, r.next(700).to_f64() - 100.0)
+    let w = if r.is_one_in(12) { 0.0 } else { 10.0 + r.next(400).to_f64() }
+    let h = if r.is_one_in(12) { 0.0 } else { 10.0 + r.next(250).to_f64() }
+    place_of(more, x, y, w, h)
+}
+
+/// Some shapes, in groups too. Their numbers are between 2 and 9, so some have the same.
+fn Random.shapes(mut r: Random, letters: Letters, depth: u64) -> str {
+    let out = ""
+    for _ in 0..1 + r.next(6) {
+        let id = "${2 + r.next(8)}"
+        if depth < 3 && r.is_one_in(6) {
+            let (place, inside) = (r.place(), r.shapes(letters, depth + 1))
+            out.push("<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"$id\" name=\"Group\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${place.replace("</a:xfrm>", "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"6000000\" cy=\"4000000\"/></a:xfrm>")}</p:grpSpPr>$inside</p:grpSp>")
+            continue
+        }
+        if r.is_one_in(10) {
+            let cell = "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>${paragraph(r.text(6))}</a:txBody><a:tcPr/></a:tc>"
+            out.push("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"$id\" name=\"Table\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>${r.place().replace("a:xfrm", "p:xfrm")}<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w=\"900000\"/><a:gridCol w=\"900000\"/></a:tblGrid><a:tr h=\"300000\">$cell$cell</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
+            continue
+        }
+        out.push(shape_at(id, r.place(), Frame { geometry: r.pick(["rect", "roundRect", "ellipse", "star5", "line", "wedgeRoundRectCallout", "nothing"]), look: r.pick(LOOKS) }, r.paragraphs(letters)))
+    }
+    out
+}
+
+/// Effects of all kinds on shapes that are there, and on some that aren't.
+fn Random.effects(mut r: Random) -> Vec<Moved> {
+    let kinds = slide_motion.effect_kinds()
+    let out: Vec<Moved> = []
+    for _ in 0..r.next(9) {
+        let kind: view slide_motion.EffectKind = kinds[r.next(kinds.len())]
+        let (from, more) = (r.next(4), r.next(3))
+        let one = Moved { name: kind.name.clone(), class: .Some(kind.class), shape: "${2 + r.next(9)}" }
+        one.part = match r.next(5) { 0 | 1 => .Whole, 2 => .Body, 3 => .Paragraphs(from, from + more), _ => .Letters(from * 3, from * 3 + more * 5) }
+        one.start = match r.next(3) { 0 => .Click, 1 => .With, _ => .After }
+        if r.is_one_in(3) { one.spread = .Some(if r.is_one_in(2) { .Word } else { .Letter }) }
+        out.push(one)
+    }
+    out
+}
+
+/// Makes slides, takes each apart, and says where it isn't what it was. Of cut lines the edges are a little lighter.
+fn lost_slides(seed: u64, times: u64, letters: Letters) -> str fails { office_files.Error, drawing_raster.Error } {
+    let r = Random { state: seed }
+    let (slack, most): (i64, u64) = if letters == .Plain { (2, 0) } else { (70, 4) }
+    let wrong = ""
+    let moves: u64 = 0
+    for i in 0..times {
+        let deck = deck_with([r.shapes(letters, 0)])?
+        animate(mut deck, slide_part(1), r.effects())?
+        let off = lost_pixels(mut deck, slack)?
+        if off[0] > most || off[1] > most { wrong.push("slide $i of $seed: ${off[0]} and ${off[1]}; ") }
+        moves += staged(mut deck, .Moving)?.actors.len()
+    }
+    if moves * 3 < times { "only $moves shapes moved" } else { wrong }
+}
+
+test "random slides stay what they are, part 1" { assert lost_slides(5, 40, .Plain)? == "" }
+
+test "random slides stay what they are, part 2" { assert lost_slides(77, 40, .Plain)? == "" }
+
+test "random slides stay what they are, part 3" { assert lost_slides(4321, 40, .Plain)? == "" }
+
+test "random slides with lines and colors stay what they are, part 1" { assert lost_slides(6, 40, .Decorated)? == "" }
+
+test "random slides with lines and colors stay what they are, part 2" { assert lost_slides(909, 40, .Decorated)? == "" }
+
+test "odd texts are cut without harm" {
+    let r = Random { state: 7 }
+    for kind in ["lt", "wd"] {
+        for _ in 0..25 {
+            let text = "x${r.text(60)}"
+            let deck = deck_with([text_shape("<a:p>${run(if r.is_one_in(2) { " i=\"1\"" } else { "" }, "", text)}</a:p>")])?
+            set_timing(mut deck, one_effect(ENTRANCE, iterate(kind, "")))?
+            let s = staged(mut deck, .Moving)?
+            let .Some(effect) = s.timeline.effect(s.timeline.effects()[0]) else { assert false }
+            assert effect.length().is_finite()
+            let seen = seen_bits(s, effect.length())
+            assert !seen.is_empty()
+            for one in seen { assert one == 1.0 }
+            assert lost_pixels(mut deck, 2)? == [0, 0]
+        }
+    }
+}
+
+/// Values that files from strangers have in the place of sensible ones.
+const ODD_VALUES: [str; 24] = [
+    "", "0", "-1", "1", "7", "100", "25000", "100000", "-100000", "5400000", "12700", "99999999999", "-99999999999", "2147483647", "1e308", "NaN", "inf", "x", "4", "0.00000001", "indefinite", "none", "FF0000", "18446744073709551615",
+]
+
+/// The text with other values for some attributes, or with a piece twice or not at all.
+fn Random.changed(mut r: Random, source: str) -> str {
+    let out = source.clone()
+    for _ in 0..1 + r.next(5) {
+        let from = r.next(out.len())
+        if r.is_one_in(8) {
+            let (open, close) = if r.is_one_in(2) { ("<p:sp>", "</p:sp>") } else { ("<p:cBhvr>", "</p:cBhvr>") }
+            let start = out.find_from(open, from) catch { NotFound { .. } => continue }
+            let end = (out.find_from(close, start) catch { NotFound { .. } => continue }) + close.len()
+            let piece = out[start..end].clone()
+            out = if r.is_one_in(2) { "${out[0..start]}$piece${out[start..out.len()]}" } else { "${out[0..start]}${out[end..out.len()]}" }
+            continue
+        }
+        let start = (out.find_from("=\"", from) catch { NotFound { .. } => continue }) + 2
+        let end = out.find_from("\"", start) catch { NotFound { .. } => continue }
+        out = "${out[0..start]}${r.pick(ODD_VALUES)}${out[end..out.len()]}"
+    }
+    out
+}
+
+/// All of a stage has to be made of numbers that can be drawn, and there may not be too much of it.
+fn check_stage(s: Stage) {
+    let bits: u64 = 0
+    assert s.actors.len() <= MAX_ACTORS
+    for a in s.actors {
+        assert is_finite(a.frame) && a.layers.len() <= MAX_PARTS + 1
+        for l in a.layers {
+            assert is_finite(l.rect) && is_finite(l.frame)
+            for look in l.looks { assert is_finite(look.rect) }
+            for b in l.bits { assert is_finite(b.rect) && is_finite(b.frame) }
+            bits += l.bits.len()
+        }
+    }
+    assert bits <= MAX_BITS
+    let _ = s.opening(.Whole)
+    let (poses, playing) = (Poses.of(s), slide_motion.Playing.new())
+    for i in 0..4 {
+        if playing.next(s.timeline, i.to_f64()).is_none() { break }
+        poses.play(s.timeline, playing, i.to_f64() + 0.4)
+        for a in poses.actors {
+            let _ = a.is_at_rest()
+            for n in 0..a.layers.len() { for worn in a.layers[n].own.outfit.worn { if worn.look is .Some(look) { assert look < a.layers[n].own.looks.len() } } }
+        }
+    }
+}
+
+/// Damages two slides again and again, and shows them.
+fn show_damaged(seed: u64, times: u64) -> str fails { office_files.Error } {
+    let r = Random { state: seed }
+    let refused: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        for _ in 0..times {
+            let deck = deck_with([r.shapes(.Decorated, 0), r.shapes(.Decorated, 0)])?
+            for n in 1u64..3 {
+                animate(mut deck, slide_part(n), r.effects())?
+                deck.package.set(slide_part(n), std.bytes.of_str(r.changed(deck.package.text(slide_part(n))?)))
+            }
+            let stages: Vec<Stage> = []
+            for n in 1u64..3 { for split in [Split.Moving, .Everything] {
+                let s = Stage.of(mut drawer, mut deck, slide_part(n), n, split) catch { office_files.Error { .. } => {
+                    refused += 1
+                    continue
+                } }
+                check_stage(s)
+                if split == .Everything { stages.push(s) }
+                let _ = media_spots(mut drawer, mut deck, slide_part(n)) catch { office_files.Error { .. } => [] }
+            } }
+            if stages.len() < 2 { continue }
+            for by in [slide_motion.MorphBy.Object, .Word, .Character] {
+                check_ways(mut drawer, stages[0].morph(stages[1], by, drawer)) catch { drawing_raster.Error { .. } => return "a picture of $seed can't be drawn" }
+            }
+        }
+    }
+    if refused * 4 > times * 4 { "$refused are refused" } else { "" }
+}
+
+test "damaged slides do no harm, part 1" { assert show_damaged(3, 40)? == "" }
+
+test "damaged slides do no harm, part 2" { assert show_damaged(1234, 40)? == "" }
+
+test "damaged slides do no harm, part 3" { assert show_damaged(98765, 40)? == "" }

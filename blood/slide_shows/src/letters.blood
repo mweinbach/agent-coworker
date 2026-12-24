@@ -1,0 +1,359 @@
+// Cuts drawn text into its words and letters, for effects that move them one after another.
+
+namespace slide_shows
+
+/// How often a line or color behind text is compared with the places of letters on one slide. What comes later isn't drawn
+/// with letters that move by themselves.
+const MAX_COMPARED: u64 = 4_000_000
+
+/// Where a paragraph is cut.
+@derive(Copy, Eq)
+enum Grain {
+    /// Only where a range of letters starts or ends.
+    Ranges,
+    Words,
+    Letters,
+}
+
+fn Grain.rank(g: Grain) -> u64 { match g { .Ranges => 0, .Words => 1, .Letters => 2 } }
+
+fn Grain.number(g: Grain, spot: slide_motion.Spot) -> u64 { match g { .Ranges => 0, .Words => spot.word, .Letters => spot.letter } }
+
+/// The first and last character of some letters.
+@derive(Copy, Eq)
+struct Stretch { from: u64, to: u64 }
+
+/// The places where a text is cut.
+struct Cuts {
+    grain: Grain = .Ranges,
+    /// Ranges of letters that move by themselves, by their start and by their end.
+    by_start: Vec<Stretch> = [],
+    by_end: Vec<Stretch> = [],
+}
+
+fn Cuts.of(grain: Grain, move ranges: Vec<Stretch>) -> Cuts {
+    let by_end = ranges.clone()
+    let by_start: Vec<Stretch> = move ranges
+    by_start.sort_unstable_by { a, b => a.from.cmp(b.from) }
+    by_end.sort_unstable_by { a, b => a.to.cmp(b.to) }
+    Cuts { grain, by_start, by_end }
+}
+
+/// Whether two letters stay together. `b` comes after `a`, so all pairs of neighbours together look at each range twice.
+fn Cuts.joins(c: Cuts, a: slide_motion.Spot, b: slide_motion.Spot) -> bool {
+    if c.grain.number(a) != c.grain.number(b) { return false }
+    if b.from <= a.from { return true }
+    // A range that ends in between and has the first,
+    let i = lower_end(c.by_end, a.from)
+    while i < c.by_end.len() && c.by_end[i].to < b.from {
+        if c.by_end[i].from <= a.from { return false }
+        i += 1
+    }
+    // or one that starts in between and has the second.
+    i = lower_start(c.by_start, a.from + 1)
+    while i < c.by_start.len() && c.by_start[i].from <= b.from {
+        if c.by_start[i].to >= b.from { return false }
+        i += 1
+    }
+    true
+}
+
+/// The first range that ends at a character or later.
+fn lower_end(all: Vec<Stretch>, at: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].to < at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The first range that starts at a character or later.
+fn lower_start(all: Vec<Stretch>, at: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].from < at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Some neighbouring letters, with what draws them.
+struct Bit {
+    spot: slide_motion.Spot,
+    /// What is behind them, they themselves, and what is over them.
+    under: Vec<drawing.Op> = [],
+    runs: Vec<drawing.GlyphRun> = [],
+    over: Vec<drawing.Op> = [],
+    /// The room of the letters on each of their lines.
+    cells: Vec<drawing.Rect> = [],
+}
+
+/// The letters without what is drawn behind or below them.
+fn Bit.text(b: Bit) -> str {
+    let out = ""
+    for run in b.runs { out.push(run.text) }
+    out
+}
+
+/// All that draws them.
+fn Bit.into_ops(move b: Bit) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = Vec.with_capacity(b.under.len() + b.runs.len() + b.over.len())
+    out.append_move(std.mem.replace(mut b.under, []))
+    for run in move b.runs { out.push(.Glyphs(move run)) }
+    for op in move b.over { out.push(move op) }
+    out
+}
+
+/// Whether two cells are next to each other on one line.
+fn is_beside(a: drawing.Rect, b: drawing.Rect) -> bool {
+    let gap = std.f64.max(b.x - a.x - a.w, a.x - b.x - b.w)
+    let apart = a.y - b.y
+    apart < a.h * 0.5 && -apart < a.h * 0.5 && gap < a.h * 0.5
+}
+
+/// Makes the last cell wider, if the new one is beside it.
+fn Bit.widen(mut b: Bit, cell: drawing.Rect) -> bool {
+    let count = b.cells.len()
+    if count == 0 { return false }
+    let last = b.cells[count - 1]
+    if !is_beside(last, cell) { return false }
+    let right = std.f64.max(last.x + last.w, cell.x + cell.w)
+    last.x = std.f64.min(last.x, cell.x)
+    last.w = right - last.x
+    b.cells[count - 1] = last
+    true
+}
+
+/// Goes through a paragraph from one letter to the next.
+struct Slicer {
+    /// What the file says, and how much of it was drawn already.
+    source: view Vec<slide_motion.Lettered>,
+    at: u64 = 0,
+    /// The last letter.
+    previous: Option<slide_motion.Spot> = .None,
+    /// Spaces before the first letter.
+    before: Vec<drawing.Rect> = [],
+}
+
+fn is_space(letter: u32) -> bool { std.text.is_whitespace(std.text.Char(letter)) }
+
+/// The part of a run's text between two places, or nothing when it has no such part.
+fn text_between(run: drawing.GlyphRun, from: u64, to: u64) -> view str {
+    if from <= to && to <= run.text.len() && run.text.is_char_boundary(from) && run.text.is_char_boundary(to) { run.text[from..to] } else { run.text[0..0] }
+}
+
+/// The place of the next letters in the file. Nothing if there was never one.
+fn Slicer.take(mut s: Slicer, count: u64) -> Option<slide_motion.Spot> {
+    // Spaces at the end of a line are in the file, but not drawn.
+    while s.at < s.source.len() && is_space(s.source[s.at].letter) { s.at += 1 }
+    let end = s.at + std.num.min(count, s.source.len() - s.at)
+    let spot = if end > s.at {
+        let first = s.source[s.at].spot
+        slide_motion.Spot { to: s.source[end - 1].spot.to, ..first }
+    } else { s.previous? }
+    s.at = end
+    s.previous = .Some(spot)
+    .Some(spot)
+}
+
+/// The glyphs in the order of their text.
+fn in_text_order(run: drawing.GlyphRun) -> Vec<drawing.Glyph> {
+    let out = run.glyphs.clone()
+    let is_sorted = true
+    for i in 1..out.len() { if out[i - 1].text > out[i].text { is_sorted = false } }
+    if !is_sorted { out.sort_by { a, b => a.text.cmp(b.text) } }
+    out
+}
+
+/// Cuts one glyph run, and adds its letters to the last bit or to new ones. There may be `most` bits.
+fn Slicer.cut_run(mut s: Slicer, run: drawing.GlyphRun, cuts: Cuts, most: u64, mut out: Vec<Bit>) {
+    let glyphs = in_text_order(run)
+    // Letters of this run follow each other in one run of the last bit. Its glyphs keep the places of the old run until then.
+    let is_open = false
+    let (left, right): (f64, f64) = (0.0, 0.0)
+    let first: u64 = 0
+    while first < glyphs.len() {
+        let start = glyphs[first].text
+        let last = first
+        while last < glyphs.len() && glyphs[last].text == start { last += 1 }
+        let text = text_between(run, start, if last < glyphs.len() { glyphs[last].text } else { run.text.len() })
+        let (own_left, width): (f64, f64) = (std.f64.INFINITY, 0.0)
+        for i in first..last {
+            own_left = std.f64.min(own_left, glyphs[i].x)
+            width += glyphs[i].advance
+        }
+        let count: u64 = 0
+        let is_blank = true
+        for c in text.chars() {
+            count += 1
+            if !is_space(c) { is_blank = false }
+        }
+        let cell = drawing.Rect.new(run.x + own_left, run.y - run.size, width, run.size * 1.4)
+        let from = first
+        first = last
+        if is_blank {
+            // A line below the text goes on below its spaces, even where a line has nothing else.
+            if out.is_empty() { s.before.push(cell) } else if !out[out.len() - 1].widen(cell) { out[out.len() - 1].cells.push(cell) }
+            continue
+        }
+        let before = s.previous
+        let .Some(spot) = s.take(count) else { continue }
+        let joins = if out.is_empty() { false } else if out.len() >= most { true } else if before is .Some(one) { cuts.joins(one, spot) } else { false }
+        if !joins {
+            if is_open { settle_run(mut out[out.len() - 1], run, left, right) }
+            is_open = false
+            let cells = std.mem.replace(mut s.before, [])
+            cells.push(cell)
+            out.push(Bit { spot, cells: move cells })
+        }
+        let at = out.len() - 1
+        if joins {
+            out[at].spot.to = std.num.max(out[at].spot.to, spot.to)
+            if !out[at].widen(cell) { out[at].cells.push(cell) }
+        }
+        if !is_open {
+            out[at].runs.push(drawing.GlyphRun { face: run.face, size: run.size, color: run.color, x: run.x, y: run.y, width: 0.0, glyphs: Vec.with_capacity(last - from), text: "" })
+            is_open = true
+            left = own_left
+            right = own_left + width
+        }
+        left = std.f64.min(left, own_left)
+        right = std.f64.max(right, own_left + width)
+        let piece = out[at].runs.len() - 1
+        let offset = out[at].runs[piece].text.len()
+        for i in from..last { out[at].runs[piece].glyphs.push(drawing.Glyph { text: offset, ..glyphs[i] }) }
+        out[at].runs[piece].text.push(text)
+    }
+    if is_open { settle_run(mut out[out.len() - 1], run, left, right) }
+}
+
+/// Lets the last run of a bit start at its first letter.
+fn settle_run(mut bit: Bit, run: drawing.GlyphRun, left: f64, right: f64) {
+    let last = bit.runs.len() - 1
+    bit.runs[last].x = run.x + left
+    bit.runs[last].width = right - left
+    for glyph in mut bit.runs[last].glyphs { glyph.x -= left }
+}
+
+/// What may still be spent on one slide.
+@derive(Copy)
+struct Room {
+    /// Words and letters that move by themselves.
+    bits: u64,
+    /// Drawing steps and points that are copied for other looks and letters.
+    copies: u64 = 1_000_000,
+    compared: u64 = MAX_COMPARED,
+}
+
+/// Takes from what may be copied, if there is enough.
+fn Room.spend(mut r: Room, weight: u64) -> bool {
+    if weight > r.copies { return false }
+    r.copies -= weight
+    true
+}
+
+/// How much memory and work these steps are.
+fn weight_of(ops: [drawing.Op]) -> u64 {
+    let sum = ops.len
+    for op in ops {
+        match op {
+            .Path(p) => sum += p.path.segments.len()
+            .Glyphs(run) => sum += run.glyphs.len()
+            .Group(g) => sum += weight_of(g.ops)
+            .Shadow(s) => sum += weight_of(s.ops)
+            _ => sum += 1
+        }
+    }
+    sum
+}
+
+/// What a line or color goes over. The area that it may touch is larger, and would reach into the letters beside it.
+fn reach_of(op: drawing.Op, area: drawing.Rect) -> drawing.Rect {
+    let .Path(p) = op else { return area }
+    let (left, right): (f64, f64) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for segment in p.path.segments {
+        let end = match segment { .Move(to) => to, .Line(to) => to, .Quad(_, to) => to, .Cubic(_, _, to) => to, .Close => continue }
+        left = std.f64.min(left, end.x)
+        right = std.f64.max(right, end.x)
+    }
+    if right > left { drawing.Rect.new(left, area.y, right - left, area.h) } else { area }
+}
+
+/// Whether a line or color belongs to the letters in a cell.
+fn is_at(cell: drawing.Rect, area: drawing.Rect) -> bool {
+    let middle = area.y + area.h / 2.0
+    // Kerning lets it reach a little over the letters beside its own.
+    let over = std.f64.min(cell.x + cell.w, area.x + area.w) - std.f64.max(cell.x, area.x)
+    cell.y <= middle && middle < cell.y + cell.h && over > std.f64.min(cell.h * 0.1, std.f64.min(cell.w, area.w) / 2.0)
+}
+
+/// Whether a step is a color behind letters. The lines over and below them have a stroke.
+fn is_behind(op: drawing.Op) -> bool { if op is .Path(p) { p.stroke.is_none() } else { false } }
+
+/// The part of a line or color that goes with some letters. It ends where the next one starts.
+@derive(Copy)
+struct Share { bit: u64, left: f64 }
+
+/// Finds the letters that a line or color belongs to, from left to right.
+fn share_out(bits: Vec<Bit>, area: drawing.Rect, mut out: Vec<Share>, mut room: Room) {
+    out.clear()
+    let middle = area.y + area.h / 2.0
+    // Below spaces and tabs there may be no letter. Then it goes with those on the nearest line.
+    let (nearest, distance): (u64, f64) = (0, std.f64.INFINITY)
+    for i in 0..bits.len() {
+        for cell in bits[i].cells {
+            if room.compared == 0 { break }
+            room.compared -= 1
+            if is_at(cell, area) { out.push(Share { bit: i, left: cell.x }) }
+            let apart = (cell.y + cell.h / 2.0 - middle).abs()
+            if apart < distance {
+                nearest = i
+                distance = apart
+            }
+        }
+    }
+    if out.is_empty() { out.push(Share { bit: nearest, left: area.x }) }
+    out.sort_unstable_by { a, b => if a.left < b.left { .Less } else if a.left > b.left { .Greater } else { a.bit.cmp(b.bit) } }
+    // Neighbours that are of the same letters need only one picture.
+    let kept: u64 = 1
+    for i in 1..out.len() {
+        if out[i].bit == out[kept - 1].bit { continue }
+        out[kept] = out[i]
+        kept += 1
+    }
+    out.truncate(kept)
+}
+
+/// Cuts a paragraph into at most `most` pieces. Its bullet goes with the first letter.
+fn cut_letters(ops: [drawing.Op], lines: slide_layout.Lines, source: Vec<slide_motion.Lettered>, cuts: Cuts, most: u64, mut room: Room) -> Vec<Bit> {
+    let to = std.num.min(lines.to, ops.len)
+    let from = std.num.min(lines.from, to)
+    let start = std.num.min(from + lines.bullet, to)
+    let out: Vec<Bit> = []
+    if most == 0 { return out }
+    let slicer = Slicer { source }
+    for i in start..to { if ops[i] is .Glyphs(run) { slicer.cut_run(run, cuts, most, mut out) } }
+    if out.is_empty() { return out }
+    // Lines and colors behind the text are shared out.
+    let shares: Vec<Share> = []
+    for i in start..to {
+        let op: view drawing.Op = ops[i]
+        if op is .Glyphs(_) | .Link(_) { continue }
+        let .Some(area) = drawing_raster.op_area(op) else { continue }
+        share_out(out, reach_of(op, area), mut shares, mut room)
+        for n in 0..shares.len() {
+            // Nothing is left out between two letters or at the ends.
+            let left = if n == 0 { area.x } else { shares[n].left }
+            let right = if n + 1 == shares.len() { area.x + area.w } else { shares[n + 1].left }
+            if right <= left || !room.spend(weight_of(ops[i..i + 1])) { continue }
+            let clip = drawing.Rect.new(left, area.y, right - left, std.f64.max(area.h, 0.1)).to_path()
+            let part: drawing.Op = .Group(drawing.GroupOp { clip, ops: only(op.to_owned()) })
+            if is_behind(op) { out[shares[n].bit].under.push(part) } else { out[shares[n].bit].over.push(part) }
+        }
+    }
+    let bullet: Vec<drawing.Op> = [ops[i].clone() for i in from..start]
+    for op in std.mem.replace(mut out[0].under, []) { bullet.push(op.clone()) }
+    out[0].under = move bullet
+    out
+}

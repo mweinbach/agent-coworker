@@ -1,4 +1,24 @@
 namespace windows_check
 
 /// The biggest entry points of `slide_shows`, so that they are compiled.
-fn check_slide_shows() {}
+fn check_slide_shows() {
+    play_a_deck() catch { office_files.Error { .. } => return }
+}
+
+priv fn play_a_deck() fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Title", "2026-01-01T00:00:00Z")?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+        for slide in deck.slides()? {
+            let stage = slide_shows.Stage.of(mut drawer, mut deck, slide.part, 1, .Everything)?
+            let show = slide_shows.Stage.of(mut drawer, mut deck, slide.part, 1, .Moving)?
+            let poses = slide_shows.Poses.of(show)
+            poses.play(show.timeline, slide_motion.Playing.new(), 0.5)
+            for actor in poses.actors { let _ = actor.is_at_rest() }
+            for pair in stage.morph(show, .Word, drawer) { for passage in pair.passages { let _ = passage.at(0.5) } }
+            let _ = (stage.opening(.Whole), stage.has_pictures(drawer), show.media_spots())
+            for spot in slide_shows.media_spots(mut drawer, mut deck, slide.part)? { let _ = spot }
+        }
+        let _ = slide_shows.media_bytes(deck, "ppt/media/none.wav")?
+    }
+}

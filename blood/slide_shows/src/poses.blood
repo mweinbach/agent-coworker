@@ -1,0 +1,177 @@
+// Where everything on a stage is at a moment, and in which looks. A frame needs no new memory for this.
+
+namespace slide_shows
+
+/// A picture of a layer, and how much of it shows.
+@derive(Copy, Eq, Show)
+pub struct Worn {
+    /// The number of the look, or nothing for the layer as it was drawn.
+    pub look: Option<u64> = .None,
+    pub opacity: f64 = 1.0,
+}
+
+/// The pictures of a layer that are drawn over each other.
+///
+/// Those before `split` go away together while the others come: the first ones have the opacity `1 - share` as one picture,
+/// and the others have `share`.
+@derive(Eq, Show)
+pub struct Outfit {
+    pub worn: Vec<Worn> = [],
+    pub split: u64 = 0,
+    pub share: f64 = 1.0,
+}
+
+/// What a layer shows.
+@derive(Copy, Eq)
+enum Content {
+    Shape
+    Letters
+    /// Letters that also have looks in another form.
+    ManyLetters
+}
+
+/// Something that is drawn, with all that a frame has to know of it.
+pub struct Player {
+    /// Where it is now, measured by the frame of its layer.
+    pub pose: slide_motion.Pose,
+    /// Which of its pictures show. An actor has none itself, its layers have them.
+    pub outfit: Outfit = Outfit {},
+    cast: slide_motion.Cast,
+    /// Its frame in shares of the slide.
+    base: drawing.Rect,
+    looks: Vec<slide_motion.Variant> = [],
+    content: Content = .Shape,
+}
+
+fn Player.of(timeline: slide_motion.Timeline, move cast: slide_motion.Cast, base: drawing.Rect, looks: Vec<Look>, is_text: bool) -> Player {
+    let pose = slide_motion.Playing.new().pose(timeline, cast, base, 0.0)
+    let out = Player { pose, cast: move cast, base, content: if is_text { .Letters } else { .Shape } }
+    for look in looks {
+        out.looks.push(look.variant.clone())
+        if !look.variant.styles.is_empty() { out.content = .ManyLetters }
+    }
+    out
+}
+
+/// A layer, and its words or letters if they move by themselves.
+pub struct LayerPlayer { pub own: Player, pub bits: Vec<Player> = [] }
+
+pub struct ActorPlayer { pub own: Player, pub layers: Vec<LayerPlayer> = [] }
+
+/// Everything on a stage that moves, in the order of [[Stage.actors]], their layers and the letters of those.
+///
+/// Make it once with a stage, which can lose its pages after they became pictures. Then call [[Poses.play]] for each frame.
+/// What a pose says is about the middle of a frame. A layer moves inside of its actor, and a letter inside of its layer.
+pub struct Poses { pub actors: Vec<ActorPlayer> }
+
+pub fn Poses.of(s: Stage) -> Poses {
+    let out = Poses { actors: Vec.with_capacity(s.actors.len()) }
+    let cues = slide_motion.Cues.of(s.timeline)
+    for actor in s.actors {
+        let id: view str = actor.shape.id
+        let own = ActorPlayer { own: Player.of(s.timeline, cues.part(s.timeline, id, .Whole), s.share(actor.frame), [], false) }
+        for layer in actor.layers {
+            // A shape in one piece only moves as a whole.
+            let cast = if layer.part is .Some(part) { cues.part(s.timeline, id, part) } else { cues.part(s.timeline, "", .Whole) }
+            let number = number_of(layer.part ?? .Whole)
+            let is_text = if layer.part is .Some(part) { part is .Paragraphs(_, _) } else { false }
+            let made = LayerPlayer { own: Player.of(s.timeline, move cast, s.share(layer.frame), layer.looks, is_text) }
+            for bit in layer.bits { made.bits.push(Player.of(s.timeline, cues.text(s.timeline, id, number, bit.spot), s.share(bit.frame), bit.looks, true)) }
+            own.layers.push(made)
+        }
+        out.actors.push(own)
+    }
+    out
+}
+
+fn is_plain(d: slide_motion.Dress) -> bool { d.colors.is_empty() && d.styles.is_empty() && d.before.is_none() }
+
+/// Works out where everything is at a moment.
+pub fn Poses.play(mut p: Poses, timeline: slide_motion.Timeline, playing: slide_motion.Playing, now: f64) {
+    for actor in mut p.actors {
+        actor.own.move_on(timeline, playing, now)
+        // It is lent to the parts.
+        let outer = std.mem.replace(mut actor.own.pose.dress, slide_motion.Dress {})
+        for layer in mut actor.layers {
+            layer.own.move_on(timeline, playing, now)
+            layer.own.dress_up(outer)
+            if layer.bits.is_empty() { continue }
+            let own = std.mem.replace(mut layer.own.pose.dress, slide_motion.Dress {})
+            if is_plain(own) { layer.play_bits(timeline, playing, now, outer) }
+                else if is_plain(outer) { layer.play_bits(timeline, playing, now, own) }
+                else { layer.play_bits(timeline, playing, now, own.over(outer)) }
+            layer.own.pose.dress = own
+        }
+        actor.own.pose.dress = outer
+    }
+}
+
+fn LayerPlayer.play_bits(mut l: LayerPlayer, timeline: slide_motion.Timeline, playing: slide_motion.Playing, now: f64, outer: slide_motion.Dress) {
+    for bit in mut l.bits {
+        bit.move_on(timeline, playing, now)
+        bit.dress_up(outer)
+    }
+}
+
+fn Player.move_on(mut p: Player, timeline: slide_motion.Timeline, playing: slide_motion.Playing, now: f64) { playing.pose_into(timeline, p.cast, p.base, now, mut p.pose) }
+
+/// Chooses the pictures for the looks of a pose, inside of something that has looks itself.
+fn Player.dress_up(mut p: Player, outer: slide_motion.Dress) {
+    p.outfit.worn.clear()
+    p.outfit.split = 0
+    p.outfit.share = 1.0
+    // Most have no other pictures, and most of the others look as one of the two says.
+    if p.looks.is_empty() { p.outfit.worn.push(Worn {}) }
+        else if is_plain(p.pose.dress) { choose(mut p.outfit, p.looks, p.content, outer) }
+        else if is_plain(outer) { choose(mut p.outfit, p.looks, p.content, p.pose.dress) }
+        else { choose(mut p.outfit, p.looks, p.content, p.pose.dress.over(outer)) }
+}
+
+fn choose(mut out: Outfit, looks: Vec<slide_motion.Variant>, content: Content, dress: slide_motion.Dress) {
+    if content == .ManyLetters {
+        if dress.before is .Some(before) {
+            wear(mut out, looks, content, before.styles, dress.colors)
+            out.split = out.worn.len()
+            out.share = before.share
+        }
+    }
+    wear(mut out, looks, content, dress.styles, dress.colors)
+}
+
+fn find_look(looks: Vec<slide_motion.Variant>, styles: slide_motion.Styles, color: Option<slide_motion.NewColor>) -> Option<u64> {
+    for i in 0..looks.len() { if looks[i].color == color && looks[i].styles == styles { return .Some(i) } }
+    .None
+}
+
+/// Adds the pictures for a form of letters and some colors.
+fn wear(mut out: Outfit, looks: Vec<slide_motion.Variant>, content: Content, styles: slide_motion.Styles, colors: Vec<slide_motion.Worn>) {
+    // New letters would leave the old ones to be seen around their edges.
+    let covers = false
+    if content != .Shape { for color in colors { if color.share >= 1.0 && find_look(looks, styles, color_of(color)).is_some() { covers = true } } }
+    // New colors cover the picture. Letters in another form take its place.
+    if !covers { out.worn.push(Worn { look: find_look(looks, styles, .None) }) }
+    for color in colors {
+        let own = find_look(looks, styles, color_of(color))
+        let found = if own.is_some() { own } else { find_look(looks, slide_motion.Styles {}, color_of(color)) }
+        if found.is_some() { out.worn.push(Worn { look: found, opacity: color.share }) }
+    }
+}
+
+fn color_of(color: slide_motion.Worn) -> Option<slide_motion.NewColor> { .Some(slide_motion.NewColor { paint: color.paint, tint: color.tint }) }
+
+/// Whether something looks as it was drawn, wherever it is and however it is turned.
+fn Player.is_unchanged(p: Player) -> bool {
+    p.pose.is_visible && p.pose.opacity == 1.0 && !p.pose.is_cut && p.pose.scale == drawing.Point.at(1.0, 1.0) && p.pose.lean == drawing.Point.at(0.0, 0.0) && is_plain(p.pose.dress)
+}
+
+fn Player.is_in_place(p: Player) -> bool { p.is_unchanged() && p.pose.turn == 0.0 && p.pose.shift == drawing.Point.at(0.0, 0.0) }
+
+/// Whether a shape looks as the slide draws it, wherever it is. Then the passages of a morph can stand for it.
+pub fn ActorPlayer.is_at_rest(a: ActorPlayer) -> bool {
+    if !a.own.is_unchanged() { return false }
+    for layer in a.layers {
+        if !layer.own.is_in_place() { return false }
+        for bit in layer.bits { if !bit.is_in_place() { return false } }
+    }
+    true
+}

@@ -1,0 +1,161 @@
+/// What shapes look like on their way from one slide to the next.
+namespace slide_shows
+
+/// A box with these places, look and text, on a slide with another shape that stays.
+fn box_slide(xfrm: str, frame: Frame, paragraphs: str) -> str { "${shape_at("4", xfrm, frame, paragraphs)}${shape_at("9", place_of("", 5.0, 5.0, 20.0, 20.0), Frame { look: RED }, "")}" }
+
+/// How the shapes of two slides get from here to there.
+fn ways(old: str, new: str, by: slide_motion.MorphBy) -> Vec<Pair> fails { office_files.Error } {
+    let deck = deck_with([old.clone(), new.clone()])?
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let one = Stage.of(mut drawer, mut deck, slide_part(1), 1, .Everything)?
+        let other = Stage.of(mut drawer, mut deck, slide_part(2), 2, .Everything)?
+        one.morph(other, by, drawer)
+    }
+}
+
+fn first_way(old: str, new: str, by: slide_motion.MorphBy) -> Vec<Passage> fails { office_files.Error } {
+    let pairs = ways(old, new, by)?
+    assert pairs.len() == 2 && pairs[1].passages.len() == 1 && pairs[1].passages[0].looks.len() == 1
+    pairs[0].passages.clone()
+}
+
+/// The color of the first shape that is filled.
+fn fill_of(ops: [drawing.Op]) -> Option<drawing.Color> {
+    for op in ops {
+        match op {
+            .Path(p) => if p.fill is .Some(fill) { if fill is .Solid(color) { return .Some(color) } }
+            .Group(g) => {
+                let own = fill_of(g.ops)
+                if own.is_some() { return own }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+const OLD_BOX: str = "<a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill>"
+const NEW_BOX: str = "<a:solidFill><a:srgbClr val=\"0000FF\"/></a:solidFill>"
+
+test "a shape is drawn again on its way" {
+    let round = Frame { geometry: "roundRect", look: OLD_BOX }
+    let old = box_slide(place_of("", 100.0, 100.0, 200.0, 100.0), round, "")
+    let way = first_way(old, box_slide(place_of(" rot=\"5400000\"", 400.0, 100.0, 400.0, 300.0), Frame { geometry: "roundRect", look: NEW_BOX }, ""), .Object)?
+    assert way.len() == 1 && way[0].way == .Steps && way[0].looks.len() > 4
+    // Half way it is purple, and half way in size. The turn is left to the caller.
+    let middle: view Still = way[0].looks[way[0].looks.len() / 2]
+    let color = fill_of(middle.page.ops) ?? CLEAR
+    assert color.r >= 126 && color.r <= 129 && color.b >= 126 && color.b <= 129 && color.g == 0
+    let r = middle.rect
+    assert (r.w - 302.0).abs() < 1.0 && (r.h - 202.0).abs() < 1.0
+    assert (r.x + r.w / 2.0).abs() < 0.1 && (r.y + r.h / 2.0).abs() < 0.1
+
+    // A shape that only moves needs one picture.
+    let moved = first_way(old, box_slide(place_of("", 500.0, 100.0, 200.0, 100.0), round, ""), .Object)?
+    assert moved.len() == 1 && moved[0].way == .Steps && moved[0].looks.len() == 1
+    // Another form can only fade over.
+    let star = first_way(old, box_slide(place_of("", 100.0, 100.0, 200.0, 100.0), Frame { geometry: "star5", look: NEW_BOX }, ""), .Object)?
+    assert star.len() == 1 && star[0].way == .Fades && star[0].looks.len() == 2
+}
+
+test "words and letters find their places" {
+    let place = place_of("", 100.0, 100.0, 400.0, 100.0)
+    let (old, new) = (box_slide(place, Frame {}, paragraph("alpha beta gamma")), box_slide(place, Frame {}, paragraph("gamma alpha delta")))
+    for by in [slide_motion.MorphBy.Word, .Object, .Character] {
+        let counts: Vec<u64> = [0, 0, 0]
+        for own in first_way(old, new, by)? {
+            match own.way {
+                .Fades => {
+                    // It stays as large as it is.
+                    assert (own.looks[0].rect.w - own.looks[1].rect.w).abs() < 0.1
+                    counts[0] += 1
+                }
+                .Leaves => counts[1] += 1
+                .Comes => counts[2] += 1
+                _ => assert false
+            }
+        }
+        // "beta" leaves and "delta" comes. As a whole, one text leaves for the other.
+        match by {
+            .Word => assert counts == [2, 1, 1]
+            .Object => assert counts == [0, 1, 1]
+            .Character => assert counts[0] >= 12 && counts[0] + counts[1] == 14 && counts[0] + counts[2] == 15
+        }
+    }
+}
+
+fn is_finite(r: drawing.Rect) -> bool { r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() }
+
+/// Every place and every page of the ways has to be one that can be drawn.
+fn check_ways(mut drawer: slide_layout.Drawer, pairs: Vec<Pair>) needs { drawing_fonts.FontFiles } fails { drawing_raster.Error } {
+    for pair in pairs { for own in pair.passages {
+        for look in own.looks {
+            assert is_finite(look.rect) && look.page.width > 0.0 && look.page.height > 0.0
+            let _ = drawing_text.page_to_picture(mut drawer.fonts, look.page, drawer.pictures, drawing_raster.Options { scale: 0.25 })?
+        }
+        for time in [-1.0f64, 0.0, 0.25, 0.4999, 0.5, 0.75, 1.0, 7.0, std.f64.NAN] {
+            let seen = own.at(time)
+            for one in [seen.first, seen.second] {
+                if one is .Some(s) { assert s.look < own.looks.len() && is_finite(s.rect) && s.opacity > 0.0 && s.opacity <= 1.0 }
+            }
+        }
+    } }
+}
+
+const SHADOW: str = "<a:effectLst><a:outerShdw blurRad=\"50800\" dist=\"38100\" dir=\"2700000\"><a:srgbClr val=\"000000\"><a:alpha val=\"40000\"/></a:srgbClr></a:outerShdw></a:effectLst>"
+const GRADIENT: str = "<a:gradFill><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"FF0000\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"00FF00\"/></a:gs></a:gsLst><a:lin ang=\"1800000\"/></a:gradFill>"
+const PALE: str = "<a:solidFill><a:srgbClr val=\"0000FF\"><a:alpha val=\"50000\"/></a:srgbClr></a:solidFill>"
+
+test "shapes that have little in common do no harm" {
+    let place = place_of("", 100.0, 100.0, 200.0, 100.0)
+    let all = [
+        box_slide(place, Frame { look: GRADIENT }, paragraph("One")),
+        box_slide(place, Frame {}, "<a:p/>"),
+        box_slide(place_of(" rot=\"16200000\"", 100.0, 100.0, 200.0, 100.0), Frame { look: "$NEW_BOX$SHADOW" }, "${paragraph("One")}${paragraph("Two")}"),
+        box_slide(place_of("", 100.0, 100.0, 0.0, 0.0), Frame { geometry: "line" }, ""),
+        box_slide(place, Frame { look: PALE }, paragraph("🙂 é x")),
+    ]
+    let deck = deck_with(all)?
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let stages: Vec<Stage> = []
+        for i in 0..all.len() { stages.push(Stage.of(mut drawer, mut deck, slide_part(i + 1), i + 1, .Everything)?) }
+        for a in stages { for b in stages { for by in [slide_motion.MorphBy.Object, .Word, .Character] { check_ways(mut drawer, a.morph(b, by, drawer))? } } }
+    }
+}
+
+fn wide_still(width: f64) -> Still { Still { rect: drawing.Rect.new(0.0, 0.0, width, 10.0), page: drawing.Page { width, height: 10.0, background: CLEAR } } }
+
+test "a passage starts at the old slide and ends at the new one" {
+    let (look, half, last) = (wide_still(10.0), wide_still(20.0), wide_still(30.0))
+    let steps = Passage { way: .Steps, looks: [look.clone(), half.clone(), last.clone()] }
+    assert steps.at(0.0) == Seen { first: .Some(Shown { look: 0, rect: look.rect, opacity: 1.0 }) }
+    assert steps.at(1.0) == Seen { first: .Some(Shown { look: 1, rect: last.rect, opacity: 1.0 }), second: .Some(Shown { look: 2, rect: last.rect, opacity: 1.0 }) }
+    let fades = Passage { way: .Fades, looks: [look.clone(), last.clone()] }
+    assert fades.at(0.0).second.is_none() && fades.at(1.0).first.is_none()
+    // In the middle the new one is there already, over the old one.
+    assert fades.at(0.5) == Seen { first: .Some(Shown { look: 0, rect: half.rect, opacity: 1.0 }), second: .Some(Shown { look: 1, rect: half.rect, opacity: 1.0 }) }
+    let leaves = Passage { way: .Leaves, looks: [look.clone()] }
+    assert leaves.at(0.25).first == .Some(Shown { look: 0, rect: look.rect, opacity: 0.5 }) && leaves.at(0.5) == Seen {}
+    let comes = Passage { way: .Comes, looks: [last.clone()] }
+    assert comes.at(0.5) == Seen {} && comes.at(0.75).first == .Some(Shown { look: 0, rect: last.rect, opacity: 0.5 })
+    let nothing = Passage { way: .Fades, looks: [] }
+    assert nothing.at(0.5) == Seen {}
+}
+
+/// A shape with this number and name.
+fn named(id: str, name: str) -> str { shape_at(id, place_of("", 10.0, 10.0, 50.0, 50.0), Frame { look: RED }, "").replace("Shape $id", name) }
+
+test "shapes find each other by mark, by number and by name" {
+    let old = "${named("2", "!!star")}${named("3", "Box")}${named("4", "Box")}${named("5", "Old")}"
+    let new = "${named("2", "Box")}${named("4", "Box")}${named("8", "!!star")}${named("9", "New")}${named("7", "Box")}"
+    let deck = deck_with([old, new])?
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let one = Stage.of(mut drawer, mut deck, slide_part(1), 1, .Everything)?
+        let other = Stage.of(mut drawer, mut deck, slide_part(2), 2, .Everything)?
+        assert one.pairs(other) == [Twins { from: 0, to: 2 }, Twins { from: 1, to: 0 }, Twins { from: 2, to: 1 }]
+    }
+}

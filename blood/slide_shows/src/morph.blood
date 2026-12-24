@@ -1,0 +1,324 @@
+// The way from one slide to the next in a morph: what each shape looks like in between.
+//
+// Drawings that are made of the same steps are drawn again in between, so their colors, corners, lines, and letters change as
+// they should. Others fade over. Text that is not the same can move by its words or letters.
+
+namespace slide_shows
+
+/// Drawing steps and points of all shapes together. The others fade over.
+const MAX_WORK: u64 = 40_000
+/// Words or letters that move by themselves, in all shapes of one slide.
+const MAX_WORDS: u64 = 400
+
+/// A picture and its place, as seen from the middle of its shape before that is turned.
+pub struct Still { pub rect: drawing.Rect, pub page: drawing.Page }
+
+/// How the pictures of a passage follow each other.
+@derive(Copy, Eq, Show)
+pub enum Way {
+    /// From the first to the last moment, evenly spread. One can stand for all of them.
+    Steps
+    /// The same, but something can be seen through, so two pictures at once would be too dark.
+    ClearSteps
+    /// Two pictures that have little in common. The first turns into the second.
+    Fades
+    /// There is only an old one,
+    Leaves
+    /// or only a new one.
+    Comes
+}
+
+/// A part of a shape on its way.
+pub struct Passage { pub way: Way, pub looks: Vec<Still> }
+
+/// A shape that both slides have. The numbers are for [[Stage.actors]] of the old slide, and of the new one.
+pub struct Pair {
+    pub from: u64,
+    pub to: u64,
+    pub passages: Vec<Passage>,
+}
+
+/// Slow at both ends.
+pub fn smooth(share: f64) -> f64 { share * share * (3.0 - 2.0 * share) }
+
+/// One picture of a passage at a moment.
+@derive(Copy, Eq, Show)
+pub struct Shown {
+    /// The number of the picture.
+    pub look: u64,
+    pub rect: drawing.Rect,
+    pub opacity: f64,
+}
+
+/// What can be seen of a passage at a moment. The second one is over the first.
+@derive(Eq, Show)
+pub struct Seen { pub first: Option<Shown> = .None, pub second: Option<Shown> = .None }
+
+fn shown(look: u64, rect: drawing.Rect, opacity: f64) -> Option<Shown> {
+    if opacity > 0.0 { .Some(Shown { look, rect, opacity: std.f64.min(opacity, 1.0) }) } else { .None }
+}
+
+/// What can be seen after a share of the time. It needs no memory, and no pages.
+pub fn Passage.at(p: Passage, time: f64) -> Seen {
+    let count = p.looks.len()
+    if count == 0 { return Seen {} }
+    let share = if time > 0.0 { std.f64.min(time, 1.0) } else { 0.0 }
+    let step = smooth(share)
+    let start = p.looks[0].rect
+    match p.way {
+        .Steps | .ClearSteps => {
+            if count == 1 { return Seen { first: shown(0, start, 1.0) } }
+            let now = step * (count - 1).to_f64()
+            let first = std.num.min(now.to_u64(), count - 2)
+            let part = now - first.to_f64()
+            let place = between(p.looks[first].rect, p.looks[first + 1].rect, part)
+            if p.way == .ClearSteps { return Seen { first: shown(if part < 0.5 { first } else { first + 1 }, place, 1.0) } }
+            // The next one comes over this one, so nothing behind them shines through.
+            Seen { first: shown(first, place, 1.0), second: shown(first + 1, place, part) }
+        }
+        .Fades => {
+            if count == 1 { return Seen { first: shown(0, start, 1.0) } }
+            let place = between(start, p.looks[1].rect, step)
+            Seen { first: shown(0, place, 2.0 - share * 2.0), second: shown(1, place, share * 2.0) }
+        }
+        // One text is gone before the other comes.
+        .Leaves => Seen { first: shown(0, start, 1.0 - share * 2.0) }
+        .Comes => Seen { first: shown(0, start, share * 2.0 - 1.0) }
+    }
+}
+
+/// Steps as seen from somewhere else.
+fn seen_from(ops: [drawing.Op], place: drawing.Transform) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = Vec.with_capacity(ops.len)
+    for op in ops {
+        match op {
+            .Group(g) => out.push(.Group(drawing.GroupOp { transform: g.transform.then(place), clip: g.clip.clone(), opacity: g.opacity, ops: g.ops.clone() }))
+            .Shadow(s) => {
+                let (zero, to) = (place.apply(drawing.Point.at(0.0, 0.0)), place.apply(s.offset))
+                out.push(.Shadow(drawing.ShadowOp { ops: seen_from(s.ops, place), color: s.color, offset: drawing.Point.at(to.x - zero.x, to.y - zero.y), blur: s.blur }))
+            }
+            _ => out.push(.Group(drawing.GroupOp { transform: place, ops: only(op.clone()) }))
+        }
+    }
+    out
+}
+
+/// A picture of these steps. `reach` is how far it may be from the middle of its shape.
+fn still_of(move ops: Vec<drawing.Op>, reach: f64) -> Option<Still> {
+    let own = grown(drawing_raster.bounds(ops)?, 1.0)
+    let rect = drawing_raster.overlap(own, drawing.Rect.new(-reach, -reach, reach * 2.0, reach * 2.0))?
+    .Some(Still { rect, page: cut_out(move ops, rect, CLEAR) })
+}
+
+/// A word, or a letter, and its picture.
+struct Word { text: str, look: Still }
+
+/// For each word of a new text the number of the same word in the old one: those in the same order first, then any others.
+/// Words are given by numbers, the same for the same word.
+fn partners(old: Vec<u64>, new: Vec<u64>) -> Vec<Option<u64>> {
+    let width = new.len() + 1
+    // How many words the texts have in common from here on.
+    let common: Vec<u32> = Vec.filled((old.len() + 1) * width, 0)
+    let i = old.len()
+    while i > 0 {
+        i -= 1
+        let j = new.len()
+        while j > 0 {
+            j -= 1
+            let (down, right) = (common[(i + 1) * width + j], common[i * width + j + 1])
+            common[i * width + j] = if old[i] == new[j] { common[(i + 1) * width + j + 1] + 1 } else if down > right { down } else { right }
+        }
+    }
+    let out: Vec<Option<u64>> = Vec.filled(new.len(), .None)
+    let is_free = Vec.filled(old.len(), true)
+    let j: u64 = 0
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            out[j] = .Some(i)
+            is_free[i] = false
+            i += 1
+            j += 1
+        } else if common[(i + 1) * width + j] >= common[i * width + j + 1] { i += 1 } else { j += 1 }
+    }
+    for n in 0..new.len() {
+        if out[n].is_some() { continue }
+        for o in 0..old.len() {
+            if !is_free[o] || old[o] != new[n] { continue }
+            out[n] = .Some(o)
+            is_free[o] = false
+            break
+        }
+    }
+    out
+}
+
+/// Gives each word the number of the first one with the same text.
+fn numbered(words: Vec<Word>, mut numbers: std.BTreeMap<str, u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(words.len())
+    for word in words {
+        let number = numbers.get_cloned(word.text) ?? numbers.len()
+        if number == numbers.len() { numbers.insert(word.text.clone(), number) }
+        out.push(number)
+    }
+    out
+}
+
+/// One of the two slides, for the shapes on it.
+@derive(Copy)
+struct Side {
+    stage: view Stage,
+    /// How many more words may move by themselves.
+    room: u64 = MAX_WORDS,
+    /// For the lines and colors that are shared out to words.
+    spare: Room,
+    reach: f64,
+}
+
+/// The body and the text of a shape, as seen from its middle.
+struct Centered { body: Vec<drawing.Op>, text: Vec<drawing.Op>, place: drawing.Transform }
+
+fn Side.of(stage: Stage) -> Side { Side { stage, spare: Room { bits: MAX_WORDS }, reach: stage.width + stage.height } }
+
+fn Side.shape(s: Side, number: u64) -> Option<Centered> {
+    let source = s.stage.sources.get_view(number)?
+    let placed = s.stage.actors.get_view(number)?.shape.placed
+    let r = placed.rect
+    let place = drawing.Transform.translate(-r.x - r.w / 2.0, -r.y - r.h / 2.0).then(drawing.Transform.rotate(-placed.rotation))
+    let text: Vec<drawing.Op> = []
+    if source.text is .Some(own) { if own.whole() is .Some(op) { text = seen_from([op], place) } }
+    .Some(Centered { body: seen_from(source.body, place), text, place })
+}
+
+/// The words or letters of a text with their pictures. Nothing when there are too many.
+fn Side.words(mut s: Side, number: u64, place: drawing.Transform, by: slide_motion.MorphBy) -> Option<Vec<Word>> {
+    let source = s.stage.sources.get_view(number)?
+    let out: Vec<Word> = []
+    let .Some(text) = source.text else { return .Some(out) }
+    let .Some(spots) = source.spots else { return .Some(out) }
+    let .Some(ends) = spots.ends(0, std.u64.MAX) else { return .Some(out) }
+    let grain: Grain = if by == .Character { .Letters } else { .Words }
+    let count = grain.number(ends.last) + 1
+    if count > s.room { return .None }
+    s.room -= count
+    let cuts = Cuts { grain }
+    for own in source.lines {
+        let end = std.num.min(own.to, text.steps.len())
+        let from = std.num.min(own.from, end)
+        let start = std.num.min(from + own.bullet, end)
+        // The words of a column can be there twice, but never more often than they are counted.
+        if start > from { s.add_word(mut out, "\n", text, [op.clone() for op in text.steps[from..start]], place) }
+        let lines = slide_layout.Lines { paragraph: own.paragraph, from: start, to: end, bullet: 0 }
+        let source_text = spots.paragraph(own.paragraph)
+        for bit in move cut_letters(text.steps, lines, source_text, cuts, count, mut s.spare) {
+            let word = bit.text()
+            s.add_word(mut out, word, text, bit.into_ops(), place)
+        }
+    }
+    .Some(out)
+}
+
+fn Side.add_word(s: Side, mut out: Vec<Word>, word: str, text: Text, move ops: Vec<drawing.Op>, place: drawing.Transform) {
+    let .Some(op) = text.around(move ops) else { return }
+    if still_of(seen_from([op], place), s.reach) is .Some(look) { out.push(Word { text: word.clone(), look }) }
+}
+
+/// How many steps lead over, for shapes up to a share of the slide. Large pictures get fewer.
+fn step_count(size: f64) -> u64 { if size <= 0.15 { 12 } else if size <= 0.5 { 8 } else { 4 } }
+
+fn area_of(r: drawing.Rect) -> f64 { r.w * r.h }
+
+/// Everything between two drawings, or nothing when they are too different. `area` is that of the slide.
+fn steps_between(mut same: SamePictures, a: [drawing.Op], b: [drawing.Op], area: f64, reach: f64) -> Option<Passage> {
+    let middle = Mixer { share: 0.5 }
+    let _ = middle.ops(mut same, a, b)?
+    let way: Way = if middle.is_clear { .ClearSteps } else { .Steps }
+    if middle.change < 0.05 { return .Some(Passage { way, looks: only(still_of(b.to_vec(), reach)?) }) }
+    let size: f64 = 0.0
+    if drawing_raster.bounds(a) is .Some(one) { if drawing_raster.bounds(b) is .Some(other) { size = std.f64.max(area_of(one), area_of(other)) / std.f64.max(area, 1.0) } }
+    let count = step_count(size)
+    let looks: Vec<Still> = Vec.with_capacity(count + 1)
+    for n in 0..count + 1 {
+        let mixer = Mixer { share: n.to_f64() / count.to_f64() }
+        looks.push(still_of(mixer.ops(mut same, a, b)?, reach)?)
+    }
+    .Some(Passage { way, looks })
+}
+
+/// One picture turning into another, or what there is of them.
+fn fade(move from: Option<Still>, move to: Option<Still>, mut out: Vec<Passage>) {
+    let looks: Vec<Still> = Vec.with_capacity(if from.is_some() && to.is_some() { 2 } else { 1 })
+    let way: Way = if from.is_none() { .Comes } else if to.is_none() { .Leaves } else { .Fades }
+    if move from is .Some(own) { looks.push(own) }
+    if move to is .Some(own) { looks.push(own) }
+    if !looks.is_empty() { out.push(Passage { way, looks }) }
+}
+
+/// Words on their way: those that both texts have move, and the others leave or come.
+fn travel(move old: Vec<Word>, move new: Vec<Word>, mut out: Vec<Passage>) {
+    let numbers = std.BTreeMap.new<str, u64>()
+    let before = numbered(old, mut numbers)
+    let found = partners(before, numbered(new, mut numbers))
+    let left: Vec<Option<Still>> = []
+    for word in move old { left.push(.Some(word.look)) }
+    let kept: Vec<Option<Still>> = Vec.with_capacity(found.len())
+    for own in found { kept.push(if own is .Some(i) { std.mem.replace(mut left[i], .None) } else { .None }) }
+    for look in move left { if look.is_some() { fade(look, .None, mut out) } }
+    let at: u64 = 0
+    for word in move new {
+        fade(std.mem.replace(mut kept[at], .None), .Some(word.look), mut out)
+        at += 1
+    }
+}
+
+/// How the shapes that this slide and the next have in common get from here to there.
+///
+/// Both have to be made with [[Split.Everything]], and right after each other. If the drawer has forgotten the pictures of one
+/// of them, there are no pairs, and one slide can fade over to the other.
+pub fn Stage.morph(s: Stage, next: Stage, by: slide_motion.MorphBy, drawer: slide_layout.Drawer) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if !s.has_pictures(drawer) || !next.has_pictures(drawer) { return out }
+    let same = SamePictures { pictures: drawer.pictures, known: std.BTreeMap.new<u64, bool>() }
+    let (old, new) = (Side.of(s), Side.of(next))
+    let left = MAX_WORK
+    for twins in s.pairs(next) {
+        let passages: Vec<Passage> = []
+        if old.shape(twins.from) is .Some(a) { if new.shape(twins.to) is .Some(b) { passages = passages_of(mut old, mut new, twins, a, b, by, mut same, mut left) } }
+        out.push(Pair { from: twins.from, to: twins.to, passages })
+    }
+    out
+}
+
+fn joined(a: Vec<drawing.Op>, b: Vec<drawing.Op>) -> Vec<drawing.Op> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// The way of one shape. `left` is the work that may still be done.
+fn passages_of(mut old: Side, mut new: Side, twins: Twins, a: Centered, b: Centered, by: slide_motion.MorphBy, mut same: SamePictures, mut left: u64) -> Vec<Passage> {
+    let out: Vec<Passage> = []
+    let area = old.stage.width * old.stage.height
+    let reach = old.reach
+    let effort = weight_of(a.body) + weight_of(a.text) + weight_of(b.body) + weight_of(b.text)
+    let is_small = effort <= left
+    if is_small {
+        left -= effort
+        if steps_between(mut same, joined(a.body, a.text), joined(b.body, b.text), area, reach) is .Some(all) {
+            out.push(all)
+            return out
+        }
+    }
+    if !(a.body.is_empty() && b.body.is_empty()) {
+        let body: Option<Passage> = if is_small { steps_between(mut same, a.body, b.body, area, reach) } else { .None }
+        if body is .Some(own) { out.push(own) } else { fade(still_of(a.body.clone(), reach), still_of(b.body.clone(), reach), mut out) }
+    }
+    if by != .Object && is_small {
+        if old.words(twins.from, a.place, by) is .Some(before) { if new.words(twins.to, b.place, by) is .Some(after) {
+            travel(before, after, mut out)
+            return out
+        } }
+    }
+    fade(still_of(a.text.clone(), reach), .None, mut out)
+    fade(.None, still_of(b.text.clone(), reach), mut out)
+    out
+}

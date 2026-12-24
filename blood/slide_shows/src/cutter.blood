@@ -1,0 +1,408 @@
+// Takes a slide apart: what moves is drawn by itself, so that a show only has to move finished pictures.
+
+namespace slide_shows
+
+/// Shapes that move by themselves. The others of a slide with more stay still.
+const MAX_ACTORS: u64 = 150
+/// Paragraphs of one shape that move by themselves.
+const MAX_PARTS: u64 = 100
+/// Words and letters of one slide that move by themselves.
+const MAX_BITS: u64 = 600
+/// Forms of letters that one slide changes to.
+const MAX_STYLES: u64 = 8
+
+/// What is taken apart.
+@derive(Copy, Eq, Show)
+pub enum Split {
+    /// Only what moves, for a show.
+    Moving
+    /// Every shape of the slide, for a morph.
+    Everything
+}
+
+/// What all shapes of a slide are cut by.
+@derive(Copy)
+struct Cutter {
+    timeline: view slide_motion.Timeline,
+    cues: view slide_motion.Cues,
+    looks: view std.BTreeMap<str, Vec<slide_motion.Variant>>,
+    /// The text of shapes whose words or letters move by themselves.
+    texts: view std.BTreeMap<str, slide_motion.Spots>,
+    /// Shapes may be drawn a slide's width and height outside of it.
+    reach: drawing.Rect,
+}
+
+/// What draws one shape: its text, and all that is below it.
+struct Drawn { ops: Vec<drawing.Op>, text: Option<Text> = .None, lines: Vec<slide_layout.Lines> = [] }
+
+/// The text of some shapes with their letters in another form.
+struct Restyled { styles: slide_motion.Styles, texts: std.BTreeMap<str, StyledText> }
+
+struct StyledText { text: Text, lines: Vec<slide_layout.Lines> }
+
+/// Which parts of a shape are drawn by themselves.
+struct Parts { is_split: bool = false, paragraphs: Vec<u64> = [] }
+
+/// Adds the paragraphs from one to another.
+fn Parts.add(mut p: Parts, lines: Vec<slide_layout.Lines>, from: u64, to: u64) {
+    for own in lines {
+        if p.paragraphs.len() >= MAX_PARTS { return }
+        let n = own.paragraph
+        if n < from || n > to || p.paragraphs.contains(n) { continue }
+        p.paragraphs.push(n)
+        p.is_split = true
+    }
+}
+
+fn Cutter.parts_of(c: Cutter, id: str, lines: Vec<slide_layout.Lines>) -> Parts {
+    let out = Parts {}
+    let end = std.u64.MAX
+    let last: Option<slide_motion.Part> = .None
+    for place in c.cues.places(id) {
+        let .Some(effect) = c.timeline.effect(place) else { continue }
+        match effect.part {
+            .Body => out.is_split = true
+            .Letters(_, _) => out.add(lines, 0, end)
+            .Whole => if effect.spread.is_some() { out.add(lines, 0, end) }
+            // Many effects can follow each other on one paragraph.
+            .Paragraphs(from, to) => if last != .Some(effect.part) { out.add(lines, from, to) }
+        }
+        last = .Some(effect.part)
+    }
+    // Letters that change their form or color do so apart from the shape around them.
+    if c.looks.get_view(id) is .Some(looks) {
+        for look in looks.view_of() {
+            let is_text = if look.color is .Some(color) { color.paint == .Text } else { false }
+            if is_text || !look.styles.is_empty() {
+                out.add(lines, 0, end)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// What a layer is made of.
+struct Slice {
+    part: Option<slide_motion.Part> = .None,
+    ops: Vec<drawing.Op>,
+    /// Text that is drawn with them and keeps its color.
+    text: Option<drawing.Op> = .None,
+    /// What the movement is measured by, if not by what is drawn.
+    frame: Option<drawing.Rect> = .None,
+}
+
+/// The places of a layer.
+@derive(Copy)
+struct Places { rect: drawing.Rect, frame: drawing.Rect }
+
+fn Cutter.places_of(c: Cutter, ops: [drawing.Op], frame: Option<drawing.Rect>) -> Option<Places> {
+    let own = drawing_raster.bounds(ops)?
+    .Some(Places { rect: drawing_raster.overlap(grown(own, 1.0), c.reach)?, frame: frame ?? own })
+}
+
+/// A layer in all of its colors. `styles` are the forms that its letters have.
+fn Cutter.layer(c: Cutter, mut room: Room, id: str, move slice: Slice, styles: slide_motion.Styles) -> Option<Layer> {
+    let is_text = if slice.part is .Some(part) { part is .Paragraphs(_, _) } else { false }
+    let is_whole = slice.part.is_none()
+    let own = std.mem.replace(mut slice.ops, [])
+    let count = own.len()
+    if slice.text is .Some(text) { own.push(text.clone()) }
+    let places = c.places_of(own, slice.frame)?
+    let looks: Vec<Look> = []
+    if c.looks.get_view(id) is .Some(variants) {
+        // Most have one new color.
+        looks.reserve(1)
+        for variant in variants.view_of() {
+            let .Some(color) = variant.color else { continue }
+            if is_text { if color.paint != .Text || variant.styles != styles { continue } } else {
+                // The form of the letters doesn't matter for the shape around them.
+                if color.paint == .Text && !(is_whole && slice.text.is_none()) { continue }
+                if looks.any({ look => look.variant.color == variant.color }) { continue }
+            }
+            if !room.spend(weight_of(own)) { continue }
+            // Each picture has only what changes, or it would cover the other new colors.
+            let below: [drawing.Op] = own[0..count]
+            let ops = match color.paint {
+                .Fill => repainted(below, .Fills, color.tint)
+                .Line => repainted(outline(below), .Lines, color.tint)
+                .Text => repainted(below, if is_text { .Text } else { .Letters }, color.tint)
+            }
+            if color.paint == .Fill { if slice.text is .Some(text) { ops.push(text.clone()) } }
+            let styles_of: slide_motion.Styles = if is_text { styles.clone() } else { slide_motion.Styles {} }
+            looks.push(Look { variant: slide_motion.Variant { styles: styles_of, color: variant.color }, rect: places.rect, page: cut_out(move ops, places.rect, CLEAR) })
+        }
+    }
+    .Some(Layer { part: slice.part, rect: places.rect, frame: places.frame, page: cut_out(move own, places.rect, CLEAR), looks })
+}
+
+/// The words or letters of a paragraph, when effects tell them apart.
+fn Cutter.bits(c: Cutter, mut room: Room, id: str, text: Text, lines: Vec<slide_layout.Lines>, n: u64, styles: slide_motion.Styles) -> Vec<LetterLayer> {
+    let out: Vec<LetterLayer> = []
+    let .Some(spots) = c.texts.get_view(id) else { return out }
+    let source = spots.paragraph(n)
+    if source.is_empty() || room.bits == 0 { return out }
+    let (first, last) = (source[0].spot, source[source.len() - 1].spot)
+    let grain: Grain = .Ranges
+    let ranges: Vec<Stretch> = []
+    for place in c.cues.places(id) {
+        let .Some(effect) = c.timeline.effect(place) else { continue }
+        match effect.part {
+            .Body => continue
+            .Paragraphs(from, to) => if n < from || n > to { continue }
+            .Letters(from, to) => if from <= last.to && first.from <= to { ranges.push(Stretch { from, to }) }
+            .Whole => {}
+        }
+        if effect.spread is .Some(spread) {
+            let own: Grain = match spread.unit { .Word => .Words, .Letter => .Letters }
+            if own.rank() > grain.rank() { grain = own }
+        }
+    }
+    // Too many letters move as words, and too many words as one.
+    if grain == .Letters && last.letter - first.letter + 1 > room.bits { grain = .Words }
+    if grain == .Words && last.word - first.word + 1 > room.bits { grain = .Ranges }
+    let cuts = Cuts.of(grain, move ranges)
+    let most = room.bits
+    for own in lines {
+        if own.paragraph != n { continue }
+        for bit in move cut_letters(text.steps, own, source, cuts, most - out.len(), mut room) {
+            let spot = bit.spot
+            let .Some(op) = text.around(bit.into_ops()) else { continue }
+            let .Some(layer) = c.layer(mut room, id, Slice { part: .Some(.Paragraphs(n, n)), ops: [move op] }, styles) else { continue }
+            out.push(LetterLayer { spot, rect: layer.rect, frame: layer.frame, page: layer.page, looks: layer.looks })
+        }
+    }
+    room.bits -= out.len()
+    out
+}
+
+/// The steps of some paragraphs.
+fn steps_of(text: Text, lines: Vec<slide_layout.Lines>, n: u64) -> Vec<drawing.Op> {
+    let count: u64 = 0
+    for own in lines { if own.paragraph == n && own.to > own.from { count += own.to - own.from } }
+    let out: Vec<drawing.Op> = Vec.with_capacity(std.num.min(count, text.steps.len()))
+    for own in lines {
+        if own.paragraph != n { continue }
+        for i in own.from..std.num.min(own.to, text.steps.len()) { out.push(text.steps[i].clone()) }
+    }
+    out
+}
+
+/// The paragraphs that are drawn by themselves.
+fn Cutter.paragraphs(c: Cutter, mut room: Room, id: str, text: Text, lines: Vec<slide_layout.Lines>, wanted: Vec<u64>, styles: slide_motion.Styles) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    for n in wanted {
+        let .Some(op) = text.around(steps_of(text, lines, n)) else { continue }
+        let part: Option<slide_motion.Part> = .Some(.Paragraphs(n, n))
+        let bits = c.bits(mut room, id, text, lines, n, styles)
+        if bits.is_empty() {
+            if c.layer(mut room, id, Slice { part, ops: [move op] }, styles) is .Some(layer) { out.push(layer) }
+            continue
+        }
+        let .Some(places) = c.places_of([op], .None) else { continue }
+        out.push(Layer { part, rect: places.rect, frame: places.frame, page: cut_out([], places.rect, CLEAR), bits })
+    }
+    out
+}
+
+/// The steps of a text that aren't drawn with one of these paragraphs.
+fn others_of(text: Text, lines: Vec<slide_layout.Lines>, taken: Vec<u64>) -> Option<drawing.Op> {
+    let is_taken = Vec.filled(text.steps.len(), false)
+    for own in lines { if taken.contains(own.paragraph) { for i in own.from..std.num.min(own.to, is_taken.len()) { is_taken[i] = true } } }
+    let steps: Vec<drawing.Op> = []
+    for i in 0..is_taken.len() { if !is_taken[i] { steps.push(text.steps[i].clone()) } }
+    text.around(move steps)
+}
+
+fn Cutter.actor(c: Cutter, mut room: Room, move drawn: Drawn, shape: slide_layout.ShapeBox, restyled: Vec<Restyled>) -> Actor {
+    let id: view str = shape.id
+    let frame = shape.bounds()
+    let out = Actor { shape: shape.clone(), frame, layers: Vec.with_capacity(1) }
+    let plain = slide_motion.Styles {}
+    let ops = std.mem.replace(mut drawn.ops, [])
+    let .Some(text) = drawn.text else {
+        if c.layer(mut room, id, Slice { ops, frame: .Some(frame) }, plain) is .Some(layer) { out.layers.push(layer) }
+        return out
+    }
+    let parts = c.parts_of(id, drawn.lines)
+    if !parts.is_split {
+        if c.layer(mut room, id, Slice { ops, text: text.whole(), frame: .Some(frame) }, plain) is .Some(layer) { out.layers.push(layer) }
+        return out
+    }
+    let body = Slice { part: .Some(.Body), ops, text: others_of(text, drawn.lines, parts.paragraphs), frame: .Some(frame) }
+    if c.layer(mut room, id, move body, plain) is .Some(layer) { out.layers.push(layer) }
+    // The same text is cut the same way in every form.
+    let before = room.bits
+    let paragraphs = c.paragraphs(mut room, id, text, drawn.lines, parts.paragraphs, plain)
+    let after = room.bits
+    for other in restyled {
+        let .Some(styled) = other.texts.get_view(id) else { continue }
+        room.bits = before
+        add_looks(mut paragraphs, c.paragraphs(mut room, id, styled.text, styled.lines, parts.paragraphs, other.styles), other.styles)
+    }
+    room.bits = after
+    out.layers.append_move(move paragraphs)
+    out
+}
+
+/// Adds a picture in another form with its own looks.
+fn put_look(mut looks: Vec<Look>, styles: slide_motion.Styles, rect: drawing.Rect, move page: drawing.Page, move more: Vec<Look>) {
+    looks.push(Look { variant: slide_motion.Variant { styles: styles.clone() }, rect, page })
+    looks.append_move(move more)
+}
+
+/// Adds the pictures of the same paragraphs in another form.
+fn add_looks(mut layers: Vec<Layer>, move others: Vec<Layer>, styles: slide_motion.Styles) {
+    for other in move others {
+        let at = layers.find_index { own => own.part == other.part } ?? layers.len()
+        if at == layers.len() { continue }
+        if layers[at].bits.is_empty() && other.bits.is_empty() {
+            put_look(mut layers[at].looks, styles, other.rect, move other.page, move other.looks)
+            continue
+        }
+        for bit in move other.bits {
+            let own = layers[at].bits.find_index { own => own.spot == bit.spot } ?? layers[at].bits.len()
+            if own < layers[at].bits.len() { put_look(mut layers[at].bits[own].looks, styles, bit.rect, move bit.page, move bit.looks) }
+        }
+    }
+}
+
+/// Moves some steps out of a page.
+fn take_ops(mut ops: Vec<drawing.Op>, from: u64, to: u64) -> Vec<drawing.Op> {
+    let end = std.num.min(to, ops.len())
+    let out: Vec<drawing.Op> = Vec.with_capacity(if end > from { end - from } else { 0 })
+    for i in from..end { out.push(std.mem.replace(mut ops[i], .Link(drawing.LinkOp { rect: drawing.Rect {}, url: "" }))) }
+    out
+}
+
+/// Moves the steps of a shape out of a page, and takes its text apart.
+fn take_drawn(mut ops: Vec<drawing.Op>, mark: slide_layout.Mark) -> Drawn {
+    let own = take_ops(mut ops, mark.from, mark.to)
+    if mark.paragraphs.is_empty() || own.is_empty() { return Drawn { ops: own } }
+    let .Some(text) = Text.of(own[own.len() - 1]) else { return Drawn { ops: own } }
+    own.truncate(own.len() - 1)
+    Drawn { ops: own, text: .Some(text), lines: mark.paragraphs.clone() }
+}
+
+/// The different forms that letters take on.
+fn all_styles(looks: std.BTreeMap<str, Vec<slide_motion.Variant>>) -> Vec<slide_motion.Styles> {
+    let out: Vec<slide_motion.Styles> = []
+    looks.for_each { _id, own =>
+        for look in own { if !look.styles.is_empty() && out.len() < MAX_STYLES && !out.contains(look.styles) { out.push(look.styles.clone()) } }
+    }
+    out
+}
+
+fn wears(looks: std.BTreeMap<str, Vec<slide_motion.Variant>>, id: str, styles: slide_motion.Styles) -> bool {
+    let .Some(own) = looks.get_view(id) else { return false }
+    own.any { look => look.styles == styles }
+}
+
+/// Draws a slide again for every form that letters take on.
+fn draw_restyled(mut d: slide_layout.Drawer, mut deck: slide_files.Deck, part: str, number: u64, looks: std.BTreeMap<str, Vec<slide_motion.Variant>>) -> Vec<Restyled> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let out: Vec<Restyled> = []
+    let all = all_styles(looks)
+    if all.is_empty() { return out }
+    let at = deck.chain(part)?.slide.tree
+    for styles in move all {
+        let tree = deck.package.trees[at].clone()
+        for shape in tree.descendants(tree.root()) {
+            if !tree.is_element(shape) || !tree.is(shape, "sp") { continue }
+            let .Some(about) = tree.path(shape, ["nvSpPr", "cNvPr"]) else { continue }
+            if wears(looks, tree.attr(about, "id") ?? "", styles) { styles.write(mut tree, shape) }
+        }
+        // The deck has the changed slide only while it is drawn.
+        std.mem.swap(mut deck.package.trees[at], mut tree)
+        let made = try d.draw(mut deck, part, number, slide_layout.DrawOptions {})
+        std.mem.swap(mut deck.package.trees[at], mut tree)
+        let .Ok(drawn) = made else { continue }
+        let texts = std.BTreeMap.new<str, StyledText>()
+        for mark in drawn.marks {
+            if !wears(looks, mark.shape, styles) { continue }
+            let own = take_drawn(mut drawn.page.ops, mark)
+            if own.text is .Some(text) { texts.insert(mark.shape.clone(), StyledText { text, lines: own.lines }) }
+        }
+        out.push(Restyled { styles: move styles, texts })
+    }
+    out
+}
+
+/// The shapes that move or play, or start something with a click.
+fn busy_shapes(timeline: slide_motion.Timeline, media: Vec<slide_motion.Media>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for place in timeline.effects() { if timeline.effect(place) is .Some(effect) { let _ = out.insert(effect.shape.clone()) } }
+    for trigger in timeline.triggers { if trigger.cause.is_click_on(trigger.cause.shape) { let _ = out.insert(trigger.cause.shape.clone()) } }
+    for one in media { let _ = out.insert(one.shape.clone()) }
+    out
+}
+
+/// Takes a slide apart. `number` is the one that it shows.
+pub fn Stage.of(mut drawer: slide_layout.Drawer, mut deck: slide_files.Deck, part: str, number: u64, split: Split) -> Stage needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let chain = deck.chain(part)?
+    let motion = slide_motion.Motion.of(deck, chain)
+    let own = motion.timeline.clone()
+    let timeline = motion.inherited.then(motion.timeline)
+    let looks = timeline.variants()
+    // Only letters are kept of these, so it doesn't matter when their pictures are forgotten.
+    let restyled = draw_restyled(mut drawer, mut deck, part, number, looks)?
+    let drawn = drawer.draw(mut deck, part, number, slide_layout.DrawOptions {})?
+    let root = chain.slide_root(deck)
+    let texts = slide_motion.spots_of(root, timeline)
+    let cues = slide_motion.Cues.of(timeline)
+    let size = deck.size()
+    let cutter = Cutter { timeline, cues, looks, texts, reach: drawing.Rect.new(-size.w, -size.h, size.w * 3.0, size.h * 3.0) }
+    let busy = busy_shapes(timeline, motion.media)
+
+    // The place of each shape among those of the slide, or after them among those of the layout and master.
+    let shape_places = std.BTreeMap.new<str, u64>()
+    for i in 0..drawn.shapes.len() { if !shape_places.contains(drawn.shapes[i].id) { shape_places.insert(drawn.shapes[i].id.clone(), i) } }
+    let count = drawn.shapes.len()
+    for i in 0..drawn.outer.len() { if !shape_places.contains(drawn.outer[i].id) { shape_places.insert(drawn.outer[i].id.clone(), count + i) } }
+
+    let out = Stage {
+        width: size.w, height: size.h, pieces: [], stills: [], actors: [], shapes: [], timeline: slide_motion.Timeline {}, own, transition: motion.transition, media: [],
+        age: drawn.age,
+    }
+    let room = Room { bits: MAX_BITS }
+    let moved: Vec<str> = []
+    let from: u64 = 0
+    let background = drawn.page.background
+    for mark in drawn.marks {
+        if out.actors.len() >= MAX_ACTORS { break }
+        let .Some(place) = shape_places.get_cloned(mark.shape) else { continue }
+        if !(split == .Everything && place < count) && !busy.contains(mark.shape) { continue }
+        out.push_still(take_ops(mut drawn.page.ops, from, mark.from), background)
+        from = mark.to
+        let own = take_drawn(mut drawn.page.ops, mark)
+        if split == .Everything { out.sources.push(Source { body: own.ops.clone(), text: own.text.clone(), lines: own.lines.clone() }) }
+        let actor = if place < count { cutter.actor(mut room, move own, drawn.shapes[place], restyled) } else { cutter.actor(mut room, move own, drawn.outer[place - count], restyled) }
+        moved.push(mark.shape.clone())
+        out.pieces.push(.Moves(out.actors.len()))
+        out.actors.push(actor)
+    }
+    out.push_still(take_ops(mut drawn.page.ops, from, drawn.page.ops.len()), background)
+    if split == .Everything {
+        let wanted = std.BTreeSet.new<str>()
+        for id in moved { let _ = wanted.insert(id.clone()) }
+        let all = slide_motion.texts_of(root, wanted)
+        for i in 0..moved.len() { out.sources[i].spots = all.remove(moved[i]) }
+    }
+    out.shapes = drawn.shapes
+    out.timeline = timeline
+    out.media = motion.media
+    out
+}
+
+/// Adds what is drawn between two shapes that move. The first piece covers the slide.
+fn Stage.push_still(mut s: Stage, move ops: Vec<drawing.Op>, background: drawing.Color) {
+    let area = drawing.Rect.new(0.0, 0.0, s.width, s.height)
+    let is_first = s.pieces.is_empty()
+    let rect = area
+    if !is_first {
+        let .Some(own) = drawing_raster.bounds(ops) else { return }
+        let .Some(seen) = drawing_raster.overlap(own, area) else { return }
+        rect = seen
+    }
+    s.pieces.push(.Still(s.stills.len()))
+    s.stills.push(Layer { rect, frame: rect, page: cut_out(move ops, rect, if is_first { background } else { CLEAR }) })
+}

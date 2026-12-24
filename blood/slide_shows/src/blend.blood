@@ -1,0 +1,257 @@
+// Draws what is between two drawings that are made of the same steps.
+
+namespace slide_shows
+
+fn mix(a: f64, b: f64, share: f64) -> f64 { a + (b - a) * share }
+
+/// The place between those of two pictures.
+pub fn between(a: drawing.Rect, b: drawing.Rect, share: f64) -> drawing.Rect {
+    drawing.Rect.new(mix(a.x, b.x, share), mix(a.y, b.y, share), mix(a.w, b.w, share), mix(a.h, b.h, share))
+}
+
+/// Tells which pictures are the same. Two parts of a file can have one picture.
+struct SamePictures { pictures: view drawing.Pictures, known: std.BTreeMap<u64, bool> }
+
+fn SamePictures.are_same(mut s: SamePictures, a: drawing.PictureId, b: drawing.PictureId) -> bool {
+    if a == b { return true }
+    let key = a.at % 0x1_0000_0000 * 0x1_0000_0000 + b.at % 0x1_0000_0000
+    if s.known.get_cloned(key) is .Some(known) { return known }
+    let is_same = false
+    if s.pictures.get_view(a) is .Some(one) { if s.pictures.get_view(b) is .Some(other) { is_same = one.picture == other.picture } }
+    s.known.insert(key, is_same)
+    is_same
+}
+
+/// Draws what is between two drawings, when they are made of the same steps.
+@derive(Copy)
+struct Mixer {
+    share: f64,
+    /// The largest difference between the two, in points or shades.
+    change: f64 = 0.0,
+    /// Something can be seen through.
+    is_clear: bool = false,
+}
+
+fn Mixer.number(mut m: Mixer, a: f64, b: f64) -> f64 {
+    let apart = if a > b { a - b } else { b - a }
+    if apart > m.change { m.change = apart }
+    mix(a, b, m.share)
+}
+
+fn Mixer.point(mut m: Mixer, a: drawing.Point, b: drawing.Point) -> drawing.Point {
+    let x = m.number(a.x, b.x)
+    drawing.Point.at(x, m.number(a.y, b.y))
+}
+
+fn Mixer.rect(mut m: Mixer, a: drawing.Rect, b: drawing.Rect) -> drawing.Rect {
+    let at = m.point(drawing.Point.at(a.x, a.y), drawing.Point.at(b.x, b.y))
+    let size = m.point(drawing.Point.at(a.w, a.h), drawing.Point.at(b.w, b.h))
+    drawing.Rect.new(at.x, at.y, size.x, size.y)
+}
+
+/// Shares count like shades.
+fn Mixer.part(mut m: Mixer, a: f64, b: f64) -> f64 { m.number(a * 255.0, b * 255.0) / 255.0 }
+
+fn Mixer.shade(mut m: Mixer, a: u8, b: u8) -> u8 { std.f64.round(m.number(a.to_f64(), b.to_f64())).to_u8() }
+
+fn Mixer.color(mut m: Mixer, from: drawing.Color, to: drawing.Color) -> drawing.Color {
+    // What can't be seen has no color of its own.
+    let a = if from.a == 0 { to.with_alpha(0.0) } else { from }
+    let b = if to.a == 0 { a.with_alpha(0.0) } else { to }
+    if a.a < 255 || b.a < 255 { m.is_clear = true }
+    let red = m.shade(a.r, b.r)
+    let green = m.shade(a.g, b.g)
+    let blue = m.shade(a.b, b.b)
+    drawing.Color { r: red, g: green, b: blue, a: m.shade(a.a, b.a) }
+}
+
+fn Mixer.path(mut m: Mixer, a: drawing.Path, b: drawing.Path) -> Option<drawing.Path> {
+    let count = a.segments.len()
+    if count != b.segments.len() { return .None }
+    let out = drawing.Path { segments: Vec.with_capacity(count) }
+    for i in 0..count {
+        let to = b.segments[i]
+        let made: drawing.Segment = match a.segments[i] {
+            .Move(p) => if to is .Move(end) { .Move(m.point(p, end)) } else { return .None }
+            .Line(p) => if to is .Line(end) { .Line(m.point(p, end)) } else { return .None }
+            .Quad(p, q) => if to is .Quad(c, end) {
+                let first = m.point(p, c)
+                .Quad(first, m.point(q, end))
+            } else { return .None }
+            .Cubic(p, q, r) => if to is .Cubic(c, d, end) {
+                let first = m.point(p, c)
+                let second = m.point(q, d)
+                .Cubic(first, second, m.point(r, end))
+            } else { return .None }
+            .Close => if to is .Close { .Close } else { return .None }
+        }
+        out.segments.push(made)
+    }
+    .Some(out)
+}
+
+fn Mixer.stops(mut m: Mixer, a: Vec<drawing.GradientStop>, b: Vec<drawing.GradientStop>) -> Option<Vec<drawing.GradientStop>> {
+    if a.len() != b.len() { return .None }
+    let out: Vec<drawing.GradientStop> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        let offset = m.part(a[i].offset, b[i].offset)
+        out.push(drawing.GradientStop { offset, color: m.color(a[i].color, b[i].color) })
+    }
+    .Some(out)
+}
+
+fn Mixer.fill(mut m: Mixer, mut same: SamePictures, a: drawing.Fill, b: drawing.Fill) -> Option<drawing.Fill> {
+    if a is .Solid(color) {
+        if b is .Solid(end) { return .Some(.Solid(m.color(color, end))) }
+        return m.fill(mut same, in_one_color(b, color)?, b)
+    }
+    if b is .Solid(color) { return m.fill(mut same, a, in_one_color(a, color)?) }
+    match a {
+        .Tile { picture, tile, smooth } => {
+            let .Tile { picture: other, tile: end, .. } = b else { return .None }
+            if !same.are_same(picture, other) { return .None }
+            .Some(.Tile { picture, tile: m.rect(tile, end), smooth })
+        }
+        .Linear { from, to, stops } => {
+            let .Linear { from: from_b, to: to_b, stops: stops_b } = b else { return .None }
+            let start = m.point(from, from_b)
+            let end = m.point(to, to_b)
+            .Some(.Linear { from: start, to: end, stops: m.stops(stops, stops_b)? })
+        }
+        .Radial { center, radius, stops } => {
+            let .Radial { center: center_b, radius: radius_b, stops: stops_b } = b else { return .None }
+            let middle = m.point(center, center_b)
+            let size = m.number(radius, radius_b)
+            .Some(.Radial { center: middle, radius: size, stops: m.stops(stops, stops_b)? })
+        }
+        .Solid(_) => .None
+    }
+}
+
+fn Mixer.stroke(mut m: Mixer, a: drawing.Stroke, b: drawing.Stroke) -> Option<drawing.Stroke> {
+    if a.dash.len() != b.dash.len() { return .None }
+    let color = m.color(a.color, b.color)
+    let width = m.number(a.width, b.width)
+    let dash: Vec<f64> = []
+    for i in 0..a.dash.len() { dash.push(m.number(a.dash[i], b.dash[i])) }
+    let is_first = m.share < 0.5
+    .Some(drawing.Stroke { color, width, dash, cap: if is_first { a.cap } else { b.cap }, join: if is_first { a.join } else { b.join } })
+}
+
+fn Mixer.run(mut m: Mixer, a: drawing.GlyphRun, b: drawing.GlyphRun) -> Option<drawing.GlyphRun> {
+    let count = a.glyphs.len()
+    if a.face != b.face || count != b.glyphs.len() || a.text != b.text { return .None }
+    let glyphs: Vec<drawing.Glyph> = Vec.with_capacity(count)
+    for i in 0..count {
+        let (one, other) = (a.glyphs[i], b.glyphs[i])
+        if one.id != other.id { return .None }
+        let at = m.point(drawing.Point.at(one.x, one.y), drawing.Point.at(other.x, other.y))
+        glyphs.push(drawing.Glyph { x: at.x, y: at.y, advance: m.number(one.advance, other.advance), ..one })
+    }
+    let at = m.point(drawing.Point.at(a.x, a.y), drawing.Point.at(b.x, b.y))
+    let size = m.number(a.size, b.size)
+    let color = m.color(a.color, b.color)
+    .Some(drawing.GlyphRun { face: a.face, size, color, x: at.x, y: at.y, width: m.number(a.width, b.width), glyphs, text: a.text.clone() })
+}
+
+/// A hundredth of a turn or of the size moves the far end of a shape by about a point.
+fn Mixer.factor(mut m: Mixer, a: f64, b: f64) -> f64 { m.number(a * 100.0, b * 100.0) / 100.0 }
+
+fn Mixer.transform(mut m: Mixer, a: drawing.Transform, b: drawing.Transform) -> drawing.Transform {
+    let sx = m.factor(a.sx, b.sx)
+    let ky = m.factor(a.ky, b.ky)
+    let kx = m.factor(a.kx, b.kx)
+    let sy = m.factor(a.sy, b.sy)
+    let at = m.point(drawing.Point.at(a.tx, a.ty), drawing.Point.at(b.tx, b.ty))
+    drawing.Transform { sx, ky, kx, sy, tx: at.x, ty: at.y }
+}
+
+/// The next step that draws something, or the end.
+fn next_drawn(ops: [drawing.Op], from: u64) -> u64 {
+    let at = from
+    while at < ops.len && ops[at] is .Link(_) { at += 1 }
+    at
+}
+
+/// Nothing if the drawings are made of different steps.
+fn Mixer.ops(mut m: Mixer, mut same: SamePictures, a: [drawing.Op], b: [drawing.Op]) -> Option<Vec<drawing.Op>> {
+    let out: Vec<drawing.Op> = Vec.with_capacity(a.len)
+    let (i, j) = (next_drawn(a, 0), next_drawn(b, 0))
+    while i < a.len && j < b.len {
+        out.push(m.op(mut same, a[i], b[j])?)
+        i = next_drawn(a, i + 1)
+        j = next_drawn(b, j + 1)
+    }
+    if i < a.len || j < b.len { .None } else { .Some(out) }
+}
+
+fn Mixer.op(mut m: Mixer, mut same: SamePictures, a: drawing.Op, b: drawing.Op) -> Option<drawing.Op> {
+    match a {
+        .Path(p) => {
+            let .Path(q) = b else { return .None }
+            if p.even_odd != q.even_odd { return .None }
+            let path = m.path(p.path, q.path)?
+            let fill: Option<drawing.Fill> = .None
+            if p.fill is .Some(one) {
+                fill = .Some(if q.fill is .Some(other) { m.fill(mut same, one, other)? } else { m.fill(mut same, one, in_one_color(one, CLEAR)?)? })
+            } else if q.fill is .Some(other) { fill = .Some(m.fill(mut same, in_one_color(other, CLEAR)?, other)?) }
+            let stroke: Option<drawing.Stroke> = .None
+            if p.stroke is .Some(one) {
+                stroke = .Some(if q.stroke is .Some(other) { m.stroke(one, other)? } else { m.stroke(one, unseen(one))? })
+            } else if q.stroke is .Some(other) { stroke = .Some(m.stroke(unseen(other), other)?) }
+            .Some(.Path(drawing.PathOp { path, fill, even_odd: p.even_odd, stroke }))
+        }
+        .Glyphs(run) => if b is .Glyphs(other) { .Some(.Glyphs(m.run(run, other)?)) } else { .None }
+        .Picture(p) => {
+            let .Picture(q) = b else { return .None }
+            if !same.are_same(p.picture, q.picture) { return .None }
+            if p.opacity < 1.0 || q.opacity < 1.0 { m.is_clear = true }
+            let crop: Option<drawing.Rect> = .None
+            if p.crop.is_some() || q.crop.is_some() {
+                let whole = drawing.Rect.new(0.0, 0.0, 1.0, 1.0)
+                let (one, other) = (p.crop ?? whole, q.crop ?? whole)
+                let x = m.part(one.x, other.x)
+                let y = m.part(one.y, other.y)
+                let w = m.part(one.w, other.w)
+                crop = .Some(drawing.Rect.new(x, y, w, m.part(one.h, other.h)))
+            }
+            let rect = m.rect(p.rect, q.rect)
+            .Some(.Picture(drawing.PictureOp { picture: p.picture, rect, crop, opacity: m.part(p.opacity, q.opacity) }))
+        }
+        .Group(g) => {
+            let .Group(h) = b else { return .None }
+            if g.opacity < 1.0 || h.opacity < 1.0 { m.is_clear = true }
+            let transform = m.transform(g.transform, h.transform)
+            let clip: Option<drawing.Path> = .None
+            if g.clip is .Some(one) {
+                let .Some(other) = h.clip else { return .None }
+                clip = .Some(m.path(one, other)?)
+            } else if h.clip.is_some() { return .None }
+            let opacity = m.part(g.opacity, h.opacity)
+            .Some(.Group(drawing.GroupOp { transform, clip, opacity, ops: m.ops(mut same, g.ops, h.ops)? }))
+        }
+        .Shadow(s) => {
+            let .Shadow(t) = b else { return .None }
+            m.is_clear = true
+            let ops = m.ops(mut same, s.ops, t.ops)?
+            let color = m.color(s.color, t.color)
+            let offset = m.point(s.offset, t.offset)
+            .Some(.Shadow(drawing.ShadowOp { ops, color, offset, blur: m.number(s.blur, t.blur) }))
+        }
+        .Link(_) => .None
+    }
+}
+
+fn one_color(stops: Vec<drawing.GradientStop>, color: drawing.Color) -> Vec<drawing.GradientStop> { [drawing.GradientStop { offset: s.offset, color } for s in stops] }
+
+/// The same kind of fill with one color everywhere, which a repeated picture can't have.
+fn in_one_color(fill: drawing.Fill, color: drawing.Color) -> Option<drawing.Fill> {
+    match fill {
+        .Solid(_) => .Some(.Solid(color))
+        .Linear { from, to, stops } => .Some(.Linear { from, to, stops: one_color(stops, color) })
+        .Radial { center, radius, stops } => .Some(.Radial { center, radius, stops: one_color(stops, color) })
+        .Tile { .. } => .None
+    }
+}
+
+fn unseen(stroke: drawing.Stroke) -> drawing.Stroke { drawing.Stroke { color: CLEAR, ..stroke.clone() } }

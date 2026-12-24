@@ -1,0 +1,101 @@
+// Pages with a part of a drawing, and drawings in other colors.
+
+namespace slide_shows
+
+/// A list with room for one only. A literal takes that of four, and thousands of these are kept.
+fn only<T>(move one: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(1)
+    out.push(move one)
+    out
+}
+
+/// A page with only these drawing steps, which are cut out at `rect`.
+fn cut_out(move ops: Vec<drawing.Op>, rect: drawing.Rect, background: drawing.Color) -> drawing.Page {
+    let group = drawing.GroupOp { transform: drawing.Transform.translate(-rect.x, -rect.y), ops }
+    drawing.Page { width: rect.w, height: rect.h, background, ops: only<drawing.Op>(.Group(group)) }
+}
+
+fn grown(r: drawing.Rect, by: f64) -> drawing.Rect { drawing.Rect.new(r.x - by, r.y - by, r.w + by * 2.0, r.h + by * 2.0) }
+
+/// Which steps change their color with some paint.
+@derive(Copy, Eq)
+enum Reach {
+    /// The inside of shapes.
+    Fills
+    Lines
+    /// Letters, and the lines over and below them.
+    Text
+    /// Only letters, where nothing says which lines belong to them.
+    Letters
+}
+
+/// The same steps with one kind of color changed.
+fn repainted(ops: [drawing.Op], reach: Reach, to: slide_motion.Tint) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = Vec.with_capacity(ops.len)
+    for op in ops {
+        match op {
+            .Path(p) => {
+                let own: drawing.PathOp = p.clone()
+                if reach == .Fills { if p.fill is .Some(fill) { own.fill = .Some(to.fill(fill)) } }
+                if reach == .Lines || reach == .Text {
+                    if p.stroke is .Some(stroke) { own.stroke = .Some(drawing.Stroke { color: to.of(stroke.color), ..stroke.clone() }) }
+                }
+                out.push(.Path(move own))
+            }
+            .Glyphs(run) => {
+                let own: drawing.GlyphRun = run.clone()
+                if reach == .Text || reach == .Letters { own.color = to.of(run.color) }
+                out.push(.Glyphs(move own))
+            }
+            .Group(g) => out.push(same_group(g, repainted(g.ops, reach, to)))
+            _ => out.push(op.clone())
+        }
+    }
+    out
+}
+
+/// Only the lines of drawing steps.
+fn outline(ops: [drawing.Op]) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    for op in ops {
+        match op {
+            .Path(p) => if p.stroke.is_some() { out.push(.Path(drawing.PathOp { path: p.path.clone(), even_odd: p.even_odd, stroke: p.stroke.clone() })) }
+            .Group(g) => {
+                let own = outline(g.ops)
+                if !own.is_empty() { out.push(.Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, ops: own })) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn same_group(g: drawing.GroupOp, move ops: Vec<drawing.Op>) -> drawing.Op {
+    .Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, ops })
+}
+
+/// The text of a shape, taken apart. One group is for the place of the shape, and the one in it for the direction of the text.
+struct Text {
+    /// Both without their steps.
+    outer: drawing.GroupOp,
+    inner: drawing.GroupOp,
+    steps: Vec<drawing.Op>,
+}
+
+fn bare(g: drawing.GroupOp) -> drawing.GroupOp { drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, ops: [] } }
+
+/// Nothing if the text is drawn in another way.
+fn Text.of(op: drawing.Op) -> Option<Text> {
+    let .Group(outer) = op else { return .None }
+    if outer.ops.len() != 1 { return .None }
+    let .Group(inner) = outer.ops[0] else { return .None }
+    .Some(Text { outer: bare(outer), inner: bare(inner), steps: inner.ops.clone() })
+}
+
+/// Other steps in the same groups. Nothing if there are none.
+fn Text.around(t: Text, move steps: Vec<drawing.Op>) -> Option<drawing.Op> {
+    if steps.is_empty() { .None } else { .Some(same_group(t.outer, only(same_group(t.inner, move steps)))) }
+}
+
+/// The text as it was drawn.
+fn Text.whole(t: Text) -> Option<drawing.Op> { t.around(t.steps.clone()) }

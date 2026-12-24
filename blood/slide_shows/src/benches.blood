@@ -1,0 +1,195 @@
+/// How long people wait for a slide that is taken apart, and what a frame of it takes. `blood bench -k slide_shows`.
+/// The `speed` test in `crates/cowork-office/src/blood_interop/slide_shows.rs` measures the same in Rust.
+namespace slide_shows
+
+const BENCH_WORDS: [str; 12] = ["north", "river", "stone", "paper", "cloud", "green", "metal", "carries", "between", "following", "considerable", "of"]
+
+fn bench_words(mut seed: u64, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        seed = seed * 48271 % 2147483647
+        if i > 0 { out.push(" ") }
+        out.push(BENCH_WORDS[seed % 12])
+    }
+    out
+}
+
+fn bench_shape(id: u64, x: u64, y: u64, w: u64, h: u64, color: str, words: str) -> str {
+    let about = "<p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+    let xfrm = "<a:xfrm><a:off x=\"${x * 12700}\" y=\"${y * 12700}\"/><a:ext cx=\"${w * 12700}\" cy=\"${h * 12700}\"/></a:xfrm>"
+    let look = "<a:solidFill><a:srgbClr val=\"$color\"/></a:solidFill><a:ln w=\"12700\"><a:solidFill><a:srgbClr val=\"222222\"/></a:solidFill></a:ln>"
+    "<p:sp>$about<p:spPr>$xfrm<a:prstGeom prst=\"roundRect\"><a:avLst/></a:prstGeom>$look</p:spPr><p:txBody><a:bodyPr lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"/><a:p><a:r><a:rPr sz=\"800\"/><a:t>$words</a:t></a:r></a:p></p:txBody></p:sp>"
+}
+
+/// A deck with these shapes on its slides.
+fn bench_deck(slides: [str]) -> slide_files.Deck fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Speed", "2026-01-02T03:04:05Z")?
+    let list = ""
+    for i in 0..slides.len() {
+        let part = "ppt/slides/slide${i + 1}.xml"
+        let source = "<p:sld ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}${slides[i]}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+        slide_files.part_with(mut deck.package, part, "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", source)?
+        let _ = deck.package.relate(part, "slideLayout", .Part("ppt/slideLayouts/slideLayout7.xml"))?
+        let id = deck.package.relate(deck.main, "slide", .Part(part.clone()))?
+        list.push("<p:sldId id=\"${256 + i}\" r:id=\"$id\"/>")
+    }
+    deck.package.set(deck.main, std.bytes.of_str(deck.package.text(deck.main)?.replace("<p:sldIdLst/>", "<p:sldIdLst>$list</p:sldIdLst>")))
+    deck
+}
+
+/// All effects start at once, one on each of the shapes from 10 on.
+fn bench_effects(mut deck: slide_files.Deck, count: u64, names: [str], unit: Option<slide_motion.Unit>) fails { office_files.Error } {
+    let at = deck.package.open_xml("ppt/slides/slide1.xml")?
+    let entries: Vec<slide_motion.Entry> = []
+    for i in 0..count {
+        let .Some(kind) = slide_motion.EffectKind.find(names[i % names.len], .None) else { continue }
+        let wish = slide_motion.Wish.new(kind, kind.class)
+        wish.seconds = 2.0
+        if kind.needs_color { wish.color = .Some("<a:srgbClr val=\"FF0000\"/>") }
+        let node = slide_motion.new_effect(mut deck.package.trees[at], wish, "${10 + i}", .Whole, .Some(0))?
+        let entry = slide_motion.Entry { start: if i == 0 { .Click } else { .With }, length: 2.0, node }
+        if unit is .Some(own) { entry.set_spread(mut deck.package.trees[at], .Some(slide_motion.SpreadWish { unit: own, share: 0.01 })) }
+        entries.push(entry)
+    }
+    slide_motion.put_entries(mut deck.package.trees[at], .None, entries)?
+}
+
+const BENCH_EFFECTS: [str; 10] = ["fly", "wipe", "spin", "fill_color", "zoom", "pulse", "random_bars", "arc", "fade", "transparency"]
+
+/// A slide with 150 shapes, each of which moves.
+fn bench_shapes_deck() -> slide_files.Deck fails { office_files.Error } {
+    let shapes = ""
+    let seed: u64 = 7
+    for i in 0..150 { shapes.push(bench_shape(10 + i, i % 15 * 60 + 10, i / 15 * 50 + 10, 55, 45, "88AAEE", bench_words(mut seed, 3))) }
+    let deck = bench_deck([shapes])?
+    bench_effects(mut deck, 150, BENCH_EFFECTS, .None)?
+    deck
+}
+
+/// A slide with 600 letters in six shapes, each of which moves by itself.
+fn bench_letters_deck() -> slide_files.Deck fails { office_files.Error } {
+    let shapes = ""
+    for i in 0..6 { shapes.push(bench_shape(10 + i, i % 3 * 300 + 10, i / 3 * 250 + 10, 280, 200, "88AAEE", "${"abcde fghij klmno pqrst uvwxy ".repeat(3)}abcde fghij klmno pqrst uvwxy")) }
+    let deck = bench_deck([shapes])?
+    bench_effects(mut deck, 6, ["fly", "fade", "font_color"], .Some(.Letter))?
+    deck
+}
+
+/// Two slides with the same 100 shapes at other places and in other colors, and 1,000 words in another order.
+fn bench_morph_deck() -> slide_files.Deck fails { office_files.Error } {
+    let slides: Vec<str> = []
+    for n in 0..2 {
+        let shapes = ""
+        for i in 0..100 {
+            let seed: u64 = 7 + i
+            let words = bench_words(mut seed, 10)
+            let at = if n == 0 { i } else { 99 - i }
+            if n == 1 { words = "${words[words.find(" ") ?? 0..words.len()]} ${words[0..words.find(" ") ?? 0]}" }
+            shapes.push(bench_shape(10 + i, at % 10 * 93 + 10, at / 10 * 52 + 10, 90, 48, if n == 0 { "88AAEE" } else { "EE8844" }, words))
+        }
+        slides.push(shapes)
+    }
+    bench_deck(slides)?
+}
+
+fn bench_drawer() -> slide_layout.Drawer { slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())) }
+
+fn bench_stage(mut drawer: slide_layout.Drawer, mut deck: slide_files.Deck, number: u64, split: Split) -> Stage fails { office_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } { Stage.of(mut drawer, mut deck, "ppt/slides/slide$number.xml", number, split)? }
+}
+
+@derive(Copy, Eq)
+enum BenchDeck { Shapes, Letters }
+
+fn BenchDeck.make(d: BenchDeck) -> slide_files.Deck fails { office_files.Error } { if d == .Shapes { bench_shapes_deck()? } else { bench_letters_deck()? } }
+
+fn measure_stage(mut b: std.perf.Bencher, which: BenchDeck) -> u64 {
+    try {
+        let deck = which.make()?
+        let acc: u64 = 0
+        let drawer = bench_drawer()
+        while b.step() { acc += bench_stage(mut drawer, mut deck, 1, .Moving)?.actors.len() }
+        acc
+    } catch { office_files.Error { .. } => 0 }
+}
+
+/// A slide with 150 shapes that move, taken apart by a drawer that has drawn it before.
+pub fn bench_stage_of_150_shapes(mut b: std.perf.Bencher) -> u64 { measure_stage(mut b, .Shapes) }
+
+/// A slide with 600 letters that move.
+pub fn bench_stage_of_600_letters(mut b: std.perf.Bencher) -> u64 { measure_stage(mut b, .Letters) }
+
+/// A slide that plays, with all its effects at the same time.
+struct BenchShow { stage: Stage, poses: Poses, playing: slide_motion.Playing }
+
+fn BenchShow.of(which: BenchDeck) -> BenchShow fails { office_files.Error } {
+    let deck = which.make()?
+    let drawer = bench_drawer()
+    let stage = bench_stage(mut drawer, mut deck, 1, .Moving)?
+    let playing = slide_motion.Playing.new()
+    let _ = playing.next(stage.timeline, 0.0)
+    BenchShow { stage, poses: Poses.of(stage), playing }
+}
+
+fn measure_frame(mut b: std.perf.Bencher, which: BenchDeck) -> u64 {
+    try {
+        let show = BenchShow.of(which)?
+        let count: u64 = 0
+        while b.step() {
+            show.poses.play(show.stage.timeline, show.playing, (count % 120).to_f64() / 60.0)
+            count += 1
+        }
+        count
+    } catch { office_files.Error { .. } => 0 }
+}
+
+/// Where 150 shapes are.
+pub fn bench_frame_of_150_shapes(mut b: std.perf.Bencher) -> u64 { measure_frame(mut b, .Shapes) }
+
+/// Where 600 letters are.
+pub fn bench_frame_of_600_letters(mut b: std.perf.Bencher) -> u64 { measure_frame(mut b, .Letters) }
+
+/// The slides of a morph and what can be seen on its way.
+struct BenchMorph { drawer: slide_layout.Drawer, one: Stage, other: Stage }
+
+fn BenchMorph.new() -> BenchMorph fails { office_files.Error } {
+    let deck = bench_morph_deck()?
+    let drawer = bench_drawer()
+    let one = bench_stage(mut drawer, mut deck, 1, .Everything)?
+    let other = bench_stage(mut drawer, mut deck, 2, .Everything)?
+    BenchMorph { drawer: move drawer, one, other }
+}
+
+/// The way of 100 shapes with 1,000 words from one slide to the next.
+pub fn bench_morph(mut b: std.perf.Bencher) -> u64 {
+    try {
+        let own = BenchMorph.new()?
+        let acc: u64 = 0
+        while b.step() { acc += own.one.morph(own.other, .Word, own.drawer).len() }
+        acc
+    } catch { office_files.Error { .. } => 0 }
+}
+
+/// What can be seen at one moment.
+fn seen_of(pairs: Vec<Pair>, time: f64) -> u64 {
+    let out: u64 = 0
+    for pair in pairs { for own in pair.passages {
+        let seen = own.at(time)
+        if seen.first.is_some() { out += 1 }
+        if seen.second.is_some() { out += 1 }
+    } }
+    out
+}
+
+pub fn bench_frame_of_morph(mut b: std.perf.Bencher) -> u64 {
+    try {
+        let own = BenchMorph.new()?
+        let pairs = own.one.morph(own.other, .Word, own.drawer)
+        let (acc, count): (u64, u64) = (0, 0)
+        while b.step() {
+            acc += seen_of(pairs, (count % 60).to_f64() / 60.0)
+            count += 1
+        }
+        acc
+    } catch { office_files.Error { .. } => 0 }
+}

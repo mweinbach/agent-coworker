@@ -1,0 +1,129 @@
+/// What layouts and masters move, media, and slides that ask for far too much.
+namespace slide_shows
+
+/// Puts a shape at the end of a part, and these effects on it.
+fn add_moving(mut deck: slide_files.Deck, part: str, shape: str, all: Vec<Moved>) fails { office_files.Error } {
+    deck.package.set(part, std.bytes.of_str(deck.package.text(part)?.replace("</p:spTree>", "$shape</p:spTree>")))
+    animate(mut deck, part, all)?
+}
+
+test "shapes of the master and the layout move on every slide" {
+    let deck = deck_with([sample_shapes()])?
+    let band = shape_at("900", place_of("", 0.0, 0.0, 70.0, 70.0), Frame { look: RED }, "")
+    let first: Vec<Moved> = [Moved { name: "appear", shape: "900", start: .After }, Moved { name: "appear", shape: "901" }]
+    add_moving(mut deck, "ppt/slideMasters/slideMaster1.xml", band, first)?
+    let s = staged(mut deck, .Moving)?
+    // The other shape is not there, so nothing waits for a click.
+    assert s.timeline.steps.len() == 1 && s.timeline.starts_itself && s.own == slide_motion.Timeline {}
+    assert [a.shape.id.clone() for a in s.actors] == ["master:900"]
+    assert lost_pixels(mut deck, 2)? == [0, 0]
+
+    add_moving(mut deck, "ppt/slideLayouts/slideLayout7.xml", band, [Moved { name: "fade", shape: "900" }])?
+    animate(mut deck, slide_part(1), [Moved { name: "fade" }])?
+    let more = staged(mut deck, .Moving)?
+    assert [a.shape.id.clone() for a in more.actors] == ["master:900", "layout:900", "4"]
+    assert more.own.effects().len() == 1 && more.timeline.effects().len() == 3
+    // For a morph only the shapes of the slide itself are looked at, and those that move.
+    let all = staged(mut deck, .Everything)?
+    assert [a.shape.id.clone() for a in all.actors] == ["master:900", "layout:900", "3", "4", "5", "6"]
+
+    // A slide that hides what is behind it does not wait for it either.
+    deck.package.set(slide_part(1), std.bytes.of_str(deck.package.text(slide_part(1))?.replace("<p:sld ", "<p:sld showMasterSp=\"0\" ")))
+    let alone = staged(mut deck, .Moving)?
+    assert alone.timeline == alone.own && [a.shape.id.clone() for a in alone.actors] == ["4"]
+}
+
+const VIDEO: str = "<p:pic><p:nvPicPr><p:cNvPr id=\"20\" name=\"Film\"/><p:cNvPicPr/><p:nvPr><a:videoFile r:link=\"rId7\"/></p:nvPr></p:nvPicPr><p:blipFill><a:blip/></p:blipFill><p:spPr>PLACE<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+
+test "media have their places, with a file or without" {
+    let deck = deck_with(["${sample_shapes()}${VIDEO.replace("PLACE", place_of("", 96.0, 54.0, 480.0, 270.0))}", sample_shapes()])?
+    let s = staged(mut deck, .Moving)?
+    let wanted = [MediaSpot { shape: "20", name: "Film", is_video: true, area: drawing.Rect.new(96.0 / s.width, 54.0 / s.height, 480.0 / s.width, 270.0 / s.height) }]
+    assert s.media_spots() == wanted
+    // What plays is drawn by itself.
+    assert [a.shape.id.clone() for a in s.actors] == ["20"]
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert media_spots(mut drawer, mut deck, slide_part(1))? == wanted
+        assert media_spots(mut drawer, mut deck, slide_part(2))? == []
+        assert (try media_spots(mut drawer, mut deck, "ppt/slides/slide3.xml")).is_err()
+    }
+    deck.package.add_part("ppt/media/media1.mp4", "video/mp4", [1, 2, 3])?
+    assert media_bytes(deck, "ppt/media/media1.mp4")? == [1, 2, 3]
+    assert (try media_bytes(deck, "ppt/media/media2.mp4")).is_err()
+}
+
+/// Many shapes with many letters, and an effect on each letter of each.
+fn crowded(shapes: u64, letters: u64) -> slide_files.Deck fails { office_files.Error } {
+    let out = ""
+    for i in 0..shapes { out.push(bench_shape(10 + i, i % 40 * 24, i / 40 * 20, 22, 18, "88AAEE", "abc defg ".repeat(letters / 9))) }
+    let deck = bench_deck([out.clone(), out])?
+    bench_effects(mut deck, shapes, BENCH_EFFECTS, .Some(.Letter))?
+    deck
+}
+
+fn count_bits(s: Stage) -> u64 {
+    let out: u64 = 0
+    for a in s.actors { for l in a.layers { out += l.bits.len() } }
+    out
+}
+
+test "a thousand shapes with effects on each letter have a limit" {
+    let deck = crowded(1000, 18)?
+    let s = staged(mut deck, .Moving)?
+    check_stage(s)
+    assert s.actors.len() == MAX_ACTORS && count_bits(s) > 400 && count_bits(s) <= MAX_BITS
+    // The others stay on the last picture.
+    assert s.pieces[s.pieces.len() - 1] == .Still(s.stills.len() - 1)
+    assert lost_pixels(mut deck, 2)? == [0, 0]
+}
+
+test "one text with thousands of letters has a limit" {
+    let deck = crowded(1, 9000)?
+    let s = staged(mut deck, .Moving)?
+    check_stage(s)
+    assert count_bits(s) == 1
+    let few = deck_with([text_shape(paragraph("abc defg ".repeat(200)))])?
+    animate(mut few, slide_part(1), [Moved { name: "fade", spread: .Some(.Letter) }])?
+    let words = staged(mut few, .Moving)?
+    assert count_bits(words) == 400
+}
+
+test "a morph between crowded slides has a limit" {
+    let deck = crowded(140, 90)?
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let one = Stage.of(mut drawer, mut deck, slide_part(1), 1, .Everything)?
+        let other = Stage.of(mut drawer, mut deck, slide_part(2), 2, .Everything)?
+        for by in [slide_motion.MorphBy.Word, .Character] {
+            let pairs = one.morph(other, by, drawer)
+            let words: u64 = 0
+            for pair in pairs { words += pair.passages.len() }
+            assert pairs.len() == 140 && words <= 140 * 3 + MAX_WORDS * 2
+        }
+    }
+}
+
+test "highlights over many letters do not grow without an end" {
+    // Every run has a color of its own behind it, and every letter an effect.
+    let runs = ""
+    for i in 0..590 { runs.push(run(" u=\"sng\" strike=\"sngStrike\"", "<a:highlight><a:srgbClr val=\"FFFF${10 + i % 80}\"/></a:highlight>", "x")) }
+    let deck = deck_with([text_shape("<a:p>$runs</a:p>")])?
+    animate(mut deck, slide_part(1), [Moved { name: "fade", spread: .Some(.Letter) }])?
+    let s = staged(mut deck, .Moving)?
+    assert count_bits(s) == 590
+    // Three lines and colors for each letter.
+    for b in bits_of(s) { assert weight_of(b.page.ops) < 80 }
+}
+
+test "a stage without its pictures is known, and doesn't morph" {
+    let deck = deck_with([sample_shapes(), sample_shapes()])?
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let one = Stage.of(mut drawer, mut deck, slide_part(1), 1, .Everything)?
+        assert one.has_pictures(drawer) && one.morph(one, .Object, drawer).len() == 4
+        let other = bundled()
+        other.age += 1
+        assert !one.has_pictures(other) && one.morph(one, .Object, other).is_empty()
+    }
+}

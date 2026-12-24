@@ -1,0 +1,195 @@
+// What a show needs of one slide: pictures that stay, and shapes that move.
+
+namespace slide_shows
+
+pub const CLEAR: drawing.Color = drawing.Color { r: 255, g: 255, b: 255, a: 0 }
+
+/// A layer in another color, or with another form of its letters.
+pub struct Look {
+    /// What it is for. Only the letters of paragraphs have looks with styles.
+    pub variant: slide_motion.Variant,
+    pub rect: drawing.Rect,
+    pub page: drawing.Page,
+}
+
+/// A word or letter that moves by itself.
+pub struct LetterLayer {
+    pub spot: slide_motion.Spot,
+    pub rect: drawing.Rect,
+    /// What its movement is measured by.
+    pub frame: drawing.Rect,
+    pub page: drawing.Page,
+    pub looks: Vec<Look> = [],
+}
+
+/// A picture and its place on the slide, in points.
+pub struct Layer {
+    /// The part of the shape that it moves with, apart from moving with the whole shape.
+    pub part: Option<slide_motion.Part> = .None,
+    pub rect: drawing.Rect,
+    /// What its movement is measured by.
+    pub frame: drawing.Rect,
+    pub page: drawing.Page,
+    /// The same in the colors and forms that it changes to.
+    pub looks: Vec<Look> = [],
+    /// Its words or letters, when they move by themselves. Then the page is empty.
+    pub bits: Vec<LetterLayer> = [],
+}
+
+/// A shape that is drawn by itself.
+pub struct Actor {
+    pub shape: slide_layout.ShapeBox,
+    /// The upright box around the shape.
+    pub frame: drawing.Rect,
+    pub layers: Vec<Layer>,
+}
+
+/// What is drawn next.
+@derive(Copy, Eq, Show)
+pub enum Piece {
+    /// Shapes that stay where they are, drawn together. The number is for [[Stage.stills]].
+    Still(u64)
+    /// The number is for [[Stage.actors]].
+    Moves(u64)
+}
+
+/// What draws a shape, for a morph.
+struct Source {
+    body: Vec<drawing.Op>,
+    text: Option<Text> = .None,
+    lines: Vec<slide_layout.Lines> = [],
+    spots: Option<slide_motion.Spots> = .None,
+}
+
+/// Everything a show needs of one slide.
+///
+/// Turn the pages of its layers into pictures once. Then a frame only moves, scales, fades and cuts these, as [[Poses]] says.
+pub struct Stage {
+    pub width: f64,
+    pub height: f64,
+    /// From back to front. The first one is still and covers the slide.
+    pub pieces: Vec<Piece>,
+    pub stills: Vec<Layer>,
+    /// The shapes that are drawn by themselves.
+    pub actors: Vec<Actor>,
+    /// The shapes of the slide itself, with those in groups.
+    pub shapes: Vec<slide_layout.ShapeBox>,
+    /// All that moves, with what the layout and the master move before.
+    pub timeline: slide_motion.Timeline,
+    /// The part of that which is the slide's own.
+    pub own: slide_motion.Timeline,
+    pub transition: Option<slide_motion.Transition>,
+    pub media: Vec<slide_motion.Media>,
+    /// For [[Stage.has_pictures]].
+    pub age: u64,
+    /// What draws each of the actors, when the slide was split for a morph.
+    sources: Vec<Source> = [],
+}
+
+/// Whether the drawer still has the pictures on the pages of this stage. It forgets them when there are too many, and then
+/// the stage has to be made again before its pages can be drawn.
+pub fn Stage.has_pictures(s: Stage, drawer: slide_layout.Drawer) -> bool { s.age == drawer.age }
+
+/// What a picture of a slide shows.
+@derive(Copy, Eq, Show)
+pub enum View {
+    Whole
+    /// The background with what the layout and master draw on it,
+    Background
+    /// or all the rest. Both need a slide where every shape is drawn by itself.
+    Content
+}
+
+/// A place in shares of the slide.
+fn Stage.share(s: Stage, r: drawing.Rect) -> drawing.Rect { share_of(r, s.width, s.height) }
+
+fn share_of(r: drawing.Rect, width: f64, height: f64) -> drawing.Rect {
+    let (w, h) = (std.f64.max(width, 0.001), std.f64.max(height, 0.001))
+    drawing.Rect.new(r.x / w, r.y / h, r.w / w, r.h / h)
+}
+
+/// Puts a page back where it was on the slide.
+fn put_back(page: drawing.Page, rect: drawing.Rect) -> drawing.Op {
+    .Group(drawing.GroupOp { transform: drawing.Transform.translate(rect.x, rect.y), ops: page.ops.clone() })
+}
+
+/// The slide as one picture, as it looks before its first animation.
+pub fn Stage.opening(s: Stage, view_of: View) -> drawing.Page {
+    let page = drawing.Page { width: s.width, height: s.height, background: CLEAR }
+    let start = slide_motion.Playing.new()
+    let cues = slide_motion.Cues.of(s.timeline)
+    for i in 0..s.pieces.len() {
+        if view_of == .Background && i > 0 || view_of == .Content && i == 0 { continue }
+        match s.pieces[i] {
+            .Still(number) => {
+                let layer: view Layer = s.stills[number]
+                if i == 0 { page.background = layer.page.background }
+                page.ops.push(put_back(layer.page, layer.rect))
+            }
+            .Moves(number) => {
+                let actor: view Actor = s.actors[number]
+                let id: view str = actor.shape.id
+                for layer in actor.layers {
+                    let base = s.share(layer.frame)
+                    if !shows(start.pose(s.timeline, cues.part(s.timeline, id, .Whole), base, 0.0)) { continue }
+                    let part = layer.part ?? .Whole
+                    if part != .Whole && !shows(start.pose(s.timeline, cues.part(s.timeline, id, part), base, 0.0)) { continue }
+                    if layer.bits.is_empty() {
+                        page.ops.push(put_back(layer.page, layer.rect))
+                        continue
+                    }
+                    let paragraph = number_of(part)
+                    for bit in layer.bits {
+                        // Some of its letters may be there already.
+                        let pose = start.pose(s.timeline, cues.text(s.timeline, id, paragraph, bit.spot), s.share(bit.frame), 0.0)
+                        if shows(pose) { page.ops.push(put_back(bit.page, bit.rect)) }
+                    }
+                }
+            }
+        }
+    }
+    page
+}
+
+fn shows(pose: slide_motion.Pose) -> bool { pose.is_visible && pose.opacity > 0.0 }
+
+/// The number of the paragraph that a part is.
+fn number_of(part: slide_motion.Part) -> u64 { if part is .Paragraphs(n, _) { n } else { 0 } }
+
+/// Two shapes on two slides that are the same thing. The numbers are for [[Stage.actors]].
+@derive(Copy, Eq, Show)
+pub struct Twins { pub from: u64, pub to: u64 }
+
+/// How two shapes can be the same thing: by a name that starts with !!, as the same shape, or by the name.
+@derive(Copy, Eq)
+enum Likeness { Marked, Same, Named }
+
+fn Likeness.is_met(l: Likeness, a: slide_layout.ShapeBox, b: slide_layout.ShapeBox) -> bool {
+    if a.name != b.name { return false }
+    match l {
+        .Marked => a.name.starts_with("!!")
+        .Same => a.id == b.id && a.kind == b.kind
+        .Named => !a.name.is_empty() && a.kind == b.kind
+    }
+}
+
+/// The shapes of this slide and the next that are the same thing, for a morph.
+pub fn Stage.pairs(s: Stage, next: Stage) -> Vec<Twins> {
+    let is_free = Vec.filled(s.actors.len(), true)
+    let is_done = Vec.filled(next.actors.len(), false)
+    let out: Vec<Twins> = []
+    for likeness in [Likeness.Marked, .Same, .Named] {
+        for n in 0..next.actors.len() {
+            if is_done[n] { continue }
+            for o in 0..s.actors.len() {
+                if !is_free[o] || !likeness.is_met(s.actors[o].shape, next.actors[n].shape) { continue }
+                is_free[o] = false
+                is_done[n] = true
+                out.push(Twins { from: o, to: n })
+                break
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => a.from.cmp(b.from) }
+    out
+}

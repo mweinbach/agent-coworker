@@ -1,0 +1,40 @@
+// The video and sound of a slide.
+
+namespace slide_shows
+
+/// Where a video or sound is on its slide.
+@derive(Eq, Show)
+pub struct MediaSpot {
+    /// The id of its shape.
+    pub shape: str,
+    pub name: str,
+    pub is_video: bool,
+    /// In shares of the slide.
+    pub area: drawing.Rect,
+}
+
+fn spots_among(media: Vec<slide_motion.Media>, shapes: Vec<slide_layout.ShapeBox>, width: f64, height: f64) -> Vec<MediaSpot> {
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..shapes.len() { if !places.contains(shapes[i].id) { places.insert(shapes[i].id.clone(), i) } }
+    let out: Vec<MediaSpot> = []
+    for one in media {
+        let .Some(at) = places.get_cloned(one.shape) else { continue }
+        out.push(MediaSpot { shape: one.shape.clone(), name: shapes[at].name.clone(), is_video: one.is_video, area: share_of(shapes[at].bounds(), width, height) })
+    }
+    out
+}
+
+/// The same as [[media_spots]] for a slide that was taken apart already.
+pub fn Stage.media_spots(s: Stage) -> Vec<MediaSpot> { spots_among(s.media, s.shapes, s.width, s.height) }
+
+/// Where the video and sound of a slide are.
+pub fn media_spots(mut drawer: slide_layout.Drawer, mut deck: slide_files.Deck, part: str) -> Vec<MediaSpot> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let chain = deck.chain(part)?
+    let media = slide_motion.Motion.of(deck, chain).media
+    if media.is_empty() { return [] }
+    let size = deck.size()
+    spots_among(media, drawer.draw(mut deck, part, 1, slide_layout.DrawOptions {})?.shapes, size.w, size.h)
+}
+
+/// A video or sound that is a part of the presentation.
+pub fn media_bytes(deck: slide_files.Deck, name: str) -> Vec<u8> fails { office_files.Error } { deck.package.read(name)? }

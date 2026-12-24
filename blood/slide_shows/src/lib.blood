@@ -1,5 +1,32 @@
 /// `slide_shows`: a slide taken apart for a show: finished pictures that move, and what goes from one slide to the next.
 ///
+/// - [[Stage.of]] draws a slide once, and every shape, paragraph, word and letter that moves by itself. A [[Stage]] has
+///   them as pages, in the order in which they are drawn: [[Stage.pieces]] says which stay still and which are an [[Actor]].
+///   [[Stage.opening]] is how the slide starts.
+/// - [[Poses]] has everything on a stage that moves. Make it once, and call [[Poses.play]] for each frame: it says where
+///   each part is and which of its looks show. That takes about 20 microseconds for 600 letters, and no new memory.
+/// - [[Stage.morph]] pairs the shapes of two slides, both taken apart with [[Split.Everything]]. A [[Pair]] has the pictures
+///   for its way, and [[Passage.at]] says which of them show at a moment and where.
+/// - [[media_spots]] tells where the sounds and films of a slide are, and [[media_bytes]] reads one.
+///
+/// Pages name pictures and fonts of the [[slide_layout.Drawer]] that made them. They can be drawn as long as
+/// [[Stage.has_pictures]] is true.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A highlight on any line of letters that move together is behind them. In Rust it covers those after the first line.
+/// - A new color of letters doesn't change the highlight behind them.
+/// - New colors of a shape don't change the letters of a table or a group, and new colors of the text don't change its fills
+///   and lines.
+/// - A new fill or line color is also seen while the letters have another form.
+/// - Lines and highlights are shared out completely among the letters above them. Those below spaces and tabs aren't lost.
+/// - Letters of one run that move together stay one run.
+/// - The limit on words and letters holds also for effects on a range of letters. How much is copied for other colors and
+///   letters has a limit too: what goes beyond it keeps its first color, or has no lines and highlights.
+/// - A morph finds the same words by numbers, and [[Way]] says how a passage goes. Rust has pairs of optional pictures.
+/// - When the pictures of a stage were forgotten, [[Stage.morph]] gives no pairs. In Rust each page keeps its own.
+/// - [[Stage.opening]] places effects by shares of the slide, as the show does. Rust takes points for them.
+/// - Looks are in the order of the effects. In Rust it is random.
+/// - The app of Rust works out the poses of layers and letters itself. Here [[Poses]] does.
+/// - [[media_spots]] fails when the slide can't be read. Rust says that there are none.
+/// - `Deck.weight` isn't here. It needs the size of the file from `office_files`.
 namespace slide_shows

@@ -1,0 +1,274 @@
+/// A stage put together again has to be the slide, whatever moves on it.
+namespace slide_shows
+
+fn bundled() -> slide_layout.Drawer { slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())) }
+
+fn slide_part(number: u64) -> str { "ppt/slides/slide$number.xml" }
+
+/// A deck with the shapes of each slide, on the layout that has only a title.
+fn deck_with(slides: [str]) -> slide_files.Deck fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Test", "2026-01-02T03:04:05Z")?
+    let list = ""
+    for i in 0..slides.len() {
+        let part = slide_part(i + 1)
+        let source = "<p:sld ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}${slides[i]}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+        slide_files.part_with(mut deck.package, part, "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", source)?
+        let _ = deck.package.relate(part, "slideLayout", .Part("ppt/slideLayouts/slideLayout7.xml"))?
+        let id = deck.package.relate(deck.main, "slide", .Part(part.clone()))?
+        list.push("<p:sldId id=\"${256 + i}\" r:id=\"$id\"/>")
+    }
+    deck.package.set(deck.main, std.bytes.of_str(deck.package.text(deck.main)?.replace("<p:sldIdLst/>", "<p:sldIdLst>$list</p:sldIdLst>")))
+    slide_files.Deck.open(deck.save()?)?
+}
+
+fn emu(points: f64) -> str { "${(points * 12700.0).to_i64()}" }
+
+/// Where a shape is. `more` are attributes that turn or flip it.
+fn place_of(more: str, x: f64, y: f64, w: f64, h: f64) -> str { "<a:xfrm$more><a:off x=\"${emu(x)}\" y=\"${emu(y)}\"/><a:ext cx=\"${emu(w)}\" cy=\"${emu(h)}\"/></a:xfrm>" }
+
+/// What a shape has around its text.
+struct Frame { geometry: str = "rect", look: str = "" }
+
+fn shape_at(id: str, xfrm: str, frame: Frame, paragraphs: str) -> str {
+    let text = if paragraphs == "" { "" } else { "<p:txBody><a:bodyPr/>$paragraphs</p:txBody>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$xfrm<a:prstGeom prst=\"${frame.geometry}\"><a:avLst/></a:prstGeom>${frame.look}</p:spPr>$text</p:sp>"
+}
+
+const RED: str = "<a:solidFill><a:srgbClr val=\"CC2200\"/></a:solidFill>"
+const BLUE_WITH_LINE: str = "<a:solidFill><a:srgbClr val=\"0044CC\"/></a:solidFill><a:ln w=\"25400\"><a:solidFill><a:srgbClr val=\"222222\"/></a:solidFill></a:ln>"
+
+/// A run of text. `more` are attributes of its letters, and `inside` what they have inside.
+fn run(more: str, inside: str, text: str) -> str { "<a:r><a:rPr sz=\"2000\"$more>$inside</a:rPr><a:t>$text</a:t></a:r>" }
+
+fn paragraph(text: str) -> str { "<a:p>${run("", "", text)}</a:p>" }
+
+/// An effect to put on a slide.
+struct Moved {
+    name: str,
+    shape: str = "4",
+    class: Option<slide_motion.Class> = .None,
+    part: slide_motion.Part = .Whole,
+    start: slide_motion.Start = .Click,
+    spread: Option<slide_motion.Unit> = .None,
+    /// For the ones that change a color.
+    color: str = "00AA00",
+}
+
+/// Puts effects on a slide of a deck.
+fn animate(mut deck: slide_files.Deck, part: str, all: Vec<Moved>) fails { office_files.Error } {
+    let at = deck.package.open_xml(part)?
+    let entries: Vec<slide_motion.Entry> = []
+    for one in all {
+        let .Some(kind) = slide_motion.EffectKind.find(one.name, one.class) else { fail office_files.Error { message: "there is no ${one.name}" } }
+        let wish = slide_motion.Wish.new(kind, one.class ?? kind.class)
+        if kind.needs_color { wish.color = .Some("<a:srgbClr val=\"${one.color}\"/>") }
+        if kind.name == "custom_path" { wish.path = .Some("M 0 0 L 0.1 0.2 E") }
+        let node = slide_motion.new_effect(mut deck.package.trees[at], wish, one.shape, one.part, .Some(0))?
+        let entry = slide_motion.Entry { start: one.start, length: wish.seconds, node }
+        if one.spread is .Some(unit) { entry.set_spread(mut deck.package.trees[at], .Some(slide_motion.SpreadWish { unit, share: 0.1 })) }
+        entries.push(entry)
+    }
+    slide_motion.put_entries(mut deck.package.trees[at], .None, entries)?
+}
+
+/// Takes the first slide apart with a new drawer.
+fn staged(mut deck: slide_files.Deck, split: Split) -> Stage fails { office_files.Error } {
+    let drawer = bundled()
+    provide { drawing_fonts.FontFiles.Nothing } { Stage.of(mut drawer, mut deck, slide_part(1), 1, split)? }
+}
+
+/// A page put back, with nothing outside of its rectangle, as a picture of it has nothing there.
+fn put_picture(page: drawing.Page, rect: drawing.Rect, mut out: Vec<drawing.Op>) {
+    out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(rect.x, rect.y), clip: drawing.Rect.new(0.0, 0.0, rect.w, rect.h).to_path(), ops: page.ops.clone() }))
+}
+
+/// All pictures of a stage in their places.
+fn put_together(s: Stage) -> drawing.Page {
+    let out = drawing.Page { width: s.width, height: s.height, background: s.stills[0].page.background }
+    for piece in s.pieces {
+        match piece {
+            .Still(n) => put_picture(s.stills[n].page, s.stills[n].rect, mut out.ops)
+            .Moves(n) => for layer in s.actors[n].layers {
+                put_picture(layer.page, layer.rect, mut out.ops)
+                for bit in layer.bits { put_picture(bit.page, bit.rect, mut out.ops) }
+            }
+        }
+    }
+    out
+}
+
+/// How many pixels of two pages differ by more than `slack` in a channel.
+fn pixels_off(mut drawer: slide_layout.Drawer, a: drawing.Page, b: drawing.Page, slack: i64) -> u64 needs { drawing_fonts.FontFiles } fails { drawing_raster.Error } {
+    let options = drawing_raster.Options { scale: 1.0 }
+    let one = drawing_text.page_to_picture(mut drawer.fonts, a, drawer.pictures, options)?
+    let other = drawing_text.page_to_picture(mut drawer.fonts, b, drawer.pictures, options)?
+    if one.rgba.len() != other.rgba.len() { return std.u64.MAX }
+    let out: u64 = 0
+    for i in 0..one.rgba.len() / 4 {
+        let is_off = false
+        for c in 0..4 { if (one.rgba[i * 4 + c].to_i64() - other.rgba[i * 4 + c].to_i64()).abs() > slack { is_off = true } }
+        if is_off { out += 1 }
+    }
+    out
+}
+
+/// How many pixels of the first slide are other ones after it was taken apart in both ways.
+fn lost_pixels(mut deck: slide_files.Deck, slack: i64) -> Vec<u64> fails { office_files.Error, drawing_raster.Error } {
+    let out: Vec<u64> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        for split in [Split.Moving, .Everything] {
+            let s = Stage.of(mut drawer, mut deck, slide_part(1), 1, split)?
+            let whole = drawer.draw(mut deck, slide_part(1), 1, slide_layout.DrawOptions {})?
+            out.push(pixels_off(mut drawer, whole.page, put_together(s), slack)?)
+        }
+    }
+    out
+}
+
+/// Two shapes with text, and one behind and one over them.
+fn sample_shapes() -> str {
+    let bullets = "<a:p><a:pPr marL=\"342900\" indent=\"-342900\"><a:buChar char=\"•\"/></a:pPr>${run("", "", "One underlined word")}</a:p>"
+    std.text.join([
+        shape_at("3", place_of("", 40.0, 40.0, 500.0, 300.0), Frame { look: "<a:solidFill><a:srgbClr val=\"EEDDAA\"/></a:solidFill>" }, ""),
+        shape_at("4", place_of("", 100.0, 100.0, 300.0, 150.0), Frame { look: BLUE_WITH_LINE, geometry: "roundRect" }, "$bullets${paragraph("Two")}${paragraph("Three and more words that need a second line")}"),
+        shape_at("5", place_of(" rot=\"1800000\"", 350.0, 180.0, 200.0, 90.0), Frame { look: RED, geometry: "ellipse" }, paragraph("Turned")),
+        shape_at("6", place_of("", 480.0, 90.0, 120.0, 120.0), Frame { look: "<a:solidFill><a:srgbClr val=\"118844\"><a:alpha val=\"50000\"/></a:srgbClr></a:solidFill>" }, ""),
+    ], "")
+}
+
+test "a stage put together is the slide" {
+    let deck = deck_with([sample_shapes()])?
+    animate(mut deck, slide_part(1), [
+        Moved { name: "fly", part: .Body },
+        Moved { name: "fly", part: .Paragraphs(0, 0) },
+        Moved { name: "wipe", part: .Paragraphs(2, 2) },
+        Moved { name: "spin", shape: "5" },
+    ])?
+    assert lost_pixels(mut deck, 2)? == [0, 0]
+    let s = staged(mut deck, .Moving)?
+    assert s.pieces == [Piece.Still(0), .Moves(0), .Moves(1), .Still(1)]
+    // The third shape is on the first picture, and the second paragraph on the body of its shape.
+    assert [l.part for l in s.actors[0].layers] == [.Some(.Body), .Some(.Paragraphs(0, 0)), .Some(.Paragraphs(2, 2))]
+    assert [l.part for l in s.actors[1].layers] == [.None]
+    let all = staged(mut deck, .Everything)?
+    assert [a.shape.id.clone() for a in all.actors] == ["3", "4", "5", "6"]
+    // Every picture counts.
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        let whole = drawer.draw(mut deck, slide_part(1), 1, slide_layout.DrawOptions {})?
+        for i in 0..4 {
+            let less = staged(mut deck, .Everything)?
+            less.actors[i].layers.truncate(less.actors[i].layers.len() - 1)
+            assert pixels_off(mut drawer, whole.page, put_together(less), 2)? > 100
+        }
+    }
+}
+
+test "letters put together are the text" {
+    for unit in slide_motion.UNITS {
+        let deck = deck_with([sample_shapes()])?
+        animate(mut deck, slide_part(1), [Moved { name: "fade", spread: .Some(unit) }, Moved { name: "fly", shape: "5", spread: .Some(unit) }])?
+        assert lost_pixels(mut deck, 2)? == [0, 0]
+        let s = staged(mut deck, .Moving)?
+        let counts = [l.bits.len() for l in s.actors[0].layers]
+        assert counts == (if unit == .Letter { [0, 17, 3, 36] } else { [0, 3, 1, 9] })
+    }
+}
+
+/// The text that each picture of a layer shows.
+fn words_of(l: Layer) -> Vec<str> { [text_in(b.page.ops) for b in l.bits] }
+
+fn text_in(ops: [drawing.Op]) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(own) => out.push(own.text)
+            .Group(g) => out.push(text_in(g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+fn text_shape(paragraphs: str) -> str { shape_at("4", place_of("", 100.0, 100.0, 500.0, 200.0), Frame {}, paragraphs) }
+
+test "an effect can have only some letters" {
+    let deck = deck_with([text_shape("${paragraph("One underlined word")}${paragraph("Two")}")])?
+    // The new line counts as one letter.
+    animate(mut deck, slide_part(1), [Moved { name: "fade", part: .Letters(20, 21) }])?
+    let s = staged(mut deck, .Moving)?
+    let all: Vec<str> = []
+    for l in s.actors[0].layers { all.append_move(words_of(l)) }
+    assert all == ["Oneunderlinedword", "Tw", "o"]
+    // The rest of the text is there from the beginning.
+    let start = s.opening(.Whole)
+    let seen = text_in(start.ops)
+    assert seen.contains("Oneunderlinedword") && seen.ends_with("o") && !seen.contains("Tw")
+}
+
+/// A new color for the text, with bold letters at the same time.
+const NEW_LOOK: str = "<p:childTnLst><p:animClr clrSpc=\"hsl\" dir=\"cw\"><p:cBhvr><p:cTn id=\"6\" dur=\"500\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>style.color</p:attrName></p:attrNameLst></p:cBhvr><p:by><p:hsl h=\"7200000\" s=\"0\" l=\"50000\"/></p:by></p:animClr><p:set><p:cBhvr><p:cTn id=\"7\" dur=\"500\" fill=\"hold\"/>TARGET<p:attrNameLst><p:attrName>style.fontWeight</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"bold\"/></p:to></p:set></p:childTnLst>"
+const TARGET: str = "<p:tgtEl><p:spTgt spid=\"4\"/></p:tgtEl>"
+
+/// The timing with one effect that a click starts, made of these steps.
+fn one_effect(node: str, steps: str) -> str {
+    let inside = steps.replace("TARGET", TARGET)
+    "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst><p:par><p:cTn id=\"3\" fill=\"hold\"><p:stCondLst><p:cond delay=\"indefinite\"/></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"4\" fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:par><p:cTn id=\"5\" $node fill=\"hold\" nodeType=\"clickEffect\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst>$inside</p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+}
+
+/// Puts a timing at the end of the first slide.
+fn set_timing(mut deck: slide_files.Deck, timing: str) fails { office_files.Error } {
+    deck.package.set(slide_part(1), std.bytes.of_str(deck.package.text(slide_part(1))?.replace("</p:sld>", "$timing</p:sld>")))
+}
+
+const EMPHASIS: str = "presetID=\"22\" presetClass=\"emph\" presetSubtype=\"0\""
+
+test "colors shift and letters change their form" {
+    let deck = deck_with([text_shape(paragraph("One"))])?
+    set_timing(mut deck, one_effect(EMPHASIS, NEW_LOOK))?
+    let s = staged(mut deck, .Moving)?
+    let layers: view Vec<Layer> = s.actors[0].layers
+    let last: view Layer = layers[layers.len() - 1]
+    assert last.part == .Some(.Paragraphs(0, 0)) && last.looks.len() == 3
+    let bold = slide_motion.Styles { bold: .Some(true) }
+    let new = slide_motion.NewColor { paint: .Text, tint: .By(120.0, 0.0, 0.5) }
+    assert last.looks[0].variant == slide_motion.Variant { color: .Some(new) }
+    assert last.looks[1].variant == slide_motion.Variant { styles: bold.clone() }
+    assert last.looks[2].variant == slide_motion.Variant { styles: bold.clone(), color: .Some(new) }
+    // Bold letters are wider.
+    assert last.looks[1].rect.w > last.rect.w && last.looks[2].rect == last.looks[1].rect && last.looks[0].rect == last.rect
+    // The deck is as it was.
+    assert !deck.package.text(slide_part(1))?.contains(" b=\"1\"")
+}
+
+test "a color change of a shape has a picture with only that" {
+    let deck = deck_with([sample_shapes()])?
+    animate(mut deck, slide_part(1), [Moved { name: "fill_color" }, Moved { name: "line_color", color: "AA00AA" }])?
+    let s = staged(mut deck, .Moving)?
+    let l: view Layer = s.actors[0].layers[0]
+    assert s.actors[0].layers.len() == 1 && l.part.is_none() && l.looks.len() == 2
+    // The new fill keeps the old line and text on it, and the new line has nothing else.
+    assert text_in(l.looks[0].page.ops) == text_in(l.page.ops) && text_in(l.page.ops) != ""
+    assert text_in(l.looks[1].page.ops) == ""
+}
+
+test "what only starts something or plays is drawn by itself" {
+    let deck = deck_with([sample_shapes()])?
+    animate(mut deck, slide_part(1), [Moved { name: "spin", shape: "77" }])?
+    // No shape has this number.
+    let s = staged(mut deck, .Moving)?
+    assert s.pieces == [Piece.Still(0)] && s.actors.is_empty() && s.shapes.len() == 4
+    assert lost_pixels(mut deck, 2)? == [0, 0]
+}
+
+test "the opening shows what is there before the first click" {
+    let deck = deck_with([sample_shapes()])?
+    animate(mut deck, slide_part(1), [Moved { name: "fly" }, Moved { name: "pulse", shape: "5" }])?
+    let s = staged(mut deck, .Everything)?
+    let whole = text_in(s.opening(.Whole).ops)
+    assert whole.contains("Turned") && !whole.contains("Three")
+    let (back, front) = (s.opening(.Background), s.opening(.Content))
+    assert text_in(back.ops) == "" && back.background.a == 255
+    assert text_in(front.ops) == whole && front.background == CLEAR
+}

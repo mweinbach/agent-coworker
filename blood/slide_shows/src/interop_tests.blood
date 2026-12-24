@@ -1,0 +1,376 @@
+/// Takes the decks apart that Rust took apart, see `crates/cowork-office/src/blood_interop/slide_shows.rs`, and compares.
+namespace slide_shows
+
+const AREA: str = "interop/slide_shows/"
+
+/// Rust counts in 32 bits, and rounded these to hundredths.
+const NEAR: f64 = 0.04
+
+fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+    out.to_str() catch { std.Malformed { .. } => "\"?\"" }
+}
+
+fn numbers_json(all: [f64]) -> str { array([std.text.fmt_f64_fixed_ties_even(v, 4) for v in all]) }
+
+fn rect_json(r: drawing.Rect) -> str { numbers_json([r.x, r.y, r.w, r.h]) }
+
+/// What is drawn, in numbers that hardly change when something is hardly changed.
+struct Sum {
+    text: str = "",
+    /// Paths, where they start, and their colors.
+    paths: f64 = 0.0,
+    path: Vec<f64>,
+    /// Letters, where they are, their numbers and colors.
+    glyphs: f64 = 0.0,
+    glyph: Vec<f64>,
+    images: f64 = 0.0,
+    image: Vec<f64>,
+    shadows: f64 = 0.0,
+}
+
+fn add_to(mut sums: Vec<f64>, more: [f64]) { for i in 0..more.len { sums[i] += more[i] } }
+
+fn color_sum(c: drawing.Color) -> f64 { c.r.to_f64() + c.g.to_f64() * 2.0 + c.b.to_f64() * 3.0 + c.a.to_f64() * 4.0 }
+
+fn stop_sum(stops: Vec<drawing.GradientStop>) -> f64 {
+    let out: f64 = 0.0
+    for s in stops { out += color_sum(s.color) }
+    out
+}
+
+fn fill_sum(fill: drawing.Fill) -> f64 {
+    match fill {
+        .Solid(c) => color_sum(c)
+        .Linear { stops, .. } => stop_sum(stops)
+        .Radial { stops, .. } => stop_sum(stops)
+        .Tile { .. } => 1.0
+    }
+}
+
+fn Sum.visit(mut s: Sum, ops: [drawing.Op], t: drawing.Transform) {
+    for op in ops {
+        match op {
+            .Path(p) => {
+                s.paths += 1.0
+                let start = drawing.Point.at(0.0, 0.0)
+                if p.path.segments.get_view(0) is .Some(first) { if first is .Move(to) { start = t.apply(to) } }
+                let inside: f64 = if p.fill is .Some(fill) { fill_sum(fill) } else { 0.0 }
+                let (outside, width): (f64, f64) = if p.stroke is .Some(stroke) { (color_sum(stroke.color), stroke.width) } else { (0.0, 0.0) }
+                add_to(mut s.path, [start.x, start.y, inside, outside, width])
+            }
+            .Glyphs(own) => {
+                s.text.push(own.text)
+                for glyph in own.glyphs {
+                    s.glyphs += 1.0
+                    let at = t.apply(drawing.Point.at(own.x + glyph.x, own.y + glyph.y))
+                    add_to(mut s.glyph, [at.x, at.y, glyph.id.to_f64(), color_sum(own.color), own.size])
+                }
+            }
+            .Picture(p) => {
+                s.images += 1.0
+                let at = t.apply(drawing.Point.at(p.rect.x, p.rect.y))
+                add_to(mut s.image, [at.x, at.y])
+            }
+            .Group(g) => s.visit(g.ops, g.transform.then(t))
+            .Shadow(own) => {
+                s.shadows += 1.0
+                s.visit(own.ops, t)
+            }
+            .Link(_) => {}
+        }
+    }
+}
+
+fn sum_of(page: drawing.Page) -> Sum {
+    let out = Sum { path: Vec.filled(5, 0.0), glyph: Vec.filled(5, 0.0), image: Vec.filled(2, 0.0) }
+    out.visit(page.ops, drawing.Transform {})
+    out
+}
+
+/// A count, and the means of all numbers.
+fn part_json(count: f64, all: Vec<f64>) -> str {
+    let means: Vec<f64> = [sum / std.f64.max(count, 1.0) for sum in all]
+    "$count,${numbers_json(means)}"
+}
+
+/// What is compared of a page.
+@derive(Copy, Eq)
+enum Compared {
+    All
+    /// Lines and colors around letters that move are cut in another way here.
+    Letters
+}
+
+fn Sum.json(s: Sum, compared: Compared) -> str {
+    let text = ""
+    for c in s.text.chars() { if !is_space(c) { std.text.push_char(mut text, std.text.Char(c)) } }
+    let more = if compared == .All { ",${part_json(s.paths, s.path)},${part_json(s.images, s.image)},${s.shadows}" } else { "" }
+    "[${quoted(text)},${part_json(s.glyphs, s.glyph)}$more]"
+}
+
+fn drawn_json(page: drawing.Page, compared: Compared) -> str { sum_of(page).json(compared) }
+
+fn part_text(part: slide_motion.Part) -> str {
+    match part { .Whole => "whole", .Body => "body", .Paragraphs(from, to) => "p $from $to", .Letters(from, to) => "l $from $to" }
+}
+
+fn hundredths(v: f64) -> str { "${std.f64.round(v * 100.0).to_i64()}" }
+
+fn variant_text(own: slide_motion.Variant) -> str {
+    let (out, s): (Vec<str>, view slide_motion.Styles) = ([], own.styles)
+    if s.bold is .Some(on) { out.push("bold $on") }
+    if s.italic is .Some(on) { out.push("italic $on") }
+    if s.underline is .Some(on) { out.push("underline $on") }
+    if s.size is .Some(size) { out.push("size ${hundredths(size)}") }
+    if s.font is .Some(name) { out.push("font $name") }
+    if own.color is .Some(color) {
+        let name = match color.paint { .Fill => "fill", .Line => "line", .Text => "text" }
+        out.push(match color.tint {
+            .To(c) => "$name to ${c.r} ${c.g} ${c.b} ${c.a}"
+            .By(a, b, c) => "$name by ${hundredths(a)} ${hundredths(b)} ${hundredths(c)}"
+            .Add(a, b, c) => "$name add ${hundredths(a)} ${hundredths(b)} ${hundredths(c)}"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+/// A text with what it is sorted by.
+struct Named { name: str, json: str }
+
+fn looks_json(looks: Vec<Look>, compared: Compared) -> str {
+    let out: Vec<Named> = []
+    for look in looks {
+        let (sum, name) = (sum_of(look.page), variant_text(look.variant))
+        let place = if sum.paths == 0.0 || compared == .All { rect_json(look.rect) } else { "null" }
+        out.push(Named { name: name.clone(), json: "[${quoted(name)},$place,${sum.json(compared)}]" })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    array([own.json.clone() for own in out])
+}
+
+fn layer_json(l: Layer) -> str {
+    let bits: Vec<str> = []
+    for b in l.bits {
+        let sum = sum_of(b.page)
+        let place = if sum.paths == 0.0 { rect_json(b.rect) } else { "null" }
+        bits.push("[[${b.spot.letter},${b.spot.word},${b.spot.from},${b.spot.to}],$place,${sum.json(.Letters)},${looks_json(b.looks, .Letters)}]")
+    }
+    let part = if l.part is .Some(own) { quoted(part_text(own)) } else { "null" }
+    "{\"part\":$part,\"rect\":${rect_json(l.rect)},\"frame\":${rect_json(l.frame)},\"drawn\":${drawn_json(l.page, .All)},\"looks\":${looks_json(l.looks, .All)},\"bits\":${array(bits)}}"
+}
+
+fn stage_json(s: Stage) -> str {
+    let pieces: Vec<str> = []
+    for piece in s.pieces {
+        match piece {
+            .Still(n) => pieces.push("{\"still\":${layer_json(s.stills[n])}}")
+            .Moves(n) => {
+                let own: view Actor = s.actors[n]
+                pieces.push("{\"shape\":${quoted(own.shape.id)},\"frame\":${rect_json(own.frame)},\"layers\":${array([layer_json(l) for l in own.layers])}}")
+            }
+        }
+    }
+    "{\"pieces\":${array(pieces)},\"opening\":${array([drawn_json(s.opening(v), .All) for v in [View.Whole, .Background, .Content]])}}"
+}
+
+/// Notes where two values differ.
+fn compare(mut wrong: Vec<str>, where: str, made: std.json.Value, wanted: std.json.Value) {
+    if wrong.len() > 40 { return }
+    if made.is_number() && wanted.is_number() {
+        let (a, b) = (made.as_f64() ?? 0.0, wanted.as_f64() ?? 1.0)
+        if !((a - b).abs() <= NEAR + b.abs() * 1e-5) { wrong.push("$where: $a, not $b") }
+        return
+    }
+    if made.is_array() && wanted.is_array() && made.len() == wanted.len() {
+        for i in 0..made.len() { if made.at_view(i) is .Some(a) { if wanted.at_view(i) is .Some(b) { compare(mut wrong, "$where[$i]", a, b) } } }
+        return
+    }
+    if made is .Object { keys, values } { if wanted is .Object { keys: others, .. } {
+        if keys.len() != others.len() { wrong.push("$where has other fields") }
+        for i in 0..keys.len() {
+            let .Some(other) = wanted.get_view(keys[i]) else {
+                wrong.push("$where has ${keys[i]}")
+                continue
+            }
+            compare(mut wrong, "$where.${keys[i]}", values[i], other)
+        }
+        return
+    } }
+    if made != wanted {
+        let (a, b) = (made.encode(), wanted.encode())
+        wrong.push("$where: ${a[0..a.floor_char_boundary(std.num.min(a.len(), 200))]}, not ${b[0..b.floor_char_boundary(std.num.min(b.len(), 200))]}")
+    }
+}
+
+/// How a list differs from the fixture with this name.
+fn differences(name: str, made: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let wanted = office_fixtures.json("$AREA$name.json")?
+    let wrong: Vec<str> = []
+    if wanted.len() != made.len() { wrong.push("${made.len()} and not ${wanted.len()} of them") }
+    for i in 0..std.num.min(made.len(), wanted.len()) { if wanted.at_view(i) is .Some(other) { compare(mut wrong, "$name $i", std.json.Value.parse(made[i])?, other) } }
+    std.text.join(wrong, "\n")
+}
+
+/// All slides of a deck, taken apart.
+struct Opened { drawer: slide_layout.Drawer, deck: slide_files.Deck, stages: Vec<Stage> = [] }
+
+fn opened(path: str, split: Split) -> Opened needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    let out = Opened { drawer: bundled(), deck: slide_files.Deck.open(office_fixtures.bytes(path)?)? }
+    let slides = out.deck.slides()?
+    provide { drawing_fonts.FontFiles.Nothing } { for i in 0..slides.len() { out.stages.push(Stage.of(mut out.drawer, mut out.deck, slides[i].part, i + 1, split)?) } }
+    out
+}
+
+test "slides with every effect are taken apart as in Rust" {
+    provide { std.sys.Host } {
+        let own = opened("${AREA}moves.pptx", .Moving)?
+        assert differences("moves", [stage_json(s) for s in own.stages])? == ""
+    }
+}
+
+fn pose_json(p: Player) -> str {
+    let pose: view slide_motion.Pose = p.pose
+    if !pose.is_visible { return "0" }
+    let many: f64 = if pose.is_cut { std.num.min(pose.regions.len(), 4).to_f64() } else { -1.0 }
+    let colors: f64 = 0.0
+    for c in pose.dress.colors { colors += c.share }
+    numbers_json([pose.opacity, pose.shift.x * 100.0, pose.shift.y * 100.0, pose.scale.x, pose.scale.y, pose.turn, many, colors])
+}
+
+/// An actor, its layers, and three letters of each.
+fn poses_json(a: ActorPlayer, actor: Actor) -> str {
+    let out: Vec<str> = [pose_json(a.own)]
+    for i in 0..a.layers.len() {
+        if actor.layers[i].part.is_none() { continue }
+        out.push(pose_json(a.layers[i].own))
+        let bits: view Vec<Player> = a.layers[i].bits
+        if !bits.is_empty() { for n in [0u64, bits.len() / 2, bits.len() - 1] { out.push(pose_json(bits[n])) } }
+    }
+    array(out)
+}
+
+/// The slide after each click, at three times of what that starts.
+fn frames_json(s: Stage) -> str {
+    let (playing, poses) = (slide_motion.Playing.new(), Poses.of(s))
+    let out: Vec<str> = []
+    let now: f64 = 0.0
+    loop {
+        let .Some(place) = playing.next(s.timeline, now) else { break }
+        let length: f64 = 0.0
+        if s.timeline.step(place) is .Some(step) { for e in step.effects { length = std.f64.max(length, e.end()) } }
+        length = std.f64.min(length, 20.0)
+        for time in [0.0f64, 0.3, 0.8] {
+            poses.play(s.timeline, playing, now + length * time)
+            out.push(array([poses_json(poses.actors[i], s.actors[i]) for i in 0..s.actors.len()]))
+        }
+        now += length + 0.5
+    }
+    array(out)
+}
+
+test "everything is where it is in Rust, at every time" {
+    provide { std.sys.Host } {
+        let own = opened("${AREA}moves.pptx", .Moving)?
+        assert differences("frames", [frames_json(s) for s in own.stages])? == ""
+    }
+}
+
+fn still_json(s: Still) -> str { "[${rect_json(s.rect)},${drawn_json(s.page, .All)}]" }
+
+fn passage_json(p: Passage) -> str {
+    let count = p.looks.len()
+    match p.way {
+        .Steps | .ClearSteps => {
+            let name = if p.way == .Steps { "steps" } else { "clear" }
+            "[\"$name\",$count,${still_json(p.looks[0])},${still_json(p.looks[count / 2])},${still_json(p.looks[count - 1])}]"
+        }
+        .Fades => "[\"fades\",${still_json(p.looks[0])},${still_json(p.looks[1])}]"
+        .Leaves => "[\"fades\",${still_json(p.looks[0])},null]"
+        .Comes => "[\"fades\",null,${still_json(p.looks[0])}]"
+    }
+}
+
+test "shapes and words morph as in Rust" {
+    provide { std.sys.Host } {
+        let own = opened("${AREA}morphs.pptx", .Everything)?
+        let made: Vec<str> = []
+        for i in 1..own.stages.len() { for by in [slide_motion.MorphBy.Object, .Word, .Character] {
+            let pairs = own.stages[i - 1].morph(own.stages[i], by, own.drawer)
+            made.push(array(["[${p.from},${p.to},${array([passage_json(w) for w in p.passages])}]" for p in pairs]))
+        } }
+        assert differences("morphs", made)? == ""
+        let (a, b) = (drawing.Rect.new(1.0, 2.0, 30.0, 40.0), drawing.Rect.new(5.0, -2.0, 0.0, 60.0))
+        assert differences("between", [rect_json(between(a, b, share)) for share in [0.0f64, 0.25, 0.5, 1.0]])? == ""
+    }
+}
+
+/// The pieces of a stage, in a few numbers for each.
+fn pieces_json(s: Stage) -> str {
+    let out: Vec<str> = []
+    for piece in s.pieces {
+        match piece {
+            .Still(n) => out.push("[${rect_json(s.stills[n].rect)},${drawn_json(s.stills[n].page, .All)}]")
+            .Moves(n) => {
+                let layers = ["[${rect_json(l.rect)},${drawn_json(l.page, .All)},${l.looks.len()},${l.bits.len()}]" for l in s.actors[n].layers]
+                out.push("[${quoted(s.actors[n].shape.id)},${array(layers)}]")
+            }
+        }
+    }
+    array(out)
+}
+
+test "the decks of other areas are taken apart as in Rust" {
+    provide { std.sys.Host } {
+        let made: Vec<str> = []
+        for path in ["slide_layout/drawings", "slide_layout/tools_first", "slide_layout/tools_last", "slide_motion/captions", "slide_motion/layouts", "slide_motion/media"] {
+            let (moving, split) = (opened("interop/$path.pptx", .Moving)?, opened("interop/$path.pptx", .Everything)?)
+            for i in 0..moving.stages.len() {
+                let media: Vec<str> = []
+                for m in moving.stages[i].media_spots() {
+                    media.push("[${quoted(m.shape)},${quoted(m.name)},${m.is_video},${numbers_json([m.area.x * 100.0, m.area.y * 100.0, m.area.w * 100.0, m.area.h * 100.0])}]")
+                }
+                made.push("{\"media\":${array(media)},\"moving\":${pieces_json(moving.stages[i])},\"split\":${pieces_json(split.stages[i])}}")
+            }
+        }
+        assert differences("others", made)? == ""
+    }
+}
+
+/// How far a page is from a picture of Rust: the mean over all channels, and how many pixels differ much.
+fn pixels_apart(mut own: Opened, page: drawing.Page, name: str) -> (f64, u64) needs { std.sys.Fs } fails { std.sys.IoError, drawing_raster.Error } {
+    let made = provide { drawing_fonts.FontFiles.Nothing } { drawing_text.page_to_picture(mut own.drawer.fonts, page, own.drawer.pictures, drawing_raster.Options { scale: 0.5 })? }
+    let wanted = drawing_raster.decode(office_fixtures.bytes("${AREA}pixels/$name.png")?)?
+    if made.width != wanted.width || made.height != wanted.height { return (255.0, made.width * made.height) }
+    let (sum, far): (u64, u64) = (0, 0)
+    for i in 0..made.rgba.len() / 4 {
+        let most: u64 = 0
+        for c in 0..4 {
+            let off = (made.rgba[i * 4 + c].to_i64() - wanted.rgba[i * 4 + c].to_i64()).abs().to_u64()
+            sum += off
+            most = std.num.max(most, off)
+        }
+        if most > 48 { far += 1 }
+    }
+    (sum.to_f64() / made.rgba.len().to_f64(), far)
+}
+
+test "stages have the pixels that they have in Rust" {
+    provide { std.sys.Host } {
+        let own = opened("${AREA}moves.pptx", .Moving)?
+        let last = own.stages.len() - 1
+        for name in ["effects", "opening"] {
+            let page = if name == "effects" { put_together(own.stages[last]) } else { own.stages[1].opening(.Whole) }
+            let (mean, far) = pixels_apart(mut own, page, name)?
+            assert mean < 0.5 && far < 60
+        }
+        let morphs = opened("${AREA}morphs.pptx", .Everything)?
+        let pairs = morphs.stages[0].morph(morphs.stages[1], .Object, morphs.drawer)
+        let looks: view Vec<Still> = pairs[0].passages[0].looks
+        let (mean, far) = pixels_apart(mut morphs, looks[looks.len() / 2].page, "half_way")?
+        assert mean < 1.0 && far < 60
+    }
+}

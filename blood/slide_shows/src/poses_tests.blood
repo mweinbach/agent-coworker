@@ -1,0 +1,135 @@
+/// Where everything on a stage is while it plays, and in which looks.
+namespace slide_shows
+
+const ENTRANCE: str = "presetID=\"10\" presetClass=\"entr\" presetSubtype=\"0\""
+const FADE_IN: str = "<p:childTnLst><p:set><p:cBhvr><p:cTn id=\"6\" dur=\"1\" fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst></p:cTn>TARGET<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"visible\"/></p:to></p:set><p:animEffect transition=\"in\" filter=\"fade\"><p:cBhvr><p:cTn id=\"7\" dur=\"500\"/>TARGET</p:cBhvr></p:animEffect></p:childTnLst>"
+
+fn iterate(kind: str, more: str) -> str { "<p:iterate type=\"$kind\"$more><p:tmPct val=\"10000\"/></p:iterate>$FADE_IN" }
+
+/// How much can be seen of each word or letter at a time after the first click.
+fn seen_bits(s: Stage, now: f64) -> Vec<f64> {
+    let playing = slide_motion.Playing.new()
+    let _ = playing.next(s.timeline, 0.0)
+    let poses = Poses.of(s)
+    poses.play(s.timeline, playing, now)
+    let out: Vec<f64> = []
+    for a in poses.actors { for l in a.layers { for b in l.bits { out.push(if b.pose.is_visible { b.pose.opacity } else { 0.0 }) } } }
+    out
+}
+
+fn bits_of(s: Stage) -> Vec<LetterLayer> {
+    let out: Vec<LetterLayer> = []
+    for a in s.actors { for l in a.layers { out.append_cloned(l.bits) } }
+    out
+}
+
+fn is_close(a: f64, b: f64, slack: f64) -> bool { (a - b).abs() <= slack }
+
+fn spelled_deck(kind: str, more: str) -> slide_files.Deck fails { office_files.Error } {
+    let first = "<a:p>${run("", "", "One ")}${run(" u=\"sng\"", "", "underlined")}${run("", "", " word")}</a:p>"
+    let deck = deck_with([text_shape("$first${paragraph("Two")}")])?
+    set_timing(mut deck, one_effect(ENTRANCE, iterate(kind, more)))?
+    deck
+}
+
+test "letters come one after another" {
+    let deck = spelled_deck("lt", "")?
+    let s = staged(mut deck, .Moving)?
+    let own = bits_of(s)
+    assert own.len() == 20
+    for i in 0..own.len() { assert own[i].spot.letter == i }
+    assert own[19].spot.word == 3
+    // From left to right, each at its own place.
+    for i in 1..17 { assert own[i - 1].frame.x < own[i].frame.x }
+    let now = seen_bits(s, 0.3)
+    assert is_close(now[0], 0.6, 0.01) && is_close(now[2], 0.4, 0.01) && now[7] == 0.0
+    let .Some(effect) = s.timeline.effect(s.timeline.effects()[0]) else { assert false }
+    for one in seen_bits(s, effect.length()) { assert one == 1.0 }
+    // Before the click there is nothing to see.
+    assert !text_in(s.opening(.Whole).ops).contains("O")
+}
+
+fn clips_in(ops: [drawing.Op]) -> u64 {
+    let out: u64 = 0
+    for op in ops { if op is .Group(g) { out += clips_in(g.ops) + (if g.clip.is_some() { 1 } else { 0 }) } }
+    out
+}
+
+test "words can go backwards and keep their lines" {
+    let deck = spelled_deck("wd", " backwards=\"1\"")?
+    let s = staged(mut deck, .Moving)?
+    let now = seen_bits(s, 0.12)
+    assert now.len() == 4 && now[3] > now[2] && now[2] > now[1] && now[1] > now[0]
+    // The line below a word is cut with it.
+    assert [clips_in(b.page.ops) for b in bits_of(s)] == [0, 1, 0, 0]
+}
+
+/// The pictures of a layer at a time after the first click.
+fn outfit_at(s: Stage, layer: u64, now: f64) -> Outfit {
+    let playing = slide_motion.Playing.new()
+    let _ = playing.next(s.timeline, 0.0)
+    let poses = Poses.of(s)
+    poses.play(s.timeline, playing, now)
+    poses.actors[0].layers[layer].own.outfit.clone()
+}
+
+test "a new color comes over the old one" {
+    let deck = deck_with([sample_shapes()])?
+    animate(mut deck, slide_part(1), [Moved { name: "fill_color" }])?
+    let s = staged(mut deck, .Moving)?
+    assert outfit_at(s, 0, 0.0).worn[0] == Worn {}
+    let half = outfit_at(s, 0, 1.0)
+    assert half.worn.len() == 2 && half.worn[0] == Worn {} && half.worn[1].look == .Some(0) && half.worn[1].opacity > 0.1 && half.worn[1].opacity < 0.9
+    // The shape stays below its new color, which covers it.
+    assert outfit_at(s, 0, 9.0) == Outfit { worn: [Worn {}, Worn { look: .Some(0) }] }
+}
+
+test "letters take on another form and a new color" {
+    let deck = deck_with([text_shape(paragraph("One"))])?
+    set_timing(mut deck, one_effect(EMPHASIS, NEW_LOOK))?
+    let s = staged(mut deck, .Moving)?
+    // The bold letters take the place of the others, and at the end the new color takes the place of the old.
+    let last = s.actors[0].layers.len() - 1
+    assert outfit_at(s, last, 0.0).worn[0].look == .Some(1)
+    let half = outfit_at(s, last, 0.25)
+    assert half.worn.len() == 2 && half.worn[0].look == .Some(1) && half.worn[1].look == .Some(2) && is_close(half.worn[1].opacity, 0.5, 0.01)
+    assert outfit_at(s, last, 0.5) == Outfit { worn: [Worn { look: .Some(2) }] }
+}
+
+test "poses are those of the timeline" {
+    let deck = bench_shapes_deck()?
+    let s = staged(mut deck, .Moving)?
+    assert s.actors.len() == 150
+    let playing = slide_motion.Playing.new()
+    let _ = playing.next(s.timeline, 0.0)
+    let cues = slide_motion.Cues.of(s.timeline)
+    let poses = Poses.of(s)
+    // Before anything played, some shapes are not there yet.
+    assert !poses.actors[0].own.pose.is_visible && poses.actors[2].is_at_rest()
+    for now in [0.7f64, 0.0, 1.9, 5.0] {
+        poses.play(s.timeline, playing, now)
+        for i in 0..150 { assert poses.actors[i].own.pose == playing.pose(s.timeline, cues.part(s.timeline, s.actors[i].shape.id, .Whole), s.share(s.actors[i].frame), now) }
+    }
+    // A shape that turned around once looks as before, and one with another color doesn't.
+    assert poses.actors[0].is_at_rest() && !poses.actors[3].is_at_rest()
+}
+
+test "a frame takes no new memory" {
+    for which in [BenchDeck.Shapes, .Letters] {
+        let show = BenchShow.of(which)?
+        assert show.stage.actors.len() == (if which == .Shapes { 150 } else { 6 })
+        if which == .Letters { assert bits_of(show.stage).len() == 600 }
+        // The first round finds out how much room each pose needs.
+        for i in 0..130 { show.poses.play(show.stage.timeline, show.playing, i.to_f64() / 60.0) }
+        let before = std.perf.heap_allocs()
+        for i in 0..130 { show.poses.play(show.stage.timeline, show.playing, i.to_f64() / 60.0) }
+        assert std.perf.heap_allocs() == before
+    }
+    let own = BenchMorph.new()?
+    let pairs = own.one.morph(own.other, .Word, own.drawer)
+    assert pairs.len() == 100
+    let before = std.perf.heap_allocs()
+    let sum: u64 = 0
+    for i in 0..60 { sum += seen_of(pairs, i.to_f64() / 60.0) }
+    assert std.perf.heap_allocs() == before && sum > 60 * 100
+}

@@ -145,3 +145,14 @@ test "a list with an id of its own is in the list that it goes further in than" 
     let body = "${item(1, 1, 1080, "a")}${item(2, 0, 1440, "aa")}${item(2, 0, 1440, "ab")}${item(1, 1, 1080, "b")}${item(2, 0, 720, "out")}"
     assert to_text(file_of(body, [("numbering.xml", "numbering", numbering)])?)? == "1. a\n   - aa\n   - ab\n2. b\n\n- out\n"
 }
+
+test "before an edit, text boxes in text boxes are shown with their ids" {
+    let inner = "<w:p><w:r><w:t>outer </w:t></w:r>${shape(p("inner"))}</w:p>"
+    let file = file_of("<w:p>${shape(inner)}</w:p><w:p>${shape("<w:p>${shape(p("alone"))}</w:p>")}</w:p>", [])?
+    let made = ""
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = new_fonts()
+        made = read_file(mut fonts, file, "a.docx", ReadRequest {}, quiet())?
+    }
+    for text in [": outer", ": inner]", ": alone]"] { assert made.contains(text) }
+}

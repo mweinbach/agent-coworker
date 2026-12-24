@@ -125,27 +125,63 @@ fn State.hyperlink(mut r: State, src: Source, node: office_files.NodeId) -> Opti
 /// A text with one space between its words.
 fn spaced(code: str) -> str { std.text.join(std.text.split_whitespace(code), " ") }
 
-/// The address of a `HYPERLINK` field.
-fn field_link(code: str) -> Option<str> {
-    let trimmed = code.trim()
-    if !trimmed.starts_with("HYPERLINK") { return .None }
-    let words: Vec<str> = []
-    let word = std.text.Builder.new()
+/// A word in the code of a field. In quotes, a switch such as `\\l` is only text.
+struct CodeWord { text: str, is_quoted: bool }
+
+/// The words of a code. In quotes, `\\` stands for one backslash and `\"` for a quote. Other programs write single ones.
+fn code_words(code: str) -> Vec<CodeWord> {
+    let out: Vec<CodeWord> = []
+    let word = ""
     let is_quoted = false
-    for c in trimmed[9..trimmed.len()].chars() {
-        if c == '"' {
-            if is_quoted { words.push(std.mem.replace(mut word, std.text.Builder.new()).finish()) }
-            is_quoted = !is_quoted
-        } else if !is_quoted && std.text.is_whitespace(c) {
-            if word.len() > 0 { words.push(std.mem.replace(mut word, std.text.Builder.new()).finish()) }
-        } else {
-            word.push_str(std.text.from_scalar(c))
+    let from: u64 = 0
+    // What is copied next begins at `from`. The signs that end it have one byte each.
+    let at: u64 = 0
+    while at < code.len() {
+        let c = code.byte(at)
+        let is_escape = is_quoted && c == '\\' && at + 1 < code.len() && (code.byte(at + 1) == '\\' || code.byte(at + 1) == '"')
+        let is_end = c == '"' || !is_quoted && (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        if is_escape || is_end { word.push(code[from..at]) }
+        if is_escape {
+            // The sign after the backslash is copied with what follows.
+            from = at + 1
+            at += 2
+            continue
         }
+        if is_end {
+            if is_quoted || !word.is_empty() { out.push(CodeWord { text: std.mem.take(mut word), is_quoted }) }
+            if c == '"' { is_quoted = !is_quoted }
+            from = at + 1
+        }
+        at += 1
     }
-    if word.len() > 0 { words.push(word.finish()) }
-    for i in 0..words.len() { if words[i] == "\\l" { return if i + 1 < words.len() { .Some("#${words[i + 1]}") } else { .None } } }
-    for w in words { if !w.starts_with("\\") { return .Some("$w") } }
-    .None
+    word.push(code[from..])
+    if !word.is_empty() { out.push(CodeWord { text: word, is_quoted }) }
+    out
+}
+
+/// The address of a `HYPERLINK` field: a file or a page, a place in it after `#`, or both.
+fn field_link(code: str) -> Option<str> {
+    let words = code_words(code)
+    if words.is_empty() || std.text.ascii_lower_str(words[0].text) != "hyperlink" { return .None }
+    let address = ""
+    let place = ""
+    let i: u64 = 1
+    while i < words.len() {
+        let word: view CodeWord = words[i]
+        i += 1
+        if word.is_quoted || !word.text.starts_with("\\") {
+            if address.is_empty() { address = word.text.clone() }
+            continue
+        }
+        // These have a value of their own: a place, a tip, and the window to open it in.
+        let switch = std.text.ascii_lower_str(word.text)
+        if switch != "\\l" && switch != "\\o" && switch != "\\t" { continue }
+        if i >= words.len() { break }
+        if switch == "\\l" { place = words[i].text.clone() }
+        i += 1
+    }
+    if !place.is_empty() { return .Some("$address#$place") }
+    if address.is_empty() { .None } else { .Some(address) }
 }
 
 /// Whether what comes now is the code of a field, which nobody sees.

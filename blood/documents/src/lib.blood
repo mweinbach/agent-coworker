@@ -21,6 +21,7 @@
 /// `std.tasks.PoolTasks` for that. Changes and [[page_numbers]] don't need it.
 ///
 /// Different from Rust on purpose:
+/// - Text boxes and pictures in text boxes are shown in their place. In Rust they are a sign without a meaning.
 /// - [[to_markdown]] writes Markdown that becomes the same document again: with emphasis, links, code, quotes, footnotes with all their
 ///   paragraphs, lists that start at their numbers, and signs in the text escaped. It says what Markdown has no form for in comments
 ///   of HTML: comments of people, tracked changes, merged cells, headers and footers, fields without a result. Rust writes only the text, with

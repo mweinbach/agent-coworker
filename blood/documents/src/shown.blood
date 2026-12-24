@@ -11,6 +11,9 @@ enum Form {
     Annotated,
 }
 
+/// How many text boxes in each other are shown.
+const MAX_BOX_DEPTH: u64 = 8
+
 /// The numbers of the notes by their ids.
 struct NoteNumbers { foot: std.BTreeMap<str, u64>, end: std.BTreeMap<str, u64> }
 
@@ -39,7 +42,10 @@ fn NoteNumbers.of(blocks: [doc_files.Block]) -> NoteNumbers {
 fn NoteNumbers.len(n: NoteNumbers) -> u64 { n.foot.len() + n.end.len() }
 
 /// Adds the text of a paragraph.
-fn push_shown(mut out: str, para: doc_files.Para, notes: NoteNumbers, form: Form) {
+fn push_shown(mut out: str, para: doc_files.Para, notes: NoteNumbers, form: Form) { push_para(mut out, para, notes, form, 0) }
+
+/// `depth` is the number of text boxes around the paragraph.
+priv fn push_para(mut out: str, para: doc_files.Para, notes: NoteNumbers, form: Form, depth: u64) {
     let objects: u64 = 0
     let at: u64 = 0
     while at < para.pieces.len() {
@@ -66,7 +72,7 @@ fn push_shown(mut out: str, para: doc_files.Para, notes: NoteNumbers, form: Form
             }
             .Object(_) => {
                 objects += 1
-                if para.object_of(piece) is .Some(object) { push_object(mut out, para.id, objects, object, form) }
+                if para.object_of(piece) is .Some(object) { push_object(mut out, "${para.id}#$objects", object, notes, form, depth) }
             }
             .Footnote(_) => out.push("[^${notes.foot.get_cloned(para.detail_of(piece) ?? "") ?? 0}]")
             .Endnote(_) => out.push("[^e${notes.end.get_cloned(para.detail_of(piece) ?? "") ?? 0}]")
@@ -102,26 +108,31 @@ priv fn is_email(text: str) -> bool {
     marks == 1 && b[0] != '@' && b[b.len() - 1] != '@'
 }
 
-priv fn push_object(mut out: str, id: str, number: u64, object: doc_files.Object, form: Form) {
+priv fn push_object(mut out: str, id: str, object: doc_files.Object, notes: NoteNumbers, form: Form, depth: u64) {
     let kind = "drawing"
     if !object.shapes.is_empty() {
         if object.shapes[0].kind is .Picture(_) { kind = "picture" }
         if object.shapes[0].kind is .Other(name) { kind = "$name" }
     }
     out.push("[$kind")
-    if form == .Annotated { out.push(" $id#$number, ${whole(object.width)} x ${whole(object.height)} pt") }
+    if form == .Annotated { out.push(" $id, ${whole(object.width)} x ${whole(object.height)} pt") }
     if !object.alt.is_empty() { out.push(": ${object.alt}") }
     out.push("]")
     // Text boxes hold text that people read in place.
-    for shape in object.shapes {
-        doc_layout.each_para(shape.text) { p =>
-            let text = trimmed(p.text)
-            if !text.is_empty() {
-                out.push(" [text box")
-                if form == .Annotated { out.push(" ${p.id}") }
-                out.push(": $text]")
-            }
-        }
+    if depth < MAX_BOX_DEPTH { for shape in object.shapes { push_box(mut out, shape.text, notes, form, depth + 1) } }
+}
+
+priv fn push_box(mut out: str, blocks: [doc_files.Block], notes: NoteNumbers, form: Form, depth: u64) {
+    for block in blocks {
+        if block.table() is .Some(t) { for row in t.rows { for cell in row.cells { push_box(mut out, cell.blocks, notes, form, depth) } } }
+        let .Some(p) = block.para() else { continue }
+        let line = ""
+        push_para(mut line, p, notes, form, depth)
+        let text = trimmed(line)
+        if text.is_empty() { continue }
+        out.push(" [text box")
+        if form == .Annotated { out.push(" ${p.id}") }
+        out.push(": $text]")
     }
 }
 

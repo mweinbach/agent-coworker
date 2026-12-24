@@ -10,6 +10,8 @@
 /// - `doc_files.wml` writes a new document from plain structures: [[wml.Story]] takes the text, and [[wml.Parts.build]] makes the file.
 ///
 /// Different from Rust on purpose:
+/// - The address of a link in a field is read as Word means it: with one backslash for two, with the place in the file after `#`, and
+///   without taking a tip for it.
 /// - A document keeps its versions itself, as its package does. Nothing is copied for undo.
 /// - An edit in a long table reads only the paragraphs, cells and rows that changed. What is after a new item of a list only
 ///   gets another number. A new link or picture doesn't read the whole document again.

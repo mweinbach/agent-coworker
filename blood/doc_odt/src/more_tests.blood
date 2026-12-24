@@ -157,3 +157,11 @@ test "deleted lists and tables stay, and covered text is said to be gone" {
     let table = "<table:table><table:table-row><table:table-cell table:number-columns-spanned=\"2\"><text:p>a</text:p></table:table-cell><table:covered-table-cell><text:p>b</text:p></table:covered-table-cell></table:table-row></table:table>"
     assert read(zipped(parts_of("", table, ""), []))?.notes == ["Text in table cells that are hidden behind a joined cell is left out."]
 }
+
+test "a list that was deleted stays deleted text, and a page number stays a field in a link" {
+    let changes = "<text:tracked-changes><text:changed-region text:id=\"e\"><text:deletion><office:change-info><dc:creator>Ada</dc:creator></office:change-info><text:list><text:list-item><text:p>in a list</text:p></text:list-item><text:list-item><text:p>and more</text:p></text:list-item></text:list></text:deletion></text:changed-region></text:tracked-changes>"
+    let xml = body_of("", "$changes<text:p>Next<text:change text:change-id=\"e\"/></text:p>")?
+    assert missing(xml, [">Next<", "in a list</w:delText>", "and more</w:delText>", "w:author=\"Ada\""]) == ""
+    let link = body_of("", "<text:p><text:a xlink:href=\"https://example.com\">page <text:page-number>4</text:page-number></text:a></text:p>")?
+    assert missing(link, ["page ", " HYPERLINK \"https://example.com\" ", " PAGE "]) == ""
+}

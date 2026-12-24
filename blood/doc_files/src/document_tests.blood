@@ -476,3 +476,20 @@ test "a style that says it isn't the default one isn't" {
         assert p.look_of(p.pieces[0]).bold != .Some(true)
     }
 }
+
+fn link_in(code: str) -> str { field_link(code) ?? "none" }
+
+test "the address of a link in a field" {
+    assert link_in("HYPERLINK \"https://example.com/a b\"") == "https://example.com/a b"
+    assert link_in(" hyperlink https://example.com \\h ") == "https://example.com"
+    // Word writes two backslashes for one.
+    assert link_in(r#"HYPERLINK "C:\\Files\\a \"b\".docx""#) == r#"C:\Files\a "b".docx"#
+    assert link_in(r#"HYPERLINK "C:\Files\é.docx""#) == r#"C:\Files\é.docx"#
+    // A place alone, one in a file, and what only looks like the address.
+    assert link_in(r#"HYPERLINK \l "Part 2""#) == "#Part 2"
+    assert link_in(r#"HYPERLINK "https://example.com" \l "top""#) == "https://example.com#top"
+    assert link_in(r#"HYPERLINK \o "A tip" \t "_blank" "https://example.com""#) == "https://example.com"
+    assert link_in(r#"HYPERLINK "\l" "x""#) == r#"\l"#
+    for code in ["", "PAGE", "HYPERLINK", "HYPERLINKS \"a\"", r#"HYPERLINK \l"#, r#"HYPERLINK """#, r#"HYPERLINK \o "tip""#] { assert link_in(code) == "none" }
+    assert link_in("HYPERLINK \"open") == "open"
+}

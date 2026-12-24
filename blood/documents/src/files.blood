@@ -29,7 +29,7 @@ priv fn stem_of(name: str) -> str {
 /// Whether a file with this name is only read, and changes to it go into a new `.docx`.
 pub fn is_older_name(name: str) -> bool {
     let ending = ending_of(name)
-    ending == "doc" || ending == "rtf" || ending == "odt"
+    ending == "doc" || ending == "rtf" || ending == "odt" || ending == "fodt"
 }
 
 /// What to read of a file. Without any of the first four that is all of it, or its outline when it is long.

@@ -2,6 +2,9 @@ namespace documents
 
 const RICH: str = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 Arial;}}\\pard\\s1\\outlinelevel0\\b First part\\b0\\par\\pard Some text.\\par\\page\\pard\\outlinelevel0 Second part\\par\\pard The end.\\par}"
 
+/// The same as one file of XML.
+const FLAT_TEXT: str = "<office:document xmlns:office=\"o\" xmlns:text=\"t\" office:mimetype=\"application/vnd.oasis.opendocument.text\"><office:body><office:text><text:h text:outline-level=\"1\">First part</text:h><text:p>Some text.</text:p></office:text></office:body></office:document>"
+
 /// An OpenDocument text with a heading and a paragraph.
 fn open_text() -> Vec<u8> fails { office_files.Error } {
     let w = office_files.ArchiveWriter.new()
@@ -56,7 +59,7 @@ test "older files of all formats become new ones with changes" {
         let fonts = new_fonts()
         let add = "[{'op': 'insert', 'at': 'start', 'markdown': '# Added\\n\\nWith *words*.'}, {'op': 'insert', 'at': 'start', 'blocks': [{'type': 'table_of_contents'}]}]"
         let samples: Vec<(str, Vec<u8>)> = [
-            ("a.rtf", bytes_of(RICH)), ("a.odt", open_text()?), ("macros.doc", office_fixtures.bytes("macros.doc")?), ("made-by-textutil.doc", office_fixtures.bytes("made-by-textutil.doc")?),
+            ("a.rtf", bytes_of(RICH)), ("a.odt", open_text()?), ("a.fodt", bytes_of(FLAT_TEXT)), ("macros.doc", office_fixtures.bytes("macros.doc")?), ("made-by-textutil.doc", office_fixtures.bytes("made-by-textutil.doc")?),
         ]
         for (name, bytes) in samples {
             let before = to_text(bytes)?
@@ -120,7 +123,7 @@ test "the names for a change have to fit" {
         ("a.odt", .Some("b.odt"), "'output' must end in .docx, or in .docm to keep macros."), ("a.docx", .Some("b.docm"), "'output' must end in .docx, like the file."),
     ]
     for (file, output, message) in wrong { assert message_of(try check_edit_names(file, output)) == message }
-    assert is_older_name("x/A.Doc") && !is_older_name("a.docx") && !is_older_name("x.doc/a") && !is_older_name(".rtf")
+    assert is_older_name("x/A.Doc") && is_older_name("a.fodt") && !is_older_name("a.docx") && !is_older_name("x.doc/a") && !is_older_name(".rtf")
 }
 
 test "pages are drawn as pictures" {

@@ -651,7 +651,8 @@ fn Chart.pie_of_pie(c: Chart, node: u64, mut ink: ChartInk) -> Option<()> {
     let gap = r.i16()?
     let limit = r.f64()?
     ink.value("gapWidth", "${std.num.clamp(gap, 0, 500)}")
-    if !is_automatic {
+    // Damage can ask for a way that there is not. Excel then decides.
+    if !is_automatic && (split <= 2 || !c.has_limits) {
         let position: Option<f64> = match split {
             0 => .Some(count.to_f64())
             1 => .Some(limit)

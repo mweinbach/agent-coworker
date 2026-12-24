@@ -43,6 +43,12 @@ pub fn Table.is_whole(t: Table) -> bool {
     true
 }
 
+/// Whether a column has a longer name than Excel takes. Its cell has the same text, so it can't be a shorter one.
+fn Table.has_long_names(t: Table) -> bool {
+    for i in 0..t.columns.len() { if cut_to(t.columns[i].name, MAX_NAME).len() < t.columns[i].name.len() { return true } }
+    false
+}
+
 const TOTALS: [str; 10] = ["none", "average", "count", "countNums", "max", "min", "sum", "stdDev", "var", "custom"]
 const TABLE_FLAGS: [str; 4] = ["showFirstColumn", "showLastColumn", "showRowStripes", "showColumnStripes"]
 

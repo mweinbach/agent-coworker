@@ -288,7 +288,7 @@ fn Globals.read_strings(mut g: Globals, record: Record, mut written: u64, mut ou
         }
         match g.rich("si", text, fonts, sounds) {
             .Plain(own) => out.add(own)
-            .Parts(item) => out.add_element(item)
+            .Parts(item) => out.add_element(item, g.looks.fonts.len())
         }
     }
     .Some(())

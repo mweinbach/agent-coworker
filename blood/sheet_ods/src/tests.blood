@@ -263,6 +263,29 @@ test "charts have the scales and lines of the file, and what is usual for it" {
     assert chart_with("circle", "chart:angle-offset=\"0deg\"", "", "")?.contains("<c:firstSliceAng val=\"90\"/>")
 }
 
+test "charts are ones that Excel opens" {
+    // Prices need three series, and two of them become lines.
+    let lines = chart_with("stock", "", "", "")?
+    assert !lines.contains("<c:stockChart>") && lines.contains("<c:lineChart>")
+    assert lines.contains("<c:ser><c:idx val=\"0\"/><c:order val=\"0\"/>") && lines.contains("<c:ser><c:idx val=\"1\"/><c:order val=\"1\"/>")
+    let frame = "<table:shapes><draw:frame svg:width=\"200pt\" svg:height=\"100pt\"><draw:object xlink:href=\"./Object 1\"/></draw:frame></table:shapes>"
+    let chart = "<office:document-content><office:body><office:chart><chart:chart chart:class=\"chart:bar\"><chart:plot-area/></chart:chart></office:chart></office:body></office:document-content>"
+    let made = convert_ods(made_file("", table_of("A", frame), [FilePart { name: "Object 1/content.xml", text: chart }])?, office_files.Progress.new())?
+    assert part_of(made, "xl/charts/chart1.xml")?.contains(sheet_older.EMPTY_PLOT)
+}
+
+test "bars and lines have error bars in one direction" {
+    let look = "<style:style style:name=\"e\" style:family=\"chart\"><style:chart-properties chart:error-category=\"constant\" chart:error-upper-limit=\"2\" chart:error-upper-indicator=\"true\"/></style:style>"
+    let bars = "<chart:error-indicator chart:style-name=\"e\" chart:dimension=\"y\"/><chart:error-indicator chart:style-name=\"e\" chart:dimension=\"y\"/>"
+    let frame = "<table:shapes><draw:frame svg:width=\"200pt\" svg:height=\"100pt\"><draw:object xlink:href=\"./Object 1\"/></draw:frame></table:shapes>"
+    for (class, count) in [("bar", 1u64), ("line", 1), ("scatter", 2)] {
+        let area = "<chart:plot-area><chart:series chart:class=\"chart:$class\" chart:values-cell-range-address=\"A.B1:A.B3\">$bars</chart:series></chart:plot-area>"
+        let chart = "<office:document-content><office:automatic-styles>$look</office:automatic-styles><office:body><office:chart><chart:chart chart:class=\"chart:$class\">$area</chart:chart></office:chart></office:body></office:document-content>"
+        let made = convert_ods(made_file("", table_of("A", frame), [FilePart { name: "Object 1/content.xml", text: chart }])?, office_files.Progress.new())?
+        assert times_in(part_of(made, "xl/charts/chart1.xml")?, "<c:errBars>") == count
+    }
+}
+
 test "a formula with a name that is a cell in an .xlsx keeps its value" {
     let formula = "<table:table-cell table:formula=\"of:=MIN1+B.MIN1\" office:value-type=\"float\" office:value=\"3\"/>"
     let name = "<table:named-expressions><table:named-range table:name=\"MIN1\" table:cell-range-address=\"$$B.$$A$$1\"/></table:named-expressions>"

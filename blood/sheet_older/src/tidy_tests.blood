@@ -1,0 +1,137 @@
+namespace sheet_older
+
+fn tidied(move e: Element, sizes: ListSizes) -> str { if e.tidy(sizes) { e.to_xml() } else { "" } }
+
+fn many(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+test "colors that Excel does not know are the usual ones" {
+    assert tidied(Element.new("color").with("indexed", 81u32), ListSizes {}) == "<color indexed=\"81\"/>"
+    assert tidied(Element.new("color").with("indexed", 82u32).with("tint", 0.5f64), ListSizes {}) == "<color auto=\"1\"/>"
+    assert tidied(Element.new("color").with("theme", 1u32).with("tint", -1.5f64), ListSizes {}) == "<color theme=\"1\" tint=\"-1\"/>"
+    assert tidied(Element.new("color").with("theme", 1u32).with("tint", "NaN"), ListSizes {}) == "<color theme=\"1\"/>"
+    assert tidied(Element.new("gradientFill").with("left", -0.5f64).with("top", 2.0f64).with("right", 0.5f64), ListSizes {}) == "<gradientFill left=\"0\" top=\"1\" right=\"0.5\"/>"
+}
+
+test "page breaks before the first row are none" {
+    let breaks = Element.new("rowBreaks").with("count", 3u32).with("manualBreakCount", 2u32)
+    for (id, man) in [(0u32, true), (5u32, true), (9u32, false)] {
+        let line = Element.new("brk").with("id", id).with("max", 0u32)
+        breaks.push(if man { line.with("man", 1u32) } else { line })
+    }
+    let only = Element.new("colBreaks").with("count", 1u32).with_child(Element.new("brk").with("id", 0u32))
+    let sheet = Element.new("worksheet").with_child(breaks).with_child(only)
+    assert tidied(sheet, ListSizes {}) == "<worksheet><rowBreaks count=\"2\" manualBreakCount=\"1\"><brk id=\"5\" man=\"1\"/><brk id=\"9\"/></rowBreaks></worksheet>"
+}
+
+test "properties of a sheet have their order and a name for macros" {
+    let own = Element.new("sheetPr").with("codeName", "Sheet_1").with_child(Element.new("pageSetUpPr")).with_child(Element.new("tabColor").with("indexed", 90u32))
+    assert tidied(own, ListSizes {}) == "<sheetPr codeName=\"Sheet_1\"><tabColor auto=\"1\"/><pageSetUpPr/></sheetPr>"
+    for name in ["", "1a", "_a", "a b", "x<y>"] { assert tidied(Element.new("sheetPr").with("codeName", name), ListSizes {}) == "<sheetPr/>" }
+    assert is_code_name("Größe1") && is_code_name("日本_2")
+}
+
+test "styles name only what is there" {
+    let sizes = ListSizes { fonts: .Some(3), bases: .Some(2) }
+    assert tidied(Element.new("xf").with("xfId", 1u32), sizes) == "<xf xfId=\"1\"/>"
+    assert tidied(Element.new("xf").with("xfId", 2u32), sizes) == "<xf xfId=\"0\"/>"
+    assert tidied(Element.new("phoneticPr").with("fontId", 3u32), sizes) == "<phoneticPr fontId=\"0\"/>"
+    assert tidied(Element.new("phoneticPr").with("fontId", 3u32), ListSizes {}) == "<phoneticPr fontId=\"3\"/>"
+    let style = Element.new("cellStyle").with("name", "Own").with("xfId", 7u32).with("builtinId", 1u32).with("iLevel", 8u32)
+    assert tidied(style, sizes) == "<cellStyle name=\"Own\" xfId=\"0\"/>"
+    let font = Element.new("font").with_child(Element.new("name").with("val", "0123456789012345678901234567890123456789")).with_child(Element.new("family").with("val", 6u32))
+    assert tidied(font, sizes) == "<font><name val=\"0123456789012345678901234567890\"/></font>"
+    let looks = Element.new("tableStyles").with("count", 2u32).with_child(Element.new("tableStyle").with("name", "")).with_child(Element.new("tableStyle").with("name", "Own"))
+    assert tidied(looks, sizes) == "<tableStyles count=\"1\"><tableStyle name=\"Own\"/></tableStyles>"
+}
+
+test "long names stay different" {
+    let long = many("é", 300)
+    let (one, other) = (fit_name("${long}1"), fit_name("${long}2"))
+    let count: u64 = 0
+    for _ in one.chars() { count += 1 }
+    assert one != other && one.starts_with("éé") && count == 255
+    let whole = long[..510].clone()
+    assert fit_name(whole) == whole
+    // Of a character with two units, there is all or nothing.
+    assert cut_to("a😀b", 2) == "a" && cut_to("a😀b", 3) == "a😀"
+}
+
+test "numbers of the settings stay in their limits" {
+    assert tidied(Element.new("pageSetup").with("firstPageNumber", "-1"), ListSizes {}) == "<pageSetup firstPageNumber=\"4294967295\"/>"
+    assert tidied(Element.new("calcPr").with("iterate", "7"), ListSizes {}) == "<calcPr iterate=\"1\"/>"
+    assert tidied(Element.new("workbookView").with("windowWidth", "-5").with("windowHeight", "5"), ListSizes {}) == "<workbookView windowHeight=\"5\"/>"
+    let line = Element.new("sparklineGroup").with("manualMax", 1u32).with("manualMin", 1u32).with("minAxisType", "custom")
+    assert tidied(line, ListSizes {}) == "<sparklineGroup manualMin=\"1\" minAxisType=\"custom\"/>"
+}
+
+test "a table with a column of a long name becomes cells" {
+    let long = many("x", 256)
+    for (name, has_table) in [(long[..255].clone(), true), (long, false)] {
+        let book = Book.new()
+        let sheet = Sheet.new(.Cells)
+        let table = Table { name: "Own", area: sheet_model.Area.new(0, 0, 2, 0), columns: [Column { name: name.clone() }] }
+        book.add_tables(mut sheet, [table])
+        assert (book.table_names.len() == 1) == has_table && book.notes.is_empty() == has_table
+    }
+}
+
+test "parts that Excel takes once are there once" {
+    let sheet = Element.new("worksheet").with_child(Element.new("sheetPr").with_child(Element.new("tabColor").with("theme", 1u32)).with_child(Element.new("tabColor").with("theme", 2u32)))
+    for _ in 0..2u32 { sheet.push(Element.new("conditionalFormatting")) }
+    for id in 1..3u32 { sheet.push(Element.new("sheetProtection").with("password", id)) }
+    let rest = "<conditionalFormatting/><conditionalFormatting/><sheetProtection password=\"1\"/>"
+    assert tidied(sheet, ListSizes {}) == "<worksheet><sheetPr><tabColor theme=\"1\"/></sheetPr>$rest</worksheet>"
+}
+
+test "a sheet with a chart has only what belongs there" {
+    let sheet = Element.new("chartsheet").with_child(Element.new("sheetPr").with("codeName", "One").with("filterMode", 1u32).with_child(Element.new("outlinePr")))
+    sheet.push(Element.new("protectedRanges"))
+    sheet.push(Element.new("pageSetup").with("scale", 50u32).with("copies", 2u32))
+    let views = "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>"
+    assert tidied(sheet, ListSizes {}) == "<chartsheet><sheetPr codeName=\"One\"/>$views<pageSetup copies=\"2\"/></chartsheet>"
+}
+
+/// A rule with so many limits for its icons, scale or bar.
+fn rule_with(kind: str, count: u64) -> Element {
+    let own = Element.new(kind)
+    if kind == "iconSet" { own.set("iconSet", "4Rating") }
+    for _ in 0..count { own.push(Element.new("cfvo")) }
+    Element.new("cfRule").with_child(own)
+}
+
+test "rules with too few limits go" {
+    for (kind, count, stays) in [("iconSet", 4u64, true), ("iconSet", 3, false), ("colorScale", 3, true), ("colorScale", 1, false), ("dataBar", 2, true), ("dataBar", 0, false)] {
+        let rules = Element.new("conditionalFormatting").with_child(rule_with(kind, count))
+        assert rules.tidy(ListSizes {}) == stays
+    }
+    let some = Element.new("conditionalFormatting").with_child(rule_with("dataBar", 1)).with_child(rule_with("dataBar", 2))
+    assert some.tidy(ListSizes {}) && some.children.len() == 1
+    let newer = Element.new("extLst").with_child(Element.new("ext").with_child(Element.new("x14:conditionalFormattings").with_child(
+        Element.new("x14:conditionalFormatting").with_child(Element.new("x14:cfRule").with_child(Element.new("x14:dataBar"))).with_child(Element.new("xm:sqref"))
+    )))
+    assert !newer.tidy(ListSizes {})
+}
+
+test "programs, dates and changes that can't be are left out" {
+    let sizes = ListSizes { changes: .Some(2) }
+    assert tidied(Element.new("cfRule").with("dxfId", 2u32), sizes) == "<cfRule/>" && tidied(Element.new("table").with("dataDxfId", 1u32), sizes) == "<table dataDxfId=\"1\"/>"
+    assert tidied(Element.new("dateGroupItem").with("year", 0u32), sizes) == "" && tidied(Element.new("dateGroupItem").with("year", 2020u32), sizes) != ""
+    let link = Element.new("oleLink").with("progId", "").with_child(Element.new("oleItems").with_child(Element.new("oleItem").with("name", "")).with_child(Element.new("oleItem").with("name", "a")))
+    assert tidied(link, sizes) == "<oleLink progId=\"Package\"><oleItems><oleItem name=\"a\"/></oleItems></oleLink>"
+    assert tidied(Element.new("oleObject").with("progId", "a\nb"), sizes) == "<oleObject/>"
+    assert tidied(Element.new("x14:colorSeries").with("auto", 1u32), sizes) == "<x14:colorSeries rgb=\"FF000000\"/>"
+    assert tidied(Element.new("x14:dataBar").with("minLength", 90u32).with("maxLength", 10u32).with_child(Element.new("x14:cfvo")).with_child(Element.new("x14:cfvo")), sizes) == "<x14:dataBar><x14:cfvo/><x14:cfvo/></x14:dataBar>"
+}
+
+test "a sheet for a chart has one, also when the file has none" {
+    let book = Book.new()
+    book.add_sheet("Chart", .Shown, Sheet.new(.Chart))
+    let made = book.finish()?
+    let package = office_files.Package.open(made.bytes, .Sheet)?
+    assert package.text("xl/chartsheets/sheet1.xml")?.contains("<drawing r:id=\"rId1\"/>")
+    assert package.text("xl/drawings/_rels/drawing1.xml.rels")?.contains("charts/chart1.xml") && package.text("xl/charts/chart1.xml")?.contains(EMPTY_PLOT)
+}

@@ -73,6 +73,8 @@ struct Chart {
     /// The series that stand on each other when the file asks for it: only those of one kind do.
     stacking: ChartKind
     categories: Option<str> = .None
+    /// Whether it has to be a chart that Excel takes.
+    has_limits: bool
     /// The cells of the table that the chart has in itself.
     own: std.BTreeMap<sheet_older.CellAt, str> = std.BTreeMap.new()
     /// How the whole plot looks and is put together.
@@ -87,7 +89,12 @@ fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.Nod
     let .Some(kind) = chart_kind(attr(x, root, "chart:class")) else { return .None }
     let .Some(area) = x.child(root, "plot-area") else { return .None }
     let groups = series_groups(x, area, kind)
-    let c = Chart { x, styles, area, stacking: stacking_kind(groups, kind), out: CHART_HEAD.clone() }
+    let has_limits = r.book.has_limits()
+    if has_limits {
+        // A price has three values at least. Fewer are lines, as Excel opens no such chart.
+        for i in 0..groups.len() { if groups[i].kind == .Stock && groups[i].series.len() < 3 { groups[i].kind = .Line } }
+    }
+    let c = Chart { x, styles, area, stacking: stacking_kind(groups, kind), has_limits, out: CHART_HEAD.clone() }
     c.base = c.props(root)
     c.plot = c.props(area)
     c.own = own_values(x, root)
@@ -103,7 +110,9 @@ fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.Nod
         r.book.note("A chart is left out, because it is too large for a workbook.")
         return .None
     }
-    if kind.has_axes() { for is_secondary in [false, true] { if has_axes_for(groups, is_secondary) { c.axes(kind, is_secondary) } } }
+    if groups.is_empty() && has_limits {
+        c.out.push(sheet_older.EMPTY_PLOT)
+    } else if kind.has_axes() { for is_secondary in [false, true] { if has_axes_for(groups, is_secondary) { c.axes(kind, is_secondary) } } }
     if x.child(area, "wall") is .Some(wall) {
         let look = c.props(wall)
         c.out.push("<c:spPr>${c.fill(look)}${line_xml(look, false)}</c:spPr>")
@@ -382,6 +391,9 @@ fn Chart.group(mut c: Chart, mut r: Reader, group: SeriesGroup) fails { office_f
     let kind = group.kind
     c.start_group(kind)
     let series = group.series.clone()
+    // The numbers that the series have in the chart, in their order.
+    let numbers: Vec<u64> = []
+    for i in 0..series.len() { numbers.push(if kind == .Stock && !c.has_limits { i } else { series[i].index }) }
     if kind == .Stock && series.len() >= 3 {
         // The lowest value comes before the highest one here, and after it in Excel.
         let first = std.num.min(series.len(), 4) - 3
@@ -396,7 +408,7 @@ fn Chart.group(mut c: Chart, mut r: Reader, group: SeriesGroup) fails { office_f
         if !shared.is_empty() { break }
     }
     for i in 0..series.len() {
-        c.series(mut r, kind, Series { index: if kind == .Stock { i } else { series[i].index }, id: series[i].id }, shared)?
+        c.series(mut r, kind, Series { index: numbers[i], id: series[i].id }, shared)?
         r.styles.work += c.styles.work
         c.styles.work = 0
         r.spend(1)?
@@ -616,7 +628,12 @@ fn Chart.add_trends(mut c: Chart, mut r: Reader, kind: ChartKind, e: office_file
         next = c.x.next_element(bar)
         if c.x.local(bar) == "error-indicator" { bars.push(bar) }
     }
-    for i in 0..bars.len() { c.add_errors(mut r, kind, bars[i])? }
+    for i in 0..bars.len() {
+        let before = c.out.len()
+        c.add_errors(mut r, kind, bars[i])?
+        // Only series with places across have bars in both directions.
+        if c.has_limits && c.out.len() > before && (kind == .Bar || kind == .Line) { return }
+    }
 }
 
 fn Chart.add_trend(mut c: Chart, e: office_files.NodeId) {

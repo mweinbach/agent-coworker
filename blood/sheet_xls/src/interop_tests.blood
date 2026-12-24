@@ -43,12 +43,15 @@ fn parts_shown(made: sheet_older.Converted) -> std.BTreeMap<str, str> fails { of
 
 fn checksum(text: [u8]) -> str { office_files.sha256_hex(text)[0..12].clone() }
 
+/// Rust writes these two characters as they are, and then no XML reader takes the part.
+fn with_raw_marks(text: str) -> str { text.replace("_xFFFE_", "\u{FFFE}").replace("_xFFFF_", "\u{FFFF}") }
+
 /// All parts with their names, one behind the other, and another text for one of the parts about other workbooks.
 fn parts_text(made: sheet_older.Converted, own: str, other: str) -> std.bytes.Bytes fails { office_files.Error, std.Malformed } {
     let all = std.bytes.Bytes.new()
     for (name, text) in parts_shown(made)?.entries_cloned() {
         all.push_str(name)
-        all.push_str(if own != "" && name.starts_with("xl/externalLinks/") { text.replace(own, other) } else { text.clone() })
+        all.push_str(if own != "" && name.starts_with("xl/externalLinks/") { with_raw_marks(text.replace(own, other)) } else { with_raw_marks(text) })
     }
     all
 }
@@ -207,7 +210,11 @@ test "workbooks become the same workbooks as in Rust" {
             let entry = all.at(i)?
             let keeps_macros = entry.at(1)?.as_bool() ?? false
             forget_kept_records(mut files[i], places.at(i)?.at(0)?.as_u64() ?? 0, places.at(i)?.at(1)?.as_u64() ?? 0)
-            let made = convert_xls(files[i].clone(), keeps_macros, office_files.Progress.new()) catch {
+            let made = convert_file(files[i].clone(), .None, keeps_macros, office_files.Progress.new(), drawing_raster.NoVectors {}, false) catch {
+                office_files.Error { message } => {
+                    report.push("$i: $message\n")
+                    continue
+                }
                 sheet_older.Error { message } => {
                     report.push("$i: $message\n")
                     continue
@@ -301,7 +308,7 @@ fn compare_damaged(share: u64, shares: u64) -> str needs { std.sys.Fs } fails { 
         for _ in 0..noise.pick(3) + 1 { damage_in_place(mut noise, mut file, at, length) }
         forget_kept_records(mut file, at, length)
         let end = try {
-            let made = with_later_colors(convert_xls(file.clone(), true, office_files.Progress.new())?, file)?
+            let made = with_later_colors(convert_file(file.clone(), .None, true, office_files.Progress.new(), drawing_raster.NoVectors {}, false)?, file)?
             if has_own_names(made) { continue }
             if wanted.as_str().is_some() { "no message" } else { difference_to(made, wanted, notes)? }
         } catch {

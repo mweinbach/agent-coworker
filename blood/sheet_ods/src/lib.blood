@@ -45,5 +45,7 @@
 /// - Outlines can have smooth curves, which LibreOffice writes and Rust makes rectangles of.
 /// - A click on a shape follows the link that is around it.
 /// - Buttons, boxes to check and other controls with a text are shapes with it now, as from an .xls. Rust leaves them out.
+/// - A new workbook has only what Excel takes, see `sheet_older`. A stock chart with less than three series is one with lines, each
+///   series has a number of its own, and one of bars or lines has error bars in one direction only.
 /// - `progress` is a parameter, and Rust has a global.
 namespace sheet_ods

@@ -6,7 +6,6 @@ const MAX_CHART: u64 = 64 << 20
 /// The most that the picture of a pattern in a chart may unpack to.
 const MAX_PATTERN: u64 = 1 << 20
 
-const CHART_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
 
 /// A chart while its new part is written.
 struct Chart {
@@ -17,6 +16,8 @@ struct Chart {
     is_1904: bool
     /// The record of the chart itself.
     top: u64
+    /// Whether it has to be a chart that Excel takes.
+    has_limits: bool
     /// The font of all text that has none of its own.
     font: Option<u16> = .None
     series: Vec<u64> = []
@@ -58,7 +59,7 @@ fn add_chart(stream: [u8], place: u64, globals: Globals, mut book: sheet_older.B
     let top = tree.child(TOP, CHART_ITSELF)
     if top == NOTHING { return .None }
     if tree.has_shapes { book.note("Shapes that were drawn inside of charts are left out.") }
-    let c = Chart { stream, globals, tree, is_1904: book.properties.attribute("date1904").is_some(), top }
+    let c = Chart { stream, globals, tree, is_1904: book.properties.attribute("date1904").is_some(), top, has_limits: book.has_limits() }
     c.font = c.usual_font()
     c.index()
     let ink = ChartInk {}
@@ -168,7 +169,7 @@ fn Chart.index(mut c: Chart) {
 
 fn Chart.write(c: Chart, mut ink: ChartInk) {
     let groups = c.groups()
-    ink.out.push_str(CHART_HEAD)
+    ink.out.push_str(sheet_older.CHART_HEAD)
     ink.flag("date1904", c.is_1904)
     ink.flag("roundedCorners", false)
     ink.out.push_str("<c:chart>")
@@ -184,9 +185,10 @@ fn Chart.write(c: Chart, mut ink: ChartInk) {
     }
     ink.out.push_str("<c:plotArea>")
     ink.out.push_str(c.plot_layout())
-    c.write_groups(groups, mut ink)
+    let is_empty = c.has_limits && groups.is_empty()
+    if is_empty { ink.out.push_str(sheet_older.EMPTY_PLOT) } else { c.write_groups(groups, mut ink) }
     let table = c.child(c.top, DATA_TABLE)
-    if table != NOTHING {
+    if table != NOTHING && !is_empty {
         let flags = c.u16(table, 0) ?? 0
         ink.out.push_str("<c:dTable>")
         for (bit, name) in [(0u32, "showHorzBorder"), (1, "showVertBorder"), (2, "showOutline"), (3, "showKeys")] { ink.flag(name, has_bit(flags.to_u32(), bit)) }

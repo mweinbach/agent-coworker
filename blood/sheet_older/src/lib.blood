@@ -30,6 +30,11 @@
 ///   another sheet is written with that sheet.
 /// - Of several defined names that are the same, the first one that can be read stays. Excel repairs a workbook with more.
 /// - Formulas with MMULT and LENB are read. Rust waits for another number of arguments, and only their values stay.
+/// - A new workbook has only what Excel takes, whatever an old file says, as Excel repairs or refuses it otherwise. That is so for
+///   the numbers of colors, tints, page breaks, code names of sheets, families and names of fonts, names of styles, and numbers that lead
+///   to a font or format that isn't there. A table with a name of a column that is longer than 255 characters becomes cells, with a
+///   note. A chart without any group of series gets an empty one. The characters U+FFFE and U+FFFF, which XML can't hold, are
+///   written as `_xFFFE_` and `_xFFFF_`. Rust writes all of these as they are. [[Book.leave_limits]] does so too, for comparing.
 ///
 /// And of `.xlsb` files:
 /// - A file with a password opens with [[convert_locked_xlsb]]. Without it, only what Excel opens without asking is opened. One

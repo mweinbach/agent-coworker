@@ -342,7 +342,7 @@ fn Reader.rich(mut r: Reader, style: str, text: Text, look: u32) -> sheet_older.
     // The same text can look different in another cell.
     if r.shared_number("\u{1}$look\u{1}${item.to_xml()}", mut is_new) is .Some(known) && !is_new { return .Shared(known) }
     let number = r.book.strings.count().to_u32()
-    r.book.strings.add_element(item)
+    r.book.strings.add_element(item, r.book.looks.fonts.len())
     .Shared(number)
 }
 

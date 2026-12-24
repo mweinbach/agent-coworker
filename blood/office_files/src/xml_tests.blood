@@ -158,6 +158,8 @@ test "text is set" {
     let x = sheet("<t><b/>a</t>")
     x.set_text(x.root(), " \"a\"\r\u{b}")
     assert x.write()? == "<t> &quot;a&quot;&#13;_x000B_</t>"
+    x.set_text(x.root(), "a\u{FFFE}b\u{FFFF}\u{FFFD}")
+    assert x.write()? == "<t>a_xFFFE_b_xFFFF_\u{FFFD}</t>"
     let x = slide("<t/>")
     x.set_text(x.root(), " \"a\"\r\u{b}")
     assert x.write()? == "<t> \"a\"&#13;</t>"

@@ -74,32 +74,46 @@ pub fn convert_ods(move bytes: Vec<u8>, progress: office_files.Progress) -> shee
 
 /// The same for a file that is open already.
 pub fn convert_ods_package(move package: office_files.Package, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
-    convert_opened(package, .None, progress) catch { office_files.Error { message } => fail sheet_older.Error { message }, sheet_older.Error { message } => fail sheet_older.Error { message } }
+    convert_opened(package, .None, Limits {}, progress) catch { office_files.Error { message } => fail sheet_older.Error { message }, sheet_older.Error { message } => fail sheet_older.Error { message } }
 }
 
 /// Like [[convert_ods_package]] for a file with a password. Fails with `office_locks.WRONG_PASSWORD` when it is another one. The
 /// new file has none.
 pub fn convert_locked_ods_package(move package: office_files.Package, password: str, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
-    convert_opened(package, .Some("$password"), progress) catch {
+    convert_opened(package, .Some("$password"), Limits {}, progress) catch {
+        office_files.Error { message } => fail sheet_older.Error { message }
+        sheet_older.Error { message } => fail sheet_older.Error { message }
+    }
+}
+
+/// A new workbook with everything as the old file says it, also what Excel would repair. Only for comparing with Rust, which knows no
+/// limits.
+pub fn convert_ods_without_limits(move package: office_files.Package, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
+    convert_opened(package, .None, Limits { is_for_excel: false }, progress) catch {
         office_files.Error { message } => fail sheet_older.Error { message }
         sheet_older.Error { message } => fail sheet_older.Error { message }
     }
 }
 
 fn convert_opened(
-    move package: office_files.Package, password: Option<str>, progress: office_files.Progress,
+    move package: office_files.Package, password: Option<str>, limits: Limits, progress: office_files.Progress,
 ) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
     let office_locks.UnlockedPackage { package: own, notes } = office_locks.unlock_open_document(package, password, progress) catch {
         office_locks.Error { message } => fail failed(message)
     }
-    let book = convert_package(own, Limits {}, progress)?
+    let book = convert_package(own, limits, progress)?
     for note in notes { book.note(note) }
     book.finish()?
 }
 
 /// What a file may need.
 @derive(Copy)
-struct Limits { cells: u64 = sheet_older.MAX_CELLS, steps: u64 = MAX_STEPS }
+struct Limits {
+    cells: u64 = sheet_older.MAX_CELLS
+    steps: u64 = MAX_STEPS
+    /// Whether the new workbook has only what Excel takes, see [[sheet_older.Book.leave_limits]].
+    is_for_excel: bool = true
+}
 
 fn convert_package(move package: office_files.Package, limits: Limits, progress: office_files.Progress) -> sheet_older.Book fails { office_files.Error } {
     if !package.has("content.xml") { fail failed(NO_SPREADSHEET) }
@@ -110,6 +124,7 @@ fn convert_package(move package: office_files.Package, limits: Limits, progress:
     let views = Views {}
     if package.has("settings.xml") { views = Views.read(package.read_xml("settings.xml")?) }
     let book = sheet_older.Book.new()
+    if !limits.is_for_excel { book.leave_limits() }
     if has_macros(package) { book.note("The macros are left out. They are for LibreOffice and do not run in Excel.") }
     copy_properties(package, mut book)?
     let r = Reader { package, book, styles, views, left: limits.cells, steps: limits.steps, room: office_files.Family.Workbook.max_total() }

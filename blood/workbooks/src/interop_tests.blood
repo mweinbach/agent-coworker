@@ -108,12 +108,51 @@ fn common_notes(notes: [str]) -> Vec<str> {
     out
 }
 
+/// The new workbook of an old file with everything that Rust takes over, which has no limits for what Excel does not take.
+fn converted_as_rust(found: Found, keeps_macros: bool) -> sheet_older.Converted fails { Error } {
+    let progress = office_files.Progress.new()
+    let made = try {
+        if found.kind == .Xls { sheet_xls.convert_xls_without_limits(found.bytes.clone(), keeps_macros, progress)? } else {
+            let package = office_files.Package.open(found.bytes.clone(), .Sheet) catch { office_files.Error { message } => fail sheet_older.Error { message } }
+            if found.kind == .Xlsb { sheet_older.convert_xlsb_without_limits(package, keeps_macros, progress)? } else {
+                sheet_ods.convert_ods_without_limits(package, progress)?
+            }
+        }
+    }
+    match made { .Ok(own) => own, .Err(why) => fail if found.kind == .Xls { xls_error(why.message, found.bytes) } else { plain(why.message) } }
+}
+
+/// Like [[open]] and [[read]], with everything that Rust takes over.
+fn open_as_rust(bytes: Vec<u8>, name: str) -> OpenBook fails { Error } {
+    let progress = office_files.Progress.new()
+    let found = look_at(bytes.clone(), name, progress)?
+    if !is_old_kind(found.kind) { return open(bytes.clone(), name, NOON, progress)? }
+    found.bytes = bytes.clone()
+    let made = converted_as_rust(found, true)?
+    open_found(mut found, .Some(made), name, NOON, progress)?
+}
+
+/// Like [[save_as]] for a text file, with everything that Rust takes over.
+fn saved_as_rust(bytes: Vec<u8>, name: str) -> Saved fails { Error } {
+    let found = look_at(bytes.clone(), name, office_files.Progress.new())?
+    found.bytes = bytes.clone()
+    let made = converted_as_rust(found, false)?
+    let saved = text_file(open(made.bytes, "book.xlsx", NOON, office_files.Progress.new())?.book, .None, "out.csv")?
+    let notes = made.notes
+    for note in saved.notes { notes.push(note.clone()) }
+    Saved { bytes: saved.bytes, notes }
+}
+
+/// The hash of a text with the two characters that Rust writes into XML as they are, where no XML reader takes them.
+fn hash_with_raw_marks(text: str) -> str { hash_of(text.replace("_xFFFE_", "\u{FFFE}").replace("_xFFFF_", "\u{FFFF}")) }
+
 /// What is in a file: everything that is read, its text, and its values after they were calculated.
 fn facts_of(move bytes: Vec<u8>, name: str) -> Vec<str> {
-    let book = read(bytes, name, NOON, office_files.Progress.new()) catch { Error { message } => return [message] }
+    let own = open_as_rust(bytes, name) catch { Error { message } => return [message] }
+    let book = own.book
     let count = count_cells(book)
     if count > MAX_CELLS { return ["$count"] }
-    let out: Vec<str> = [hash_of(common_lines(book)), hash_of(common_text(sheet_parts.workbook_text(book)))]
+    let out: Vec<str> = [hash_with_raw_marks(common_lines(book)), hash_with_raw_marks(common_text(sheet_parts.workbook_text(book)))]
     out.push(hash_of(calculated_values(mut book)))
     out
 }
@@ -122,8 +161,7 @@ fn facts_of(move bytes: Vec<u8>, name: str) -> Vec<str> {
 fn said(v: std.json.Value) -> str { if v.as_str() is .Some(text) { text.clone() } else { v.encode() } }
 
 test "files of older formats are read, calculated and saved as text as in Rust" {
-    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
-        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    provide { std.sys.Host } {
         let files = old_files()?
         let all = office_fixtures.json("${CASES}read.json")?
         assert all.len() == files.len()
@@ -132,7 +170,7 @@ test "files of older formats are read, calculated and saved as text as in Rust" 
             let (own, wanted) = (files[i].clone(), all.at(i)?)
             let made: Vec<str> = [own.name.clone()]
             for fact in facts_of(own.bytes.clone(), own.name) { made.push(fact.clone()) }
-            let saved = try { save_as(own.bytes, own.name, "out.csv", .None, NOON, office_files.Progress.new(), mut fonts)? }
+            let saved = try { saved_as_rust(own.bytes, own.name)? }
             if saved is .Ok(s) {
                 made.push(hash_of(std.text.from_utf8(s.bytes.clone())?))
                 made.push(hash_of(std.text.join(common_notes(s.notes), "\n")))
@@ -346,8 +384,12 @@ test "pages of older files are drawn as in Rust" {
         assert all.len() == files.len()
         let report = ""
         for i in 0..files.len() {
-            let made = convert(files[i].bytes.clone(), files[i].name, .Keep, office_files.Progress.new()) catch { Error { .. } => .None }
-            let .Some(new) = made else {
+            let made = try {
+                let found = look_at(files[i].bytes.clone(), files[i].name, office_files.Progress.new())?
+                found.bytes = files[i].bytes.clone()
+                converted_as_rust(found, true)?
+            }
+            let .Ok(new) = made else {
                 if all.at(i)?.len() > 0 { report.push("${files[i].name} can't be converted\n") }
                 continue
             }
@@ -401,7 +443,7 @@ fn check_damaged(mut report: str, seed: u64, move bytes: Vec<u8>, name: str, wan
     // Rust takes what it can read of XML that is damaged.
     if made[0].contains("The XML ") { return }
     // It leaves all sheets hidden too, where one is shown here.
-    let own = try { open(bytes, name, NOON, office_files.Progress.new())? }
+    let own = try { open_as_rust(bytes, name)? }
     if own is .Ok(file) { for note in file.book.notes { if note.starts_with("All sheets were hidden") { return } } }
     for k in 0..wanted.len() {
         let other = said(wanted.at(k)?)

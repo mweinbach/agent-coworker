@@ -55,15 +55,65 @@ fn is_plain(xml: office_files.Xml, id: office_files.NodeId, level: u64) -> bool 
     true
 }
 
+/// What the elements of a record with XML are for.
+@derive(Copy, Eq)
+enum XmlUse {
+    Shape,
+    Text,
+    /// Takes all elements, as Rust does.
+    Unknown,
+}
+
+/// The place of an element among the others, or nothing when it does not belong there.
+fn XmlUse.rank(use: XmlUse, name: str) -> Option<u64> {
+    if use == .Text {
+        return match name {
+            "bodyPr" => .Some(0)
+            "lstStyle" => .Some(1)
+            "p" => .Some(2)
+            _ => .None
+        }
+    }
+    match name {
+        "xfrm" => .Some(0)
+        "custGeom" | "prstGeom" => .Some(1)
+        "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill" => .Some(2)
+        "ln" => .Some(3)
+        "effectLst" | "effectDag" => .Some(4)
+        "scene3d" => .Some(5)
+        "sp3d" => .Some(6)
+        "extLst" => .Some(7)
+        _ => .None
+    }
+}
+
+/// Whether these are the elements that belong there, in their order. Excel opens no chart with other ones.
+fn XmlUse.fits(use: XmlUse, xml: office_files.Xml) -> bool {
+    if use == .Unknown { return true }
+    let last: Option<u64> = .None
+    let next = xml.first_element(xml.root())
+    while next is .Some(child) {
+        let .Some(own) = use.rank(xml.local(child)) else { return false }
+        if last is .Some(before) && (own < before || (own == before && !(use == .Text && own == 2))) { return false }
+        if last.is_none() && use == .Text && own != 0 { return false }
+        last = .Some(own)
+        next = xml.next_element(child)
+    }
+    // Text has a paragraph at least.
+    use == .Shape || last == .Some(2)
+}
+
+fn Chart.use_of(c: Chart, use: XmlUse) -> XmlUse { if c.has_limits { use } else { .Unknown } }
+
 /// The content of a record with XML that Excel 2007 and later add, when it needs nothing else.
-fn read_xml(mut r: sheet_older.ByteReader) -> Option<str> {
+fn read_xml(mut r: sheet_older.ByteReader, use: XmlUse) -> Option<str> {
     let length = r.len32()?
     let bytes = r.take(length)?
     let end = bytes.len
     while end > 0 && bytes[end - 1] == 0 { end -= 1 }
     let text = std.text.from_utf8_slice(bytes[..end]) catch { std.Malformed { .. } => return .None }
     let xml = office_files.Xml.parse(text, .Sheet) catch { office_files.Error { .. } => return .None }
-    if !is_plain(xml, xml.root(), 1) { return .None }
+    if !is_plain(xml, xml.root(), 1) || !use.fits(xml) { return .None }
     let out = ""
     let next = xml.first_element(xml.root())
     while next is .Some(child) {
@@ -80,7 +130,7 @@ fn Chart.shape_xml(c: Chart, node: u64, part: u16) -> Option<str> {
         let joined = c.joined(at)
         if after_header(joined) is .Some(own) {
             let r = own
-            if r.u16() == .Some(part) && r.skip(6).is_some() && read_xml(mut r) is .Some(xml) { return .Some("<c:spPr>$xml</c:spPr>") }
+            if r.u16() == .Some(part) && r.skip(6).is_some() && read_xml(mut r, c.use_of(.Shape)) is .Some(xml) { return .Some("<c:spPr>$xml</c:spPr>") }
         }
         at = c.tree.nodes[at].same
     }
@@ -247,7 +297,7 @@ fn Chart.newer_text_look(c: Chart, node: u64) -> Option<str> {
     let joined = c.joined(node)
     let r = after_header(joined)?
     r.skip(4)?
-    read_xml(mut r)
+    read_xml(mut r, c.use_of(.Text))
 }
 
 /// The look of letters with a font of the workbook. Nothing when there is no such font.

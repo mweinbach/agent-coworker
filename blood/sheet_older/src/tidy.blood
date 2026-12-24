@@ -1,0 +1,260 @@
+/// What Excel takes in a workbook, for what a damaged or unusual old file says. Excel repairs or refuses a workbook that goes
+/// beyond these limits, so that one odd color would cost the reader everything.
+namespace sheet_older
+
+/// The colors that have a number: those of the palette, and those of the computer.
+const MAX_COLOR_NUMBER: u64 = 81
+const MAX_FONT_NAME: u64 = 31
+/// The highest number of a sheet that a name in another workbook can belong to.
+const MAX_SHEET_NUMBER: u64 = 65_533
+/// The most characters in the name of a cell style, or of a column of a table.
+const MAX_NAME: u64 = 255
+const PROPERTY_ORDER: [str; 3] = ["tabColor", "outlinePr", "pageSetUpPr"]
+
+/// How many fonts and formats of cell styles there are to name by number. None says that nobody knows yet.
+@derive(Copy)
+struct ListSizes { fonts: Option<u64> = .None, bases: Option<u64> = .None, changes: Option<u64> = .None }
+
+/// What a sheet with only a chart can have, and what its parts can say.
+const CHART_SHEET_PARTS: [str; 14] = [
+    "sheetPr", "sheetViews", "sheetProtection", "customSheetViews", "pageMargins", "pageSetup", "headerFooter", "drawing", "legacyDrawing",
+    "legacyDrawingHF", "drawingHF", "picture", "webPublishItems", "extLst",
+]
+const CHART_SHEET_WORDS: [(str, str); 4] = [
+    ("sheetPr", " published codeName "), ("sheetView", " tabSelected zoomScale workbookViewId zoomToFit ")
+    ("sheetProtection", " algorithmName hashValue saltValue spinCount password content objects ")
+    ("pageSetup", " paperSize paperHeight paperWidth firstPageNumber orientation usePrinterDefaults blackAndWhite draft useFirstPageNumber horizontalDpi verticalDpi copies r:id ")
+]
+/// The parts of a sheet and a workbook that can be there more than once.
+const REPEATED_PARTS: [str; 3] = ["conditionalFormatting", "cols", "fileRecoveryPr"]
+/// What has parts that are there once.
+const WHOLE_PARTS: [str; 4] = ["sheetPr", "worksheet", "chartsheet", "workbook"]
+/// The attributes that name a change to a look.
+const CHANGE_NAMES: [str; 7] = [
+    "dxfId", "headerRowDxfId", "dataDxfId", "totalsRowDxfId", "tableBorderDxfId", "headerRowBorderDxfId", "totalsRowBorderDxfId",
+]
+
+/// The start of a text with so many UTF-16 units at most.
+fn cut_to(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let units: u64 = 0
+    let end: u64 = 0
+    for c in text.chars() {
+        units += if c > 0xFFFF { 2 } else { 1 }
+        if units > limit { break }
+        end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    text[..end].clone()
+}
+
+/// A name that is short enough, and still another one for each longer name.
+fn fit_name(name: str) -> str {
+    if cut_to(name, MAX_NAME).len() == name.len() { return name.clone() }
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(name)))
+    "${cut_to(name, MAX_NAME - 9)}_${digest[..8]}"
+}
+
+/// Whether macros can know a sheet by the name.
+fn is_code_name(name: str) -> bool {
+    let is_first = true
+    for c in name.chars() {
+        let is_letter = c > 0x7F || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && (is_first || (c != '_' && (c < '0' || c > '9'))) { return false }
+        is_first = false
+    }
+    !is_first
+}
+
+/// The attribute as a number. None when it is missing or no number.
+fn Element.decimal_of(e: Element, name: str) -> Option<f64> {
+    let number = std.num.parse_f64(e.attribute(name)?) catch { std.Malformed { .. } => return .None }
+    if number.is_finite() { .Some(number) } else { .None }
+}
+
+/// Keeps a number between two others. One that is none goes.
+fn Element.keep_between(mut e: Element, name: str, low: f64, high: f64) {
+    if e.attribute(name).is_none() { return }
+    let .Some(number) = e.decimal_of(name) else {
+        e.remove(name)
+        return
+    }
+    if number < low { e.set(name, decimal(low)) } else if number > high { e.set(name, decimal(high)) }
+}
+
+fn Element.fit_color(mut e: Element) {
+    e.keep_between("tint", -1.0, 1.0)
+    if e.attribute("indexed").is_none() || e.number_of("indexed") <= MAX_COLOR_NUMBER { return }
+    e.remove("indexed")
+    e.remove("tint")
+    e.set("auto", "1")
+}
+
+/// Takes away the names that macros can't know a sheet or workbook by.
+fn Element.fit_code_name(mut e: Element) { if e.attribute("codeName") is .Some(name) && !is_code_name(name) { e.remove("codeName") } }
+
+/// Numbers in the lists of the styles part that name nothing name the first one.
+fn Element.fit_place(mut e: Element, name: str, size: Option<u64>) {
+    if size is .Some(count) && e.attribute(name).is_some() && e.number_of(name) >= count { e.set(name, "0") }
+}
+
+/// Whether a program can be known by the name, such as "Word.Document.12".
+fn is_program(name: str) -> bool {
+    for c in name.chars() { if c < 0x20 { return false } }
+    !name.is_empty() && cut_to(name, MAX_NAME).len() == name.len()
+}
+
+/// Whether it has a part with this name, whatever stands in front of the name.
+fn Element.has(e: Element, name: str) -> bool {
+    for child in e.children { if child is .Element(own) && office_files.local_name(own.name) == name { return true } }
+    false
+}
+
+/// Whether the limits of a rule with bars, scales or icons are as many as Excel needs.
+fn Element.has_all_limits(e: Element) -> bool {
+    let count: u64 = 0
+    for child in e.children { if child is .Element(own) && office_files.local_name(own.name) == "cfvo" { count += 1 } }
+    match office_files.local_name(e.name) {
+        "iconSet" => {
+            // The name starts with the number of icons.
+            let name = e.attribute("iconSet") ?? "3TrafficLights1"
+            !name.is_empty() && name.byte(0) >= '3' && name.byte(0) <= '5' && count == (name.byte(0) - '0').to_u64()
+        }
+        "colorScale" => count == 2 || count == 3
+        "dataBar" => count == 2
+        _ => true
+    }
+}
+
+/// Leaves only what a sheet with a chart can say.
+fn Element.fit_chart_sheet(mut e: Element) {
+    e.keep_parts(CHART_SHEET_PARTS)
+    e.keep_words()
+    if !e.has("sheetViews") { e.insert_ordered(Element.new("sheetViews").with_child(Element.new("sheetView").with("workbookViewId", 0u32)), CHART_SHEET_PARTS) }
+}
+
+/// Leaves only the words that such a sheet can have, here and in all parts.
+fn Element.keep_words(mut e: Element) {
+    for (name, words) in CHART_SHEET_WORDS { if name == e.name { e.attributes = [a.clone() for a in e.attributes if words.contains(" ${a.name} ")] } }
+    if e.name == "sheetPr" { e.keep_parts(["tabColor"]) }
+    // Nothing that is limited lies deeper.
+    if e.name != "chartsheet" && e.name != "sheetViews" { return }
+    let parts = std.mem.take(mut e.children)
+    for part in move parts {
+        match move part {
+            .Element(own) => {
+                own.keep_words()
+                e.children.push(.Element(own))
+            }
+            .Text(text) => e.children.push(.Text(text))
+        }
+    }
+}
+
+fn Element.keep_parts(mut e: Element, names: [str]) {
+    let parts = std.mem.take(mut e.children)
+    for part in move parts { if part is .Element(own) && rank(own.name, names).is_none() { continue } else { e.children.push(part) } }
+}
+
+/// Of several parts with one name the first one stays.
+fn Element.drop_repeated(mut e: Element) {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let parts = std.mem.take(mut e.children)
+    for part in move parts {
+        if part is .Element(own) && rank(own.name, REPEATED_PARTS).is_none() && !seen.insert(own.name.clone()) { continue }
+        e.children.push(part)
+    }
+}
+
+/// Brings the attributes of one element in order, and says whether the element can stay.
+fn Element.fit(mut e: Element, sizes: ListSizes) -> bool {
+    if e.attributes.is_empty() { return true }
+    e.fit_color()
+    if sizes.changes is .Some(count) {
+        for name in CHANGE_NAMES { if e.attribute(name).is_some() && e.number_of(name) >= count { e.remove(name) } }
+    }
+    // The lines in cells have no usual color.
+    if e.name.starts_with("x14:color") && e.name != "x14:color" && e.attribute("auto").is_some() {
+        e.remove("auto")
+        e.set("rgb", "FF000000")
+    }
+    match office_files.local_name(e.name) {
+        "gradientFill" => for side in ["left", "right", "top", "bottom"] { e.keep_between(side, 0.0, 1.0) }
+        "calcPr" => if e.attribute("iterate") is .Some(own) && own != "0" { e.set("iterate", "1") }
+        "sheetPr" | "workbookPr" => e.fit_code_name()
+        "brk" => {
+            if e.number_of("max") == 0 { e.remove("max") }
+            return e.number_of("id") > 0
+        }
+        "tableStyle" => {
+            let name = e.attribute("name") ?? ""
+            if name.is_empty() { return false }
+            e.set("name", fit_name(name))
+        }
+        "pageSetup" => {
+            // Excel writes the numbers below zero like this too.
+            if e.decimal_of("firstPageNumber") is .Some(first) && first < 0.0 { e.set("firstPageNumber", decimal(first + 4_294_967_296.0)) }
+        }
+        "cellStyle" => {
+            e.set("name", fit_name(e.attribute("name") ?? ""))
+            e.fit_place("xfId", sizes.bases)
+            if e.number_of("iLevel") > 7 {
+                e.remove("iLevel")
+                e.remove("builtinId")
+            }
+        }
+        "family" => return e.number_of("val") <= 5
+        "name" | "rFont" => if e.attribute("val") is .Some(name) { e.set("val", cut_to(name.replace("\u{FFFE}", "").replace("\u{FFFF}", ""), MAX_FONT_NAME)) }
+        "workbookView" => for side in ["windowWidth", "windowHeight"] { if e.decimal_of(side) is .Some(size) && size < 0.0 { e.remove(side) } }
+        "xf" => e.fit_place("xfId", sizes.bases)
+        "colorFilter" => return e.attribute("dxfId").is_some()
+        "dateGroupItem" => return e.number_of("year") >= 1000 && e.number_of("year") <= 9999
+        "oleObject" => if e.attribute("progId") is .Some(name) && !is_program(name) { e.remove("progId") }
+        "oleLink" => if !is_program(e.attribute("progId") ?? "") { e.set("progId", "Package") }
+        "oleItem" => return !(e.attribute("name") ?? "").is_empty()
+        "definedName" => if e.number_of("sheetId") > MAX_SHEET_NUMBER { e.remove("sheetId") }
+        "dataBar" => if e.attribute("minLength").is_some() && e.attribute("maxLength").is_some() && e.number_of("minLength") > e.number_of("maxLength") {
+            e.remove("minLength")
+            e.remove("maxLength")
+        }
+        "phoneticPr" => e.fit_place("fontId", sizes.fonts)
+        "sparklineGroup" => {
+            // The ends of an axis only count for one that has its own.
+            for (end, kind) in [("manualMin", "minAxisType"), ("manualMax", "maxAxisType")] { if e.attribute(kind) != .Some("custom") { e.remove(end) } }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Brings the element and all in it in order. Says whether it can stay.
+fn Element.tidy(mut e: Element, sizes: ListSizes) -> bool {
+    if !e.fit(sizes) { return false }
+    if e.children.is_empty() { return e.has_all_limits() }
+    let before = e.children.len()
+    let children = std.mem.take(mut e.children)
+    for child in move children {
+        match move child {
+            .Element(own) => if own.tidy(sizes) { e.children.push(.Element(own)) }
+            .Text(text) => e.children.push(.Text(text))
+        }
+    }
+    let name = office_files.local_name(e.name).clone()
+    if !e.has_all_limits() { return false }
+    // A rule goes with its scale or icons, and a group of rules with its last rule.
+    if (name == "cfRule" || name == "conditionalFormatting") && e.children.len() < before { if name == "cfRule" || !e.has("cfRule") { return false } }
+    if e.children.is_empty() && rank(name, ["conditionalFormattings", "ext", "extLst"]).is_some() { return false }
+    if rank(name, WHOLE_PARTS).is_some() { e.drop_repeated() }
+    if name == "chartsheet" { e.fit_chart_sheet() }
+    if name == "sheetPr" {
+        let parts = std.mem.take(mut e.children)
+        for part in move parts { if move part is .Element(own) { e.insert_ordered(own, PROPERTY_ORDER) } }
+    }
+    if e.children.len() == before { return true }
+    let count = e.count()
+    if e.attribute("count").is_some() { e.set("count", "$count") }
+    if name != "rowBreaks" && name != "colBreaks" { return true }
+    let own: u64 = 0
+    for i in 0..e.children.len() { if e.children[i] is .Element(line) && line.attribute("man").is_some() { own += 1 } }
+    if own == 0 { e.remove("manualBreakCount") } else { e.set("manualBreakCount", "$own") }
+    count > 0
+}

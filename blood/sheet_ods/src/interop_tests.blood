@@ -140,6 +140,12 @@ fn as_in_rust(part: str, move content: Vec<u8>, notes: [str]) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
+/// A new workbook without the limits of Excel, which Rust does not know.
+fn converted_as_rust(file: Vec<u8>) -> sheet_older.Converted fails { sheet_older.Error } {
+    let package = office_files.Package.open(file.clone(), .Sheet) catch { office_files.Error { message } => fail sheet_older.Error { message } }
+    convert_ods_without_limits(package, office_files.Progress.new())?
+}
+
 /// What differs between the parts of the new workbook at `index` and those that Rust made.
 fn parts_difference(file: [u8], notes: [str], all: std.json.Value, index: u64) -> str fails { office_files.Error, std.NotFound } {
     let package = office_files.Package.open(file.to_vec(), .Sheet)?
@@ -179,7 +185,7 @@ test "spreadsheets become the same workbooks as in Rust" {
             let file = if i == 0 { office_fixtures.bytes("workbook.ods")? } else { file_of(file_parts(cases, cases[i + 1]))? }
             let name = if i == 0 { "workbook.ods" } else { cases[i + 1].name.clone() }
             let entry = all.at(i)?
-            let made = convert_ods(file, office_files.Progress.new()) catch {
+            let made = converted_as_rust(file) catch {
                 sheet_older.Error { message } => {
                     if std.json.encode(message) != entry.encode() { report.push("== $name: $message, not ${entry.encode()}\n") }
                     continue
@@ -335,7 +341,7 @@ test "damaged spreadsheets become the same as in Rust" {
             let file = file_of(damaged_parts(cases, i))?
             let better = false
             let outcome = try {
-                let made = convert_ods(file, office_files.Progress.new())?
+                let made = converted_as_rust(file)?
                 better = is_better(made)?
                 sum_of(made)?
             } catch {

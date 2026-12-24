@@ -43,9 +43,21 @@ pub fn convert_xlsb_package(move package: office_files.Package, keeps_macros: bo
     convert_package(package, keeps_macros, progress) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
 }
 
+/// A new workbook with everything as the old file says it, also what Excel would repair. Only for comparing with Rust, which knows no
+/// limits.
+pub fn convert_xlsb_without_limits(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
+    convert_within(package, keeps_macros, progress, false) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
+}
+
 fn convert_package(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error, office_files.Error } {
+    convert_within(package, keeps_macros, progress, true)?
+}
+
+/// Without limits, the new workbook has what Excel would repair, see [[Book.leave_limits]].
+fn convert_within(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress, has_limits: bool) -> Converted fails { Error, office_files.Error } {
     let copier = Copier.new(package)?
     let book = Book.new()
+    if !has_limits { book.leave_limits() }
     let roots = copier.package.relations("")?
     let main = ""
     for i in 0..roots.len() {

@@ -40,6 +40,9 @@
 /// - Shapes and pictures keep the link that a click on them follows. Links to a sheet or a name that had to change lead to the new one.
 /// - Areas that end before they start are left out or turned. In Rust their size is a number below zero.
 /// - A number that lies exactly between two shortest texts gets the even digit, as in all packages. It is the same number.
+/// - A new workbook has only what Excel takes, see `sheet_older`. Shapes with the same number get another one, positions are not below
+///   zero, and a copied piece of a newer version is only used where it fits. A sheet with a chart that can't be read has an empty
+///   chart, and a note says so. [[convert_xls_without_limits]] writes all as Rust does, for comparing.
 /// - Limits for damaged files: 64 MiB of settings for the workbook and for each sheet, 65,000 fonts and 65,000 number formats,
 ///   2,000,000 pieces of shared texts with fonts (later ones are plain), 200,000 fonts in the shapes of a sheet, 1,024
 ///   page breaks and filters, 64 MiB for a picture and 1 GiB for all, and 64 MiB for a chart (without it, a note says

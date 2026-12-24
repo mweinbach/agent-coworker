@@ -23,7 +23,16 @@ pub fn convert_xls(move bytes: Vec<u8>, keeps_macros: bool, progress: office_fil
 
 /// Like [[convert_xls]]. `vectors` draws the pictures in the format of older Macs (PICT), which Office no longer shows.
 pub fn convert_xls_with<V: drawing_raster.VectorPictures>(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress, vectors: V) -> sheet_older.Converted fails { sheet_older.Error } {
-    convert_file(bytes, .None, keeps_macros, progress, vectors) catch { office_files.Error { message } => fail error(message), sheet_older.Error { message } => fail error(message) }
+    convert_file(bytes, .None, keeps_macros, progress, vectors, true) catch { office_files.Error { message } => fail error(message), sheet_older.Error { message } => fail error(message) }
+}
+
+/// A new workbook with everything as the old file says it, also what Excel would repair. Only for comparing with Rust, which knows no
+/// limits.
+pub fn convert_xls_without_limits(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
+    convert_file(bytes, .None, keeps_macros, progress, drawing_raster.NoVectors {}, false) catch {
+        office_files.Error { message } => fail error(message)
+        sheet_older.Error { message } => fail error(message)
+    }
 }
 
 /// Like [[convert_xls_with]] for a file with a password. Fails with `office_locks.WRONG_PASSWORD` when it is another one. The new
@@ -31,7 +40,7 @@ pub fn convert_xls_with<V: drawing_raster.VectorPictures>(move bytes: Vec<u8>, k
 pub fn convert_locked_xls<V: drawing_raster.VectorPictures>(
     move bytes: Vec<u8>, password: str, keeps_macros: bool, progress: office_files.Progress, vectors: V,
 ) -> sheet_older.Converted fails { sheet_older.Error } {
-    convert_file(bytes, .Some("$password"), keeps_macros, progress, vectors) catch {
+    convert_file(bytes, .Some("$password"), keeps_macros, progress, vectors, true) catch {
         office_files.Error { message } => fail error(message)
         sheet_older.Error { message } => fail error(message)
     }
@@ -159,12 +168,14 @@ fn has_macros(file: office_files.CompoundFile) -> bool {
     false
 }
 
+/// Without limits, the new workbook has what Excel would repair, see [[sheet_older.Book.leave_limits]].
 fn convert_file<V: drawing_raster.VectorPictures>(
-    move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool, progress: office_files.Progress, vectors: V,
+    move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool, progress: office_files.Progress, vectors: V, has_limits: bool,
 ) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
     let contents = open_file(bytes, password, keeps_macros)?
     contents.stream = later_stream(std.mem.take(mut contents.stream), progress)?
     let book = sheet_older.Book.new()
+    if !has_limits { book.leave_limits() }
     let globals = read_globals(contents.stream, progress, mut book)?
     globals.pivot_streams = std.mem.take(mut contents.pivots)
     book.set_macros(std.mem.replace(mut contents.macros, .Missing), contents.use)

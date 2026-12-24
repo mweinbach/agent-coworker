@@ -108,7 +108,7 @@ fn Globals.read_strings(mut g: Globals, part: [u8], mut book: Book) {
         // The place of a damaged text is kept.
         match g.rich(mut r, "si") ?? .Plain("") {
             .Plain(text) => book.strings.add(text)
-            .Parts(item) => book.strings.add_element(item)
+            .Parts(item) => book.strings.add_element(item, book.looks.fonts.len())
         }
     }
     g.string_count = book.strings.count()

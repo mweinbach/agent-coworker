@@ -93,7 +93,7 @@ pub fn reading_aid(sounds: str, runs: [SoundRun], font: u64, flags: u16) -> Opti
 }
 
 /// The texts that cells refer to by number.
-pub struct Strings { priv out: PackedText = PackedText.new(), priv count: u64 = 0 }
+pub struct Strings { priv out: PackedText = PackedText.new(), priv count: u64 = 0, priv leaves_limits: bool = false }
 
 pub fn Strings.add(mut s: Strings, text: str) {
     s.out.text.push_str("<si>")
@@ -103,8 +103,9 @@ pub fn Strings.add(mut s: Strings, text: str) {
     s.count += 1
 }
 
-/// Adds a text that is an `si` element already.
-pub fn Strings.add_element(mut s: Strings, item: Element) {
+/// Adds a text that is an `si` element already. `fonts` is how many fonts the workbook has.
+pub fn Strings.add_element(mut s: Strings, move item: Element, fonts: u64) {
+    if !s.leaves_limits { let _ = item.tidy(ListSizes { fonts: .Some(std.num.max(fonts, 1)) }) }
     item.write(mut s.out.text)
     s.out.pack_piece()
     s.count += 1

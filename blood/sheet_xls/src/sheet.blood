@@ -195,7 +195,7 @@ fn read_chart_sheet<V: drawing_raster.VectorPictures>(
     if add_chart(stream, entry.place, globals, mut book) is .Some(part) {
         let links = sheet_older.Connections.new()
         let id = links.add("chart", part)
-        book.add_shapes(mut sheet, whole_chart(id), links)?
+        book.add_shapes(mut sheet, sheet_older.whole_chart(id), links)?
     } else {
         book.note("The chart on the sheet \"${entry.name}\" could not be read.")
     }

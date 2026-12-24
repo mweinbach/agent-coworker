@@ -133,7 +133,8 @@ fn read_page(x: office_files.Xml, fits: bool, mut page: sheet_model.PageSetup) {
         page.over_then_down = x.attr_is(own, "pageOrder", "overThenDown")
         page.black_and_white = is_on(x, own, "blackAndWhite", false)
         page.draft = is_on(x, own, "draft", false)
-        if x.whole(own, "firstPageNumber").is_some() && is_on(x, own, "useFirstPageNumber", false) {
+        // A number below zero stands there as one of the largest. The pages count as usual then.
+        if x.whole(own, "firstPageNumber") is .Some(first) && first < 0x8000_0000 && is_on(x, own, "useFirstPageNumber", false) {
             page.first_page = .Some(count_at_most(x, own, "firstPageNumber", 1, 32_767))
         }
         if fits {

@@ -423,3 +423,10 @@ test "a format that is not there shows numbers as they are, also when the usual 
     let book = f.read(office_files.Progress.new())?
     assert book.style(0).number_format == "0.000" && book.style(1).number_format == "General"
 }
+
+test "the first page has the number of the file, unless that is below zero" {
+    for (number, wanted) in [("5", Option.Some(5u32)), ("40000", .Some(32_767)), ("4294967295", .None), ("-1", .None)] {
+        let book = read_with("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/><pageSetup firstPageNumber=\"$number\" useFirstPageNumber=\"1\"/></worksheet>", [])?
+        assert book.sheets[0].page.first_page == wanted
+    }
+}

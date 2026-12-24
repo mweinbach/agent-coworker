@@ -72,7 +72,8 @@ pub fn Book.add_notes(mut book: Book, mut sheet: Sheet, move notes: Vec<Note>, b
         list.push(Element.new("comment").with("ref", notes[i].at.name()).with("authorId", numbers.get_cloned(notes[i].author) ?? 0).with_child(rich_text("text", notes[i].text)))
     }
     let part = book.part_name("xl/comments", "xml")
-    book.add_part(part, "$TYPES.comments+xml", part_xml(Element.new("comments").with("xmlns", MAIN).with_child(authors).with_child(list)))
+    let root = Element.new("comments").with("xmlns", MAIN).with_child(authors).with_child(list)
+    book.add_part(part, "$TYPES.comments+xml", book.limited_xml(root, book.sizes()))
     let _ = sheet.links.add("comments", part)
     if boxes == .Needed { book.add_note_boxes(mut sheet, notes) }
 }
@@ -105,6 +106,16 @@ pub fn Book.add_shapes(mut book: Book, mut sheet: Sheet, shapes: str, links: Con
     book.connect(part, links)
     let id = sheet.links.add("drawing", part)
     sheet.add(Element.new("drawing").with("r:id", id))
+}
+
+/// The part of a drawing that shows a chart. `id` is the one of the link to it.
+pub fn chart_graphic(id: str) -> str {
+    "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"$id\"/></a:graphicData></a:graphic></xdr:graphicFrame>"
+}
+
+/// The drawing that is one chart, for a sheet that is nothing else.
+pub fn whole_chart(id: str) -> str {
+    "<xdr:absoluteAnchor><xdr:pos x=\"0\" y=\"0\"/><xdr:ext cx=\"8600000\" cy=\"5900000\"/><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"2\" name=\"Chart 1\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>${chart_graphic(id)}<xdr:clientData/></xdr:absoluteAnchor>"
 }
 
 /// The same XML with one tag for each element that has nothing inside.

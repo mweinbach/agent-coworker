@@ -36,6 +36,12 @@ struct Sketch {
     links: sheet_older.Connections = sheet_older.Connections.new()
     store: Store
     is_too_large: bool = false
+    /// The numbers of the shapes, which no two may share.
+    numbers: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// The next number for a shape whose own one is taken. No file counts this far.
+    next_number: u64 = 0x40000000
+    /// Whether the drawing has to be one that Excel takes.
+    has_limits: bool
 }
 
 /// Adds everything to the sheet. The drawing of the sheet stands behind those of the workbook in the meantime, so that places in
@@ -55,7 +61,7 @@ fn ShapeReader.write<V: drawing_raster.VectorPictures>(
     }
     s.bytes = []
     s.old = OldShapes {}
-    let sketch = Sketch { store: std.mem.replace(mut shared.pictures, Store {}) }
+    let sketch = Sketch { store: std.mem.replace(mut shared.pictures, Store {}), has_limits: book.has_limits() }
     let notes = s.draw(stream, grid, globals, shared.shelf, base, progress, mut sketch, mut book)?
     globals.drawings.truncate(base)
     sketch.store.forget_from(base)
@@ -201,7 +207,7 @@ fn Canvas.item(c: Canvas, item: slide_older.Item, frame: Frame, scale: f64, mut 
     let .Some(space) = c.shapes[item.shape].space else { return }
     let name = c.name(c.shapes[item.shape], "Group", mut sketch)
     let start = sketch.out.len()
-    sketch.out.push_str("<xdr:grpSp><xdr:nvGrpSpPr>$name<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>${placed(c.shapes[item.shape], frame)}")
+    sketch.out.push_str("<xdr:grpSp><xdr:nvGrpSpPr>$name<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>${sketch.placed(c.shapes[item.shape], frame)}")
     sketch.out.push_str("<a:chOff x=\"${space.left}\" y=\"${space.top}\"/><a:chExt cx=\"${space.width()}\" cy=\"${space.height()}\"/></a:xfrm></xdr:grpSpPr>")
     let inner = sketch.out.len()
     let own = scale * frame.width / std.num.max(space.width(), 1).to_f64()
@@ -265,7 +271,7 @@ fn Canvas.shape(c: Canvas, shape: slide_older.Shape, frame: Frame, scale: f64, m
         c.picture(shape, look, frame, action, mut sketch, mut book)
         return
     }
-    let place = placed(shape, frame)
+    let place = sketch.placed(shape, frame)
     let is_text_art = (shape.kind >= 24 && shape.kind <= 31) || (shape.kind >= 136 && shape.kind <= 175)
     if is_text_art && look.own().text(c.file, slide_older.ART_TEXT) is .Some(text) {
         let surface = c.surface(look, shape.kind, mut sketch, mut book)
@@ -308,7 +314,7 @@ fn Canvas.shape(c: Canvas, shape: slide_older.Shape, frame: Frame, scale: f64, m
         sketch.out.push_str(surface)
     }
     sketch.out.push_str("</xdr:spPr>")
-    if object is .Some(at) && c.objects[at].text is .Some(text) { c.text_body(text, look, mut sketch.out) }
+    if object is .Some(at) && c.objects[at].text is .Some(text) { c.text_body(text, look, sketch.has_limits, mut sketch.out) }
     sketch.out.push_str("</xdr:sp>")
 }
 
@@ -318,21 +324,16 @@ fn Canvas.picture(c: Canvas, shape: slide_older.Shape, look: slide_older.Look, f
     let surface = c.surface(look, shape.kind, mut sketch, mut book)
     let name = c.name(shape, "Picture", mut sketch)
     sketch.out.push_str("<xdr:pic macro=\"$action\"><xdr:nvPicPr>$name<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>")
-    sketch.out.push_str("${slide_older.picture_fill(look, id, "xdr")}<xdr:spPr>${placed(shape, frame)}</a:xfrm>$RECTANGLE$surface</xdr:spPr></xdr:pic>")
-}
-
-/// The part of a drawing that shows a chart. `id` is the one of the link to it.
-fn chart_graphic(id: str) -> str {
-    "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"$id\"/></a:graphicData></a:graphic></xdr:graphicFrame>"
+    sketch.out.push_str("${slide_older.picture_fill(look, id, "xdr")}<xdr:spPr>${sketch.placed(shape, frame)}</a:xfrm>$RECTANGLE$surface</xdr:spPr></xdr:pic>")
 }
 
 fn Canvas.chart(c: Canvas, place: u64, shape: slide_older.Shape, frame: Frame, mut sketch: Sketch, mut book: sheet_older.Book) {
     let .Some(part) = add_chart(c.stream, place, c.globals, mut book) else { return }
     let id = sketch.links.add("chart", part)
     // The same place with the name that it has here.
-    let own = placed(shape, frame)
+    let own = sketch.placed(shape, frame)
     let name = c.name(shape, "Chart", mut sketch)
-    sketch.out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>$name<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:${own[3..]}</xdr:xfrm>${chart_graphic(id)}")
+    sketch.out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>$name<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:${own[3..]}</xdr:xfrm>${sheet_older.chart_graphic(id)}")
 }
 
 /// The macro that a click on the shape runs.
@@ -345,8 +346,14 @@ fn Canvas.action(c: Canvas, object: Object) -> Option<str> {
 
 /// The part of a shape with its number, its name and the link that a click on it follows.
 fn Canvas.name(c: Canvas, shape: slide_older.Shape, kind: str, mut sketch: Sketch) -> str {
-    let number = std.num.max(shape.id, 1)
+    let number = std.num.max(shape.id, 1).to_u64()
     let name = shape.props.text(c.file, slide_older.NAME) ?? "$kind ${number % 1024}"
+    if sketch.has_limits {
+        while !sketch.numbers.insert(number) {
+            number = sketch.next_number
+            sketch.next_number += 1
+        }
+    }
     let out = "<xdr:cNvPr id=\"$number\" name=\"${escaped(name)}\""
     if shape.props.text(c.file, slide_older.DESCRIPTION) is .Some(words) { out.push(" descr=\"${escaped(words)}\"") }
     if c.look(shape).flag(slide_older.SHAPE_FLAGS, 1) == .Some(true) { out.push(" hidden=\"1\"") }
@@ -374,10 +381,13 @@ fn Canvas.click(c: Canvas, shape: slide_older.Shape, mut sketch: Sketch) -> Opti
 /// How far the text is from an edge of its shape.
 fn inset(look: slide_older.Look, id: u16, usual: i32) -> i32 { std.num.clamp(look.int(id) ?? usual, 0, 9525000) }
 
-fn Canvas.text_body(c: Canvas, text: ShapeText, look: slide_older.Look, mut out: std.bytes.Bytes) {
+fn Canvas.text_body(c: Canvas, text: ShapeText, look: slide_older.Look, has_limits: bool, mut out: std.bytes.Bytes) {
     let anchor = match text.flags >> 4 & 7 {
         2 => "ctr"
         3 => "b"
+        // Excel no longer spreads lines over the height of a shape, and opens no file that asks for it.
+        4 if has_limits => "t"
+        7 if has_limits => "ctr"
         4 | 7 => "just"
         _ => "t"
     }
@@ -424,19 +434,18 @@ fn push_lines(text: str, look: str, between: str, mut out: std.bytes.Bytes) {
     }
 }
 
+/// The longest side of a shape that Excel reads, some sixty meters.
+const MAX_SIDE: f64 = 2_147_483_647.0
+
 /// The place of a shape. The element is still open.
-fn placed(shape: slide_older.Shape, frame: Frame) -> str {
+fn Sketch.placed(sketch: Sketch, shape: slide_older.Shape, frame: Frame) -> str {
+    let most = if sketch.has_limits { MAX_SIDE } else { std.f64.INFINITY }
     let out = "<a:xfrm"
     let rotation = turn_of(shape.rotation())
     if rotation != 0 { out.push(" rot=\"$rotation\"") }
     let (flips_across, flips_down) = shape.flips()
     if flips_across { out.push(" flipH=\"1\"") }
     if flips_down { out.push(" flipV=\"1\"") }
-    out.push("><a:off x=\"${whole_text(frame.left)}\" y=\"${whole_text(frame.top)}\"/><a:ext cx=\"${whole_text(frame.width)}\" cy=\"${whole_text(frame.height)}\"/>")
+    out.push("><a:off x=\"${whole_text(frame.left)}\" y=\"${whole_text(frame.top)}\"/><a:ext cx=\"${whole_text(std.f64.min(frame.width, most))}\" cy=\"${whole_text(std.f64.min(frame.height, most))}\"/>")
     out
-}
-
-/// The drawing that is one chart, for a sheet that is nothing else.
-fn whole_chart(id: str) -> str {
-    "<xdr:absoluteAnchor><xdr:pos x=\"0\" y=\"0\"/><xdr:ext cx=\"8600000\" cy=\"5900000\"/><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"2\" name=\"Chart 1\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>${chart_graphic(id)}<xdr:clientData/></xdr:absoluteAnchor>"
 }

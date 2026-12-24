@@ -41,6 +41,12 @@ fn texts_of(list: std.json.Value) -> Vec<str> fails { std.NotFound } {
     out
 }
 
+/// A new workbook without the limits of Excel, which Rust does not know.
+fn converted_as_rust(file: Vec<u8>, keeps_macros: bool) -> Converted fails { Error } {
+    let package = office_files.Package.open(file.clone(), .Sheet) catch { office_files.Error { message } => fail error(message) }
+    convert_xlsb_without_limits(package, keeps_macros, office_files.Progress.new())?
+}
+
 /// What differs between the parts of a new workbook and those that Rust made.
 fn parts_difference(file: [u8], parts: std.json.Value) -> str fails { office_files.Error, std.NotFound, std.Malformed } {
     let package = office_files.Package.open(file.to_vec(), .Sheet)?
@@ -71,7 +77,7 @@ test "binary workbooks become the same workbooks as in Rust" {
             let entry = all.at(i)?
             let file = if i == 0 { office_fixtures.bytes("macros.xlsb")? } else { base64_of("${entry.at(0)?.as_str() ?? ""}")? }
             let keeps_macros = entry.at(1)?.as_bool() ?? false
-            let made = convert_xlsb(file, keeps_macros, office_files.Progress.new()) catch {
+            let made = converted_as_rust(file, keeps_macros) catch {
                 Error { message } => {
                     report.push("$i: $message\n")
                     continue
@@ -120,7 +126,11 @@ fn sum_of(made: Converted) -> str fails { office_files.Error } {
     names.sort()
     for name in names {
         all.push_str(name)
-        all.push_bytes(as_in_rust(name, package.read(name)?))
+        let own = as_in_rust(name, package.read(name)?)
+        // Rust writes these two characters as they are, and then no XML reader takes the part.
+        let text = std.text.from_utf8_slice(own) catch { std.Malformed { .. } => "" }
+        if text.contains("_xFFF") { own = std.bytes.of_str(text.replace("_xFFFE_", "\u{FFFE}").replace("_xFFFF_", "\u{FFFF}")) }
+        all.push_bytes(own)
     }
     office_files.sha256_hex(all)[0..12].clone()
 }
@@ -156,7 +166,7 @@ test "damaged workbooks become the same as in Rust" {
             let wanted = sums.at(i)?
             let is_own = false
             let end = try {
-                let made = convert_xlsb(damaged_file(whole[i % whole.len()], i)?, true, office_files.Progress.new())?
+                let made = converted_as_rust(damaged_file(whole[i % whole.len()], i)?, true)?
                 // Rust leaves all sheets hidden, and keeps names that Excel would repair.
                 for note in made.notes {
                     is_own = is_own || note.starts_with("All sheets were hidden") || note.starts_with("Some names are there more") || note.ends_with("does not allow its name.")

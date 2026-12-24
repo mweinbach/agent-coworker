@@ -69,7 +69,8 @@ pub fn push_escaped(mut out: std.bytes.Bytes, text: str, dialect: Dialect, is_at
             } else if c == 0xef {
                 // U+FFFE and U+FFFF are the only other characters that XML cannot hold.
                 size = 3
-                is_kept = dialect == .Sheet || b[at + 1] != 0xbf || b[at + 2] < 0xbe
+                is_kept = b[at + 1] != 0xbf || b[at + 2] < 0xbe
+                if !is_kept && dialect == .Sheet { out.push_str(if b[at + 2] == 0xbe { "_xFFFE_" } else { "_xFFFF_" }) }
             } else if dialect == .Sheet {
                 out.push_str("_x00")
                 out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))

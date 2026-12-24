@@ -9,6 +9,12 @@ pub const THEME: str = "xl/theme/theme1.xml"
 const DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument.drawing+xml"
 pub const CHART_TYPE: str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
 
+/// What stands in front of the content of a chart.
+pub const CHART_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+
+/// The plot of a chart without a group of series, which Excel does not open. It shows nothing.
+pub const EMPTY_PLOT: str = "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/><c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart><c:catAx><c:axId val=\"1\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"1\"/><c:axPos val=\"b\"/><c:crossAx val=\"2\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"1\"/><c:axPos val=\"l\"/><c:crossAx val=\"1\"/></c:valAx>"
+
 /// A connection of a new part to another part, or to an address outside the file.
 @derive(Eq)
 pub struct Connection {
@@ -217,9 +223,29 @@ pub struct Book {
     priv notes: Vec<str> = []
     /// How many parts of each kind have a name already.
     priv counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv leaves_limits: bool = false
 }
 
 pub fn Book.new() -> Book { Book { package: office_files.Package.empty(.Sheet), looks: Looks.new(), properties: Element.new("workbookPr") } }
+
+/// Lets everything into the new workbook as the old file says it, also what Excel does not take. Only for comparing with Rust, which
+/// has no limits.
+pub fn Book.leave_limits(mut book: Book) {
+    book.leaves_limits = true
+    book.strings.leaves_limits = true
+}
+
+/// Whether the new workbook has to be one that Excel takes.
+pub fn Book.has_limits(book: Book) -> bool { !book.leaves_limits }
+
+/// A whole part, without what Excel does not take in it.
+fn Book.limited_xml(book: Book, move root: Element, sizes: ListSizes) -> str {
+    if !book.leaves_limits { let _ = root.tidy(sizes) }
+    part_xml(root)
+}
+
+/// The sizes of the lists that sheets and texts name by number.
+fn Book.sizes(book: Book) -> ListSizes { ListSizes { fonts: .Some(std.num.max(book.looks.fonts.len(), 1)), changes: .Some(book.looks.changes.len()) } }
 
 /// An attribute that counts something, or 0.
 fn Element.number_of(e: Element, name: str) -> u64 {
@@ -297,18 +323,24 @@ pub fn Book.connect(mut book: Book, part: str, links: Connections) {
 pub fn Book.add_tables(mut book: Book, mut sheet: Sheet, tables: [Table]) {
     let list = Element.new("tableParts")
     let has_all = true
+    let has_long = false
     for i in 0..tables.len {
         if !tables[i].is_whole() {
             has_all = false
             continue
         }
+        if !book.leaves_limits && tables[i].has_long_names() {
+            has_long = true
+            continue
+        }
         let number = book.table_names.len() + 1
         let name = book.table_name(tables[i].name)
         let part = book.part_name("xl/tables/table", "xml")
-        book.add_part(part, "$TYPES.table+xml", part_xml(tables[i].element(number, name)))
+        book.add_part(part, "$TYPES.table+xml", book.limited_xml(tables[i].element(number, name), book.sizes()))
         list.push(Element.new("tablePart").with("r:id", sheet.links.add("table", part)))
     }
     if !has_all { book.note("Some tables are now ordinary cells, because their columns could not be read.") }
+    if has_long { book.note("Some tables are now ordinary cells, because the names of their columns are too long for Excel.") }
     sheet.add_list(list, true)
 }
 
@@ -331,10 +363,22 @@ fn Book.table_name(mut book: Book, wanted: str) -> str {
 pub fn Book.add_outside(mut book: Book, move link: Element, links: Connections) {
     let part = book.part_name("xl/externalLinks/externalLink", "xml")
     let root = Element.new("externalLink").with("xmlns", MAIN).with("xmlns:r", RELATIONSHIPS).with_child(link)
-    book.add_part(part, "$TYPES.externalLink+xml", part_xml(root))
+    book.add_part(part, "$TYPES.externalLink+xml", book.limited_xml(root, ListSizes {}))
     book.connect(part, links)
     let id = book.links.add("externalLink", part)
     book.outside.push(Element.new("externalReference").with("r:id", id))
+}
+
+/// Fills a sheet that is one large chart with an empty one. Excel opens no such sheet without a chart.
+fn Book.add_empty_chart(mut book: Book, mut sheet: Sheet) {
+    let chart = book.part_name("xl/charts/chart", "xml")
+    book.add_part(chart, CHART_TYPE, "$CHART_HEAD<c:chart><c:autoTitleDeleted val=\"1\"/><c:plotArea><c:layout/>$EMPTY_PLOT</c:plotArea><c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>")
+    let links = Connections.new()
+    let id = links.add("chart", chart)
+    let part = book.part_name("xl/drawings/drawing", "xml")
+    book.add_part(part, DRAWING_TYPE, "${office_files.XML_START}$DRAWING_START${whole_chart(id)}</xdr:wsDr>")
+    book.connect(part, links)
+    sheet.add(Element.new("drawing").with("r:id", sheet.links.add("drawing", part)))
 }
 
 /// Adds a sheet after the others.
@@ -345,14 +389,15 @@ pub fn Book.add_sheet(mut book: Book, name: str, visibility: Visibility, move sh
     if sheet.kind == .Cells {
         if sheet.cells.area() is .Some(area) { sheet.add(Element.new("dimension").with("ref", area)) }
         sheet.add(Element.new("sheetData").with_text(" "))
-        let xml = part_xml(sheet.root)
+        let xml = book.limited_xml(sheet.root, book.sizes())
         let mark = "<sheetData> </sheetData>"
         let at = xml.find(mark) catch { NotFound { .. } => xml.len() }
         let after = std.num.min(at + mark.len(), xml.len())
         let packed = sheet.cells.finish("${xml[..at]}<sheetData>", "</sheetData>${xml[after..]}")
         book.add_packed(part, "$TYPES.$link+xml", packed)
     } else {
-        book.add_part(part, "$TYPES.$link+xml", part_xml(sheet.root))
+        if !book.leaves_limits && !sheet.root.has("drawing") { book.add_empty_chart(mut sheet) }
+        book.add_part(part, "$TYPES.$link+xml", book.limited_xml(sheet.root, book.sizes()))
     }
     book.connect(part, sheet.links)
     let entry = Element.new("sheet").with("name", name).with("sheetId", number)
@@ -379,7 +424,8 @@ pub fn Book.finish(move book: Book) -> Converted fails { Error } {
     if book.sheets.is_empty() { fail error("The workbook has no sheets.") }
     book.show_one()
     let looks = std.mem.replace(mut book.looks, Looks.new())
-    book.add_part("xl/styles.xml", "$TYPES.styles+xml", part_xml(looks.finish()))
+    let sizes = ListSizes { bases: .Some(std.num.max(looks.bases.len(), 1)), changes: .Some(looks.changes.len()) }
+    book.add_part("xl/styles.xml", "$TYPES.styles+xml", book.limited_xml(looks.finish(), sizes))
     let _ = book.links.add("styles", "xl/styles.xml")
     let theme_type = "application/vnd.openxmlformats-officedocument.theme+xml"
     let theme = std.mem.take(mut book.theme)
@@ -427,7 +473,7 @@ fn Book.write_workbook(mut book: Book, has_macros: bool) {
     if !book.names.is_empty() { root.insert_ordered(list_of("definedNames", std.mem.take(mut book.names)), BOOK_ORDER) }
     if !book.pivot_list.is_empty() { root.insert_ordered(list_of("pivotCaches", std.mem.take(mut book.pivot_list)), BOOK_ORDER) }
     let kind = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml" } else { "$TYPES.sheet.main+xml" }
-    book.add_part(BOOK, kind, part_xml(root))
+    book.add_part(BOOK, kind, book.limited_xml(root, ListSizes {}))
     let links = std.mem.replace(mut book.links, Connections {})
     book.connect(BOOK, links)
 }

@@ -51,7 +51,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |
 | `workbooks` | The same for workbooks: `mod`, `convert` and `session` in `sheets/`, with `edit_file` and `OpenFile` for changes | Done |
 | `presentations` | The same for presentations: `mod` and `read` in `slides/` | Done |
-| `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks. It reads and writes files | 4 |
+| `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks. It reads and writes files | Done |
 
 ## Rules
 

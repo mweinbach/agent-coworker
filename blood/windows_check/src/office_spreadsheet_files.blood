@@ -1,4 +1,17 @@
 namespace windows_check
 
 /// The biggest entry points of `spreadsheet_files`, so that they are compiled.
-fn check_spreadsheet_files() {}
+fn check_spreadsheet_files() needs { std.sys.Clock, std.sys.Fs } {
+    let progress = office_files.Progress.new()
+    let _ = spreadsheet_files.read_snapshot("", "a.csv", .None, progress)
+    let _ = spreadsheet_files.read_version("", "a.csv")
+    let _ = spreadsheet_files.can_write("a.csv")
+    let _ = spreadsheet_files.file_version("a.csv") catch { spreadsheet_files.Error { .. } => return }
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let request = spreadsheet_files.PatchRequest { cwd: "", cowork_home: "", path: "a.csv", operations: [.Replace { path: "", size: 0 }] }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let _ = spreadsheet_files.patch(request, workbooks.Clock {}, progress, mut fonts)
+    }
+    let staged = spreadsheet_files.stage("", b"a") catch { std.sys.IoError { .. } => return }
+    spreadsheet_files.discard("", staged)
+}

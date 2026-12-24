@@ -1,0 +1,95 @@
+/// Which files are spreadsheets by their name, and where they are.
+namespace spreadsheet_files
+
+/// The end of a name in small letters. A name that only starts with a point has none.
+fn extension_of(path: str) -> str {
+    let name = file_name(path)
+    let at = name.len()
+    while at > 0 {
+        at -= 1
+        if name.byte(at) != '.' { continue }
+        let own: str = if at == 0 { "" } else { name[at + 1..].clone() }
+        return std.text.ascii_lower_str(own)
+    }
+    ""
+}
+
+fn file_name(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) catch { NotFound => path.clone() } }
+
+fn folder_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) catch { NotFound => "." } }
+
+/// What a file is changed as, going by its name.
+pub fn written_kind(path: str) -> Option<protocol.WorkbookKind> {
+    match extension_of(path) {
+        "csv" | "tsv" => .Some(.Csv)
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" => .Some(.Xlsx)
+        _ => .None
+    }
+}
+
+/// The same for reading, where an older workbook is like the .xlsx that it becomes.
+pub fn read_kind(path: str) -> Option<protocol.WorkbookKind> {
+    if sheet_older.has_old_name(path) { .Some(.Xlsx) } else { written_kind(path) }
+}
+
+/// Whether the bytes can be those of a text file. A workbook can have the name of one.
+fn is_text(bytes: [u8]) -> bool {
+    !office_files.is_compound(bytes) && !std.bytes.starts_with(bytes, b"PK\x03\x04") && !std.bytes.starts_with(bytes, b"PK\x05\x06")
+        && !std.bytes.starts_with(bytes, b"%PDF-")
+}
+
+/// The real path of a file that has to be in the folder `cwd`, with all links followed.
+///
+/// The words of the path are checked before the file system sees them, as only looking at a path such as `\\server\share` can
+/// make Windows send the login of the user there.
+pub fn resolve_file(cwd: str, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let root = config.canonicalize_physical(cwd)
+    if !stands(root) { fail not_found() }
+    let wanted = config.resolve_lexically(root, path, std.path.host_flavor())
+    if !config.may_resolve(wanted, cwd) { fail outside() }
+    let real = std.sys.Fs.resolve(wanted) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail missing(root, wanted) }
+            fail not_found()
+        }
+    }
+    if !stands(real) { fail missing(root, wanted) }
+    let own = with_stored_name(config.canonicalize(real))
+    if !config.is_inside(root, own) { fail outside() }
+    own
+}
+
+fn outside() -> Error { failure(.OutsideWorkspace, OUTSIDE_WORKSPACE) }
+
+fn not_found() -> Error { failure(.NotFound, NOT_FOUND) }
+
+fn stands(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// A file that isn't there. Says that it is outside when the folder that it would be in is.
+fn missing(root: str, wanted: str) -> Error needs { std.sys.Fs } {
+    let folder = folder_of(std.path.normalize_in(std.path.host_flavor(), wanted))
+    if config.is_inside(root, folder) { not_found() } else { outside() }
+}
+
+/// The path with the name of the file as the disk has it, on systems where `Data.csv` also opens `data.csv`.
+fn with_stored_name(path: str) -> str needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs | .Windows) { return path.clone() }
+    let (folder, name) = (folder_of(path), file_name(path))
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return path.clone() }
+    let other: Option<str> = .None
+    let folded = std.text.lower(name)
+    for entry in entries {
+        if entry.name == name { return path.clone() }
+        if std.text.lower(entry.name) == folded { other = .Some(entry.name.clone()) }
+    }
+    match other { .Some(stored) => config.join(folder, stored), .None => path.clone() }
+}
+
+/// The path of a new file in the folder of another one. None if that is not the name of a file.
+pub fn beside(file: str, name: str) -> Option<str> {
+    if name.is_empty() || name.starts_with(".") { return .None }
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c == ':' || c < 0x20 || (c >= 0x7f && c < 0xa0) { return .None }
+    }
+    .Some(config.join(folder_of(file), name))
+}

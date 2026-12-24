@@ -1,0 +1,322 @@
+/// What the grid shows of a file.
+namespace spreadsheet_files
+
+/// The part of a sheet that is sent.
+@derive(Copy, Eq, Show)
+struct Viewport { rows: u64, cols: u64, is_cut_rows: bool, is_cut_cols: bool }
+
+fn viewport(total_rows: u64, total_cols: u64, remaining: u64) -> Viewport {
+    let cols = std.num.min(std.num.min(total_cols, MAX_SNAPSHOT_COLUMNS), remaining)
+    let rows: u64 = 0
+    if total_rows > 0 && cols > 0 {
+        // At least one, as there are never more columns than cells.
+        rows = std.num.min(std.num.min(total_rows, MAX_SNAPSHOT_ROWS), remaining / cols)
+    }
+    Viewport { rows, cols, is_cut_rows: rows < total_rows, is_cut_cols: cols < total_cols }
+}
+
+fn cut_warning(name: str, view: Viewport, total_rows: u64, total_cols: u64) -> str {
+    "$name: workbook canvas snapshot is limited to ${view.rows} rows x ${view.cols} columns of $total_rows rows x $total_cols columns."
+}
+
+/// Counts the text of a snapshot, as a small file can have one long text in many cells.
+@derive(Copy)
+struct TextBudget { left: u64 }
+
+fn TextBudget.take(mut b: TextBudget, bytes: u64) fails { Error } {
+    if bytes > b.left { fail failure(.ParseError, "The workbook has more text than the grid can show.") }
+    b.left -= bytes
+}
+
+/// `cowork/workspace/spreadsheet/workbook`: the cells of a file for the grid. The sheet `sheet_name` gets its cells first.
+pub fn read_snapshot(
+    cwd: str, path: str, sheet_name: Option<str>, progress: office_files.Progress,
+) -> protocol.SpreadsheetWorkbookResult needs { std.sys.Fs } {
+    try { protocol.SpreadsheetWorkbookResult.Ok { workbook: snapshot_of(cwd, path, sheet_name, progress)? } } catch {
+        Error { kind, message } => {
+            let kind: protocol.SpreadsheetWorkbookErrorKind = match kind {
+                .UnsupportedFormat => .UnsupportedFormat
+                .NotFound => .NotFound
+                .OutsideWorkspace => .OutsideWorkspace
+                .EmptyWorkbook => .EmptyWorkbook
+                .ParseError | .WriteError | .AlreadyExists => .ParseError
+            }
+            protocol.SpreadsheetWorkbookResult.Failed { error: protocol.SpreadsheetWorkbookError { kind, message }, warnings: [] }
+        }
+    }
+}
+
+/// `cowork/workspace/spreadsheet/version`
+pub fn read_version(cwd: str, path: str) -> protocol.SpreadsheetVersionResult needs { std.sys.Fs } {
+    try { protocol.SpreadsheetVersionResult.Ok { version: version_of(cwd, path)? } } catch {
+        Error { kind, message } => {
+            let kind: protocol.SpreadsheetVersionErrorKind = match kind {
+                .UnsupportedFormat => .UnsupportedFormat
+                .NotFound => .NotFound
+                .OutsideWorkspace => .OutsideWorkspace
+                .ParseError | .EmptyWorkbook | .WriteError | .AlreadyExists => .ParseError
+            }
+            protocol.SpreadsheetVersionResult.Failed { error: protocol.SpreadsheetVersionError { kind, message }, warnings: [] }
+        }
+    }
+}
+
+priv fn version_of(cwd: str, path: str) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } {
+    let own = resolve_file(cwd, path)?
+    if read_kind(own).is_none() { fail failure(.UnsupportedFormat, "Spreadsheet file versions support CSV and Excel files.") }
+    file_version(own)?
+}
+
+/// Reads a file for the grid. If it changes meanwhile, it is read again, and in the end its version is one that no save accepts.
+priv fn read_for_snapshot(path: str, limit: u64) -> Contents needs { std.sys.Fs } fails { Error } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let read = read_file(path, limit) catch {
+            f => fail failure(if f == .Missing { .NotFound } else { .ParseError }, f.message())
+        }
+        if !is_in_place(path) { fail not_found() }
+        if read.is_steady || tries == 3 { return read }
+    }
+}
+
+priv fn snapshot_of(
+    cwd: str, path: str, sheet_name: Option<str>, progress: office_files.Progress,
+) -> protocol.Workbook needs { std.sys.Fs } fails { Error } {
+    let own = resolve_file(cwd, path)?
+    let .Some(kind) = read_kind(own) else {
+        fail failure(.UnsupportedFormat, "Spreadsheet workbook snapshots support CSV and Excel files.")
+    }
+    let read = read_for_snapshot(own, max_bytes(kind))?
+    let book = protocol.Workbook {
+        kind, path: own, filename: file_name(own), file_version: protocol.FileVersion.from_stat(read.stat), sheets: [],
+        active_sheet_name: "", warnings: [],
+    }
+    match kind {
+        .Csv => add_text(mut book, read.bytes)?
+        .Xlsx => add_sheets(mut book, read.bytes, sheet_name, progress)?
+    }
+    book
+}
+
+/// The rows of a text file, as far as the grid shows them.
+struct TextRows {
+    /// The first ones.
+    shown: Vec<Vec<str>>
+    count: u64
+    widest: u64
+}
+
+/// Goes through all rows by the rules of `sheet_parts`, which also change them. The fields of a row far down are only counted.
+fn read_rows(text: str, file_name: str) -> TextRows fails { Error } {
+    let dialect = sheet_parts.dialect(text, file_name)
+    let delimiter = ""
+    delimiter.push_scalar(dialect.delimiter)
+    let rows = TextRows { shown: [], count: 0, widest: 0 }
+    let at = dialect.start
+    while at < text.len() {
+        let row = sheet_parts.raw_row(text, at, dialect.delimiter)
+        let line = text[row.start..row.end]
+        if row.end == text.len() && is_open(line, dialect.delimiter) { fail failure(.ParseError, "CSV has an unterminated quoted field.") }
+        if rows.count < MAX_SNAPSHOT_ROWS {
+            let fields = sheet_parts.row_fields(line, dialect.delimiter)
+            rows.widest = std.num.max(rows.widest, fields.len())
+            rows.shown.push(fields)
+        } else {
+            let most = if line.is_empty() { 0 } else { count_byte(line, delimiter.byte(0)) + 1 }
+            if most > rows.widest {
+                // Delimiters between quotes don't count, and other characters can start like a long one.
+                let is_plain = delimiter.len() == 1 && std.bytes.find_byte(line, 0, line.len(), '"') == line.len()
+                rows.widest = std.num.max(rows.widest, if is_plain { most } else { sheet_parts.row_fields(line, dialect.delimiter).len() })
+            }
+        }
+        rows.count += 1
+        at = row.next
+    }
+    // A blank line is a row of one empty cell.
+    if rows.count > 0 { rows.widest = std.num.max(rows.widest, 1) }
+    rows
+}
+
+/// Whether the last row ends in a field whose quotes were never closed: those take in a line break that follows.
+fn is_open(line: str, delimiter: u32) -> bool {
+    if std.bytes.find_byte(line, 0, line.len(), '"') == line.len() { return false }
+    let longer = line.concat("\n")
+    sheet_parts.raw_row(longer, 0, delimiter).end != line.len()
+}
+
+fn count_byte(b: [u8], wanted: u8) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(b, at, b.len, wanted)
+        if at >= b.len { return count }
+        count += 1
+        at += 1
+    }
+}
+
+fn add_text(mut book: protocol.Workbook, bytes: [u8]) fails { Error } {
+    if !is_text(bytes) { fail failure(.ParseError, NOT_TEXT) }
+    let rows = read_rows(sheet_parts.decode(bytes), book.filename)?
+    let view = viewport(rows.count, rows.widest, MAX_SNAPSHOT_CELLS)
+    if view.is_cut_rows || view.is_cut_cols { book.warnings.push(cut_warning("CSV", view, rows.count, rows.widest)) }
+    let budget = TextBudget { left: MAX_SNAPSHOT_TEXT_BYTES }
+    let cells: Vec<protocol.SheetCell> = []
+    for row in 0..view.rows {
+        let fields = rows.shown[row]
+        for col in 0..std.num.min(fields.len(), view.cols) {
+            let text = fields[col]
+            if text.is_empty() { continue }
+            budget.take(2 * text.len())?
+            cells.push(protocol.SheetCell {
+                row, col, address: office_previews.cell_name(office_previews.CellAt { row, col }), value: text.clone(),
+                formatted_value: .None, raw_value: .Some(.Some(.Text(text.clone()))), formula: .None, kind: .Some("s"), style: .None,
+            })
+        }
+    }
+    book.active_sheet_name = "CSV"
+    book.sheets.push(protocol.Sheet {
+        id: "sheet-1", name: "CSV", row_count: rows.count, col_count: rows.widest, loaded_row_count: .Some(view.rows),
+        loaded_col_count: .Some(view.cols), truncated_rows: .Some(view.is_cut_rows), truncated_cols: .Some(view.is_cut_cols),
+        hidden: .None, cells, merged_cells: [], column_widths: [], tables: [], charts: [],
+    })
+}
+
+/// The bytes of a workbook as an .xlsx, and what that leaves out of an older one.
+struct Modern { bytes: Vec<u8>, notes: Vec<str> }
+
+fn modern(move bytes: Vec<u8>, file_name: str, progress: office_files.Progress) -> Modern fails { Error } {
+    if office_files.is_compound(bytes) {
+        // It can also be a letter or slides, or have a password.
+        let _ = workbooks.kind(bytes, file_name) catch { workbooks.Error { message } => fail failure(.ParseError, message) }
+    }
+    // What is wrong with other files is said by whoever reads them.
+    let is_old = workbooks.is_old(bytes, file_name)
+    if !is_old { return Modern { bytes, notes: [] } }
+    let converted = workbooks.convert(bytes, file_name, .Keep, progress) catch {
+        workbooks.Error { message } => fail failure(.ParseError, message)
+    }
+    let .Some(new) = converted else { fail failure(.ParseError, "The workbook could not be converted.") }
+    Modern { bytes: new.bytes, notes: new.notes }
+}
+
+priv fn add_sheets(
+    mut book: protocol.Workbook, move bytes: Vec<u8>, sheet_name: Option<str>, progress: office_files.Progress,
+) fails { Error } {
+    let new = modern(bytes, book.filename, progress)?
+    if !std.bytes.starts_with(new.bytes, b"PK") { fail failure(.ParseError, "XLSX file is not a valid Office Open XML zip package.") }
+    book.warnings = new.notes
+    let read = office_previews.read_workbook(new.bytes) catch {
+        office_previews.Error { message } =>
+            fail failure(if message.contains("does not contain any worksheets") { .EmptyWorkbook } else { .ParseError }, message)
+    }
+    if progress.is_stopped() { fail failure(.ParseError, office_files.STOPPED) }
+    let sizes: Vec<Size> = []
+    let active: u64 = 0
+    for i in 0..read.sheets.len() {
+        sizes.push(size_of(read.sheets[i]))
+        if sheet_name is .Some(wanted) { if active == 0 && read.sheets[i].name == wanted { active = i } }
+    }
+    book.active_sheet_name = read.sheets[active].name.clone()
+
+    let views: Vec<Viewport> = Vec.filled(sizes.len(), Viewport { rows: 0, cols: 0, is_cut_rows: false, is_cut_cols: false })
+    let remaining = MAX_SNAPSHOT_CELLS
+    for step in 0..sizes.len() {
+        // The active one, and then the others in their order.
+        let i = if step == 0 { active } else { if step <= active { step - 1 } else { step } }
+        let view = viewport(sizes[i].rows, sizes[i].cols, remaining)
+        remaining -= view.rows * view.cols
+        if view.is_cut_rows || view.is_cut_cols {
+            book.warnings.push(cut_warning(read.sheets[i].name, view, sizes[i].rows, sizes[i].cols))
+        }
+        views[i] = view
+    }
+    let budget = TextBudget { left: MAX_SNAPSHOT_TEXT_BYTES }
+    for i in 0..sizes.len() { book.sheets.push(shown_sheet(read, i, sizes[i], views[i], mut budget)?) }
+}
+
+@derive(Copy, Eq, Show)
+struct Size { rows: u64, cols: u64 }
+
+/// How large a sheet is, by what it says and by what is in it. The size that an empty sheet states is A1.
+fn size_of(sheet: office_previews.Sheet) -> Size {
+    let size = Size { rows: 0, cols: 0 }
+    if sheet.stated_size is .Some(stated) {
+        let is_empty = sheet.cells.is_empty() && sheet.merges.is_empty() && stated.end.row == 0 && stated.end.col == 0
+        if !is_empty { size = Size { rows: stated.end.row + 1, cols: stated.end.col + 1 } }
+    }
+    for i in 0..sheet.cells.len() { size = size.with(sheet.cells[i].at) }
+    for range in sheet.merges { size = size.with(range.end) }
+    size
+}
+
+fn Size.with(s: Size, at: office_previews.CellAt) -> Size {
+    Size { rows: std.num.max(s.rows, at.row + 1), cols: std.num.max(s.cols, at.col + 1) }
+}
+
+fn shown_sheet(
+    book: office_previews.Workbook, at: u64, size: Size, view: Viewport, mut budget: TextBudget,
+) -> protocol.Sheet fails { Error } {
+    let sheet = book.sheets[at]
+    let cells: Vec<protocol.SheetCell> = []
+    for i in 0..sheet.cells.len() {
+        let cell = sheet.cells[i]
+        // They are in the order of their rows.
+        if cell.at.row >= view.rows { break }
+        if cell.at.col < view.cols { cells.push(shown_cell(book, cell, mut budget)?) }
+    }
+    let merged_cells: Vec<protocol.MergedCell> = []
+    for range in sheet.merges {
+        if range.start.row >= view.rows || range.start.col >= view.cols { continue }
+        merged_cells.push(protocol.MergedCell {
+            ref: office_previews.range_name(range), start_row: range.start.row, start_col: range.start.col, end_row: range.end.row,
+            end_col: range.end.col,
+        })
+    }
+    let column_widths: Vec<protocol.SheetColumnWidth> = []
+    // The first column has its width also when nothing else is shown.
+    for own in sheet.widths {
+        if own.col >= view.cols { break }
+        if own.width >= 0.0 && own.width <= office_previews.MAX_COLUMN_WIDTH {
+            let shown = office_previews.shown_width(own.width)
+            column_widths.push(protocol.SheetColumnWidth { col: own.col, width_chars: .Some(shown.chars), width_px: .Some(shown.pixels) })
+        }
+    }
+    protocol.Sheet {
+        id: "sheet-${at + 1}", name: sheet.name.clone(), row_count: size.rows, col_count: size.cols,
+        loaded_row_count: .Some(view.rows), loaded_col_count: .Some(view.cols), truncated_rows: .Some(view.is_cut_rows),
+        truncated_cols: .Some(view.is_cut_cols), hidden: if sheet.is_hidden { .Some(true) } else { .None }, cells, merged_cells,
+        column_widths, tables: sheet.tables.clone(), charts: sheet.charts.clone(),
+    }
+}
+
+priv fn shown_cell(book: office_previews.Workbook, cell: office_previews.Cell, mut budget: TextBudget) -> protocol.SheetCell fails { Error } {
+    let style: Option<protocol.SheetCellStyle> = match book.style_of(cell) {
+        .Some(own) => {
+            budget.take(length_of(own.number_format) + length_of(own.fill_color) + length_of(own.text_color) + length_of(own.horizontal_align))?
+            .Some(own.to_owned())
+        }
+        .None => .None
+    }
+    // Before anything is copied.
+    let length = match cell.value {
+        .Shared(own) => book.strings[own.to_u64()].len()
+        .Text(text) | .Failure(text) => text.len()
+        _ => 0
+    }
+    budget.take(2 * length + length_of(cell.formula))?
+    let value = book.text_of(cell)
+    let raw: Option<Option<protocol.RawValue>> = match cell.value {
+        .Empty => .None
+        .Shared(_) | .Text(_) | .Failure(_) => .Some(.Some(.Text(value.clone())))
+        .Number(number) | .Date(number) => .Some(.Some(.Number(number)))
+        .Flag(is_true) => .Some(.Some(.Flag(is_true)))
+    }
+    protocol.SheetCell {
+        row: cell.at.row, col: cell.at.col, address: office_previews.cell_name(cell.at), value, formatted_value: .None,
+        raw_value: raw, formula: cell.formula.clone(), kind: cell.value.letter(), style,
+    }
+}
+
+fn length_of(text: Option<str>) -> u64 { match text { .Some(own) => own.len(), .None => 0 } }

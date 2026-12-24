@@ -1,0 +1,137 @@
+namespace spreadsheet_files
+
+test "reading has a limit, and refuses folders, links and pipes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        d.put("data.csv", b"a,b,c")?
+        assert read_file(d.at("data.csv"), 5)?.bytes == b"a,b,c".to_vec()
+        assert (try read_file(d.at("data.csv"), 4)) is .Err(.TooLarge { limit: 4 })
+        assert (try read_file(d.ws, 1024)) is .Err(_)
+        std.sys.Fs.symlink(d.at("data.csv"), d.at("link.csv"))?
+        assert (try read_file(d.at("link.csv"), 1024)) is .Err(.Refused { .. })
+        assert (try read_file(d.at("none.csv"), 1024)) is .Err(.Missing)
+        // Nobody writes to it, so opening it could wait forever.
+        let made = std.sys.Process.run(std.sys.Command { program: "/usr/bin/mkfifo", args: [d.at("pipe.csv")], cwd: d.ws.clone(), stdout: .Null, stderr: .Null, timeout_ns: 0 })?
+        assert !made.timed_out && stands(d.at("pipe.csv"))
+        assert (try read_file(d.at("pipe.csv"), 1024)) is .Err(.NotAFile)
+        assert d.refusal("pipe.csv") == "parse_error: Path is not a file."
+        assert d.try_save("pipe.csv", "[{\"type\":\"cell\",\"address\":\"A1\",\"rawInput\":\"1\"}]")? == "write_error: Path is not a file."
+        assert can_write(d.at("pipe.csv"))
+    }
+}
+
+fn replace_problem(path: str, source: std.sys.Stat) -> str needs { std.sys.Fs } {
+    match (try replace_file(path, b"newer", source)) { .Ok(_) => "ok", .Err(e) => e.message.clone() }
+}
+
+test "a save keeps the permissions and refuses links and read-only files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        let file = d.at("sheet.csv")
+        d.put("sheet.csv", b"old")?
+        for mode in [0o640u32, 0o600, 0o666, 0o755] {
+            assert config.set_mode(file, mode)
+            let version = replace_file(file, std.bytes.of_str("new $mode"), std.sys.Fs.lstat(file)?)?
+            assert d.bytes("sheet.csv")? == std.bytes.of_str("new $mode")
+            assert std.sys.Fs.lstat(file)?.mode.to_u32() & 0o777 == mode
+            assert version.fingerprint == file_version(file)?.fingerprint
+        }
+        // Replacing the file would work, but it is marked read-only.
+        assert config.set_mode(file, 0o444)
+        // A superuser may change every file.
+        if !can_write(file) {
+            assert replace_problem(file, std.sys.Fs.lstat(file)?) == FILE_READ_ONLY
+            assert d.try_save("sheet.csv", "[{\"type\":\"cell\",\"address\":\"A1\",\"rawInput\":\"1\"}]")? == "write_error: $FILE_READ_ONLY"
+            assert d.bytes("sheet.csv")? == b"new 493".to_vec()
+            assert d.names()? == ["sheet.csv"]
+        }
+        d.put("target.csv", b"target")?
+        std.sys.Fs.symlink(d.at("target.csv"), d.at("sym.csv"))?
+        assert (try replace_file(d.at("sym.csv"), b"evil", std.sys.Fs.lstat(d.at("sym.csv"))?)) is .Err(_)
+        assert (try replace_file(d.at("sym.csv"), b"evil", std.sys.Fs.lstat(d.at("target.csv"))?)) is .Err(_)
+        assert d.bytes("target.csv")? == b"target".to_vec()
+        assert d.names()? == ["sheet.csv", "sym.csv", "target.csv"]
+    }
+}
+
+test "names say what a file is" {
+    assert written_kind("/a/b.CSV") == .Some(.Csv) && written_kind("b.tsv") == .Some(.Csv)
+    for name in ["a.xlsx", "a.XLSM", "a.b.xltx", "a.xltm", "a.xlam"] { assert written_kind(name) == .Some(.Xlsx) && read_kind(name) == .Some(.Xlsx) }
+    for name in ["a.xls", "a.XLT", "a.xla", "a.xlsb", "a.ods"] { assert written_kind(name).is_none() && read_kind(name) == .Some(.Xlsx) }
+    for name in ["csv", ".csv", "a.csv.txt", "a.", "", "a.csv/b", "a.numbers"] { assert read_kind(name).is_none() }
+}
+
+test "a path has to lead to a file in the workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-path")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        std.sys.Fs.make_dir_all(d.at("sub"))?
+        d.put("sub/a.csv", b"1")?
+        std.sys.Fs.write(config.join(d.home, "secret.csv"), b"2".to_vec())?
+        std.sys.Fs.symlink(d.home, d.at("out"))?
+        std.sys.Fs.symlink(config.join(d.home, "secret.csv"), d.at("secret.csv"))?
+        std.sys.Fs.symlink(config.join(d.home, "nothing.csv"), d.at("dangling.csv"))?
+        std.sys.Fs.symlink(d.at("sub/a.csv"), d.at("inside.csv"))?
+        std.sys.Fs.symlink(d.ws, config.join(d.home, "door"))?
+        for path in ["sub/a.csv", "sub/../sub/./a.csv", "inside.csv", d.at("sub/a.csv")] { assert resolve_file(d.ws, path)? == d.at("sub/a.csv") }
+        assert resolve_file(config.join(d.home, "door"), "sub/a.csv")? == d.at("sub/a.csv")
+        let far = (failure(.OutsideWorkspace, OUTSIDE_WORKSPACE), ["../outside.csv", "../home/secret.csv", "secret.csv", "out/secret.csv", "out/none.csv", "/etc/none.csv"])
+        for path in far.1 { assert (try resolve_file(d.ws, path)) == .Err(far.0.clone()) }
+        for path in ["none.csv", "none/a.csv", "sub/a.csv/b.csv", "dangling.csv", "a\0.csv"] {
+            assert (try resolve_file(d.ws, path)) == .Err(failure(.NotFound, NOT_FOUND))
+        }
+        assert (try resolve_file(d.at("nowhere"), "a.csv")) == .Err(failure(.NotFound, NOT_FOUND))
+        assert read_version(d.ws, "../outside.csv") is .Failed { error: protocol.SpreadsheetVersionError { kind: .OutsideWorkspace, .. }, .. }
+        if std.os.target() is .MacOs { assert file_name(resolve_file(d.ws, "sub/A.CSV")?) == "a.csv" }
+    }
+}
+
+test "only a name can be saved as" {
+    for name in ["../a.xlsm", "/tmp/a.xlsm", "b/a.xlsm", "..", ".", "", ".a.xlsm", "a:b.xlsx", "a\\b.xlsx", "a\n.xlsx", "a\u{85}.xlsx"] {
+        assert beside("/w/a.xlsx", name).is_none()
+    }
+    assert beside("/w/a.xlsx", "Größe 2.xlsx") == .Some("/w/Größe 2.xlsx")
+}
+
+test "only staged files are recognized and old ones go away" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        let path = stage(d.home, b"one")?
+        let folder = folder_of(path)
+        assert staged_file(d.home, path) == .Some(path.clone())
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.lstat(folder)?.mode & 0o777 == 0o700
+        let stem = path[0..path.len() - 5].clone()
+        for other in [config.join(d.home, "a.part"), "$folder/a.part", "$folder/../auth/${file_name(path)}", "$stem.json", file_name(path), ""] {
+            assert staged_file(d.home, other).is_none()
+        }
+        // A home folder that is reached through a link is the same.
+        std.sys.Fs.symlink(d.home, d.at("door"))?
+        assert staged_file(d.at("door"), path) == .Some(path.clone())
+        assert staged_file(d.home, "${d.at("door")}/spreadsheet-saves/${file_name(path)}") == .Some(path.clone())
+
+        let old = std.time.Timestamp { ns: std.sys.Clock.wall().ns - STAGED_FOR_NS - 60_000_000_000 }
+        std.sys.Fs.set_times(path, .Omit, .At { value: old })?
+        std.sys.write_text("$folder/note.txt", "mine")?
+        std.sys.Fs.set_times("$folder/note.txt", .Omit, .At { value: old })?
+        let next = stage(d.home, b"two")?
+        assert !stands(path) && stands(next) && stands("$folder/note.txt")
+        discard(d.home, "$folder/note.txt")
+        discard(d.home, next)
+        assert !stands(next) && stands("$folder/note.txt")
+    }
+}
+
+test "ids are of the usual kind and differ" {
+    provide { std.sys.Host } {
+        let one = unique_id("a", 0)
+        assert one.len() == 36 && one.byte(14) == '4' && "89ab".contains(one[19..20])
+        assert one != unique_id("a", 0)
+    }
+}

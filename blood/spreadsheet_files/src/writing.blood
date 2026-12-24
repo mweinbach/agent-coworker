@@ -1,0 +1,159 @@
+/// Putting files in place, so that there is always a whole one.
+namespace spreadsheet_files
+
+/// Tries for a name that nothing has. One is enough unless names repeat, as on the file systems of tests.
+const NAME_TRIES: u64 = 100
+/// Of the name of a file in the name of its temporary one, as a name has at most 255 bytes.
+const MAX_KEPT_NAME: u64 = 150
+
+/// A name that nothing else has, from random bytes of the system.
+fn unique_id(leaf: str, attempt: u64) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let hash = std.crypto.sha256(std.bytes.of_str("$pid:$nonce:$attempt:$leaf"))
+    let (hi, lo): (u64, u64) = (0, 0)
+    for i in 0..8 {
+        hi = (hi << 8) | hash[i].to_u64()
+        lo = (lo << 8) | hash[i + 8].to_u64()
+    }
+    // The bits that say version 4.
+    let id = std.Uuid { hi: (hi & 0xffff_ffff_ffff_0fff) | 0x4000, lo: (lo & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000 }
+    id.text()
+}
+
+fn write_failure(kind: std.sys.IoKind) -> Error { failure(.WriteError, "The file could not be saved: ${kind.message()}.") }
+
+fn changed() -> Error { failure(.WriteError, FILE_CHANGED) }
+
+/// A new file with these bytes beside `path`, which are on the disk when this returns. `mode` is what the file has to allow.
+fn write_beside(path: str, data: [u8], mode: Option<u32>) -> str needs { std.sys.Fs } fails { Error } {
+    let name = file_name(path)
+    let kept: str = name[0..name.floor_char_boundary(std.num.min(name.len(), MAX_KEPT_NAME))].clone()
+    for attempt in 0..NAME_TRIES {
+        let tmp = config.join(folder_of(path), ".$kept.${unique_id(name, attempt)}.tmp")
+        let done = write_new(tmp, data, mode) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+        if done { return tmp }
+    }
+    fail write_failure(.Exists)
+}
+
+/// Writes a file that isn't there yet. False if it is. Nothing is left when it fails.
+fn write_new(path: str, data: [u8], mode: Option<u32>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode ?? 0o666) catch {
+        e => {
+            if e.kind is .Exists { return false }
+            fail e
+        }
+    }
+    let done = try fill(fd, data, mode)
+    // Windows can't rename a file that is still open.
+    let closed = try std.sys.Fs.close(move fd)
+    if done is .Err(e) {
+        let _ = config.removed(path)
+        fail e
+    }
+    if closed is .Err(e) {
+        let _ = config.removed(path)
+        fail e
+    }
+    true
+}
+
+priv fn fill(fd: std.os.Fd, data: [u8], mode: Option<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if mode is .Some(wanted) { if !(std.os.target() is .Windows) { allow(fd, wanted)? } }
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Sets what the file allows, as the system takes away some of it from new files. Fails only if it then allows something else:
+/// some disks have the same for all files.
+priv fn allow(fd: std.os.Fd, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = try std.sys.set_file_mode(fd, mode)
+    let .Err(e) = done else { return }
+    let now = std.sys.Fs.stat_fd(fd)?.mode.to_u32()
+    // File systems of tests have none.
+    if now != 0 && (now & 0o777) != mode { fail e }
+}
+
+/// Fails unless the file at `path` is the one that was read, and may be changed.
+fn check_unchanged(path: str, source: std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let now = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail changed() }
+    if now.kind != .File || !is_same(now, source) { fail changed() }
+}
+
+fn check_writable(path: str) needs { std.sys.Fs } fails { Error } {
+    if !can_write(path) { fail failure(.WriteError, FILE_READ_ONLY) }
+}
+
+/// Puts new contents in place of the file that `source` describes, in one step and with the same permissions.
+fn replace_file(path: str, data: [u8], source: std.sys.Stat) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } {
+    check_writable(path)?
+    check_unchanged(path, source)?
+    // The rights to run as someone else are not kept, as new contents did not earn them.
+    let mode: Option<u32> = if source.mode == 0 { .None } else { .Some(source.mode.to_u32() & 0o777) }
+    let tmp = write_beside(path, data, mode)?
+    errdefer { let _ = config.removed(tmp) }
+    if !is_in_place(path) { fail changed() }
+    let made = std.sys.Fs.lstat(tmp) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+    check_writable(path)?
+    // Last, so that as little time as possible is left for someone else.
+    check_unchanged(path, source)?
+    std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+    settled(path, made)
+}
+
+/// Writes a file that isn't there yet, and never replaces one.
+fn create_file(path: str, data: [u8]) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } {
+    let tmp = write_beside(path, data, .None)?
+    defer { let _ = config.removed(tmp) }
+    if !is_in_place(folder_of(path)) { fail changed() }
+    let made = std.sys.Fs.lstat(tmp) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+    // Unlike a new name for a file, a second one never takes the place of another file.
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))
+    if linked is .Err(e) {
+        if e.kind is .Exists { fail already_there(path) }
+        take_name(tmp, path)?
+    }
+    // A link less changes the version.
+    let _ = config.removed(tmp)
+    settled(path, made)
+}
+
+fn already_there(path: str) -> Error { failure(.AlreadyExists, "There is already a file named ${file_name(path)}.") }
+
+/// Gives a file its name on a disk where a file has only one: an empty file reserves it first.
+fn take_name(tmp: str, path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        std.sys.IoError { kind, .. } => fail if kind is .Exists { already_there(path) } else { write_failure(kind) }
+    }
+    let found = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let own = found? catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+    let now = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail already_there(path) }
+    // Someone else can have put a file there since.
+    if now.len != 0 || now.kind != .File || !is_same_file(now, own) { fail already_there(path) }
+    std.sys.Fs.rename(tmp, path) catch {
+        std.sys.IoError { kind, .. } => {
+            let left = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail write_failure(kind) }
+            if left.len == 0 && is_same_file(left, own) { let _ = config.removed(path) }
+            fail write_failure(kind)
+        }
+    }
+}
+
+/// False on a disk that can't do it.
+priv fn flush_folder(folder: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The version of a file that was put in place. If someone changed it already, it is one that no file has, so that the next
+/// change is refused.
+priv fn settled(path: str, made: std.sys.Stat) -> protocol.FileVersion needs { std.sys.Fs } {
+    // The new name is safe with this. A disk that can't do it still has either of the two files.
+    let _ = flush_folder(folder_of(path))
+    let now = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return protocol.FileVersion.from_stat(made) }
+    let is_own = now.kind == .File && is_same_file(now, made) && now.len == made.len && now.modified == made.modified
+    protocol.FileVersion.from_stat(if is_own { now } else { made })
+}

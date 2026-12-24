@@ -1,0 +1,118 @@
+/// Reading files, and telling whether they changed.
+namespace spreadsheet_files
+
+@derive(Eq, Show)
+enum ReadFailure {
+    Missing
+    NotAFile
+    TooLarge { limit: u64 }
+    /// What the system says.
+    Refused { why: str }
+}
+
+fn ReadFailure.message(f: ReadFailure) -> str {
+    match f {
+        .Missing => NOT_FOUND
+        .NotAFile => "Path is not a file."
+        .TooLarge { limit } => "Spreadsheet file exceeds the $limit-byte size limit."
+        .Refused { why } => "The file could not be read: $why."
+    }
+}
+
+fn read_failure(kind: std.sys.IoKind) -> ReadFailure {
+    if kind is .NotFound { .Missing } else { .Refused { why: kind.message() } }
+}
+
+/// A file as it was at one moment.
+struct Contents {
+    bytes: Vec<u8>
+    /// From before the reading.
+    stat: std.sys.Stat
+    /// Whether nothing changed until the end of it.
+    is_steady: bool
+}
+
+/// Whether both are the same file with the same contents, as far as the system can tell.
+fn is_same(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && is_same_file(a, b) && a.len == b.len && a.modified == b.modified && a.changed == b.changed
+}
+
+/// Some disks on Windows have no numbers for their files.
+fn is_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    let (.Some(one), .Some(two)) = (a.file_id(), b.file_id()) else { return a.dev == b.dev }
+    one == two
+}
+
+/// Reads a regular file of at most `limit` bytes. Links are not followed, and a pipe doesn't block.
+fn read_file(path: str, limit: u64) -> Contents needs { std.sys.Fs } fails { ReadFailure } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { kind, .. } => fail read_failure(kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if stat.kind != .File { fail ReadFailure.NotAFile }
+        if stat.len > limit { fail ReadFailure.TooLarge { limit } }
+        let bytes = std.bytes.Bytes.new()
+        // One more byte shows whether the file grew.
+        let _ = std.sys.Fs.read_at(fd, 0, stat.len + 1, mut bytes)?
+        if bytes.len() > limit { fail ReadFailure.TooLarge { limit } }
+        let after = std.sys.Fs.stat_fd(fd)?
+        let is_steady = is_same(stat, after) && bytes.len() == stat.len
+        Contents { bytes: std.bytes.Bytes.into_vec(move bytes), stat, is_steady }
+    } catch {
+        std.sys.IoError { kind, .. } => fail read_failure(kind)
+        _ => ?
+    }
+}
+
+/// What the system says about a regular file. Links are not followed.
+fn stat_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { ReadFailure } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { kind, .. } => fail read_failure(kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail read_failure(kind) }
+    if stat.kind != .File { fail ReadFailure.NotAFile }
+    stat
+}
+
+/// Whether a path from [[resolve_file]] still leads where it did, and not over a link that took the place of a folder.
+fn is_in_place(path: str) -> bool needs { std.sys.Fs } {
+    let now = config.canonicalize(path)
+    if std.os.target() is .Windows { std.text.lower(now) == std.text.lower(path) } else { now == path }
+}
+
+/// The version of a file, with links followed.
+pub fn file_version(path: str) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = read_failure(kind)
+            fail failure(if why == .Missing { .NotFound } else { .ParseError }, why.message())
+        }
+    }
+    if stat.kind != .File { fail failure(.ParseError, ReadFailure.NotAFile.message()) }
+    protocol.FileVersion.from_stat(stat)
+}
+
+/// Whether this process may change a file. A save replaces the file, which would work even for one that is marked read-only.
+///
+/// Other problems, such as a missing file, are for the reader and the writer to report. Folders count as files that may be
+/// changed.
+pub fn can_write(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return true }
+    if stat.kind != .File { return true }
+    if std.os.target() is .Windows { return (stat.mode & 0o222) != 0 }
+    // Opening asks the system, which also knows about disks that can't be written to and rules beyond the permissions.
+    opens(path, .ReadWrite) || opens(path, .WriteOnly)
+}
+
+/// False only when the system refuses to let the file be changed.
+priv fn opens(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(std.sys.Fs.open(path, how)?)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Denied => false
+            .Other { code } => code != std.os.EROFS
+            _ => true
+        }
+    }
+}

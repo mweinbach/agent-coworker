@@ -1,0 +1,133 @@
+/// What the tests of this package share.
+namespace spreadsheet_files
+
+/// A folder with a workspace `ws` in it and the home folder of Cowork.
+struct Desk { ws: str, home: str }
+
+fn desk_in(tmp: str) -> Desk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = config.canonicalize(tmp)
+    let desk = Desk { ws: config.join(root, "ws"), home: config.join(root, "home") }
+    std.sys.Fs.make_dir_all(desk.ws)?
+    std.sys.Fs.make_dir_all(desk.home)?
+    desk
+}
+
+fn Desk.at(d: Desk, name: str) -> str { config.join(d.ws, name) }
+
+fn Desk.put(d: Desk, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(d.at(name), bytes.to_vec())? }
+
+fn Desk.bytes(d: Desk, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(d.at(name))? }
+
+/// The names in the workspace.
+fn Desk.names(d: Desk) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(d.ws)?.map { entry => entry.name.clone() } }
+
+fn ops_of(json: str) -> Vec<Operation> fails { std.json.Bad, wire.Invalid } {
+    let std.json.Value.List { items } = std.json.Value.parse(json)? else { return [] }
+    let out: Vec<Operation> = []
+    for i in 0..items.len() { out.push(Operation.from_json(items[i])?) }
+    out
+}
+
+struct Wish { save_as: Option<str> = .None, expected: Option<protocol.FileVersion> = .None }
+
+fn Desk.save(d: Desk, name: str, json: str, wish: Wish) -> protocol.SpreadsheetPatchResult needs {
+    std.sys.Clock, std.sys.Fs
+} fails { std.json.Bad, wire.Invalid } {
+    let request = PatchRequest {
+        cwd: d.ws.clone(), cowork_home: d.home.clone(), path: name.clone(), operations: ops_of(json)?, expected: wish.expected.clone(),
+        save_as: wish.save_as.clone(),
+    }
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    provide { drawing_fonts.FontFiles.Nothing } { patch(request, workbooks.Clock {}, office_files.Progress.new(), mut fonts) }
+}
+
+/// `ok`, or the kind and the message of what went wrong.
+fn Desk.try_save(d: Desk, name: str, json: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.json.Bad, wire.Invalid } {
+    said(d.save(name, json, Wish {})?)
+}
+
+fn Desk.try_copy(d: Desk, name: str, json: str, save_as: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.json.Bad, wire.Invalid } {
+    said(d.save(name, json, Wish { save_as: .Some(save_as.clone()) })?)
+}
+
+fn said(result: protocol.SpreadsheetPatchResult) -> str {
+    match result {
+        .Ok { .. } => "ok"
+        .Failed { error } => "${wire.encode(error.kind).replace("\"", "")}: ${error.message}"
+    }
+}
+
+fn version_in(result: protocol.SpreadsheetPatchResult) -> str {
+    match result { .Ok { version: .Some(own) } => own.fingerprint.clone(), _ => "none" }
+}
+
+fn Desk.version(d: Desk, name: str) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } { file_version(d.at(name))? }
+
+/// The workbook as the grid gets it.
+fn Desk.shown(d: Desk, name: str) -> protocol.Workbook needs { std.sys.Fs } fails { Error } {
+    match read_snapshot(d.ws, name, .None, office_files.Progress.new()) {
+        .Ok { workbook } => workbook
+        .Failed { error, .. } => fail failure(.ParseError, "${wire.encode(error.kind)}: ${error.message}")
+    }
+}
+
+/// Why the grid can't show a file.
+fn Desk.refusal(d: Desk, name: str) -> str needs { std.sys.Fs } {
+    match read_snapshot(d.ws, name, .None, office_files.Progress.new()) {
+        .Ok { .. } => "ok"
+        .Failed { error, .. } => "${wire.encode(error.kind).replace("\"", "")}: ${error.message}"
+    }
+}
+
+fn cell_of(book: protocol.Workbook, address: str) -> Option<protocol.SheetCell> {
+    book.sheets[0].cells.find { cell => cell.address == address }
+}
+
+fn formula_in(book: protocol.Workbook, address: str) -> str {
+    match cell_of(book, address) { .Some(cell) => cell.formula ?? "none", .None => "no cell" }
+}
+
+/// The look of a cell as JSON.
+fn style_in(book: protocol.Workbook, address: str) -> str {
+    let .Some(cell) = cell_of(book, address) else { return "no cell" }
+    match cell.style { .Some(style) => wire.encode(style), .None => "none" }
+}
+
+fn value_in(book: protocol.Workbook, address: str) -> str {
+    match cell_of(book, address) { .Some(cell) => cell.value, .None => "no cell" }
+}
+
+/// A workbook of one sheet with this content.
+fn book_with(sheet: str, more: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let w = office_files.ArchiveWriter.new()
+    let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let add = [
+        ("xl/workbook.xml", "<workbook xmlns=\"$main\" xmlns:r=\"$rels\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")
+        ("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rels/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>")
+        ("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"$main\">$sheet</worksheet>")
+    ]
+    for i in 0..add.len { w.add(add[i].0, std.bytes.of_str(add[i].1), true) }
+    for i in 0..more.len { w.add(more[i].0, std.bytes.of_str(more[i].1), true) }
+    office_files.ArchiveWriter.finish(move w, [])?
+}
+
+fn blank(name: str) -> Vec<u8> fails { sheet_files.Error } { sheet_files.blank_xlsx([name.clone()])? }
+
+fn restore_op(bytes: [u8]) -> str { "[{\"type\":\"restore\",\"content\":\"${std.enc.base64_str(bytes, .Standard)}\"}]" }
+
+fn replace_op(path: str, size: u64) -> str {
+    let quoted = std.json.encode<str>(path)
+    "[{\"type\":\"replace\",\"path\":$quoted,\"size\":$size}]"
+}
+
+/// What `address` in the first sheet of a workbook has.
+fn number_in(bytes: [u8], name: str, address: str) -> str fails { Error, office_previews.Error } {
+    let new = modern(bytes.to_vec(), name, office_files.Progress.new())?
+    let book = office_previews.read_workbook(new.bytes)?
+    for i in 0..book.sheets[0].cells.len() {
+        let cell = book.sheets[0].cells[i]
+        if office_previews.cell_name(cell.at) == address { return book.text_of(cell) }
+    }
+    "none"
+}

@@ -1,0 +1,189 @@
+/// Changing a file on the disk.
+namespace spreadsheet_files
+
+/// `cowork/workspace/spreadsheet/patch`
+pub struct PatchRequest {
+    /// The folder that the file has to be in.
+    pub cwd: str
+    /// Has the locks that Rust uses too, and the prepared files.
+    pub cowork_home: str
+    pub path: str
+    pub operations: Vec<Operation>
+    /// The version that the changes were made to. A file with another one stays as it is.
+    pub expected: Option<protocol.FileVersion> = .None
+    /// The name of a new file beside this one that gets the result. This one stays as it is then.
+    pub save_as: Option<str> = .None
+}
+
+/// Changes a file, all or nothing, and gives its new version. Only one program at a time does that with a file.
+///
+/// A picture or another workbook that an operation names has to be loaded into it before, as this reads no files that a client
+/// names.
+pub fn patch(
+    request: PatchRequest, clock: workbooks.Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> protocol.SpreadsheetPatchResult needs { drawing_fonts.FontFiles, std.sys.Clock, std.sys.Fs } {
+    try { protocol.SpreadsheetPatchResult.Ok { version: patched(request, clock, progress, mut fonts)? } } catch {
+        Error { kind, message } => {
+            let kind: protocol.SpreadsheetPatchErrorKind = match kind {
+                .UnsupportedFormat => .UnsupportedFormat
+                .NotFound => .NotFound
+                .OutsideWorkspace => .OutsideWorkspace
+                .ParseError | .EmptyWorkbook => .ParseError
+                .WriteError => .WriteError
+                .AlreadyExists => .AlreadyExists
+            }
+            protocol.SpreadsheetPatchResult.Failed { error: protocol.SpreadsheetPatchError { kind, message } }
+        }
+    }
+}
+
+priv fn patched(
+    request: PatchRequest, clock: workbooks.Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> Option<protocol.FileVersion> needs { drawing_fonts.FontFiles, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if request.operations.len() > MAX_OPERATIONS {
+        fail failure(.ParseError, "Spreadsheet patch batches are limited to $MAX_OPERATIONS operations.")
+    }
+    for i in 0..request.operations.len() {
+        let .Sheet(.Format { style, .. }) = request.operations[i] else { continue }
+        if format_problem(style) is .Some(why) { fail at_operation(i, failure(.ParseError, why)) }
+    }
+    if request.operations.is_empty() { return .None }
+    let path = resolve_file(request.cwd, request.path)?
+    let copy: Option<str> = .None
+    if request.save_as is .Some(name) {
+        copy = beside(path, name)
+        if copy.is_none() { fail failure(.ParseError, "saveAs is not the name of a file.") }
+    }
+    let lock = config.FileLock.acquire(path, config.file_lock_root(request.cowork_home), config.FileLockOptions {}) catch {
+        std.sys.IoError { kind, .. } => fail failure(.WriteError, "The file could not be locked: ${kind.message()}.")
+        e => fail failure(.WriteError, e.message())
+    }
+    let done = try patch_locked(request, path, copy, clock, progress, mut fonts)
+    config.FileLock.release(move lock)
+    let version = done?
+    if request.operations[0] is .Replace { path: prepared, .. } { discard(request.cowork_home, prepared) }
+    .Some(version)
+}
+
+fn at_operation(index: u64, why: Error) -> Error { failure(why.kind, "Operation ${index + 1} failed: ${why.message}") }
+
+/// The whole file as it was made elsewhere, if that is what the operations are.
+fn is_whole(operations: [Operation]) -> bool {
+    operations.len == 1 && (operations[0] is .Replace { .. } || operations[0] is .Sheet(.Restore { .. }))
+}
+
+priv fn patch_locked(
+    request: PatchRequest, path: str, copy: Option<str>, clock: workbooks.Clock, progress: office_files.Progress,
+    mut fonts: drawing_text.TextFonts,
+) -> protocol.FileVersion needs { drawing_fonts.FontFiles, std.sys.Fs } fails { Error } {
+    let source = stat_file(path) catch { f => fail failure(if f == .Missing { .NotFound } else { .WriteError }, f.message()) }
+    if !is_in_place(path) { fail changed() }
+    if request.expected is .Some(expected) {
+        if protocol.FileVersion.from_stat(source).fingerprint != expected.fingerprint { fail changed() }
+    }
+    // The changes to an older file go into a new one.
+    let found = if copy.is_some() { read_kind(path) } else { written_kind(path) }
+    let .Some(kind) = found else { fail failure(.UnsupportedFormat, no_kind_message(path, request.operations[0])) }
+    let target = copy ?? path
+    let whole: Option<Vec<u8>> = .None
+    if is_whole(request.operations) {
+        if written_kind(target) != .Some(kind) {
+            fail failure(.UnsupportedFormat, match kind {
+                .Csv => "saveAs has to end in .csv or .tsv."
+                .Xlsx => "saveAs has to end in .xlsx, or in .xlsm to keep macros."
+            })
+        }
+        whole = .Some(whole_file(request, kind) catch { e => fail at_operation(0, e) })
+    }
+    if whole is .Some(bytes) && copy is .Some(new) { return create_file(new, bytes)? }
+
+    let read = read_file(path, max_bytes(kind)) catch {
+        f => fail failure(if f is .TooLarge { .. } { .ParseError } else { .WriteError }, f.message())
+    }
+    if !read.is_steady || !is_same(read.stat, source) { fail changed() }
+    let name = file_name(path)
+    // An old workbook can have the name of a new one, and any workbook that of a text file.
+    if kind == .Csv && !is_text(read.bytes) { fail failure(.UnsupportedFormat, NOT_TEXT) }
+    if copy.is_none() && kind == .Xlsx && workbooks.is_old(read.bytes, name) { fail failure(.UnsupportedFormat, OLD_FILE) }
+    if whole is .Some(bytes) { return replace_file(path, bytes, source)? }
+
+    let made = changed_bytes(read.bytes, name, file_name(target), kind, request.operations, clock, progress, mut fonts)?
+    let limit = max_bytes(written_kind(target) ?? kind)
+    if made.len() > limit { fail failure(.WriteError, "The changed file would exceed the $limit-byte size limit, so it was not saved.") }
+    if progress.is_stopped() { fail failure(.WriteError, office_files.STOPPED) }
+    match copy { .Some(new) => create_file(new, made)?, .None => replace_file(path, made, source)? }
+}
+
+fn no_kind_message(path: str, first: Operation) -> str {
+    if sheet_older.has_old_name(path) { return OLD_FILE }
+    match first {
+        .Sheet(.Format { .. }) => "Formatting supports XLSX files."
+        .Sheet(.Merge { .. }) => "Merging supports XLSX files."
+        _ => "Editing supports CSV, TSV, XLSX, and XLSM files."
+    }
+}
+
+/// The new contents of the file.
+priv fn changed_bytes(
+    move bytes: Vec<u8>, name: str, output: str, kind: protocol.WorkbookKind, operations: [Operation], clock: workbooks.Clock,
+    progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let translator = Translator { is_text: kind == .Csv, usual_size: .None }
+    let list: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(operations.len)
+    for i in 0..operations.len { list.push(translator.engine_op(operations[i], bytes) catch { e => fail at_operation(i, e) }) }
+    let ops = sheet_edit.parse_ops(std.json.Value.List { items: list.items }) catch {
+        sheet_edit.Error { message } => fail failure(.ParseError, message)
+    }
+    let edited = workbooks.edit_file(bytes, name, output, ops, .None, clock, progress, mut fonts) catch {
+        workbooks.Error { message } => fail failure(.ParseError, message)
+    }
+    edited.bytes
+}
+
+/// The bytes of an operation that has the whole file, which must be one of its kind.
+priv fn whole_file(request: PatchRequest, kind: protocol.WorkbookKind) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match request.operations[0] {
+        .Replace { path, size } => prepared_bytes(request.cowork_home, path, size, kind)?
+        .Sheet(.Restore { content }) => restored_bytes(content, kind)?
+        _ => fail not_alone()
+    }
+}
+
+priv fn restored_bytes(content: str, kind: protocol.WorkbookKind) -> Vec<u8> fails { Error } {
+    let limit = max_bytes(kind)
+    if content.len() / 4 * 3 > limit + 3 { fail failure(.ParseError, ReadFailure.TooLarge { limit }.message()) }
+    let restored = std.enc.base64_decode_vec(std.bytes.of_str(content), .Standard) catch {
+        std.Malformed { .. } => fail failure(.ParseError, "content is not Base64.")
+    }
+    if restored.len() > limit { fail failure(.ParseError, ReadFailure.TooLarge { limit }.message()) }
+    if kind == .Xlsx {
+        let _ = workbooks.kind(restored, "book.xlsx") catch { workbooks.Error { message } => fail failure(.ParseError, message) }
+    }
+    if !is_of_kind(restored, kind) { fail failure(.ParseError, "content is not a file of this type.") }
+    if kind == .Xlsx {
+        let _ = workbooks.read(restored.clone(), "book.xlsx", workbooks.Clock {}, office_files.Progress.new()) catch {
+            workbooks.Error { message } => fail failure(.ParseError, message)
+        }
+    }
+    restored
+}
+
+/// Any text is a text file. A workbook has to be of a type that is written, and not of an older one.
+priv fn is_of_kind(bytes: [u8], kind: protocol.WorkbookKind) -> bool {
+    match kind {
+        .Csv => is_text(bytes)
+        .Xlsx => (try workbooks.kind(bytes, "a.xlsx")) is .Ok(.Xlsx)
+    }
+}
+
+priv fn prepared_bytes(
+    cowork_home: str, path: str, size: u64, kind: protocol.WorkbookKind,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let .Some(own) = staged_file(cowork_home, path) else {
+        fail failure(.ParseError, "path is not a file that was prepared for this.")
+    }
+    let read = read_file(own, max_bytes(kind)) catch { f => fail failure(.ParseError, f.message()) }
+    if read.bytes.len() != size || !read.is_steady { fail failure(.ParseError, "The prepared file is not complete.") }
+    if !is_of_kind(read.bytes, kind) { fail failure(.ParseError, "The prepared file is not of this type.") }
+    read.bytes
+}

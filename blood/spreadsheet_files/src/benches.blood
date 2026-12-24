@@ -1,0 +1,77 @@
+/// How quick files with 100,000 rows and 10 columns are shown and changed. `blood bench -k spreadsheet_files`. The test `speed`
+/// in crates/cowork-office/src/blood_interop/spreadsheet_files.rs does the same in Rust, but with files on the disk, where
+/// saving takes some milliseconds longer.
+namespace spreadsheet_files
+
+const BENCH_SPACE: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+fn bench_number(row: u64, col: u64) -> u64 { (row * 7_919 + col * 31) % 10_007 }
+
+fn bench_csv(rows: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for row in 1..=rows {
+        for col in 0..8 { out.push_str("${bench_number(row, col)}.5,") }
+        out.push_str("Text ${row % 100},Text ${row % 100}\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn bench_xlsx(rows: u64) -> Vec<u8> fails { office_files.Error } {
+    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let sheet = std.bytes.Bytes.new()
+    sheet.push_str("<worksheet xmlns=\"$BENCH_SPACE\"><sheetData>")
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H"]
+    for row in 1..=rows {
+        sheet.push_str("<row r=\"$row\">")
+        for col in 0..8 { sheet.push_str("<c r=\"${names[col]}$row\"><v>${bench_number(row, col)}.5</v></c>") }
+        for name in ["I", "J"] { sheet.push_str("<c r=\"$name$row\" t=\"s\"><v>${row % 100}</v></c>") }
+        sheet.push_str("</row>")
+    }
+    sheet.push_str("</sheetData></worksheet>")
+    let strings = "<sst xmlns=\"$BENCH_SPACE\">"
+    for i in 0..100 { strings.push("<si><t>Text $i</t></si>") }
+    strings.push("</sst>")
+    let w = office_files.ArchiveWriter.new()
+    w.add("xl/worksheets/sheet1.xml", std.bytes.Bytes.into_vec(move sheet), true)
+    w.add("xl/sharedStrings.xml", std.bytes.of_str(strings), true)
+    w.add("xl/workbook.xml", std.bytes.of_str("<workbook xmlns=\"$BENCH_SPACE\" xmlns:r=\"$office\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"), true)
+    w.add("xl/_rels/workbook.xml.rels", std.bytes.of_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$office/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"), true)
+    office_files.ArchiveWriter.finish(move w, [])?
+}
+
+@derive(Copy, Eq)
+enum BenchStep { Show, Save }
+
+/// Does a step with a file in memory, again and again.
+fn bench_file(mut b: std.perf.Bencher, name: str, step: BenchStep) -> u64 {
+    let done: u64 = 0
+    provide { std.sys.MemFs, std.sys.Clock.Test, drawing_fonts.FontFiles.Nothing } {
+        try {
+            let root = "/bench"
+            let cwd = "/bench/ws"
+            std.sys.Fs.make_dir_all(cwd)?
+            std.sys.Fs.write(config.join(cwd, name), if name == "a.csv" { bench_csv(100_000) } else { bench_xlsx(100_000)? })?
+            let set = protocol.SpreadsheetOperation.Cell { sheet_name: .None, address: "B5", raw_input: "7" }
+            let request = PatchRequest { cwd: cwd.clone(), cowork_home: config.join(root, "home"), path: name.clone(), operations: [.Sheet(set)] }
+            let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+            while b.step() {
+                match step {
+                    .Show => done += wire.encode(read_snapshot(cwd, name, .None, office_files.Progress.new())).len()
+                    .Save => {
+                        let result = patch(request, workbooks.Clock {}, office_files.Progress.new(), mut fonts)
+                        if result is .Ok { .. } { done += 1 }
+                    }
+                }
+            }
+        } catch { std.sys.IoError { .. } | office_files.Error { .. } => return 0 }
+    }
+    done
+}
+
+pub fn bench_show_workbook(mut b: std.perf.Bencher) -> u64 { bench_file(mut b, "a.xlsx", .Show) }
+
+pub fn bench_show_text(mut b: std.perf.Bencher) -> u64 { bench_file(mut b, "a.csv", .Show) }
+
+pub fn bench_save_workbook(mut b: std.perf.Bencher) -> u64 { bench_file(mut b, "a.xlsx", .Save) }
+
+pub fn bench_save_text(mut b: std.perf.Bencher) -> u64 { bench_file(mut b, "a.csv", .Save) }

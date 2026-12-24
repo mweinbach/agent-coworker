@@ -1,0 +1,304 @@
+/// Disks that fail, other programs that write meanwhile, and files that are made to do harm.
+namespace spreadsheet_files
+
+const CHANGED: str = "write_error: Spreadsheet file changed on disk; reload before saving."
+const SET_B1: str = r#"[{"type":"cell","address":"B1","rawInput":"new"}]"#
+
+fn is_temporary(path: str) -> bool { path.ends_with(".tmp") }
+
+/// A disk where a file has only one name.
+priv layer NoSecondNames: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "link") }
+    ..
+}
+
+/// The same, and someone else takes the name while it is reserved.
+priv layer StolenName: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.write(to.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }, b"theirs".to_vec())?
+        fail std.sys.io(.Denied, "link")
+    }
+    ..
+}
+
+/// A disk where files have one name, and where nothing can be renamed.
+priv layer NoNewNames: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "link") }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, from) }
+    ..
+}
+
+/// A disk that has no space for a second file.
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..bytes.len / 2])?
+        fail std.sys.io_of(std.os.ENOSPC, "file")
+    }
+    ..
+}
+
+/// A disk that says too late that it could not keep a file.
+priv layer NoFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "file") }
+    ..
+}
+
+/// Another program saves `data.csv` as soon as there is a temporary file.
+priv layer OtherWriter: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let own = path.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
+        if is_temporary(own) { std.sys.Fs.write(config.join(folder_of(own), "data.csv"), b"theirs,b\n".to_vec())? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// The folder of the file is replaced by a link to another one as soon as there is a temporary file.
+priv layer SwappedFolder: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let own = path.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        if is_temporary(own) {
+            let folder = folder_of(own)
+            let done = try {
+                std.sys.Fs.rename(folder, "$folder-old")?
+                std.sys.Fs.symlink("$folder-outside", folder)?
+            }
+            if done is .Err(e) {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+        fd
+    }
+    ..
+}
+
+/// A file that gets shorter while it is read.
+priv layer ShrinkingFile: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_at(fd, at, std.num.min(len, 2), mut into)?
+    }
+    ..
+}
+
+/// A home folder that can't be written to.
+priv layer NoLocks: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.contains("/home/") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let own = path.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
+        if own.contains("/home/") { fail std.sys.io(.Denied, own) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "a new file needs no hard links, and never takes a name that is taken" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-one-name")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        d.put("data.csv", b"a,b\n")?
+        provide { NoSecondNames } {
+            assert d.try_copy("data.csv", SET_B1, "new.csv")? == "ok"
+            assert d.try_copy("data.csv", SET_B1, "new.csv")? == "already_exists: There is already a file named new.csv."
+        }
+        assert d.bytes("new.csv")? == b"a,new\n".to_vec()
+        provide { StolenName } {
+            assert d.try_copy("data.csv", SET_B1, "other.csv")? == "already_exists: There is already a file named other.csv."
+        }
+        assert d.bytes("other.csv")? == b"theirs".to_vec()
+        provide { NoNewNames } {
+            assert d.try_copy("data.csv", SET_B1, "third.csv")?.starts_with("write_error: The file could not be saved: ")
+        }
+        assert d.names()? == ["data.csv", "new.csv", "other.csv"]
+        assert d.bytes("data.csv")? == b"a,b\n".to_vec()
+    }
+}
+
+test "a save that fails leaves the file as it was, and nothing else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-fails")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        d.put("data.csv", b"a,b\n")?
+        let said: Vec<str> = []
+        provide { FullDisk } {
+            said.push(d.try_save("data.csv", SET_B1)?)
+            said.push(d.try_copy("data.csv", SET_B1, "new.csv")?)
+        }
+        provide { NoFlush } {
+            said.push(d.try_save("data.csv", SET_B1)?)
+            said.push(d.try_copy("data.csv", SET_B1, "new.csv")?)
+        }
+        provide { NoNewNames } { said.push(d.try_save("data.csv", SET_B1)?) }
+        for text in said { assert text.starts_with("write_error: The file could not be ") }
+        assert said.len() == 5
+        assert d.names()? == ["data.csv"]
+        assert d.bytes("data.csv")? == b"a,b\n".to_vec()
+        // Without a lock nothing is written.
+        provide { NoLocks } { assert d.try_save("data.csv", SET_B1)?.starts_with("write_error: The file could not be locked: ") }
+        assert d.bytes("data.csv")? == b"a,b\n".to_vec()
+    }
+}
+
+test "what someone else saves meanwhile stays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-meanwhile")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        d.put("data.csv", b"a,b\n")?
+        provide { ShrinkingFile } { assert d.try_save("data.csv", SET_B1)? == CHANGED }
+        assert d.bytes("data.csv")? == b"a,b\n".to_vec()
+        provide { OtherWriter } { assert d.try_save("data.csv", SET_B1)? == CHANGED }
+        assert d.names()? == ["data.csv"]
+        assert d.bytes("data.csv")? == b"theirs,b\n".to_vec()
+    }
+}
+
+test "a folder that turns into a link leads nowhere" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-swapped")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        for name in ["in", "in-outside"] {
+            std.sys.Fs.make_dir_all(d.at(name))?
+            d.put("$name/data.csv", b"a,b\n")?
+        }
+        provide { SwappedFolder } { assert d.try_save("in/data.csv", SET_B1)? == CHANGED }
+        for name in ["in-old", "in-outside"] { assert d.bytes("$name/data.csv")? == b"a,b\n".to_vec() }
+        assert std.sys.Fs.list(d.at("in-outside"))?.len() == 1
+    }
+}
+
+test "long names can be saved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-long")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        // 249 bytes in all, and characters of three bytes that must not be cut.
+        let name = "a"
+        for _ in 0..81 { name.push("漢") }
+        name.push(".csv")
+        d.put(name, b"a,b\n")?
+        assert d.try_save(name, SET_B1)? == "ok"
+        let long = ""
+        for _ in 0..251 { long.push("b") }
+        assert d.try_copy(name, SET_B1, "$long.csv")? == "ok"
+        assert d.bytes("$long.csv")? == b"a,new\n".to_vec()
+        assert d.names()?.len() == 2
+        assert d.try_copy(name, SET_B1, "b$long.csv")? != "ok"
+        assert d.names()?.len() == 2
+    }
+}
+
+test "operations are read as they are sent, and checked when they are not" {
+    let read = kinds_in(r#"[{"type":"replace","path":"/a.part","size":3},{"type":"cell","address":"A1","rawInput":"x"}]"#)
+    assert read == "replace /a.part 3, other"
+    assert kinds_in(r#"[{"type":"replace","path":"/a.part"}]"#) != "" && !kinds_in(r#"[{"type":"replace","path":"/a.part"}]"#).contains("replace /")
+    for bad in [r#"[{"type":"replace","path":"/a","size":-1}]"#, r#"[{"type":"replace","path":"/a","size":1,"more":1}]"#, r#"[{"type":"no"}]"#, "[1]", "[{}]"] {
+        assert kinds_in(bad).starts_with("invalid: ")
+    }
+    // The app makes operations itself, and those did not go through the rules of the protocol.
+    let style = protocol.CellFormat {
+        bold: .None, italic: .None, font_size: .Some(.Some(0.0)), horizontal_align: .None, fill_color: .None, text_color: .None,
+        number_format: .None,
+    }
+    assert format_problem(style) == .Some("fontSize must be a positive number")
+    style.font_size = .Some(.Some(std.f64.NAN))
+    assert format_problem(style) == .Some("fontSize must be a positive number")
+    style.font_size = .Some(.None)
+    assert format_problem(style) == .None
+    style.font_size = .None
+    assert format_problem(style) == .Some("style must include at least one change")
+}
+
+fn kinds_in(json: str) -> str {
+    let ops = ops_of(json) catch {
+        wire.Invalid { expected } => return "invalid: $expected"
+        std.json.Bad { .. } => return "no JSON"
+    }
+    let out: Vec<str> = []
+    for op in ops { out.push(match op { .Replace { path, size } => "replace $path $size", _ => "other" }) }
+    std.text.join(out, ", ")
+}
+
+test "a batch has a limit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        d.put("data.csv", b"a,b\n")?
+        let one = r#"{"type":"cell","address":"A1","rawInput":"x"}"#
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for _ in 0..MAX_OPERATIONS { out.push_str("$one,") }
+        out.push_str("$one]")
+        assert d.try_save("data.csv", out.to_str()?)? == "parse_error: Spreadsheet patch batches are limited to 50000 operations."
+        assert d.bytes("data.csv")? == b"a,b\n".to_vec()
+    }
+}
+
+test "one long text in many cells does not fill the memory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-text")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        let text = std.text.from_utf8(Vec.filled<u8>(4_000_000, 'x'))?
+        let cells = std.bytes.Bytes.new()
+        for row in 1..=2_000 { cells.push_str("<row r=\"$row\"><c t=\"s\"><v>0</v></c></row>") }
+        let strings = "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>$text</t></si></sst>"
+        d.put("a.xlsx", book_with("<sheetData>${cells.to_str()?}</sheetData>", [("xl/sharedStrings.xml", strings)])?)?
+        assert d.refusal("a.xlsx") == "parse_error: The workbook has more text than the grid can show."
+    }
+}
+
+test "damaged files are shown or refused, and never written" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-damaged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        for (name, path, step) in [
+            ("a.xlsx", "interop/sheet_edit/books/budget.xlsx", 211u64), ("a.xls", "workbook.xls", 1_511u64), ("a.ods", "workbook.ods", 701u64),
+        ] {
+            let whole = office_fixtures.bytes(path)?
+            let at: u64 = 0
+            while at < whole.len() {
+                let cut: Vec<u8> = whole.slice(0, at)
+                let changed = whole.clone()
+                changed[at] = changed[at] ^ 0x5a
+                for bytes in [cut, changed] {
+                    d.put(name, bytes)?
+                    let _ = d.refusal(name)
+                    let said = d.try_save(name, r#"[{"type":"edit","operation":{"op":"add_sheet","name":"New"}}]"#)?
+                    if said != "ok" { assert d.bytes(name)? == bytes }
+                    if name != "a.xlsx" { assert said != "ok" }
+                }
+                at += step
+            }
+        }
+        assert d.names()? == ["a.ods", "a.xls", "a.xlsx"]
+    }
+}
+
+test "text of other programs is shown as it was meant, and stays that way" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-encodings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        // `café` as Windows writes it, and `é,b` as Excel saves Unicode text.
+        d.put("windows.csv", b"caf\xe9,b\n")?
+        d.put("wide.csv", b"\xff\xfe\xe9\x00,\x00b\x00\n\x00")?
+        assert value_in(d.shown("windows.csv")?, "A1") == "café"
+        assert value_in(d.shown("wide.csv")?, "A1") == "é"
+        for name in ["windows.csv", "wide.csv"] {
+            assert d.try_save(name, SET_B1)? == "ok"
+            assert value_in(d.shown(name)?, "B1") == "new"
+        }
+        assert value_in(d.shown("windows.csv")?, "A1") == "café" && value_in(d.shown("wide.csv")?, "A1") == "é"
+    }
+}

@@ -1,0 +1,139 @@
+/// What a save does, as the grid says it, and as the engine of `sheet_edit` takes it.
+namespace spreadsheet_files
+
+/// One step of [[patch]].
+pub enum Operation {
+    Sheet(protocol.SpreadsheetOperation)
+    /// Puts a whole changed file in place that is too large to send. The app wrote it with [[stage]]. Such an operation stands
+    /// alone.
+    Replace { path: str, size: u64 }
+}
+
+/// Reads `{"type":"replace","path":"..","size":1}`, or an operation of the protocol, which doesn't have that one.
+pub fn Operation.from_json(v: std.json.Value) -> Operation fails { wire.Invalid } {
+    if v.get_view("type") is .Some(own) { if own.as_str() is .Some(word) { if word == "replace" {
+        wire.check_keys(v, false, ["type", "path", "size"])?
+        return Operation.Replace {
+            path: wire.required<str>(v, "path", wire.Rules.none())?, size: wire.required<u64>(v, "size", wire.Rules.none())?
+        }
+    } } }
+    Operation.Sheet(wire.decode<protocol.SpreadsheetOperation>(v)?)
+}
+
+/// What is wrong with a format before anything is read.
+fn format_problem(style: protocol.CellFormat) -> Option<str> {
+    let has_change = style.bold.is_some() || style.italic.is_some() || style.font_size.is_some() || style.horizontal_align.is_some()
+        || style.fill_color.is_some() || style.text_color.is_some() || style.number_format.is_some()
+    if !has_change { return .Some("style must include at least one change") }
+    if style.font_size is .Some(.Some(size)) { if !std.f64.is_finite(size) || size <= 0.0 { return .Some("fontSize must be a positive number") } }
+    .None
+}
+
+/// Turns operations into those of the engine.
+@derive(Copy)
+struct Translator {
+    is_text: bool
+    /// The size of the font of new cells, once it is known.
+    usual_size: Option<f64>
+}
+
+/// A JSON object that is being put together.
+struct Args { own: std.json.ObjectBuilder }
+
+fn Args.of(op: str) -> Args {
+    let args = Args { own: std.json.object() }
+    args.text("op", op)
+    args
+}
+
+fn Args.text(mut a: Args, key: str, value: str) { a.own.push(key, std.json.Value.Str { value: value.clone() }) }
+
+/// `none` is the word for taking the setting away.
+fn Args.setting(mut a: Args, key: str, value: Option<Option<str>>, none: str) {
+    if value is .Some(own) { a.text(key, own ?? none) }
+}
+
+fn Args.flag(mut a: Args, key: str, value: Option<Option<bool>>) {
+    if value is .Some(own) { a.own.push(key, std.json.Value.Bool { value: own ?? false }) }
+}
+
+fn Args.finish(move a: Args, sheet: Option<str>) -> std.json.Value {
+    if sheet is .Some(name) { a.text("sheet", name) }
+    let Args { own } = move a
+    own.finish()
+}
+
+fn only_workbooks(what: str) -> Error { failure(.UnsupportedFormat, "$what XLSX files.") }
+
+/// The operation as the engine writes it. Text files keep what was typed as it is.
+fn Translator.engine_op(mut t: Translator, op: Operation, bytes: [u8]) -> std.json.Value fails { Error } {
+    let .Sheet(own) = op else { fail not_alone() }
+    match own {
+        .Restore { .. } => fail not_alone()
+        .Edit { operation } => {
+            let args = Args.of(operation.op)
+            for (key, value) in operation.args.entries() { args.own.push(key, value) }
+            args.finish(.None)
+        }
+        .Cell { sheet_name, address, raw_input } => {
+            if office_previews.parse_plain_cell(address).is_none() { fail failure(.ParseError, "Invalid cell address: $address") }
+            let args = Args.of("set")
+            args.text("range", address)
+            args.text("value", if t.is_text && !raw_input.is_empty() { "'$raw_input" } else { raw_input })
+            args.own.push("as_typed", std.json.Value.Bool { value: true })
+            args.finish(t.sheet(sheet_name))
+        }
+        .Format { sheet_name, range, style } => {
+            if t.is_text { fail only_workbooks("Formatting supports") }
+            let args = Args.of("format")
+            args.text("range", range)
+            args.flag("bold", style.bold)
+            args.flag("italic", style.italic)
+            args.setting("align", style.horizontal_align, "general")
+            args.setting("fill", style.fill_color, "none")
+            args.setting("color", style.text_color, "none")
+            args.setting("number_format", style.number_format, "General")
+            if style.font_size is .Some(size) {
+                args.own.push("size", std.json.Value.from_f64(match size { .Some(wanted) => wanted, .None => t.usual_font_size(bytes)? }))
+            }
+            args.finish(t.sheet(sheet_name))
+        }
+        .Merge { sheet_name, range, merged } => {
+            if t.is_text { fail only_workbooks("Merging supports") }
+            let args = Args.of(if merged { "merge" } else { "unmerge" })
+            args.text("range", range)
+            args.finish(t.sheet(sheet_name))
+        }
+        .ColumnWidth { sheet_name, col, width_px } => {
+            if t.is_text { fail only_workbooks("Column widths support") }
+            if col >= office_previews.MAX_COLUMNS { fail failure(.ParseError, "Invalid column index: $col") }
+            let args = Args.of("columns")
+            args.text("columns", office_previews.column_name(col))
+            match width_px {
+                .None => args.text("width", "default")
+                .Some(pixels) => {
+                    if !(pixels > 0.0 && pixels <= office_previews.MAX_COLUMN_PIXELS) {
+                        fail failure(.ParseError, "widthPx must be a positive number no greater than ${office_previews.MAX_COLUMN_PIXELS.to_u64()}")
+                    }
+                    args.own.push("width", std.json.Value.from_f64(office_previews.width_from_pixels(pixels)))
+                }
+            }
+            args.finish(t.sheet(sheet_name))
+        }
+    }
+}
+
+fn not_alone() -> Error { failure(.ParseError, "Restoring a file cannot be combined with other operations.") }
+
+/// A text file has only one sheet.
+fn Translator.sheet(t: Translator, name: Option<str>) -> Option<str> { if t.is_text { .None } else { name.clone() } }
+
+fn Translator.usual_font_size(mut t: Translator, bytes: [u8]) -> f64 fails { Error } {
+    if t.usual_size is .Some(size) { return size }
+    let book = workbooks.read(bytes.to_vec(), "book.xlsx", workbooks.Clock {}, office_files.Progress.new()) catch {
+        workbooks.Error { message } => fail failure(.ParseError, message)
+    }
+    let size: f64 = book.styles[0].font.size
+    t.usual_size = .Some(size)
+    size
+}

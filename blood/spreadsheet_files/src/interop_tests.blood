@@ -1,0 +1,267 @@
+/// Rust read and saved the same files, see `crates/cowork-office/src/blood_interop/spreadsheet_files.rs`.
+namespace spreadsheet_files
+
+const RESULTS: str = "interop/spreadsheet_files"
+
+/// Longer texts are kept as a hash.
+const KEPT: u64 = 3_000
+
+fn hash_of(text: [u8]) -> str {
+    let out: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in text { out = mix(out, byte) }
+    std.text.fmt_hex_u64(out, 16)
+}
+
+@overflow(wrap)
+fn mix(hash: u64, byte: u8) -> u64 { (hash ^ byte.to_u64()) * 0x0000_0100_0000_01b3 }
+
+fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(own) = v.get_view(key) else { return .None }
+    own.as_str()
+}
+
+fn count_at(v: std.json.Value, at: u64) -> u64 {
+    let .Some(own) = v.at_view(at) else { return 0 }
+    own.as_u64() ?? 0
+}
+
+fn item(v: std.json.Value, at: u64) -> str {
+    let .Some(own) = v.at_view(at) else { return "" }
+    own.as_str() ?? ""
+}
+
+fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound => .Null } }
+
+/// The rows of a sheet of this size with a number in each cell.
+fn numbers(size: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<sheetData>")
+    for row in 1..=count_at(size, 0) {
+        out.push_str("<row r=\"$row\">")
+        for col in 0..count_at(size, 1) { out.push_str("<c><v>${row * 1000 + col}</v></c>") }
+        out.push_str("</row>")
+    }
+    out.push_str("</sheetData>")
+    out.to_str() ?? ""
+}
+
+/// A workbook of sheets, each a name, attributes and a content.
+fn book_of(sheets: [(str, str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let w = office_files.ArchiveWriter.new()
+    let list = ""
+    let links = ""
+    for i in 0..sheets.len {
+        let id = i + 1
+        list.push("<sheet name=\"${sheets[i].0}\" sheetId=\"$id\"${sheets[i].1} r:id=\"rId$id\"/>")
+        links.push("<Relationship Id=\"rId$id\" Type=\"$office/worksheet\" Target=\"worksheets/sheet$id.xml\"/>")
+        w.add("xl/worksheets/sheet$id.xml", std.bytes.of_str("<worksheet xmlns=\"$main\">${sheets[i].2}</worksheet>"), true)
+    }
+    w.add("xl/workbook.xml", std.bytes.of_str("<workbook xmlns=\"$main\" xmlns:r=\"$office\"><sheets>$list</sheets></workbook>"), true)
+    let package = "http://schemas.openxmlformats.org/package/2006/relationships"
+    w.add("xl/_rels/workbook.xml.rels", std.bytes.of_str("<Relationships xmlns=\"$package\">$links</Relationships>"), true)
+    office_files.ArchiveWriter.finish(move w, [])?
+}
+
+/// The file that a case describes, as `make` in the Rust file does it.
+fn made(file: std.json.Value) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    if text_at(file, "text") is .Some(own) { return std.bytes.of_str(own) }
+    if text_at(file, "fixture") is .Some(own) { return office_fixtures.bytes(own)? }
+    let sheets: Vec<(str, str, str)> = []
+    let own = part(file, "sheets")
+    for i in 0..own.len() {
+        let .Some(sheet) = own.at_view(i) else { continue }
+        let content = part(sheet.to_owned(), "none")
+        if sheet.at_view(2) is .Some(what) { content = what.to_owned() }
+        sheets.push((item(sheet, 0), item(sheet, 1), if content.is_str() { content.as_str() ?? "" } else { numbers(content) }))
+    }
+    let parts = part(file, "parts")
+    if parts.is_array() {
+        let w = office_files.ArchiveWriter.new()
+        for i in 0..parts.len() {
+            if parts.at_view(i) is .Some(own) { w.add(item(own, 0), std.bytes.of_str(item(own, 1)), true) }
+        }
+        return office_files.ArchiveWriter.finish(move w, [])?
+    }
+    let grid = part(file, "grid")
+    for i in 0..grid.len() {
+        if grid.at_view(i) is .Some(size) { sheets.push(("Grid ${i + 1}", "", numbers(size))) }
+    }
+    if own.is_array() || grid.is_array() { return book_of(sheets.view_of())? }
+    let size = part(file, "rows")
+    let out = std.bytes.Bytes.new()
+    for row in 0..count_at(size, 0) {
+        for col in 0..count_at(size, 1) { out.push_str("${if col > 0 { "," } else { "" }}$row.$col") }
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn kept(text: str) -> str { if text.len() > KEPT { hash_of(std.bytes.of_str(text)) } else { text.clone() } }
+
+fn whole_number(text: str) -> Option<str> {
+    let number = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    let is_whole = std.f64.trunc(number) == number && std.f64.abs(number) < 9.0e18
+    if is_whole { .Some("${number.to_i64()}") } else { .None }
+}
+
+/// Rust sends whole numbers of cells without `.0` or an exponent, which means the same.
+fn with_whole_numbers(json: str) -> str {
+    let parts = json.split("\"rawValue\":")
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str("\"rawValue\":") }
+        let own = parts[i]
+        let end: u64 = 0
+        while i > 0 && end < own.len() && own.byte(end) != ',' && own.byte(end) != '}' && own.byte(end) != '"' { end += 1 }
+        let number = own[0..end]
+        out.push_str(whole_number(number) ?? number)
+        out.push_str(own[end..own.len()])
+    }
+    out.to_str() ?? ""
+}
+
+/// The snapshot as it is sent, without what differs between computers.
+fn sent(cwd: str, path: str, sheet: Option<str>) -> str needs { std.sys.Fs } {
+    let result = read_snapshot(cwd, path, sheet, office_files.Progress.new())
+    let own = match result {
+        .Ok { workbook } => {
+            let book = workbook.clone()
+            book.path = "path"
+            book.file_version = protocol.FileVersion { modified_at_ms: 1.5, change_time_ms: 2.0, size: 3, fingerprint: "4" }
+            wire.encode(protocol.SpreadsheetWorkbookResult.Ok { workbook: book })
+        }
+        .Failed { .. } => wire.encode(result)
+    }
+    with_whole_numbers(own)
+}
+
+test "snapshots are those of Rust, byte for byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-snapshots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let desk = desk_in(tmp.path())?
+        let cases = office_fixtures.json("$RESULTS/snapshots.json")?
+        let wrong: Vec<str> = []
+        for i in 0..cases.len() {
+            let .Some(case) = cases.at_view(i) else { continue }
+            let folder = config.join(desk.ws, "$i")
+            std.sys.Fs.make_dir_all(folder)?
+            let name = text_at(case, "name") ?? ""
+            let file = part(case, "file")
+            std.sys.Fs.write(config.join(folder, name), made(file)?)?
+            let version = match read_version(folder, name) {
+                .Ok { .. } => "ok"
+                .Failed { error, .. } => "${wire.encode(error.kind).replace("\"", "")}: ${error.message}"
+            }
+            let text = sent(folder, name, text_at(case, "sheet"))
+            let wanted = text_at(case, "result") ?? ""
+            let own = kept(text)
+            let what = file.encode()
+            if (own != wanted && !is_known(what, text)) || version != (text_at(case, "version") ?? "") {
+                wrong.push("$i $name ${what[0..what.floor_char_boundary(std.num.min(what.len(), 200))]}\n$version\n${office_fixtures.difference(own, wanted)}")
+            }
+        }
+        for text in wrong { std.sys.Stdio.eprintln(text) }
+        assert wrong.is_empty()
+    }
+}
+
+/// Why the snapshot of a case is another one in Blood on purpose, by the start of its own result.
+fn is_known(what: str, own: str) -> bool {
+    let known = [
+        // Rust leaves out a last row that is only an empty field in quotes.
+        (r#"{"text":"\"\""}"#, r#""rowCount":1,"colCount":1"#)
+        // Blood says what the file is.
+        (r#"{"fixture":"deck.ppt"}"#, "The file is a PowerPoint presentation, not a spreadsheet.")
+        (r#"{"fixture":"macros.doc"}"#, "The file is a Word document, not a spreadsheet.")
+        // Rust shows an empty sheet for a damaged one, which a save would then be based on.
+        (r#"<c r=\"A1\""]]}"#, "Worksheet XML parse error: The XML is damaged at byte")
+        // The words of another library.
+        (r#"{"text":"PK\u0003\u0004nothing"}"#, "Invalid Office ZIP package: it has no directory.")
+    ]
+    for i in 0..known.len() { if what.ends_with(known[i].0) && own.contains(known[i].1) { return true } }
+    false
+}
+
+/// What a file has now: the text of a text file, and of a workbook what the grid shows.
+fn content_of(desk: Desk, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if name.ends_with("sv") || name.ends_with("SV") { return kept(std.sys.Fs.read_text(desk.at(name))?) }
+    kept(sent(desk.ws, name, .None))
+}
+
+/// The operations of a step, on the sheet of the case, and with the path and size of the staged file.
+fn step_ops(step: std.json.Value, sheet: Option<str>, home: str) -> str needs { std.sys.Clock, std.sys.Fs } fails {
+    std.sys.IoError, office_files.Error
+} {
+    let ops = part(step, "operations")
+    let out: Vec<str> = []
+    for i in 0..ops.len() {
+        let .Some(op) = ops.at_view(i) else { continue }
+        let text = op.encode()
+        let kind = text_at(op, "type") ?? ""
+        let is_whole = kind == "edit" || kind == "restore" || kind == "replace"
+        if sheet is .Some(name) {
+            if !is_whole && op.get_view("sheetName").is_none() {
+                text = "${text[0..text.len() - 1]},\"sheetName\":${std.json.encode<str>(name)}}"
+            }
+        }
+        if part(step, "staged").is_object() {
+            let bytes = made(part(step, "staged"))?
+            let path = stage(home, bytes.view_of())?
+            let size = part(op.to_owned(), "size").as_u64() ?? bytes.len()
+            text = "{\"type\":\"replace\",\"path\":${std.json.encode<str>(path)},\"size\":$size}"
+        }
+        out.push(text)
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+test "saves do what Rust does, with the same refusals" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-saves")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cases = office_fixtures.json("$RESULTS/patches.json")?
+        let wrong: Vec<str> = []
+        for i in 0..cases.len() {
+            let .Some(case) = cases.at_view(i) else { continue }
+            let desk = desk_in(config.join(tmp.path(), "$i"))?
+            let files = part(case, "files")
+            if files is .Object { keys, values } {
+                for f in 0..keys.len() { desk.put(keys[f], made(values[f])?)? }
+            }
+            let steps = part(case, "steps")
+            for n in 0..steps.len() {
+                let .Some(step) = steps.at_view(n) else { continue }
+                let name = text_at(step, "path") ?? ""
+                let expected: Option<protocol.FileVersion> = .None
+                if text_at(step, "expected") is .Some(what) {
+                    let version = desk.version(name)?
+                    if what == "stale" { version.fingerprint = "stale" }
+                    expected = .Some(version)
+                }
+                let save_as = text_at(step, "saveAs")
+                let ops = step_ops(step, text_at(case, "sheet"), desk.home)?
+                let result = desk.save(name, ops, Wish { save_as: save_as.clone(), expected }) catch {
+                    wire.Invalid { expected } => {
+                        // The rules of the protocol refuse a size of zero or less before anything else can.
+                        if expected != "a number above 0" { wrong.push("$i.$n $name: not an operation, $expected") }
+                        continue
+                    }
+                    e => fail e
+                }
+                let is_saved = version_in(result) != "none"
+                let has = if is_saved { content_of(desk, save_as ?? name)? } else { "" }
+                let wanted = text_at(step, "result") ?? ""
+                // The words of another library, for a text that starts like a package.
+                let has_own_words = wanted.ends_with("Could not find EOCD") && said(result) == "parse_error: Invalid Office ZIP package: it has no directory."
+                let told = if has_own_words { "" } else { office_fixtures.difference(said(result), wanted) }
+                let differs = office_fixtures.difference(has, text_at(step, "content") ?? "")
+                if !told.is_empty() || !differs.is_empty() { wrong.push("$i.$n $name\n$told\n$differs") }
+            }
+        }
+        for text in wrong { std.sys.Stdio.eprintln(text) }
+        assert wrong.is_empty()
+    }
+}

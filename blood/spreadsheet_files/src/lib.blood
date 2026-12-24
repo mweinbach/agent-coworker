@@ -1,5 +1,54 @@
 /// `spreadsheet_files`: the files behind the spreadsheet grid of the app, with their versions and checks.
 ///
+/// [[read_snapshot]] shows a workbook, [[read_version]] says whether it changed, and [[patch]] changes it. A file that is too
+/// large for a message is put down with [[stage]] first.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A changed file is on the disk before it takes the place of the old one. Rust only hands it to the system, and a power cut
+///   can leave an empty file. The folder is flushed as well.
+/// - A workbook with the name of a text file is refused. Rust writes the text of its first sheet over it.
+/// - Undoing a change, or putting a prepared file in place, never replaces a workbook of an older format either.
+/// - A changed file that is too large to be opened again is not saved.
+/// - `saveAs` also works on disks without hard links, such as FAT ones.
+/// - A file that changes while it is read is read again, or gets a version that no save will accept.
+/// - Text files are read by the rules that a save uses: a quote counts only where a field starts, a .tsv has tabs, and text
+///   that isn't UTF-8 is read as Windows writes it.
+/// - A last row that is only an empty field in quotes is a row, and a damaged sheet is refused instead of shown as empty.
+/// - A letter or slides with the name of a workbook are called what they are.
+/// - The text of a snapshot has a limit, [[MAX_SNAPSHOT_TEXT_BYTES]]. In Rust one long text in many cells fills the memory.
+/// - Sheets with the same name each have their own part of the cells.
+/// - The path of a prepared file is checked by its words first, before the file system sees it.
+/// - Messages about files are in plain words, without the numbers of system errors, and paths on Windows have no `\\?\`.
+/// - Whether a file is read-only is found out by opening it, without a change. Linux tells watchers that such a file was closed
+///   after writing.
 namespace spreadsheet_files
+
+pub const MAX_SNAPSHOT_CELLS: u64 = 50_000
+pub const MAX_SNAPSHOT_ROWS: u64 = 2_000
+pub const MAX_SNAPSHOT_COLUMNS: u64 = 200
+/// For all cells of a snapshot together. A cell has its text twice.
+pub const MAX_SNAPSHOT_TEXT_BYTES: u64 = 268_435_456
+pub const MAX_OPERATIONS: u64 = 50_000
+/// The largest text file.
+pub const MAX_CSV_BYTES: u64 = 104_857_600
+
+pub const OUTSIDE_WORKSPACE: str = "Path is outside the workspace root."
+pub const FILE_CHANGED: str = "Spreadsheet file changed on disk; reload before saving."
+pub const FILE_READ_ONLY: str = "This file is read-only, so it was not changed."
+pub const OLD_FILE: str = "This file has an older format and stays as it is. Save the changes as a new .xlsx file."
+const NOT_FOUND: str = "Spreadsheet file was not found."
+const NOT_TEXT: str = "This file is a workbook with the name of a text file. Give it a name that ends in .xlsx to open it."
+
+/// What went wrong, as the app tells the cases apart.
+@derive(Copy, Eq, Show)
+pub enum Kind { UnsupportedFormat, NotFound, OutsideWorkspace, ParseError, EmptyWorkbook, WriteError, AlreadyExists }
+
+/// Why a file can't be read or saved.
+@derive(Eq, Show)
+pub struct Error { pub kind: Kind, pub message: str }
+
+fn failure(kind: Kind, message: str) -> Error { Error { kind, message: message.clone() } }
+
+fn max_bytes(kind: protocol.WorkbookKind) -> u64 {
+    match kind { .Csv => MAX_CSV_BYTES, .Xlsx => office_files.MAX_PACKAGE }
+}

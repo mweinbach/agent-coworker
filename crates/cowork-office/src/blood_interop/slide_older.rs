@@ -766,7 +766,10 @@ impl Chance {
         for _ in 0..12 {
             let whole = self.below(4);
             head.extend(if (0xf12e..=0xf130).contains(&kind) {
-                self.fraction().to_le_bytes()
+                let value = self.fraction();
+                // PowerPoint doesn't open files with angles that need more than 32 bits. Rust writes them.
+                let is_angle = kind == 0xf12f && value.abs() > 30_000.0;
+                if is_angle { 45.0 } else { value }.to_le_bytes()
             } else {
                 whole.to_le_bytes()
             });
@@ -796,7 +799,15 @@ impl Chance {
         }
         let mut items = vec![atom(kind + 9, &head), list(0xf13f, &points), common];
         for number in 1..4 {
-            items.push(self.value(number));
+            let value = self.value(number);
+            // How much of an effect is shown has to be a fraction. Rust writes other values too.
+            items.push(if kind == 0xf12d && number == 2 {
+                let mut data = vec![2];
+                data.extend(0.25_f32.to_le_bytes());
+                atom_of(0xf142, number, &data)
+            } else {
+                value
+            });
         }
         list(kind, &items)
     }
@@ -823,7 +834,11 @@ impl Chance {
             items.push(self.condition());
         }
         for number in 0..self.below(7) {
-            let value = self.fraction();
+            let mut value = self.fraction();
+            // Blood leaves out a speed that is rounded to nothing.
+            if number == 2 && value == 1e-7 {
+                value = 0.5;
+            }
             let mut data = longs(&[number]);
             data.extend(value.to_le_bytes());
             items.push(atom(0xf129, &data));

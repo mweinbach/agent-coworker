@@ -18,10 +18,11 @@ fn thousandths(share: f64) -> i64 { rounded(share * 100000.0, 1e9) }
 /// An angle in degrees as DrawingML counts it.
 fn turn_of(degrees: f64) -> i64 { rounded(std.f64.rem_euclid(degrees, 360.0) * 60000.0, 1e18) % 21600000 }
 
-/// English Metric Units in a length of a presentation, of which 576 make an inch.
+/// English Metric Units in a length of a presentation, of which 576 make an inch. PowerPoint doesn't open files with more
+/// than fit in 32 bits.
 fn emu(units: i32) -> i64 {
     let doubled = units.to_i64() * 3175 + 1
-    if doubled >= 0 { doubled / 2 } else { (doubled - 1) / 2 }
+    std.num.clamp(if doubled >= 0 { doubled / 2 } else { (doubled - 1) / 2 }, -2147483647, 2147483647)
 }
 
 fn i32_clamped(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if v > high { high } else { v } }

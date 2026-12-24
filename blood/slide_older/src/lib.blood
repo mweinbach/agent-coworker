@@ -21,5 +21,7 @@
 ///   that says something twice says it once. In Rust, the first loses all animations of a slide or writes a file that PowerPoint
 ///   doesn't open, and the second always the latter.
 /// - Titles, authors and times are written once, and times only from the year 1 to 9999. Office doesn't open a file with others.
+/// - Places, sizes and angles are cut to what PowerPoint takes, how much of an effect is shown is always a fraction, and a
+///   speed of nothing is left out. PowerPoint doesn't open files with others, and Rust writes them.
 /// - Connectors let go of shapes that aren't written, such as the cells of a table.
 namespace slide_older

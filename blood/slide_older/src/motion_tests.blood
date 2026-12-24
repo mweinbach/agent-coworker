@@ -212,6 +212,20 @@ test "every kind of change comes along" {
     ]) == ""
 }
 
+test "numbers that PowerPoint does not take are left out or cut" {
+    let half: f32 = 0.5
+    let faded = changed(0xf12d, [4, 0], [float_value(2, half)], [])?
+    assert missing_in(faded, ["<p:progress><p:fltVal val=\"0.5\"/></p:progress>"]) == ""
+    let whole = changed(0xf12d, [4, 0], [int_value(2, 1)], [])?
+    assert missing_in(whole, ["<p:progress><p:fltVal val=\"1\"/></p:progress>"]) == ""
+    assert !changed(0xf12d, [4, 0], [text_value(2, "half")], [])?.contains("progress")
+    let endless: f32 = 1.0e30
+    let spin = changed(0xf12f, [3, endless.to_bits(), (0.0 - endless).to_bits(), 0, 0], [], ["r"])?
+    assert missing_in(spin, ["by=\"2147483554\" from=\"-2147483554\""]) == ""
+    assert emu(576) == 914400 && emu(-576) == -914400
+    assert emu(std.i32.MAX) == 2147483647 && emu(std.i32.MIN) == -2147483647
+}
+
 test "a sound starts with its effect" {
     let sound = listed(0xf13c, [atom(0x2afb, longs([3, 2, 1, 0, 0]))])
     let sub = listed_of(0xf145, 1, [atom(0xf127, longs([0, 0, 4, 0, 0, 0, 0, 8])), step_settings([int_value(2, 1), int_value(5, 0)]), sound, condition(1, [2, 3, 5, 0], [])])

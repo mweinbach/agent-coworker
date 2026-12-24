@@ -493,7 +493,10 @@ fn push_modifier(mut attrs: str, file: [u8], change: Record) {
     match change.u32(file, 0) ?? 99 {
         0 => push_count(mut attrs, "repeatCount", value, 1000.0)
         1 => push_count(mut attrs, "repeatDur", value, 1.0)
-        2 => if is_part && value < 1000.0 { attrs.push(" spd=\"${scaled(value, 100000.0)}\"") }
+        2 => {
+            let speed = scaled(value, 100000.0)
+            if is_part && value < 1000.0 && speed > 0 { attrs.push(" spd=\"$speed\"") }
+        }
         3 => if is_part { attrs.push(" accel=\"${scaled(std.f32.min(value, 1.0), 100000.0)}\"") }
         4 => if is_part { attrs.push(" decel=\"${scaled(std.f32.min(value, 1.0), 100000.0)}\"") }
         5 => if bits != 0 { attrs.push(" autoRev=\"1\"") }
@@ -609,13 +612,19 @@ fn color_change_xml(file: [u8], behavior: Record, atom: Record, common: str) -> 
 /// A value of a behavior as XML.
 fn value_at(file: [u8], behavior: Record, number: u16) -> Option<TimeValue> { TimeValue.read(file, behavior.child_of(file, TIME_VALUE, number)?) }
 
+/// How much of an effect is shown at the start. PowerPoint doesn't open files where that is no number with a fraction.
+fn progress_xml(value: TimeValue) -> str {
+    let number = match value { .Float(own) => own, .Int(own) => own.to_f32(), _ => return "" }
+    "<p:progress>${TimeValue.Float(number).to_xml()}</p:progress>"
+}
+
 fn effect_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
     let flags = atom.u32(file, 0)?
     let is_out = flags & 1 != 0 && atom.u32(file, 4)? == 1
     let attrs = if is_out { " transition=\"out\"" } else { " transition=\"in\"" }
     if flags & 2 != 0 { if value_at(file, behavior, 1) is .Some(.Text(name)) { attrs.push(" filter=\"${escaped(name)}\"") } }
     let progress = ""
-    if flags & 4 != 0 { if value_at(file, behavior, 2) is .Some(value) { progress = "<p:progress>${value.to_xml()}</p:progress>" } }
+    if flags & 4 != 0 { if value_at(file, behavior, 2) is .Some(value) { progress = progress_xml(value) } }
     .Some("<p:animEffect$attrs>$common$progress</p:animEffect>")
 }
 
@@ -634,8 +643,12 @@ fn motion_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option
     .Some("<p:animMotion$attrs>$common</p:animMotion>")
 }
 
-/// An angle in the steps of the new format.
-fn angle_at(file: [u8], atom: Record, at: u64) -> Option<i64> { .Some(scaled(float_at(file, atom, at)?, 60000.0)) }
+/// An angle in the steps of the new format. PowerPoint takes less than fits in 32 bits.
+fn angle_at(file: [u8], atom: Record, at: u64) -> Option<i64> {
+    .Some(std.num.clamp(scaled(float_at(file, atom, at)?, 60000.0), 0 - LARGEST_ANGLE, LARGEST_ANGLE))
+}
+
+const LARGEST_ANGLE: i64 = 2147483554
 
 fn turn_xml(file: [u8], atom: Record, common: str) -> Option<str> {
     let flags = atom.u32(file, 0)?

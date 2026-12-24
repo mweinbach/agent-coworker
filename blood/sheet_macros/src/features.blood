@@ -1,0 +1,215 @@
+/// The kinds of things for what a sheet has besides its cells: conditions, checks, notes, links, outlines, pages, and protection.
+///
+/// | what | `id` | `a` | `b` |
+/// |---|---|---|---|
+/// | everything with [[HOLDS]] in its kind | the slot of its cells | their turn | a detail, by the kind |
+/// | [[BREAKS]], [[BREAK]] | the number of the sheet | 1 between rows, 0 between columns | the row or column after a break |
+/// | [[EDIT_RANGE]] | the number of the sheet | its title, in [[Excel.words]] | |
+/// | [[CONDITION]] and its parts | which opening of the workbook | the place in the log | which color |
+/// | others here | the number of the sheet | | |
+namespace sheet_macros
+
+/// The first kind that belongs here. Those before it are lists, see `sheet_things.blood`.
+const FEATURES: u32 = 150
+
+const PROTECTION: u32 = 150
+/// The ranges of a protected sheet that people can change, and one of them.
+const EDIT_RANGES: u32 = 151
+const EDIT_RANGE: u32 = 152
+const OUTLINE: u32 = 153
+const PAGE: u32 = 154
+/// The headers of only the first page, or of the pages with even numbers.
+const OTHER_PAGE: u32 = 155
+const BREAKS: u32 = 156
+const BREAK: u32 = 157
+const SHEET_LINKS: u32 = 158
+const NOTES: u32 = 159
+const TALKS: u32 = 160
+const CONDITION: u32 = 161
+const CONDITION_FONT: u32 = 162
+const CONDITION_FILL: u32 = 163
+/// The color of a data bar, or of a point of a color scale.
+const CONDITION_COLOR: u32 = 164
+
+const RANGE_LINKS: u32 = 0x1_00a5
+const LINK: u32 = 0x1_00a6
+const VALIDATION: u32 = 0x1_00a7
+const CONDITIONS: u32 = 0x1_00a8
+const NOTE: u32 = 0x1_00a9
+/// The box that shows a note, and a part of it, see `note_box.blood`.
+const NOTE_BOX: u32 = 0x1_00aa
+const NOTE_PART: u32 = 0x1_00ab
+/// A comment with replies, or one of the replies by its number in `b`.
+const TALK: u32 = 0x1_00ac
+const REPLIES: u32 = 0x1_00ad
+/// Who wrote a comment or the reply with the number in `b`.
+const WRITER: u32 = 0x1_00ae
+
+/// Members of a range about its features.
+fn feature_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    let found: vba.Value = match name {
+        "validation" => new_object(mut m, range_thing(VALIDATION, range, 0))
+        "formatconditions" => new_object(mut m, range_thing(CONDITIONS, range, 0))
+        "hyperlinks" => {
+            if args.is_empty() { new_object(mut m, range_thing(RANGE_LINKS, range, 0)) } else {
+                links_get(mut m, ask, m.app.book.ranges.sheet(range)?, .Some(range), "item", mut args)?
+            }
+        }
+        "comment" => comment_of(mut m, ask, range, .All)?
+        "commentthreaded" => comment_of(mut m, ask, range, .Talks)?
+        "addcomment" | "addcommentthreaded" | "notetext" | "clearcomments" | "clearnotes" => range_notes(mut m, ask, range, name, mut args)?
+        "clearhyperlinks" => {
+            remove_links(mut m, ask, m.app.book.ranges.sheet(range)?, .Some(range))?
+            vba.Value.Empty
+        }
+        "pagebreak" => page_break_get(mut m, ask, range)?
+        "outlinelevel" => outline_level(mut m, ask, range)?
+        "showdetail" => detail_shown(mut m, ask, range)?
+        "group" | "ungroup" | "clearoutline" | "autooutline" => outline_do(mut m, ask, range, name, mut args)?
+        _ => { return .None }
+    }
+    .Some(found)
+}
+
+fn feature_range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "pagebreak" => page_break_put(mut m, ask, range, value)?
+        "outlinelevel" => set_outline_level(mut m, ask, range, value)?
+        "showdetail" => show_detail(mut m, ask, range, value)?
+        _ => { return false }
+    }
+    true
+}
+
+/// Members of a sheet about its features.
+fn feature_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    let is_plain = args.is_empty()
+    let found: vba.Value = match name {
+        "protect" => protect_sheet(mut m, ask, sheet, mut args)?
+        "unprotect" => unprotect_sheet(mut m, ask, sheet, mut args)?
+        "protectcontents" | "protectdrawingobjects" | "protectscenarios" | "protectionmode" => protection_get(mut m, sheet, name)?
+        "protection" => m.heap.new_thing(vba.Thing { kind: PROTECTION, id: sheet })
+        "hpagebreaks" | "vpagebreaks" => {
+            let lines: BreakLines = if name == "hpagebreaks" { .Rows } else { .Columns }
+            let list = vba.Thing { kind: BREAKS, id: sheet, a: break_kind(lines) }
+            if is_plain { m.heap.new_thing(list) } else { breaks_get(mut m, ask, list, "item", mut args)? }
+        }
+        "resetallpagebreaks" => {
+            reset_breaks(mut m, ask, sheet)?
+            vba.Value.Empty
+        }
+        "hyperlinks" => if is_plain { m.heap.new_thing(vba.Thing { kind: SHEET_LINKS, id: sheet }) } else { links_get(mut m, ask, sheet, .None, "item", mut args)? }
+        "comments" => if is_plain { m.heap.new_thing(vba.Thing { kind: NOTES, id: sheet }) } else { notes_get(mut m, ask, sheet, .All, "item", mut args)? }
+        "commentsthreaded" => if is_plain { m.heap.new_thing(vba.Thing { kind: TALKS, id: sheet }) } else { notes_get(mut m, ask, sheet, .Talks, "item", mut args)? }
+        "outline" => m.heap.new_thing(vba.Thing { kind: OUTLINE, id: sheet })
+        "pagesetup" => m.heap.new_thing(vba.Thing { kind: PAGE, id: sheet })
+        _ => { return .None }
+    }
+    .Some(found)
+}
+
+fn feature_workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "protect" => .Some(protect_workbook(mut m, ask, mut args)?)
+        "unprotect" => .Some(unprotect_workbook(mut m, ask, mut args)?)
+        _ => .None
+    }
+}
+
+fn get_feature(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match t.kind {
+        PROTECTION => protection_get(mut m, t.id, name)?
+        EDIT_RANGES => edit_ranges_get(mut m, ask, t.id, name, mut args)?
+        EDIT_RANGE => edit_range_get(mut m, ask, t, name)?
+        OUTLINE => outline_get(mut m, ask, t.id, name, mut args)?
+        PAGE => page_get(mut m, ask, t.id, name, mut args)?
+        OTHER_PAGE => other_page_get(mut m, name)?
+        BREAKS => breaks_get(mut m, ask, t, name, mut args)?
+        BREAK => break_get(mut m, ask, break_of(t), name)?
+        SHEET_LINKS => links_get(mut m, ask, t.id, .None, name, mut args)?
+        RANGE_LINKS => links_get(mut m, ask, m.app.book.ranges.sheet(range_in(t))?, .Some(range_in(t)), name, mut args)?
+        LINK => link_get(mut m, ask, range_in(t), name, mut args)?
+        VALIDATION => validation_get(mut m, ask, range_in(t), name, mut args)?
+        CONDITIONS => conditions_get(mut m, ask, range_in(t), name, mut args)?
+        CONDITION => condition_get(mut m, ask, t, name, mut args)?
+        CONDITION_COLOR => {
+            if name != "formatcolor" && name != "barcolor" { fail no_member() }
+            m.heap.new_thing(t)
+        }
+        NOTES => notes_get(mut m, ask, t.id, .All, name, mut args)?
+        TALKS => notes_get(mut m, ask, t.id, .Talks, name, mut args)?
+        NOTE => note_get(mut m, ask, range_in(t), name, mut args)?
+        NOTE_BOX => note_box_get(mut m, ask, range_in(t), name, mut args)?
+        NOTE_PART => note_part_get(mut m, ask, range_in(t), t.b, name, mut args)?
+        TALK => talk_get(mut m, ask, range_in(t), t.b, name, mut args)?
+        REPLIES => replies_get(mut m, ask, range_in(t), name, mut args)?
+        WRITER => writer_get(mut m, ask, range_in(t), t.b, name)?
+        _ => { fail no_member() }
+    }
+}
+
+fn put_feature(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    match t.kind {
+        EDIT_RANGE => edit_range_put(mut m, ask, t, name, value)?
+        OUTLINE => outline_put(mut m, ask, t.id, name, value)?
+        PAGE => page_put(mut m, ask, t.id, name, value)?
+        OTHER_PAGE => other_page_put(mut m, ask, name, value)?
+        BREAK => break_put(mut m, ask, break_of(t), name, value)?
+        LINK => link_put(mut m, ask, range_in(t), name, value)?
+        VALIDATION => validation_put(mut m, ask, range_in(t), name, value)?
+        CONDITION => condition_put(mut m, ask, t, name, value)?
+        CONDITION_FONT | CONDITION_FILL => condition_look_put(mut m, ask, t, name, value)?
+        CONDITION_COLOR => condition_color_put(mut m, ask, t, name, value)?
+        NOTE => note_put(mut m, ask, range_in(t), name, value)?
+        NOTE_BOX => note_box_put(mut m, ask, range_in(t), name, value)?
+        NOTE_PART => note_part_put(mut m, ask, range_in(t), t.b, name, value)?
+        _ => { fail no_member() }
+    }
+}
+
+fn feature_type(t: vba.Thing) -> str {
+    match t.kind {
+        PROTECTION => "Protection"
+        EDIT_RANGES => "AllowEditRanges"
+        EDIT_RANGE => "AllowEditRange"
+        OUTLINE => "Outline"
+        PAGE => "PageSetup"
+        OTHER_PAGE => "Page"
+        BREAKS => if t.a == 1 { "HPageBreaks" } else { "VPageBreaks" }
+        BREAK => if t.a == 1 { "HPageBreak" } else { "VPageBreak" }
+        SHEET_LINKS | RANGE_LINKS => "Hyperlinks"
+        LINK => "Hyperlink"
+        VALIDATION => "Validation"
+        CONDITIONS => "FormatConditions"
+        CONDITION => "FormatCondition"
+        CONDITION_FONT => "Font"
+        CONDITION_FILL => "Interior"
+        CONDITION_COLOR => "FormatColor"
+        NOTES => "Comments"
+        NOTE => "Comment"
+        NOTE_BOX => "Shape"
+        NOTE_PART => box_part_type(t.b)
+        TALKS | REPLIES => "CommentsThreaded"
+        TALK => "CommentThreaded"
+        WRITER => "Author"
+        _ => "Object"
+    }
+}
+
+/// Whether a feature is also of another class than [[feature_type]] says.
+fn is_a_feature(t: vba.Thing, class: str) -> bool {
+    match t.kind {
+        CONDITION => is_in(class, ["colorscale", "databar", "top10"])
+        NOTE_PART => is_a_box_part(t.b, class)
+        _ => false
+    }
+}
+
+/// Whether two features of the same kind are the same one. Only links are compared by their cells.
+fn is_same_feature(e: Excel, a: vba.Thing, b: vba.Thing) -> bool {
+    if a.kind != LINK { return false }
+    let one = try { (e.book.ranges.sheet(range_in(a))?, e.book.ranges.first(range_in(a))?) }
+    let other = try { (e.book.ranges.sheet(range_in(b))?, e.book.ranges.first(range_in(b))?) }
+    let (.Ok(first), .Ok(second)) = (one, other) else { return false }
+    first.0 == second.0 && first.1 == second.1
+}

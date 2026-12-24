@@ -1,0 +1,26 @@
+/// Rust ran the same macros on the same workbook, see `crates/cowork-office/src/blood_interop/sheet_macros_things.rs`.
+namespace sheet_macros
+
+const THINGS: str = "interop/sheet_macros_things"
+
+fn differences_in_things(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_edit.Error } {
+    differences_of_file(THINGS, file, office_fixtures.bytes("$THINGS/book.xlsx")?)?
+}
+
+test "conditional formats are as in Rust" { provide { std.sys.Host } { assert differences_in_things("conditions")? == "" } }
+
+test "rules for typing are as in Rust" { provide { std.sys.Host } { assert differences_in_things("validation")? == "" } }
+
+test "notes and comments are as in Rust" { provide { std.sys.Host } { assert differences_in_things("comments")? == "" } }
+
+test "links are as in Rust" { provide { std.sys.Host } { assert differences_in_things("links")? == "" } }
+
+test "groups are as in Rust" { provide { std.sys.Host } { assert differences_in_things("outline")? == "" } }
+
+test "pages are as in Rust" { provide { std.sys.Host } { assert differences_in_things("pages")? == "" } }
+
+test "protection is as in Rust" { provide { std.sys.Host } { assert differences_in_things("protection")? == "" } }
+
+test "sessions with things of sheets are as in Rust" {
+    provide { std.sys.Host } { assert differences_of_sessions_in(THINGS, office_fixtures.bytes("$THINGS/book.xlsx")?)? == "" }
+}

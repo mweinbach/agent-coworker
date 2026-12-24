@@ -1,0 +1,148 @@
+/// Where new pages start when a sheet is printed.
+namespace sheet_macros
+
+/// Breaks between rows, or those between columns.
+@derive(Copy, Eq)
+enum BreakLines { Rows, Columns }
+
+/// Where a page ends: before a row or a column, counted from zero.
+@derive(Copy)
+struct PageBreak { sheet: u32, lines: BreakLines, at: u32 }
+
+const MANUAL_BREAK: i32 = -4135
+const NO_BREAK: i32 = -4142
+
+fn break_kind(lines: BreakLines) -> u64 { if lines == .Rows { 1 } else { 0 } }
+
+fn break_lines(t: vba.Thing) -> BreakLines { if t.a == 1 { .Rows } else { .Columns } }
+
+fn break_of(t: vba.Thing) -> PageBreak { PageBreak { sheet: t.id, lines: break_lines(t), at: t.b.to_u32() } }
+
+fn breaks_value(mut m: vba.Machine<Excel>, sheet: u32, lines: BreakLines) -> vba.Value {
+    new_object(mut m, vba.Thing { kind: BREAKS, id: sheet, a: break_kind(lines) })
+}
+
+fn break_value(mut m: vba.Machine<Excel>, own: PageBreak) -> vba.Value {
+    new_object(mut m, vba.Thing { kind: BREAK, id: own.sheet, a: break_kind(own.lines), b: own.at.to_u64() })
+}
+
+/// The first rows or columns of new pages that were set by hand.
+fn breaks_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, lines: BreakLines) -> Vec<u32> fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let index = m.app.book.index(sheet)?
+    let out = if lines == .Rows { m.app.book.editor.book.sheets[index].page.row_breaks.clone() } else { m.app.book.editor.book.sheets[index].page.col_breaks.clone() }
+    vba.charge_steps(mut m, ask, out.len() / 4)?
+    out.sort()
+    out
+}
+
+fn set_breaks(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, lines: BreakLines, breaks: Vec<u32>) fails { vba.Fault } {
+    let sorted = breaks.clone()
+    sorted.sort()
+    let list: Vec<std.json.Value> = []
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i] == sorted[i - 1] { continue }
+        list.push(if lines == .Rows { std.json.Value.from_u64(sorted[i].to_u64() + 1) } else { json_text(sheet_model.col_name(sorted[i])) })
+    }
+    let op = new_op("page_setup")
+    op.text("sheet", m.app.book.sheet_name(sheet)?)
+    op.put(if lines == .Rows { "row_breaks" } else { "column_breaks" }, json_list(move list))
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Adds a break, or takes it away.
+fn change_break(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PageBreak, is_on: bool) fails { vba.Fault } {
+    let breaks = breaks_on(mut m, ask, own.sheet, own.lines)?
+    breaks.retain { b => b != own.at }
+    if is_on && own.at > 0 { breaks.push(own.at) }
+    set_breaks(mut m, ask, own.sheet, own.lines, breaks)?
+}
+
+fn reset_breaks(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) fails { vba.Fault } {
+    let op = new_op("page_setup")
+    op.text("sheet", m.app.book.sheet_name(sheet)?)
+    op.put("row_breaks", json_list([]))
+    op.put("column_breaks", json_list([]))
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// The row or column before which a page ends at a range.
+fn break_place(mut m: vba.Machine<Excel>, value: vba.Value, lines: BreakLines) -> u32 fails { vba.Fault } {
+    let range = range_argument(m, value)?
+    let first = m.app.book.ranges.first(range)?
+    if lines == .Rows { first.top } else { first.left }
+}
+
+fn breaks_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let lines = break_lines(t)
+    match name {
+        "count" => .Long(breaks_on(mut m, ask, t.id, lines)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = long_of(mut m, ask, given[0], 1)?
+            let breaks = breaks_on(mut m, ask, t.id, lines)?
+            if index < 1 || index.to_u64() > breaks.len() { fail vba.Fault.with(9, "There is no such page break.") }
+            break_value(mut m, PageBreak { sheet: t.id, lines, at: breaks[index.to_u64() - 1] })
+        }
+        "add" => {
+            let given = args.bind(["before"])?
+            let at = break_place(mut m, given[0], lines)?
+            if at == 0 { fail vba.Fault.application("A page break needs a cell with something before it.") }
+            let own = PageBreak { sheet: t.id, lines, at }
+            change_break(mut m, ask, own, true)?
+            break_value(mut m, own)
+        }
+        "parent" => sheet_value(mut m, t.id)
+        _ => { fail no_member() }
+    }
+}
+
+fn break_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PageBreak, name: str) -> vba.Value fails { vba.Fault } {
+    match name {
+        "location" => cells_value(mut m, own.sheet, if own.lines == .Rows { sheet_model.Area.cell(own.at, 0) } else { sheet_model.Area.cell(0, own.at) })?
+        // Set by hand, and over the whole sheet.
+        "type" => .Long(MANUAL_BREAK)
+        "extent" => .Long(1)
+        "parent" => sheet_value(mut m, own.sheet)
+        "delete" => {
+            change_break(mut m, ask, own, false)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn break_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PageBreak, name: str, value: vba.Value) fails { vba.Fault } {
+    match name {
+        "location" => {
+            let new = break_place(mut m, value, own.lines)?
+            let breaks = breaks_on(mut m, ask, own.sheet, own.lines)?
+            breaks.retain { b => b != own.at && b != new }
+            breaks.push(new)
+            set_breaks(mut m, ask, own.sheet, own.lines, breaks)?
+        }
+        "type" => if long_of(mut m, ask, value, MANUAL_BREAK)? == NO_BREAK { change_break(mut m, ask, own, false)? }
+        _ => { fail no_member() }
+    }
+}
+
+/// The whole row or column that Range.PageBreak is about.
+fn break_line(m: vba.Machine<Excel>, range: Range) -> PageBreak fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let by = m.app.book.ranges.by(range)
+    let sheet = m.app.book.ranges.sheet(range)?
+    if by == .Rows || area.is_all_cols() { return PageBreak { sheet, lines: .Rows, at: area.top } }
+    if by == .Columns || area.is_all_rows() { return PageBreak { sheet, lines: .Columns, at: area.left } }
+    fail vba.Fault.application("Set PageBreak for a whole row or column.")
+}
+
+fn page_break_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> vba.Value fails { vba.Fault } {
+    let own = break_line(m, range)?
+    .Long(if breaks_on(mut m, ask, own.sheet, own.lines)?.contains(own.at) { MANUAL_BREAK } else { NO_BREAK })
+}
+
+fn page_break_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, value: vba.Value) fails { vba.Fault } {
+    let own = break_line(m, range)?
+    let is_on = long_of(mut m, ask, value, NO_BREAK)? == MANUAL_BREAK
+    change_break(mut m, ask, own, is_on)?
+}

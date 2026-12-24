@@ -1,0 +1,240 @@
+/// The other things of sheets where Blood is different from Rust on purpose, and macros that try to get around protection.
+namespace sheet_macros
+
+/// The workbook of the fixtures. "Locked" has the password "Secret", "B2:B5" of it is open, and "C2:C5" needs the password "own".
+fn things_book() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { office_fixtures.bytes("$THINGS/book.xlsx")? }
+
+/// What a macro does, and all that it says.
+struct Told { lines: Vec<str> = [], fault: str = "", notes: str = "", ops: Vec<std.json.Value> = [] }
+
+fn told(code: str) -> Told needs { std.sys.Fs } fails { std.sys.IoError } {
+    let heard = Heard {}
+    let program = code_of(modules_with("Sub Main()\n$code\nEnd Sub"))
+    let done = try program.run(things_book()?, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, FIXTURE_LIMITS, 7)
+    let out = Told { lines: heard.lines.clone() }
+    match done {
+        .Err(fault) => out.fault = fault.shown()
+        .Ok(own) => {
+            out.notes = "${std.text.join(own.notes, "\n")}\n${std.text.join(own.refused, "\n")}"
+            out.ops = own.ops.clone()
+        }
+    }
+    out
+}
+
+/// What a macro prints, with the error that stops it.
+fn told_by(code: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = told(code)?
+    let lines: Vec<str> = []
+    for line in own.lines {
+        // The spaces of numbers and columns are not what is looked at here.
+        let words: Vec<str> = []
+        for word in line.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+        lines.push(std.text.join(words, " "))
+    }
+    "${std.text.join(lines, "|")}${own.fault}"
+}
+
+test "an event gets the link that was followed" {
+    provide { std.sys.Host } {
+        let code = "Private Sub Worksheet_FollowHyperlink(ByVal Target As Hyperlink)\nDebug.Print Target.Address; Target.SubAddress; Target.Range.Address\nEnd Sub"
+        let book_code = "Private Sub Workbook_SheetFollowHyperlink(ByVal Sh As Object, ByVal Target As Hyperlink)\nDebug.Print Sh.Name; Target.Range.Row; ActiveSheet.Name\nEnd Sub"
+        let bytes = with_modules(sheet_files.blank_xlsx(["Data", "Other"])?, [("ThisWorkbook", .Document, book_code), ("Sheet1", .Document, code)])?
+        bytes = with_ops(move bytes, std.json.Value.parse(r#"[{"op":"link","range":"Data!B3","address":"https://example.com/a#part"}]"#)?)?
+        let heard = Heard {}
+        let session = new_session(true, FIXTURE_LIMITS, 7)
+        let task = Task { bytes, file_name: "Test.xlsm", sheet: "Data", what: .Event(.FollowHyperlink(2, 1)) }
+        let _ = session.perform({ (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move task).result?
+        assert std.text.join(heard.lines, "|") == "https://example.com/apart$$B$$3|Data 3 Data"
+    }
+}
+
+test "notes and links follow their cells" {
+    provide { std.sys.Host } {
+        assert told_by("Dim c As Comment, h As Hyperlink
+Set c = Range(\"H2\").AddComment(\"Note\")
+Set h = ActiveSheet.Hyperlinks.Add(Range(\"H4\"), \"https://example.com\", , , \"Page\")
+Rows(1).Insert
+Debug.Print c.Parent.Address; c.Text; h.Range.Address; h.TextToDisplay
+Rows(3).Delete
+On Error Resume Next
+Debug.Print c.Text
+Debug.Print Err.Number; h.Range.Address")? == "$$H$$3Note$$H$$5Page|424 $$H$$4"
+    }
+}
+
+test "rules for looks are the ones that are there" {
+    provide { std.sys.Host } {
+        // A place in the list is that of a rule that was not deleted.
+        let own = told("Dim a As Object
+With Range(\"H1:H9\")
+Set a = .FormatConditions.Add(xlCellValue, xlGreater, \"1\")
+.FormatConditions.Delete
+.FormatConditions.Add xlCellValue, xlLess, \"7\"
+.FormatConditions(1).Interior.Color = 255
+Set a = .FormatConditions(1)
+Debug.Print .FormatConditions.Count
+a.Delete
+Debug.Print .FormatConditions.Count
+On Error Resume Next
+a.Interior.Color = 5
+Debug.Print Err.Number
+End With")?
+        assert std.text.join(own.lines, "") == " 1  0  424 "
+        // The first rule, and that it was taken off again.
+        assert own.ops.len() == 2
+        // Only data bars have a color of the bar.
+        assert told_by("On Error Resume Next
+Debug.Print Range(\"H1\").FormatConditions.Add(xlCellValue, xlGreater, \"1\").BarColor.Color
+Debug.Print Err.Number
+Err.Clear
+Range(\"H1\").FormatConditions.AddColorScale(2).BarColor.Color = 1
+Debug.Print Err.Number
+Err.Clear
+Range(\"H1\").FormatConditions.AddDatabar.BarColor.Color = 1
+Debug.Print Err.Number")? == "438|438|0"
+    }
+}
+
+test "a rule for typing that is wrong leaves nothing behind" {
+    provide { std.sys.Host } {
+        assert told_by("On Error Resume Next
+Range(\"H1\").Validation.Add xlValidateWholeNumber, , xlBetween, \"=SUM((\", \"2\"
+Debug.Print Err.Number
+Err.Clear
+Debug.Print Range(\"H1\").Validation.Type
+Debug.Print Err.Number
+Err.Clear
+Range(\"H1\").Validation.Add xlValidateList, , , \"a,b\"
+Debug.Print Err.Number; Range(\"H1\").Validation.Formula1")? == "1004|1004|0 a,b"
+    }
+}
+
+test "a macro cannot go on with a protection that it took off" {
+    provide { std.sys.Host } {
+        assert told_by("ActiveSheet.Protect \"a\", UserInterfaceOnly:=True
+Range(\"A9\").Value = 1
+ActiveSheet.Unprotect \"a\"
+ActiveSheet.Protect \"a\"
+Debug.Print ActiveSheet.ProtectionMode; Range(\"A9\").Value
+On Error Resume Next
+Range(\"A9\").Value = 2
+Debug.Print Err.Number; Range(\"A9\").Value")? == "False 1|1004 1"
+        // The old protection stays when an argument of the new one is wrong.
+        assert told_by("ActiveSheet.Protect \"a\"
+On Error Resume Next
+ActiveSheet.Protect \"a\", AllowSorting:=\"x\"
+Debug.Print Err.Number; ActiveSheet.ProtectContents
+Err.Clear
+ActiveSheet.Protect String(300, \"b\")
+Debug.Print Err.Number; ActiveSheet.ProtectContents
+Err.Clear
+ActiveSheet.Unprotect \"b\"
+Debug.Print Err.Number; ActiveSheet.ProtectContents")? == "13 True|1004 True|1004 True"
+        // Ranges belong to the sheet that their cells are on.
+        assert told_by("Dim r As Object
+Set r = ActiveSheet.Protection.AllowEditRanges.Add(\"X\", Sheets(\"Other\").Range(\"B2:B3\"))
+Debug.Print r.Range.Parent.Name; r.Range.Address; ActiveSheet.Protection.AllowEditRanges.Count; Sheets(\"Other\").Protection.AllowEditRanges.Count
+On Error Resume Next
+ActiveSheet.Protection.AllowEditRanges.Add \"All\", Sheets(\"Locked\").Cells
+Debug.Print Err.Number")? == "Other$$B$$2:$$B$$3 0 1|1004"
+    }
+}
+
+/// Ways to change "A2" of a locked sheet that lets people do everything that a sheet can allow.
+const WAYS: [str; 26] = [
+    "Range(\"A2\").Value = 1", "Range(\"A2\").Locked = False", "Range(\"A2\").Locked = True", "Cells.Locked = False", "Rows(2).Locked = False"
+    "Range(\"A2\").FormulaHidden = False", "Selection.Locked = False", "Range(\"A2\").Style = \"Open\"", "Range(\"D1\").Copy: Range(\"A2\").PasteSpecial xlPasteFormats"
+    "Range(\"D1\").Copy: Range(\"A2\").PasteSpecial xlPasteAll", "Range(\"D1\").Copy Range(\"A2\")", "Sheets(\"Other\").Range(\"D1\").Copy: Range(\"A2\").PasteSpecial xlPasteFormats"
+    "Range(\"A1\").AutoFill Range(\"A1:A3\"), xlFillFormats", "Range(\"A1:A3\").FillDown", "Range(\"D1\").Cut Range(\"A2\")", "Range(\"A2\").Clear", "Rows(2).Delete", "Range(\"A2\").Delete"
+    "Range(\"A2\").Insert", "Range(\"A2\").Merge", "Range(\"A2\").Replace \"Pears\", \"x\"", "ActiveSheet.Protection.AllowEditRanges.Add \"X\", Range(\"A2\")"
+    "ActiveSheet.Protect UserInterfaceOnly:=True", "ActiveSheet.Unprotect", "ActiveSheet.Unprotect \"secret\"", "ActiveWorkbook.Unprotect: ActiveSheet.Unprotect \"\""
+]
+
+test "nothing that a sheet allows opens its locked cells" {
+    provide { std.sys.Host } {
+        let all = "AllowFormattingCells:=True, AllowFormattingColumns:=True, AllowFormattingRows:=True, AllowInsertingColumns:=True, AllowInsertingRows:=True, AllowInsertingHyperlinks:=True, AllowDeletingColumns:=True, AllowDeletingRows:=True, AllowSorting:=True, AllowFiltering:=True, AllowUsingPivotTables:=True"
+        let start = "ActiveWorkbook.Styles.Add \"Open\": ActiveWorkbook.Styles(\"Open\").Locked = False: Range(\"D1\").Locked = False: Sheets(\"Other\").Range(\"D1\").Locked = False: Range(\"A1\").Locked = False
+Range(\"A2\").FormulaHidden = True: Range(\"A2\").Select
+ActiveSheet.Protect \"Secret\", $all
+On Error Resume Next"
+        // Whatever the statement did, the cell keeps its value and its lock.
+        let wrong = ""
+        for way in WAYS {
+            let own = told_by("$start\n$way\nDebug.Print Err.Number\nErr.Clear\nRange(\"A2\").Value = \"open\"\nDebug.Print Err.Number; Range(\"A2\").Value; Range(\"A2\").Locked; Range(\"A2\").FormulaHidden")?
+            if own != "1004|1004 PearsTrueTrue" { wrong.push("$way: $own\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+const WITH_PASSWORDS: str = "ActiveSheet.Protection.AllowEditRanges.Add \"Mine\", Range(\"A1\"), \"hidden word\"
+ActiveSheet.Protect \"hidden word\", Contents:=False
+ActiveWorkbook.Protect \"hidden word\"
+On Error Resume Next
+ActiveSheet.Unprotect \"Hidden word\"
+Debug.Print Err.Description
+ActiveSheet.Protect \"other hidden word\"
+Debug.Print Err.Description
+ActiveWorkbook.Unprotect \"Hidden word\"
+Debug.Print Err.Description
+Sheets(\"Locked\").Unprotect \"my hidden word\"
+Debug.Print Err.Description
+Sheets(\"Old\").Unprotect \"my hidden word\"
+Debug.Print Err.Description
+Err.Clear
+Range(\"A2\").Value = 1
+Debug.Print Err.Description
+Sheets.Add
+Debug.Print Err.Description
+On Error GoTo 0
+"
+
+test "passwords are only in the operations that need them" {
+    provide { std.sys.Host } {
+        let own = told(WITH_PASSWORDS)?
+        let said = std.text.lower("${std.text.join(own.lines, "\n")}${own.fault}${own.notes}")
+        assert own.lines.len() == 7
+        assert own.fault == ""
+        assert !said.contains("hidden")
+        let with: Vec<str> = []
+        for op in own.ops { if op.encode().contains("hidden word") { with.push(field_text(op, "op") ?? "") } }
+        assert std.text.join(with, " ") == "allow_edits protect_sheet protect_workbook"
+        // The same when the last one stops the macro.
+        let stopped = told("${WITH_PASSWORDS}Sheets(\"Locked\").Unprotect \"hidden word\"")?
+        assert stopped.fault.contains("The password is not right.")
+        assert !stopped.fault.contains("hidden")
+    }
+}
+
+test "only macros that stay in memory may go on with a protected sheet" {
+    provide { std.sys.Host } {
+        let code = "Sub Lock1()\nSheets(\"Data\").Protect \"a\", UserInterfaceOnly:=True\nEnd Sub\nSub Write1()\nSheets(\"Data\").Range(\"A9\").Value = 5\nEnd Sub"
+        let bytes = with_modules(things_book()?, modules_with(code))?
+        let first = new_session(false, FIXTURE_LIMITS, 7)
+        let done = first.perform({ r => quiet_answer(r) }, task(bytes, "Lock1")).result?
+        bytes = with_ops(move bytes, json_list(done.ops))?
+        assert first.perform({ r => quiet_answer(r) }, task(bytes, "Write1")).result.is_ok()
+        let other = new_session(false, FIXTURE_LIMITS, 7)
+        assert other.perform({ r => quiet_answer(r) }, task(bytes, "Write1")).result.is_err()
+        // A person takes the protection off, and puts their own on.
+        let again = r#"[{"op":"unprotect_sheet","sheet":"Data","password":"a"},{"op":"protect_sheet","sheet":"Data","password":"b"}]"#
+        bytes = with_ops(move bytes, std.json.Value.parse(again)?)?
+        assert first.perform({ r => quiet_answer(r) }, task(bytes, "Write1")).result.is_err()
+    }
+}
+
+test "a form is kept from locked cells too" {
+    let form_code = "Private Sub OK_Click()\nOn Error Resume Next\nRange(\"H2\").Value = \"x\"\nDebug.Print Err.Number, Range(\"H2\").Value\nEnd Sub"
+    let main = "Sub Main()\nActiveSheet.Protect \"a\"\nEntry.Show\nEnd Sub"
+    let p = new_form_person([("OK", .Click), ("", .Close)])
+    let bytes = form_book([button_control("OK", 1)], form_code, main)?
+    let _ = run_macro(move bytes, "a.xlsm", "Main", { (r: vba.Request) -> vba.Reply => p.answer(r) }, FIXTURE_LIMITS, 7)?
+    assert p.said() == "1004 Pears"
+    // A box writes what is typed to its cell when the focus leaves it.
+    let q = new_form_person([("Note", .Text { text: "typed", start: 5, length: 0 }), ("OK", .Click), ("", .Close)])
+    let other = form_book([text_control("Note", "F1", 0), button_control("OK", 1)], form_code, main)?
+    let done = try run_macro(move other, "a.xlsm", "Main", { (r: vba.Request) -> vba.Reply => q.answer(r) }, FIXTURE_LIMITS, 7)
+    let .Err(fault) = done else { assert false; return }
+    assert fault.text.contains("is protected")
+}

@@ -31,6 +31,8 @@ fn part_of(op: str) -> Option<str> {
         // These are about the workbook, or possible on every sheet. A password is asked for where protection is taken off.
         "add_sheet" | "delete_sheet" | "rename_sheet" | "move_sheet" | "copy_sheet" | "sheet_view" | "freeze" | "page_setup" | "define_name" | "delete_name"
             | "document_properties" | "protect_sheet" | "unprotect_sheet" | "protect_workbook" | "unprotect_workbook" => .None
+        // Excel has no option that lets people change these while a sheet is protected.
+        "validation" | "clear_validation" | "outline" | "allow_edits" => .Some("")
         _ => .Some("")
     }
 }
@@ -40,15 +42,37 @@ fn Book.is_guarded(b: Book, index: u64) -> bool {
     b.editor.book.sheets[index].protection.is_some() && !b.is_trusted(b.ids[index])
 }
 
+/// A protected sheet that macros may change, and the password that they protected it with.
+struct Trust { id: u32, password: Option<str> = .None }
+
 /// Lets macros change a protected sheet, or keeps them from it again.
 fn Book.trust(mut b: Book, id: u32, is_trusted: bool) {
-    b.trusted.retain { t => t != id }
-    if is_trusted { b.trusted.push(id) }
+    b.trusted.retain { t => t.id != id }
+    if is_trusted { b.trusted.push(Trust { id }) }
+}
+
+/// Lets macros change a sheet that one of them protected with a password.
+fn Book.trust_with(mut b: Book, id: u32, password: Option<str>) {
+    b.trust(id, false)
+    b.trusted.push(Trust { id, password: password.clone() })
 }
 
 fn Book.is_trusted(b: Book, id: u32) -> bool {
-    for t in b.trusted { if t == id { return true } }
+    for t in b.trusted { if t.id == id { return true } }
     false
+}
+
+/// Whether a sheet has the protection that a macro gave it, now that its file was opened again. Somebody else can have protected it
+/// since then, or another sheet can be in its place, and such protection counts for macros too.
+fn is_same_protection(own: Trust, before: Option<sheet_model.Protection>, now: Option<sheet_model.Protection>) -> bool {
+    let .Some(old) = before else { return false }
+    let .Some(new) = now else { return false }
+    if old.allowed != new.allowed { return false }
+    if old.password == new.password { return true }
+    // A password gets another hash each time that an operation sets it.
+    let .Some(hash) = new.password else { return false }
+    let .Some(text) = own.password else { return false }
+    sheet_parts.fits_password(hash, text) catch { sheet_parts.Error { .. } => false }
 }
 
 /// Fails unless a protected sheet allows something, by its name in the operations.
@@ -69,26 +93,66 @@ fn Book.is_unlocked(b: Book, style: u32) -> bool { b.editor.book.style(style).un
 
 /// Whether everybody may change these cells of a protected sheet.
 fn Book.is_open(b: Book, index: u64, area: sheet_model.Area) -> bool {
-    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
-    for range in sheet.edit_ranges {
+    for range in b.editor.book.sheets[index].edit_ranges {
         if range.has_password { continue }
         for own in range.areas { if own.covers(area) { return true } }
     }
+    b.every_style(index, area) { style => style.unlocked }
+}
+
+/// Whether the styles of all these cells pass a test.
+fn Book.every_style(b: Book, index: u64, area: sheet_model.Area, passes: sheet_model.Style -> bool) -> bool {
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
     if area.cells() <= MAX_CHECKED {
         for row in area.top..area.bottom + 1 {
-            for col in area.left..area.right + 1 { if !b.is_unlocked(sheet.style_at(row, col)) { return false } }
+            for col in area.left..area.right + 1 { if !passes(b.editor.book.style(sheet.style_at(row, col))) { return false } }
         }
         return true
     }
     for col in area.left..area.right + 1 {
         let style: u32 = 0
         if sheet.column(col) is .Some(span) { style = span.style ?? 0 }
-        if !b.is_unlocked(style) { return false }
+        if !passes(b.editor.book.style(style)) { return false }
     }
     for place in sheet.rows.range(area.top, area.bottom) {
-        for cell in sheet.rows.row(place).cells_in(area.left, area.right) { if !b.is_unlocked(cell.style) { return false } }
+        for cell in sheet.rows.row(place).cells_in(area.left, area.right) { if !passes(b.editor.book.style(cell.style)) { return false } }
     }
     true
+}
+
+/// Fails when a look opens locked cells of a protected sheet, or shows the formulas that it hides. Excel keeps people from both,
+/// also where they may format cells.
+fn Book.guard_lock(b: Book, index: u64, area: sheet_model.Area, look: std.json.Value) fails { vba.Fault } {
+    if !b.is_guarded(index) { return }
+    let opens = is_false(look, "locked") && !b.is_open(index, area)
+    if opens || (is_false(look, "hide_formula") && !b.every_style(index, area) { style => !style.hides_formula }) {
+        fail sheet_locked(b.editor.book.sheets[index].name)
+    }
+}
+
+fn is_false(look: std.json.Value, key: str) -> bool {
+    let .Some(own) = look.get_view(key) else { return false }
+    own is .Bool { value: false }
+}
+
+/// The same for looks that come from other cells, or that are taken away.
+fn Book.guard_formats(b: Book, op: std.json.Value) fails { vba.Fault } {
+    let is_copy = field_is(op, "op", "copy")
+    let .Some(to) = place_in(op, if is_copy { "to" } else { "range" }) else { return }
+    let .Some(index) = b.named_index(to.sheet) else { return }
+    if !b.is_guarded(index) { return }
+    let opens = b.editor.book.style(0).unlocked
+    let shows = !b.editor.book.style(0).hides_formula
+    if is_copy {
+        let .Some(from) = place_in(op, "from") else { return }
+        let .Some(source) = b.named_index(from.sheet) else { return }
+        to.area = copied_area(from.area, to.area)
+        opens = !b.every_style(source, from.area) { style => !style.unlocked }
+        shows = !b.every_style(source, from.area) { style => style.hides_formula }
+    }
+    if (opens && !b.is_open(index, to.area)) || (shows && !b.every_style(index, to.area) { style => !style.hides_formula }) {
+        fail sheet_locked(b.editor.book.sheets[index].name)
+    }
 }
 
 /// The place of a sheet by its name, or of the one that is shown.
@@ -130,13 +194,41 @@ fn Book.guard(b: Book, op: std.json.Value) fails { vba.Fault } {
     if !has_protection { return }
     let part = part_of(name)
     // Taking a look from other cells, or away, is formatting too.
-    if part.is_none() && field_is(op, "what", "formats") { part = .Some("format_cells") }
+    let is_look = part.is_none() && field_is(op, "what", "formats")
+    if is_look { part = .Some("format_cells") }
     if part is .Some(own) {
         if b.guarded_index(op, name) is .Some(index) { b.guard_part(b.ids[index], own)? }
+        if is_look { b.guard_formats(op)? }
+        if name == "format" {
+            if place_in(op, "range") is .Some(place) { if b.named_index(place.sheet) is .Some(index) { b.guard_lock(index, place.area, op)? } }
+        }
         // Rows and columns that may be removed still keep their locked cells.
         if !name.starts_with("delete_") && name != "sort" { return }
     }
     for place in changed_cells(op) {
         if b.named_index(place.sheet) is .Some(index) { b.guard_cells(index, place.area)? }
     }
+}
+
+/// Fails when an operation that was logged before its sheet was protected would change now.
+fn Book.guard_revision(mut b: Book, at: u64) fails { vba.Fault } {
+    let has_guarded = false
+    for i in 0..b.ids.len() { if b.is_guarded(i) { has_guarded = true } }
+    if !has_guarded { return }
+    let name = field_text(b.log[at], "op") ?? ""
+    let .Some(part) = part_of(name) else { return }
+    let sheet = field_text(b.log[at], "sheet")
+    for key in ["range", "to"] {
+        let .Some(text) = field_text(b.log[at], key) else { continue }
+        let range = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => { continue } }
+        if range.sheet.is_some() { sheet = range.sheet.clone() }
+    }
+    let .Some(own) = sheet else { return }
+    // The sheet can have another name since then.
+    b.work += (b.log.len() - at) / 16
+    for i in at + 1..b.log.len() {
+        if !field_is(b.log[i], "op", "rename_sheet") { continue }
+        if std.text.eq_ignore_ascii_case(field_text(b.log[i], "sheet") ?? "", own) { own = field_text(b.log[i], "name") ?? own }
+    }
+    if b.named_index(.Some(own)) is .Some(index) { b.guard_part(b.ids[index], part)? }
 }

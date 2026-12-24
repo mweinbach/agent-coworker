@@ -8,6 +8,7 @@ const MAX_COMPARED: u64 = 2_000
 fn Book.look(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, move look: std.json.Value) fails { vba.Fault } {
     let index = b.index(id)?
     b.guard_part(id, "format_cells")?
+    b.guard_lock(index, area, look)?
     if field_text(look, "number_format") is .Some(format) {
         let at = b.formats.place(format)
         // A formula in a cell for text is text, so formulas from before have to go first.

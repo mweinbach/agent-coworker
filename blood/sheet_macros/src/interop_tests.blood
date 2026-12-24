@@ -141,12 +141,16 @@ fn run_and_compare(program: Program, macro_name: str, book: Vec<u8>, before: std
 
 /// Runs all macros of a file, and gives the differences.
 fn differences_in(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
-    let book = fixture_book()?
+    differences_of_file(RESULTS, file, fixture_book()?)?
+}
+
+/// The same for the file of a folder, with a workbook for the macros.
+fn differences_of_file(folder: str, file: str, book: Vec<u8>) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_edit.Error } {
     let before = cells_in(book.clone())?
-    let modules = modules_with(office_fixtures.text("$RESULTS/$file.bas")?)
+    let modules = modules_with(office_fixtures.text("$folder/$file.bas")?)
     if file == "samples" { for m in samples()? { modules.push(m.clone()) } }
     let program = code_of(modules)
-    let all = office_fixtures.json("$RESULTS/$file.json")?
+    let all = office_fixtures.json("$folder/$file.json")?
     let wrong = ""
     for i in 0..all.len() {
         let wanted = all.at(i)?
@@ -209,11 +213,15 @@ fn on_or_off(v: bool) -> std.json.Value { if v { .Bool { value: true } } else { 
 
 /// Workbooks with macros that stay open.
 fn differences_of_sessions() -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error, office_files.Error, vba_projects.Error } {
-    let blank = fixture_book()?
-    let all = office_fixtures.json("$RESULTS/sessions.json")?
+    differences_of_sessions_in(RESULTS, fixture_book()?)?
+}
+
+/// The same for the sessions of a folder, which all start with one workbook.
+fn differences_of_sessions_in(folder: str, blank: Vec<u8>) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_edit.Error, office_files.Error, vba_projects.Error } {
+    let all = office_fixtures.json("$folder/sessions.json")?
     let wrong = ""
     let at = 0
-    for part in parts_of(office_fixtures.text("$RESULTS/sessions.txt")?, "==") {
+    for part in parts_of(office_fixtures.text("$folder/sessions.txt")?, "==") {
         let is_on = !part.0.ends_with(" off")
         let modules = modules_with("")
         let steps: Vec<(str, str)> = []

@@ -123,6 +123,41 @@ test "locked cells stay as they are" {
     assert refusal(b, r#"{"op":"set","range":"B1","values":[[1]]}"#)? == LOCKED
 }
 
+test "whoever may format cells cannot take their lock off" {
+    // "A1" has no lock, "D1:D9" is open to everybody, and "B2" hides its formula.
+    let b = protected_book(r#"{"op":"format","range":"Data!B2","hide_formula":true}"#)?
+    b.apply({ r => no_answer(r) }, std.json.Value.parse(r#"{"op":"format","range":"Other!A1:B1","locked":false}"#)?)?
+    b.apply({ r => no_answer(r) }, std.json.Value.parse(r#"{"op":"protect_sheet","sheet":"Data","allow":["format_cells"]}"#)?)?
+    let refused: Vec<str> = [
+        r#"{"op":"format","range":"Data!B1","locked":false}"#
+        r#"{"op":"format","range":"Data!A1:A2","locked":false,"bold":true}"#
+        r#"{"op":"format","range":"Data!A:XFD","locked":false}"#
+        r#"{"op":"format","range":"Data!B2","hide_formula":false}"#
+        r#"{"op":"copy","from":"Other!A1","to":"Data!B1","what":"formats"}"#
+        r#"{"op":"copy","from":"Other!A1:C1","to":"Data!A1","what":"formats"}"#
+        r#"{"op":"copy","from":"Data!A1","to":"Data!A1:B1","what":"formats"}"#
+        r#"{"op":"copy","from":"Other!A5","to":"Data!B2","what":"formats"}"#
+        r#"{"op":"clear","range":"Data!A1:C3","what":"formats"}"#
+    ]
+    for op in refused { assert "$op: ${refusal(b, op)?}" == "$op: $LOCKED" }
+    let possible: Vec<str> = [
+        r#"{"op":"format","range":"Data!B1","bold":true}"#
+        r#"{"op":"format","range":"Data!B1","locked":true,"hide_formula":false}"#
+        r#"{"op":"format","range":"Data!A1","locked":false}"#
+        r#"{"op":"format","range":"Data!D2:D5","locked":false}"#
+        r#"{"op":"copy","from":"Other!A5","to":"Data!B1","what":"formats"}"#
+        r#"{"op":"copy","from":"Other!A1","to":"Data!D1:D9","what":"formats"}"#
+        r#"{"op":"clear","range":"Data!B1","what":"formats"}"#
+        r#"{"op":"format","range":"Other!A9","locked":false}"#
+    ]
+    for op in possible { assert "$op: ${refusal(b, op)?}" == "$op: " }
+    let look = std.json.Value.parse(r#"{"locked":false}"#)?
+    assert try { b.look({ r => no_answer(r) }, b.ids[0], area_of("B1"), look.clone())? } is .Err(_)
+    assert try { b.copy_cells({ r => no_answer(r) }, CopyEnd { id: b.ids[1], area: area_of("A1") }, CopyEnd { id: b.ids[0], area: area_of("B1") }, "formats")? } is .Err(_)
+    b.trust(b.ids[0], true)
+    b.look({ r => no_answer(r) }, b.ids[0], area_of("B1"), look)?
+}
+
 test "the cells that a macro writes are guarded too" {
     let b = protected_book(r#"{"op":"protect_sheet","sheet":"Data"}"#)?
     let id = b.ids[0]
@@ -156,4 +191,48 @@ test "the sheets of a protected workbook stay" {
     for op in list { assert "$op: ${refusal(b, op)?}" == "$op: $SHEETS_LOCKED" }
     assert refusal(b, r#"{"op":"sheet_view","sheet":"Other","zoom":50}"#)? == ""
     assert refusal(b, r#"{"op":"set","range":"Data!B1","values":[[1]]}"#)? == ""
+}
+
+/// Whether macros still may change "Data" when its file has these changes, after one of them protected it with a password.
+fn is_still_trusted(ops: str) -> bool fails { sheet_files.Error, sheet_edit.Error, vba.Fault, std.json.Bad } {
+    let b = open_book()?
+    let bytes = b.bytes.clone()
+    let protect = std.json.Value.parse(r#"{"op":"protect_sheet","sheet":"Data","password":"Mine","allow":["sort"]}"#)?
+    b.apply({ r => no_answer(r) }, protect.clone())?
+    b.trust_with(b.ids[0], .Some("Mine"))
+    let id = b.ids[0]
+    // The app makes the same changes, but the password gets another hash.
+    bytes = with_ops(move bytes, json_list([protect]))?
+    b.open_again(bytes.clone(), sheet_formulas.Moment { now: 46000.0 })?
+    assert b.is_trusted(id)
+    b.open_again(with_ops(move bytes, std.json.Value.parse(ops)?)?, sheet_formulas.Moment { now: 46000.0 })?
+    b.is_trusted(id)
+}
+
+test "macros are trusted only while the protection is their own" {
+    assert is_still_trusted(r#"[{"op":"set","range":"Data!A1","value":1},{"op":"rename_sheet","sheet":"Data","name":"New"}]"#)?
+    let off = r#"[{"op":"unprotect_sheet","sheet":"Data","password":"Mine"}"#
+    assert !is_still_trusted("$off]")?
+    assert !is_still_trusted("$off,{\"op\":\"protect_sheet\",\"sheet\":\"Data\",\"allow\":[\"sort\"]}]")?
+    assert !is_still_trusted("$off,{\"op\":\"protect_sheet\",\"sheet\":\"Data\",\"password\":\"Other\",\"allow\":[\"sort\"]}]")?
+    assert !is_still_trusted("$off,{\"op\":\"protect_sheet\",\"sheet\":\"Data\",\"password\":\"Mine\"}]")?
+    // Another sheet with the old name, and the password that somebody else chose for it.
+    let new = r#"{"op":"add_sheet","name":"Data"},{"op":"protect_sheet","sheet":"Data","password":"Other","allow":["sort"]}"#
+    assert !is_still_trusted("[{\"op\":\"delete_sheet\",\"sheet\":\"Data\"},$new]")?
+}
+
+test "what was made before the protection stays as it is" {
+    let b = open_book()?
+    let made = b.note(std.json.Value.parse(r#"{"op":"conditional_format","range":"Data!B2","rule":{"type":"blanks"}}"#)?)?
+    let page = b.note(std.json.Value.parse(r#"{"op":"page_setup","sheet":"Data","scale":50}"#)?)?
+    b.revise_field({ r => no_answer(r) }, made, "format", std.json.Value.parse(r#"{"bold":true}"#)?)?
+    let other = std.json.Value.parse(r#"{"bold":false}"#)?
+    for op in [r#"{"op":"protect_sheet","sheet":"Data"}"#, r#"{"op":"rename_sheet","sheet":"Data","name":"New"}"#] {
+        b.apply({ r => no_answer(r) }, std.json.Value.parse(op)?)?
+        assert try { b.revise_field({ r => no_answer(r) }, made, "format", other)? } is .Err(_)
+        assert try { b.revise({ r => no_answer(r) }, made, .Null)? } is .Err(_)
+    }
+    b.revise_field({ r => no_answer(r) }, page, "scale", std.json.Value.from_i64(60))?
+    b.trust(b.ids[0], true)
+    b.revise({ r => no_answer(r) }, made, .Null)?
 }

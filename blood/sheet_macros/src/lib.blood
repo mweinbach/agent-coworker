@@ -55,4 +55,20 @@
 /// - A session has no thread, gives the time of the next macro in milliseconds, and keeps the variables when a file can't be opened.
 /// - An error of a macro that a list or a box of a form starts by its cells is only swallowed when it is a usual one.
 /// - What a message names, such as an address that is no range, is cut like the text of a message box.
+///
+/// And with the other things of a sheet:
+/// - FollowHyperlink gets the link that was followed. In Rust it gets the list of links, so `ByVal Target As Hyperlink`, which is how
+///   Excel writes the event, fails with a type mismatch.
+/// - `UserInterfaceOnly` ends when the protection is taken off, and when somebody else changed it before the file is opened again. In
+///   Rust the sheet is open for macros until they are turned off, whoever protects it.
+/// - Nobody can unlock cells or show their formulas on a sheet that only allows formatting, be it with `Locked`, a style, or the looks of
+///   other cells. In Rust all of these work.
+/// - A new protection that fails, such as with a password that is too long, leaves the old one as it was.
+/// - `FormatConditions(1)` after `FormatConditions.Delete` is the first rule that is still there, and a rule after its `Delete` fails with
+///   424.
+/// - A rule for typing that is wrong leaves nothing behind. In Rust the error can be handled, but the macro fails at its end.
+/// - Notes, links and their objects go along when rows and columns move.
+/// - `BarColor` is only for data bars. In Rust it ends in a panic for other rules.
+/// - `AllowEditRanges.Add` gives the range of the sheet that its cells are on.
+/// - A header or footer has at most 255 characters, as Excel calls a file with a longer one damaged.
 namespace sheet_macros

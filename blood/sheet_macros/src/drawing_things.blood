@@ -80,3 +80,9 @@ fn chart_happened(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shee
     let _ = m.app.book.index(sheet)?
     false
 }
+
+/// Gives a shape a link, for `Hyperlinks.Add`, and gives the link as an object. `None` says that the anchor is no shape.
+fn add_shape_link(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, anchor: vba.Thing, target: str, tip: Option<str>) -> Option<vba.Value> fails { vba.Fault } {
+    let _ = m.app.book.index(m.app.active)?
+    .None
+}

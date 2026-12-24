@@ -1,0 +1,333 @@
+/// Notes on cells, and the conversations that newer programs keep there.
+///
+/// Notes are changed in the workbook in memory at once, since macros often write many of them.
+namespace sheet_macros
+
+const MAX_NOTE: u64 = 32_767
+/// The size of the box of a new note in points.
+const USUAL_NOTE: sheet_model.Size = sheet_model.Size { width: 108.0, height: 59.25 }
+const NO_TALKS: str = "Macros cannot write comments with replies here. Use Range.AddComment, which adds a note."
+
+/// Which comments of a sheet a list has: all, or only conversations.
+@derive(Copy, Eq)
+enum Remarks { All, Talks }
+
+/// The size of a box that shows all of its text, about as Excel makes it.
+fn fitting_note(text: str) -> sheet_model.Size {
+    let widest: u64 = 0
+    let count: u64 = 0
+    for line in text.lines() {
+        widest = std.num.max(widest, std.text.char_count(line))
+        count += 1
+    }
+    sheet_model.Size {
+        width: std.f64.clamp(widest.to_f64() * 5.5 + 10.0, 20.0, 2_000.0)
+        height: std.f64.clamp(std.num.max(count, 1).to_f64() * 12.0 + 6.0, 15.0, 2_000.0)
+    }
+}
+
+/// Where a text goes into another one. Without a start it takes the place of all of it, and otherwise that of as many letters as it has
+/// when it `overwrites`.
+@derive(Copy)
+struct Splice { start: Option<i32> = .None, overwrites: bool = false }
+
+fn spliced(old: str, new: str, how: Splice) -> str {
+    let .Some(start) = how.start else { return new.clone() }
+    let first = if start > 1 { start.to_u64() - 1 } else { 0 }
+    let from = byte_at(old, 0, first)
+    let to = if how.overwrites { byte_at(old, from, std.text.char_count(new)) } else { from }
+    "${old[..from]}$new${old[to..]}"
+}
+
+/// The place after so many characters from a place on, or the end.
+fn byte_at(text: str, from: u64, count: u64) -> u64 {
+    let at = from
+    for _ in 0..count {
+        if at >= text.len() { break }
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    at
+}
+
+/// Some characters of a text, where the first one is number 0.
+fn characters_of(text: str, first: u64, count: u64) -> str {
+    let from = byte_at(text, 0, first)
+    text[from..byte_at(text, from, count)].clone()
+}
+
+/// The first cell of a range on its sheet.
+@derive(Copy)
+struct NoteCell { sheet: u32, index: u64, cell: sheet_model.Area }
+
+fn note_cell(m: vba.Machine<Excel>, range: Range) -> NoteCell fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let sheet = m.app.book.ranges.sheet(range)?
+    NoteCell { sheet, index: m.app.book.index(sheet)?, cell: sheet_model.Area.cell(area.top, area.left) }
+}
+
+/// The place of the comment of a cell in the list of its sheet.
+fn comment_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: NoteCell) -> Option<u64> fails { vba.Fault } {
+    let count = m.app.book.editor.book.sheets[own.index].comments.len()
+    vba.charge_steps(mut m, ask, count / 32)?
+    let list: view Vec<sheet_model.Comment> = m.app.book.editor.book.sheets[own.index].comments
+    // The one that was added last is often the one that is wanted.
+    for i in 0..count {
+        let at = count - 1 - i
+        if list[at].row == own.cell.top && list[at].col == own.cell.left { return .Some(at) }
+    }
+    .None
+}
+
+fn known_comment(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: NoteCell) -> u64 fails { vba.Fault } {
+    comment_at(mut m, ask, own)? ?? fail vba.Fault.with(424, "The note was deleted.")
+}
+
+fn cell_thing(mut m: vba.Machine<Excel>, own: NoteCell, kind: u32, detail: u64) -> vba.Value fails { vba.Fault } {
+    let range = m.app.book.ranges.add_one(own.sheet, own.cell, .Cells)?
+    new_object(mut m, range_thing(kind, range, detail))
+}
+
+/// Range.Comment and Range.CommentThreaded.
+fn comment_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, which: Remarks) -> vba.Value fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let .Some(at) = comment_at(mut m, ask, own)? else { return .Nothing }
+    if which == .All { return cell_thing(mut m, own, NOTE, 0)? }
+    if m.app.book.editor.book.sheets[own.index].comments[at].talk.is_empty() { .Nothing } else { cell_thing(mut m, own, TALK, 0)? }
+}
+
+/// Writes one part of a note down, together with those before it when they are about the same.
+fn log_note(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: NoteCell, key: str, value: std.json.Value) fails { vba.Fault } {
+    m.app.book.guard_part(own.sheet, "objects")?
+    let range = m.app.book.name(own.sheet, own.cell)?
+    if m.app.book.last_logged() is .Some(at) {
+        let last: view std.json.Value = m.app.book.log[at]
+        let is_removed = if last.get_view("text") is .Some(text) { text.is_null() } else { false }
+        if field_is(last, "op", "note") && field_is(last, "range", range) && !is_removed {
+            // The workbook in memory has it already, so nothing is applied again.
+            set_field(mut m.app.book.log[at], key, value)
+            return
+        }
+    }
+    let op = new_op("note")
+    op.text("range", range)
+    op.put(key, value)
+    let _ = m.app.book.note(move op.done())?
+}
+
+fn check_note(m: vba.Machine<Excel>, own: NoteCell, at: u64) fails { vba.Fault } {
+    if m.app.book.editor.book.sheets[own.index].comments[at].talk.is_empty() { return }
+    fail vba.Fault.application("The cell has a comment with replies, which macros cannot change here. Delete it to add a note.")
+}
+
+fn write_note(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, text: str) fails { vba.Fault } {
+    if is_longer(text, MAX_NOTE) { fail vba.Fault.application("A note has at most $MAX_NOTE characters.") }
+    let own = note_cell(m, range)?
+    let known = comment_at(mut m, ask, own)?
+    if known is .Some(at) { check_note(m, own, at)? }
+    m.app.book.count_text(text)?
+    log_note(mut m, ask, own, "text", json_text(text))?
+    m.app.book.draft_sheet(own.index)
+    if known is .Some(at) {
+        m.app.book.editor.book.sheets[own.index].comments[at].text = text.clone()
+    } else {
+        m.app.book.editor.book.sheets[own.index].comments.push(sheet_model.Comment { row: own.cell.top, col: own.cell.left, text: text.clone() })
+    }
+}
+
+/// Range.AddComment, NoteText, and the members that remove notes.
+fn range_notes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "addcomment" => {
+            let given = args.bind(["text"])?
+            let text = if given[0].is_missing() { "" } else { text_of(mut m, ask, given[0])? }
+            let own = note_cell(m, range)?
+            let area = m.app.book.ranges.first(range)?
+            let is_one = area.cells() == 1 || m.app.book.editor.book.sheets[own.index].merges.contains(area)
+            if !is_one || m.app.book.ranges.count(range)? > 1 { fail vba.Fault.application("A note belongs to one cell.") }
+            if comment_at(mut m, ask, own)?.is_some() {
+                fail vba.Fault.application("The cell has a note already. Change it with Comment.Text or delete it first.")
+            }
+            write_note(mut m, ask, range, text)?
+            cell_thing(mut m, own, NOTE, 0)?
+        }
+        "notetext" => {
+            let given = args.bind(["text", "start", "length"])?
+            let own = note_cell(m, range)?
+            let old = ""
+            if comment_at(mut m, ask, own)? is .Some(at) { old = m.app.book.editor.book.sheets[own.index].comments[at].text.clone() }
+            let start = std.num.max(long_of(mut m, ask, given[1], 1)?, 1)
+            if given[0].is_missing() {
+                let length = std.num.max(long_of(mut m, ask, given[2], 255)?, 0)
+                return new_text(mut m, characters_of(old, start.to_u64() - 1, length.to_u64()))
+            }
+            let text = text_of(mut m, ask, given[0])?
+            write_note(mut m, ask, range, spliced(old, text, Splice { start: if start > 1 { .Some(start) } else { .None }, overwrites: true }))?
+            new_text(mut m, text)
+        }
+        "clearcomments" | "clearnotes" => {
+            let sheet = m.app.book.ranges.sheet(range)?
+            for area in m.app.book.ranges.all(range)? { remove_notes(mut m, ask, sheet, area)? }
+            .Empty
+        }
+        _ => { fail vba.Fault.with(438, NO_TALKS) }
+    }
+}
+
+/// Takes the notes of cells away.
+fn remove_notes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].comments.len() / 16)?
+    if !m.app.book.editor.book.sheets[index].comments.any({ c => area.contains(c.row, c.col) }) { return }
+    m.app.book.guard_part(sheet, "objects")?
+    let op = new_op("note")
+    op.text("range", m.app.book.name(sheet, area)?)
+    op.put("text", .Null)
+    let _ = m.app.book.note(move op.done())?
+    m.app.book.draft_sheet(index)
+    let kept = std.mem.take(mut m.app.book.editor.book.sheets[index].comments)
+    kept.retain { c => !area.contains(c.row, c.col) }
+    m.app.book.editor.book.sheets[index].comments = kept
+}
+
+/// The cells with notes in reading order, or only those with a conversation.
+fn noted_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, which: Remarks) -> Vec<CellAt> fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].comments.len() / 2)?
+    let out: Vec<CellAt> = []
+    for own in m.app.book.editor.book.sheets[index].comments {
+        if which == .All || !own.talk.is_empty() { out.push(CellAt { row: own.row, col: own.col }) }
+    }
+    out.sort_by() { x, y => if x.row != y.row { x.row.cmp(y.row) } else { x.col.cmp(y.col) } }
+    out
+}
+
+fn notes_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, which: Remarks, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(noted_cells(mut m, ask, sheet, which)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let number = long_of(mut m, ask, given[0], 1)?
+            let cells = noted_cells(mut m, ask, sheet, which)?
+            if number < 1 || number.to_u64() > cells.len() { fail vba.Fault.with(9, "The sheet has no such comment.") }
+            let cell = cells[number.to_u64() - 1]
+            let range = m.app.book.ranges.add_one(sheet, sheet_model.Area.cell(cell.row, cell.col), .Cells)?
+            new_object(mut m, range_thing(if which == .All { NOTE } else { TALK }, range, 0))
+        }
+        "parent" => sheet_value(mut m, sheet)
+        _ => { fail no_member() }
+    }
+}
+
+fn note_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    match name {
+        "" | "text" => {
+            let given = args.bind(["text", "start", "overwrite"])?
+            let old = m.app.book.editor.book.sheets[own.index].comments[at].text.clone()
+            if given[0].is_missing() { return new_text(mut m, old) }
+            let text = text_of(mut m, ask, given[0])?
+            let how = Splice {}
+            if !given[1].is_missing() { how.start = .Some(long_of(mut m, ask, given[1], 1)?) }
+            how.overwrites = truth_of(mut m, ask, given[2], false)?
+            let new = spliced(old, text, how)
+            write_note(mut m, ask, range, new)?
+            new_text(mut m, new)
+        }
+        "author" => new_text(mut m, m.app.book.editor.book.sheets[own.index].comments[at].author)
+        "visible" => .Bool(m.app.book.editor.book.sheets[own.index].comments[at].is_shown)
+        "shape" => new_object(mut m, range_thing(NOTE_BOX, range, 0))
+        "parent" => range_value(mut m, range)
+        "delete" => {
+            remove_notes(mut m, ask, own.sheet, own.cell)?
+            .Empty
+        }
+        "next" | "previous" => {
+            let cells = noted_cells(mut m, ask, own.sheet, .All)?
+            for i in 0..cells.len() {
+                if cells[i].row != own.cell.top || cells[i].col != own.cell.left { continue }
+                if name == "next" && i + 1 == cells.len() || name == "previous" && i == 0 { break }
+                let next = if name == "next" { cells[i + 1] } else { cells[i - 1] }
+                return cell_thing(mut m, NoteCell { sheet: own.sheet, index: own.index, cell: sheet_model.Area.cell(next.row, next.col) }, NOTE, 0)?
+            }
+            .Nothing
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn note_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    if name != "visible" { fail no_member() }
+    check_note(m, own, at)?
+    let is_shown = truth_of(mut m, ask, value, false)?
+    log_note(mut m, ask, own, "visible", .Bool { value: is_shown })?
+    m.app.book.draft_sheet(own.index)
+    m.app.book.editor.book.sheets[own.index].comments[at].is_shown = is_shown
+}
+
+// Conversations, which are only read
+
+fn remark_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, reply: u64) -> sheet_model.Remark fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    m.app.book.editor.book.sheets[own.index].comments[at].talk.get_cloned(reply) ?? fail vba.Fault.with(424, "The comment was deleted.")
+}
+
+/// The comment that starts a conversation, which is number 0, or a reply to it.
+fn talk_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, reply: u64, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let remark = remark_at(mut m, ask, range, reply)?
+    let is_first = reply == 0
+    match name {
+        "" | "text" => {
+            if !args.is_empty() { fail vba.Fault.with(438, NO_TALKS) }
+            new_text(mut m, remark.text)
+        }
+        "author" => new_object(mut m, range_thing(WRITER, range, reply))
+        "date" => {
+            let start = if remark.date.len() >= 19 && remark.date.is_char_boundary(19) { remark.date[..19].clone() } else { remark.date.clone() }
+            let written = new_text(mut m, start.replace("T", " "))
+            let date = try { vba.to_date(m.heap, written, m.heap.this_year)? }
+            if date is .Ok(own) { .Date(own) } else { new_text(mut m, remark.date) }
+        }
+        "resolved" => .Bool(remark.is_done)
+        "replies" if is_first => {
+            if args.is_empty() { return new_object(mut m, range_thing(REPLIES, range, 0)) }
+            replies_get(mut m, ask, range, "item", mut args)?
+        }
+        "parent" => if is_first { range_value(mut m, range) } else { new_object(mut m, range_thing(TALK, range, 0)) }
+        "delete" if is_first => {
+            let own = note_cell(m, range)?
+            remove_notes(mut m, ask, own.sheet, own.cell)?
+            .Empty
+        }
+        "addreply" | "delete" => { fail vba.Fault.with(438, NO_TALKS) }
+        _ => { fail no_member() }
+    }
+}
+
+fn replies_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    let said = m.app.book.editor.book.sheets[own.index].comments[at].talk.len()
+    let count = if said > 0 { said - 1 } else { 0 }
+    match name {
+        "count" => .Long(count.to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let number = vba.to_long(m.heap, vba.plain(mut m, ask, given[0])?)?
+            let place = place_of(number, count)?
+            new_object(mut m, range_thing(TALK, range, place + 1))
+        }
+        "parent" => new_object(mut m, range_thing(TALK, range, 0))
+        _ => { fail no_member() }
+    }
+}
+
+fn writer_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, reply: u64, name: str) -> vba.Value fails { vba.Fault } {
+    if name != "" && name != "name" { fail no_member() }
+    let remark = remark_at(mut m, ask, range, reply)?
+    new_text(mut m, remark.author)
+}

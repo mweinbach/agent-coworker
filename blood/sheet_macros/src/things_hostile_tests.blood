@@ -1,0 +1,69 @@
+/// Macros that want too much of the other things of sheets. None may trap, and all have to end.
+namespace sheet_macros
+
+const TOO_MANY_STEPS: str = "limit: The macro takes too many steps. It may never end."
+
+/// Statements that would go on for ever.
+const ENDLESS: [str; 17] = [
+    "i = i + 1: Cells(i, 9).AddComment \"x\"", "Range(\"I1\").NoteText \"x\"", "Range(\"A1:A9\").FormatConditions.Add xlCellValue, xlGreater, \"1\""
+    "Range(\"A1\").FormatConditions.AddColorScale 3", "Range(\"A1\").FormatConditions.Delete: Range(\"A1\").FormatConditions.AddDatabar"
+    "Range(\"A1\").Validation.Delete: Range(\"A1\").Validation.Add xlValidateList, , , \"a,b\"", "i = i + 1: ActiveSheet.Hyperlinks.Add Cells(i, 9), \"https://example.com\""
+    "i = i + 1: ActiveSheet.HPageBreaks.Add Cells(i + 1, 1)", "Rows(3).Group: Rows(3).Ungroup", "ActiveSheet.Outline.ShowLevels 1: ActiveSheet.Outline.ShowLevels 8"
+    "Range(\"I3\").Formula = \"=SUM(I1:I2)\": Range(\"I1:I9\").AutoOutline", "ActiveSheet.PageSetup.Zoom = 50: ActiveSheet.PageSetup.Zoom = 60", "ActiveSheet.PageSetup.PrintArea = \"A1:B2\"", "ActiveSheet.Protect: ActiveSheet.Unprotect"
+    "ActiveSheet.Protect \"a\": ActiveSheet.Unprotect \"a\"", "i = i + 1: ActiveSheet.Protection.AllowEditRanges.Add \"r\" & i, Range(\"A1\")"
+    "Set r = Range(\"A1\"): c.Add r.FormatConditions: c.Add ActiveSheet.PageSetup: c.Add ActiveSheet.Hyperlinks"
+]
+
+test "loops over the things of sheets are stopped" {
+    provide { std.sys.Host } {
+        let list: Vec<(str, str)> = []
+        for own in ENDLESS { list.push(("Do: $own: Loop", TOO_MANY_STEPS)) }
+        assert wrong_endings(FEW, list)? == ""
+    }
+}
+
+/// Members with numbers that they were not made for, each on its own.
+fn odd_numbers() -> Vec<str> {
+    let out: Vec<str> = []
+    let members: [str; 26] = [
+        "ActiveSheet.PageSetup.PaperSize = ?", "ActiveSheet.PageSetup.Zoom = ?", "ActiveSheet.PageSetup.FirstPageNumber = ?", "ActiveSheet.PageSetup.FitToPagesWide = ?"
+        "ActiveSheet.PageSetup.LeftMargin = ?", "ActiveSheet.PageSetup.Orientation = ?", "ActiveSheet.PageSetup.Order = ?", "v = ActiveSheet.HPageBreaks(?).Location.Address"
+        "v = Range(\"A1\").NoteText(, ?, ?)", "Range(\"A1\").Comment.Text \"x\", ?, False", "Range(\"A1\").Comment.Shape.Width = ?", "v = ActiveSheet.Comments(?).Text"
+        "Range(\"A1\").Comment.Shape.TextFrame.Characters(?, ?).Font.Bold = True", "ActiveSheet.Outline.ShowLevels ?, ?", "ActiveSheet.Outline.SummaryRow = ?", "Rows(2).OutlineLevel = ?"
+        "Rows(2).PageBreak = ?", "Range(\"A1\").FormatConditions.Add ?, ?, \"1\"", "v = Range(\"A1\").FormatConditions(?).Priority", "Range(\"A1\").FormatConditions.AddColorScale ?"
+        "Range(\"A1\").FormatConditions.AddTop10.Rank = ?", "Range(\"A1\").FormatConditions.AddDatabar.BarColor.Color = ?", "Range(\"A1\").Validation.Add ?, ?, ?, \"1\", \"2\""
+        "v = ActiveSheet.Hyperlinks(?).Address", "v = ActiveSheet.Protection.AllowEditRanges(?).Title", "Range(\"A1\").FormatConditions.AddIconSetCondition.IconSet = ?"
+    ]
+    for member in members {
+        for number in ["0", "-1", "2147483647", "-2147483648", "1E+300", "-1E+300", "0.4", "Empty", "Null", "\"x\"", "Array(1)", "Nothing"] { out.push(member.replace("?", number)) }
+    }
+    out
+}
+
+test "odd numbers never end a macro with a trap" {
+    provide { std.sys.Host } {
+        // All of them in one macro that goes on after each error.
+        assert wrong_endings(SOME, [("On Error Resume Next: Range(\"A1\").AddComment \"x\"\n${std.text.join(odd_numbers(), "\n")}\nOn Error GoTo 0\nErr.Raise 1000, , \"The end.\"", "The end.")])? == ""
+    }
+}
+
+test "things of all cells get an answer" {
+    provide { std.sys.Host } {
+        assert wrong_endings(FEW, [
+            ("Cells.FormatConditions.Add(xlCellValue, xlGreater, \"1\").Font.Bold = True: Cells.FormatConditions.Delete", "fine with 2")
+            ("Cells.Validation.Delete: Cells.Validation.Add xlValidateList, , , \"a,b\": v = Cells.Validation.Type", "fine with 3")
+            ("Cells.Hyperlinks.Delete: v = Cells.Hyperlinks.Count: Cells.ClearComments: Cells.ClearNotes: Cells.ClearHyperlinks", "fine with 0")
+            ("Cells.Rows.Group", "Select only the rows that should be grouped.")
+            ("Cells.ClearOutline: Cells.EntireRow.OutlineLevel = 1", "Select only the rows that should be grouped.")
+            ("Cells.AutoOutline", "No outline can be made, since no formulas add up rows or columns next to them.")
+            ("ActiveSheet.PageSetup.PrintArea = Cells.Address: ActiveSheet.ResetAllPageBreaks", "fine with 2")
+            ("For i = 1 To 14: s = s & \"&P\" & s: Next: ActiveSheet.PageSetup.CenterHeader = s", "A header or footer has at most 255 characters.")
+            ("ActiveSheet.HPageBreaks.Add Cells: ActiveSheet.VPageBreaks.Add Cells", "A page break needs a cell with something before it.")
+            ("ActiveSheet.Protection.AllowEditRanges.Add \"a\", Cells: ActiveSheet.Protect: Cells(5, 5).Value = 1", "fine with 3")
+            ("Range(\"A1\").AddComment String(100000, \"x\")", "A note has at most 32767 characters.")
+            ("Range(\"A1\").FormatConditions.Add xlExpression, , \"=\" & String(9000, \"(\")", "The formula =(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((")
+            ("Range(\"A1\").Validation.Add xlValidateList, , , String(9000, \"x\")", "\"list\" has at most 255 characters in total. Put longer lists in cells and give t")
+            ("ActiveSheet.Hyperlinks.Add Range(\"A1\"), String(100000, \"x\")", "A link starts with https://, http://, mailto:, or # for a place in the workbook.")
+        ])? == ""
+    }
+}

@@ -1,0 +1,176 @@
+/// Links on cells.
+///
+/// A macro can follow a link to a place in the workbook. Addresses are only read and written, and never opened. The links of shapes
+/// are in the files for drawings, which use [[split_link]], [[changed_link]] and [[follow_link]].
+namespace sheet_macros
+
+/// The address of a link, and the place in it. A place in this workbook has no address.
+struct LinkTarget { address: str, place: str }
+
+fn split_link(link: str) -> LinkTarget {
+    let at = link.find("#") catch { NotFound { .. } => { return LinkTarget { address: link.clone(), place: "" } } }
+    LinkTarget { address: link[..at].clone(), place: link[at + 1..].clone() }
+}
+
+fn joined_link(address: str, place: str) -> str { if place.is_empty() { address.clone() } else { "$address#$place" } }
+
+/// Changes one part of a link, by the name of the member that has it.
+fn changed_link(link: str, name: str, value: str) -> str {
+    let own = split_link(link)
+    if name == "address" { joined_link(value, own.place) } else { joined_link(own.address, value) }
+}
+
+/// The links that a list has: those of a range, or of a whole sheet.
+fn links_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, range: Option<Range>) -> Vec<sheet_model.Area> fails { vba.Fault } {
+    let areas: Vec<sheet_model.Area> = [sheet_model.Area.whole_sheet()]
+    if range is .Some(own) { areas = m.app.book.ranges.all(own)? }
+    let index = m.app.book.index(sheet)?
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].links.len() * areas.len() / 8)?
+    let out: Vec<sheet_model.Area> = []
+    for own in m.app.book.editor.book.sheets[index].links { if touches_any(areas, own.area) { out.push(own.area) } }
+    out
+}
+
+fn link_object(mut m: vba.Machine<Excel>, sheet: u32, area: sheet_model.Area) -> vba.Value fails { vba.Fault } {
+    let range = m.app.book.ranges.add_one(sheet, area, .Cells)?
+    new_object(mut m, range_thing(LINK, range, 0))
+}
+
+fn remove_link(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let op = new_op("link")
+    op.text("range", m.app.book.name(sheet, area)?)
+    op.put("address", .Null)
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Takes the links of cells away.
+fn remove_links(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, range: Option<Range>) fails { vba.Fault } {
+    for area in links_on(mut m, ask, sheet, range)? { remove_link(mut m, ask, sheet, area)? }
+}
+
+fn links_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, range: Option<Range>, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(links_on(mut m, ask, sheet, range)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            let links = links_on(mut m, ask, sheet, range)?
+            let at = links.len()
+            if index is .Text(_) {
+                let wanted = vba.to_str(m.heap, index)?
+                vba.charge_steps(mut m, ask, links.len() * 8)?
+                for i in 0..links.len() {
+                    if !is_same_text(shown_text(mut m.app.book, sheet, links[i].top, links[i].left)?, wanted) { continue }
+                    at = i
+                    break
+                }
+            } else {
+                let number = vba.to_long(m.heap, index)?
+                if number > 0 { at = number.to_u64() - 1 }
+            }
+            if at >= links.len() { fail vba.Fault.with(9, "There is no such link.") }
+            link_object(mut m, sheet, links[at])?
+        }
+        "add" => add_link(mut m, ask, mut args)?
+        "delete" => {
+            remove_links(mut m, ask, sheet, range)?
+            .Empty
+        }
+        "parent" => sheet_value(mut m, sheet)
+        _ => { fail no_member() }
+    }
+}
+
+fn add_link(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["anchor", "address", "subaddress", "screentip", "texttodisplay"])?
+    let .Some(anchor) = m.heap.thing_of(given[0]) else { fail vba.Fault.new(13) }
+    let target = if given[1].is_missing() { "" } else { text_of(mut m, ask, given[1])? }
+    if !given[2].is_missing() { target = joined_link(target, text_of(mut m, ask, given[2])?) }
+    let tip: Option<str> = .None
+    if anchor.kind != RANGE {
+        if !given[3].is_missing() { tip = .Some(text_of(mut m, ask, given[3])?) }
+        return add_shape_link(mut m, ask, anchor, target, tip)? ?? fail vba.Fault.application("Only cells and shapes can get a link here.")
+    }
+    let range = range_in(anchor)
+    let area = m.app.book.ranges.first(range)?
+    let sheet = m.app.book.ranges.sheet(range)?
+    let op = new_op("link")
+    op.text("range", m.app.book.name(sheet, area)?)
+    op.text("address", target)
+    if !given[3].is_missing() { op.text("tip", text_of(mut m, ask, given[3])?) }
+    if !given[4].is_missing() { op.text("text", text_of(mut m, ask, given[4])?) }
+    m.app.book.apply(ask, move op.done())?
+    link_object(mut m, sheet, area)?
+}
+
+/// Goes to a place in the workbook. Nothing else opens.
+fn follow_link(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, link: str) fails { vba.Fault } {
+    let own = split_link(link)
+    if !own.address.is_empty() { fail vba.refuse(mut m, "open pages and files (Hyperlink.Follow)") }
+    let found = sheet_range(mut m, ask, m.app.active, own.place)?
+    select_range(mut m, found)?
+}
+
+/// Cells with a link, and the place of the link in its sheet.
+@derive(Copy)
+struct LinkPlace { sheet: u32, index: u64, area: sheet_model.Area, at: u64 }
+
+fn link_place(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> LinkPlace fails { vba.Fault } {
+    let sheet = m.app.book.ranges.sheet(range)?
+    let index = m.app.book.index(sheet)?
+    let area = m.app.book.ranges.first(range)?
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].links.len() / 8)?
+    for at in 0..m.app.book.editor.book.sheets[index].links.len() {
+        if m.app.book.editor.book.sheets[index].links[at].area.touches(area) { return LinkPlace { sheet, index, area, at } }
+    }
+    fail vba.Fault.with(424, "The link was deleted.")
+}
+
+fn link_tip(m: vba.Machine<Excel>, own: LinkPlace) -> Option<str> {
+    for tip in m.app.book.editor.book.sheets[own.index].link_tips { if tip.area == own.area { return .Some(tip.text.clone()) } }
+    .None
+}
+
+fn link_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let own = link_place(mut m, ask, range)?
+    let link = m.app.book.editor.book.sheets[own.index].links[own.at].text.clone()
+    match name {
+        "address" => new_text(mut m, split_link(link).address)
+        "subaddress" => new_text(mut m, split_link(link).place)
+        "screentip" => new_text(mut m, link_tip(m, own) ?? "")
+        "" | "name" | "texttodisplay" => new_text(mut m, shown_text(mut m.app.book, own.sheet, own.area.top, own.area.left)?)
+        "type" => .Long(0)
+        "range" => cells_value(mut m, own.sheet, own.area)?
+        "parent" => sheet_value(mut m, own.sheet)
+        "delete" => {
+            remove_link(mut m, ask, own.sheet, own.area)?
+            .Empty
+        }
+        "follow" => {
+            let _ = args.all()
+            follow_link(mut m, ask, link)?
+            .Bool(true)
+        }
+        "addtofavorites" | "createnewdocument" => { fail vba.refuse(mut m, "use the internet (Hyperlink.$name)") }
+        _ => { fail no_member() }
+    }
+}
+
+fn link_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) fails { vba.Fault } {
+    let own = link_place(mut m, ask, range)?
+    let link = m.app.book.editor.book.sheets[own.index].links[own.at].text.clone()
+    let tip = link_tip(m, own)
+    let text = text_of(mut m, ask, value)?
+    match name {
+        "address" | "subaddress" => link = changed_link(link, name, text)
+        "screentip" => tip = .Some(text.clone())
+        "texttodisplay" => {}
+        _ => { fail no_member() }
+    }
+    let op = new_op("link")
+    op.text("address", link)
+    op.put("tip", if tip is .Some(said) { json_text(said) } else { .Null })
+    if name == "texttodisplay" { op.text("text", text) }
+    op.text("range", m.app.book.name(own.sheet, own.area)?)
+    m.app.book.apply(ask, move op.done())?
+}

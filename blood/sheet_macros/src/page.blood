@@ -1,0 +1,319 @@
+/// How a sheet is printed.
+///
+/// The settings of a sheet that a macro makes in a row are one operation, as a recorded page setup has forty of them.
+namespace sheet_macros
+
+/// The sizes of paper by their number in Excel, with their name in operations.
+struct Paper { name: str, number: i32 }
+
+const PAPERS: [Paper; 16] = [
+    Paper { name: "letter", number: 1 }
+    Paper { name: "tabloid", number: 3 }
+    Paper { name: "ledger", number: 4 }
+    Paper { name: "legal", number: 5 }
+    Paper { name: "statement", number: 6 }
+    Paper { name: "executive", number: 7 }
+    Paper { name: "a3", number: 8 }
+    Paper { name: "a4", number: 9 }
+    Paper { name: "a5", number: 11 }
+    Paper { name: "b4", number: 12 }
+    Paper { name: "b5", number: 13 }
+    Paper { name: "folio", number: 14 }
+    Paper { name: "envelope_10", number: 20 }
+    Paper { name: "envelope_dl", number: 27 }
+    Paper { name: "envelope_c5", number: 28 }
+    Paper { name: "envelope_monarch", number: 37 }
+]
+
+const ONE_HEADER: str = "All pages of a sheet have the same header and footer here. Set them with PageSetup.CenterHeader."
+/// Characters of a header with all its parts and their marks.
+const MAX_HEADER: u64 = 255
+
+/// The parts of a header with their marks.
+const HEADER_SIDES: [str; 3] = ["left", "center", "right"]
+const HEADER_MARKS: [str; 3] = ["L", "C", "R"]
+
+/// Splits a header such as `&LName&CPage &P` into its three parts.
+fn header_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = ["", "", ""]
+    // Text without a mark is in the middle.
+    let part: u64 = 1
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '&' || at + 1 == text.len() {
+            at += 1
+            continue
+        }
+        let next = text.byte(at + 1)
+        let side: u64 = if next == 'L' { 0 } else if next == 'C' { 1 } else if next == 'R' { 2 } else { 3 }
+        if side < 3 {
+            parts[part].push(text[start..at])
+            part = side
+            start = at + 2
+        }
+        // Two signs in a row are one that is printed.
+        at += if next < 128 { 2 } else { 1 }
+    }
+    parts[part].push(text[start..text.len()])
+    parts
+}
+
+fn joined_header(parts: [str]) -> str {
+    let out = ""
+    for i in 0..parts.len { if !parts[i].is_empty() { out.push("&${HEADER_MARKS[i]}${parts[i]}") } }
+    out
+}
+
+/// Which header or footer a member means, and which part of it.
+@derive(Copy)
+struct HeaderPart { is_header: bool, side: u64 }
+
+fn header_part(name: str) -> Option<HeaderPart> {
+    for i in 0..HEADER_SIDES.len() {
+        if name == "${HEADER_SIDES[i]}header" { return .Some(HeaderPart { is_header: true, side: i }) }
+        if name == "${HEADER_SIDES[i]}footer" { return .Some(HeaderPart { is_header: false, side: i }) }
+    }
+    .None
+}
+
+/// The name of a margin in operations.
+fn margin_name(name: str) -> Option<str> {
+    match name {
+        "leftmargin" => .Some("left")
+        "rightmargin" => .Some("right")
+        "topmargin" => .Some("top")
+        "bottommargin" => .Some("bottom")
+        "headermargin" => .Some("header")
+        "footermargin" => .Some("footer")
+        _ => .None
+    }
+}
+
+/// A length of the file, in the unit of macros.
+fn margin_points(margins: sheet_model.Margins, name: str) -> vba.Value {
+    let inches = match name {
+        "left" => margins.left
+        "right" => margins.right
+        "top" => margins.top
+        "bottom" => margins.bottom
+        "header" => margins.header
+        _ => margins.footer
+    }
+    // The file has decimal numbers, which are not exact in memory.
+    .Double(std.f64.round(inches * 72.0 * 1e3) / 1e3)
+}
+
+fn count_number(count: u32) -> vba.Value { if count > 0x7fff_ffff { .Double(count.to_f64()) } else { .Long(count.to_i32()) } }
+
+/// The cells of a name that belongs to a sheet, such as those that are printed.
+fn page_cells(b: Book, index: u64, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in b.editor.book.names {
+        if own.sheet != .Some(index.to_u32()) || !is_same_text(own.name, name) { continue }
+        for part in own.formula.split(",") {
+            let pieces = part.split("!")
+            if pieces.len() > 1 { out.push(pieces[pieces.len() - 1].clone()) }
+        }
+        break
+    }
+    out
+}
+
+fn page_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if name == "parent" { return sheet_value(mut m, sheet) }
+    if is_in(name, ["leftheaderpicture", "centerheaderpicture", "rightheaderpicture"]) || name.ends_with("footerpicture") {
+        fail vba.refuse(mut m, "use other files (pictures in headers and footers)")
+    }
+    let _ = args.all()
+    if name == "evenpage" || name == "firstpage" { return new_object(mut m, thing(OTHER_PAGE)) }
+    m.app.book.refresh(ask)?
+    let index = m.app.book.index(sheet)?
+    let page = m.app.book.editor.book.sheets[index].page.clone()
+    if header_part(name) is .Some(own) {
+        let parts = header_parts(if own.is_header { page.header } else { page.footer })
+        return new_text(mut m, parts[own.side])
+    }
+    if margin_name(name) is .Some(margin) { return margin_points(page.margins, margin) }
+    match name {
+        "orientation" => .Long(if page.landscape { 2 } else { 1 })
+        "papersize" => count_number(page.paper)
+        "zoom" => if page.fit.is_some() { .Bool(false) } else { count_number(page.scale) }
+        "fittopageswide" | "fittopagestall" => {
+            let fit = page.fit ?? sheet_model.PageFit { across: 1, down: 1 }
+            let count = if name == "fittopageswide" { fit.across } else { fit.down }
+            if count == 0 { .Bool(false) } else { count_number(count) }
+        }
+        "printgridlines" => .Bool(page.gridlines)
+        "printheadings" => .Bool(page.headings)
+        "centerhorizontally" => .Bool(page.center_horizontally)
+        "centervertically" => .Bool(page.center_vertically)
+        "blackandwhite" => .Bool(page.black_and_white)
+        "draft" => .Bool(page.draft)
+        "order" => .Long(if page.over_then_down { 2 } else { 1 })
+        "firstpagenumber" => if page.first_page is .Some(number) { count_number(number) } else { .Long(-4105) }
+        "printcomments" => .Long(-4142)
+        "printerrors" => .Long(0)
+        "printnotes" | "oddandevenpagesheaderfooter" | "differentfirstpageheaderfooter" => .Bool(false)
+        "scalewithdocheaderfooter" | "alignmarginsheaderfooter" => .Bool(true)
+        "printarea" => new_text(mut m, std.text.join(page_cells(m.app.book, index, "_xlnm.Print_Area"), ","))
+        "printtitlerows" => new_text(mut m, title_cells(m.app.book, index, true))
+        "printtitlecolumns" => new_text(mut m, title_cells(m.app.book, index, false))
+        _ => { fail no_member() }
+    }
+}
+
+/// The rows, or the columns, that are on every page.
+fn title_cells(b: Book, index: u64, is_rows: bool) -> str {
+    for part in page_cells(b, index, "_xlnm.Print_Titles") {
+        let .Some(area) = sheet_model.Area.parse(part.replace("$$", "")) else { continue }
+        if if is_rows { area.is_all_cols() } else { area.is_all_rows() } { return part.clone() }
+    }
+    ""
+}
+
+fn page_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    if header_part(name) is .Some(own) {
+        let key = if own.is_header { "header" } else { "footer" }
+        let parts = header_parts(page_text(mut m, ask, sheet, key)?)
+        let text = vba.to_str(m.heap, value)?
+        if parts[own.side] == text { return }
+        parts[own.side] = text
+        let text = joined_header(parts)
+        // Excel calls a file with a longer one damaged.
+        if is_longer(text, MAX_HEADER) { fail vba.Fault.application("A header or footer has at most $MAX_HEADER characters.") }
+        return set_page(mut m, ask, sheet, key, json_text(text))?
+    }
+    if margin_name(name) is .Some(margin) {
+        let inches = vba.to_double(m.heap, value)? / 72.0
+        if !(inches >= 0.0 && inches <= 20.0) { fail vba.Fault.application("This margin does not fit on a page.") }
+        let margins = waiting_page(m, sheet, "margins")?
+        if margins.is_null() { margins = std.json.object().finish() }
+        // Points such as 50.4 are not exact in inches.
+        set_field(mut margins, margin, std.json.Value.from_f64(std.f64.round(inches * 1e6) / 1e6))
+        return set_page(mut m, ask, sheet, "margins", margins)?
+    }
+    let is_off = if value is .Bool(is_on) { !is_on } else { false }
+    match name {
+        "orientation" => set_page(mut m, ask, sheet, "orientation", json_text(if vba.to_long(m.heap, value)? == 2 { "landscape" } else { "portrait" }))?
+        "papersize" => {
+            let number = vba.to_long(m.heap, value)?
+            for paper in PAPERS { if paper.number == number { return set_page(mut m, ask, sheet, "paper", json_text(paper.name))? } }
+            fail vba.Fault.application("This size of paper cannot be chosen here.")
+        }
+        "zoom" => {
+            let fit = page_fit(mut m, ask, sheet)?
+            if is_off { return set_fit(mut m, ask, sheet, fit)? }
+            let scale = vba.to_long(m.heap, value)?
+            start_page(mut m, ask, sheet, ["fit_width", "fit_height"])?
+            set_page(mut m, ask, sheet, "no_fit", .Bool { value: true })?
+            set_page(mut m, ask, sheet, "scale", std.json.Value.from_i64(scale.to_i64()))?
+        }
+        "fittopageswide" | "fittopagestall" => {
+            let count = if is_off { 0 } else { std.num.max(vba.to_long(m.heap, value)?, 0) }
+            let fit = page_fit(mut m, ask, sheet)?
+            if name == "fittopageswide" { fit.across = count.to_u32() } else { fit.down = count.to_u32() }
+            set_fit(mut m, ask, sheet, fit)?
+        }
+        "printgridlines" => set_page_truth(mut m, ask, sheet, "gridlines", value)?
+        "centerhorizontally" => set_page_truth(mut m, ask, sheet, "center", value)?
+        "centervertically" => set_page_truth(mut m, ask, sheet, "center_vertically", value)?
+        "printheadings" => set_page_truth(mut m, ask, sheet, "headings", value)?
+        "blackandwhite" => set_page_truth(mut m, ask, sheet, "black_and_white", value)?
+        "draft" => set_page_truth(mut m, ask, sheet, "draft", value)?
+        "order" => set_page(mut m, ask, sheet, "across_first", .Bool { value: vba.to_long(m.heap, value)? == 2 })?
+        "firstpagenumber" => {
+            let number = vba.to_long(m.heap, value)?
+            set_page(mut m, ask, sheet, "first_page", if number < 0 { .Null } else { std.json.Value.from_i64(number.to_i64()) })?
+        }
+        "printarea" => set_page(mut m, ask, sheet, "print_area", json_text(printed_cells(m, value)?))?
+        "printtitlerows" | "printtitlecolumns" => {
+            let lines = printed_cells(m, value)?
+            let is_rows = name == "printtitlerows"
+            // Both are one entry of the file, so the other one has to be said again.
+            let other = if is_rows { "repeat_columns" } else { "repeat_rows" }
+            if waiting_page(m, sheet, other)?.is_null() {
+                m.app.book.refresh(ask)?
+                let kept = title_cells(m.app.book, m.app.book.index(sheet)?, !is_rows).replace("$$", "")
+                if !kept.is_empty() { set_page(mut m, ask, sheet, other, json_text(kept))? }
+            }
+            set_page(mut m, ask, sheet, if is_rows { "repeat_rows" } else { "repeat_columns" }, json_text(lines))?
+        }
+        "oddandevenpagesheaderfooter" | "differentfirstpageheaderfooter" => if truth_of(mut m, ask, value, false)? { vba.note(mut m, ONE_HEADER) }
+        "printquality" | "printcomments" | "printerrors" | "printnotes" | "scalewithdocheaderfooter" | "alignmarginsheaderfooter" => {}
+        _ => { fail no_member() }
+    }
+}
+
+/// Cells to print, or `none` for an empty text or False.
+fn printed_cells(m: vba.Machine<Excel>, value: vba.Value) -> str fails { vba.Fault } {
+    if value is .Bool(false) { return "none" }
+    let cells = vba.to_str(m.heap, value)?.replace("$$", "")
+    if cells.is_empty() { "none" } else { cells }
+}
+
+/// The macro recorder empties these headers for each page setup, which changes nothing.
+fn other_page_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) fails { vba.Fault } {
+    if name != "text" && header_part(name).is_none() { fail no_member() }
+    if !text_of(mut m, ask, value)?.is_empty() { fail vba.Fault.with(438, ONE_HEADER) }
+}
+
+fn other_page_get(mut m: vba.Machine<Excel>, name: str) -> vba.Value fails { vba.Fault } {
+    if name == "text" { return new_text(mut m, "") }
+    if header_part(name).is_none() { fail no_member() }
+    new_object(mut m, thing(OTHER_PAGE))
+}
+
+fn set_page(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, key: str, value: std.json.Value) fails { vba.Fault } {
+    set_on_sheet(mut m, ask, "page_setup", sheet, key, value)?
+}
+
+fn set_page_truth(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, key: str, value: vba.Value) fails { vba.Fault } {
+    set_page(mut m, ask, sheet, key, .Bool { value: vba.to_bool(m.heap, value)? })?
+}
+
+/// The place of the operation that takes the settings that the macro makes now, when there is one.
+fn open_page(m: vba.Machine<Excel>, sheet: u32) -> Option<u64> fails { vba.Fault } {
+    let .Some(at) = m.app.book.last_logged() else { return .None }
+    let index = m.app.book.index(sheet)?
+    let is_own = field_is(m.app.book.log[at], "op", "page_setup") && field_is(m.app.book.log[at], "sheet", m.app.book.editor.book.sheets[index].name)
+    if is_own { .Some(at) } else { .None }
+}
+
+/// What the macro just said about a page and what is not in the workbook yet.
+fn waiting_page(m: vba.Machine<Excel>, sheet: u32, key: str) -> std.json.Value fails { vba.Fault } {
+    let .Some(at) = open_page(m, sheet)? else { return .Null }
+    if m.app.book.log[at].get_view(key) is .Some(own) { own.to_owned() } else { .Null }
+}
+
+/// Takes settings back that the last operation has, when others take their place.
+fn start_page(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, without: [str]) fails { vba.Fault } {
+    let .Some(at) = open_page(m, sheet)? else { return }
+    let is_any = false
+    for key in without { if has_field(m.app.book.log[at], key) { is_any = true } }
+    if is_any { m.app.book.revise(ask, at, without_fields(m.app.book.log[at], without))? }
+}
+
+/// The header or the footer with all three parts.
+fn page_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, key: str) -> str fails { vba.Fault } {
+    if waiting_page(m, sheet, key)?.as_str() is .Some(text) { return text }
+    m.app.book.refresh(ask)?
+    let index = m.app.book.index(sheet)?
+    if key == "header" { m.app.book.editor.book.sheets[index].page.header.clone() } else { m.app.book.editor.book.sheets[index].page.footer.clone() }
+}
+
+/// How many pages the sheet is fitted to, across and down.
+fn page_fit(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) -> sheet_model.PageFit fails { vba.Fault } {
+    let across = waiting_page(m, sheet, "fit_width")?.as_f64()
+    let down = waiting_page(m, sheet, "fit_height")?.as_f64()
+    if across is .Some(wide) { if down is .Some(tall) { return sheet_model.PageFit { across: wide.to_u32(), down: tall.to_u32() } } }
+    m.app.book.refresh(ask)?
+    m.app.book.editor.book.sheets[m.app.book.index(sheet)?].page.fit ?? sheet_model.PageFit { across: 1, down: 1 }
+}
+
+fn set_fit(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, fit: sheet_model.PageFit) fails { vba.Fault } {
+    start_page(mut m, ask, sheet, ["scale", "no_fit"])?
+    set_page(mut m, ask, sheet, "fit_width", std.json.Value.from_u64(fit.across.to_u64()))?
+    set_page(mut m, ask, sheet, "fit_height", std.json.Value.from_u64(fit.down.to_u64()))?
+}

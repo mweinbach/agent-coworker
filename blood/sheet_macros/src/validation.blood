@@ -1,0 +1,292 @@
+/// Rules for what can be typed into cells, with their messages.
+namespace sheet_macros
+
+struct CheckKind { name: str, in_file: str }
+
+/// The kinds by their number in Excel, which starts at 0: the name in operations, and the one in the file.
+const CHECK_KINDS: [CheckKind; 8] = [
+    CheckKind { name: "any", in_file: "none" }
+    CheckKind { name: "whole", in_file: "whole" }
+    CheckKind { name: "decimal", in_file: "decimal" }
+    CheckKind { name: "list", in_file: "list" }
+    CheckKind { name: "date", in_file: "date" }
+    CheckKind { name: "time", in_file: "time" }
+    CheckKind { name: "text_length", in_file: "textLength" }
+    CheckKind { name: "custom", in_file: "custom" }
+]
+/// What happens with other values, by its number in Excel, which starts at 1.
+const ALERTS: [str; 3] = ["stop", "warning", "information"]
+
+/// The rule that is being set up, whose operations can still take more.
+struct OpenRule { sheet: u32, opening: u32, areas: Vec<sheet_model.Area>, places: Vec<u64> }
+
+/// The place of a text in a list, or 0.
+fn listed_place(list: [str], wanted: str) -> i32 {
+    for i in 0..list.len { if list[i] == wanted { return i.to_i32() } }
+    0
+}
+
+/// A limit of the file for an operation.
+fn limit_of(mut m: vba.Machine<Excel>, formula: str) -> std.json.Value {
+    if typed_number(mut m, formula) is .Some(number) { std.json.Value.from_f64(number) } else { json_text("=$formula") }
+}
+
+/// Choices are written into the file as one quoted text.
+fn quoted_choices(formula: str) -> Option<str> {
+    if formula.len() < 2 || !formula.starts_with("\"") || !formula.ends_with("\"") { return .None }
+    .Some(formula[1..formula.len() - 1].clone())
+}
+
+fn choices_json(text: str) -> std.json.Value {
+    if text.starts_with("=") { return json_text(text) }
+    let words: Vec<std.json.Value> = []
+    for word in text.split(",") {
+        let own = word.trim()
+        if !own.is_empty() { words.push(json_text(own)) }
+    }
+    json_list(move words)
+}
+
+/// The operation that makes a rule of the file again.
+fn rule_operation(mut m: vba.Machine<Excel>, rule: sheet_model.Validation) -> std.json.Value {
+    let kind = "any"
+    for own in CHECK_KINDS { if own.in_file == rule.kind { kind = own.name.clone() } }
+    let op = new_op("validation")
+    op.text("type", kind)
+    op.truth("allow_other", !rule.show_error)
+    op.text("style", rule.alert)
+    op.truth("ignore_blank", rule.ignore_blank)
+    op.truth("dropdown", !rule.hide_dropdown)
+    op.truth("show_message", rule.show_message)
+    if !rule.title.is_empty() { op.text("title", rule.title) }
+    if !rule.message.is_empty() { op.text("message", rule.message) }
+    if !rule.error_title.is_empty() { op.text("error_title", rule.error_title) }
+    if !rule.error.is_empty() { op.text("error", rule.error) }
+    let first = rule.formula1 ?? ""
+    match kind {
+        "any" => {}
+        "list" => op.put("list", if quoted_choices(first) is .Some(words) { choices_json(words.replace("\"\"", "\"")) } else { json_text("=$first") })
+        "custom" => op.text("value", "=$first")
+        _ => {
+            let operator = "between"
+            for own in COMPARISONS { if own.in_file == rule.operator { operator = own.name.clone() } }
+            op.text("operator", operator)
+            op.put("value", limit_of(mut m, first))
+            if rule.formula2 is .Some(second) { op.put("value2", limit_of(mut m, second)) }
+        }
+    }
+    op.done()
+}
+
+/// The rule of the first cell of a range.
+fn validation_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> sheet_model.Validation fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let area = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    let looked: u64 = 0
+    let found: Option<sheet_model.Validation> = .None
+    for rule in m.app.book.editor.book.sheets[index].validations {
+        looked += rule.areas.len()
+        if !rule.areas.any({ a => a.contains(area.top, area.left) }) { continue }
+        found = .Some(rule.clone())
+        break
+    }
+    vba.charge_steps(mut m, ask, looked / 16)?
+    found ?? fail vba.Fault.application("The cells have no rule for what can be typed into them.")
+}
+
+/// Writes down that cells have no rule any more, and gives the places in the log.
+fn clear_rules(mut m: vba.Machine<Excel>, range: Range) fails { vba.Fault } {
+    let sheet = m.app.book.ranges.sheet(range)?
+    m.app.book.guard_part(sheet, "validation")?
+    for area in m.app.book.ranges.all(range)? {
+        let op = new_op("clear_validation")
+        op.text("range", m.app.book.name(sheet, area)?)
+        let _ = m.app.book.note(move op.done())?
+    }
+}
+
+/// Gives cells a rule in place of the one that they have.
+fn put_rule(mut m: vba.Machine<Excel>, range: Range, op: std.json.Value) fails { vba.Fault } {
+    let sheet = m.app.book.ranges.sheet(range)?
+    m.app.book.guard_part(sheet, "validation")?
+    let areas = m.app.book.ranges.all(range)?
+    let places: Vec<u64> = []
+    for area in areas {
+        let own = m.app.book.name(sheet, area)?
+        let clear = new_op("clear_validation")
+        clear.text("range", own)
+        let _ = m.app.book.note(move clear.done())?
+        let new = op.clone()
+        set_field(mut new, "range", json_text(own))
+        m.app.book.count_text(own)?
+        places.push(m.app.book.note(move new)?)
+    }
+    m.app.sheet_state.open_rule = .Some(OpenRule { sheet, opening: m.app.openings, areas, places })
+}
+
+/// A limit as it was typed. Dates and times are numbers in the file.
+fn typed_limit(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, kind: str, value: vba.Value) -> std.json.Value fails { vba.Fault } {
+    if kind == "date" || kind == "time" {
+        let found = vba.plain(mut m, ask, value)?
+        if found is .Date(day) { return std.json.Value.from_f64(day) }
+        if sheet_model.parse_date_time(vba.to_str(m.heap, found)?, m.app.book.editor.book.date1904) is .Some(day) { return std.json.Value.from_f64(day.value) }
+    }
+    limit_json(mut m, ask, value)?
+}
+
+/// Validation.Add, and Validation.Modify with the operation for the old rule.
+fn add_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args, old: std.json.Value) fails { vba.Fault } {
+    let given = args.bind(["type", "alertstyle", "operator", "formula1", "formula2"])?
+    let op = old.clone()
+    if !given[0].is_missing() {
+        let number = long_of(mut m, ask, given[0], 0)?
+        if number < 0 || number.to_u64() >= CHECK_KINDS.len() { fail vba.Fault.new(5) }
+        op = without_fields(op, ["list", "value", "value2", "operator"])
+        set_field(mut op, "type", json_text(CHECK_KINDS[number.to_u64()].name))
+    }
+    if !given[1].is_missing() {
+        let number = long_of(mut m, ask, given[1], 1)?
+        if number < 1 || number.to_u64() > ALERTS.len() { fail vba.Fault.new(5) }
+        set_field(mut op, "style", json_text(ALERTS[number.to_u64() - 1]))
+    }
+    let kind = field_text(op, "type") ?? "any"
+    match kind {
+        "any" => {}
+        "list" | "custom" => {
+            if !given[3].is_missing() {
+                let text = text_of(mut m, ask, given[3])?
+                m.app.book.count_text(text)?
+                if kind == "list" { set_field(mut op, "list", choices_json(text)) } else { set_field(mut op, "value", json_text(text)) }
+            }
+        }
+        _ => {
+            if !given[2].is_missing() || !has_field(op, "operator") { set_field(mut op, "operator", json_text(comparison_name(long_of(mut m, ask, given[2], 1)?)?)) }
+            if !given[3].is_missing() { set_field(mut op, "value", typed_limit(mut m, ask, kind, given[3])?) }
+            if !given[4].is_missing() { set_field(mut op, "value2", typed_limit(mut m, ask, kind, given[4])?) }
+        }
+    }
+    // What came before has to be fine, so that a mistake is in this rule.
+    m.app.book.refresh(ask)?
+    let start = m.app.book.log.len()
+    put_rule(mut m, range, op)?
+    // Rules that are not possible are found now, at the line that made them. They are taken back, so that the macro can go on.
+    m.app.book.refresh(ask) catch {
+        fault => {
+            m.app.sheet_state.open_rule = .None
+            for at in start..m.app.book.log.len() { m.app.book.log[at] = .Null }
+            fail fault
+        }
+    }
+}
+
+/// An object without some of its fields.
+fn without_fields(op: std.json.Value, names: [str]) -> std.json.Value {
+    let .Object { keys, values } = op else { return op.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { if !is_in(keys[i], names) { out.push(keys[i], values[i]) } }
+    out.finish()
+}
+
+fn validation_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "add" => {
+            add_rule(mut m, ask, range, mut args, new_op("validation").done())?
+            return .Empty
+        }
+        "delete" => {
+            clear_rules(mut m, range)?
+            return .Empty
+        }
+        "parent" => { return range_value(mut m, range) }
+        _ => {}
+    }
+    let rule = validation_of(mut m, ask, range)?
+    match name {
+        "modify" => {
+            let old = rule_operation(mut m, rule)
+            add_rule(mut m, ask, range, mut args, old)?
+            .Empty
+        }
+        "type" => {
+            let number: i32 = 0
+            for i in 0..CHECK_KINDS.len() { if CHECK_KINDS[i].in_file == rule.kind { number = i.to_i32() } }
+            .Long(number)
+        }
+        "operator" => {
+            let number: i32 = 1
+            for i in 0..COMPARISONS.len() { if COMPARISONS[i].in_file == rule.operator { number = i.to_i32() + 1 } }
+            .Long(number)
+        }
+        "alertstyle" => .Long(listed_place(ALERTS, rule.alert) + 1)
+        "formula1" | "formula2" => shown_limit(mut m, range, rule, if name == "formula1" { rule.formula1 ?? "" } else { rule.formula2 ?? "" })?
+        "ignoreblank" => .Bool(rule.ignore_blank)
+        "incelldropdown" => .Bool(!rule.hide_dropdown)
+        "showinput" => .Bool(rule.show_message)
+        "showerror" => .Bool(rule.show_error)
+        "inputtitle" => new_text(mut m, rule.title)
+        "inputmessage" => new_text(mut m, rule.message)
+        "errortitle" => new_text(mut m, rule.error_title)
+        "errormessage" => new_text(mut m, rule.error)
+        "imemode" => .Long(0)
+        _ => { fail no_member() }
+    }
+}
+
+/// A limit of the file as macros read it.
+fn shown_limit(mut m: vba.Machine<Excel>, range: Range, rule: sheet_model.Validation, given: str) -> vba.Value fails { vba.Fault } {
+    let formula = given.clone()
+    // Cells of the same sheet are read without its name.
+    let own = "${sheet_formulas.quote_sheet(m.app.book.editor.book.sheets[index_of(m, range)?].name)}!"
+    if formula.starts_with(own) {
+        let cells = formula[own.len()..].clone()
+        if sheet_model.Area.parse(cells.replace("$$", "")).is_some() { formula = cells }
+    }
+    // Choices are read without the quotes of the file.
+    if rule.kind == "list" { if quoted_choices(formula) is .Some(choices) { return new_text(mut m, choices) } }
+    let number = typed_number(mut m, formula)
+    if number is .Some(day) && (rule.kind == "date" || rule.kind == "time") {
+        let text = vba.to_str(m.heap, .Date(day))?
+        return new_text(mut m, text)
+    }
+    new_text(mut m, if formula.is_empty() || number.is_some() { formula } else { "=$formula" })
+}
+
+fn validation_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, given: vba.Value) fails { vba.Fault } {
+    let key = match name {
+        "inputtitle" => "title"
+        "inputmessage" => "message"
+        "errortitle" => "error_title"
+        "errormessage" => "error"
+        "ignoreblank" => "ignore_blank"
+        "incelldropdown" => "dropdown"
+        "showinput" => "show_message"
+        "showerror" => "allow_other"
+        "imemode" => { return }
+        _ => { fail no_member() }
+    }
+    let value: std.json.Value = .Null
+    if is_in(key, ["title", "message", "error_title", "error"]) {
+        let text = text_of(mut m, ask, given)?
+        m.app.book.count_text(text)?
+        value = json_text(text)
+    } else {
+        value = .Bool { value: truth_of(mut m, ask, given, true)? != (key == "allow_other") }
+    }
+    let areas = m.app.book.ranges.all(range)?
+    let places: Vec<u64> = []
+    if m.app.sheet_state.open_rule is .Some(open) {
+        let is_same = open.opening == m.app.openings && open.sheet == m.app.book.ranges.sheet(range)? && open.areas == areas && !open.places.is_empty()
+        if is_same && m.app.book.last_logged() is .Some(last) {
+            if open.places[open.places.len() - 1] == last && open.places.all({ at => m.app.book.is_waiting(at) }) { places = open.places.clone() }
+        }
+    }
+    if !places.is_empty() {
+        for at in places { m.app.book.revise_field(ask, at, key, value)? }
+        return
+    }
+    let rule = validation_of(mut m, ask, range)?
+    let op = rule_operation(mut m, rule)
+    set_field(mut op, key, value)
+    put_rule(mut m, range, op)?
+}

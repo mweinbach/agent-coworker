@@ -1,28 +1,24 @@
 /// The other things of a sheet: tables, filters, sorting, conditions, checks, notes, links, outlines, pages, and protection.
 ///
-/// They are not here yet. Each function below is called at the right place already, so they only have to be filled in. Kinds of things
+/// Those from [[FEATURES]] on are in `features.blood`. Tables, filters and sorting are not here yet. Each function below is called at the right place already, so they only have to be filled in. Kinds of things
 /// from [[SHEET_THINGS]] on belong here, see `things.blood`. A `None` or `false` says that there is no such member.
 namespace sheet_macros
 
 /// What the things of a sheet have to remember while macros run, such as the cells of an AdvancedFilter.
-@derive(Copy)
-struct SheetThings {}
+struct SheetThings {
+    /// The rule for typing whose members the macro sets now.
+    open_rule: Option<OpenRule> = .None
+}
 
 /// Holds the cells again that are kept here, after the End statement let go of all.
 fn SheetThings.hold_again(s: SheetThings, mut ranges: Ranges) {}
 
-const LATER_OF_RANGE: [str; 29] = [
-    "outlinelevel", "showdetail", "pagebreak", "validation", "formatconditions", "hyperlinks", "comment", "commentthreaded"
-    "listobject", "clearhyperlinks", "clearcomments", "clearnotes", "addcomment", "addcommentthreaded", "notetext", "sort", "autofilter"
-    "removeduplicates", "texttocolumns", "advancedfilter", "subtotal", "removesubtotal", "consolidate", "goalseek", "dataseries"
-    "ungroup", "group", "autooutline", "clearoutline"
+const LATER_OF_RANGE: [str; 11] = [
+    "listobject", "sort", "autofilter", "removeduplicates", "texttocolumns", "advancedfilter", "subtotal", "removesubtotal", "consolidate"
+    "goalseek", "dataseries"
 ]
-const LATER_OF_SHEET: [str; 19] = [
-    "protect", "unprotect", "protectcontents", "protectdrawingobjects", "protectscenarios", "protectionmode", "protection"
-    "hpagebreaks", "vpagebreaks", "resetallpagebreaks", "listobjects", "hyperlinks", "outline", "sort", "pagesetup", "autofilter"
-    "showalldata", "comments", "commentsthreaded"
-]
-const LATER_OF_WORKBOOK: [str; 3] = ["protect", "unprotect", "tablestyles"]
+const LATER_OF_SHEET: [str; 4] = ["listobjects", "sort", "autofilter", "showalldata"]
+const LATER_OF_WORKBOOK: [str; 1] = ["tablestyles"]
 const LATER_OF_APPLICATION: [str; 5] = ["customlistcount", "addcustomlist", "deletecustomlist", "getcustomlistcontents", "getcustomlistnum"]
 
 /// Says that a member is not here yet. All members that wait for their engineer fail with this sentence.
@@ -31,12 +27,11 @@ fn later(owner: str, name: str) -> vba.Fault { vba.Fault.with(438, "$owner.$name
 /// Members of a range.
 fn sheet_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
     if is_in(name, LATER_OF_RANGE) { fail later("Range", name) }
-    .None
+    feature_range_get(mut m, ask, range, name, mut args)?
 }
 
 fn put_sheet_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
-    if name == "outlinelevel" || name == "showdetail" || name == "pagebreak" { fail later("Range", name) }
-    false
+    feature_range_put(mut m, ask, range, name, value)?
 }
 
 /// Members of a sheet.
@@ -45,12 +40,12 @@ fn sheet_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, she
         if m.app.book.editor.book.sheets[m.app.book.index(sheet)?].auto_filter.is_none() { return .Some(.Nothing) }
     }
     if is_in(name, LATER_OF_SHEET) { fail later("Worksheet", name) }
-    .None
+    feature_sheet_get(mut m, ask, sheet, name, mut args)?
 }
 
 fn sheet_workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
     if is_in(name, LATER_OF_WORKBOOK) { fail later("Workbook", name) }
-    .None
+    feature_workbook_get(mut m, ask, name, mut args)?
 }
 
 fn sheet_application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
@@ -60,20 +55,22 @@ fn sheet_application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Repl
 
 /// Members of the kinds of things that belong here.
 fn get_sheet_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if t.kind & 0xffff >= FEATURES { return get_feature(mut m, ask, t, name, mut args)? }
     fail no_member()
 }
 
 fn put_sheet_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    if t.kind & 0xffff >= FEATURES { return put_feature(mut m, ask, t, name, value)? }
     fail no_member()
 }
 
-fn sheet_thing_type(t: vba.Thing) -> str { "Object" }
+fn sheet_thing_type(t: vba.Thing) -> str { if t.kind & 0xffff >= FEATURES { feature_type(t) } else { "Object" } }
 
 /// Whether a thing is also of another class than [[sheet_thing_type]] says. The class is in lower case.
-fn is_a_sheet_thing(t: vba.Thing, class: str) -> bool { false }
+fn is_a_sheet_thing(t: vba.Thing, class: str) -> bool { t.kind & 0xffff >= FEATURES && is_a_feature(t, class) }
 
 /// Whether two things of the same kind, whose numbers differ, are the same.
-fn is_same_sheet_thing(a: vba.Thing, b: vba.Thing) -> bool { false }
+fn is_same_sheet_thing(e: Excel, a: vba.Thing, b: vba.Thing) -> bool { a.kind & 0xffff >= FEATURES && is_same_feature(e, a, b) }
 
 /// Whether some rows may be hidden by a filter.
 fn is_filter_on(m: vba.Machine<Excel>, sheet: u32) -> bool fails { vba.Fault } {
@@ -119,17 +116,6 @@ fn columns_without_rules(area: sheet_model.Area, rules: [sheet_model.FilterColum
     out
 }
 
-/// Takes the notes of cells away.
-fn remove_notes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) fails { vba.Fault } {
-    let index = m.app.book.index(sheet)?
-    if !m.app.book.editor.book.sheets[index].comments.any({ c => area.contains(c.row, c.col) }) { return }
-    m.app.book.guard_part(sheet, "objects")?
-    let op = new_op("note")
-    op.text("range", m.app.book.name(sheet, area)?)
-    op.put("text", .Null)
-    m.app.book.apply(ask, move op.done())?
-}
-
 /// Deletes rows of a table when the cells are whole rows of it, which `Range.Delete` does for them. Says whether it did.
 fn delete_table_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> bool fails { vba.Fault } {
     let _ = m.app.book.index(sheet)?
@@ -138,6 +124,5 @@ fn delete_table_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, s
 
 /// The link of a cell as an object, for the event about it.
 fn link_value(mut m: vba.Machine<Excel>, sheet: u32, area: sheet_model.Area) -> vba.Value fails { vba.Fault } {
-    let _ = m.app.book.index(sheet)?
-    .Nothing
+    link_object(mut m, sheet, area)?
 }

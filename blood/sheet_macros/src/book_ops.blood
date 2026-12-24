@@ -153,6 +153,7 @@ fn Book.note(mut b: Book, move op: std.json.Value) -> u64 fails { vba.Fault } {
 /// Replaces an operation in the log. Null takes it out. When the editor has applied it already, it goes back to before that and
 /// applies what follows again.
 fn Book.revise(mut b: Book, ask: vba.Request -> vba.Reply, at: u64, move op: std.json.Value) fails { vba.Fault } {
+    b.guard_revision(at)?
     b.log[at] = op
     if at >= b.applied { return }
     b.drop_draft()

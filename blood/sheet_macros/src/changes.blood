@@ -26,6 +26,10 @@ fn sized(area: sheet_model.Area, rows: u64, cols: u64) -> sheet_model.Area {
 /// How many rows or columns a copy fills: the whole target when it fits into that evenly.
 fn copied_size(to: u32, from: u32) -> u64 { if to % from == 0 { to.to_u64() } else { from.to_u64() } }
 
+fn copied_area(from: sheet_model.Area, to: sheet_model.Area) -> sheet_model.Area {
+    sized(to, copied_size(to.rows(), from.rows()), copied_size(to.cols(), from.cols()))
+}
+
 /// The number of a column that is given as a number or in letters, counted from 1.
 fn column_in(value: std.json.Value) -> Option<u64> {
     if value.as_str() is .Some(letters) {
@@ -69,7 +73,7 @@ fn changed_cells(op: std.json.Value) -> Vec<NamedPlace> {
         "copy" if !is_look => {
             let .Some(from) = place_in(op, "from") else { return out }
             let .Some(to) = place_in(op, "to") else { return out }
-            to.area = sized(to.area, copied_size(to.area.rows(), from.area.rows()), copied_size(to.area.cols(), from.area.cols()))
+            to.area = copied_area(from.area, to.area)
             out.push(to)
         }
         "move" => {

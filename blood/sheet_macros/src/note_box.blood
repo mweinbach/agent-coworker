@@ -1,0 +1,327 @@
+/// The box of a note, which macros use as a shape, and the text in it with its parts.
+///
+/// Only the size of a box and its text change. Its place, its colors and its font stay as they are, which the person is told.
+namespace sheet_macros
+
+const NOTE_LOOKS: str = "The places and colors of the boxes of notes stay as they are."
+const LOOKS_LEFT_OUT: str = "Some looks of shapes, such as shadows, were left out."
+
+/// The parts of a box, in the last bits of the detail of [[NOTE_PART]].
+const BOX_FRAME: u64 = 0
+const BOX_TEXT: u64 = 1
+const BOX_FONT: u64 = 2
+const BOX_FONT_FILL: u64 = 3
+const BOX_FONT_COLOR: u64 = 4
+const BOX_PARAGRAPH: u64 = 5
+
+/// Letters of a text, by the number of the first one and how many there are. A `start` of 0 means all.
+@derive(Copy)
+struct BoxLetters { start: u32 = 0, length: u32 = 0 }
+
+/// No note has as many letters.
+const MOST_BOX_LETTERS: i32 = 0x3fff_ffff
+
+fn box_detail(part: u64, letters: BoxLetters) -> u64 { part | letters.start.to_u64() << 4 | letters.length.to_u64() << 34 }
+
+fn box_part(detail: u64) -> u64 { detail & 15 }
+
+fn box_letters(detail: u64) -> BoxLetters {
+    BoxLetters { start: ((detail >> 4) & 0x3fff_ffff).to_u32(), length: ((detail >> 34) & 0x3fff_ffff).to_u32() }
+}
+
+fn box_part_type(detail: u64) -> str {
+    match box_part(detail) {
+        BOX_FRAME => "TextFrame"
+        BOX_TEXT => "Characters"
+        BOX_FONT => "Font"
+        BOX_FONT_FILL => "FillFormat"
+        BOX_FONT_COLOR => "ColorFormat"
+        _ => "ParagraphFormat"
+    }
+}
+
+/// Whether it is of a class of newer versions, by its name in lower case.
+fn is_a_box_part(detail: u64, class: str) -> bool {
+    match box_part(detail) {
+        BOX_FRAME => class == "textframe2"
+        BOX_TEXT => class == "textrange2"
+        BOX_FONT => class == "font2"
+        _ => false
+    }
+}
+
+fn box_part_value(mut m: vba.Machine<Excel>, range: Range, part: u64, letters: BoxLetters) -> vba.Value {
+    new_object(mut m, range_thing(NOTE_PART, range, box_detail(part, letters)))
+}
+
+/// What Characters or TextRange means with its arguments.
+fn letters_given(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> BoxLetters fails { vba.Fault } {
+    let given = args.bind(["start", "length"])?
+    if given[0].is_missing() && given[1].is_missing() { return BoxLetters {} }
+    let start = std.num.clamp(long_of(mut m, ask, given[0], 1)?, 1, MOST_BOX_LETTERS)
+    let length = std.num.clamp(long_of(mut m, ask, given[1], MOST_BOX_LETTERS)?, 0, MOST_BOX_LETTERS)
+    BoxLetters { start: start.to_u32(), length: length.to_u32() }
+}
+
+fn note_size(m: vba.Machine<Excel>, own: NoteCell, at: u64) -> sheet_model.Size {
+    m.app.book.editor.book.sheets[own.index].comments[at].size ?? USUAL_NOTE
+}
+
+fn note_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> str fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    m.app.book.editor.book.sheets[own.index].comments[at].text.clone()
+}
+
+fn note_box_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    let size = note_size(m, own, at)
+    match name {
+        "width" => .Double(size.width)
+        "height" => .Double(size.height)
+        "left" | "top" => {
+            let place = size_of(m.app.book.editor.book.sheets[own.index], own.cell, name)
+            if name == "top" { return place }
+            // The box is beside its cell.
+            let width = size_of(m.app.book.editor.book.sheets[own.index], own.cell, "width")
+            .Double(vba.to_double(m.heap, place)? + vba.to_double(m.heap, width)? + 11.0)
+        }
+        "textframe" | "textframe2" => box_part_value(mut m, range, BOX_FRAME, BoxLetters {})
+        "characters" | "textrange" => {
+            let letters = letters_given(mut m, ask, mut args)?
+            box_part_value(mut m, range, BOX_TEXT, letters)
+        }
+        "visible" => .Bool(m.app.book.editor.book.sheets[own.index].comments[at].is_shown)
+        "type" => .Long(4)
+        "name" => new_text(mut m, "Comment")
+        "scalewidth" | "scaleheight" => {
+            let given = args.bind(["factor", "relativetooriginalsize", "scale"])?
+            let factor = number_of(mut m, ask, given[0])?
+            let is_width = name == "scalewidth"
+            let new = (if is_width { size.width } else { size.height }) * factor
+            note_box_put(mut m, ask, range, if is_width { "width" } else { "height" }, .Double(new))?
+            .Empty
+        }
+        "parent" => new_object(mut m, range_thing(NOTE, range, 0))
+        "select" | "incrementleft" | "incrementtop" | "zorder" => {
+            let _ = args.all()
+            .Empty
+        }
+        "fill" | "line" | "shadow" | "threed" | "placement" | "autoshapetype" => {
+            vba.note(mut m, NOTE_LOOKS)
+            new_object(mut m, thing(DECORATION))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn note_box_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) fails { vba.Fault } {
+    let own = note_cell(m, range)?
+    let at = known_comment(mut m, ask, own)?
+    match name {
+        "width" | "height" => {
+            check_note(m, own, at)?
+            let points = points_of(mut m, ask, value)?
+            log_note(mut m, ask, own, name, std.json.Value.from_f64(points))?
+            m.app.book.draft_sheet(own.index)
+            let size = note_size(m, own, at)
+            if name == "width" { size.width = points } else { size.height = points }
+            m.app.book.editor.book.sheets[own.index].comments[at].size = .Some(size)
+        }
+        "visible" => note_put(mut m, ask, range, name, value)?
+        "left" | "top" | "placement" | "autoshapetype" | "name" | "locked" | "alternativetext" | "lockaspectratio" => vba.note(mut m, NOTE_LOOKS)
+        _ => { fail no_member() }
+    }
+}
+
+/// Gives a box the size of its text.
+fn fit_note(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) fails { vba.Fault } {
+    let size = fitting_note(note_text(mut m, ask, range)?)
+    note_box_put(mut m, ask, range, "width", .Double(size.width))?
+    note_box_put(mut m, ask, range, "height", .Double(size.height))?
+}
+
+fn note_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, detail: u64, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if name == "parent" { return new_object(mut m, range_thing(NOTE_BOX, range, 0)) }
+    let letters = box_letters(detail)
+    match box_part(detail) {
+        BOX_FRAME => frame_get(mut m, ask, range, name, mut args)?
+        BOX_TEXT => box_text_get(mut m, ask, range, letters, name, mut args)?
+        BOX_FONT => {
+            match name {
+                "fill" => { return box_part_value(mut m, range, BOX_FONT_FILL, letters) }
+                "line" | "shadow" | "glow" | "reflection" => { return left_out(mut m) }
+                _ => {}
+            }
+            let _ = note_text(mut m, ask, range)?
+            // The file has no look for it, so it is that of a new shape.
+            match name {
+                "" | "name" => new_text(mut m, m.app.book.editor.book.theme.minor_font)
+                "size" => .Double(11.0)
+                "bold" | "italic" => .Bool(false)
+                "underline" => .Long(-4142)
+                "color" => .Long(0)
+                _ => { fail no_member() }
+            }
+        }
+        BOX_FONT_FILL => match name {
+            "forecolor" => box_part_value(mut m, range, BOX_FONT_COLOR, letters)
+            "solid" => {
+                let _ = args.all()
+                .Empty
+            }
+            "backcolor" => left_out(mut m)
+            _ => { fail no_member() }
+        }
+        BOX_FONT_COLOR => match name {
+            "" | "rgb" => .Long(0)
+            "tintandshade" | "brightness" => .Double(0.0)
+            "type" => .Long(1)
+            _ => { fail no_member() }
+        }
+        _ => match name {
+            "alignment" => .Long(1)
+            "bullet" | "tabstops" => left_out(mut m)
+            _ => { fail no_member() }
+        }
+    }
+}
+
+fn left_out(mut m: vba.Machine<Excel>) -> vba.Value {
+    vba.note(mut m, LOOKS_LEFT_OUT)
+    new_object(mut m, thing(DECORATION))
+}
+
+fn frame_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "characters" | "textrange" => {
+            let letters = letters_given(mut m, ask, mut args)?
+            box_part_value(mut m, range, BOX_TEXT, letters)
+        }
+        "ruler" | "column" | "threed" | "warpformat" => left_out(mut m)
+        "hastext" => .Long(if note_text(mut m, ask, range)?.is_empty() { 0 } else { -1 })
+        "text" | "caption" => new_text(mut m, note_text(mut m, ask, range)?)
+        "horizontalalignment" => .Long(-4131)
+        "verticalalignment" => .Long(-4160)
+        "verticalanchor" => .Long(1)
+        "wordwrap" => .Long(-1)
+        "autosize" => .Bool(false)
+        _ => { fail no_member() }
+    }
+}
+
+fn box_text_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, letters: BoxLetters, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "characters" => {
+            let inner = letters_given(mut m, ask, mut args)?
+            box_part_value(mut m, range, BOX_TEXT, inner)
+        }
+        "font" => box_part_value(mut m, range, BOX_FONT, letters)
+        "paragraphformat" => box_part_value(mut m, range, BOX_PARAGRAPH, BoxLetters {})
+        "insertafter" | "insertbefore" => {
+            let given = args.bind(["newtext"])?
+            let text = text_of(mut m, ask, given[0])?
+            let old = note_text(mut m, ask, range)?
+            write_note(mut m, ask, range, if name == "insertafter" { "$old$text" } else { "$text$old" })?
+            box_part_value(mut m, range, BOX_TEXT, BoxLetters {})
+        }
+        "delete" => {
+            put_letters(mut m, ask, range, letters, "")?
+            .Empty
+        }
+        "" | "text" | "caption" => {
+            let text = note_text(mut m, ask, range)?
+            new_text(mut m, if letters.start == 0 { text } else { characters_of(text, letters.start.to_u64() - 1, letters.length.to_u64()) })
+        }
+        "count" | "length" => .Long(std.text.char_count(note_text(mut m, ask, range)?).to_i32())
+        _ => { fail no_member() }
+    }
+}
+
+/// Puts a text in the place of some letters.
+fn put_letters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, letters: BoxLetters, new: str) fails { vba.Fault } {
+    if letters.start == 0 { return write_note(mut m, ask, range, new)? }
+    let old = note_text(mut m, ask, range)?
+    let from = byte_at(old, 0, letters.start.to_u64() - 1)
+    let to = byte_at(old, from, letters.length.to_u64())
+    write_note(mut m, ask, range, "${old[..from]}$new${old[to..]}")?
+}
+
+fn note_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, detail: u64, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let part = box_part(detail)
+    let letters = box_letters(detail)
+    if letters.start > 0 && part != BOX_TEXT {
+        let count = std.text.char_count(note_text(mut m, ask, range)?)
+        if letters.start != 1 || letters.length.to_u64() < count {
+            vba.note(mut m, "Letters inside of a shape have the look of its whole text.")
+            return
+        }
+    }
+    match part {
+        BOX_FRAME => match name {
+            "" | "text" | "caption" | "value" => write_note(mut m, ask, range, text_of(mut m, ask, value)?)?
+            "horizontalalignment" | "verticalalignment" | "verticalanchor" => {
+                let _ = vba.to_long(m.heap, value)?
+                vba.note(mut m, NOTE_LOOKS)
+            }
+            "autosize" => {
+                let is_on = if value is .Bool(own) { own } else { vba.to_long(m.heap, value)? == 1 }
+                if is_on { fit_note(mut m, ask, range)? }
+            }
+            "marginleft" | "marginright" | "margintop" | "marginbottom" | "automargins" | "wordwrap" | "orientation" | "readingorder"
+                | "horizontaloverflow" | "verticaloverflow" | "horizontalanchor" | "nottext" | "pathformat" => vba.note(mut m, LOOKS_LEFT_OUT)
+            _ => { fail no_member() }
+        }
+        BOX_TEXT => {
+            if !is_in(name, ["", "text", "caption"]) && !(name == "value" && letters.start == 0) { fail no_member() }
+            put_letters(mut m, ask, range, letters, text_of(mut m, ask, value)?)?
+        }
+        BOX_FONT => {
+            match name {
+                "" | "name" => { let _ = text_of(mut m, ask, value)? }
+                "size" => { let _ = vba.to_double(m.heap, value)? }
+                "bold" | "italic" => { let _ = vba.to_bool(m.heap, value)? }
+                "underline" | "underlinestyle" => if !(value is .Bool(_)) { let _ = vba.to_long(m.heap, value)? }
+                "color" => { let _ = color_text(m.heap, value)? }
+                "colorindex" => { let _ = indexed(vba.to_long(m.heap, value)?)? }
+                "strikethrough" | "superscript" | "subscript" | "fontstyle" | "themefont" | "tintandshade" | "themecolor" | "nameascii" | "namecomplexscript"
+                    | "namefareast" | "nameother" | "strike" | "caps" | "allcaps" | "smallcaps" | "kerning" | "spacing" | "baselineoffset" | "outlinefont"
+                    | "shadow" => {
+                    vba.note(mut m, LOOKS_LEFT_OUT)
+                    return
+                }
+                _ => { fail no_member() }
+            }
+            vba.note(mut m, NOTE_LOOKS)
+        }
+        BOX_FONT_FILL => if name != "visible" && name != "transparency" { fail no_member() }
+        BOX_FONT_COLOR => {
+            match name {
+                "" | "rgb" => { let _ = color_text(m.heap, value)? }
+                "schemecolor" => {
+                    // These numbers count through the same colors as ColorIndex, from another start.
+                    let number = vba.to_long(m.heap, value)?
+                    let _ = indexed(if number >= 8 { number - 7 } else { number + 1 })?
+                }
+                "objectthemecolor" => {
+                    let number = vba.to_long(m.heap, value)?
+                    if number < 1 || number > 16 { fail vba.Fault.new(5) }
+                }
+                "tintandshade" | "brightness" => if vba.to_double(m.heap, value)? == 0.0 { return }
+                _ => { fail no_member() }
+            }
+            vba.note(mut m, NOTE_LOOKS)
+        }
+        _ => match name {
+            "alignment" => {
+                let _ = vba.to_long(m.heap, value)?
+                vba.note(mut m, NOTE_LOOKS)
+            }
+            "firstlineindent" | "leftindent" | "rightindent" | "spaceafter" | "spacebefore" | "spacewithin" | "linerulewithin" | "linerulebefore"
+                | "lineruleafter" | "indentlevel" | "textdirection" | "baselinealignment" | "wordwrap" | "hangingpunctuation" | "fareastlinebreaklevel" => vba.note(mut m, LOOKS_LEFT_OUT)
+            _ => { fail no_member() }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+== links
+-- module Sheet2
+Private Sub Worksheet_FollowHyperlink(ByVal Target As Object)
+Debug.Print "sheet", Not Target Is Nothing
+End Sub
+-- module ThisWorkbook
+Private Sub Workbook_SheetFollowHyperlink(ByVal Sh As Object, ByVal Target As Object)
+Debug.Print "book", Sh.Name
+End Sub
+-- look Other G2
+-- event link G2
+== trust
+-- module Module1
+Sub Lock1()
+Worksheets("Data").Protect "Secret", UserInterfaceOnly:=True
+End Sub
+Sub Write1()
+On Error Resume Next
+Worksheets("Data").Range("A9").Value = Worksheets("Data").ProtectionMode
+Debug.Print Err.Number, Worksheets("Data").ProtectionMode
+End Sub
+-- run Lock1
+-- run Write1
+-- edit
+[{"op": "rename_sheet", "sheet": "Data", "name": "Else"}, {"op": "rename_sheet", "sheet": "Else", "name": "Data"}]
+-- run Write1
+== forgotten
+-- module Module1
+Sub Write1()
+On Error Resume Next
+Worksheets("Locked").Range("A2").Value = 1
+Debug.Print Err.Number, Worksheets("Locked").ProtectionMode
+End Sub
+-- run Write1
+== events
+-- module Module1
+Sub Lock1()
+Worksheets("Data").Protect "Secret"
+On Error Resume Next
+Worksheets("Data").Range("A9").Value = 1
+Debug.Print Err.Number
+End Sub
+-- module Sheet1
+Private Sub Worksheet_Change(ByVal Target As Range)
+On Error Resume Next
+Range("B9").Value = "event"
+Debug.Print "change", Target.Address, Err.Number
+End Sub
+Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+On Error Resume Next
+Range("B9").Value = "event"
+Debug.Print "selection", Err.Number
+End Sub
+-- run Lock1
+-- look Data A3
+-- event selected
+-- edit
+[{"op": "set", "range": "Data!A3", "value": 5}]
+== pages
+-- module Module1
+Sub Page1()
+ActiveSheet.PageSetup.Orientation = xlLandscape
+End Sub
+Sub Page2()
+ActiveSheet.PageSetup.Draft = True
+Debug.Print ActiveSheet.PageSetup.Orientation, ActiveSheet.HPageBreaks.Count
+End Sub
+-- run Page1
+-- run Page2
+-- run Page2

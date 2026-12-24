@@ -1,0 +1,14 @@
+[
+{"canceled":false,"cells":{},"keys":[],"lines":["sheet         True","book          Other"],"name":"links 1","notes":[],"ops":[],"refused":[],"selection":"G2","sheet":"Other","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[],"name":"trust 0","notes":[],"ops":[{"allow":["select_locked","select_unlocked"],"op":"protect_sheet","password":"Secret","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{"Data!A9":"TRUE"},"keys":[],"lines":[" 0            True"],"name":"trust 1","notes":[],"ops":[{"as_typed":true,"cells":{"A9":true},"op":"set","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[],"name":"trust 2","notes":[],"ops":[],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[" 0            True"],"name":"trust 3","notes":[],"ops":[{"as_typed":true,"cells":{"A9":true},"op":"set","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[" 1004         False"],"name":"forgotten 0","notes":[],"ops":[],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[" 1004 "],"name":"events 0","notes":[],"ops":[{"allow":["select_locked","select_unlocked"],"op":"protect_sheet","password":"Secret","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":["selection      1004 "],"name":"events 2","notes":[],"ops":[],"refused":[],"selection":"A3","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":["change        $A$3           1004 "],"name":"events 3","notes":[],"ops":[],"refused":[],"selection":"A3","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[],"name":"pages 0","notes":[],"ops":[{"op":"page_setup","orientation":"landscape","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[" 2             0 "],"name":"pages 1","notes":[],"ops":[{"draft":true,"op":"page_setup","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false},
+{"canceled":false,"cells":{},"keys":[],"lines":[" 2             0 "],"name":"pages 2","notes":[],"ops":[{"draft":true,"op":"page_setup","sheet":"Data"}],"refused":[],"selection":"A1","sheet":"Data","shown":[],"timer":false}
+]

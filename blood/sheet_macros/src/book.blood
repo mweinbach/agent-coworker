@@ -72,7 +72,7 @@ pub struct Book {
     new_cells: u64 = 0
     text_bytes: u64 = 0
     /// The protected sheets that this macro, or one before it, may change all the same.
-    trusted: Vec<u32> = []
+    trusted: Vec<Trust> = []
     /// The cells that got new contents, by the number of their sheet, while events want to know about them.
     is_tracking: bool = false
     touched: Vec<sheet_formulas.Place> = []
@@ -159,9 +159,17 @@ fn Book.open_again(mut b: Book, move bytes: Vec<u8>, moment: sheet_formulas.Mome
     let new = Book.open(move bytes, moment)?
     new.next_id = b.next_id
     new.ranges = std.mem.take(mut b.ranges)
-    new.trusted = std.mem.take(mut b.trusted)
     new.is_tracking = b.is_tracking
     new.number_sheets(known)
+    for own in b.trusted {
+        for i in 0..b.ids.len() {
+            if b.ids[i] != own.id { continue }
+            for at in 0..new.ids.len() {
+                if new.ids[at] != own.id { continue }
+                if is_same_protection(own, b.editor.book.sheets[i].protection, new.editor.book.sheets[at].protection) { new.trusted.push(own.clone()) }
+            }
+        }
+    }
     b = new
 }
 

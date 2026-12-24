@@ -1,0 +1,249 @@
+/// Protection of sheets and of the workbook, and the cells that stay open.
+///
+/// What protection keeps a macro from is in `guard.blood`. Here it is put on, and taken off again with the right password. A password
+/// is never part of a message.
+namespace sheet_macros
+
+struct AllowedPart { member: str, part: str }
+
+/// The members that allow something, with the name of it in operations, in the order in which Worksheet.Protect takes them.
+const ALLOWED: [AllowedPart; 11] = [
+    AllowedPart { member: "allowformattingcells", part: "format_cells" }
+    AllowedPart { member: "allowformattingcolumns", part: "format_columns" }
+    AllowedPart { member: "allowformattingrows", part: "format_rows" }
+    AllowedPart { member: "allowinsertingcolumns", part: "insert_columns" }
+    AllowedPart { member: "allowinsertingrows", part: "insert_rows" }
+    AllowedPart { member: "allowinsertinghyperlinks", part: "insert_links" }
+    AllowedPart { member: "allowdeletingcolumns", part: "delete_columns" }
+    AllowedPart { member: "allowdeletingrows", part: "delete_rows" }
+    AllowedPart { member: "allowsorting", part: "sort" }
+    AllowedPart { member: "allowfiltering", part: "filter" }
+    AllowedPart { member: "allowusingpivottables", part: "pivot_tables" }
+]
+
+/// The arguments of Worksheet.Protect before those of [[ALLOWED]].
+const PROTECT_ARGUMENTS: [str; 5] = ["password", "drawingobjects", "contents", "scenarios", "userinterfaceonly"]
+
+/// The steps that hashing a password once more counts, and how often a new one is hashed.
+const STEPS_OF_SPIN: u64 = 4
+const NEW_PASSWORD_SPINS: u64 = 100_000
+/// Files may ask for more than this, but nothing checks such a password.
+const MOST_SPINS: u64 = 2_000_000
+
+/// The password of an argument. An empty one is none.
+fn password_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> Option<str> fails { vba.Fault } {
+    if value is .Missing | .Empty | .Nothing { return .None }
+    let text = text_of(mut m, ask, value)?
+    if text.is_empty() { return .None }
+    let count: u64 = 0
+    for c in text.chars() { count += if c > 0xffff { 2 } else { 1 } }
+    // Otherwise the old protection would be gone before the new one fails.
+    if count > sheet_model.MAX_PASSWORD { fail vba.Fault.application("A password has at most ${sheet_model.MAX_PASSWORD} characters.") }
+    .Some(text)
+}
+
+/// Fails unless the password is the right one. `how` is the member that takes it.
+fn check_password(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: Option<sheet_model.Password>, given: Option<str>, how: str,
+) fails { vba.Fault } {
+    let .Some(password) = own else { return }
+    let .Some(text) = given else { fail vba.Fault.application("This is protected with a password. Give it to $how.") }
+    if password is .Salted { spins, .. } {
+        // It is checked here, and once more by the editor.
+        vba.charge_steps(mut m, ask, std.num.min(spins.to_u64(), MOST_SPINS) * STEPS_OF_SPIN * 2)?
+    }
+    let fits = sheet_parts.fits_password(password, text) catch { sheet_parts.Error { message } => fail vba.Fault.application(message) }
+    if !fits { fail vba.Fault.application("The password is not right. Upper and lower case letters are different.") }
+}
+
+fn put_password(mut op: OpBuilder, password: Option<str>) { op.put("password", if password is .Some(text) { json_text(text) } else { .Null }) }
+
+fn sheet_password(m: vba.Machine<Excel>, index: u64) -> Option<sheet_model.Password> {
+    if m.app.book.editor.book.sheets[index].protection is .Some(own) { own.password.clone() } else { .None }
+}
+
+fn protect_sheet(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let names: Vec<str> = []
+    for name in PROTECT_ARGUMENTS { names.push(name.clone()) }
+    for own in ALLOWED { names.push(own.member.clone()) }
+    let given = args.bind(names)?
+    let password = password_of(mut m, ask, given[0])?
+    let index = m.app.book.index(id)?
+    let was_protected = m.app.book.editor.book.sheets[index].protection.is_some()
+    if was_protected { check_password(mut m, ask, sheet_password(m, index), password, "Worksheet.Protect")? }
+    let allow: Vec<std.json.Value> = []
+    let selection: i32 = 0
+    if setting_value(mut m, selection_key(id)) is .Some(own) { selection = vba.to_long(m.heap, own)? }
+    // Nothing can be selected, or only cells that are open.
+    if selection != -4142 {
+        if selection != 1 { allow.push(json_text("select_locked")) }
+        allow.push(json_text("select_unlocked"))
+    }
+    if !truth_of(mut m, ask, given[1], true)? { allow.push(json_text("objects")) }
+    if !truth_of(mut m, ask, given[3], true)? { allow.push(json_text("scenarios")) }
+    for i in 0..ALLOWED.len() { if truth_of(mut m, ask, given[PROTECT_ARGUMENTS.len() + i], false)? { allow.push(json_text(ALLOWED[i].part)) } }
+    let has_contents = truth_of(mut m, ask, given[2], true)?
+    let is_trusted = truth_of(mut m, ask, given[4], false)?
+    let name = m.app.book.sheet_name(id)?
+    if was_protected {
+        let off = new_op("unprotect_sheet")
+        off.text("sheet", name)
+        put_password(mut off, password)
+        m.app.book.apply(ask, move off.done())?
+    }
+    m.app.book.trust(id, false)
+    if !has_contents { vba.note(mut m, "A sheet is protected with its cells here. Set Locked to False for cells that stay open.") }
+    if password.is_some() { vba.charge_steps(mut m, ask, NEW_PASSWORD_SPINS * STEPS_OF_SPIN)? }
+    let on = new_op("protect_sheet")
+    on.text("sheet", name)
+    put_password(mut on, password)
+    on.put("allow", json_list(move allow))
+    m.app.book.apply(ask, move on.done())?
+    if is_trusted { m.app.book.trust_with(id, password) }
+    .Empty
+}
+
+fn unprotect_sheet(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["password"])?
+    let password = password_of(mut m, ask, given[0])?
+    let index = m.app.book.index(id)?
+    if m.app.book.editor.book.sheets[index].protection.is_none() { return .Empty }
+    check_password(mut m, ask, sheet_password(m, index), password, "Worksheet.Unprotect")?
+    let op = new_op("unprotect_sheet")
+    op.text("sheet", m.app.book.sheet_name(id)?)
+    put_password(mut op, password)
+    m.app.book.apply(ask, move op.done())?
+    // Protection that comes later counts for macros too.
+    m.app.book.trust(id, false)
+    .Empty
+}
+
+fn protect_workbook(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["password", "structure", "windows"])?
+    let password = password_of(mut m, ask, given[0])?
+    if m.app.book.editor.book.lock.structure || !truth_of(mut m, ask, given[1], true)? { return .Empty }
+    if password.is_some() { vba.charge_steps(mut m, ask, NEW_PASSWORD_SPINS * STEPS_OF_SPIN)? }
+    let op = new_op("protect_workbook")
+    put_password(mut op, password)
+    m.app.book.apply(ask, move op.done())?
+    .Empty
+}
+
+fn unprotect_workbook(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["password"])?
+    let password = password_of(mut m, ask, given[0])?
+    if !m.app.book.editor.book.lock.structure { return .Empty }
+    let own = m.app.book.editor.book.lock.password.clone()
+    check_password(mut m, ask, own, password, "Workbook.Unprotect")?
+    let op = new_op("unprotect_workbook")
+    put_password(mut op, password)
+    m.app.book.apply(ask, move op.done())?
+    .Empty
+}
+
+fn protection_get(mut m: vba.Machine<Excel>, sheet: u32, name: str) -> vba.Value fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    if name == "alloweditranges" { return new_object(mut m, vba.Thing { kind: EDIT_RANGES, id: sheet }) }
+    if name == "protectionmode" { return .Bool(m.app.book.is_trusted(sheet)) }
+    let .Some(own) = m.app.book.editor.book.sheets[index].protection else {
+        for allowed in ALLOWED { if allowed.member == name { return .Bool(false) } }
+        if is_in(name, ["protectcontents", "protectdrawingobjects", "protectscenarios"]) { return .Bool(false) }
+        fail no_member()
+    }
+    for allowed in ALLOWED { if allowed.member == name { return .Bool(own.allows(allowed.part)) } }
+    match name {
+        "protectcontents" => .Bool(true)
+        "protectdrawingobjects" => .Bool(!own.allows("objects"))
+        "protectscenarios" => .Bool(!own.allows("scenarios"))
+        _ => { fail no_member() }
+    }
+}
+
+// Cells that may be edited all the same
+
+/// The place of such a range in the list of its sheet.
+fn edit_range_named(m: vba.Machine<Excel>, sheet: u32, title: str) -> Option<u64> fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    for i in 0..m.app.book.editor.book.sheets[index].edit_ranges.len() {
+        if is_same_text(m.app.book.editor.book.sheets[index].edit_ranges[i].name, title) { return .Some(i) }
+    }
+    .None
+}
+
+fn edit_range_value(mut m: vba.Machine<Excel>, sheet: u32, title: str) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(title)?
+    new_object(mut m, vba.Thing { kind: EDIT_RANGE, id: sheet, a: word })
+}
+
+fn edit_ranges_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    match name {
+        "count" => .Long(m.app.book.editor.book.sheets[index].edit_ranges.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let wanted = vba.plain(mut m, ask, given[0])?
+            let at: u64 = 0
+            if wanted is .Text(_) {
+                at = edit_range_named(m, sheet, vba.to_str(m.heap, wanted)?)? ?? fail vba.Fault.new(9)
+            } else {
+                at = place_of(vba.to_long(m.heap, wanted)?, m.app.book.editor.book.sheets[index].edit_ranges.len())?
+            }
+            let title = m.app.book.editor.book.sheets[index].edit_ranges[at].name.clone()
+            edit_range_value(mut m, sheet, title)?
+        }
+        "add" => {
+            let given = args.bind(["title", "range", "password"])?
+            let title = text_of(mut m, ask, given[0])?
+            let password = password_of(mut m, ask, given[2])?
+            let range = range_argument(m, given[1])?
+            if password.is_some() { vba.charge_steps(mut m, ask, NEW_PASSWORD_SPINS * STEPS_OF_SPIN)? }
+            let own = m.app.book.ranges.sheet(range)?
+            let op = new_op("allow_edits")
+            op.text("name", title)
+            op.text("range", m.app.book.name(own, m.app.book.ranges.first(range)?)?)
+            put_password(mut op, password)
+            m.app.book.apply(ask, move op.done())?
+            edit_range_value(mut m, own, title)?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn lost_edit_range() -> vba.Fault { vba.Fault.with(424, "The range was deleted.") }
+
+fn edit_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let index = m.app.book.index(t.id)?
+    let at = edit_range_named(m, t.id, m.app.word_at(t.a))? ?? fail lost_edit_range()
+    match name {
+        "" | "title" => new_text(mut m, m.app.book.editor.book.sheets[index].edit_ranges[at].name)
+        "range" => {
+            let areas = m.app.book.editor.book.sheets[index].edit_ranges[at].areas.clone()
+            areas_value(mut m, t.id, areas, .Cells)?
+        }
+        "delete" => {
+            let op = new_op("allow_edits")
+            op.text("sheet", m.app.book.sheet_name(t.id)?)
+            op.text("name", m.app.book.editor.book.sheets[index].edit_ranges[at].name)
+            m.app.book.apply(ask, move op.done())?
+            .Empty
+        }
+        "users" | "changepassword" | "unprotect" => { fail vba.Fault.with(438, "Delete the range and add it again to change who can use it.") }
+        _ => { fail no_member() }
+    }
+}
+
+fn edit_range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    let index = m.app.book.index(t.id)?
+    let at = edit_range_named(m, t.id, m.app.word_at(t.a))? ?? fail lost_edit_range()
+    // The password is known only as its hash, so it cannot move to another entry.
+    if m.app.book.editor.book.sheets[index].edit_ranges[at].has_password {
+        fail vba.Fault.application("The range has a password. Delete the range and add it again to change it.")
+    }
+    if name != "range" { fail no_member() }
+    let title = m.app.book.editor.book.sheets[index].edit_ranges[at].name.clone()
+    let range = range_argument(m, value)?
+    let op = new_op("allow_edits")
+    op.text("name", title)
+    op.text("range", m.app.book.name(m.app.book.ranges.sheet(range)?, m.app.book.ranges.first(range)?)?)
+    m.app.book.apply(ask, move op.done())?
+}

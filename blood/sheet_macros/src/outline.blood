@@ -1,0 +1,347 @@
+/// Groups of rows and columns that can be closed.
+namespace sheet_macros
+
+const OUTLINE_RIGHT: i32 = -4152
+const OUTLINE_LEFT: i32 = -4131
+/// The deepest level as Excel counts, where lines without a group are 1.
+const MAX_LEVEL: i32 = 8
+/// Rows whose levels are changed in the workbook in memory at once.
+const MAX_LEVELED: u32 = 10_000
+/// Groups that AutoOutline can make.
+const MAX_GROUPS: u64 = 10_000
+
+/// Rows or columns next to each other.
+@derive(Copy, Eq)
+struct Lines { is_columns: bool, first: u32, last: u32 }
+
+fn Lines.area(l: Lines) -> sheet_model.Area {
+    if l.is_columns { sheet_model.Area.new(0, l.first, sheet_model.MAX_ROWS - 1, l.last) } else { sheet_model.Area.new(l.first, 0, l.last, sheet_model.MAX_COLS - 1) }
+}
+
+fn Lines.key(l: Lines) -> str { if l.is_columns { "columns" } else { "rows" } }
+
+/// The rows or the columns of an area.
+fn lines_in(area: sheet_model.Area, is_columns: bool) -> Lines {
+    if is_columns { Lines { is_columns, first: area.left, last: area.right } } else { Lines { is_columns, first: area.top, last: area.bottom } }
+}
+
+fn grouped_lines(m: vba.Machine<Excel>, range: Range) -> Vec<Lines> fails { vba.Fault } {
+    let by = m.app.book.ranges.by(range)
+    let out: Vec<Lines> = []
+    for area in m.app.book.ranges.all(range)? { out.push(lines_in(area, by == .Columns || area.is_all_rows() && !area.is_all_cols())) }
+    out
+}
+
+/// How deep a row or column is in groups, from 0.
+fn level_at(sheet: sheet_model.Sheet, is_columns: bool, at: u32) -> i32 {
+    if is_columns { return if sheet.column(at) is .Some(own) { own.level.to_i32() } else { 0 } }
+    if sheet.rows.get(at) is .Some(own) { own.level.to_i32() } else { 0 }
+}
+
+fn is_line_hidden(sheet: sheet_model.Sheet, is_columns: bool, at: u32) -> bool {
+    if is_columns { return if sheet.column(at) is .Some(own) { own.hidden } else { false } }
+    if sheet.rows.get(at) is .Some(own) { own.hidden } else { false }
+}
+
+/// The lines of the group that a total closes, or of the one that the line itself is in.
+fn group_at(sheet: sheet_model.Sheet, is_columns: bool, at: u32) -> Option<Lines> {
+    let is_before = if is_columns { sheet.summary_left } else { sheet.summary_above }
+    let own = level_at(sheet, is_columns, at)
+    let edge = if is_columns { sheet_model.MAX_COLS } else { sheet_model.MAX_ROWS }
+    let (start, least) = (at, own)
+    if is_before && at + 1 < edge && level_at(sheet, is_columns, at + 1) > own {
+        start = at + 1
+        least = own + 1
+    } else if !is_before && at > 0 && level_at(sheet, is_columns, at - 1) > own {
+        start = at - 1
+        least = own + 1
+    } else if own <= 0 { return .None }
+    let (first, last) = (start, start)
+    while first > 0 && level_at(sheet, is_columns, first - 1) >= least { first -= 1 }
+    while last + 1 < edge && level_at(sheet, is_columns, last + 1) >= least { last += 1 }
+    .Some(Lines { is_columns, first, last })
+}
+
+/// The same, with the steps for it.
+fn found_group(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, index: u64, lines: Lines) -> Option<Lines> fails { vba.Fault } {
+    let found = group_at(m.app.book.editor.book.sheets[index], lines.is_columns, lines.first)
+    if found is .Some(own) { vba.charge_steps(mut m, ask, (own.last - own.first).to_u64())? }
+    found
+}
+
+/// What becomes of the levels of some lines.
+@derive(Copy)
+enum LevelChange {
+    Deeper
+    Shallower
+    /// Deeper, but not deeper than Excel can.
+    DeeperIfPossible
+    To(i32)
+}
+
+fn changed_level(level: i32, change: LevelChange) -> i32 {
+    match change {
+        .Deeper => level + 1
+        .Shallower => if level > 0 { level - 1 } else { 0 }
+        .DeeperIfPossible => std.num.min(level + 1, MAX_LEVEL - 1)
+        .To(new) => new
+    }
+}
+
+/// Group, Ungroup, ClearOutline, and AutoOutline.
+fn outline_do(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let _ = args.all()
+    match name {
+        "group" => change_levels(mut m, ask, range, .Deeper)?
+        "ungroup" => {
+            let index = index_of(m, range)?
+            let is_grouped = false
+            for lines in grouped_lines(m, range)? {
+                let sheet: view sheet_model.Sheet = m.app.book.editor.book.sheets[index]
+                let at = lines.first
+                while !is_grouped && at <= lines.last {
+                    is_grouped = level_at(sheet, lines.is_columns, at) > 0
+                    at += 1
+                }
+                vba.charge_steps(mut m, ask, (at - lines.first).to_u64() / 4)?
+            }
+            if !is_grouped { fail vba.Fault.application("These rows or columns are in no group.") }
+            change_levels(mut m, ask, range, .Shallower)?
+        }
+        "clearoutline" => clear_outline(mut m, ask, range)?
+        _ => auto_outline(mut m, ask, range)?
+    }
+    .Bool(true)
+}
+
+fn clear_outline(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let sheet = m.app.book.ranges.sheet(range)?
+    if area.cells() == 1 || area.is_all_rows() && area.is_all_cols() {
+        let op = new_op("outline")
+        op.text("sheet", m.app.book.sheet_name(sheet)?)
+        op.truth("clear", true)
+        return m.app.book.apply(ask, move op.done())?
+    }
+    // Whole rows say nothing about columns, and the other way round.
+    if !area.is_all_rows() { set_level(mut m, ask, sheet, lines_in(area, false), 0)? }
+    if !area.is_all_cols() { set_level(mut m, ask, sheet, lines_in(area, true), 0)? }
+}
+
+/// Lines with the level that they get.
+@derive(Copy)
+struct LevelRun { lines: Lines, level: i32 }
+
+/// Gives lines a new level, where lines next to each other with the same one go at once.
+fn change_levels(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, change: LevelChange) fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    for lines in grouped_lines(m, range)? { change_lines(mut m, ask, id, lines, change)? }
+}
+
+fn change_lines(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, lines: Lines, change: LevelChange) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    if !lines.is_columns && lines.last - lines.first > 1_000_000 { fail vba.Fault.application("Select only the rows that should be grouped.") }
+    vba.charge_steps(mut m, ask, (lines.last - lines.first).to_u64())?
+    let runs: Vec<LevelRun> = []
+    for at in lines.first..lines.last + 1 {
+        let level = changed_level(level_at(m.app.book.editor.book.sheets[index], lines.is_columns, at), change)
+        if level >= MAX_LEVEL { fail vba.Fault.application("Groups can be at most 8 levels deep.") }
+        let n = runs.len()
+        if n > 0 && runs[n - 1].level == level { runs[n - 1].lines.last = at } else {
+            runs.push(LevelRun { lines: Lines { is_columns: lines.is_columns, first: at, last: at }, level })
+        }
+    }
+    for run in runs { set_level(mut m, ask, id, run.lines, run.level)? }
+}
+
+/// Sets the level of rows in the workbook in memory and writes it down. Loops that set row after row make one operation.
+fn set_level(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, lines: Lines, level: i32) fails { vba.Fault } {
+    // Nothing that a protected sheet can allow lets this through.
+    m.app.book.guard_part(id, "")?
+    let index = m.app.book.index(id)?
+    let new = new_op("outline")
+    new.count("level", level.to_u64())
+    new.text(lines.key(), m.app.book.name(id, lines.area())?)
+    let op = new.done()
+    // Lines that leave a closed group are shown again, which changes the lines beside them too.
+    let is_simple = !lines.is_columns && lines.last - lines.first < MAX_LEVELED
+    if is_simple && level == 0 {
+        for row in lines.first..lines.last + 1 { if is_line_hidden(m.app.book.editor.book.sheets[index], false, row) { is_simple = false } }
+    }
+    if !is_simple { return m.app.book.apply(ask, move op)? }
+    vba.charge_steps(mut m, ask, (lines.last - lines.first).to_u64() + 1)?
+    m.app.book.start_draft()
+    for row in lines.first..lines.last + 1 {
+        if level_at(m.app.book.editor.book.sheets[index], false, row) == level { continue }
+        m.app.book.editor.book.sheets[index].rows.edit_row(row) { mut own => own.level = level.to_u8() }
+    }
+    if m.app.book.last_logged() is .Some(at) {
+        if joined_levels(m.app.book, index, m.app.book.log[at], op, lines.first) is .Some(first) {
+            let all = Lines { is_columns: false, first, last: lines.last }
+            let name = m.app.book.name(id, all.area())?
+            // The rows have their level already.
+            set_field(mut m.app.book.log[at], "rows", json_text(name))
+            return
+        }
+    }
+    let _ = m.app.book.note(move op)?
+}
+
+/// Where an operation starts that the new one, which begins at the row `first`, can become a part of.
+fn joined_levels(b: Book, index: u64, old: std.json.Value, new: std.json.Value, first: u32) -> Option<u32> {
+    if !field_is(old, "op", "outline") || !same_field(old, new, "level") { return .None }
+    let .Object { keys, .. } = old else { return .None }
+    if keys.len() != 3 { return .None }
+    let .Some(rows) = field_text(old, "rows") else { return .None }
+    let range = sheet_parts.split_range(rows) catch { sheet_parts.Error { .. } => { return .None } }
+    if range.sheet.is_none() || b.named_index(range.sheet) != .Some(index) { return .None }
+    let .Some(area) = sheet_model.Area.parse(range.cells) else { return .None }
+    if area.bottom + 1 == first { .Some(area.top) } else { .None }
+}
+
+fn outline_level(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> vba.Value fails { vba.Fault } {
+    let index = index_of(m, range)?
+    let found: Option<i32> = .None
+    for lines in grouped_lines(m, range)? {
+        let end = std.num.min(lines.last, lines.first + (MAX_LEVELED - 1))
+        vba.charge_steps(mut m, ask, (end - lines.first).to_u64() / 4)?
+        for at in lines.first..end + 1 {
+            let level = level_at(m.app.book.editor.book.sheets[index], lines.is_columns, at)
+            if found is .Some(own) { if own != level { return .Null } }
+            found = .Some(level)
+        }
+    }
+    .Long((found ?? 0) + 1)
+}
+
+fn set_outline_level(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let level = vba.to_long(m.heap, value)?
+    if level < 1 || level > MAX_LEVEL { fail vba.Fault.application("An outline level is between 1 and 8.") }
+    change_levels(mut m, ask, range, .To(level - 1))?
+}
+
+/// Whether the group that belongs to a line is open.
+fn detail_shown(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> vba.Value fails { vba.Fault } {
+    let index = index_of(m, range)?
+    let .Some(group) = found_group(mut m, ask, index, grouped_lines(m, range)?[0])? else { return .Bool(true) }
+    for at in group.first..group.last + 1 { if !is_line_hidden(m.app.book.editor.book.sheets[index], group.is_columns, at) { return .Bool(true) } }
+    .Bool(false)
+}
+
+fn show_detail(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, given: vba.Value) fails { vba.Fault } {
+    let shows = truth_of(mut m, ask, given, true)?
+    let id = m.app.book.ranges.sheet(range)?
+    for lines in grouped_lines(m, range)? {
+        let index = m.app.book.index(id)?
+        let group = found_group(mut m, ask, index, lines)? ?? fail vba.Fault.application("There is no group that belongs to this row or column.")
+        let op = new_op("outline")
+        op.truth("collapsed", !shows)
+        op.text(group.key(), m.app.book.name(id, group.area())?)
+        m.app.book.apply(ask, move op.done())?
+    }
+}
+
+/// The Outline object of a sheet.
+fn outline_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    match name {
+        "showlevels" => {
+            let given = args.bind(["rowlevels", "columnlevels"])?
+            let op = new_op("outline")
+            op.text("sheet", m.app.book.sheet_name(id)?)
+            let is_any = false
+            for i in 0..2 {
+                let level = long_of(mut m, ask, given[i], 0)?
+                if level == 0 { continue }
+                is_any = true
+                op.count(if i == 0 { "show_rows" } else { "show_columns" }, std.num.clamp(level, 1, MAX_LEVEL).to_u64())
+            }
+            if is_any { m.app.book.apply(ask, move op.done())? }
+            .Bool(true)
+        }
+        "summaryrow" => .Long(if m.app.book.editor.book.sheets[index].summary_above { 0 } else { 1 })
+        "summarycolumn" => .Long(if m.app.book.editor.book.sheets[index].summary_left { OUTLINE_LEFT } else { OUTLINE_RIGHT })
+        "automaticstyles" => .Bool(false)
+        _ => { fail no_member() }
+    }
+}
+
+fn outline_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, name: str, given: vba.Value) fails { vba.Fault } {
+    if name == "automaticstyles" { return }
+    if name != "summaryrow" && name != "summarycolumn" { fail no_member() }
+    let value = vba.plain(mut m, ask, given)?
+    let number = vba.to_long(m.heap, value)?
+    if name == "summaryrow" { set_summary(mut m, ask, id, Summary { of_columns: false, is_after: number != 0 })? }
+    else { set_summary(mut m, ask, id, Summary { of_columns: true, is_after: number != OUTLINE_LEFT })? }
+}
+
+/// Whether totals come after their rows or columns.
+@derive(Copy)
+struct Summary { of_columns: bool, is_after: bool }
+
+fn set_summary(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, new: Summary) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    let is_before = if new.of_columns { m.app.book.editor.book.sheets[index].summary_left } else { m.app.book.editor.book.sheets[index].summary_above }
+    if is_before != new.is_after { return }
+    let op = new_op("outline")
+    op.text("sheet", m.app.book.sheet_name(id)?)
+    op.truth(if new.of_columns { "summary_right" } else { "summary_below" }, new.is_after)
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Rows or columns that a formula adds up, and whether they come before it.
+@derive(Copy)
+struct Summed { lines: Lines, is_before: bool }
+
+/// The rows or columns that a reference in a cell adds up, when they end right next to it.
+fn summed(area: sheet_model.Area, row: u32, col: u32) -> Option<Summed> {
+    if area.left == col && area.right == col && area.rows() > 1 {
+        let is_before = area.bottom + 1 == row
+        return if is_before || area.top == row + 1 { .Some(Summed { lines: lines_in(area, false), is_before }) } else { .None }
+    }
+    if area.top == row && area.bottom == row && area.cols() > 1 {
+        let is_before = area.right + 1 == col
+        return if is_before || area.left == col + 1 { .Some(Summed { lines: lines_in(area, true), is_before }) } else { .None }
+    }
+    .None
+}
+
+/// Groups the rows and columns that formulas next to them add up.
+fn auto_outline(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    let index = m.app.book.index(id)?
+    let area = m.app.book.ranges.first(range)?
+    // Rows with a group come first, and each group is there once.
+    let groups: std.BTreeMap<(bool, u32, u32), bool> = std.BTreeMap.new()
+    // How many formulas have what they add up before them, for rows and for columns.
+    let before: Vec<i64> = [0, 0]
+    let count: Vec<i64> = [0, 0]
+    if area.cells() == 1 { area = sheet_model.Area.whole_sheet() }
+    let places: Vec<sheet_model.RowPlace> = []
+    for place in m.app.book.editor.book.sheets[index].rows.range(area.top, area.bottom) { places.push(place) }
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    for place in places {
+        let looked: u64 = 1
+        for cell in m.app.book.editor.book.sheets[index].rows.row(place).cells_in(area.left, area.right) {
+            let .Some(formula) = m.app.book.editor.book.sheets[index].rows.formula(cell) else { continue }
+            let key = sheet_formulas.Key.new(index.to_u32(), place.number, cell.column())
+            looked += 8 + formula.len() / 8
+            for use in calculator.cells_used(m.app.book.editor.book, key, formula.to_owned()) {
+                looked += 1
+                if use.sheet.to_u64() != index { continue }
+                let .Some(own) = summed(use.area, place.number, cell.column()) else { continue }
+                let side: u64 = if own.lines.is_columns { 1 } else { 0 }
+                count[side] += 1
+                if own.is_before { before[side] += 1 }
+                groups.insert((own.lines.is_columns, own.lines.first, own.lines.last), true)
+            }
+        }
+        vba.charge_steps(mut m, ask, looked)?
+        if groups.len() > MAX_GROUPS { fail vba.Fault.application("There are too many groups for an outline.") }
+    }
+    if groups.is_empty() { fail vba.Fault.application("No outline can be made, since no formulas add up rows or columns next to them.") }
+    // Totals above their rows need the setting that says so.
+    for side in 0..2 { if count[side] > 0 { set_summary(mut m, ask, id, Summary { of_columns: side == 1, is_after: before[side] * 2 >= count[side] })? } }
+    for (is_columns, first, last) in groups.keys_cloned() { change_lines(mut m, ask, id, Lines { is_columns, first, last }, .DeeperIfPossible)? }
+}

@@ -29,13 +29,13 @@ use crate::sheets::vba::{
 use crate::sheets::write::blank_xlsx;
 
 const AREA: &str = "sheet_macros";
-const LIMITS: Limits = Limits::new(20_000_000, Duration::from_secs(60));
+pub(super) const LIMITS: Limits = Limits::new(20_000_000, Duration::from_secs(60));
 
 /// Gives the usual answer to everything, and keeps what was printed and shown.
 #[derive(Default)]
-struct Heard {
-    lines: Vec<String>,
-    shown: Vec<String>,
+pub(super) struct Heard {
+    pub(super) lines: Vec<String>,
+    pub(super) shown: Vec<String>,
 }
 
 impl Host for Heard {
@@ -58,19 +58,19 @@ impl Host for Heard {
     }
 }
 
-fn folder() -> PathBuf {
+fn folder(area: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/interop")
-        .join(AREA)
+        .join(area)
 }
 
-fn text(name: &str) -> String {
-    std::fs::read_to_string(folder().join(name)).unwrap()
+pub(super) fn text(area: &str, name: &str) -> String {
+    std::fs::read_to_string(folder(area).join(name)).unwrap()
 }
 
 /// The workbook that `setup.json` describes: names of sheets, and operations.
-fn workbook() -> Vec<u8> {
-    let setup: Json = serde_json::from_str(&text("setup.json")).unwrap();
+pub(super) fn workbook(area: &str) -> Vec<u8> {
+    let setup: Json = serde_json::from_str(&text(area, "setup.json")).unwrap();
     let names = setup["sheets"].as_array().unwrap();
     let names: Vec<String> = names
         .iter()
@@ -79,7 +79,7 @@ fn workbook() -> Vec<u8> {
     edited(&blank_xlsx(&names).unwrap(), &setup["ops"])
 }
 
-fn edited(bytes: &[u8], ops: &Json) -> Vec<u8> {
+pub(super) fn edited(bytes: &[u8], ops: &Json) -> Vec<u8> {
     let ops = parse_ops(ops).unwrap_or_else(|e| panic!("{e}: {ops}"));
     edit_xlsx(bytes, &ops)
         .unwrap_or_else(|e| panic!("{e}: {ops:?}"))
@@ -167,33 +167,33 @@ fn list(parts: &[Json]) -> String {
     format!("[\n{}\n]\n", lines.join(",\n"))
 }
 
-fn check(name: &str) {
-    let code = text(&format!("{name}.bas"));
-    let samples =
-        ["samples.bas", "Order.cls", "OrderBook.cls"].map(|f| text(&format!("samples/{f}")));
-    let blank = workbook();
-    let before = cells(&blank);
+/// Runs the macros of a file on their own copies of a workbook.
+fn check(area: &str, name: &str, blank: &[u8]) {
+    let code = text(area, &format!("{name}.bas"));
+    let before = cells(blank);
     let mut modules = modules_with(&code);
+    let mut samples = Vec::new();
     if name == "samples" {
+        let files = ["samples.bas", "Order.cls", "OrderBook.cls"];
+        samples.extend(files.map(|f| text(area, &format!("samples/{f}"))));
         modules.push(("Samples", Standard, &samples[0]));
         modules.push(("Order", Class, &samples[1]));
         modules.push(("OrderBook", Class, &samples[2]));
     }
-    let bytes = with_macros(&blank, &modules).unwrap();
+    let bytes = with_macros(blank, &modules).unwrap();
     let mut made = Vec::new();
     for test in tests_in(&code) {
         let mut heard = Heard::default();
         let macro_name = format!("T_{test}");
         let done = run_macro(&bytes, "Test.xlsm", &macro_name, &mut heard, LIMITS);
-        made.push(result(test, &heard, done, &blank, &before));
+        made.push(result(test, &heard, done, blank, &before));
     }
-    expect(AREA, &format!("{name}.json"), list(&made));
+    expect(area, &format!("{name}.json"), list(&made));
 }
 
-/// All files are compared, so that a new one needs no change here.
-#[test]
-fn macros() {
-    let mut names: Vec<String> = std::fs::read_dir(folder())
+/// All files of an area are compared, so that a new one needs no change here.
+pub(super) fn check_all(area: &str, blank: &[u8]) {
+    let mut names: Vec<String> = std::fs::read_dir(folder(area))
         .unwrap()
         .filter_map(|f| {
             let name = f.unwrap().file_name().into_string().unwrap();
@@ -202,7 +202,12 @@ fn macros() {
         .collect();
     names.sort();
     assert!(!names.is_empty());
-    names.iter().for_each(|name| check(name));
+    names.iter().for_each(|name| check(area, name, blank));
+}
+
+#[test]
+fn macros() {
+    check_all(AREA, &workbook(AREA));
 }
 
 /// Macros of random pieces do and say the same.
@@ -305,7 +310,7 @@ fn random() {
             .wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) as usize % limit
     };
-    let blank = workbook();
+    let blank = workbook(AREA);
     let before = cells(&blank);
     let limits = Limits::new(200_000, Duration::from_secs(20));
     let mut made = Vec::new();
@@ -396,11 +401,9 @@ fn event(words: &str) -> Event {
     }
 }
 
-/// Workbooks with macros that stay open.
-#[test]
-fn sessions() {
-    let all = text("sessions.txt");
-    let blank = workbook();
+/// Workbooks with macros that stay open, as `sessions.txt` of an area tells.
+pub(super) fn check_sessions(area: &str, blank: &[u8]) {
+    let all = text(area, "sessions.txt");
     let mut made = Vec::new();
     for (head, body) in parts(&all, "==") {
         let (name, is_on) = head
@@ -421,7 +424,7 @@ fn sessions() {
                 }
             }
         }
-        let mut bytes: Arc<[u8]> = with_macros(&blank, &modules).unwrap().into();
+        let mut bytes: Arc<[u8]> = with_macros(blank, &modules).unwrap().into();
         let host = Shared::default();
         let (send, replies) = channel();
         let done = Box::new(move |reply| drop(send.send(reply)));
@@ -455,7 +458,7 @@ fn sessions() {
                 }
                 "code" => {
                     modules[3].2 = text;
-                    bytes = with_macros(&blank, &modules).unwrap().into();
+                    bytes = with_macros(blank, &modules).unwrap().into();
                     continue;
                 }
                 _ => panic!("{step}"),
@@ -494,7 +497,12 @@ fn sessions() {
             }
         }
     }
-    expect(AREA, "sessions.json", list(&made));
+    expect(area, "sessions.json", list(&made));
+}
+
+#[test]
+fn sessions() {
+    check_sessions(AREA, &workbook(AREA));
 }
 
 /// How long the macros take that `blood/sheet_macros/src/benches.blood` measures too:

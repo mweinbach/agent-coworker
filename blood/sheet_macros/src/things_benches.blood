@@ -1,0 +1,62 @@
+/// How long macros take that work with the other things of sheets. Rust measures the same in
+/// `crates/cowork-office/src/blood_interop/sheet_macros_things.rs`.
+namespace sheet_macros
+
+/// A page setup as Excel records it: the first macro of `pages.bas`, on one sheet.
+const RECORDED_PAGE: str = "Application.PrintCommunication = False
+With ActiveSheet.PageSetup
+.PrintTitleRows = \"$$1:$$2\"
+.PrintTitleColumns = \"$$A:$$A\"
+End With
+Application.PrintCommunication = True
+ActiveSheet.PageSetup.PrintArea = \"$$A$$1:$$E$$5\"
+Application.PrintCommunication = False
+With ActiveSheet.PageSetup
+.LeftHeader = \"Left\"
+.CenterHeader = \"&P / &N\"
+.RightHeader = \"\"
+.LeftFooter = \"\"
+.CenterFooter = \"&F\"
+.RightFooter = \"\"
+.LeftMargin = Application.InchesToPoints(0.5)
+.RightMargin = Application.InchesToPoints(0.25)
+.TopMargin = Application.InchesToPoints(1)
+.BottomMargin = Application.InchesToPoints(1)
+.HeaderMargin = Application.InchesToPoints(0.3)
+.FooterMargin = Application.InchesToPoints(0.4)
+.PrintHeadings = True
+.PrintGridlines = False
+.PrintComments = xlPrintNoComments
+.PrintQuality = 600
+.CenterHorizontally = True
+.CenterVertically = True
+.Orientation = xlLandscape
+.Draft = False
+.PaperSize = xlPaperB5
+.FirstPageNumber = xlAutomatic
+.Order = xlOverThenDown
+.BlackAndWhite = True
+.Zoom = False
+.FitToPagesWide = 1
+.FitToPagesTall = False
+.PrintErrors = xlPrintErrorsDisplayed
+.OddAndEvenPagesHeaderFooter = False
+.DifferentFirstPageHeaderFooter = False
+.ScaleWithDocHeaderFooter = True
+.AlignMarginsHeaderFooter = True
+.EvenPage.LeftHeader.Text = \"\"
+.FirstPage.RightFooter.Text = \"\"
+End With
+Application.PrintCommunication = True
+Debug.Print ActiveSheet.PageSetup.LeftMargin, ActiveSheet.PageSetup.PrintTitleRows, ActiveSheet.PageSetup.Zoom
+ActiveSheet.PageSetup.FitToPagesWide = 1
+ActiveSheet.PageSetup.Zoom = 80
+Debug.Print ActiveSheet.PageSetup.Zoom"
+
+pub fn bench_macro_page_setup(mut b: std.perf.Bencher) -> u64 { bench_macro(mut b, false, RECORDED_PAGE) }
+
+pub fn bench_macro_notes(mut b: std.perf.Bencher) -> u64 { bench_macro(mut b, false, "For i = 1 To 1000\nCells(i, 1).AddComment \"Note \" & i\nNext") }
+
+pub fn bench_macro_conditions(mut b: std.perf.Bencher) -> u64 {
+    bench_macro(mut b, false, "For i = 1 To 1000\nCells(i, 1).FormatConditions.Add(xlCellValue, xlGreater, i).Font.Bold = True\nNext")
+}

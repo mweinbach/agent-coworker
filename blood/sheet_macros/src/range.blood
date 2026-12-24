@@ -695,8 +695,11 @@ fn range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ra
             let formula = "=${full_address(m, range)?}"
             let _ = define_name(mut m, ask, defined, formula, NO_SHEET, false)?
         }
-        "locked" => look(mut m, ask, range, "locked", .Bool { value: truth_of(mut m, ask, value, false)? })?
-        "formulahidden" => look(mut m, ask, range, "hide_formula", .Bool { value: truth_of(mut m, ask, value, false)? })?
+        "locked" | "formulahidden" => {
+            // Nothing that a protected sheet allows lets people change what is locked.
+            m.app.book.guard_part(m.app.book.ranges.sheet(range)?, "")?
+            look(mut m, ask, range, if name == "locked" { "locked" } else { "hide_formula" }, .Bool { value: truth_of(mut m, ask, value, false)? })?
+        }
         "font" | "interior" | "borders" => { fail vba.Fault.new(450) }
         _ => {
             if put_sheet_range(mut m, ask, range, name, value)? { return }

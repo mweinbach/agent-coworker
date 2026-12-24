@@ -1,0 +1,10 @@
+[
+{"op": "set", "range": "Data!A1:E5", "values": [["Name", "City", "Units", "Price", "Total"], ["Pears", "Rome", 4, 2.5, "=C2*D2"], ["Apples", "Oslo", 10, 1.25, "=C3*D3"], ["Plums", "Rome", 7, 3, "=C4*D4"], ["Figs", "Bonn", 1, 8, "=C5*D5"]]},
+{"op": "set", "range": "Other!A1", "values": [["Q", 1, 2, 3, "=SUM(B1:D1)"], ["a", 1, 2, 3, "=SUM(B2:D2)"], ["b", 4, 5, 6, "=SUM(B3:D3)"], ["Sum", "=SUM(B2:B3)", "=SUM(C2:C3)", "=SUM(D2:D3)", "=SUM(E2:E3)"]]},
+{"op": "link", "range": "Other!G1", "address": "https://example.com/a?b=1#part", "tip": "A page", "text": "Page"},
+{"op": "link", "range": "Other!G2:G3", "address": "#Data!B2:C3", "text": "Place"},
+{"op": "validation", "range": "Other!H1:H4", "type": "list", "list": ["One", "Two \"x\""], "title": "T", "message": "M"},
+{"op": "validation", "range": "Other!I1", "type": "date", "operator": "between", "value": "2024-01-02", "value2": "2024-12-31", "style": "warning"},
+{"op": "conditional_format", "range": "Other!B2:D3", "rule": {"type": "cell", "operator": ">", "value": 3}, "format": {"bold": true}},
+{"op": "page_setup", "sheet": "Other", "orientation": "landscape", "paper": "a4", "scale": 80, "print_area": "A1:E4", "repeat_rows": "1:1", "repeat_columns": "A:A", "header": "&LLeft &&C&CMiddle&R&D", "footer": "Plain", "margins": {"left": 0.7}, "row_breaks": [3], "column_breaks": ["C"]}
+]

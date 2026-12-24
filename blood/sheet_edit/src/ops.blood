@@ -63,6 +63,13 @@ pub enum Action {
     DeleteName(NamePlace)
     Link(LinkChange)
     PageSetup(PageChange)
+    CreatePivot(NewPivot)
+    ChangePivot(PivotChange)
+    RefreshPivot(PivotRefresh)
+    DeletePivot(PivotName)
+    AddSlicer(NewSlicer)
+    ChangeSlicer(SlicerChange)
+    Slice(SlicerChoice)
     /// One that isn't here yet, with its fields as they were written.
     Later(std.json.Value)
 }

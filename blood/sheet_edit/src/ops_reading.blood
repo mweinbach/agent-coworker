@@ -925,7 +925,7 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             .Link(LinkChange { cells: f.cells(v), address: f.text_or_null(v, "address"), text: f.text(v, "text"), tip: f.text(v, "tip") })
         }
         "page_setup" => .PageSetup(page_from(v)?)
-        _ => .Later(v.clone())
+        _ => pivot_action(name, v)? ?? .Later(v.clone())
     }
     f.settle()?
     action

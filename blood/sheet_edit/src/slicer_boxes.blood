@@ -1,0 +1,211 @@
+/// The parts of slicers and timelines in the file: their choices, their settings, and their boxes on the sheets.
+namespace sheet_edit
+
+/// The sizes that Excel gives new ones, in points.
+const SLICER_SIZE: sheet_model.Size = sheet_model.Size { width: 144.0, height: 189.0 }
+const TIMELINE_SIZE: sheet_model.Size = sheet_model.Size { width: 263.0, height: 108.0 }
+/// Space between a new one and what it stands next to.
+const SLICER_MARGIN: f64 = 10.0
+const EMU_PER_POINT: f64 = 12_700.0
+const DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument.drawing+xml"
+const DRAWING_SPACES: str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+/// Numbers of drawings beyond this are not continued.
+const MAX_DRAWING_ID: u64 = 1 << 30
+
+/// The first of these names that is free: the name alone, or with a number. `taken` has them in small letters.
+fn free_name(name: str, between: str, taken: std.BTreeSet<str>) -> str {
+    if !taken.contains(std.text.lower(name)) { return name.clone() }
+    let n: u64 = 1
+    while taken.contains(std.text.lower("$name$between$n")) { n += 1 }
+    "$name$between$n"
+}
+
+/// Adds the part with the choices of a slicer to the workbook.
+fn Editor.add_slicer_cache(mut e: Editor, kind: sheet_files.SlicerKind, x: office_files.Xml) fails { Error } {
+    let own = kind.cache_part()
+    let part = e.file.package.free_name(own.stem, "xml")
+    e.add_tree(part, own.mime_type, x)?
+    let id = e.add_relation(e.file.workbook_part.clone(), own.link, part)?
+    let at = e.file.workbook
+    let link = relation_attr(mut e.file.package.trees[at])
+    sheet_files.add_cache_entry(mut e.file.package.trees[at], kind, link, id) catch { sheet_files.Error { message } => fail error(message) }
+    e.old.slicers = true
+}
+
+/// The number that slicers know the data of a pivot table by.
+fn Editor.slicer_number(mut e: Editor, part: str) -> u64 fails { Error } {
+    let free: u64 = 1
+    for link in e.relations(e.file.workbook_part)? {
+        if !link.is("pivotCacheDefinition") || link.is_external { continue }
+        let at = e.tree(link.path)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        let number: u64 = 0
+        if sheet_files.extension(x, x.root(), "pivotCacheDefinition") is .Some(own) { number = x.whole(own, "pivotCacheId") ?? 0 }
+        free = std.num.max(free, std.num.min(number, MAX_DRAWING_ID) + 1)
+    }
+    let at = e.tree(part)?
+    sheet_files.cache_number(mut e.file.package.trees[at], free) catch { sheet_files.Error { message } => fail error(message) }
+}
+
+/// A free name for the choices of a field, which is a defined name as well.
+fn Editor.cache_name(mut e: Editor, kind: sheet_files.SlicerKind, field: str) -> str fails { Error } {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    if x.child(x.root(), "definedNames") is .Some(list) {
+        for name in x.elements(list) { if x.attr(name, "name") is .Some(own) { let _ = taken.insert(std.text.lower(own)) } }
+    }
+    for part in e.slicer_caches()? {
+        let at = e.tree(part)?
+        let own: view office_files.Xml = e.file.package.trees[at]
+        if own.attr(own.root(), "name") is .Some(name) { let _ = taken.insert(std.text.lower(name)) }
+    }
+    let stem = if kind == .Timeline { "NativeTimeline_" } else { "Slicer_" }
+    let count: u64 = 0
+    for letter in field.chars() {
+        if count == 200 { break }
+        count += 1
+        if std.text.is_alphanumeric(letter) { std.text.push_char(mut stem, letter) } else { stem.push("_") }
+    }
+    free_name(stem, "", taken)
+}
+
+/// Adds the settings of a box to the list of its sheet, which gets one when it has none of this kind. Slicers of tables and
+/// of pivot tables are in lists of their own.
+fn Editor.add_slicer_view(mut e: Editor, sheet: u64, kind: sheet_files.SlicerKind, labels: sheet_files.SlicerLabels) fails { Error } {
+    let own = kind.view_part()
+    let at = e.change_frame(sheet)?
+    let owner = e.file.sheets[sheet].part.clone()
+    let part = ""
+    for link in e.relations(owner)? {
+        if !part.is_empty() || link.is_external || link.kind != own.link { continue }
+        if sheet_files.has_view_entry(e.file.texts[at].frame, kind, link.id) { part = link.path.clone() }
+    }
+    if part.is_empty() {
+        part = e.file.package.free_name(own.stem, "xml")
+        let x = sheet_files.new_views(kind) catch { sheet_files.Error { message } => fail error(message) }
+        e.add_tree(part, own.mime_type, x)?
+        let id = e.add_relation(owner, own.link, part)?
+        let link = relation_attr(mut e.file.texts[at].frame)
+        sheet_files.add_view_entry(mut e.file.texts[at].frame, kind, link, id) catch { sheet_files.Error { message } => fail error(message) }
+    }
+    let tree = e.tree(part)?
+    let _ = sheet_files.add_view(mut e.file.package.trees[tree], kind, labels)
+    e.old.slicers = true
+}
+
+/// The settings of a box, on whatever sheet it is: the tree of their part, and the element. They are about to change.
+fn Editor.slicer_view(mut e: Editor, name: str) -> (u64, office_files.NodeId) fails { Error } {
+    for sheet in 0..e.file.sheets.len() {
+        for link in e.relations(e.file.sheets[sheet].part)? {
+            if link.is_external || !(link.is("slicer") || link.is("timeline")) { continue }
+            let at = e.tree(link.path)?
+            let x: view office_files.Xml = e.file.package.trees[at]
+            for item in x.elements(x.root()) {
+                if !x.has_attr(item, "name") || !sheet_formulas.same_name(plain_attr(x, item, "name"), name) { continue }
+                e.old.slicers = true
+                e.states[sheet].is_old = true
+                return (at, item)
+            }
+        }
+    }
+    fail error("The file is missing the settings of \"$name\".")
+}
+
+/// Where a new box is on its sheet, in points.
+@derive(Copy)
+struct SlicerSpot { x: f64, y: f64, size: sheet_model.Size }
+
+/// Finds a place for a new box: a cell, or beside what it filters where nothing else is drawn.
+fn Editor.slicer_place(mut e: Editor, sheet: u64, cell: Option<sheet_model.Area>, own: Sliced, size: sheet_model.Size) -> (f64, f64) {
+    let metrics = e.sheet_metrics(sheet)
+    if cell is .Some(at) { return (metrics.x(at.left), metrics.y(at.top)) }
+    let x = metrics.x(if own.sheet == sheet { own.area.right + 1 } else { 0 }) + SLICER_MARGIN
+    let y = metrics.y(own.area.top)
+    let rects: Vec<drawing.Rect> = []
+    for other in e.book.sheets[sheet].drawings { rects.push(sheet_layout.drawing_rect(metrics, other.anchor)) }
+    rects.sort_by { a, b => std.Ord.cmp(a.x, b.x) }
+    for r in rects {
+        let is_beside = r.x + r.w <= x || r.x >= x + size.width
+        let is_apart = r.y + r.h <= y || r.y >= y + size.height
+        if !is_beside && !is_apart { x = r.x + r.w + SLICER_MARGIN }
+    }
+    (x, y)
+}
+
+/// Where all columns and rows of a sheet are, as the model has them.
+fn Editor.sheet_metrics(mut e: Editor, sheet: u64) -> sheet_layout.Metrics {
+    let metrics = sheet_layout.Metrics.new()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        metrics.update(e.book, e.book.sheets[sheet], mut fonts, mut e.formats)
+    }
+    metrics
+}
+
+fn emu(points: f64) -> i64 { std.f64.round(std.f64.max(points, 0.0) * EMU_PER_POINT).to_i64() }
+
+/// Draws a new box with the content that is made for it.
+fn Editor.add_slicer_box(mut e: Editor, sheet: u64, content: str, name: str, spot: SlicerSpot) fails { Error } {
+    let metrics = e.sheet_metrics(sheet)
+    let (x, y) = (std.f64.max(spot.x, 0.0), std.f64.max(spot.y, 0.0))
+    let col = std.num.min(metrics.col_at(x), sheet_model.MAX_COLS - 1)
+    let row = std.num.min(metrics.row_at(y), sheet_model.MAX_ROWS - 1)
+    let across = "<xdr:col>$col</xdr:col><xdr:colOff>${emu(x - metrics.x(col))}</xdr:colOff>"
+    let down = "<xdr:row>$row</xdr:row><xdr:rowOff>${emu(y - metrics.y(row))}</xdr:rowOff>"
+    let size = "<xdr:ext cx=\"${emu(spot.size.width)}\" cy=\"${emu(spot.size.height)}\"/>"
+    let text = "<xdr:oneCellAnchor $DRAWING_SPACES><xdr:from>$across$down</xdr:from>$size$content<xdr:clientData/></xdr:oneCellAnchor>"
+    let part = e.drawing_part(sheet)?
+    let at = e.change_part(sheet, part)?
+    let root = e.file.package.trees[at].root()
+    let last: u64 = 1
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in named_drawings(e.file.package.trees[at], root) {
+        last = std.num.max(last, e.file.package.trees[at].whole(item, "id") ?? 0)
+        if e.file.package.trees[at].attr(item, "name") is .Some(own) { let _ = taken.insert(own) }
+    }
+    let own_name = name.clone()
+    let n: u64 = 2
+    while taken.contains(own_name) {
+        own_name = "$name $n"
+        n += 1
+    }
+    let next = std.num.min(last, MAX_DRAWING_ID) + 1
+    let anchor = e.file.package.trees[at].fragment(text) catch { office_files.Error { message } => fail error(message) }
+    let is_first = true
+    for item in named_drawings(e.file.package.trees[at], anchor) {
+        e.file.package.trees[at].set_attr(item, "id", "$next")
+        next += 1
+        if is_first { e.file.package.trees[at].set_attr(item, "name", own_name) }
+        is_first = false
+    }
+    e.file.package.trees[at].append(root, anchor)
+}
+
+/// The elements in a drawing that have the number and name of something drawn, in their order.
+fn named_drawings(x: office_files.Xml, from: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    let open: Vec<office_files.NodeId> = [from]
+    loop {
+        let .Some(node) = open.try_pop() else { break }
+        if x.local(node) == "cNvPr" { found.push(node) }
+        let inner = x.elements(node)
+        for i in 0..inner.len() { open.push(inner[inner.len() - 1 - i]) }
+    }
+    found
+}
+
+/// The part with the drawings of a sheet, which gets one when it has none.
+fn Editor.drawing_part(mut e: Editor, sheet: u64) -> str fails { Error } {
+    for part in e.drawings_of(sheet)? { return part.clone() }
+    let part = e.file.package.free_name("xl/drawings/drawing", "xml")
+    e.file.package.add_part(part, DRAWING_TYPE, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr $DRAWING_SPACES/>") catch {
+        office_files.Error { message } => fail error(message)
+    }
+    let id = e.add_relation(e.file.sheets[sheet].part.clone(), "drawing", part)?
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let item = e.file.texts[at].frame.element_like(root, "drawing")
+    set_relation(mut e.file.texts[at].frame, item, id)
+    e.file.texts[at].frame.insert_ordered(root, item, sheet_files.ORDER)
+    part
+}

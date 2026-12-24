@@ -198,6 +198,8 @@ test "an added text can be undone and is not written twice" {
     assert f.restore(start) && part_of(text_parts(f.save()?)?, "xl/sharedStrings.xml") == "(none)"
     assert f.restore(changed) && f.restore(start)
     assert f.add_string("c")? == 0 && !f.restore(changed)
+    // "a" had the number that "c" has now, so it needs a new one, and only one.
+    assert f.add_string("a")? == 1 && f.add_string("a")? == 1 && f.add_string("c")? == 0
 }
 
 test "saving after going back keeps what was undone" {

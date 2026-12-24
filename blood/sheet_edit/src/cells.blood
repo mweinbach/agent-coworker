@@ -204,13 +204,17 @@ fn Editor.patched(mut e: Editor, base: u32, patch: sheet_parts.StylePatch) -> u3
     let style = e.file.styles.patched(mut e.file.package.trees[tree], base.to_u64(), patch) catch {
         sheet_parts.Error { message } => fail error(message)
     }
-    // The model gets the styles that are new in the file.
-    while e.book.styles.len() <= style {
+    e.show_new_styles(tree, style)
+    style.to_u32()
+}
+
+/// Gives the model the styles that are new in the file, up to `last`.
+fn Editor.show_new_styles(mut e: Editor, tree: u64, last: u64) {
+    while e.book.styles.len() <= last {
         let next = e.book.styles.len()
         let own = e.file.styles.cell_style(e.file.package.trees[tree], next)
         e.book.styles.push(own)
     }
-    style.to_u32()
 }
 
 /// Puts something in a cell and keeps its look.
@@ -500,13 +504,7 @@ fn Editor.shared_formula(mut e: Editor, sheet: u64, id: str) -> Option<sheet_fil
 /// Shows `look` the workbook with the values that its formulas have after the operations so far, when those in `area` can
 /// be other ones than the model has. Everything is as before afterwards.
 fn Editor.look_ahead(mut e: Editor, sheet: u64, area: sheet_model.Area, look: |mut Editor| -> ()) fails { Error } {
-    let needs = false
-    if !e.touched.is_empty() {
-        let own = sheet.to_u32()
-        for at in e.typed.to_vec_cloned() { if at.0 == own { needs = true } }
-        if !needs { needs = e.has_formulas(sheet, area) || !e.formula_areas(sheet)?.is_empty() }
-    }
-    if !needs {
+    if !e.needs_values(sheet, area)? {
         look(mut e)
         return
     }
@@ -522,6 +520,14 @@ fn Editor.look_ahead(mut e: Editor, sheet: u64, area: sheet_model.Area, look: |m
         if own.rows.stop_watching() is .Some(before) { let _ = own.rows.go_back(before) }
         own.rows.start_watching()
     }
+}
+
+/// Whether formulas in an area can have other values than the model shows.
+fn Editor.needs_values(mut e: Editor, sheet: u64, area: sheet_model.Area) -> bool fails { Error } {
+    if e.touched.is_empty() { return false }
+    let own = sheet.to_u32()
+    for at in e.typed.to_vec_cloned() { if at.0 == own { return true } }
+    e.has_formulas(sheet, area) || !e.formula_areas(sheet)?.is_empty()
 }
 
 fn Editor.has_formulas(e: Editor, sheet: u64, area: sheet_model.Area) -> bool {

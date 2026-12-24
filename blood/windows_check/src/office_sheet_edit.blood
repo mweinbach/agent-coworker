@@ -15,6 +15,7 @@ fn check_workbook_edits() fails { sheet_edit.Error } {
     let report = e.edit(ops, moment) { text, _ => text.len().to_f64() }?
     let _ = report.steps.len() + report.recalculated.len() + report.kept.len() + report.new_errors.len()
     let end = e.version()
+    e.give_book("other.xls", sheet_model.Workbook {})
     let _ = e.restore(start) && e.is_at(start) && e.restore(end)
     e.forget_before(end)
     let _ = e.history_bytes()

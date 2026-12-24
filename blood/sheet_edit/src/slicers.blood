@@ -1,0 +1,511 @@
+/// Slicers and timelines: adding them, choosing in them, connecting them, and keeping them in step with what they filter.
+namespace sheet_edit
+
+/// Pivot tables that one slicer may filter.
+const MAX_SLICED: u64 = 500
+/// Names that a message lists.
+const MAX_NAMED_SLICERS: u64 = 40
+
+/// The choices of a slicer or timeline with the pivot tables that it filters.
+struct SlicerLink {
+    part: str
+    is_timeline: bool
+    field: str
+    pivots: Vec<LinkedPivot>
+}
+
+/// A pivot table by the place of its sheet and its name.
+@derive(Eq)
+struct LinkedPivot { sheet: u64, name: str }
+
+fn SlicerLink.has(l: SlicerLink, sheet: u64, name: str) -> bool {
+    for own in l.pivots { if own.sheet == sheet && sheet_formulas.same_name(own.name, name) { return true } }
+    false
+}
+
+/// Which pivot tables each slicer and timeline filters.
+fn Editor.slicer_links(mut e: Editor) -> Vec<SlicerLink> fails { Error } {
+    let links: Vec<SlicerLink> = []
+    let caches = e.slicer_caches()?
+    if caches.is_empty() { return links }
+    let ids = sheet_files.sheet_ids(e.file.package.trees[e.file.workbook])
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..e.file.sheets.len() { if !places.contains(e.file.sheets[i].name) { places.insert(e.file.sheets[i].name.clone(), i) } }
+    for part in caches {
+        let at = e.tree(part)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        let pivots: Vec<LinkedPivot> = []
+        if local_child(x, x.root(), "pivotTables") is .Some(list) {
+            for entry in x.elements(list) {
+                let sheet = ids.get_cloned(x.attr(entry, "tabId") ?? continue) ?? continue
+                if !x.has_attr(entry, "name") { continue }
+                pivots.push(LinkedPivot { sheet: places.get_cloned(sheet) ?? continue, name: plain_attr(x, entry, "name") })
+            }
+        }
+        if pivots.is_empty() { continue }
+        let is_timeline = false
+        for link in e.relations(e.file.workbook_part)? { if link.path == part && link.is("timelineCache") { is_timeline = true } }
+        links.push(SlicerLink { part: part.clone(), is_timeline, field: plain_attr(x, x.root(), "sourceName"), pivots })
+    }
+    links
+}
+
+/// The first filter of a field by its dates.
+fn dates_of(pivot: sheet_model.Pivot, field: u32) -> Option<sheet_model.PivotFilterKind> {
+    for own in pivot.filters { if own.field == field && own.kind.is_by_date() { return .Some(own.kind.clone()) } }
+    .None
+}
+
+/// Gives another pivot table on the same data the choices of `own` in the fields whose slicer both share. Says whether that
+/// changes it.
+fn follow(links: [SlicerLink], cache: sheet_model.PivotCache, own: PivotJob, sheet: u64, mut other: sheet_model.Pivot) -> bool fails { Error } {
+    let changes = false
+    for link in links {
+        if !link.has(own.sheet, own.new.name) || !link.has(sheet, other.name) { continue }
+        let field = cache.field(link.field) ?? continue
+        let is_changed = false
+        if link.is_timeline {
+            let wanted = dates_of(own.new, field)
+            if dates_of(other, field) != wanted {
+                is_changed = true
+                other.filters.retain { old => old.field != field || old.kind.needs_value() }
+                if wanted is .Some(kind) { other.filters.push(sheet_model.PivotFilter { field, kind: kind.clone() }) }
+            }
+        } else {
+            is_changed = sheet_pivots.choose_like(mut other, cache, field, own.new) catch { sheet_pivots.Error { message } => fail error(message) }
+        }
+        if !is_changed { continue }
+        changes = true
+        if other.why_fixed(cache) is .Some(reason) {
+            fail error("A slicer also filters the pivot table \"${other.name}\", which cannot be changed here. $reason")
+        }
+    }
+    changes
+}
+
+/// The first day of the first year with data, and the day after the last one.
+fn years_of(cache: sheet_model.PivotCache, field: u32, date1904: bool) -> Option<sheet_model.DaySpan> {
+    let base = match cache.fields[field.to_u64()].group { .Some(group) => group.base, .None => field }
+    if base.to_u64() >= cache.fields.len() { return .None }
+    let days: Option<sheet_model.DaySpan> = .None
+    for item in cache.fields[base.to_u64()].items {
+        let .Date(day) = item else { continue }
+        let known = days ?? sheet_model.DaySpan { first: day, last: day }
+        days = .Some(sheet_model.DaySpan { first: std.f64.min(known.first, day), last: std.f64.max(known.last, day) })
+    }
+    let span = days?
+    let first = sheet_model.date_parts(std.f64.max(span.first, 1.0), date1904, 0)?
+    let last = sheet_model.date_parts(std.f64.max(span.last, 1.0), date1904, 0)?
+    .Some(sheet_model.DaySpan {
+        first: sheet_model.serial_from_date(first.year, 1, 1, date1904)
+        last: sheet_model.serial_from_date(last.year + 1, 1, 1, date1904)
+    })
+}
+
+/// Writes what is chosen in the pivot tables into the slicers and timelines that filter them.
+fn Editor.sync_slicers(mut e: Editor, links: [SlicerLink], done: [FoundPivot], change: CacheChange) fails { Error } {
+    let cache: view sheet_model.PivotCache = change.cache
+    for link in links {
+        let field = cache.field(link.field) ?? continue
+        let own: Vec<u64> = []
+        for i in 0..done.len { if done[i].pivot.obstacle.is_none() && link.has(done[i].sheet, done[i].pivot.name) { own.push(i) } }
+        if own.is_empty() { continue }
+        e.old.slicers = true
+        if link.is_timeline {
+            let state = e.timeline_state(done[own[0]], cache, field)?
+            let at = e.tree(link.part)?
+            sheet_files.set_state(mut e.file.package.trees[at], state)
+            continue
+        }
+        let at = e.tree(link.part)?
+        let falls = false
+        let x: view office_files.Xml = e.file.package.trees[at]
+        if x.path(x.root(), ["data", "tabular"]) is .Some(tabular) { falls = x.attr_is(tabular, "sortOrder", "descending") }
+        let pivots: Vec<sheet_model.Pivot> = []
+        for i in own { pivots.push(done[i].pivot.clone()) }
+        sheet_files.set_items(mut e.file.package.trees[at], slicer_items(pivots, change, field, falls, e.moment.now)?)
+    }
+}
+
+/// What a timeline shows for the first pivot table that it filters.
+fn Editor.timeline_state(mut e: Editor, own: FoundPivot, cache: sheet_model.PivotCache, field: u32) -> sheet_files.TimelineState fails { Error } {
+    let chosen: Option<sheet_model.DaySpan> = .None
+    if dates_of(own.pivot, field) is .Some(.Date { compare, first, second, .. }) {
+        if compare == .Between { chosen = .Some(sheet_model.DaySpan { first: std.f64.floor(first), last: std.f64.floor(second) }) }
+    }
+    let tab_id = e.sheet_id(own.sheet)
+    let at = e.tree(own.pivot.part)?
+    let filter: Option<sheet_files.TimelineFilter> = .None
+    let x: view office_files.Xml = e.file.package.trees[at]
+    if local_child(x, x.root(), "filters") is .Some(list) {
+        for item in x.elements(list) {
+            if x.whole(item, "fld") != .Some(field.to_u64()) || x.whole(item, "iMeasureFld").is_some() { continue }
+            if x.whole(item, "id") is .Some(id) {
+                filter = .Some(sheet_files.TimelineFilter { id, pivot: sheet_files.SlicedPivot { tab_id, name: own.pivot.name.clone() } })
+            }
+            break
+        }
+    }
+    sheet_files.TimelineState { chosen, filter, bounds: years_of(cache, field, own.pivot.date1904), date1904: own.pivot.date1904 }
+}
+
+/// The buttons of a slicer in their order, from the first pivot table and the data that all of them have for the items.
+fn slicer_items(pivots: [sheet_model.Pivot], change: CacheChange, field: u32, falls: bool, now: f64) -> Vec<sheet_files.SlicerItem> fails { Error } {
+    let own: view sheet_model.CacheField = change.cache.fields[field.to_u64()]
+    let shown = own.shown_items()
+    let has_data: Vec<bool> = Vec.filled(shown.len, false)
+    for pivot in pivots {
+        let found = sheet_pivots.items_with_data(pivot, change.cache, change.data, field, now) catch { sheet_pivots.Error { message } => fail error(message) }
+        for i in 0..found.len() {
+            let item = pivot.fields[field.to_u64()].items[i].item.to_u64()
+            if found[i] && item < has_data.len() { has_data[item] = true }
+        }
+    }
+    let is_stepped = match own.group { .Some(group) => group.kind is .Steps(_), .None => false }
+    let items: Vec<sheet_files.SlicerItem> = []
+    for item in pivots[0].fields[field.to_u64()].items {
+        let at = item.item.to_u64()
+        if at >= shown.len { continue }
+        items.push(sheet_files.SlicerItem { number: item.item, chosen: pivots[0].is_chosen(field, item), empty: item.gone || !has_data[at] })
+    }
+    items.sort_by { a, b => {
+        let order = if is_stepped {
+            std.Ord.cmp(a.number, b.number)
+        } else {
+            sheet_pivots.compare_items(shown[a.number.to_u64()], shown[b.number.to_u64()], .Up)
+        }
+        if !falls { order } else { match order { .Less => .Greater, .Equal => .Equal, .Greater => .Less } }
+    } }
+    items
+}
+
+/// Shows everything again in pivot tables that a slicer no longer filters, for a field that nobody could choose from
+/// otherwise.
+fn Editor.release(mut e: Editor, field: str, pivots: [LinkedPivot]) fails { Error } {
+    for own in pivots {
+        e.settle_pivots()?
+        let found: Option<FoundPivot> = .None
+        for pivot in e.book.sheets[own.sheet].pivots {
+            if found.is_none() && sheet_formulas.same_name(pivot.name, own.name) { found = .Some(FoundPivot { sheet: own.sheet, pivot: pivot.clone() }) }
+        }
+        let known = found ?? continue
+        let cache = e.cache_of(known.pivot)
+        let at = cache.field(field) ?? continue
+        let without = known.pivot.clone()
+        sheet_pivots.let_go(mut without, at)
+        if without == known.pivot || known.pivot.why_fixed(cache).is_some() { continue }
+        let _ = e.revise_pivot(move known, Revision {}) { mut pivot, now => {
+            if now.field(field) is .Some(place) { sheet_pivots.let_go(mut pivot, place) }
+        } }?
+    }
+}
+
+/// The slicer or timeline with this name or caption.
+fn Editor.find_slicer(e: Editor, name: str) -> sheet_model.Slicer fails { Error } {
+    let titled: Vec<sheet_model.Slicer> = []
+    let names: Vec<str> = []
+    for sheet in e.book.sheets {
+        for drawing in sheet.drawings {
+            let .Slicer(own) = drawing.kind else { continue }
+            let slicer: view sheet_model.Slicer = own.view()
+            if sheet_formulas.same_name(slicer.name, name) { return slicer.to_owned() }
+            if sheet_formulas.same_name(slicer.caption, name) { titled.push(slicer.to_owned()) }
+            names.push(slicer.name.clone())
+        }
+    }
+    if titled.len() == 1 { return titled[0].clone() }
+    if names.is_empty() { fail error("The workbook has no slicers or timelines.") }
+    fail error("There is no slicer \"$name\". There are ${listed(names, MAX_NAMED_SLICERS)}.")
+}
+
+/// Says what a slicer is like after a change.
+fn Editor.told_slicer(mut e: Editor, name: str) -> str fails { Error } {
+    e.refresh()?
+    "Changed the ${e.find_slicer(name)?.describe()}."
+}
+
+fn day_of(given: Option<sheet_pivots.Label>, other: f64, date1904: bool) -> f64 fails { Error } {
+    let .Some(label) = given else { return other }
+    sheet_pivots.date_from(label, date1904) catch { sheet_pivots.Error { message } => fail error(message) }
+}
+
+/// What a choice in a slicer or timeline means for the field of the pivot table.
+fn choice_wish(op: SlicerChoice, slicer: sheet_model.Slicer) -> sheet_pivots.FieldWish fails { Error } {
+    let .Timeline(line) = slicer.face else {
+        if !op.clear && op.select.is_none() { fail error("\"${op.slicer}\" is a slicer. Give the items to show as \"select\".") }
+        return sheet_pivots.FieldWish { show: .Some(op.select.clone() ?? []) }
+    }
+    if op.select.is_some() { fail error("\"${op.slicer}\" is a timeline. Give the days as \"from\" and \"to\".") }
+    let first = day_of(op.from, line.first, line.date1904)?
+    let last = day_of(op.to, line.end - 1.0, line.date1904)?
+    if first > last { fail error("\"from\" is after \"to\".") }
+    if op.clear { return sheet_pivots.FieldWish { filter: .Some(.None) } }
+    let filter = sheet_pivots.FilterWish {
+        by: "date", is: .Some("between")
+        value: .Some(sheet_pivots.date_text(first, line.date1904)), and: .Some(sheet_pivots.date_text(last, line.date1904))
+    }
+    sheet_pivots.FieldWish { filter: .Some(.Some([filter])) }
+}
+
+/// Chooses what a slicer or timeline lets through.
+fn Editor.slice(mut e: Editor, op: SlicerChoice) -> str fails { Error } {
+    e.settle_pivots()?
+    let slicer = e.find_slicer(op.slicer)?
+    if slicer.obstacle is .Some(reason) { fail error("Nothing can be chosen in it here. $reason") }
+    let given: u64 = 0
+    for is_given in [op.select.is_some(), op.from.is_some() || op.to.is_some(), op.clear] { if is_given { given += 1 } }
+    if given != 1 { fail error("Give \"select\" for a slicer, \"from\" and \"to\" for a timeline, or \"clear\": true.") }
+    let wish = choice_wish(op, slicer)?
+    match slicer.targets {
+        .None => fail error("It filters nothing.")
+        .Table(table) => {
+            let labels: Vec<str> = []
+            for label in op.select ?? [] { labels.push(label.text()) }
+            e.filter_table(table, slicer.field, labels)?
+        }
+        .Pivots(pivots) => {
+            let sheet = e.find_sheet(pivots[0].sheet)?
+            let own = e.find_pivot(pivots[0].name, .Some(sheet))?
+            let wishes = sheet_pivots.Wish { fields: [sheet_pivots.NamedField { name: slicer.field.clone(), wish }] }
+            let _ = e.revise_pivot(move own, Revision { wish: wishes, overwrite: op.overwrite }) { mut _, _ => {} }?
+        }
+    }
+    e.told_slicer(slicer.name)?
+}
+
+/// Works out a pivot table once more after what it is connected to changed.
+fn Editor.revise_again(mut e: Editor, sheet: u64, name: str) fails { Error } {
+    e.settle_pivots()?
+    let own = e.find_pivot(name, .Some(sheet))?
+    let _ = e.revise_pivot(move own, Revision {}) { mut _, _ => {} }?
+}
+
+/// What a new slicer filters: where that stands, and what its choices are called.
+struct Sliced {
+    sheet: u64
+    area: sheet_model.Area
+    kind: sheet_files.SlicerKind
+    field: str
+    cache: str
+    /// The pivot table, if it is one.
+    pivot: Option<str> = .None
+}
+
+/// Puts buttons or a timeline on a sheet that filter a pivot table or a table.
+fn Editor.add_slicer(mut e: Editor, op: NewSlicer) -> str fails { Error } {
+    e.settle_pivots()?
+    let wanted = e.wanted_sheet(op.sheet)?
+    let own: Sliced = if op.pivot is .Some(name) && op.table.is_none() {
+        e.slice_pivot(name, wanted, op)?
+    } else if op.table is .Some(name) && op.pivot.is_none() {
+        e.slice_table(name, op)?
+    } else {
+        fail error("Say what it filters with \"pivot\" or \"table\".")
+    }
+    let _ = e.set_name(own.cache, .None, .Some("#N/A"))
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for sheet in e.book.sheets { for drawing in sheet.drawings { if drawing.kind is .Slicer(slicer) { let _ = taken.insert(std.text.lower(slicer.view().name)) } } }
+    let name = free_name(own.field, " ", taken)
+    let size = if op.timeline { TIMELINE_SIZE } else { SLICER_SIZE }
+    if op.width is .Some(width) { size.width = width }
+    if op.height is .Some(height) { size.height = height }
+    if !(size.width >= 20.0 && size.width <= 10_000.0 && size.height >= 20.0 && size.height <= 10_000.0) {
+        fail error("\"width\" and \"height\" are points between 20 and 10000.")
+    }
+    let sheet = own.sheet
+    let cell: Option<sheet_model.Area> = .None
+    if op.at is .Some(at) {
+        let (place, area) = e.place(at, .Some(e.file.sheets[own.sheet].name.clone()))?
+        sheet = place
+        cell = .Some(area)
+    }
+    let labels = sheet_files.SlicerLabels { name: name.clone(), cache: own.cache.clone(), caption: op.caption.clone() ?? own.field.clone() }
+    e.add_slicer_view(sheet, own.kind, labels)?
+    let (x, y) = e.slicer_place(sheet, cell, own, size)
+    e.add_slicer_box(sheet, sheet_files.slicer_drawing(own.kind, name), name, SlicerSpot { x, y, size })?
+    if op.columns.is_some() || op.style.is_some() {
+        let (tree, view) = e.slicer_view(name)?
+        look(mut e.file.package.trees[tree], view, op.columns, .None, op.style)?
+    }
+    // The pivot table lists the items of the field from now on, and gives them to the slicer.
+    if own.pivot is .Some(pivot) { e.revise_again(own.sheet, pivot)? }
+    "Added the ${if op.timeline { "timeline" } else { "slicer" }} \"$name\" to sheet \"${e.file.sheets[sheet].name}\"."
+}
+
+/// Makes the choices for a field of a pivot table.
+fn Editor.slice_pivot(mut e: Editor, name: str, wanted: Option<u64>, op: NewSlicer) -> Sliced fails { Error } {
+    let found = e.find_pivot(name, wanted)?
+    if found.pivot.why_fixed(e.cache_of(found.pivot)) is .Some(reason) { fail error("This pivot table cannot have a slicer here. $reason") }
+    let kind: sheet_files.SlicerKind = if op.timeline { .Timeline } else { .Pivot }
+    let field = e.sliceable(found.pivot, op.field, op.timeline)?
+    let number = e.slicer_number(e.cache_of(found.pivot).part.clone())?
+    let cache = e.cache_name(kind, field)?
+    let x = sheet_files.new_cache(kind, sheet_files.SlicerSource { name: cache.clone(), field: field.clone() }, number) catch {
+        sheet_files.Error { message } => fail error(message)
+    }
+    sheet_files.set_pivots(mut x, [sheet_files.SlicedPivot { tab_id: e.sheet_id(found.sheet), name: found.pivot.name.clone() }])
+    e.add_slicer_cache(kind, x)?
+    Sliced { sheet: found.sheet, area: found.pivot.frame().whole(), kind, field, cache, pivot: .Some(found.pivot.name.clone()) }
+}
+
+/// Makes the choices for a column of a table.
+fn Editor.slice_table(mut e: Editor, name: str, op: NewSlicer) -> Sliced fails { Error } {
+    if op.timeline { fail error("A timeline filters pivot tables, not tables.") }
+    let found: Option<(u64, sheet_model.Table)> = .None
+    for i in 0..e.book.sheets.len() {
+        for table in e.book.sheets[i].tables { if found.is_none() && sheet_formulas.same_name(table.name, name) { found = .Some((i, table.clone())) } }
+    }
+    let (sheet, table) = found ?? fail error("There is no table \"$name\".")
+    let at = place_in(table.columns, op.field) ?? fail error("The table has no column \"${op.field}\". It has ${listed(table.columns, MAX_NAMED_SLICERS)}.")
+    if table.header_rows == 0 { fail error("A table needs its header row for a slicer.") }
+    let field = table.columns[at].clone()
+    let cache = e.cache_name(.Table, field)?
+    let column = if table.column_ids.get_cloned(at) is .Some(id) { id } else { at + 1 }
+    let x = sheet_files.new_table_cache(sheet_files.SlicerSource { name: cache.clone(), field: field.clone() }, table.id, column) catch {
+        sheet_files.Error { message } => fail error(message)
+    }
+    e.add_slicer_cache(.Table, x)?
+    Sliced { sheet, area: table.area, kind: .Table, field, cache }
+}
+
+/// The name of a field that a slicer or timeline can filter by.
+fn Editor.sliceable(mut e: Editor, pivot: sheet_model.Pivot, name: str, timeline: bool) -> str fails { Error } {
+    let cache = e.cache_of(pivot).to_owned()
+    let names: Vec<str> = []
+    for field in cache.fields { if field.formula.is_none() { names.push(field.name.clone()) } }
+    let found = pivot.field(cache, name)
+    if found is .Some(field) { if cache.fields[field.to_u64()].formula.is_some() { found = .None } }
+    let field = found ?? fail error("There is no field \"$name\" to filter by. The fields are ${listed(names, MAX_NAMED_SLICERS)}.")
+    let own: view sheet_model.CacheField = cache.fields[field.to_u64()]
+    if timeline {
+        let has_dates = own.is_stored
+        if has_dates {
+            let full = e.load_cache(cache, .None, false)?
+            has_dates = sheet_pivots.has_dates(full.cache, field)
+        }
+        if !has_dates { fail error("\"$name\" has no dates, which a timeline needs.") }
+    }
+    for link in e.slicer_links()? {
+        if link.is_timeline != timeline || !sheet_formulas.same_name(link.field, own.name) { continue }
+        for other in link.pivots {
+            if !sheet_formulas.same_name(other.name, pivot.name) { continue }
+            fail error("The pivot table already has a ${if timeline { "timeline" } else { "slicer" }} for \"$name\".")
+        }
+    }
+    own.name.clone()
+}
+
+/// Changes how a slicer or timeline looks, and what it filters.
+fn Editor.change_slicer(mut e: Editor, op: SlicerChange) -> str fails { Error } {
+    e.settle_pivots()?
+    let slicer = e.find_slicer(op.slicer)?
+    if op.pivots is .Some(names) { e.connect_slicer(slicer, names)? }
+    let is_timeline = slicer.is_timeline()
+    if is_timeline && (op.columns.is_some() || op.row_height.is_some()) { fail error("A timeline has no \"columns\" or \"row_height\".") }
+    let level: Option<sheet_model.TimelineLevel> = .None
+    if op.level is .Some(name) {
+        if !is_timeline { fail error("Only a timeline has a \"level\".") }
+        level = .Some(sheet_model.TimelineLevel.parse(name) ?? fail error("\"level\" is \"years\", \"quarters\", \"months\", or \"days\"."))
+    }
+    let (tree, view) = e.slicer_view(slicer.name)?
+    if op.caption is .Some(caption) { e.file.package.trees[tree].set_attr(view, "caption", sheet_parts.escape_text(caption)) }
+    if op.show_caption is .Some(is_shown) {
+        e.file.package.trees[tree].set_attr(view, if is_timeline { "showHeader" } else { "showCaption" }, if is_shown { "1" } else { "0" })
+    }
+    if level is .Some(own) {
+        e.file.package.trees[tree].set_attr(view, "level", "${own.number()}")
+        e.file.package.trees[tree].set_attr(view, "selectionLevel", "${own.number()}")
+    }
+    look(mut e.file.package.trees[tree], view, op.columns, op.row_height, op.style)?
+    e.told_slicer(slicer.name)?
+}
+
+/// The pivot table with this name, which can start with that of its sheet, as in `Sheet1!Sales`.
+fn Editor.pivot_called(e: Editor, name: str) -> FoundPivot fails { Error } {
+    let mark = try std.text.rfind(name, "!")
+    if mark is .Ok(at) {
+        if (try e.find_sheet(name[0..at])) is .Ok(sheet) { return e.find_pivot(name[at + 1..name.len()], .Some(sheet))? }
+    }
+    e.find_pivot(name, .None)?
+}
+
+/// Makes a slicer filter exactly these pivot tables, which have to share their data.
+fn Editor.connect_slicer(mut e: Editor, slicer: sheet_model.Slicer, names: [str]) fails { Error } {
+    let .Pivots(old) = slicer.targets else { fail error("Only a slicer of a pivot table can filter other pivot tables.") }
+    if names.len == 0 || names.len > MAX_SLICED { fail error("Name at least one pivot table, or delete the slicer.") }
+    let was: Vec<LinkedPivot> = []
+    let first = LinkedPivot { sheet: e.find_sheet(old[0].sheet)?, name: old[0].name.clone() }
+    let _ = e.find_pivot(first.name, .Some(first.sheet))?
+    let wanted: Vec<FoundPivot> = []
+    for name in names {
+        let found = e.pivot_called(name)?
+        if found.pivot.why_fixed(e.cache_of(found.pivot)) is .Some(reason) { fail error("\"${found.pivot.name}\" cannot be filtered here. $reason") }
+        wanted.push(found)
+    }
+    let new: Vec<LinkedPivot> = []
+    for found in wanted {
+        let entry = LinkedPivot { sheet: found.sheet, name: found.pivot.name.clone() }
+        if new.contains(entry) { continue }
+        // Those that joined before may use the same data by now.
+        e.settle_pivots()?
+        // Data that nothing uses any more is gone, which gives the others new numbers.
+        let own = e.find_pivot(first.name, .Some(first.sheet))?
+        e.share_data(e.find_pivot(entry.name, .Some(entry.sheet))?, own.pivot)?
+        new.push(entry)
+    }
+    for pivot in old { was.push(LinkedPivot { sheet: e.find_sheet(pivot.sheet)?, name: pivot.name.clone() }) }
+    let gone: Vec<LinkedPivot> = []
+    for pivot in was { if !new.contains(pivot) { gone.push(pivot.clone()) } }
+    // One that was there before comes first, and gives the others its choices.
+    let sorted: Vec<LinkedPivot> = []
+    for pivot in new { if was.contains(pivot) { sorted.push(pivot.clone()) } }
+    let keeps = !sorted.is_empty()
+    for pivot in new { if !was.contains(pivot) { sorted.push(pivot.clone()) } }
+    if !keeps {
+        // The one that leaves hands its choices over first.
+        let all = sorted.clone()
+        all.push(first.clone())
+        e.write_targets(slicer.cache_part, all)?
+        e.revise_again(first.sheet, first.name)?
+    }
+    e.write_targets(slicer.cache_part, sorted)?
+    e.revise_again(sorted[0].sheet, sorted[0].name)?
+    e.release(slicer.field, gone)?
+}
+
+fn Editor.write_targets(mut e: Editor, part: str, pivots: [LinkedPivot]) fails { Error } {
+    let entries: Vec<sheet_files.SlicedPivot> = []
+    for own in pivots { entries.push(sheet_files.SlicedPivot { tab_id: e.sheet_id(own.sheet), name: own.name.clone() }) }
+    let at = e.tree(part)?
+    sheet_files.set_pivots(mut e.file.package.trees[at], entries)
+    e.old.slicers = true
+}
+
+/// The settings that slicers and timelines share.
+fn look(mut x: office_files.Xml, view: office_files.NodeId, columns: Option<u32>, row_height: Option<f64>, style: Option<str>) fails { Error } {
+    if columns is .Some(count) {
+        if count < 1 || count > sheet_model.MAX_SLICER_COLUMNS { fail error("\"columns\" is a number from 1 to ${sheet_model.MAX_SLICER_COLUMNS}.") }
+        x.set_attr(view, "columnCount", "$count")
+    }
+    if row_height is .Some(height) {
+        if !(height >= 6.0 && height <= 400.0) { fail error("\"row_height\" is a number of points from 6 to 400.") }
+        x.set_attr(view, "rowHeight", "${sheet_files.slicer_row_height(height)}")
+    }
+    let .Some(name) = style else { return }
+    if !is_slicer_style(name) {
+        fail error("There is no slicer style \"$name\". Use names such as \"SlicerStyleLight2\" or \"SlicerStyleDark1\".")
+    }
+    x.set_attr(view, "style", name)
+}
+
+fn is_slicer_style(name: str) -> bool {
+    let from: u64 = 0
+    while name[from..name.len()].starts_with("Time") { from += 4 }
+    let rest = name[from..name.len()]
+    if !rest.starts_with("SlicerStyle") { return false }
+    let own = rest[11..rest.len()]
+    for (kind, most) in [("Light", 6u64), ("Dark", 6u64), ("Other", 2u64)] {
+        for number in 1..=most { if own == "$kind$number" { return true } }
+    }
+    false
+}

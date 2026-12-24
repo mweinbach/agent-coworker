@@ -1,6 +1,6 @@
-/// Takes out pivot tables, slicers, and timelines that go with cells or sheets, and keeps their names right.
+/// Takes out pivot tables, slicers, and timelines, also those that go with cells or sheets, and keeps their names right.
 ///
-/// Making and changing them has its own operations, which are not here yet.
+/// Making and changing them is in `pivots.blood` and `slicers.blood`.
 namespace sheet_edit
 
 // Pivot tables
@@ -22,7 +22,7 @@ fn Editor.delete_pivots(mut e: Editor, sheet: u64, gone: [PivotPart]) -> Vec<str
             if link.is("pivotTable") && link.path == gone[i].part { e.unrelate(owner, link.id)? }
         }
         e.remove_part(gone[i].part)?
-        e.vacate(sheet, gone[i].frame)?
+        e.vacate(sheet, gone[i].frame, [])?
         names.push(gone[i].name.clone())
     }
     if gone.len > 0 {
@@ -32,19 +32,6 @@ fn Editor.delete_pivots(mut e: Editor, sheet: u64, gone: [PivotPart]) -> Vec<str
         e.drop_unused_caches()?
     }
     names
-}
-
-/// Empties the cells of a pivot table.
-fn Editor.vacate(mut e: Editor, sheet: u64, frame: sheet_model.PivotFrame) fails { Error } {
-    let areas: Vec<sheet_model.Area> = [frame.area]
-    if frame.page_area() is .Some(pages) { areas.push(pages) }
-    let _ = e.text(sheet)?
-    for area in areas {
-        for at in e.cells_in(sheet, area) {
-            if frame.touches(sheet_model.Area.cell(at.0, at.1)) { e.drop_cell(sheet, at.0, at.1)? }
-        }
-        e.touch(sheet, area)
-    }
 }
 
 /// Removes the copies of data that no pivot table uses any more.
@@ -284,7 +271,7 @@ fn Editor.drop_slicers_of_sheet(mut e: Editor, sheet: u64) fails { Error } {
     for pivot in e.pivots(sheet)? { e.drop_from_slicers(sheet, pivot.name)? }
 }
 
-/// Deletes a slicer or timeline with its box.
+/// Deletes a slicer or timeline with its box. What it hid in a field that is nowhere else in the pivot table is shown again.
 fn Editor.delete_slicer(mut e: Editor, sheet: u64, name: str) fails { Error } {
     e.refresh()?
     let cache = ""
@@ -305,5 +292,11 @@ fn Editor.delete_slicer(mut e: Editor, sheet: u64, name: str) fails { Error } {
     for own in e.book.sheets {
         for drawing in own.drawings { if drawing.kind is .Slicer(slicer) { if slicer.view().cache_part == cache { shared += 1 } } }
     }
-    if shared > 1 { e.remove_views(.Named(name.clone()))? } else { e.remove_slicer_cache(cache)? }
+    if shared > 1 {
+        e.remove_views(.Named(name.clone()))?
+        return
+    }
+    let links = e.slicer_links()?
+    e.remove_slicer_cache(cache)?
+    for link in links { if link.part == cache { e.release(link.field, link.pivots)? } }
 }

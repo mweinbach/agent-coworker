@@ -1,0 +1,161 @@
+/// Rust applied lists of operations to pivot tables and slicers, see `crates/cowork-office/src/blood_interop/sheet_edit_pivots.rs`.
+namespace sheet_edit
+
+const PIVOT_RESULTS: str = "interop/sheet_edit_pivots"
+
+/// The parts without the time at which the data was read.
+fn timeless(bytes: [u8], known: std.BTreeSet<str>) -> std.BTreeMap<str, Vec<str>> fails { Error } {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    tidy_file(bytes, known)?.for_each() { name, lines =>
+        let own = lines.clone()
+        for line in mut own {
+            if !line.starts_with("<pivotCacheDefinition") { continue }
+            let start = line.find(" refreshedDate=\"") catch { std.NotFound => continue }
+            let end = line.find_from("\"", start + 16) catch { std.NotFound => continue }
+            line = "${line[..start]} refreshedDate=?${line[end + 1..line.len()]}"
+        }
+        out.insert(name.clone(), own)
+    }
+    out
+}
+
+fn rust_pivot_book(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    packed(parts_in(office_fixtures.text("$PIVOT_RESULTS/books/$name.txt")?))?
+}
+
+fn word_in(v: std.json.Value, key: str) -> str {
+    let own = v.get_view(key) ?? return ""
+    "${own.as_str() ?? ""}"
+}
+
+/// Widths of columns come from the fonts that are part of the program.
+fn run_measured(mut e: Editor, ops: std.json.Value) -> EditReport fails { Error } {
+    let list = parse_ops(ops)?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        e.edit(list, MOMENT) { text, font => sheet_layout.text_width(mut fonts, text, font) }?
+    }
+}
+
+struct ListResult { report: EditReport = EditReport {}, failure: str = "", told: bool = true }
+
+/// What a list does: its report, or an error. Boxes are deleted by another part of the program, which then asks for the slicer.
+fn Editor.run_list(mut e: Editor, ops: std.json.Value) -> ListResult {
+    if ops.at_view(0) is .Some(first) {
+        if word_in(first, "op") == "delete_drawing" {
+            let sheet = e.book.sheet_index(word_in(first, "sheet")) ?? 0
+            return ListResult { failure: e.failure_of_removal(sheet.to_u64(), word_in(first, "name")), told: false }
+        }
+    }
+    let done = try run_measured(mut e, ops)
+    match done {
+        .Ok(report) => ListResult { report }
+        .Err(why) => {
+            // Rust lists the values of a column in another order each time.
+            let end = (why.message.find(" has no value ") catch { std.NotFound => return ListResult { failure: why.message.clone() } }) + " has no value".len()
+            ListResult { failure: why.message[..end].clone() }
+        }
+    }
+}
+
+/// The cases with a remainder that give something else than in Rust.
+fn different_pivot_cases(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = office_fixtures.json("$PIVOT_RESULTS/cases.json")?
+    let results = office_fixtures.json("$PIVOT_RESULTS/made_cases.json")?
+    let out: Vec<str> = []
+    for i in 0..cases.len() {
+        if i % 3 != remainder { continue }
+        let case = cases.at_view(i) ?? continue
+        let wanted = results.at_view(i) ?? continue
+        let book = case.get_view("book") ?? continue
+        let calls = case.get_view("calls") ?? continue
+        let bytes = rust_pivot_book("${book.as_str() ?? ""}")?
+        let known = known_ids(bytes)?
+        let parts = timeless(bytes, known)?
+        let e = open_book(move bytes)?
+        for c in 0..calls.len() {
+            let ops = calls.at_view(c) ?? continue
+            let result = wanted.at_view(c) ?? continue
+            // Rust stops at a check of its own.
+            if result is .Null { break }
+            let done = e.run_list(ops)
+            let wanted_error = word_in(result, "error")
+            let d = office_fixtures.difference(done.failure, wanted_error)
+            if d.is_empty() && done.failure.is_empty() {
+                if done.told { d = office_fixtures.difference(std.text.join(done.report.lines(), "\n"), std.text.join(report_lines(result), "\n")) }
+                if d.is_empty() { d = compare_parts(timeless(e.save()?, known)?, result, mut parts) }
+            }
+            if !d.is_empty() {
+                out.push("case $i, call $c: ${std.json.encode(ops.clone())}\n$d")
+                break
+            }
+        }
+    }
+    out
+}
+
+test "pivot tables and slicers change as in Rust 1" { provide { std.sys.Host } { assert is_same(different_pivot_cases(0)?) } }
+
+test "pivot tables and slicers change as in Rust 2" { provide { std.sys.Host } { assert is_same(different_pivot_cases(1)?) } }
+
+test "pivot tables and slicers change as in Rust 3" { provide { std.sys.Host } { assert is_same(different_pivot_cases(2)?) } }
+
+/// Deletes a slicer as the deletion of its box does, and gives the error.
+fn Editor.failure_of_removal(mut e: Editor, sheet: u64, name: str) -> str {
+    e.start()
+    let before = e.look_before()
+    let report = EditReport {}
+    let done = try e.delete_slicer(sheet, name)
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        if done is .Ok(_) { done = try e.settle(before, mut report) { text, font => sheet_layout.text_width(mut fonts, text, font) } }
+    }
+    match done {
+        .Ok(_) => {
+            e.finish()
+            ""
+        }
+        .Err(why) => {
+            e.give_up()
+            why.message
+        }
+    }
+}
+
+/// The random lists with a remainder whose calls give something else than in Rust.
+fn different_pivot_lists(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = office_fixtures.json("$PIVOT_RESULTS/random.json")?
+    let results = office_fixtures.json("$PIVOT_RESULTS/made_random.json")?
+    let out: Vec<str> = []
+    for i in 0..cases.len() {
+        if i % 3 != remainder { continue }
+        let case = cases.at_view(i) ?? continue
+        let wanted = results.at_view(i) ?? continue
+        let calls = case.get_view("calls") ?? continue
+        let bytes = rust_pivot_book(word_in(case, "book"))?
+        let known = known_ids(bytes)?
+        let e = open_book(move bytes)?
+        for c in 0..calls.len() {
+            let ops = calls.at_view(c) ?? continue
+            let hash = wanted.at_view(c) ?? continue
+            // Rust stops at a check of its own.
+            if hash is .Null { break }
+            let done = e.run_list(ops)
+            let text = done.failure.clone()
+            if text.is_empty() {
+                text = std.text.join(done.report.lines(), "\n")
+                timeless(e.save()?, known)?.for_each() { name, lines => text.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
+            }
+            if hash.as_str() == .Some(hash_of(std.bytes.of_str(text))) { continue }
+            out.push("list $i, call $c: ${std.json.encode(ops.clone())}")
+            break
+        }
+    }
+    out
+}
+
+test "random lists change pivot tables and slicers as in Rust 1" { provide { std.sys.Host } { assert is_same(different_pivot_lists(0)?) } }
+
+test "random lists change pivot tables and slicers as in Rust 2" { provide { std.sys.Host } { assert is_same(different_pivot_lists(1)?) } }
+
+test "random lists change pivot tables and slicers as in Rust 3" { provide { std.sys.Host } { assert is_same(different_pivot_lists(2)?) } }

@@ -58,6 +58,7 @@ const LOOKS_TO_TRY: [str; 16] = [
 
 /// One operation as a text. Many of them are refused, which has to change nothing.
 fn Editor.random_op(e: Editor, mut r: Random) -> str {
+    if e.has_pivots() && r.one_in(2) { return e.random_pivot_op(mut r) }
     let range = e.random_range(mut r, .With)
     match r.below(35) {
         0 | 1 | 2 => {
@@ -368,7 +369,14 @@ fn session(mut e: Editor, seed: u64, calls: u64, calculates: bool) -> str fails 
             at = to
         } else {
             let ops: Vec<str> = []
-            for _ in 0..1 + r.below(3) { ops.push(e.random_op(mut r)) }
+            for _ in 0..1 + r.below(3) {
+                let op = e.random_op(mut r)
+                // What isn't an operation of a list goes alone.
+                let alone = op.starts_with("@")
+                if alone { ops.clear() }
+                ops.push(op)
+                if alone { break }
+            }
             let text = std.text.join(ops, ",")
             let why = e.failure(text)
             if why.is_empty() {
@@ -386,6 +394,8 @@ fn session(mut e: Editor, seed: u64, calls: u64, calculates: bool) -> str fails 
         if stale != "" { return "seed $seed call $call: $stale$log" }
         let odd = e.odd_name()?
         if odd != "" { return "seed $seed call $call: $odd has an unknown prefix$log" }
+        let pivot = e.odd_pivot()?
+        if pivot != "" { return "seed $seed call $call: $pivot$log" }
         if calculates {
             let old = e.uncalculated()
             if old != "" { return "seed $seed call $call: $old$log" }

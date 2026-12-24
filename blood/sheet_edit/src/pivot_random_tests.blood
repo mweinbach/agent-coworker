@@ -1,0 +1,248 @@
+/// Random operations on pivot tables and slicers for the sessions, with everything around them that changes their data.
+namespace sheet_edit
+
+const PIVOT_FIELDS: [str; 7] = ["Region", "Product", "Day", "Size", "Sales", "Units", "Years (Day)"]
+
+/// Rows with every kind of value, and formulas in the last column.
+fn random_sales(mut r: Random, rows: u64) -> str {
+    let lines: Vec<str> = ["[\"Region\",\"Product\",\"Day\",\"Size\",\"Sales\",\"Units\"]"]
+    for i in 0..rows {
+        let area = r.pick(["\"North\"", "\"South\"", "\"East\"", "null", "\"north\""])
+        let product = r.pick(["\"Desk\"", "\"Lamp\"", "\"Rug\"", "12", "true"])
+        let day = if r.one_in(12) { r.pick(["null", "\"soon\"", "0"]) } else { "${45292 + r.below(700)}" }
+        let sales = if r.one_in(15) { r.pick(["null", "\"none\"", "\"=1/0\""]) } else { "${r.below(500)}" }
+        lines.push("[$area,$product,$day,${r.below(5) * 10},$sales,\"=E${i + 2}*${1 + r.below(3)}\"]")
+    }
+    std.text.join(lines, ",")
+}
+
+/// A workbook for such sessions: data, room for pivot tables, and sometimes a table.
+fn sales_book(mut r: Random) -> Editor fails { Error } {
+    let e = new_book(["Data", "Page2"])?
+    let _ = e.run_text("{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[${random_sales(mut r, 14)}]},{\"op\":\"format\",\"range\":\"Data!C2:C15\",\"number_format\":\"yyyy-mm-dd\"}")?
+    if r.one_in(2) { let _ = e.run_text(r#"{"op":"add_table","range":"Data!A1:F15","name":"Sold"}"#)? }
+    let _ = e.run_text(r#"{"op":"create_pivot","source":"Data!A1:F15","sheet":"Pivot","rows":["Region"],"columns":["Product"],"values":["Sales"]}"#)?
+    e
+}
+
+fn Editor.has_pivots(e: Editor) -> bool {
+    for sheet in e.book.sheets { if !sheet.pivots.is_empty() || sheet.name == "Data" { return true } }
+    false
+}
+
+/// The name of a pivot table that is there, mostly.
+fn Editor.random_pivot(e: Editor, mut r: Random) -> str {
+    let names = e.pivot_names("")
+    if names.is_empty() || r.one_in(15) { "PivotTable1" } else { names[r.below(names.len())].clone() }
+}
+
+fn Editor.random_slicer(e: Editor, mut r: Random) -> str {
+    let all = e.all_slicers()
+    if all.is_empty() || r.one_in(15) { "Region" } else { all[r.below(all.len())].name.clone() }
+}
+
+const ITEM_LISTS: [str; 8] = [
+    "[\"North\"]", "[\"South\",\"East\"]", "[]", "[\"Desk\",12]", "[\"Lamp\",\"Rug\"]", "[10,20]", "[\"(blank)\"]", "[\"2024\"]",
+]
+
+const GROUPS: [str; 9] = [
+    "{\"by\":\"months\"}", "{\"by\":[\"years\",\"months\"]}", "{\"by\":15}", "null", "{\"groups\":{\"Some\":[\"North\",\"East\"]}}", "{\"by\":50,\"start\":0,\"end\":400}"
+    "{\"groups\":{\"Home\":[\"Lamp\",\"Rug\"],\"Desks\":[\"Desk\"]}}", "{\"by\":\"quarters\"}", "null"
+]
+
+const PIVOT_FILTERS: [str; 9] = [
+    "{\"by\":\"top\",\"count\":2}", "{\"by\":\"label\",\"is\":\"contains\",\"value\":\"o\"}", "{\"by\":\"date\",\"is\":\"after\",\"value\":\"2024-05-01\"}", "null"
+    "{\"by\":\"value\",\"is\":\">\",\"value\":300}", "{\"by\":\"date\",\"is\":\"between\",\"value\":\"2024-02-01\",\"and\":\"2025-02-01\"}", "null"
+    "{\"by\":\"date\",\"is\":\"this_year\"}", "{\"by\":\"bottom\",\"percent\":40}"
+]
+
+fn field_list(names: [str]) -> str {
+    let out: Vec<str> = []
+    for name in names { out.push("\"$name\"") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The names of the fields of some pivot table that is there, and at times one that isn't.
+fn Editor.random_fields(e: Editor, mut r: Random) -> Vec<str> {
+    let out: Vec<str> = []
+    if !e.book.pivot_caches.is_empty() && !r.one_in(8) {
+        for field in e.book.pivot_caches[r.below(e.book.pivot_caches.len())].fields { out.push(field.name.clone()) }
+    }
+    if out.is_empty() { for name in PIVOT_FIELDS { out.push(name.clone()) } }
+    out
+}
+
+/// The settings of a pivot table, each with its comma.
+fn Editor.random_wish(e: Editor, mut r: Random) -> str {
+    let names = e.random_fields(mut r)
+    let places: Vec<Vec<str>> = [[], [], [], []]
+    let out = ""
+    if r.one_in(2) {
+        for name in names {
+            if name == "Sales" || name == "Units" || name.contains("(") && !r.one_in(3) { continue }
+            places[r.below(5) % 4].push(name.clone())
+        }
+        out.push(",\"rows\":${field_list(places[0])},\"columns\":${field_list(places[1])},\"filters\":${field_list(places[2])}")
+    }
+    if r.one_in(3) {
+        out.push(",\"values\":${r.pick([
+            "[\"Sales\"]", "[\"Sales\",{\"field\":\"Units\",\"function\":\"average\",\"number_format\":\"0.0\"}]", "[]", "[{\"field\":\"Sales\",\"function\":\"max\",\"name\":\"Most\"}]"
+            "[{\"field\":\"Sales\",\"name\":\"Part\",\"show_as\":\"percent_of_total\"},\"Units\"]", "[\"Region\"]",
+        ])}")
+    }
+    let fields: Vec<str> = []
+    for _ in 0..r.below(3) {
+        let what = match r.below(9) {
+            0 => "\"group\":${r.pick(GROUPS)}"
+            1 => "\"filter\":${r.pick(PIVOT_FILTERS)}"
+            2 => "\"show\":${r.pick(ITEM_LISTS)}"
+            3 => "\"hide\":${r.pick(ITEM_LISTS)}"
+            4 => "\"sort\":\"${r.pick(["ascending", "descending"])}\"${r.pick(["", ",\"sort_by\":\"Sum of Sales\""])}"
+            5 => "\"collapsed\":${r.pick(["true", "false", "[\"North\"]"])}"
+            6 => "\"subtotals\":${r.pick(["[\"sum\",\"max\"]", "false", "true"])}"
+            7 => "\"caption\":${r.pick(["\"Mine\"", "null", "\"Where <\""])}"
+            _ => "\"calculated\":${r.pick(["{\"Both\":\"North+South\"}", "{\"Both\":null}", "{\"Twice\":\"2*Desk\"}"])}"
+        }
+        fields.push("\"${r.pick(names)}\":{$what}")
+    }
+    if !fields.is_empty() { out.push(",\"fields\":{${std.text.join(fields, ",")}}") }
+    out.push(r.pick([
+        "", "", "", "", ",\"layout\":\"tabular\"", ",\"layout\":\"compact\"", ",\"layout\":\"outline\"", ",\"merge_labels\":true,\"layout\":\"tabular\"", ",\"merge_labels\":false"
+        ",\"subtotals\":\"bottom\"", ",\"blank_lines\":true", ",\"calculated\":{\"Each\":\"Sales/Units\"},\"values\":[\"Each\"]", ",\"calculated\":{\"Each\":null}"
+        ",\"total_row\":false", ",\"total_column\":false,\"total_row\":true", ",\"repeat_labels\":true", ",\"row_stripes\":true", ",\"style\":\"PivotStyleDark2\"",
+    ]))
+    out
+}
+
+/// One operation around pivot tables. Many are refused.
+fn Editor.random_pivot_op(e: Editor, mut r: Random) -> str {
+    let sheet = sheet_formulas.quote_sheet(e.random_sheet(mut r))
+    let over = if r.one_in(3) { ",\"overwrite\":true" } else { "" }
+    let what = r.below(24)
+    // What needs a pivot table or slicer rarely comes without one.
+    if e.pivot_names("").is_empty() && !r.one_in(8) { what = r.below(2) } else if what >= 15 && what <= 19 && e.all_slicers().is_empty() && !r.one_in(8) { what = 13 }
+    match what {
+        0 | 1 => {
+            let place = if r.one_in(3) { "" } else { ",\"at\":\"$sheet!${sheet_model.Area.cell(r.below(30).to_u32(), r.below(30).to_u32())}\"" }
+            let source = r.pick(["Data!A1:F15", "Data!A1:F15", "Sold", "Data!A1:F9", "Data!B1:E12", "Page2!A1:C4"])
+            "{\"op\":\"create_pivot\",\"source\":\"$source\"$place${e.random_wish(mut r)}$over}"
+        }
+        2 | 3 | 4 | 5 | 6 | 7 => "{\"op\":\"change_pivot\",\"name\":\"${e.random_pivot(mut r)}\"${e.random_wish(mut r)}$over}"
+        8 => "{\"op\":\"change_pivot\",\"name\":\"${e.random_pivot(mut r)}\",${r.pick(["\"new_name\":\"Second\"", "\"source\":\"Data!A1:F12\"", "\"source\":\"Sold\"", "\"new_name\":\"A <b>\""])}$over}"
+        9 | 10 | 11 => "{\"op\":\"refresh_pivot\"${if r.one_in(2) { ",\"name\":\"${e.random_pivot(mut r)}\"" } else { "" }}$over}"
+        12 => "{\"op\":\"create_pivot\",\"source\":\"Data!A1:F15\",\"sheet\":\"Own${r.below(9)}\"${e.random_wish(mut r)}}"
+        13 | 14 => {
+            let own = if r.one_in(4) { "\"table\":\"Sold\"" } else { "\"pivot\":\"${e.random_pivot(mut r)}\"" }
+            let more = r.pick(["", "", ",\"timeline\":true", ",\"columns\":2", ",\"at\":\"$sheet!C5\"", ",\"style\":\"SlicerStyleDark2\",\"caption\":\"Mine <\""])
+            "{\"op\":\"add_slicer\",$own,\"field\":\"${if more == ",\"timeline\":true" { "Day" } else { r.pick(e.random_fields(mut r)) }}\"$more}"
+        }
+        15 | 16 | 17 => {
+            let choice = r.pick(["\"clear\":true", "\"from\":\"2024-03-01\",\"to\":\"2024-12-31\"", "\"from\":\"2024-09-01\"", "", "", "", ""])
+            if choice.is_empty() { choice = "\"select\":${r.pick(ITEM_LISTS)}" }
+            "{\"op\":\"slice\",\"slicer\":\"${e.random_slicer(mut r)}\",$choice$over}"
+        }
+        18 => {
+            let names = e.pivot_names("")
+            let own: Vec<str> = []
+            for name in names { if r.one_in(2) { own.push(name.clone()) } }
+            let what = if r.one_in(2) { "\"pivots\":${std.json.encode(own)}" } else { r.pick(["\"caption\":\"Other\"", "\"columns\":3", "\"level\":\"years\"", "\"show_caption\":false,\"row_height\":20"]) }
+            "{\"op\":\"change_slicer\",\"slicer\":\"${e.random_slicer(mut r)}\",$what}"
+        }
+        19 => {
+            for i in 0..e.book.sheets.len() {
+                for drawing in e.book.sheets[i].drawings { if drawing.kind is .Slicer(own) { if r.one_in(2) { return "@$i ${own.view().name}" } } }
+            }
+            "{\"op\":\"delete_pivot\",\"name\":\"${e.random_pivot(mut r)}\"}"
+        }
+        20 => {
+            let (row, count) = (2 + r.below(12), 1 + r.below(3))
+            "{\"op\":\"${r.pick(["insert_rows", "delete_rows"])}\",\"sheet\":\"Data\",\"at\":$row,\"count\":$count}"
+        }
+        21 => "{\"op\":\"sort\",\"range\":\"Data!A1:F15\",\"header\":true,\"by\":[{\"column\":\"${r.pick(["A", "C", "E"])}\"}]}"
+        _ => {
+            let (col, value) = match r.below(5) {
+                0 => ("A", r.pick(["\"North\"", "\"West\"", "null", "\"=B3\""]))
+                1 => ("B", r.pick(["\"Desk\"", "\"Chair\"", "3"]))
+                2 => ("C", "${45292 + r.below(900)}")
+                3 => ("D", "${r.below(9) * 10}")
+                _ => ("E", r.pick(["1000", "-5", "0.25", "\"=SUM(D2:D9)\"", "null"]))
+            }
+            "{\"op\":\"set\",\"range\":\"Data!$col${2 + r.below(14)}\",\"value\":$value}"
+        }
+    }
+}
+
+/// Deletes a slicer for a text such as `@2 Region`, and gives the error.
+fn Editor.slicer_failure(mut e: Editor, text: str) -> str {
+    let mark = text.find(" ") catch { std.NotFound => return "no name" }
+    let sheet = std.num.parse_u64(text[1..mark]) catch { std.Malformed { .. } | std.Overflow => return "no sheet" }
+    e.start()
+    let before = e.look_before()
+    let report = EditReport {}
+    let done = try e.delete_slicer(sheet, text[mark + 1..text.len()])
+    if done is .Ok(_) { done = try e.settle(before, mut report) { own, font => typical_width(own, font) } }
+    match done {
+        .Ok(_) => {
+            e.finish()
+            ""
+        }
+        .Err(why) => {
+            e.give_up()
+            why.message
+        }
+    }
+}
+
+fn pivot_sessions(first: u64, count: u64) -> Vec<str> fails { Error } {
+    for seed in first..first + count {
+        let r = Random { state: seed * 0x51_7cc1 + 7 }
+        let e = sales_book(mut r)?
+        let problem = session(mut e, seed, 20, true)?
+        if problem != "" { return [problem.clone()] }
+        let broken = e.broken_link()?
+        if broken != "" { return ["seed $seed: $broken"] }
+    }
+    []
+}
+
+/// Several pivot tables with the same data, some with a copy of their own.
+fn many_pivots() -> Editor fails { Error } {
+    let e = sales()?
+    for i in 0..3 {
+        let _ = e.run_text("{\"op\":\"create_pivot\",\"source\":\"Data!A1:E${6 - i}\",\"at\":\"Notes!${sheet_model.col_name((i * 10).to_u32())}1\",\"rows\":[\"Region\"],\"values\":[\"Sales\"]}")?
+    }
+    let _ = e.run_text(r#"{"op":"delete_rows","sheet":"Data","at":5,"count":2},{"op":"add_slicer","pivot":"PivotTable3","field":"Region"},{"op":"add_slicer","pivot":"PivotTable2","field":"Day","timeline":true}"#)?
+    e
+}
+
+/// Sessions that start with the pivot tables of other programs, and with slicers.
+fn given_sessions(first: u64, count: u64) -> Vec<str> fails { Error } {
+    let e = connected()?
+    let _ = e.run_text(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true}"#)?
+    let table = with_sales_table()?
+    let _ = table.run_text(r#"{"op":"add_slicer","table":"Sales","field":"Region"},{"op":"create_pivot","source":"Sales","at":"Notes!B2","rows":["Region"],"values":["Sales"]}"#)?
+    let many = many_pivots()?
+    let books = [e.save()?, many.save()?, packed(excel_parts()?)?, packed(database_parts()?)?, packed(other_book_parts()?)?, packed(ranges_parts()?)?, table.save()?]
+    for seed in first..first + count {
+        let own = open_book(books[seed % books.len()].clone())?
+        let problem = session(mut own, seed, 20, true)?
+        if problem != "" { return ["book ${seed % books.len()}, ${problem.clone()}"] }
+        let broken = own.broken_link()?
+        if broken != "" { return ["seed $seed: $broken"] }
+    }
+    []
+}
+
+test "random changes of given pivot tables 1" { provide { std.sys.Host } { assert is_same(given_sessions(1, 28)?) } }
+
+test "random changes of given pivot tables 2" { provide { std.sys.Host } { assert is_same(given_sessions(101, 28)?) } }
+
+test "random changes of given pivot tables 3" { provide { std.sys.Host } { assert is_same(given_sessions(201, 28)?) } }
+
+test "random pivot tables 1" { provide { std.sys.Host } { assert is_same(pivot_sessions(1, 25)?) } }
+
+test "random pivot tables 2" { provide { std.sys.Host } { assert is_same(pivot_sessions(101, 25)?) } }
+
+test "random pivot tables 3" { provide { std.sys.Host } { assert is_same(pivot_sessions(201, 25)?) } }
+
+test "random pivot tables 4" { provide { std.sys.Host } { assert is_same(pivot_sessions(301, 25)?) } }

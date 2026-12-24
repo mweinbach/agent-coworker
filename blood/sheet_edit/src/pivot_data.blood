@@ -1,0 +1,242 @@
+/// The data behind pivot tables: from the copy in the file, from the cells of the workbook, or from another file.
+namespace sheet_edit
+
+/// Which fields and items stand where after data is read again, as [[sheet_pivots.rebase]] takes it.
+struct Renumbering {
+    /// For each field its number before.
+    origin: Vec<Option<u32>> = []
+    /// For each field the new numbers of its old items, when they changed.
+    moved: Vec<Option<Vec<Option<u32>>>> = []
+}
+
+/// The data of pivot tables before and after a change.
+struct CacheChange {
+    old: sheet_model.PivotCache
+    cache: sheet_model.PivotCache
+    data: sheet_pivots.Data
+    origin: Vec<Option<u32>>
+    /// Whether the data was read from its source again.
+    is_refreshed: bool
+}
+
+fn CacheChange.moves(c: CacheChange) -> Vec<Option<Vec<Option<u32>>>> { sheet_pivots.moves(c.old, c.cache, c.origin) }
+
+/// Whether other pivot tables with the same data see something of the change.
+fn CacheChange.is_shared(c: CacheChange) -> bool {
+    c.is_refreshed || c.cache.fields != c.old.fields || c.cache.calculated != c.old.calculated
+}
+
+/// Fields that a wish added have no records and were not there before.
+fn CacheChange.note_new_fields(mut c: CacheChange) {
+    while c.origin.len() < c.cache.fields.len() { c.origin.push(.None) }
+    while c.data.columns.len() < c.cache.fields.len() { c.data.columns.push([]) }
+}
+
+/// Takes out calculated fields that are no longer wanted.
+fn CacheChange.drop_fields(mut c: CacheChange, wish: sheet_pivots.Wish) fails { Error } {
+    for own in wish.calculated {
+        if own.formula.is_some() { continue }
+        let known = c.cache.field(own.name)
+        let is_calculated = match known { .Some(field) => c.cache.fields[field.to_u64()].formula.is_some(), .None => false }
+        if !is_calculated { fail error("There is no calculated field \"${own.name}\".") }
+        let field = known ?? 0
+        for other in c.cache.fields {
+            // Only a damaged file has groups of a calculation.
+            if other.group is .Some(group) { if group.base == field { fail error("The field \"${other.name}\" is made of \"${own.name}\".") } }
+        }
+        remove_at(mut c.cache.fields, field.to_u64())
+        remove_at(mut c.data.columns, field.to_u64())
+        remove_at(mut c.origin, field.to_u64())
+        for other in mut c.cache.fields {
+            let .Some(group) = other.group else { continue }
+            if group.base <= field { continue }
+            group.base -= 1
+            other.group = .Some(group.clone())
+        }
+        let left: Vec<sheet_model.CalculatedItem> = []
+        for item in c.cache.calculated {
+            if item.field == field { continue }
+            let kept = item.clone()
+            if kept.field > field { kept.field -= 1 }
+            left.push(kept)
+        }
+        c.cache.calculated = left
+    }
+    for field in c.cache.fields {
+        let .Some(formula) = field.formula else { continue }
+        if sheet_pivots.unknown_name(c.cache, formula) is .Some(name) {
+            fail error("The calculated field \"${field.name}\" uses \"$name\", so change or remove it as well.")
+        }
+    }
+}
+
+fn remove_at<T>(mut list: Vec<T>, at: u64) { if at < list.len() { let _ = list.remove(at) catch { std.NotFound => return } } }
+
+/// The data of a cache: the copy that the file has, or the source when that is wanted or needed. `source` is another one to
+/// read, and `refresh` says to read the source in any case.
+fn Editor.load_cache(mut e: Editor, cache: sheet_model.PivotCache, source: Option<sheet_model.PivotSource>, refresh: bool) -> CacheChange fails { Error } {
+    if cache.obstacle is .Some(reason) { fail error(reason) }
+    if !refresh && source.is_none() {
+        if cache.records_part is .Some(part) {
+            if e.file.package.has(part) {
+                let records = e.file.package.text(part) catch { office_files.Error { message } => fail error(message) }
+                let filled = sheet_pivots.from_records(cache.clone(), records, e.book.date1904) catch {
+                    sheet_pivots.Error { message } => fail error(message)
+                }
+                let sheet_pivots.Filled { cache: full, data } = filled
+                let origin: Vec<Option<u32>> = []
+                for i in 0..full.fields.len() { origin.push(.Some(i.to_u32())) }
+                return CacheChange { old: full.clone(), cache: full, data, origin, is_refreshed: false }
+            }
+        }
+    }
+    let wanted = cache.clone()
+    if source is .Some(own) { wanted.source = own.clone() }
+    if wanted.source.why_unread() is .Some(reason) {
+        fail error("$reason The file has no copy of it, so refresh the pivot table from a file with the data first.")
+    }
+    e.read_source_rows(cache, wanted)?
+}
+
+/// Which fields of a cache have items that a pivot table or a group names, so that these keep their numbers.
+fn Editor.named_fields(e: Editor, cache: sheet_model.PivotCache) -> Vec<bool> {
+    let keeps: Vec<bool> = Vec.filled(cache.fields.len(), false)
+    for sheet in e.book.sheets {
+        for pivot in sheet.pivots {
+            if e.book.pivot_caches[pivot.cache.to_u64()].part != cache.part { continue }
+            for i in 0..std.num.min(keeps.len(), pivot.fields.len()) { if !pivot.fields[i].items.is_empty() { keeps[i] = true } }
+        }
+    }
+    for field in cache.fields {
+        let .Some(group) = field.group else { continue }
+        if group.kind is .Picked(_) && group.base.to_u64() < keeps.len() { keeps[group.base.to_u64()] = true }
+    }
+    keeps
+}
+
+/// Reads the rows of a cache from the cells where `wanted` says, with the values that these have after the operations so far.
+fn Editor.read_source_rows(mut e: Editor, cache: sheet_model.PivotCache, wanted: sheet_model.PivotCache) -> CacheChange fails { Error } {
+    let keeps = e.named_fields(cache)
+    let places: Vec<sheet_pivots.SourceArea> = []
+    if wanted.source is .Ranges(parts) {
+        for part in parts { if (try sheet_pivots.source_area(e.book, part.place)) is .Ok(place) { places.push(place) } }
+    } else if (try sheet_pivots.source_area(e.book, wanted.source)) is .Ok(place) { places.push(place) }
+    let at = sheet_pivots.SourceArea { sheet: 0, area: sheet_model.Area.cell(0, 0) }
+    for place in places {
+        at = place
+        if e.needs_values(place.sheet.to_u64(), place.area)? { break }
+    }
+    let result: Option<Result<sheet_pivots.Fresh, sheet_pivots.Error>> = .None
+    e.look_ahead(at.sheet.to_u64(), at.area) { mut now => result = .Some(try sheet_pivots.from_source(wanted, now.book) { field => is_set(keeps, field) }) }?
+    fresh_change(cache, move result)?
+}
+
+fn is_set(flags: [bool], at: u32) -> bool { at.to_u64() < flags.len && flags[at.to_u64()] }
+
+fn fresh_change(old: sheet_model.PivotCache, move result: Option<Result<sheet_pivots.Fresh, sheet_pivots.Error>>) -> CacheChange fails { Error } {
+    let fresh = match (result ?? .Err(sheet_pivots.Error { message: "The data was not read." })) {
+        .Ok(own) => own
+        .Err(why) => fail error(why.message)
+    }
+    let sheet_pivots.Fresh { cache, data, origin } = fresh
+    CacheChange { old: old.clone(), cache, data, origin, is_refreshed: true }
+}
+
+/// Reads where the data of a pivot table is: a table, a name, or cells.
+fn Editor.pivot_source(mut e: Editor, given: str) -> sheet_model.PivotSource fails { Error } {
+    let text = sheet_model.trim(given).to_owned()
+    let is_named = false
+    for sheet in e.book.sheets { for table in sheet.tables { if sheet_formulas.same_name(table.name, text) { is_named = true } } }
+    for name in e.book.names { if sheet_formulas.same_name(name.name, text) { is_named = true } }
+    if is_named {
+        let source = sheet_model.PivotSource.Name(text)
+        let _ = sheet_pivots.source_area(e.book, source) catch { sheet_pivots.Error { message } => fail error(message) }
+        return source
+    }
+    let (sheet, area) = e.place(text, .None) catch {
+        Error { message } => fail error("$message The data can be cells such as \"Data!A1:F40\" or the name of a table.")
+    }
+    // A table grows with its rows, so its name is better than its cells.
+    for table in e.book.sheets[sheet].tables {
+        if table.area == area || (area.is_cell() && table.area.contains(area.top, area.left)) { return .Name(table.name.clone()) }
+    }
+    .Range { sheet: e.book.sheets[sheet].name.clone(), area }
+}
+
+// Other files
+
+/// The start of the files of Excel before 2007.
+const OLD_FILE: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0]
+
+/// A workbook that was read for `from_file` of `refresh_pivot`.
+struct GivenBook { file: str, book: sheet_model.Workbook }
+
+/// Whether an operation failed only because a chosen file has several places with data, so that it works with a `source`.
+pub fn needs_place(message: str) -> bool { message.contains(sheet_pivots.WHICH_PLACE) }
+
+/// Gives the content of a file that the next call of [[Editor.edit]] names in `from_file`. The editor reads `.xlsx` and text
+/// files itself from the `data` of the operation. Files of other formats need this, as this package can't read them.
+pub fn Editor.give_book(mut e: Editor, file: str, move book: sheet_model.Workbook) { e.given.push(GivenBook { file: file.clone(), book }) }
+
+/// Reads a file that somebody chose for the data of a pivot table.
+fn Editor.chosen_book(mut e: Editor, file: str, data: Option<str>) -> sheet_model.Workbook fails { Error } {
+    let known: Option<sheet_model.Workbook> = .None
+    for i in 0..e.given.len() { if e.given[i].file == file { known = .Some(e.given[i].book.clone()) } }
+    let book = known ?? read_chosen(file, data)?
+    for sheet in book.sheets { if sheet.truncated { fail error("$file is too large to read completely.") } }
+    book
+}
+
+fn read_chosen(file: str, data: Option<str>) -> sheet_model.Workbook fails { Error } {
+    let text = data ?? fail error("$file was not read. Only the files of this computer can be used.")
+    let plain = sheet_model.trim(text)
+    let bytes = std.enc.base64_decode_vec(plain, .Standard) catch { std.Malformed { .. } => fail error("\"data\" is not valid base64.") }
+    read_book(move bytes, file) catch { Error { message } => fail error("$file cannot be used. $message") }
+}
+
+fn read_book(move bytes: Vec<u8>, file: str) -> sheet_model.Workbook fails { Error } {
+    let progress = office_files.Progress.new()
+    if starts_with_bytes(bytes, OLD_FILE) { fail error(OTHER_FORMAT) }
+    if starts_with_bytes(bytes, "PK") {
+        let package = office_files.Package.open(move bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
+        if package.has("content.xml") || package.has("xl/workbook.bin") { fail error(OTHER_FORMAT) }
+        let own = sheet_files.XlsxFile.from_package(move package, progress) catch { sheet_files.Error { message } => fail error(message) }
+        return own.read(progress) catch { sheet_files.Error { message } => fail error(message) }
+    }
+    let name = std.text.lower(file)
+    let is_text = false
+    for end in [".csv", ".tsv", ".tab", ".txt"] { if name.ends_with(end) { is_text = true } }
+    if !is_text { fail error("The file is not a spreadsheet. It may be a web page or a text export.") }
+    sheet_parts.read_values(bytes, file, progress) catch { sheet_parts.Error { message } => fail error(message) }
+}
+
+const OTHER_FORMAT: str = "Save it as .xlsx first."
+
+fn starts_with_bytes(bytes: [u8], start: [u8]) -> bool {
+    if bytes.len < start.len { return false }
+    for i in 0..start.len { if bytes[i] != start[i] { return false } }
+    true
+}
+
+/// Reads the rows for a cache from another workbook. Where Excel finds the data stays as it is.
+fn Editor.read_chosen_rows(mut e: Editor, own: FoundPivot, cache: sheet_model.PivotCache, op: PivotRefresh, file: str) -> CacheChange fails { Error } {
+    let other = e.chosen_book(file, op.data)?
+    let wanted = cache.clone()
+    wanted.source = sheet_pivots.find_rows(other, op.source, cache.source, file) catch { sheet_pivots.Error { message } => fail error(message) }
+    let place = sheet_pivots.source_area(other, wanted.source) catch { sheet_pivots.Error { message } => fail error(message) }
+    sheet_pivots.align_dates(mut other, place, e.book.date1904)
+    let keeps = e.named_fields(cache)
+    let result: Result<sheet_pivots.Fresh, sheet_pivots.Error> = try sheet_pivots.from_source(wanted, other) { field => is_set(keeps, field) }
+    let change = fresh_change(cache, .Some(result)) catch {
+        Error { message } => fail error("The pivot table \"${own.pivot.name}\" cannot be refreshed. $message")
+    }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for field in change.cache.fields { if field.is_stored { let _ = names.insert(std.text.lower(sheet_model.trim(field.name))) } }
+    for pivot in e.pivots_with(cache.part) {
+        sheet_pivots.check_fields(pivot.pivot, cache, file) { name => names.contains(std.text.lower(sheet_model.trim(name))) } catch {
+            sheet_pivots.Error { message } => fail error(message)
+        }
+    }
+    change.cache.source = cache.source.clone()
+    change
+}

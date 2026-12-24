@@ -1,0 +1,125 @@
+/// The parts of a file that a pivot table has: itself, its data, and the records.
+namespace sheet_edit
+
+const PIVOT_TYPES: str = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+
+/// Connects a part with a relation of its own, and gives its id.
+fn Editor.add_relation(mut e: Editor, owner: str, kind: str, part: str) -> str fails { Error } {
+    e.file.package.add_relation(owner, kind, .Part(part.clone())) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn Editor.add_tree(mut e: Editor, part: str, mime_type: str, x: office_files.Xml) fails { Error } {
+    let text = x.write() catch { office_files.Error { message } => fail error(message) }
+    e.file.package.add_part(part, mime_type, text) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Adds the parts of a new pivot table, still without content, and gives the one of the table.
+fn Editor.add_pivot_parts(mut e: Editor, sheet: u64, mut cache: sheet_model.PivotCache) -> str fails { Error } {
+    let part = e.file.package.free_name("xl/pivotCache/pivotCacheDefinition", "xml")
+    let x = sheet_pivots.new_cache() catch { sheet_pivots.Error { message } => fail error(message) }
+    sheet_pivots.set_source(mut x, cache.source) catch { sheet_pivots.Error { message } => fail error(message) }
+    e.add_tree(part, "${PIVOT_TYPES}pivotCacheDefinition+xml", x)?
+    let table = e.file.package.free_name("xl/pivotTables/pivotTable", "xml")
+    let own = sheet_pivots.new_table() catch { sheet_pivots.Error { message } => fail error(message) }
+    e.add_tree(table, "${PIVOT_TYPES}pivotTable+xml", own)?
+    let _ = e.add_relation(table, "pivotCacheDefinition", part)?
+    let _ = e.add_relation(e.file.sheets[sheet].part.clone(), "pivotTable", table)?
+    let link = e.add_relation(e.file.workbook_part.clone(), "pivotCacheDefinition", part)?
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    let list = e.file.package.trees[at].ensure(root, "pivotCaches", sheet_files.WORKBOOK_ORDER)
+    let last: u64 = 0
+    for item in e.file.package.trees[at].elements(list) { last = std.num.max(last, e.file.package.trees[at].whole(item, "cacheId") ?? 0) }
+    // A damaged file can have the last number there is.
+    let id = if last < std.u32.MAX.to_u64() { last.to_u32() + 1 } else { e.free_cache_id(at, list) }
+    let entry = e.file.package.trees[at].element_like(list, "pivotCache")
+    e.file.package.trees[at].set_attr(entry, "cacheId", "$id")
+    set_relation(mut e.file.package.trees[at], entry, link)
+    e.file.package.trees[at].append(list, entry)
+    cache.id = id
+    cache.part = part
+    table
+}
+
+fn Editor.free_cache_id(e: Editor, tree: u64, list: office_files.NodeId) -> u32 {
+    let taken: std.BTreeSet<u64> = std.BTreeSet.new()
+    let x: view office_files.Xml = e.file.package.trees[tree]
+    for item in x.elements(list) { let _ = taken.insert(x.whole(item, "cacheId") ?? 0) }
+    let id: u32 = 1
+    while taken.contains(id.to_u64()) { id += 1 }
+    id
+}
+
+/// Writes the part of a pivot table.
+fn Editor.store_table(mut e: Editor, job: PivotJob, cache: sheet_model.PivotCache, r: Renumbering) fails { Error } {
+    let at = e.tree(job.new.part)?
+    let changes: Option<sheet_pivots.Changes> = .None
+    if job.old is .Some(old) { changes = .Some(sheet_pivots.Changes { old: old.clone(), origin: r.origin.clone(), moved: r.moved.clone() }) }
+    let formats = e.file.formats()
+    let dropped = sheet_pivots.write_table(mut e.file.package.trees[at], job.new, cache, changes, e.moment.now, mut formats) catch {
+        sheet_pivots.Error { message } => fail error(message)
+    }
+    e.file.add_formats(formats) catch { sheet_files.Error { message } => fail error(message) }
+    if dropped.is_empty() { return }
+    // Rules that no longer belong to the pivot table stay as rules of their cells.
+    let frame = e.change_frame(job.sheet)?
+    let root = e.file.texts[frame].frame.root()
+    for rules in e.file.texts[frame].frame.elements(root) {
+        if e.file.texts[frame].frame.local(rules) != "conditionalFormatting" { continue }
+        let is_own = false
+        for rule in e.file.texts[frame].frame.elements(rules) {
+            if e.file.texts[frame].frame.attr(rule, "priority") is .Some(priority) { if dropped.contains(priority) { is_own = true } }
+        }
+        if is_own { e.file.texts[frame].frame.remove_attr(rules, "pivot") }
+    }
+}
+
+/// Writes the parts with the data of pivot tables.
+fn Editor.store_cache(mut e: Editor, change: CacheChange) fails { Error } {
+    let cache: view sheet_model.PivotCache = change.cache
+    let date1904 = e.file.date1904()
+    let at = e.tree(cache.part)?
+    let root = e.file.package.trees[at].root()
+    if change.is_refreshed {
+        sheet_pivots.set_source(mut e.file.package.trees[at], cache.source) catch { sheet_pivots.Error { message } => fail error(message) }
+        e.file.package.trees[at].set_attr(root, "refreshedBy", "Cowork")
+        // This one counts from 1900 in every workbook.
+        let now = if date1904 { e.moment.now + sheet_model.DAYS_1904 } else { e.moment.now }
+        e.file.package.trees[at].set_attr(root, "refreshedDate", sheet_parts.format_number(now))
+    }
+    let formats = e.file.formats()
+    sheet_pivots.write_cache(mut e.file.package.trees[at], cache, change.data, change.origin, date1904, mut formats) catch {
+        sheet_pivots.Error { message } => fail error(message)
+    }
+    e.file.add_formats(formats) catch { sheet_files.Error { message } => fail error(message) }
+    let known: Option<office_files.Relation> = .None
+    for link in e.relations(cache.part)? { if known.is_none() && link.is("pivotCacheRecords") && !link.is_external { known = .Some(link.clone()) } }
+    let limit = office_files.Family.Workbook.max_part("xl/pivotCache/pivotCacheRecords1.xml")
+    if sheet_pivots.write_records(cache, change.data, date1904, limit) is .Some(records) {
+        if known is .Some(link) {
+            if e.file.package.has(link.path) {
+                e.file.package.set(link.path, records)
+                return
+            }
+            e.unrelate(cache.part, link.id)?
+        }
+        let part = e.file.package.free_name("xl/pivotCache/pivotCacheRecords", "xml")
+        e.file.package.add_part(part, "${PIVOT_TYPES}pivotCacheRecords+xml", records) catch { office_files.Error { message } => fail error(message) }
+        let id = e.add_relation(cache.part, "pivotCacheRecords", part)?
+        set_relation(mut e.file.package.trees[at], root, id)
+        e.file.package.trees[at].remove_attr(root, "saveData")
+        return
+    }
+    if cache.source.is_outside() { fail error("The data of the pivot table is too large to keep in the file.") }
+    // Without its own copy, the pivot table reads the source again when it changes.
+    if known is .Some(link) {
+        e.unrelate(cache.part, link.id)?
+        e.remove_part(link.path)?
+    }
+    for attr in e.file.package.trees[at].attrs(root) {
+        if !attr.name.ends_with(":id") { continue }
+        e.file.package.trees[at].remove_attr(root, attr.name)
+        break
+    }
+    e.file.package.trees[at].set_attr(root, "saveData", "0")
+}

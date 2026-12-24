@@ -28,6 +28,7 @@ mod raster;
 mod shaping;
 mod sheet_drawings;
 mod sheet_edit;
+mod sheet_edit_pivots;
 mod sheet_files;
 mod sheet_layout;
 mod sheet_macros;

@@ -1,0 +1,88 @@
+/// Pivot tables and slicers over odd dates and numbers, with settings that ask for too much, and over fields with many items.
+/// Each call works or is refused, and the workbook is right after it.
+namespace sheet_edit
+
+/// Numbers around the edges of what is a date, shown as dates.
+const ODD_DATES: str = r#"{"op":"set","range":"Data!A1","values":[["Day","Big","Units"],[-1,1e300,1],[0,-1e300,2],[0.5,1e-300,3],[60,0,4],[61.75,5e15,5],[2958465,-5e15,6],[2958465.99999,0.1,7],[2958466,1e18,8],[1e300,3,9],[45000,2,10]]},{"op":"format","range":"Data!A2:A11","number_format":"yyyy-mm-dd hh:mm"}"#
+
+/// Applies each operation to the pivot table of `ODD_DATES`, and gives how many worked. Checks everything after each.
+fn odd_changes(columns: str, changes: [str]) -> u64 fails { Error } {
+    let e = new_book(["Data"])?
+    let _ = e.run_text(ODD_DATES)?
+    e.pivots_with_ops("{\"op\":\"create_pivot\",\"source\":\"Data!A1:C11\",\"sheet\":\"Pivot\",$columns,\"values\":[\"Units\"]}")?
+    let done: u64 = 0
+    for own in changes {
+        let start = e.version()
+        if e.failure(own) == "" { done += 1 }
+        let odd = e.odd_pivot()?
+        assert odd == ""
+        e.check()?
+        assert e.restore(start)
+    }
+    e.check()?
+    done
+}
+
+fn day_change(setting: str) -> str { "{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",\"fields\":{\"Day\":$setting}}" }
+
+fn big_change(setting: str) -> str { "{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",\"fields\":{\"Big\":$setting}}" }
+
+test "odd dates are grouped and filtered or refused" {
+    let changes: Vec<str> = []
+    for own in [
+        r#"{"group":{"by":["years","quarters","months","days","hours","minutes","seconds"]}}"#, r#"{"group":{"by":"months"}}"#, r#"{"group":{"by":1}}"#
+        r#"{"group":{"by":32767}}"#, r#"{"group":{"by":1e300}}"#, r#"{"group":{"by":0}}"#, r#"{"group":{"by":-1}}"#, r#"{"group":{"by":0.0000001}}"#
+        r#"{"group":{"by":"days","start":"0001-01-01","end":"9999-12-31"}}"#, r#"{"group":{"by":"days","start":"2025-01-01","end":"2024-01-01"}}"#
+        r#"{"group":{"by":"years","start":-1e300,"end":1e300}}"#, r#"{"filter":{"by":"date","is":"this_month"}}"#
+        r#"{"filter":{"by":"date","is":"between","value":-1e300,"and":1e300}}"#, r#"{"filter":{"by":"top","count":1e300}}"#
+        r#"{"filter":{"by":"top","count":-5}}"#, r#"{"sort":"descending"}"#, r#"{"hide":["2958465","1e300"]}"#, r#"{"show_empty":true,"group":{"by":"days"}}"#
+    ] { changes.push(day_change(own)) }
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day"}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true},{"op":"slice","slicer":"Day","from":"0001-01-01","to":"9999-12-31"}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true},{"op":"slice","slicer":"Day","from":"2024-01-01","to":"1900-01-01"}"#)
+    let done = odd_changes(r#""rows":["Day"]"#, changes)?
+    assert done >= 5 && done < changes.len()
+}
+
+test "odd numbers are grouped or refused" {
+    let changes: Vec<str> = []
+    for own in [
+        r#"{"group":{"by":1}}"#, r#"{"group":{"by":1e299}}"#, r#"{"group":{"by":1e-300}}"#, r#"{"group":{"by":0.1,"start":0,"end":3}}"#
+        r#"{"group":{"by":1,"start":0,"end":1e300}}"#, r#"{"group":{"by":10,"start":5,"end":-5}}"#, r#"{"group":{"by":1,"start":0,"end":31999}}"#
+        r#"{"group":{"by":1,"start":0,"end":1048576},"show_empty":true}"#, r#"{"sort":"ascending","sort_by":"Sum of Units"}"#
+    ] { changes.push(big_change(own)) }
+    changes.push(r#"{"op":"change_pivot","name":"PivotTable1","calculated":{"Odd":"=Big*1e300/0"},"values":["Odd","Big"]}"#)
+    changes.push(r#"{"op":"change_pivot","name":"PivotTable1","columns":["Day","Units"],"values":["Big"]}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Big","columns":1000000000}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Big","columns":-1}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Big","width":1e300,"height":1e300}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Big","width":-1,"height":0}"#)
+    changes.push(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Big","at":"XFD1048576"}"#)
+    let done = odd_changes(r#""rows":["Big"]"#, changes)?
+    assert done >= 5 && done < changes.len()
+}
+
+/// A sheet whose first column has a text of its own in each of 100,000 rows.
+fn many_items() -> Editor fails { Error } {
+    let e = new_book(["Data", "Pivot"])?
+    let rows = "[\"Order\",\"Units\"]"
+    for i in 0u32..100_000 { rows.push(",[\"O-$i\",${i % 7}]") }
+    let _ = e.run_text("{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[$rows]}")?
+    e
+}
+
+test "a field with 100,000 items is listed, sliced and refreshed" {
+    let e = many_items()?
+    let _ = e.run_text(r#"{"op":"create_pivot","source":"Data!A1:B100001","at":"Pivot!A3","rows":["Order"],"values":["Units"]}"#)?
+    let _ = e.run_text(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Order"},{"op":"slice","slicer":"Order","select":["O-5","O-77777"]}"#)?
+    assert e.grid("Pivot", "A4:B6") == ["O-5|5", "O-77777|0", "Grand Total|5"]
+    let _ = e.run_text(r#"{"op":"slice","slicer":"Order","clear":true},{"op":"set","range":"Data!B7","value":100},{"op":"refresh_pivot"}"#)?
+    assert e.grid("Pivot", "B100004:B100004") == ["300090"]
+}
+
+test "columns with 100,000 items don't fit on a sheet" {
+    let e = many_items()?
+    let failed = e.failure(r#"{"op":"create_pivot","source":"Data!A1:B100001","at":"Pivot!A3","columns":["Order"],"values":["Units"]}"#)
+    assert failed.contains("Nothing was changed.")
+}

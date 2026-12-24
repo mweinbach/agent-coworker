@@ -1,0 +1,407 @@
+/// Creates, changes, refreshes and deletes pivot tables.
+///
+/// Pivot tables on the same data share a cache, so a change can reach several of them: [[Editor.store_pivots]] writes them all.
+/// What a pivot table computes and what its parts look like is in `sheet_pivots`.
+namespace sheet_edit
+
+/// How somebody can bring in data that is somewhere else.
+const FROM_FILE: str = " A workbook or CSV file with the same columns can be read instead with \"from_file\"."
+/// How the message ends when other cells are in the way.
+const HOW_TO_REPLACE: str = "Move them away, or let the pivot table replace them with \"overwrite\": true."
+const MAX_PIVOT_NAME: u64 = 255
+/// Names that a report lists.
+const MAX_TOLD_PIVOTS: u64 = 20
+
+/// Whether an operation failed only because a pivot table would cover other cells, so that it works once `overwrite` is
+/// allowed.
+pub fn is_in_the_way(message: str) -> bool { message.contains(HOW_TO_REPLACE) }
+
+/// A pivot table of the model with the place of its sheet.
+struct FoundPivot { sheet: u64, pivot: sheet_model.Pivot }
+
+/// A pivot table that is being changed.
+struct PivotJob {
+    sheet: u64
+    /// How it was, unless it is new.
+    old: Option<sheet_model.Pivot>
+    new: sheet_model.Pivot
+    /// Where its fields and items were in the data it used before, when that isn't the same as for the other pivot tables.
+    renumbered: Option<Renumbering> = .None
+}
+
+/// Brings the model up to date for the look at pivot tables and their data.
+fn Editor.settle_pivots(mut e: Editor) fails { Error } {
+    e.sync_tables()?
+    e.refresh()?
+}
+
+fn Editor.pivot_at(e: Editor, place: sheet_pivots.PivotPlace) -> FoundPivot {
+    FoundPivot { sheet: place.sheet.to_u64(), pivot: e.book.sheets[place.sheet.to_u64()].pivots[place.pivot.to_u64()].clone() }
+}
+
+fn Editor.cache_of(e: Editor, pivot: sheet_model.Pivot) -> view sheet_model.PivotCache { e.book.pivot_caches[pivot.cache.to_u64()] }
+
+fn Editor.find_pivot(e: Editor, name: str, sheet: Option<u64>) -> FoundPivot fails { Error } {
+    let wanted: Option<u32> = match sheet { .Some(own) => .Some(own.to_u32()), .None => .None }
+    let place = sheet_pivots.find(e.book, name, wanted) catch { sheet_pivots.Error { message } => fail error(message) }
+    e.pivot_at(place)
+}
+
+/// The pivot tables that use the data in a part.
+fn Editor.pivots_with(e: Editor, cache_part: str) -> Vec<FoundPivot> {
+    let found: Vec<FoundPivot> = []
+    for place in sheet_pivots.all(e.book) {
+        let own: view sheet_model.Pivot = e.book.sheets[place.sheet.to_u64()].pivots[place.pivot.to_u64()]
+        if e.cache_of(own).part == cache_part { found.push(e.pivot_at(place)) }
+    }
+    found
+}
+
+fn Editor.wanted_sheet(e: Editor, sheet: Option<str>) -> Option<u64> fails { Error } {
+    match sheet { .Some(name) => .Some(e.find_sheet(name)?), .None => .None }
+}
+
+/// The names of the pivot tables of the workbook, without the one in a part.
+fn Editor.pivot_names(e: Editor, except: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for sheet in e.book.sheets { for pivot in sheet.pivots { if pivot.part != except { names.push(pivot.name.clone()) } } }
+    names
+}
+
+/// The first name with a number that isn't taken.
+fn numbered_name(taken: [str], stem: str) -> str {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in taken { let _ = known.insert(std.text.lower(name)) }
+    let n: u64 = 1
+    while known.contains(std.text.lower("$stem$n")) { n += 1 }
+    "$stem$n"
+}
+
+fn check_pivot_name(given: str, taken: [str]) -> str fails { Error } {
+    let name = sheet_model.trim(given).to_owned()
+    if name.is_empty() || std.text.char_count(name) > MAX_PIVOT_NAME { fail error("The name of a pivot table has 1 to $MAX_PIVOT_NAME characters.") }
+    for own in taken { if sheet_formulas.same_name(own, name) { fail error("There already is a pivot table \"$name\".") } }
+    name
+}
+
+/// Says which fields a pivot table lost.
+fn lost_fields(gone: [str]) -> str {
+    if gone.len == 0 { return "" }
+    " The data no longer has ${listed(gone, gone.len)}, so the pivot table goes on without it."
+}
+
+/// The first names of a list in quotes.
+fn listed(names: [str], most: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(names.len, most) {
+        if i > 0 { out.push(", ") }
+        out.push("\"${names[i]}\"")
+    }
+    out
+}
+
+fn Editor.create_pivot(mut e: Editor, op: NewPivot) -> str fails { Error } {
+    e.settle_pivots()?
+    let source = e.pivot_source(op.source)?
+    let taken = e.pivot_names("")
+    let name = if op.name is .Some(given) { check_pivot_name(given, taken)? } else { numbered_name(taken, "PivotTable") }
+    let change = e.load_cache(sheet_model.PivotCache { source }, .None, true)?
+    let sheet: u64 = 0
+    let (top, left) = (2u32, 0u32)
+    if op.at is .Some(at) {
+        if op.sheet.is_some() {
+            fail error("Give \"at\" for a place on a sheet that is there, or \"sheet\" for the name of a new one, not both.")
+        }
+        let (own, area) = e.place(at, .None)?
+        let _ = e.text(own)?
+        sheet = own
+        top = area.top
+        left = area.left
+    } else {
+        let new = op.sheet ?? numbered_name(e.sheet_names(), "Pivot")
+        let _ = e.add_sheet(NewSheet { name: new.clone(), position: .None })?
+        sheet = e.find_sheet(new)?
+    }
+    let pivot = sheet_model.Pivot {
+        name: name.clone(), cache: e.book.pivot_caches.len().to_u32(), date1904: e.book.date1904, area: sheet_model.Area.cell(top, left)
+        fields: Vec.filled(change.cache.fields.len(), sheet_model.PivotField {})
+        total_row: true, total_column: true, show_headers: true, compact: true, outline: true, fits_columns: true, hides_values_row: true
+    }
+    sheet_pivots.apply(mut pivot, mut change.cache, op.wish) catch { sheet_pivots.Error { message } => fail error(message) }
+    // The given cell is the first one of everything, with the filters.
+    if op.at.is_some() { pivot.area = sheet_model.Area.cell(top.saturating_add(pivot.frame().rows_above()), left) }
+    change.note_new_fields()
+    pivot.part = e.add_pivot_parts(sheet, mut change.cache)?
+    let area = e.store_pivots(mut change, [PivotJob { sheet, old: .None, new: pivot }], op.overwrite)?
+    "Created the pivot table \"$name\" in ${e.name_of(sheet, area ?? sheet_model.Area {})}."
+}
+
+fn Editor.change_pivot(mut e: Editor, op: PivotChange) -> str fails { Error } {
+    let wanted = e.wanted_sheet(op.sheet)?
+    e.settle_pivots()?
+    let found = e.find_pivot(op.name, wanted)?
+    if found.pivot.obstacle is .Some(reason) { fail error("This pivot table cannot be changed here. $reason") }
+    let source: Option<sheet_model.PivotSource> = .None
+    if op.source is .Some(given) { source = .Some(e.pivot_source(given)?) }
+    let name = found.pivot.name.clone()
+    if op.new_name is .Some(new) {
+        if new != name {
+            name = check_pivot_name(new, e.pivot_names(found.pivot.part))?
+            e.repoint_slicers(found.sheet, found.pivot.name, found.sheet, name)?
+        }
+    }
+    let sheet = found.sheet
+    let done = e.revise_pivot(move found, Revision { source, wish: op.wish.clone(), overwrite: op.overwrite }) { mut pivot, _ => pivot.name = name.clone() }?
+    "Changed the pivot table \"$name\", which is now in ${e.name_of(sheet, done.area)}.${lost_fields(done.gone)}"
+}
+
+/// How a pivot table changes.
+struct Revision {
+    source: Option<sheet_model.PivotSource> = .None
+    wish: sheet_pivots.Wish = sheet_pivots.Wish {}
+    overwrite: bool = false
+}
+
+/// Where a pivot table is after a change, and the fields it lost.
+struct Revised { area: sheet_model.Area, gone: Vec<str> }
+
+/// Changes a pivot table, first as `prepare` does and then as wished.
+fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepare: |mut sheet_model.Pivot, sheet_model.PivotCache| -> ()) -> Revised fails { Error } {
+    let FoundPivot { sheet, pivot: old } = found
+    let known = e.cache_of(old).to_owned()
+    let change = e.load_cache(known, r.source, false)?
+    change.drop_fields(r.wish)?
+    let sheet_pivots.Rebased { pivot, gone } = sheet_pivots.rebase(old, known, change.origin, change.moves())
+    prepare(mut pivot, change.cache)
+    sheet_pivots.apply(mut pivot, mut change.cache, r.wish) catch { sheet_pivots.Error { message } => fail error(message) }
+    change.note_new_fields()
+    let area = e.store_pivots(mut change, [PivotJob { sheet, old: .Some(old), new: pivot }], r.overwrite)?
+    Revised { area: area ?? sheet_model.Area {}, gone }
+}
+
+fn Editor.refresh_pivot(mut e: Editor, op: PivotRefresh) -> str fails { Error } {
+    if op.from_file is .Some(file) { e.refresh_from_file(op, file)? } else { e.update_pivots(op)? }
+}
+
+/// Reads the data of pivot tables again.
+fn Editor.update_pivots(mut e: Editor, op: PivotRefresh) -> str fails { Error } {
+    let wanted = e.wanted_sheet(op.sheet)?
+    e.settle_pivots()?
+    // The name of the first pivot table for each cache, as those with the same data are refreshed together.
+    let targets: Vec<(str, str)> = []
+    if op.name is .Some(name) {
+        let found = e.find_pivot(name, wanted)?
+        targets.push((found.pivot.name.clone(), e.cache_of(found.pivot).part.clone()))
+    } else {
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        for place in sheet_pivots.all(e.book) {
+            if wanted is .Some(sheet) { if sheet != place.sheet.to_u64() { continue } }
+            let own: view sheet_model.Pivot = e.book.sheets[place.sheet.to_u64()].pivots[place.pivot.to_u64()]
+            let part = e.cache_of(own).part.clone()
+            if known.insert(part.clone()) { targets.push((own.name.clone(), part)) }
+        }
+    }
+    if targets.is_empty() { fail error("There are no pivot tables to refresh.") }
+    let done: Vec<str> = []
+    let notes = ""
+    for (name, part) in targets {
+        let pivots = e.pivots_with(part)
+        if pivots.is_empty() { continue }
+        let cache = e.cache_of(pivots[0].pivot).to_owned()
+        let reason: Option<str> = .None
+        for own in pivots { if reason.is_none() { reason = own.pivot.why_only_excel(cache) } }
+        if reason.is_none() { reason = cache.source.why_unread() }
+        if reason is .Some(why) {
+            if op.name.is_some() {
+                fail error("The pivot table \"$name\" cannot be refreshed here. $why${if cache.source.is_outside() { FROM_FILE } else { "" }}")
+            }
+            notes.push(" \"$name\" keeps its values: $why")
+            continue
+        }
+        let change = e.load_cache(cache, .None, true) catch {
+            Error { message } => fail error("The pivot table \"$name\" cannot be refreshed. $message")
+        }
+        for own in pivots {
+            notes.push(lost_fields(sheet_pivots.rebase(own.pivot, cache, change.origin, []).gone))
+            done.push(own.pivot.name.clone())
+        }
+        let _ = e.store_pivots(mut change, [], op.overwrite)?
+        // Another pivot table can summarize this one.
+        e.settle_pivots()?
+    }
+    let list = listed(done, MAX_TOLD_PIVOTS)
+    match done.len() {
+        0 => "No pivot table was refreshed.$notes"
+        1 => "Refreshed the pivot table $list.$notes"
+        _ => "Refreshed ${done.len()} pivot tables: $list.$notes"
+    }
+}
+
+/// Refreshes a pivot table whose data is somewhere else with the rows of a file that was chosen for it.
+fn Editor.refresh_from_file(mut e: Editor, op: PivotRefresh, file: str) -> str fails { Error } {
+    let wanted = e.wanted_sheet(op.sheet)?
+    e.settle_pivots()?
+    let found: Option<FoundPivot> = .None
+    if op.name is .Some(name) {
+        found = .Some(e.find_pivot(name, wanted)?)
+    } else {
+        let part = ""
+        for place in sheet_pivots.all(e.book) {
+            if wanted is .Some(sheet) { if sheet != place.sheet.to_u64() { continue } }
+            let own: view sheet_model.Pivot = e.book.sheets[place.sheet.to_u64()].pivots[place.pivot.to_u64()]
+            let cache = e.cache_of(own)
+            if !cache.source.is_outside() { continue }
+            if found.is_none() {
+                part = cache.part.clone()
+                found = .Some(e.pivot_at(place))
+            } else if cache.part != part {
+                fail error("Several pivot tables have their data outside the workbook. Say with \"name\" which one $file is for.")
+            }
+        }
+    }
+    let own = found ?? fail error("No pivot table there has its data outside the workbook.")
+    let name = own.pivot.name.clone()
+    let cache = e.cache_of(own.pivot).to_owned()
+    if !cache.source.is_outside() {
+        fail error("The data of the pivot table \"$name\" is in this workbook, so it is refreshed without a file.")
+    }
+    let names: Vec<str> = []
+    for other in e.pivots_with(cache.part) {
+        if other.pivot.why_only_excel(cache) is .Some(reason) { fail error("The pivot table \"$name\" cannot be refreshed here. $reason") }
+        names.push(other.pivot.name.clone())
+    }
+    let change = e.read_chosen_rows(own, cache, op, file)?
+    let records = change.data.records
+    let _ = e.store_pivots(mut change, [], op.overwrite)?
+    "Refreshed ${listed(names, MAX_TOLD_PIVOTS)} with $records rows of $file."
+}
+
+fn Editor.delete_pivot(mut e: Editor, op: PivotName) -> str fails { Error } {
+    let sheets: Vec<u64> = []
+    if op.sheet is .Some(name) { sheets.push(e.find_sheet(name)?) } else { for i in 0..e.file.sheets.len() { sheets.push(i) } }
+    let found: Vec<(u64, PivotPart)> = []
+    for sheet in sheets { for own in e.pivots(sheet)? { if sheet_formulas.same_name(own.name, op.name) { found.push((sheet, own.clone())) } } }
+    if found.is_empty() { fail error("There is no pivot table \"${op.name}\" there.") }
+    if found.len() > 1 { fail error("Several pivot tables have the name \"${op.name}\". Say which sheet with \"sheet\".") }
+    let (sheet, own) = found[0]
+    let _ = e.delete_pivots(sheet, [own.clone()])?
+    "Deleted the pivot table \"${op.name}\"."
+}
+
+/// Lets a pivot table use the copy of the data that another one has, so that both can be filtered together. They have to read
+/// the same cells or table.
+fn Editor.share_data(mut e: Editor, move found: FoundPivot, with: sheet_model.Pivot) fails { Error } {
+    let FoundPivot { sheet, pivot } = found
+    let own = e.cache_of(pivot).to_owned()
+    let wanted = e.cache_of(with).to_owned()
+    if own.part == wanted.part { return }
+    let why = ""
+    if own.source != wanted.source || own.source.is_outside() {
+        why = "reads other data"
+    } else if !pivot.sliced.is_empty() {
+        why = "has other slicers or timelines of its own"
+    } else {
+        let is_same = own.calculated == wanted.calculated
+        for field in own.fields {
+            let .Some(at) = wanted.field(field.name) else {
+                is_same = false
+                break
+            }
+            let other: view sheet_model.CacheField = wanted.fields[at.to_u64()]
+            if other.group != field.group || other.formula != field.formula { is_same = false }
+        }
+        if !is_same { why = "has groups or calculations of its own" }
+    }
+    if !why.is_empty() { fail error("\"${pivot.name}\" $why, so it cannot be filtered together with \"${with.name}\".") }
+    let change = e.load_cache(wanted, .None, false)?
+    let origin: Vec<Option<u32>> = []
+    for field in change.cache.fields { origin.push(own.field(field.name)) }
+    let moved = sheet_pivots.moves(own, change.cache, origin)
+    let new = sheet_pivots.rebase(pivot, own, origin, moved).pivot
+    for link in e.relations(pivot.part)? { if link.is("pivotCacheDefinition") { e.unrelate(pivot.part, link.id)? } }
+    let _ = e.add_relation(pivot.part, "pivotCacheDefinition", wanted.part)?
+    let job = PivotJob { sheet, old: .Some(pivot), new, renumbered: .Some(Renumbering { origin, moved }) }
+    let _ = e.store_pivots(mut change, [job], false)?
+    e.drop_unused_caches()?
+}
+
+/// Writes changed data and all pivot tables that depend on the change. `own` has the pivot table that an operation changes, if
+/// there is one, which others follow in the slicers that they share. Gives its new area.
+fn Editor.store_pivots(mut e: Editor, mut change: CacheChange, move own: Vec<PivotJob>, overwrite: bool) -> Option<sheet_model.Area> fails { Error } {
+    let jobs = own
+    let is_shared = change.is_shared()
+    let plain = Renumbering { origin: change.origin.clone(), moved: change.moves() }
+    let own_part = if jobs.is_empty() { "" } else { jobs[0].new.part.clone() }
+    let links = e.slicer_links()?
+    // Pivot tables that stay as they are, for the slicers that they share with others.
+    let others: Vec<FoundPivot> = []
+    for found in e.pivots_with(change.cache.part) {
+        if found.pivot.part == own_part { continue }
+        let is_changed = is_shared && found.pivot.obstacle.is_none()
+        let new = if is_changed {
+            sheet_pivots.rebase(found.pivot, e.cache_of(found.pivot), plain.origin, plain.moved).pivot
+        } else { found.pivot.clone() }
+        let follows = false
+        if !own_part.is_empty() { follows = follow(links, change.cache, jobs[0], found.sheet, mut new)? }
+        if is_changed || follows {
+            jobs.push(PivotJob { sheet: found.sheet, old: .Some(found.pivot.clone()), new })
+        } else {
+            others.push(FoundPivot { sheet: found.sheet, pivot: new })
+        }
+    }
+    let lists = change.list_items(jobs)
+    let frames: Vec<OldFrame> = []
+    for job in jobs { if job.old is .Some(old) { frames.push(OldFrame { sheet: job.sheet, frame: old.frame() }) } }
+    let area: Option<sheet_model.Area> = .None
+    let done: Vec<FoundPivot> = []
+    for job in mut jobs {
+        let layout = sheet_pivots.lay_out(mut job.new, change.cache, change.data, e.moment) catch { sheet_pivots.Error { message } => fail error(message) }
+        place_pivot(mut job.new, layout)?
+        e.check_room(job.sheet, job.new, frames, overwrite)?
+        e.fill_pivot(job, change, layout)?
+        if job.renumbered is .Some(other) { e.store_table(job, change.cache, other)? } else { e.store_table(job, change.cache, plain)? }
+        if job.new.part == own_part { area = .Some(job.new.frame().whole()) }
+        e.states[job.sheet].pivots = .None
+        done.push(FoundPivot { sheet: job.sheet, pivot: job.new.clone() })
+    }
+    e.old.pivots = true
+    for other in others { done.push(FoundPivot { sheet: other.sheet, pivot: other.pivot.clone() }) }
+    e.sync_slicers(links, done, change)?
+    if is_shared || lists || change.cache.records_part.is_none() { e.store_cache(change)? }
+    area
+}
+
+/// Fields that a pivot table lists need a list in the cache as well. Says whether that is new for one.
+fn CacheChange.list_items(mut c: CacheChange, jobs: [PivotJob]) -> bool {
+    let is_listed: Vec<bool> = Vec.filled(c.cache.fields.len(), false)
+    for field in c.cache.fields { if field.group is .Some(group) { if group.base.to_u64() < is_listed.len() { is_listed[group.base.to_u64()] = true } } }
+    for job in jobs {
+        for i in 0..std.num.min(is_listed.len(), job.new.fields.len()) {
+            if job.new.is_on_axis(i.to_u32()) || !job.new.fields[i].items.is_empty() { is_listed[i] = true }
+        }
+    }
+    let lists = false
+    for i in 0..is_listed.len() {
+        if !is_listed[i] || !c.cache.fields[i].is_stored || c.cache.fields[i].lists_items { continue }
+        c.cache.fields[i].lists_items = true
+        lists = true
+    }
+    lists
+}
+
+/// Gives a pivot table its cells. It stays where it is, unless its filters need more room above.
+fn place_pivot(mut pivot: sheet_model.Pivot, layout: sheet_pivots.Layout) fails { Error } {
+    let top = std.num.max(pivot.area.top, pivot.frame().rows_above())
+    pivot.area = area_at(top, pivot.area.left, layout.rows, layout.cols) ?? fail error("The pivot table would run past the edge of the sheet.")
+    if pivot.frame().page_area() is .Some(pages) {
+        if pages.right >= sheet_model.MAX_COLS { fail error("The filters would run past the edge of the sheet.") }
+    }
+}
+
+/// The area with a first cell and a size, unless it leaves the sheet.
+fn area_at(row: u32, col: u32, rows: u32, cols: u32) -> Option<sheet_model.Area> {
+    let bottom = row.to_u64() + std.num.max(rows, 1).to_u64() - 1
+    let right = col.to_u64() + std.num.max(cols, 1).to_u64() - 1
+    if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() { return .None }
+    .Some(sheet_model.Area.new(row, col, bottom.to_u32(), right.to_u32()))
+}

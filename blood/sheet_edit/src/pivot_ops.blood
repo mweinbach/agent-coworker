@@ -1,0 +1,175 @@
+/// The operations on pivot tables and slicers, and how they are read.
+namespace sheet_edit
+
+@derive(Eq)
+pub struct NewPivot {
+    /// Cells with headings, or the name of a table.
+    pub source: str
+    /// The first cell, on a sheet that is there.
+    pub at: Option<str> = .None
+    /// The name of a new sheet for it.
+    pub sheet: Option<str> = .None
+    pub name: Option<str> = .None
+    /// Whether it may replace cells that are in its way.
+    pub overwrite: bool = false
+    pub wish: sheet_pivots.Wish = sheet_pivots.Wish {}
+}
+
+@derive(Eq)
+pub struct PivotChange {
+    pub name: str
+    pub sheet: Option<str> = .None
+    pub new_name: Option<str> = .None
+    pub source: Option<str> = .None
+    pub overwrite: bool = false
+    pub wish: sheet_pivots.Wish = sheet_pivots.Wish {}
+}
+
+@derive(Eq)
+pub struct PivotRefresh {
+    /// Without a name all are refreshed, or those of the sheet.
+    pub name: Option<str> = .None
+    pub sheet: Option<str> = .None
+    pub overwrite: bool = false
+    /// The name of a chosen file with new rows for data that is outside of the workbook.
+    pub from_file: Option<str> = .None
+    /// Where the rows are in that file.
+    pub source: Option<str> = .None
+    /// The file as base64. Whoever has the files reads it.
+    pub data: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct PivotName { pub name: str, pub sheet: Option<str> = .None }
+
+/// Puts buttons or a timeline on a sheet that filter a pivot table or a table.
+@derive(Eq)
+pub struct NewSlicer {
+    pub pivot: Option<str> = .None
+    pub table: Option<str> = .None
+    pub field: str
+    pub timeline: bool = false
+    /// The sheet of the pivot table.
+    pub sheet: Option<str> = .None
+    pub at: Option<str> = .None
+    pub caption: Option<str> = .None
+    pub columns: Option<u32> = .None
+    pub style: Option<str> = .None
+    /// In points.
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+}
+
+@derive(Eq)
+pub struct SlicerChange {
+    pub slicer: str
+    pub caption: Option<str> = .None
+    pub show_caption: Option<bool> = .None
+    pub columns: Option<u32> = .None
+    /// In points.
+    pub row_height: Option<f64> = .None
+    pub style: Option<str> = .None
+    pub level: Option<str> = .None
+    /// All pivot tables that it filters.
+    pub pivots: Option<Vec<str>> = .None
+}
+
+/// Chooses what a slicer or timeline lets through.
+@derive(Eq)
+pub struct SlicerChoice {
+    pub slicer: str
+    pub select: Option<Vec<sheet_pivots.Label>> = .None
+    pub from: Option<sheet_pivots.Label> = .None
+    pub to: Option<sheet_pivots.Label> = .None
+    pub clear: bool = false
+    pub overwrite: bool = false
+}
+
+// Reading
+
+/// Reads one of these operations, or gives none for another name.
+fn pivot_action(name: str, v: std.json.Value) -> Option<Action> fails { Error } {
+    let f = Faults {}
+    let op: [str] = ["op"]
+    let action: Action = match name {
+        "create_pivot" => {
+            let own = NewPivot {
+                source: f.need_text(v, "source"), at: f.text(v, "at"), sheet: f.text(v, "sheet"), name: f.text(v, "name")
+                overwrite: f.is_on(v, "overwrite"), wish: f.wish(v, ["op", "source", "at", "sheet", "name", "overwrite"])
+            }
+            .CreatePivot(own)
+        }
+        "change_pivot" => {
+            let own = PivotChange {
+                name: f.need_text(v, "name"), sheet: f.text(v, "sheet"), new_name: f.text(v, "new_name"), source: f.text(v, "source")
+                overwrite: f.is_on(v, "overwrite"), wish: f.wish(v, ["op", "name", "sheet", "new_name", "source", "overwrite"])
+            }
+            .ChangePivot(own)
+        }
+        "refresh_pivot" => {
+            f.know(v, ["name", "sheet", "overwrite", "from_file", "source", "data"], op)
+            .RefreshPivot(PivotRefresh {
+                name: f.text(v, "name"), sheet: f.text(v, "sheet"), overwrite: f.is_on(v, "overwrite"), from_file: f.text(v, "from_file")
+                source: f.text(v, "source"), data: f.text(v, "data")
+            })
+        }
+        "delete_pivot" => {
+            f.know(v, ["name", "sheet"], op)
+            .DeletePivot(PivotName { name: f.need_text(v, "name"), sheet: f.text(v, "sheet") })
+        }
+        "add_slicer" => {
+            f.know(v, ["pivot", "table", "field", "timeline", "sheet", "at", "caption", "columns", "style", "width", "height"], op)
+            .AddSlicer(NewSlicer {
+                pivot: f.text(v, "pivot"), table: f.text(v, "table"), field: f.need_text(v, "field"), timeline: f.is_on(v, "timeline")
+                sheet: f.text(v, "sheet"), at: f.text(v, "at"), caption: f.text(v, "caption"), columns: f.count(v, "columns")
+                style: f.text(v, "style"), width: f.number(v, "width"), height: f.number(v, "height")
+            })
+        }
+        "change_slicer" => {
+            f.know(v, ["slicer", "caption", "show_caption", "columns", "row_height", "style", "level", "pivots"], op)
+            .ChangeSlicer(SlicerChange {
+                slicer: f.need_text(v, "slicer"), caption: f.text(v, "caption"), show_caption: f.bit(v, "show_caption")
+                columns: f.count(v, "columns"), row_height: f.number(v, "row_height"), style: f.text(v, "style"), level: f.text(v, "level")
+                pivots: f.texts(v, "pivots")
+            })
+        }
+        "slice" => {
+            f.know(v, ["slicer", "select", "from", "to", "clear", "overwrite"], op)
+            .Slice(SlicerChoice {
+                slicer: f.need_text(v, "slicer"), select: f.items(v, "select") { label => try label_from(label) }
+                from: f.label(v, "from"), to: f.label(v, "to"), clear: f.is_on(v, "clear"), overwrite: f.is_on(v, "overwrite")
+            })
+        }
+        _ => return .None
+    }
+    f.settle()?
+    .Some(action)
+}
+
+fn label_from(v: std.json.Value) -> sheet_pivots.Label fails { Error } {
+    sheet_pivots.Label.from_json(v) catch { sheet_pivots.Error { message } => fail error(message) }
+}
+
+fn Faults.label(mut f: Faults, v: std.json.Value, key: str) -> Option<sheet_pivots.Label> {
+    let .Some(found) = given(v, key) else { return .None }
+    .Some(label_from(found) catch { Error { message } => {
+        f.note(key, message)
+        return .None
+    } })
+}
+
+/// The settings of a pivot table, which stand next to the fields of the operation.
+fn Faults.wish(mut f: Faults, v: std.json.Value, outer: [str]) -> sheet_pivots.Wish {
+    let std.json.Value.Object { keys, values } = v else { return sheet_pivots.Wish {} }
+    let names: Vec<str> = []
+    let own: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        if contains_text(outer, keys[i]) { continue }
+        names.push(keys[i].clone())
+        own.push(values[i].clone())
+    }
+    sheet_pivots.Wish.from_json(std.json.Value.Object { keys: names.items, values: own.items }) catch { sheet_pivots.Error { message } => {
+        f.note("wish", message)
+        return sheet_pivots.Wish {}
+    } }
+}

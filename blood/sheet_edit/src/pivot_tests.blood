@@ -1,0 +1,419 @@
+/// The tests that Rust has for pivot tables that are created, changed, refreshed, moved and deleted.
+namespace sheet_edit
+
+const PIVOT_PART: str = "xl/pivotTables/pivotTable1.xml"
+const PIVOT_CACHE: str = "xl/pivotCache/pivotCacheDefinition1.xml"
+const PIVOT_RECORDS: str = "xl/pivotCache/pivotCacheRecords1.xml"
+
+/// Sales by region, product and day.
+const SALES: str = r#"{"op":"set","range":"Data!A1","as_typed":true,"values":[["Region","Product","Day","Sales","Units"],["North","Desk","2024-01-05",100,1],["South","Desk","2024-01-20",200,2],["North","Lamp","2024-02-03",30,3],["South","Lamp","2024-04-11",40,4],["North","Desk","2025-04-12",50,5]]}"#
+
+/// With the sheets `Data` and `Notes`.
+fn sales() -> Editor fails { Error } {
+    let e = new_book(["Data", "Notes"])?
+    let _ = e.run_text(SALES)?
+    e
+}
+
+/// Such sales with a pivot table on a sheet `Pivot`. `more` has further fields of the operation.
+fn with_pivot(more: str) -> Editor fails { Error } {
+    let e = sales()?
+    e.pivots_with_ops("{\"op\":\"create_pivot\",\"source\":\"Data!A1:E6\",\"sheet\":\"Pivot\",$more}")?
+    e
+}
+
+fn simple() -> Editor fails { Error } { with_pivot(r#""rows":["Region"],"columns":["Product"],"values":["Sales"]"#)? }
+
+/// Applies operations and checks the file, the model, and the parts of the pivot tables.
+fn Editor.pivots_with_ops(mut e: Editor, text: str) fails { Error } {
+    let _ = e.does(text)?
+    let wrong = e.odd_pivot()?
+    assert wrong == ""
+}
+
+/// Changes the first pivot table.
+fn Editor.changed_pivot(mut e: Editor, more: str) fails { Error } { e.pivots_with_ops("{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",$more}")? }
+
+fn Editor.first_pivot(e: Editor) -> sheet_model.Pivot fails { Error } {
+    for sheet in e.book.sheets { for own in sheet.pivots { return own.clone() } }
+    fail error("no pivot table")
+}
+
+/// The rows of an area, with the cells of each separated by `|`.
+fn Editor.grid(mut e: Editor, sheet: str, area: str) -> Vec<str> {
+    let own = sheet_model.Area.parse(area) ?? sheet_model.Area.cell(0, 0)
+    let out: Vec<str> = []
+    for row in own.top..=own.bottom {
+        let line = e.row(sheet, "${sheet_model.Area.new(row, own.left, row, own.right)}")
+        while line.ends_with("|") { line = line[..line.len() - 1].clone() }
+        out.push(line)
+    }
+    out
+}
+
+/// The cells of the first pivot table with its filters.
+fn Editor.whole(mut e: Editor) -> Vec<str> fails { Error } {
+    let own = e.first_pivot()?.frame().whole()
+    e.grid("Pivot", "$own")
+}
+
+/// Checks what Excel wants to be true before it opens a pivot table without a repair: every number that names an item, field or
+/// value has to name one that is there, and every count has to fit. Says what is wrong, or gives an empty text.
+fn Editor.odd_pivot(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    let p = office_files.Package.open(move bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    for part in p.names() {
+        if !part.starts_with("xl/pivotTables/pivotTable") { continue }
+        let links = p.relations(part) catch { office_files.Error { message } => fail error(message) }
+        let cache = p.read_xml(links[0].path) catch { office_files.Error { message } => fail error(message) }
+        let records: Option<office_files.Xml> = .None
+        for link in p.relations(links[0].path) catch { office_files.Error { message } => fail error(message) } {
+            // Data of another workbook has a link to it as well.
+            if !link.path.starts_with("xl/pivotCache/") { continue }
+            records = .Some(p.read_xml(link.path) catch { office_files.Error { message } => fail error(message) })
+        }
+        let table = p.read_xml(part) catch { office_files.Error { message } => fail error(message) }
+        let wrong = odd_table(table, cache, records)
+        if !wrong.is_empty() { return "$part: $wrong" }
+    }
+    ""
+}
+
+fn number_attr(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<i64> {
+    let text = x.attr(node, name) ?? return .None
+    let own = std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow => return .None }
+    .Some(own)
+}
+
+fn listed_in(x: office_files.Xml, node: office_files.NodeId, name: str) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for own in x.elements(x.child(node, name) ?? return out) { out.push(own) }
+    out
+}
+
+fn odd_table(x: office_files.Xml, cache: office_files.Xml, records: Option<office_files.Xml>) -> str {
+    let fields = listed_in(cache, cache.root(), "cacheFields")
+    // How many items each field can name.
+    let sizes: Vec<i64> = []
+    for field in fields {
+        let list = cache.path(field, ["fieldGroup", "groupItems"])
+        if list.is_none() { list = cache.child(field, "sharedItems") }
+        sizes.push(match list { .Some(own) => cache.elements(own).len().to_i64(), .None => 0 })
+    }
+    if records is .Some(own) {
+        let wrong = odd_records(own, cache, fields)
+        if !wrong.is_empty() { return wrong }
+    }
+    for node in x.descendants(x.root()) {
+        if !x.is_element(node) || x.local(node) == "reference" { continue }
+        if number_attr(x, node, "count") is .Some(count) { if count != x.elements(node).len().to_i64() { return "count of ${x.local(node)}" } }
+    }
+    let own = listed_in(x, x.root(), "pivotFields")
+    if own.len() != fields.len() { return "${own.len()} fields instead of ${fields.len()}" }
+    let known: Vec<i64> = []
+    for i in 0..own.len() {
+        let items: std.BTreeSet<i64> = std.BTreeSet.new()
+        for item in listed_in(x, own[i], "items") {
+            let number = number_attr(x, item, "x") ?? continue
+            if number >= sizes[i] { return "item $number of field $i" }
+            if !items.insert(number) { return "item $number of field $i is there twice" }
+        }
+        if items.len() > 0 && items.len().to_i64() != sizes[i] { return "field $i lists ${items.len()} of ${sizes[i]} items" }
+        known.push(items.len().to_i64())
+    }
+    let values = listed_in(x, x.root(), "dataFields").len().to_i64()
+    let place = x.child(x.root(), "location") ?? return "no location"
+    let area = sheet_model.Area.parse(x.attr(place, "ref") ?? "") ?? return "no area"
+    for (axis, lines, name, first, cells) in [("rowFields", "rowItems", "axisRow", "firstDataRow", area.rows()), ("colFields", "colItems", "axisCol", "firstDataCol", area.cols())] {
+        let levels: Vec<i64> = []
+        for field in listed_in(x, x.root(), axis) { levels.push(number_attr(x, field, "x") ?? return "no field in $axis") }
+        for level in levels {
+            if level < 0 { continue }
+            if level.to_u64() >= own.len() || !x.attr_is(own[level.to_u64()], "axis", name) { return "field $level is not on $name" }
+        }
+        let list = listed_in(x, x.root(), lines)
+        if x.child(x.root(), lines).is_none() { continue }
+        if values > 0 || x.child(x.root(), "rowFields").is_some() {
+            if list.len().to_i64() + (number_attr(x, place, first) ?? 0) != cells.to_i64() { return "${list.len()} $lines for $area" }
+        }
+        for line in list {
+            if (number_attr(x, line, "i") ?? 0) >= std.num.max(values, 1) { return "value of a line" }
+            if x.attr_is(line, "t", "grand") { continue }
+            let at = number_attr(x, line, "r") ?? 0
+            for step in x.elements(line) {
+                let limit: i64 = 1
+                if at.to_u64() < levels.len() {
+                    let level = levels[at.to_u64()]
+                    limit = if level == -2 { values } else { known[level.to_u64()] }
+                }
+                if (number_attr(x, step, "v") ?? 0) >= limit { return "a line of $lines names an item too many" }
+                at += 1
+            }
+        }
+    }
+    ""
+}
+
+fn odd_records(records: office_files.Xml, cache: office_files.Xml, fields: [office_files.NodeId]) -> str {
+    let shared: Vec<i64> = []
+    for field in fields {
+        if cache.attr_is(field, "databaseField", "0") { continue }
+        shared.push(cache.elements(cache.child(field, "sharedItems") ?? return "no shared items").len().to_i64())
+    }
+    let rows = records.elements(records.root())
+    if number_attr(cache, cache.root(), "recordCount") != .Some(rows.len().to_i64()) { return "number of records" }
+    for row in rows {
+        let values = records.elements(row)
+        if values.len() != shared.len() { return "a record with ${values.len()} of ${shared.len()} values" }
+        for i in 0..values.len() {
+            let is_named = records.local(values[i]) == "x"
+            if is_named != (shared[i] > 0) { return "a value of field $i" }
+            if is_named && (number_attr(records, values[i], "v") ?? shared[i]) >= shared[i] { return "a value of field $i that isn't there" }
+        }
+    }
+    ""
+}
+
+test "a new pivot table adds up its data" {
+    let e = simple()?
+    assert e.whole()? == ["Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "North|150|30|180", "South|200|40|240", "Grand Total|350|70|420"]
+    let own = e.first_pivot()?
+    assert "${own.area}" == "A3:D7"
+    assert own.obstacle.is_none()
+    assert count_of(e.part(PIVOT_RECORDS)?, "<r>") == 5
+    let table = e.part(PIVOT_PART)?
+    assert table.contains(r#"ref="A3:D7""#)
+}
+
+test "a file keeps what was asked for when it is read again" {
+    let e = with_pivot(r#""rows":["Region","Product"],"filters":["Day"],"layout":"tabular","values":["Sales",{"field":"Units","function":"average","name":"Mean","number_format":"0.00"}],"fields":{"Region":{"sort":"descending"}}"#)?
+    let first = e.first_pivot()?
+    // Writing it once more changes nothing.
+    e.changed_pivot(r#""overwrite":false"#)?
+    assert first == e.first_pivot()?
+    assert first.data.len() == 2
+    assert e.whole()? == ["Day|(All)", "", "Region|Product|Sum of Sales|Mean", "South|Desk|200|2.00", "|Lamp|40|4.00", "South Total||240|3.00", "North|Desk|150|3.00", "|Lamp|30|3.00", "North Total||180|3.00", "Grand Total||420|3.00"]
+}
+
+test "fields can be moved filtered and grouped" {
+    let e = simple()?
+    e.changed_pivot(r#""rows":["Day"],"columns":[],"fields":{"Day":{"group":{"by":["months","years"]}}}"#)?
+    let lines = e.whole()?
+    assert lines[lines.len() - 1].contains("420")
+    let text = std.text.join(lines, "\n")
+    assert text.contains("Jan|300")
+    e = simple()?
+    e.changed_pivot(r#""columns":[],"filters":["Product"],"fields":{"Product":{"show":["Lamp"]}}"#)?
+    assert e.whole()? == ["Product|Lamp", "", "Row Labels|Sum of Sales", "North|30", "South|40", "Grand Total|70"]
+    // The cells it no longer needs are empty again.
+    assert e.grid("Pivot", "A3:D8")[5] == ""
+}
+
+test "values can be shown in relation to others" {
+    let e = simple()?
+    e.changed_pivot(r#""columns":[],"values":[{"field":"Sales","name":"Share","show_as":"percent_of_total"},{"field":"Sales","name":"Running","show_as":"running_total","base_field":"Region"}]"#)?
+    assert e.whole()? == ["Row Labels|Share|Running", "North|42.86%|180", "South|57.14%|420", "Grand Total|100.00%"]
+}
+
+test "a refresh reads the data again and updates what depends on it" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"set","range":"Notes!A1","value":"=Pivot!D7*2"}"#)?
+    e.pivots_with_ops(r#"{"op":"set","cells":{"Data!A4":"West","Data!D5":1000}}"#)?
+    // Nothing happens before the refresh.
+    assert e.whole()?[4] == "Grand Total|350|70|420"
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.whole()? == ["Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "North|150||150", "South|200|1000|1200", "West||30|30", "Grand Total|350|1030|1380"]
+    e.pivots_with_ops(r#"{"op":"set","range":"Notes!A1","value":"=Pivot!D8*2"}"#)?
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!D2","value":0}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot","name":"PivotTable1"}"#)?
+    assert e.row("Notes", "A1") == "2560"
+}
+
+test "a pivot table does not cover other cells unless allowed" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"set","range":"Pivot!A8","value":"Mine"},{"op":"set","range":"Data!A4","value":"West"}"#)?
+    let message = e.failure(r#"{"op":"refresh_pivot","name":"PivotTable1"}"#)
+    assert message.contains("such as A8")
+    assert is_in_the_way(message)
+    e.pivots_with_ops(r#"{"op":"refresh_pivot","name":"PivotTable1","overwrite":true}"#)?
+    let lines = e.whole()?
+    assert lines[lines.len() - 1] == "Grand Total|350|70|420"
+}
+
+test "the cells of a pivot table can't be edited" {
+    let e = simple()?
+    for op in [
+        r#"{"op":"set","range":"Pivot!B5","value":1}"#
+        r#"{"op":"clear","range":"Pivot!B5:C6"}"#
+        r#"{"op":"merge","range":"Pivot!A5:B5"}"#
+        r#"{"op":"sort","range":"Pivot!A5:D6","by":[{"column":"A"}]}"#
+        r#"{"op":"copy","from":"Data!A1","to":"Pivot!A5"}"#
+        r#"{"op":"add_table","range":"Pivot!A4:D7"}"#
+    ] {
+        let message = e.failure(op)
+        assert message.contains("PivotTable1")
+    }
+    let message = e.failure(r#"{"op":"insert_rows","sheet":"Pivot","at":5}"#)
+    assert message.contains("cannot be split")
+    // Looks are the person's own, and stay with their line when it moves.
+    e.pivots_with_ops(r#"{"op":"format","range":"Pivot!A6:D6","bold":true}"#)?
+    e.changed_pivot(r#""fields":{"Region":{"sort":"descending"}}"#)?
+    assert e.whole()?[2] == "South|200|40|240"
+    assert e.is_bold(2, 4, 3) && !e.is_bold(2, 5, 3)
+}
+
+fn Editor.is_bold(e: Editor, sheet: u64, row: u32, col: u32) -> bool {
+    let cell = e.book.sheets[sheet].cell(row, col) ?? return false
+    e.book.styles[cell.style.to_u64()].font.bold
+}
+
+test "a new pivot table goes with its cells" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"insert_rows","sheet":"Pivot","at":1,"count":2}"#)?
+    assert "${e.first_pivot()?.area}" == "A5:D9"
+    e.pivots_with_ops(r#"{"op":"insert_rows","sheet":"Data","at":1}"#)?
+    e.pivots_with_ops(r#"{"op":"rename_sheet","sheet":"Data","name":"Raw data"}"#)?
+    let cache = e.part(PIVOT_CACHE)?
+    assert cache.contains(r#"ref="A2:E7""#) && cache.contains(r#"sheet="Raw data""#)
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.whole()?[4] == "Grand Total|350|70|420"
+
+    e = simple()?
+    let message = e.failure(r#"{"op":"move","from":"Pivot!A3:B7","to":"Notes!C4"}"#)
+    assert message.contains("only a part of the pivot table")
+    e.pivots_with_ops(r#"{"op":"move","from":"Pivot!A3:D7","to":"Notes!C4"}"#)?
+    assert e.grid("Notes", "C4:F8")[4] == "Grand Total|350|70|420"
+    assert std.text.join(e.grid("Pivot", "A3:D7"), "") == ""
+    e.pivots_with_ops(r#"{"op":"refresh_pivot","sheet":"Notes"}"#)?
+    assert "${e.first_pivot()?.area}" == "C4:F8"
+}
+
+test "deleting a pivot table leaves nothing behind" {
+    for op in [
+        r#"{"op":"delete_pivot","name":"PivotTable1"}"#
+        r#"{"op":"clear","range":"Pivot!A1:F20"}"#
+        r#"{"op":"delete_rows","sheet":"Pivot","at":3,"count":5}"#
+        r#"{"op":"delete_sheet","sheet":"Pivot"}"#
+    ] {
+        let e = simple()?
+        let before = e.version()
+        e.pivots_with_ops(op)?
+        for name in e.part_list()? { assert !name.contains("pivot") }
+        assert !e.part("xl/workbook.xml")?.contains("pivotCache")
+        assert !e.part("[Content_Types].xml")?.contains("pivot")
+        if e.book.sheets.len() == 3 { assert std.text.join(e.grid("Pivot", "A1:F20"), "") == "" }
+        assert e.restore(before)
+        assert e.whole()?[4] == "Grand Total|350|70|420"
+        e.check()?
+    }
+}
+
+test "deleted source cells leave the last values" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"delete_rows","sheet":"Data","at":1,"count":6}"#)?
+    assert e.whole()?[4] == "Grand Total|350|70|420"
+    let message = e.failure(r#"{"op":"refresh_pivot","name":"PivotTable1"}"#)
+    assert message.contains("cells with its data were deleted")
+}
+
+test "a table is named as the source and grows" {
+    let e = sales()?
+    e.pivots_with_ops(r#"{"op":"add_table","range":"Data!A1:E6","name":"Sales"},{"op":"create_pivot","source":"Data!A1:E6","at":"Notes!B2","rows":["Product"],"values":["Units"]}"#)?
+    assert e.part(PIVOT_CACHE)?.contains(r#"name="Sales""#)
+    e.pivots_with_ops(r#"{"op":"resize_table","name":"Sales","range":"Data!A1:E7"},{"op":"set","range":"Data!A7","values":[["North","Rug",45000,1,7]]}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.grid("Notes", "B2:C6") == ["Row Labels|Sum of Units", "Desk|8", "Lamp|7", "Rug|7", "Grand Total|22"]
+}
+
+/// The simple pivot table with a second one on the same data, as Excel writes a copy.
+fn two_pivots() -> Editor fails { Error } {
+    let e = simple()?
+    let second = e.part(PIVOT_PART)?.replace("PivotTable1", "Second").replace("A3:D7", "A20:D24")
+    let links = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let own = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$links/pivotCacheDefinition\" Target=\"../pivotCache/pivotCacheDefinition1.xml\"/></Relationships>"
+    e.reopened([
+        Swap { part: "xl/pivotTables/pivotTable2.xml", old: "", new: second }
+        Swap { part: "xl/pivotTables/_rels/pivotTable2.xml.rels", old: "", new: own }
+        Swap {
+            part: "xl/worksheets/_rels/sheet3.xml.rels", old: "</Relationships>"
+            new: "<Relationship Id=\"rId9\" Type=\"$links/pivotTable\" Target=\"../pivotTables/pivotTable2.xml\"/></Relationships>"
+        }
+        Swap {
+            part: "[Content_Types].xml", old: "</Types>"
+            new: "<Override PartName=\"/xl/pivotTables/pivotTable2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml\"/></Types>"
+        }
+    ])?
+}
+
+test "pivot tables that share data follow a new group together" {
+    let e = two_pivots()?
+    e.changed_pivot(r#""fields":{"Region":{"group":{"groups":{"All":["North","South"]}}}}"#)?
+    assert e.book.sheets[2].pivots.len() == 2
+    assert e.book.sheets[2].pivots[0].fields.len() == e.book.sheets[2].pivots[1].fields.len()
+    e.pivots_with_ops(r#"{"op":"delete_pivot","name":"Second"}"#)?
+    assert e.part(PIVOT_CACHE)?.contains("cacheField")
+    assert std.text.join(e.grid("Pivot", "A20:D24"), "") == ""
+}
+
+test "calculated fields can be changed and removed" {
+    let e = with_pivot(r#""rows":["Region"],"calculated":{"Each":"=Sales/Units","Twice":"Each*2"},"values":["Each","Units"],"fields":{"Day":{"group":{"by":["years","months"]}}}"#)?
+    e.changed_pivot(r#""calculated":{"each":"Sales-Units"}"#)?
+    assert e.whole()?[1] == "North|171|9"
+    for (formula, expected) in [("null", "\"Twice\" uses \"Each\""), ("\"Each+1\"", "calculat"), ("\"Nothing\"", "Nothing")] {
+        let message = e.failure("{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",\"calculated\":{\"Each\":$formula}}")
+        assert message.contains(expected)
+    }
+    e.changed_pivot(r#""calculated":{"Each":null,"Twice":null}"#)?
+    assert e.whole()?[0] == "Row Labels|Sum of Units" && e.whole()?[1] == "North|9"
+    assert !e.part(PIVOT_CACHE)?.contains("formula=")
+    // The groups still know the field that they were made for.
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    e.changed_pivot(r#""rows":["Years (Day)"]"#)?
+    let lines = e.whole()?
+    assert lines[1] == "2024|10" && lines[2] == "2025|5" && lines[3] == "Grand Total|15"
+}
+
+test "dates are grouped between two days" {
+    let e = with_pivot(r#""rows":["Day"],"columns":[],"values":["Units"],"fields":{"Day":{"group":{"by":"years","start":"2024-01-01","end":"2025-01-01"}}}"#)?
+    let lines = e.whole()?
+    assert lines[1] == "2024|10" && lines[2] == ">1/1/2025|5" && lines[3] == "Grand Total|15"
+}
+
+test "a calculated field works with the sums" {
+    let e = simple()?
+    e.changed_pivot(r#""columns":[],"calculated":{"Each":"=Sales/Units"},"values":["Sales","Each"]"#)?
+    assert e.whole()? == ["Row Labels|Sum of Sales|Sum of Each", "North|180|20", "South|240|40", "Grand Total|420|28"]
+    assert e.part(PIVOT_CACHE)?.contains(r#"formula="Sales/Units""#)
+    // It is still there after a refresh.
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.whole()?[3] == "Grand Total|420|28"
+}
+
+test "formulas can read a value of a pivot table" {
+    let e = with_pivot(r#""rows":["Region","Product"],"columns":["Day"],"filters":["Units"],"values":["Sales"],"fields":{"Day":{"group":{"by":["years"]}}}"#)?
+    let cases = [
+        (r#"GETPIVOTDATA(\"Sales\",Pivot!$A$3)"#, "420")
+        (r#"GETPIVOTDATA(\"Sum of Sales\",Pivot!A5,\"Region\",\"North\")"#, "180")
+        (r#"GETPIVOTDATA(\"sales\",Pivot!A5,\"product\",\"desk\",\"region\",\"North\")"#, "150")
+        (r#"GETPIVOTDATA(\"Sales\",Pivot!A5,\"Region\",\"North\",\"Product\",\"Desk\",\"Day\",2025)"#, "50")
+        (r#"GETPIVOTDATA(\"Sales\",Pivot!A5,\"Region\",\"South\",\"Day\",\"2025\")"#, "0")
+        // Not shown there: a product on its own, an unknown item, a field without a place.
+        (r#"GETPIVOTDATA(\"Sales\",Pivot!A5,\"Product\",\"Desk\")"#, "#REF!")
+        (r#"GETPIVOTDATA(\"Sales\",Pivot!A5,\"Region\",\"West\")"#, "#REF!")
+        (r#"GETPIVOTDATA(\"Costs\",Pivot!A5)"#, "#REF!")
+        (r#"GETPIVOTDATA(\"Sales\",Pivot!A5,\"Units\",3)"#, "#REF!")
+        (r#"GETPIVOTDATA(\"Sales\",Notes!Z1)"#, "#REF!")
+    ]
+    let formulas: Vec<str> = []
+    let expected: Vec<str> = []
+    for (formula, value) in cases {
+        formulas.push("[\"=$formula\"]")
+        expected.push(value.clone())
+    }
+    e.pivots_with_ops("{\"op\":\"set\",\"range\":\"Notes!A1\",\"values\":[${std.text.join(formulas, ",")}]}")?
+    assert e.grid("Notes", "A1:A10") == expected
+    // They follow a refresh, also when the lines move.
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!A2","values":[["Alaska","Desk",45300,1000,1]]}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.grid("Notes", "A1:A3") == ["1320", "80", "50"]
+}

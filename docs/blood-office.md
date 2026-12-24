@@ -34,7 +34,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_xls` | `sheets/older/xls/` | Done |
 | `sheet_ods` | `sheets/older/ods/` | Done |
 | `sheet_drawings` | `sheets/edit/`: `chart`, `chart_font`, `chart_look`, `chart_plots`, `chart_parts`, `drawings`, `shapes`, `clip`: what they do to the parts of a file | Done |
-| `sheet_edit` (with `session` and `text_file`) | The rest of the folder `edit` and what is named here in `sheets/`. Cells, tables and sheets are done. Drawings, pivot tables, slicers, macros and text files follow | 3 |
+| `sheet_edit` (with `session` and `text_file`) | The rest of the folder `edit` and what is named here in `sheets/`. Cells, tables, sheets, pivot tables and slicers are done. Drawings, macros and text files follow | 3 |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
 | `doc_older` | The folder `doc` in `docs/` | Done |

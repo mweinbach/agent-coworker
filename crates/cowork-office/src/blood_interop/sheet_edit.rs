@@ -65,14 +65,14 @@ const PREFIXES: &[(&str, &str)] = &[
     ("urn:schemas-microsoft-com:office:office", "o:"),
 ];
 
-type Parts = BTreeMap<String, Vec<u8>>;
+pub(super) type Parts = BTreeMap<String, Vec<u8>>;
 
-fn folder() -> PathBuf {
+pub(super) fn folder() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/interop")
 }
 
 /// FNV-1a.
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     let mut out = 0xcbf2_9ce4_8422_2325_u64;
     for byte in bytes {
         out = (out ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -80,7 +80,7 @@ fn hash(bytes: &[u8]) -> String {
     format!("{out:016x}")
 }
 
-fn parts_of(bytes: &[u8]) -> Parts {
+pub(super) fn parts_of(bytes: &[u8]) -> Parts {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     (0..zip.len())
         .map(|i| {
@@ -103,7 +103,7 @@ fn file_of(parts: &Parts) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-fn pack(text: &str) -> Vec<u8> {
+pub(super) fn pack(text: &str) -> Vec<u8> {
     let pieces = text.split("@@ ").skip(1);
     let parts = pieces.map(|piece| {
         let (name, body) = piece.split_once('\n').unwrap();
@@ -126,10 +126,10 @@ fn ids_in(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The ids that a workbook had from the start. All others are made up, and differ.
-struct Known(BTreeSet<String>);
+pub(super) struct Known(BTreeSet<String>);
 
 impl Known {
-    fn of(parts: &Parts) -> Self {
+    pub(super) fn of(parts: &Parts) -> Self {
         let texts = parts.values().map(|b| String::from_utf8_lossy(b));
         Self(
             texts
@@ -286,9 +286,9 @@ fn tidy(bytes: &[u8], known: &Known) -> Vec<String> {
     out
 }
 
-type Tidy = BTreeMap<String, Vec<String>>;
+pub(super) type Tidy = BTreeMap<String, Vec<String>>;
 
-fn tidy_file(bytes: &[u8], known: &Known) -> Tidy {
+pub(super) fn tidy_file(bytes: &[u8], known: &Known) -> Tidy {
     parts_of(bytes)
         .iter()
         .map(|(name, bytes)| (name.clone(), tidy(bytes, known)))
@@ -309,7 +309,7 @@ fn steps(old: &[String], now: &[String]) -> Vec<Json> {
 }
 
 /// What is different in `now`. A part that is gone is null.
-fn changed(before: &Tidy, now: &Tidy) -> Json {
+pub(super) fn changed(before: &Tidy, now: &Tidy) -> Json {
     let mut out = Map::new();
     for name in before.keys().filter(|n| !now.contains_key(*n)) {
         out.insert(name.clone(), Json::Null);
@@ -324,7 +324,7 @@ fn changed(before: &Tidy, now: &Tidy) -> Json {
     Json::Object(out)
 }
 
-fn show_report(report: &EditReport) -> Json {
+pub(super) fn show_report(report: &EditReport) -> Json {
     let values = report.recalculated.iter();
     json!({
         "steps": report.steps,
@@ -582,7 +582,7 @@ fn hashed_results(name: &str, calls: &[Json]) -> Vec<String> {
 }
 
 /// The lines of a report as the other side writes them.
-fn report_lines(report: &Json) -> Vec<String> {
+pub(super) fn report_lines(report: &Json) -> Vec<String> {
     [
         "steps",
         "changed",
@@ -596,7 +596,7 @@ fn report_lines(report: &Json) -> Vec<String> {
 }
 
 /// One line for each entry, which keeps differences readable.
-fn lines(all: &[Json]) -> String {
+pub(super) fn lines(all: &[Json]) -> String {
     let rows: Vec<String> = all.iter().map(Json::to_string).collect();
     format!("[\n{}\n]\n", rows.join(",\n"))
 }

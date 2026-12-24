@@ -1,0 +1,441 @@
+/// The tests that Rust has for pivot tables of other programs, for data that is somewhere else, and for damaged parts.
+namespace sheet_edit
+
+const MAIN_NAMES: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+/// The parts of the saved file.
+fn Editor.file_parts(mut e: Editor) -> Vec<TestPart> fails { Error } {
+    let bytes = e.save()?
+    let a = office_files.Archive.open(move bytes, .Workbook) catch { office_files.Error { message } => fail error(message) }
+    let out: Vec<TestPart> = []
+    for name in a.names() {
+        let own = a.read(name) catch { office_files.Error { message } => fail error(message) }
+        out.push(TestPart { name: name.clone(), text: std.text.from_utf8_slice(own) ?? "" })
+    }
+    out
+}
+
+fn put_part(mut parts: Vec<TestPart>, name: str, text: str) {
+    for part in mut parts {
+        if part.name == name {
+            part.text = text.clone()
+            return
+        }
+    }
+    parts.push(TestPart { name: name.clone(), text: text.clone() })
+}
+
+fn part_text(parts: [TestPart], name: str) -> str {
+    for part in parts { if part.name == name { return part.text.clone() } }
+    ""
+}
+
+/// What is between the end of `start` and the next `end`.
+fn between(text: str, start: str, end: str) -> str {
+    let from = (text.find(start) catch { std.NotFound => return "" }) + start.len()
+    let to = text.find_from(end, from) catch { std.NotFound => return "" }
+    text[from..to].clone()
+}
+
+const EXCEL_CACHE: str = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotCacheDefinition xmlns="@MAIN@" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="xr" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" r:id="@ID@" xr:uid="{00000000-000A-0000-FFFF-FFFF00000000}" refreshedBy="Somebody" refreshedDate="45292.5" createdVersion="8" refreshedVersion="8" minRefreshableVersion="3" recordCount="5"><cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource><cacheFields count="3"><cacheField name="Region" numFmtId="0"><sharedItems count="4"><s v="East"/><s v="West"/><s v="North"/><s v="Gone"/></sharedItems></cacheField><cacheField name="Year" numFmtId="0"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="2023" maxValue="2024" count="2"><n v="2023"/><n v="2024"/></sharedItems></cacheField><cacheField name="Sales" numFmtId="0"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="5.5" maxValue="40"/></cacheField></cacheFields><extLst><ext uri="{725AE2AE-9491-48be-B2B4-4EB974FC3084}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotCacheDefinition pivotCacheId="123"/></ext></extLst></pivotCacheDefinition>"##
+
+const EXCEL_RECORDS: str = r#"<pivotCacheRecords xmlns="@MAIN@" count="5"><r><x v="0"/><x v="0"/><n v="10"/></r><r><x v="1"/><x v="1"/><n v="20"/></r><r><x v="0"/><x v="1"/><n v="30"/></r><r><x v="2"/><x v="1"/><n v="40"/></r><r><x v="1"/><x v="1"/><n v="5.5"/></r></pivotCacheRecords>"#
+
+const EXCEL_TABLE: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pivotTableDefinition xmlns="@MAIN@" name="PivotTable1" cacheId="1" applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" dataCaption="Values" updatedVersion="8" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="8" indent="0" outline="1" outlineData="1" multipleFieldFilters="0" chartFormat="1"><location ref="A3:B6" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="1"/><pivotFields count="3"><pivotField axis="axisRow" showAll="0"><items count="5"><item x="0"/><item h="1" x="2"/><item x="1"/><item m="1" x="3"/><item t="default"/></items></pivotField><pivotField axis="axisPage" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="1"><field x="0"/></rowFields><rowItems count="3"><i><x/></i><i><x v="2"/></i><i t="grand"><x/></i></rowItems><colItems count="1"><i/></colItems><pageFields count="1"><pageField fld="1" item="1" hier="-1"/></pageFields><dataFields count="1"><dataField name="Sum of Sales" fld="2" baseField="0" baseItem="0"/></dataFields><pivotTableStyleInfo name="PivotStyleMedium9" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/><extLst><ext uri="{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotTableDefinition hideValuesRow="1"/></ext></extLst></pivotTableDefinition>"#
+
+/// What Excel writes for sales by region with a filter for the year, where one region is hidden and one is no longer in the data.
+fn excel_parts() -> Vec<TestPart> fails { Error } {
+    let e = simple()?
+    let _ = e.run_text(r#"{"op":"set","range":"Data!A1","values":[["Region","Year","Sales"],["East",2023,10],["West",2024,20],["East",2024,30],["North",2024,40],["West",2024,5.5]]},{"op":"clear","range":"Data!D1:E6"}"#)?
+    let parts = e.file_parts()?
+    let id = between(part_text(parts, PIVOT_CACHE), "r:id=\"", "\"")
+    put_part(mut parts, PIVOT_CACHE, EXCEL_CACHE.replace("@MAIN@", MAIN_NAMES).replace("@ID@", id))
+    put_part(mut parts, PIVOT_RECORDS, EXCEL_RECORDS.replace("@MAIN@", MAIN_NAMES))
+    put_part(mut parts, PIVOT_PART, EXCEL_TABLE.replace("@MAIN@", MAIN_NAMES))
+    // The cells of the table it replaces.
+    let own = open_book(packed(parts)?)?
+    let _ = own.run_text(r#"{"op":"clear","range":"Pivot!A7:D7"}"#)?
+    own.file_parts()?
+}
+
+fn from_excel() -> Editor fails { Error } { open_book(packed(excel_parts()?)?)? }
+
+/// The same with another text in one of its parts.
+fn excel_with(part: str, old: str, new: str) -> Editor fails { Error } {
+    let e = from_excel()?
+    e.reopened([Swap { part: part.clone(), old: old.clone(), new: new.clone() }])?
+}
+
+test "a file from Excel is understood and refreshed" {
+    let e = from_excel()?
+    let own = e.first_pivot()?
+    assert own.why_fixed(e.book.pivot_caches[0]) is .None
+    assert "${own.frame().whole()}" == "A1:B6"
+    assert own.pages[0].item == .Some(1)
+    let hidden: Vec<bool> = []
+    for item in own.fields[0].items { hidden.push(item.hidden) }
+    assert hidden == [false, true, false, false]
+
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.grid("Pivot", "A1:B6") == ["Year|2024", "", "Row Labels|Sum of Sales", "East|30", "West|25.5", "Grand Total|55.5"]
+    // What is not understood stays in the file.
+    let cache = e.part(PIVOT_CACHE)?
+    assert cache.contains("pivotCacheId=\"123\"") && cache.contains("xr:uid")
+    let table = e.part(PIVOT_PART)?
+    assert table.contains("chartFormat=\"1\"") && table.contains("PivotStyleMedium9")
+}
+
+/// Takes the copy of the data out of a file.
+fn without_records(mut parts: Vec<TestPart>) {
+    let left: Vec<TestPart> = []
+    for part in parts {
+        if part.name == PIVOT_RECORDS { continue }
+        let own = part.text.clone()
+        if part.name == "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels" {
+            let start = own.find("<Relationship ") ?? 0
+            while start < own.len() && !own[start..own.find_from(">", start) ?? own.len()].contains("pivotCacheRecords") {
+                start = own.find_from("<Relationship ", start + 1) ?? own.len()
+            }
+            if start < own.len() { own = "${own[..start]}${own[(own.find_from(">", start) ?? start) + 1..own.len()]}" }
+        }
+        if part.name == "[Content_Types].xml" {
+            let at = own.find("/xl/pivotCache/pivotCacheRecords1.xml") ?? 0
+            let start = std.text.rfind(own[..at], "<") ?? 0
+            own = "${own[..start]}${own[(own.find_from(">", at) ?? at) + 1..own.len()]}"
+        }
+        if part.name == PIVOT_CACHE { own = own.replace(" r:id=\"${between(own, "r:id=\"", "\"")}\"", "") }
+        left.push(TestPart { name: part.name.clone(), text: own })
+    }
+    parts = left
+}
+
+test "a file without its own copy of the data reads the source" {
+    let parts = excel_parts()?
+    without_records(mut parts)
+    let whole = open_book(packed(parts)?)?
+    let e = whole.reopened([Swap { part: PIVOT_CACHE, old: "<pivotCacheDefinition ", new: "<pivotCacheDefinition saveData=\"0\" " }])?
+    e.changed_pivot(r#""values":[{"field":"Sales","function":"count"}]"#)?
+    assert e.grid("Pivot", "A4:B6") == ["East|1", "West|2", "Grand Total|3"]
+}
+
+const EXCEL_SOURCE: str = r#"<cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource>"#
+
+test "what can't be calculated keeps its values and says why" {
+    let first = from_excel()?
+    let before = first.grid("Pivot", "A1:D8")
+    let cases = [
+        ("connection outside", EXCEL_SOURCE, r#"<cacheSource type="external" connectionId="1"/>"#)
+        ("another workbook", "<worksheetSource ", "<worksheetSource r:id=\"rId9\" ")
+        ("OLAP", "</cacheFields>", r#"</cacheFields><cacheHierarchies count="1"><cacheHierarchy uniqueName="[Region]"/></cacheHierarchies>"#)
+        ("calculated item", "</cacheFields>", r#"</cacheFields><calculatedItems count="1"><calculatedItem formula="East+West"/></calculatedItems>"#)
+    ]
+    for (reason, old, new) in cases {
+        let e = excel_with(PIVOT_CACHE, old, new)?
+        // The copy of data that is somewhere else is enough for changes.
+        let is_fixed = e.first_pivot()?.why_fixed(e.book.pivot_caches[0]).is_some()
+        assert is_fixed == (reason == "OLAP" || reason == "calculated item")
+        assert std.text.join(e.book.notes, "\n").contains(reason) == is_fixed
+        let message = e.failure(r#"{"op":"refresh_pivot","name":"PivotTable1"}"#)
+        assert message.contains(reason)
+        // Refreshing everything goes on with the others.
+        let _ = e.run_text(r#"{"op":"refresh_pivot"}"#)?
+        assert e.grid("Pivot", "A1:D8") == before
+    }
+}
+
+const FROM_DATABASE: str = r#"<cacheSource type="external" connectionId="4"/>"#
+
+/// The sales as rows of a database.
+fn database_parts() -> Vec<TestPart> fails { Error } {
+    let parts = excel_parts()?
+    put_part(mut parts, PIVOT_CACHE, part_text(parts, PIVOT_CACHE).replace(EXCEL_SOURCE, FROM_DATABASE))
+    put_part(mut parts, "xl/connections.xml", "<connections xmlns=\"$MAIN_NAMES\"><connection id=\"4\" name=\"Orders\" type=\"1\"><dbPr connection=\"DSN=x;PWD=hidden\" command=\"SELECT *\"/></connection></connections>")
+    let types = part_text(parts, "[Content_Types].xml")
+    put_part(mut parts, "[Content_Types].xml", types.replace("</Types>", "<Override PartName=\"/xl/connections.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml\"/></Types>"))
+    let links = part_text(parts, "xl/_rels/workbook.xml.rels")
+    put_part(mut parts, "xl/_rels/workbook.xml.rels", links.replace("</Relationships>", "<Relationship Id=\"rId90\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/connections\" Target=\"connections.xml\"/></Relationships>"))
+    parts
+}
+
+fn from_database() -> Editor fails { Error } { open_book(packed(database_parts()?)?)? }
+
+/// The sales as cells of another workbook.
+fn other_book_parts() -> Vec<TestPart> fails { Error } {
+    let parts = excel_parts()?
+    put_part(mut parts, PIVOT_CACHE, part_text(parts, PIVOT_CACHE).replace(EXCEL_SOURCE, r#"<cacheSource type="worksheet"><worksheetSource ref="A1:C4" sheet="Data" r:id="rId9"/></cacheSource>"#))
+    let name = "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels"
+    put_part(mut parts, name, part_text(parts, name).replace("</Relationships>", r#"<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:\Reports\My%20sales.xlsx" TargetMode="External"/></Relationships>"#))
+    parts
+}
+
+fn from_workbook() -> Editor fails { Error } { open_book(packed(other_book_parts()?)?)? }
+
+const CSV: str = "Sales,Region,Year,Note\n7,South,2024,a\n8,East,2024,b\n9,East,2023,c\n"
+
+fn refresh_with(file: str, bytes: [u8], more: str) -> str {
+    "{\"op\":\"refresh_pivot\",\"name\":\"PivotTable1\",\"from_file\":\"$file\",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"$more}"
+}
+
+fn Editor.source_words(e: Editor) -> str { sheet_pivots.data_words(e.book.pivot_caches[0].source) }
+
+test "the copy in the file is enough to change the layout" {
+    let e = from_database()?
+    let own = e.first_pivot()?
+    assert own.why_fixed(e.book.pivot_caches[0]) is .None
+    assert sheet_pivots.describe(own, e.book.pivot_caches[0]).contains("has a copy of it")
+    // Another layout, a filter, and an order by the values.
+    e.changed_pivot(r#""rows":["Region"],"columns":["Year"],"filters":[],"overwrite":true,"fields":{"Region":{"show":[],"sort":"descending","sort_by":"Sum of Sales"},"Year":{"filter":{"by":"label","is":">","value":2023}}}"#)?
+    assert e.grid("Pivot", "A5:C8") == ["North|40|40", "East|30|30", "West|25.5|25.5", "Grand Total|95.5|95.5"]
+    // Where Excel reads the data is still there, and nothing of it is told.
+    assert e.part(PIVOT_CACHE)?.contains(FROM_DATABASE)
+    assert e.part("xl/connections.xml")?.contains("PWD=hidden")
+    let message = e.failure(r#"{"op":"refresh_pivot","name":"PivotTable1"}"#)
+    assert message.contains("\"Orders\"") && message.contains("from_file") && !message.contains("PWD")
+}
+
+test "a slicer filters data that is somewhere else" {
+    let e = from_database()?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Region","at":"F1"}"#)?
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","select":["North"]}"#)?
+    assert e.grid("Pivot", "A4:B5") == ["North|40", "Grand Total|40"]
+}
+
+test "a chosen file brings new rows" {
+    let e = from_database()?
+    e.pivots_with_ops(refresh_with("may.csv", std.bytes.of_str(CSV), ""))?
+    // The filter for 2024 stays, and a new region is not in the choice of regions yet, as in Excel.
+    assert e.grid("Pivot", "A1:B5") == ["Year|2024", "", "Row Labels|Sum of Sales", "East|8", "Grand Total|8"]
+    assert e.part(PIVOT_CACHE)?.contains("connectionId=\"4\"")
+    // The new column can be used, and the file keeps its own copy of the rows.
+    e.changed_pivot(r#""rows":["Note"],"filters":[]"#)?
+    assert e.grid("Pivot", "A4:B7") == ["a|7", "b|8", "c|9", "Grand Total|24"]
+}
+
+test "only the right file is taken" {
+    let e = from_database()?
+    let cases = [
+        (refresh_with("may.csv", std.bytes.of_str("Region,Year\nEast,2024\n"), ""), "no column \"Sales\"")
+        (refresh_with("may.csv", [], ""), "is empty")
+        (refresh_with("may.xlsx", std.bytes.of_str("PK\u{3}\u{4} nothing"), ""), "may.xlsx cannot be used")
+        ("{\"op\":\"refresh_pivot\",\"from_file\":\"/etc/hosts\"}", "was not read")
+        ("{\"op\":\"refresh_pivot\",\"from_file\":\"a.csv\",\"data\":\"%%\"}", "base64")
+    ]
+    for (text, reason) in cases {
+        let message = e.failure(text)
+        assert message.contains(reason)
+    }
+    let own = from_excel()?
+    let message = own.failure(refresh_with("may.csv", std.bytes.of_str(CSV), ""))
+    assert message.contains("is in this workbook")
+}
+
+/// Another workbook with sales on one of two sheets.
+fn other_workbook(sheet: str) -> Vec<u8> fails { Error } {
+    let e = new_book(["Notes", sheet.clone()])?
+    let _ = e.run_text("{\"op\":\"set\",\"range\":\"Notes!A1\",\"value\":\"Read me\"},{\"op\":\"set\",\"sheet\":\"$sheet\",\"range\":\"A1\",\"values\":[[\"Region\",\"Year\",\"Sales\"],[\"East\",2024,1],[\"West\",2024,2],[\"North\",2024,3],[\"East\",2024,100]]}")?
+    e.save()?
+}
+
+test "another workbook is read where the pivot table says" {
+    let e = from_workbook()?
+    assert e.source_words() == "Data!A1:C4 in My sales.xlsx"
+    let source = e.book.pivot_caches[0].source.clone()
+    assert source.is_outside()
+    let start = e.version()
+    e.pivots_with_ops(refresh_with("My sales.xlsx", other_workbook("Data")?, ""))?
+    // The cells are the ones that the file names, without the last row.
+    assert e.grid("Pivot", "A4:B7") == ["East|1", "West|2", "Grand Total|3", ""]
+    assert e.book.pivot_caches[0].source == source
+    assert e.restore(start)
+
+    // When that sheet is not there, somebody has to say which one it is.
+    let file = other_workbook("May")?
+    let message = e.failure(refresh_with("May.xlsx", file, ""))
+    assert message.contains("Notes, May") && needs_place(message)
+    for place in ["May", "May!A1:C5"] {
+        e.pivots_with_ops(refresh_with("May.xlsx", file, ",\"source\":\"$place\""))?
+        assert e.grid("Pivot", "A4:B4") == ["East|101"]
+        assert e.restore(start)
+    }
+    let message = e.failure(refresh_with("May.xlsx", file, ",\"source\":\"June!A1:C5\""))
+    assert message.contains("nothing at \"June!A1:C5\"")
+    // Renaming a sheet here has nothing to do with the sheet there.
+    e.pivots_with_ops(r#"{"op":"rename_sheet","sheet":"Data","name":"Mine"}"#)?
+    assert e.source_words() == "Data!A1:C4 in My sales.xlsx"
+}
+
+fn days_from(first: u64) -> Editor fails { Error } {
+    let e = new_book(["Data"])?
+    let _ = e.run_text("{\"op\":\"set\",\"range\":\"A1\",\"values\":[[\"Region\",\"Year\",\"Sales\"],[\"East\",$first,5],[\"West\",${first + 1},6]]},{\"op\":\"format\",\"range\":\"B2:B3\",\"number_format\":\"yyyy-mm-dd\"}")?
+    e
+}
+
+test "days of a workbook that counts from 1904 stay the same days" {
+    let since_1900 = days_from(40000)?
+    let old = since_1900.reopened([Swap { part: "xl/workbook.xml", old: "<workbookPr/>", new: "<workbookPr date1904=\"1\"/>" }])?
+    let e = from_database()?
+    e.changed_pivot(r#""rows":["Year"],"filters":[],"fields":{"Year":{"show":[]}}"#)?
+    let start = e.version()
+    e.pivots_with_ops(refresh_with("old.xlsx", old.save()?, ""))?
+    assert e.grid("Pivot", "A4:B4") == ["2013-07-07|5"]
+    assert e.restore(start)
+    let new = days_from(41462)?
+    e.pivots_with_ops(refresh_with("new.xlsx", new.save()?, ""))?
+    assert e.grid("Pivot", "A4:B4") == ["2013-07-07|5"]
+}
+
+test "a file without a copy says so until it is refreshed" {
+    let parts = database_parts()?
+    without_records(mut parts)
+    let e = open_book(packed(parts)?)?
+    assert std.text.join(e.book.notes, "\n").contains("no copy of its data")
+    let message = e.failure(r#"{"op":"change_pivot","name":"PivotTable1","rows":["Year"]}"#)
+    assert message.contains("no copy of it")
+    e.pivots_with_ops(refresh_with("may.csv", std.bytes.of_str(CSV), ""))?
+    assert e.first_pivot()?.why_fixed(e.book.pivot_caches[0]) is .None
+    e.changed_pivot(r#""rows":["Year"],"filters":[],"fields":{"Year":{"show":[]}}"#)?
+    assert e.grid("Pivot", "A4:B6") == ["2023|9", "2024|15", "Grand Total|24"]
+}
+
+/// A pivot table of two ranges with a page for each, as Excel's old assistant makes it.
+fn ranges_parts() -> Vec<TestPart> fails { Error } {
+    let e = new_book(["North", "South", "Pivot"])?
+    let _ = e.run_text(r#"{"op":"set","range":"North!A1","values":[["","Jan","Feb"],["Tea",1,2],["Rice",3,4]]},{"op":"set","range":"South!B2","values":[["","Jan","Mar"],["Tea",10,20]]},{"op":"set","range":"Pivot!J1","values":[["Row","Column","Value","Page1"],["Tea","Jan",1,"N"],["Tea","Feb",2,"N"],["Rice","Jan",3,"N"],["Rice","Feb",4,"N"],["Tea","Jan",10,"S"],["Tea","Mar",20,"S"]]},{"op":"create_pivot","source":"Pivot!J1:M7","at":"Pivot!A1","name":"PivotTable1","rows":["Row"],"columns":["Column"],"values":["Value"],"filters":["Page1"]}"#)?
+    let parts = e.file_parts()?
+    let cache = part_text(parts, PIVOT_CACHE)
+    let own = between(cache, "<cacheSource", "</cacheSource>")
+    put_part(mut parts, PIVOT_CACHE, cache.replace("<cacheSource$own</cacheSource>", r#"<cacheSource type="consolidation"><consolidation autoPage="0"><pages count="1"><page count="2"><pageItem name="N"/><pageItem name="S"/></page></pages><rangeSets count="2"><rangeSet i1="0" ref="A1:C3" sheet="North"/><rangeSet i1="1" ref="B2:D3" sheet="South"/></rangeSets></consolidation></cacheSource>"#))
+    parts
+}
+
+test "several ranges are put together" {
+    let e = open_book(packed(ranges_parts()?)?)?
+    assert e.source_words() == "North!A1:C3, South!B2:D3"
+    e.pivots_with_ops(r#"{"op":"set","range":"South!C3","value":100}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    let expected = ["Rice|3|4||7", "Tea|101|2|20|123", "Grand Total|104|6|20|130"]
+    assert e.grid("Pivot", "A5:E7") == expected
+    // The ranges follow their cells and the names of their sheets.
+    e.pivots_with_ops(r#"{"op":"insert_rows","sheet":"North","at":1,"count":2}"#)?
+    e.pivots_with_ops(r#"{"op":"rename_sheet","sheet":"South","name":"Deep south"}"#)?
+    assert e.source_words() == "North!A3:C5, 'Deep south'!B2:D3"
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.grid("Pivot", "A5:E7") == expected
+    e.changed_pivot(r#""fields":{"Page1":{"show":["S"]}}"#)?
+    assert e.grid("Pivot", "A5:D5") == ["Tea|100|20|120"]
+}
+
+const DAMAGED_VALUES: [str; 10] = ["-1", "4294967295", "99999999999999999999", "0", "NaN", "1e308", "A1:XFD1048576", "", "x", "2"]
+
+fn places_of(text: str, piece: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    loop {
+        at = text.find_from(piece, at) catch { std.NotFound => break }
+        out.push(at)
+        at += piece.len()
+    }
+    out
+}
+
+/// Changes a few values and elements of a part, or cuts it off.
+fn damage_text(text: str, mut r: Random) -> str {
+    let own = text.clone()
+    for _ in 0..1 + r.below(3) {
+        let kind = r.below(5)
+        if kind < 3 {
+            // Another value for an attribute.
+            let quotes = places_of(own, "=\"")
+            if quotes.is_empty() { continue }
+            let at = quotes[r.below(quotes.len())] + 2
+            let end = own.find_from("\"", at) catch { std.NotFound => continue }
+            own = "${own[..at]}${r.pick(DAMAGED_VALUES)}${own[end..own.len()]}"
+        } else if kind == 3 {
+            // An element that is there twice or not at all.
+            let starts = places_of(own, "<")
+            let at = starts[r.below(starts.len())]
+            let end = (own.find_from("/>", at) catch { std.NotFound => continue }) + 2
+            let element = own[at..end].clone()
+            if element[1..element.len()].contains("<") { continue }
+            let again = if r.one_in(2) { "$element$element$element" } else { "" }
+            own = "${own[..at]}$again${own[end..own.len()]}"
+        } else if r.one_in(8) { own = own[..own.floor_char_boundary(r.below(own.len()))].clone() }
+        if own.len() < 200 { break }
+    }
+    own
+}
+
+/// Opens a file with damage in one part, or gives nothing when it can't be read.
+fn open_damaged(parts: [TestPart], part: str, mut r: Random) -> Option<Editor> {
+    let own = parts.to_vec()
+    put_part(mut own, part, damage_text(part_text(parts, part), mut r))
+    let bytes = packed(own) catch { Error { .. } => return .None }
+    .Some(open_book(move bytes) catch { Error { .. } => return .None })
+}
+
+/// Applies each operation to a damaged file and looks whether undo, a new reading and the parts are right. Gives what is wrong.
+fn Editor.survives(mut e: Editor, ops: [str], mut fine: u64) -> str fails { Error } {
+    let first = e.version()
+    let start = e.lines()
+    for text in ops {
+        let why = e.failure(text)
+        let stale = e.stale() catch { Error { message } => message }
+        if !stale.is_empty() { return "$text -> $why: $stale" }
+        if why.is_empty() {
+            // A refresh writes everything again, so the damage is gone.
+            if text.contains("from_file") || text.contains("change_pivot") && e.failure(r#"{"op":"refresh_pivot","name":"PivotTable1","overwrite":true}"#).is_empty() {
+                let odd = e.odd_pivot()?
+                if !odd.is_empty() { return "$text: $odd" }
+                fine += 1
+            }
+        }
+        if !e.restore(first) { return "$text can't be undone" }
+        let left = office_fixtures.difference(e.lines(), start)
+        if !left.is_empty() { return "$text is not undone: $left" }
+    }
+    ""
+}
+
+fn damaged_pivots(seed: u64, rounds: u64) -> Vec<str> fails { Error } {
+    let e = from_excel()?
+    e.changed_pivot(r#""rows":["Region","Year"],"filters":[],"fields":{"Year":{"group":{"by":1}}}"#)?
+    let parts = e.file_parts()?
+    let r = Random { state: seed }
+    let fine: u64 = 0
+    for step in 0..rounds {
+        let part = [PIVOT_CACHE, PIVOT_RECORDS, PIVOT_PART][step % 3]
+        let .Some(own) = open_damaged(parts, part, mut r) else { continue }
+        let wrong = own.survives([
+            r#"{"op":"refresh_pivot"}"#
+            r#"{"op":"change_pivot","name":"PivotTable1","rows":["Year"],"columns":["Region"],"overwrite":true}"#
+            r#"{"op":"delete_pivot","name":"PivotTable1"}"#
+        ], mut fine)?
+        if !wrong.is_empty() { return ["seed $seed step $step, $part: $wrong"] }
+    }
+    if fine * 6 < rounds { return ["only $fine of $rounds were good enough to change"] }
+    []
+}
+
+test "damaged pivot parts never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_pivots(11, 300)?) } }
+
+test "damaged pivot parts never stop the program 2" { provide { std.sys.Host } { assert is_same(damaged_pivots(12, 300)?) } }
+
+fn damaged_sources(seed: u64, rounds: u64) -> Vec<str> fails { Error } {
+    let files = [ranges_parts()?, database_parts()?, other_book_parts()?]
+    let r = Random { state: seed }
+    let fine: u64 = 0
+    for step in 0..rounds {
+        let part = if step % 6 == 4 { "xl/connections.xml" } else { PIVOT_CACHE }
+        let .Some(own) = open_damaged(files[step % 3], part, mut r) else { continue }
+        let wrong = own.survives([r#"{"op":"refresh_pivot","overwrite":true}"#, refresh_with("may.csv", std.bytes.of_str(CSV), ",\"overwrite\":true")], mut fine)?
+        if !wrong.is_empty() { return ["seed $seed step $step, $part: $wrong"] }
+    }
+    if fine * 6 < rounds { return ["only $fine of $rounds could be used"] }
+    []
+}
+
+test "damaged sources never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_sources(23, 225)?) } }
+
+test "damaged sources never stop the program 2" { provide { std.sys.Host } { assert is_same(damaged_sources(24, 225)?) } }

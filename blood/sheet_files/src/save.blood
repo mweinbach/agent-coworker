@@ -38,7 +38,7 @@ pub fn XlsxFile.add_string(mut f: XlsxFile, text: str) -> u64 fails { Error } {
     let id = f.string_index.add(text).to_u64()
     if id < f.string_numbers.len() && f.string_numbers[id] != 0 {
         let known = f.string_numbers[id].to_u64() - 1
-        if f.strings.get(known) is .Some(old) && old == text { return known }
+        if f.has_string(known, text) { return known }
     }
     if f.string_count >= MAX_STRINGS { fail error(TOO_MANY_TEXTS) }
     let number = f.string_count
@@ -54,7 +54,13 @@ fn XlsxFile.index_string(mut f: XlsxFile, number: u64, text: str) {
     f.string_numbers.reserve(id + 1 - std.num.min(id, f.string_numbers.len()))
     while f.string_numbers.len() <= id { f.string_numbers.push(0) }
     let old = f.string_numbers[id].to_u64()
-    if old == 0 || old > f.string_count { f.string_numbers[id] = (number + 1).to_u32() }
+    // After an undo, the number can be that of another text.
+    if old == 0 || !f.has_string(old - 1, text) { f.string_numbers[id] = (number + 1).to_u32() }
+}
+
+/// Whether the text with a number has only this content.
+fn XlsxFile.has_string(f: XlsxFile, number: u64, text: str) -> bool {
+    if f.strings.get(number) is .Some(own) { own == text && f.strings.runs(number).is_none() } else { false }
 }
 
 /// The package's list of texts with the new ones.

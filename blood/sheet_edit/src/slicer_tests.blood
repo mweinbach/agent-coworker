@@ -1,0 +1,373 @@
+/// The tests that Rust has for slicers and timelines: adding, choosing, connecting, and what happens to them when the tables
+/// they filter change.
+namespace sheet_edit
+
+/// Deletes a slicer with its box as a call of its own, as `delete_drawing` does.
+fn Editor.removes_slicer(mut e: Editor, sheet: u64, name: str) fails { Error } {
+    e.start()
+    let before = e.look_before()
+    let report = EditReport {}
+    e.delete_slicer(sheet, name)?
+    e.settle(before, mut report) { text, font => typical_width(text, font) }?
+    e.finish()
+    e.check()?
+    let wrong = "${e.odd_pivot()?}${e.odd_name()?}${e.broken_link()?}"
+    assert wrong == ""
+}
+
+fn Editor.all_slicers(e: Editor) -> Vec<sheet_model.Slicer> {
+    let out: Vec<sheet_model.Slicer> = []
+    for sheet in e.book.sheets { for drawing in sheet.drawings { if drawing.kind is .Slicer(own) { out.push(own.view().to_owned()) } } }
+    out
+}
+
+/// The buttons of a slicer: + for a chosen one, - for others, and a dot for one without data.
+fn buttons(slicer: sheet_model.Slicer) -> str {
+    let .Buttons(own) = slicer.face else { return "a timeline" }
+    let out: Vec<str> = []
+    for item in own.items { out.push("${if item.chosen { "+" } else { "-" }}${item.text}${if item.empty { "." } else { "" }}") }
+    std.text.join(out, " ")
+}
+
+fn Editor.shown_buttons(e: Editor) -> str {
+    let all = e.all_slicers()
+    if all.is_empty() { "none" } else { buttons(all[0]) }
+}
+
+fn with_slicer(field: str) -> Editor fails { Error } {
+    let e = simple()?
+    e.pivots_with_ops("{\"op\":\"add_slicer\",\"pivot\":\"PivotTable1\",\"field\":\"$field\"}")?
+    e
+}
+
+/// Nothing in the file still speaks of a slicer.
+fn Editor.no_slicers(mut e: Editor) -> str fails { Error } {
+    if !e.all_slicers().is_empty() { return e.shown_buttons() }
+    for name in e.part_list()? {
+        let text = std.text.lower("$name ${e.part(name)?}")
+        if text.contains("slicer") || text.contains("timeline") { return name.clone() }
+    }
+    ""
+}
+
+fn last_of(lines: [str]) -> str { if lines.len == 0 { "" } else { lines[lines.len - 1].clone() } }
+
+fn lines_after(lines: [str], first: u64) -> str {
+    let out: Vec<str> = []
+    for i in first..lines.len { out.push(lines[i].clone()) }
+    std.text.join(out, " / ")
+}
+
+test "a new slicer lists the items and filters the pivot table" {
+    let e = with_slicer("Region")?
+    let all = e.all_slicers()
+    assert all.len() == 1 && all[0].name == "Region" && all[0].caption == "Region" && all[0].obstacle.is_none()
+    assert e.shown_buttons() == "+North +South"
+    assert !all[0].is_filtering()
+    assert e.part("xl/workbook.xml")?.contains(">#N/A</definedName>")
+    let whole = e.whole()?
+    let report = e.run_text(r#"{"op":"slice","slicer":"Region","select":["South"]}"#)?
+    let said = report.steps[0].clone()
+    assert said.starts_with("Changed the slicer \"Region\"")
+    e.check()?
+    assert e.shown_buttons() == "-North +South"
+    assert e.whole()? == ["Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "South|200|40|240", "Grand Total|200|40|240"]
+    let one = e.version()
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","select":["South","North"]}"#)?
+    assert e.whole()? == whole
+    assert e.restore(one)
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","clear":true}"#)?
+    assert e.whole()? == whole
+    assert e.shown_buttons() == "+North +South"
+    let message = e.failure(r#"{"op":"slice","slicer":"Region","select":["East"]}"#)
+    assert message.contains("East") && message.contains("North")
+    assert e.failure(r#"{"op":"slice","slicer":"Region"}"#).contains("select")
+}
+
+test "a filter set in the pivot table shows in its slicer" {
+    let e = with_slicer("Region")?
+    e.changed_pivot(r#""fields":{"Region":{"hide":["North"]}}"#)?
+    assert e.shown_buttons() == "-North +South"
+    // An item that other filters leave without data is still there.
+    e = with_slicer("Region")?
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!B2","values":[["Rug"],["Desk"],["Lamp"],["Lamp"],["Rug"]]}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    e.changed_pivot(r#""fields":{"Product":{"show":["Rug"]}}"#)?
+    assert e.shown_buttons() == "+North +South."
+}
+
+test "a slicer can filter by a field that is not in the table" {
+    let e = with_pivot(r#""rows":["Region"],"values":["Sales"]"#)?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Product","caption":"What","columns":2,"style":"SlicerStyleDark3","at":"Pivot!F2"}"#)?
+    let own = e.all_slicers()[0].clone()
+    assert own.caption == "What" && own.style == .Some("SlicerStyleDark3")
+    assert buttons(own) == "+Desk +Lamp"
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"What","select":["Lamp"]}"#)?
+    assert lines_after(e.whole()?, 1) == "North|30 / South|40 / Grand Total|70"
+    let sliced = e.version()
+    // It stays when the table changes, and lets everything through again once the slicer is gone.
+    e.changed_pivot(r#""values":["Units"]"#)?
+    assert lines_after(e.whole()?, 1) == "North|3 / South|4 / Grand Total|7"
+    assert e.restore(sliced)
+    e.removes_slicer(2, "Product")?
+    assert e.no_slicers()? == ""
+    assert lines_after(e.whole()?, 1) == "North|180 / South|240 / Grand Total|420"
+    assert e.restore(sliced)
+    assert e.shown_buttons() == "-Desk +Lamp"
+    e.check()?
+}
+
+/// Two pivot tables of the same data with one slicer for both.
+fn connected() -> Editor fails { Error } {
+    let e = with_slicer("Region")?
+    e.pivots_with_ops(r#"{"op":"create_pivot","source":"Data!A1:E6","at":"Pivot!H1","name":"Second","rows":["Product"],"values":["Units"]}"#)?
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Region","pivots":["PivotTable1","Second"]}"#)?
+    e
+}
+
+test "one slicer filters several pivot tables" {
+    let e = connected()?
+    let targets = "${e.all_slicers()[0].targets}"
+    assert targets.contains("PivotTable1") && targets.contains("Second")
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","select":["North"]}"#)?
+    assert e.whole()?[2] == "North|150|30|180"
+    assert lines_after(e.grid("Pivot", "H1:I4"), 1) == "Desk|6 / Lamp|3 / Grand Total|9"
+    // A choice in one of the tables reaches the other one as well.
+    e.changed_pivot(r#""fields":{"Region":{"show":["South"]}}"#)?
+    assert lines_after(e.grid("Pivot", "H1:I4"), 1) == "Desk|2 / Lamp|4 / Grand Total|6"
+    assert e.shown_buttons() == "-North +South"
+    let other = e.version()
+    let whole = e.whole()?
+    // The one that is let go shows everything again, as nobody could change its filter.
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Region","pivots":["PivotTable1"]}"#)?
+    assert lines_after(e.grid("Pivot", "H1:I4"), 1) == "Desk|8 / Lamp|7 / Grand Total|15"
+    assert e.whole()? == whole
+    // The other way round, the second one keeps the choice.
+    assert e.restore(other)
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Region","pivots":["Second"]}"#)?
+    assert lines_after(e.grid("Pivot", "H1:I4"), 1) == "Desk|2 / Lamp|4 / Grand Total|6"
+}
+
+test "a slicer takes over pivot tables that were there before its own" {
+    let e = sales()?
+    for i in 0..3 { e.pivots_with_ops("{\"op\":\"create_pivot\",\"source\":\"Data!A1:E${6 - i}\",\"at\":\"Notes!A${1 + i * 9}\",\"rows\":[\"Region\"],\"values\":[\"Sales\"]}")? }
+    // Now all of them read the same cells, each with a copy of its own.
+    e.pivots_with_ops(r#"{"op":"delete_rows","sheet":"Data","at":5,"count":2}"#)?
+    assert e.book.pivot_caches.len() == 3
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable3","field":"Region"}"#)?
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","select":["North"]}"#)?
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Region","pivots":["PivotTable1","PivotTable2"]}"#)?
+    // The one that left keeps the data that it had, since the others share it now.
+    assert e.book.pivot_caches.len() == 1
+    assert e.grid("Notes", "A1:B3") == ["Row Labels|Sum of Sales", "North|130", "Grand Total|130"]
+}
+
+test "slicers follow their pivot table" {
+    let e = connected()?
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","select":["North"]}"#)?
+    e.changed_pivot(r#""new_name":"Sales & more""#)?
+    e.pivots_with_ops(r#"{"op":"move","from":"Pivot!A3:D6","to":"Notes!B3"}"#)?
+    e.pivots_with_ops(r#"{"op":"rename_sheet","sheet":"Notes","name":"New"}"#)?
+    let .Pivots(own) = e.all_slicers()[0].targets.clone() else { fail error("it filters pivot tables") }
+    let names: Vec<str> = []
+    for pivot in own { names.push("${pivot.sheet}!${pivot.name}") }
+    assert names == ["New!Sales & more", "Pivot!Second"]
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region","select":["South"]}"#)?
+    assert e.row("New", "B5:E5") == "South|200|40|240"
+    // It stays as long as it filters one of them.
+    e.pivots_with_ops(r#"{"op":"delete_pivot","name":"Sales & more"}"#)?
+    assert e.shown_buttons() == "-North +South"
+    let left = e.version()
+    e.pivots_with_ops(r#"{"op":"delete_pivot","name":"Second"}"#)?
+    assert e.no_slicers()? == ""
+    assert e.restore(left)
+    e.pivots_with_ops(r#"{"op":"delete_sheet","sheet":"Pivot"}"#)?
+    assert e.no_slicers()? == ""
+}
+
+fn Editor.line(e: Editor) -> sheet_model.Timeline fails { Error } {
+    for own in e.all_slicers() { if own.face is .Timeline(line) { return line } }
+    fail error("no timeline")
+}
+
+test "a timeline chooses days" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true}"#)?
+    let start = e.version()
+    let whole = e.whole()?
+    let own = e.line()?
+    assert own.level == .Months && own.chosen.is_none()
+    // Two whole years.
+    assert own.end - own.first == 731.0
+    assert own.tiles().len() == 24
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Day","from":"2024-02-01","to":"2024-04-30"}"#)?
+    assert last_of(e.whole()?) == "Grand Total|70|70"
+    let line = e.line()?
+    let chosen: Vec<str> = []
+    for tile in line.tiles() { if line.is_chosen(tile) { chosen.push(tile.text.clone()) } }
+    assert chosen == ["FEB", "MAR", "APR"]
+    let one = e.version()
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Day","level":"years"}"#)?
+    assert e.line()?.tiles().len() == 2
+    assert e.restore(one)
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Day","clear":true}"#)?
+    assert e.whole()? == whole
+    assert e.line()?.chosen.is_none()
+    assert e.restore(one)
+    e.removes_slicer(2, "Day")?
+    assert e.no_slicers()? == ""
+    assert e.restore(start)
+    assert e.failure(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Region","timeline":true}"#).contains("no dates")
+}
+
+fn with_sales_table() -> Editor fails { Error } {
+    let e = sales()?
+    e.pivots_with_ops(r#"{"op":"add_table","range":"Data!A1:E6","name":"Sales"},{"op":"clear","range":"Data!B4"},{"op":"set","range":"Data!G1","values":[["=SUBTOTAL(9,Sales[Sales])"]]}"#)?
+    e
+}
+
+fn Editor.hidden_numbers(e: Editor) -> str {
+    let out: Vec<str> = []
+    for row in 0u32..8 {
+        if e.book.sheets[0].rows.get(row) is .Some(own) { if own.hidden { out.push("${row + 1}") } }
+    }
+    std.text.join(out, " ")
+}
+
+test "a slicer on a table hides its rows" {
+    let e = with_sales_table()?
+    e.pivots_with_ops(r#"{"op":"add_slicer","table":"Sales","field":"Product"}"#)?
+    assert e.shown_buttons() == "+Desk +Lamp +(blank)"
+    let start = e.version()
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Product","select":["(blank)"]}"#)?
+    assert e.hidden_numbers() == "2 3 5 6"
+    assert e.restore(start)
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Product","select":["Desk"]}"#)?
+    assert e.hidden_numbers() == "4 5"
+    assert e.shown_buttons() == "+Desk -Lamp -(blank)"
+    assert e.row("Data", "G1") == "350"
+    // A second one shows what the first leaves, and both count.
+    e.pivots_with_ops(r#"{"op":"add_slicer","table":"Sales","field":"Day"}"#)?
+    assert buttons(e.all_slicers()[1]) == "+2024-01-05 +2024-01-20 +2025-04-12 +2024-02-03. +2024-04-11."
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Day","select":["2024-01-20"]}"#)?
+    assert e.hidden_numbers() == "2 4 5 6"
+    assert e.part("xl/tables/table1.xml")?.contains("dateTimeGrouping=\"day\"")
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Product","clear":true}"#)?
+    assert e.hidden_numbers() == "2 4 5 6"
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Day","clear":true}"#)?
+    assert e.hidden_numbers() == ""
+}
+
+test "slicers follow the column of their table" {
+    let e = with_sales_table()?
+    e.pivots_with_ops(r#"{"op":"add_slicer","table":"Sales","field":"Product"}"#)?
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!B1","values":[["Goods"]]}"#)?
+    e.pivots_with_ops(r#"{"op":"insert_columns","sheet":"Data","at":"A","count":1}"#)?
+    assert e.all_slicers()[0].field == "Goods" && e.all_slicers()[0].obstacle.is_none()
+    let start = e.version()
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Product","select":["Lamp"]}"#)?
+    assert e.hidden_numbers() == "2 3 4 6"
+    assert e.restore(start)
+    e.pivots_with_ops(r#"{"op":"delete_columns","sheet":"Data","at":"C","count":1}"#)?
+    assert e.no_slicers()? == ""
+}
+
+test "the look of a box can be changed" {
+    let e = with_slicer("Region")?
+    e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Region","caption":"Where <&>","columns":3,"row_height":24,"show_caption":false}"#)?
+    let own = e.all_slicers()[0].clone()
+    assert own.caption == "Where <&>" && !own.shows_caption
+    let .Buttons(face) = own.face else { fail error("it has buttons") }
+    assert face.columns == 3 && face.row_height == 24.0
+    for (wrong, message) in [
+        (r#""columns":0"#, "\"columns\" is a number from 1 to 20000.")
+        (r#""level":"days""#, "Only a timeline has a \"level\".")
+        (r#""style":"Fancy""#, "There is no slicer style \"Fancy\".")
+        (r#""pivots":["Nothing"]"#, "There is no pivot table \"Nothing\"")
+        (r#""pivots":[]"#, "Name at least one pivot table, or delete the slicer.")
+        (r#""row_height":1e9"#, "\"row_height\" is a number of points from 6 to 400.")
+    ] {
+        let found = e.failure("{\"op\":\"change_slicer\",\"slicer\":\"Region\",$wrong}")
+        assert found.contains(message)
+    }
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true,"sheet":"Pivot"}"#)?
+    for (wrong, message) in [
+        (r#""columns":2"#, "A timeline has no \"columns\" or \"row_height\"."), (r#""level":"weeks""#, "\"level\" is \"years\"")
+    ] {
+        let found = e.failure("{\"op\":\"change_slicer\",\"slicer\":\"Day\",$wrong}")
+        assert found.contains(message)
+    }
+    // The second one stands beside the first one.
+    let drawings = e.book.sheets[2].drawings.clone()
+    assert drawings.len() == 2 && drawings[0].anchor.start.col < drawings[1].anchor.start.col
+}
+
+test "what can't get a slicer says why" {
+    let e = with_slicer("Region")?
+    e.pivots_with_ops(r#"{"op":"add_table","range":"Data!A1:E6","name":"Sales"}"#)?
+    for (wrong, message) in [
+        (r#""pivot":"PivotTable1","field":"Region""#, "The pivot table already has a slicer for \"Region\".")
+        (r#""pivot":"PivotTable1","field":"Nothing""#, "There is no field \"Nothing\" to filter by. The fields are \"Region\", \"Product\", \"Day\", \"Sales\", \"Units\".")
+        (r#""pivot":"PivotTable1","table":"Sales","field":"Day""#, "Say what it filters with \"pivot\" or \"table\".")
+        (r#""field":"Day""#, "Say what it filters with \"pivot\" or \"table\".")
+        (r#""table":"Sales","field":"Day","timeline":true"#, "A timeline filters pivot tables, not tables.")
+        (r#""table":"Other","field":"Day""#, "There is no table \"Other\".")
+        (r#""table":"Sales","field":"Other""#, "The table has no column \"Other\". It has \"Region\", \"Product\", \"Day\", \"Sales\", \"Units\".")
+        (r#""table":"Sales","field":"Day","width":3"#, "\"width\" and \"height\" are points between 20 and 10000.")
+        (r#""table":"Sales","field":"Day","style":"x""#, "There is no slicer style \"x\".")
+    ] {
+        let found = e.failure("{\"op\":\"add_slicer\",$wrong}")
+        assert found.contains(message)
+    }
+    for (choice, message) in [
+        (r#""slicer":"Region","from":1"#, "\"Region\" is a slicer. Give the items to show as \"select\".")
+        (r#""slicer":"Region","select":["North"],"clear":true"#, "Give \"select\" for a slicer, \"from\" and \"to\" for a timeline, or \"clear\": true.")
+        (r#""slicer":"Other","clear":true"#, "There is no slicer \"Other\". There are \"Region\".")
+    ] {
+        let found = e.failure("{\"op\":\"slice\",$choice}")
+        assert found.contains(message)
+    }
+    let none = simple()?
+    assert none.failure(r#"{"op":"slice","slicer":"Region","clear":true}"#).contains("The workbook has no slicers or timelines.")
+}
+
+fn damaged_slicers(seed: u64, rounds: u64) -> Vec<str> fails { Error } {
+    let e = connected()?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Day","timeline":true}"#)?
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Day","from":"2024-02-01","to":"2024-04-30"}"#)?
+    let parts = e.file_parts()?
+    let names: Vec<str> = [PIVOT_PART.clone(), "xl/workbook.xml"]
+    for part in parts {
+        for start in ["xl/slicer", "xl/timeline", "xl/drawings/drawing"] { if part.name.starts_with(start) { names.push(part.name.clone()) } }
+    }
+    if names.len() < 7 { return ["parts are missing: ${std.text.join(names, " ")}"] }
+    let r = Random { state: seed }
+    let opened: u64 = 0
+    let fine: u64 = 0
+    for step in 0..rounds {
+        let part = names[step % names.len()].clone()
+        let .Some(own) = open_damaged(parts, part, mut r) else { continue }
+        // No program lists one sheet twice, and a change to one of them would undo the other's.
+        let twice = false
+        for i in 0..own.book.sheets.len() { for j in 0..i { if own.book.sheets[i].part == own.book.sheets[j].part { twice = true } } }
+        if twice { continue }
+        opened += 1
+        for slicer in own.all_slicers() { if slicer.face is .Timeline(line) { assert line.tiles().len() < 100_000 } }
+        let wrong = own.survives([
+            r#"{"op":"slice","slicer":"Region","select":["South"],"overwrite":true}"#
+            r#"{"op":"slice","slicer":"Day","from":"2024-04-01","to":"2025-04-30","overwrite":true}"#
+            r#"{"op":"change_slicer","slicer":"Region","pivots":["PivotTable1"],"caption":"Mine"}"#
+            r#"{"op":"add_slicer","pivot":"Second","field":"Product"}"#
+            r#"{"op":"delete_pivot","name":"PivotTable1"}"#
+            "@1 Region"
+            r#"{"op":"delete_sheet","sheet":"Pivot"}"#
+        ], mut fine)?
+        if !wrong.is_empty() { return ["seed $seed step $step, $part: $wrong"] }
+    }
+    if opened * 3 < rounds { return ["only $opened of $rounds could be opened"] }
+    []
+}
+
+test "damaged slicer parts never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_slicers(5, 180)?) } }
+
+test "damaged slicer parts never stop the program 2" { provide { std.sys.Host } { assert is_same(damaged_slicers(6, 180)?) } }

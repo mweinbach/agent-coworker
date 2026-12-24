@@ -16,6 +16,7 @@ fn Editor.run_text(mut e: Editor, text: str) -> EditReport fails { Error } {
 
 /// The error that operations give, or an empty text.
 fn Editor.failure(mut e: Editor, text: str) -> str {
+    if text.starts_with("@") { return e.slicer_failure(text) }
     let _ = e.run_text(text) catch { Error { message } => return message }
     ""
 }
@@ -216,4 +217,27 @@ test "a call that fails changes nothing" {
     let _ = e.run_text(r#"{"op":"set","range":"A2","value":7}"#)?
     assert e.shown(0, "A3") == "8"
     e.check()?
+}
+
+test "names and tables that lose their last cells are calculated again" {
+    let table = r#"{"op":"add_table","range":"Data!A1:E6","name":"Sales"},{"op":"set","range":"Data!G1","value":"=SUM(Sales[Sales])"}"#
+    let name = r#"{"op":"define_name","name":"Own","refers_to":"Data!$D$2:$D$6"},{"op":"define_name","name":"Outer","refers_to":"Own"},{"op":"set","range":"Data!G1","value":"=SUM(Outer)"}"#
+    let small = r#"{"op":"define_name","name":"Own","refers_to":"Data!$D$5:$D$6"},{"op":"set","range":"Data!G1","value":"=SUM(Own)"}"#
+    let end = r#"{"op":"add_table","range":"Data!A4:E6","name":"Sales"},{"op":"set","range":"Data!G1","value":"=SUM(Sales[#All])"}"#
+    let cases: Vec<(str, str, str)> = [
+        (table, r#"{"op":"delete_rows","sheet":"Data","at":6,"count":2}"#, "370"),
+        (name, r#"{"op":"delete_rows","sheet":"Data","at":6,"count":2}"#, "370"),
+        (small, r#"{"op":"delete_rows","sheet":"Data","at":5,"count":3}"#, "#REF!"),
+        (end, r#"{"op":"delete_rows","sheet":"Data","at":4,"count":3}"#, "#REF!"),
+    ]
+    for (first, last, wanted) in cases {
+        let e = sales()?
+        let _ = e.run_text(first)?
+        let before = e.version()
+        let _ = e.run_text(last)?
+        assert e.shown(0, "G1") == wanted
+        e.check()?
+        assert e.restore(before)
+        e.check()?
+    }
 }

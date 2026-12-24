@@ -1,0 +1,313 @@
+/// The tests that Rust has for filters of pivot tables, their order, and calculated items, and layouts by chance.
+namespace sheet_edit
+
+/// The labels of the rows between the headings and the grand total, with their values.
+fn Editor.body(mut e: Editor) -> Vec<str> fails { Error } {
+    let all = e.whole()?
+    let out: Vec<str> = []
+    let inside = false
+    for i in 0..all.len() - 1 {
+        if inside { out.push(all[i].clone()) }
+        if all[i].starts_with("Row Labels") { inside = true }
+    }
+    out
+}
+
+/// The lines with a filter for one field, which has to stay when the file is read and written again.
+fn Editor.filtered(mut e: Editor, field: str, filter: str) -> Vec<str> fails { Error } {
+    let start = e.version()
+    e.changed_pivot("\"fields\":{\"$field\":{\"filter\":$filter}}")?
+    let (filters, all) = (e.first_pivot()?.filters.clone(), e.whole()?)
+    let again = open_book(e.save()?)?
+    let _ = again.run_text(r#"{"op":"change_pivot","name":"PivotTable1"}"#)?
+    assert again.first_pivot()?.filters == filters
+    assert again.whole()? == all
+    let out = e.body()?
+    assert e.restore(start)
+    out
+}
+
+/// The nth cell of each line.
+fn cells_at(lines: [str], n: u64) -> str {
+    let out: Vec<str> = []
+    for line in lines { out.push(line.split("|")[n].clone()) }
+    std.text.join(out, " ")
+}
+
+test "dates are filtered by their place in the calendar" {
+    let e = with_pivot(r#""rows":["Day"],"values":["Sales"]"#)?
+    let cases = [
+        (r#"{"by":"date","is":"before","value":"2024-02-03"}"#, "100 200")
+        (r#"{"by":"date","is":"<=","value":"2024-02-03"}"#, "100 200 30")
+        (r#"{"by":"date","is":"after","value":"2/3/2024"}"#, "40 50")
+        (r#"{"by":"date","is":"between","value":"2024-04-11","and":"2024-01-20"}"#, "200 30 40")
+        (r#"{"by":"date","is":"not_between","value":"2024-01-20","and":"2024-04-11"}"#, "100 50")
+        (r#"{"by":"date","is":"january"}"#, "100 200")
+        (r#"{"by":"date","is":"quarter_2"}"#, "40 50")
+    ]
+    for (filter, expected) in cases { assert cells_at(e.filtered("Day", filter)?, 1) == expected }
+}
+
+test "dates are filtered by how far they are from today" {
+    // The day of the tests is 46000, in December 2025.
+    let e = sales()?
+    let _ = e.run_text(r#"{"op":"set","range":"Data!C2","values":[[46000],[45999],[46400],[45600],[46001]]}"#)?
+    e.pivots_with_ops(r#"{"op":"create_pivot","source":"Data!A1:E6","sheet":"Pivot","rows":["Day"],"values":["Sales"]}"#)?
+    let cases = [("today", "100"), ("yesterday", "200"), ("tomorrow", "50"), ("this_year", "200 100 50"), ("last_year", "40"), ("next_year", "")]
+    for (own, expected) in cases { assert cells_at(e.filtered("Day", "{\"by\":\"date\",\"is\":\"$own\"}")?, 1) == expected }
+}
+
+test "a filter by date looks under groups of dates" {
+    let e = with_pivot(r#""rows":["Day"],"values":["Sales"]"#)?
+    e.changed_pivot(r#""fields":{"Day":{"group":{"by":"months"},"filter":{"by":"date","is":"after","value":"2024-01-05"}}}"#)?
+    // January keeps only the day that the filter lets through.
+    assert e.body()? == ["Jan|200", "Feb|30", "Apr|90"]
+}
+
+test "labels and values and ranks are filtered" {
+    let e = with_pivot(r#""rows":["Product"],"values":["Sales","Units"]"#)?
+    let _ = e.run_text(r#"{"op":"set","range":"Data!B4","values":[["Lamp*"],["Chair"]]}"#)?
+    // Desk 350 and 8, Lamp* 30 and 3, Chair 40 and 4.
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    let cases = [
+        (r#"{"by":"label","is":"begins_with","value":"d"}"#, "Desk")
+        (r#"{"by":"label","is":"contains","value":"*"}"#, "Lamp*")
+        (r#"{"by":"label","is":">","value":"Chair"}"#, "Desk Lamp*")
+        (r#"{"by":"value","of":"Sum of Sales","is":">=","value":40}"#, "Chair Desk")
+        (r#"{"by":"value","of":"Units","is":"between","value":3,"and":4}"#, "Chair Lamp*")
+        (r#"{"by":"top","of":"Sum of Sales","count":1}"#, "Desk")
+        (r#"{"by":"bottom","of":"Sum of Sales","count":2}"#, "Chair Lamp*")
+        (r#"{"by":"top","of":"Sum of Sales","percent":90}"#, "Chair Desk")
+        (r#"{"by":"bottom","of":"Sum of Sales","sum":50}"#, "Chair Lamp*")
+        (r#"[{"by":"label","is":"<>","value":"Desk"},{"by":"top","of":"Sum of Sales","count":1}]"#, "Chair")
+    ]
+    for (filter, expected) in cases { assert cells_at(e.filtered("Product", filter)?, 0) == expected }
+}
+
+test "a filter replaces a choice by hand and the other way around" {
+    let e = with_pivot(r#""rows":["Region"],"values":["Sales"]"#)?
+    e.changed_pivot(r#""fields":{"Region":{"hide":["North"]}}"#)?
+    e.changed_pivot(r#""fields":{"Region":{"filter":{"by":"bottom","count":1}}}"#)?
+    assert e.body()? == ["North|180"]
+    let xml = e.part(PIVOT_PART)?
+    assert xml.contains("measureFilter=\"1\"") && xml.contains("<top10 top=\"0\"")
+    e.changed_pivot(r#""fields":{"Region":{"hide":["North"]}}"#)?
+    assert e.body()? == ["South|240"]
+    assert e.first_pivot()?.filters.is_empty()
+    let xml = e.part(PIVOT_PART)?
+    assert !xml.contains("measureFilter") && !xml.contains("<filters")
+    // Both at once are kept, and the file says that it has both.
+    e.changed_pivot(r#""fields":{"Region":{"show":["South"],"filter":{"by":"top","count":2}}}"#)?
+    assert e.body()? == ["South|240"]
+    assert !e.part(PIVOT_PART)?.contains("multipleFieldFilters")
+    e.changed_pivot(r#""fields":{"Region":{"filter":null,"show":[]}}"#)?
+    assert e.body()?.len() == 2
+}
+
+test "filters that make no sense say what to do" {
+    let e = with_pivot(r#""rows":["Day"],"filters":["Region"],"values":["Sales","Units"]"#)?
+    let cases = [
+        ("Region", r#"{"by":"label","value":"N"}"#, "rows or columns")
+        ("Day", r#"{"by":"top","count":3}"#, "Say which value")
+        ("Day", r#"{"by":"top","of":"Sales"}"#, "\"count\"")
+        ("Day", r#"{"by":"date","is":"someday","value":1}"#, "this_week")
+        ("Day", r#"{"by":"date","is":"<","value":"soon"}"#, "is not a date")
+        ("Day", r#"{"by":"value","of":"Units","is":"begins_with","value":1}"#, "not a way to compare")
+        ("Day", r#"[{"by":"date","is":"today"},{"by":"label","value":"x"}]"#, "one filter by label or date")
+    ]
+    for (field, filter, expected) in cases {
+        let message = e.failure("{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",\"fields\":{\"$field\":{\"filter\":$filter}}}")
+        assert message.contains(expected)
+    }
+    let own = with_pivot(r#""rows":["Region"],"values":["Sales"]"#)?
+    let message = own.failure(r#"{"op":"change_pivot","name":"PivotTable1","fields":{"Region":{"filter":{"by":"date","is":"today"}}}}"#)
+    assert message.contains("has no dates")
+}
+
+test "rows can be sorted by the values of one column" {
+    let e = with_pivot(r#""rows":["Region"],"columns":["Product"],"values":["Sales"],"fields":{"Region":{"sort":"ascending","sort_by":"Sum of Sales","sort_in":{"Product":"Lamp"}}}"#)?
+    assert e.body()? == ["North|150|30|180", "South|200|40|240"]
+    // Make the order of the columns differ from the order of the totals.
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!D4","value":90},{"op":"refresh_pivot"}"#)?
+    e.changed_pivot(r#""fields":{"Region":{"sort":"descending","sort_by":"Sales","sort_in":{"Product":"Desk"}}}"#)?
+    assert e.body()? == ["South|200|40|240", "North|150|90|240"]
+    e.changed_pivot(r#""fields":{"Region":{"sort":"descending","sort_by":"Sales","sort_in":{"Product":"Lamp"}}}"#)?
+    assert e.body()? == ["North|150|90|240", "South|200|40|240"]
+    // The file names the column, and it stays the same one when the columns change their order.
+    assert e.part(PIVOT_PART)?.contains(r#"<reference field="1" count="1" selected="0"><x v="1"/></reference>"#)
+    let by_lamp = e.first_pivot()?
+    let start = e.version()
+    e.changed_pivot(r#""fields":{"Product":{"sort":"descending"}}"#)?
+    assert e.body()? == ["North|90|150|240", "South|40|200|240"]
+    assert e.first_pivot()?.fields[0].order_in == by_lamp.fields[0].order_in
+    assert e.restore(start)
+    let message = e.failure(r#"{"op":"change_pivot","name":"PivotTable1","fields":{"Region":{"sort_by":"Sales","sort_in":{"Units":1}}}}"#)
+    assert message.contains("not in the columns")
+    // Without the column the totals decide.
+    e.changed_pivot(r#""columns":[]"#)?
+    assert e.first_pivot()?.fields[0].order_in.is_empty()
+}
+
+test "columns can be sorted by the values of one row below another" {
+    let e = with_pivot(r#""rows":["Product","Region"],"columns":["Units"],"values":["Sales"],"fields":{"Units":{"sort":"descending","sort_by":"Sales","sort_in":{"Product":"Desk","Region":"North"}}}"#)?
+    // Desks in the north sold 50 with 5 units and 100 with 1 unit.
+    assert e.whole()?[1] == "Row Labels|1|5|2|3|4|Grand Total"
+    e.pivots_with_ops(r#"{"op":"change_pivot","name":"PivotTable1"}"#)?
+    assert e.first_pivot()?.fields[4].order_in.len() == 2
+    let message = e.failure(r#"{"op":"change_pivot","name":"PivotTable1","fields":{"Units":{"sort_by":"Sales","sort_in":{"Region":"North"}}}}"#)
+    assert message.contains("\"Product\" as well")
+}
+
+/// The rows below the headings.
+fn Editor.below(mut e: Editor) -> Vec<str> fails { Error } {
+    let all = e.whole()?
+    all[2..all.len()].to_vec()
+}
+
+test "a calculated item counts like one of the data" {
+    let e = simple()?
+    e.changed_pivot(r#""fields":{"Region":{"calculated":{"Gap":"=South-North"}}}"#)?
+    assert e.below()? == ["Gap|50|10|60", "North|150|30|180", "South|200|40|240", "Grand Total|400|80|480"]
+    let cache = e.part(PIVOT_CACHE)?
+    assert cache.contains(r#"<s v="Gap" f="1"/>"#) && cache.contains(r#"<calculatedItem formula="South-North"><pivotArea cacheIndex="1""#)
+    assert e.part(PIVOT_PART)?.contains(r#"<item f="1" x="2"/>"#)
+    // It follows the data, and other items can use it.
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!D2","value":0},{"op":"refresh_pivot"}"#)?
+    e.changed_pivot(r#""fields":{"Region":{"calculated":{"Double gap":"2*Region[Gap]"},"order":["North","South","Gap"]}}"#)?
+    assert e.below()? == ["North|50|30|80", "South|200|40|240", "Gap|150|10|160", "Double gap|300|20|320", "Grand Total|700|100|800"]
+    // Without the first one the other has nothing to work with.
+    e.changed_pivot(r#""fields":{"Region":{"calculated":{"Double gap":null}}}"#)?
+    e.changed_pivot(r#""fields":{"Region":{"calculated":{"Gap":null}}}"#)?
+    assert e.below()? == ["North|50|30|80", "South|200|40|240", "Grand Total|250|70|320"]
+    assert !e.part(PIVOT_CACHE)?.contains("calculatedItem")
+}
+
+test "a calculated item works below and beside other fields" {
+    let e = with_pivot(r#""rows":["Product","Region"],"columns":["Units"],"values":["Sales"],"fields":{"Region":{"calculated":{"Both":"'North'+South"}},"Product":{"calculated":{"All":"SUM(Desk, Lamp)"}},"Units":{"hide":[2,3,4,5]}}"#)?
+    // Only the desk that was sold in the north with one unit is left.
+    assert e.below()? == ["All|200|200", "Both|100|100", "North|100|100", "Desk|200|200", "Both|100|100", "North|100|100", "Grand Total|400|400"]
+    // Filters by value look at calculated items as well.
+    let own = simple()?
+    let start = own.version()
+    own.changed_pivot(r#""fields":{"Region":{"calculated":{"Gap":"South-North"},"filter":{"by":"value","is":">","value":100}}}"#)?
+    assert own.below()? == ["North|150|30|180", "South|200|40|240", "Grand Total|350|70|420"]
+    assert own.restore(start)
+    own.changed_pivot(r#""fields":{"Region":{"calculated":{"Gap":"South-North"},"filter":{"by":"bottom","count":1}}}"#)?
+    assert own.below()? == ["Gap|50|10|60", "Grand Total|50|10|60"]
+}
+
+test "calculated items that can't work say why" {
+    let e = simple()?
+    let cases = [
+        (r#""fields":{"Region":{"calculated":{"Gap":"South-East"}}}"#, "\"East\" is none of them")
+        (r#""fields":{"Region":{"calculated":{"North":"South"}}}"#, "already has an item")
+        (r#""fields":{"Region":{"calculated":{"Gap":" = "}}}"#, "needs a formula")
+        (r#""fields":{"Region":{"calculated":{"Gap":null}}}"#, "no calculated item")
+        (r#""values":[{"field":"Sales","function":"average"}],"fields":{"Region":{"calculated":{"Gap":"South"}}}"#, "Averages")
+        (r#""columns":[],"filters":["Product"],"fields":{"Product":{"calculated":{"Both":"Desk+Lamp"}}}"#, "only be in the rows or columns")
+        (r#""rows":["Day"],"fields":{"Day":{"group":{"by":"months"},"calculated":{"X":"Jan"}}}"#, "is grouped")
+    ]
+    for (more, expected) in cases {
+        let message = e.failure("{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",$more}")
+        assert message.contains(expected)
+    }
+}
+
+/// The merged cells of the sheet with the pivot table, from the top.
+fn Editor.merged(e: Editor) -> str {
+    let index = (e.book.sheet_index("Pivot") ?? return "no sheet").to_u64()
+    let all = e.book.sheets[index].merges.clone()
+    all.sort_by { a, b => std.Ord.cmp((a.top, a.left), (b.top, b.left)) }
+    let out: Vec<str> = []
+    for area in all { out.push("$area") }
+    std.text.join(out, " ")
+}
+
+fn Editor.aligned(e: Editor, row: u32) -> sheet_model.HAlign fails { Error } {
+    let index = (e.book.sheet_index("Pivot") ?? fail error("no sheet")).to_u64()
+    let cell = e.book.sheets[index].cell(row, 0) ?? fail error("no cell")
+    e.book.style(cell.style).align.horizontal
+}
+
+test "labels can be merged and taken apart again" {
+    let e = with_pivot(r#""rows":["Region","Product"],"columns":["Day","Units"],"values":["Sales"],"layout":"tabular","merge_labels":true,"fields":{"Day":{"group":{"by":"years"}},"Units":{"hide":[4]}}"#)?
+    assert e.whole()? == [
+        "Sum of Sales||Day|Units", "||2024|||2024 Total|2025|2025 Total|Grand Total", "Region|Product|1|2|3||5", "North|Desk|100|||100|50|50|150"
+        "|Lamp|||30|30|||30", "North Total||100||30|130|50|50|180", "South|Desk||200||200|||200", "South Total|||200||200|||200", "Grand Total||100|200|30|330|50|50|380"
+    ]
+    assert e.merged() == "C4:E4 F4:F5 H4:H5 I4:I5 A6:A7 A8:B8 A10:B10 A11:B11"
+    assert e.aligned(5)? == .Center
+    // Fewer lines leave no merged cells behind.
+    e.changed_pivot(r#""columns":[],"fields":{"Region":{"hide":["South"]}}"#)?
+    assert e.merged() == "A4:A5 A6:B6 A7:B7"
+    e.changed_pivot(r#""merge_labels":false"#)?
+    assert e.merged() == ""
+    assert !e.first_pivot()?.merge_labels
+    assert e.aligned(3)? == .General
+}
+
+test "a formula can name a value in one text" {
+    let e = with_pivot(r#""rows":["Region","Product"],"columns":["Units"],"values":["Sales"]"#)?
+    e.pivots_with_ops(r#"{"op":"set","cells":{"Data!A2":"North East","Data!B2":"Desk"}},{"op":"refresh_pivot"}"#)?
+    let cases = [
+        ("Pivot!$$A$$3,'Sum of Sales'", "420"), ("Pivot!A3,'North'", "80"), ("Pivot!A3,'North East'", "100"), ("Pivot!A3,'`north east` desk sales'", "100")
+        ("Pivot!A3,'Sales South Lamp 4'", "40"), ("Pivot!A3,'Region[South] Units[2]'", "200"), ("Pivot!A3,''", "420"), ("Pivot!A3,'Nor'", "#REF!")
+        ("Pivot!A3,'Sales West'", "#REF!"), ("Pivot!A3,'Lamp'", "#REF!"), ("Notes!A3,'Sales'", "#REF!")
+    ]
+    let formulas: Vec<str> = []
+    let expected: Vec<str> = []
+    for (own, value) in cases {
+        formulas.push("[\"=GETPIVOTDATA(${own.replace("'", "\\\"").replace("`", "'")})\"]")
+        expected.push(value.clone())
+    }
+    e.pivots_with_ops("{\"op\":\"set\",\"range\":\"Notes!A1\",\"values\":[${std.text.join(formulas, ",")}]}")?
+    assert e.grid("Notes", "A1:A11") == expected
+}
+
+const LAYOUT_FIELDS: [str; 4] = ["Region", "Product", "Size", "Day"]
+
+/// Changes a pivot table over 60 rows by chance, and looks whether the last cell has the sum of everything.
+fn random_layouts(seed: u64, steps: u64) -> Vec<str> fails { Error } {
+    let r = Random { state: seed }
+    let lines: Vec<str> = ["[\"Region\",\"Product\",\"Size\",\"Day\",\"Sales\"]"]
+    let total: u64 = 0
+    for _ in 0..60 {
+        let sales = r.below(500)
+        total += sales
+        lines.push("[${r.pick(["\"North\"", "\"South\"", "\"East\"", "null"])},\"${r.pick(["Desk", "Lamp", "Rug", "12"])}\",${r.below(5) * 10},${45292 + r.below(700)},$sales]")
+    }
+    let e = new_book(["Data"])?
+    e.pivots_with_ops("{\"op\":\"set\",\"range\":\"A1\",\"values\":[${std.text.join(lines, ",")}]},{\"op\":\"format\",\"range\":\"D2:D61\",\"number_format\":\"yyyy-mm-dd\"},{\"op\":\"create_pivot\",\"source\":\"A1:E61\",\"sheet\":\"Pivot\",\"values\":[\"Sales\"]}")?
+    for step in 0..steps {
+        let places: Vec<Vec<str>> = [[], [], [], []]
+        for name in LAYOUT_FIELDS { places[r.below(4)].push(name.clone()) }
+        let fields: Vec<str> = []
+        let sorts = r.one_in(4) && !places[3].contains("Region")
+        for name in LAYOUT_FIELDS {
+            let own: Vec<str> = []
+            let kind = r.below(6)
+            if kind == 0 && name != "Region" {
+                own.push("\"group\":${if name == "Size" { "{\"by\":15}" } else if name == "Day" { "{\"by\":[\"months\",\"years\"]}" } else { "{\"groups\":{\"Home\":[\"Lamp\",\"Rug\"]}}" }}")
+            }
+            if kind == 1 { own.push("\"group\":null") }
+            if sorts && name == "Region" { own.push("\"sort\":\"descending\",\"sort_by\":\"Sum of Sales\"") }
+            if !own.is_empty() { fields.push("\"$name\":{${std.text.join(own, ",")}}") }
+        }
+        let more = "\"rows\":${field_list(places[0])},\"columns\":${field_list(places[1])},\"filters\":${field_list(places[2])},\"fields\":{${std.text.join(fields, ",")}},\"layout\":\"${r.pick(["compact", "outline", "tabular"])}\",\"subtotals\":\"${r.pick(["top", "bottom", "none"])}\",\"blank_lines\":${r.one_in(2)},\"values\":${r.pick(["[\"Sales\"]", "[\"Sales\",{\"field\":\"Sales\",\"function\":\"max\"}]"])}"
+        e.changed_pivot(more)?
+        if step % 7 == 0 { e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)? }
+        let own = e.first_pivot()?
+        let several = own.data.len() == 2
+        if own.rows.is_empty() && several && own.columns.len() == 1 { continue }
+        // The last line of the sums has the total of everything.
+        let col = own.area.right
+        if several && !own.columns.is_empty() && !own.rows.contains(.Values) { col -= 1 }
+        let found = e.shown(1, sheet_model.cell_name(own.area.bottom, col))
+        if found != "$total" { return ["step $step: $found instead of $total\n$more\n${std.text.join(e.whole()?, "\n")}"] }
+    }
+    []
+}
+
+test "random layouts stay whole and agree with the data 1" { provide { std.sys.Host } { assert is_same(random_layouts(7, 100)?) } }
+
+test "random layouts stay whole and agree with the data 2" { provide { std.sys.Host } { assert is_same(random_layouts(8, 100)?) } }

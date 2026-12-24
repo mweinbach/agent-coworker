@@ -257,20 +257,20 @@ fn fragment_like(mut x: office_files.Xml, like: office_files.NodeId, text: str) 
 }
 
 /// Says which relation an element has, with a prefix that the part declares.
-fn set_relation(mut x: office_files.Xml, item: office_files.NodeId, id: str) {
+fn set_relation(mut x: office_files.Xml, item: office_files.NodeId, id: str) { x.set_attr(item, relation_attr(mut x), id) }
+
+/// The name of the attribute with the number of a relation. The part gets a prefix for it when it has none.
+fn relation_attr(mut x: office_files.Xml) -> str {
     let root = x.root()
     let taken: std.BTreeSet<str> = std.BTreeSet.new()
     for attr in x.attrs(root) {
         if !attr.name.starts_with("xmlns:") { continue }
         let prefix = attr.name[6..attr.name.len()].clone()
-        if attr.value == RELATION_SPACE || attr.value == STRICT_RELATION_SPACE {
-            x.set_attr(item, "$prefix:id", id)
-            return
-        }
+        if attr.value == RELATION_SPACE || attr.value == STRICT_RELATION_SPACE { return "$prefix:id" }
         taken.insert(prefix)
     }
     let prefix = "r"
     while taken.contains(prefix) { prefix.push("x") }
     x.set_attr(root, "xmlns:$prefix", if x.is_strict() { STRICT_RELATION_SPACE } else { RELATION_SPACE })
-    x.set_attr(item, "$prefix:id", id)
+    "$prefix:id"
 }

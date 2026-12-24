@@ -1,0 +1,526 @@
+/// The cells of a pivot table: whether there is room for them, what they looked like before, and writing them.
+namespace sheet_edit
+
+/// Where a pivot table was before the change.
+@derive(Copy)
+struct OldFrame { sheet: u64, frame: sheet_model.PivotFrame }
+
+/// Refuses to cover cells that belong to something else, and makes room.
+fn Editor.check_room(mut e: Editor, sheet: u64, pivot: sheet_model.Pivot, old: [OldFrame], overwrite: bool) fails { Error } {
+    let frame = pivot.frame()
+    let whole = frame.whole()
+    for other in e.pivots(sheet)? {
+        if other.part == pivot.part { continue }
+        let is_hit = frame.touches(other.frame.area)
+        if other.frame.page_area() is .Some(pages) { is_hit = is_hit || frame.touches(pages) }
+        if is_hit { fail error("The pivot table \"${pivot.name}\" would cover the pivot table \"${other.name}\". Leave more room between them.") }
+    }
+    for table in e.tables(sheet)? {
+        if !table.area.touches(whole) || !frame.touches(table.area) { continue }
+        fail error("The pivot table \"${pivot.name}\" would cover the table \"${table.name}\". Leave more room between them.")
+    }
+    let known: Vec<sheet_model.PivotFrame> = []
+    for own in old { if own.sheet == sheet && own.frame.touches(whole) { known.push(own.frame) } }
+    let taken: Vec<(u32, u32)> = []
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    for place in rows.range(whole.top, whole.bottom) {
+        for cell in rows.row(place).cells {
+            if cell.column() > whole.right { break }
+            if cell.column() < whole.left || !cell.has_content() { continue }
+            let at = sheet_model.Area.cell(place.number, cell.column())
+            let is_old = false
+            for own in known { if own.touches(at) { is_old = true } }
+            if !is_old && frame.touches(at) { taken.push((place.number, cell.column())) }
+        }
+    }
+    if !taken.is_empty() && !overwrite {
+        let first = sheet_model.Area.cell(taken[0].0, taken[0].1)
+        fail error(
+            "The pivot table \"${pivot.name}\" needs the cells $whole, and ${taken.len()} of them already have something in them, such as $first. $HOW_TO_REPLACE",
+        )
+    }
+    for at in taken { e.set_cell(sheet, at.0, at.1, .Empty)? }
+    let _ = e.remove_merges(sheet, frame.area)?
+    if frame.page_area() is .Some(pages) { let _ = e.remove_merges(sheet, pages)? }
+    for own in old { if own.sheet == sheet { let _ = e.remove_merges(sheet, own.frame.area)? } }
+}
+
+/// Empties the cells of a pivot table, but not those in `kept`: rows and columns as [[cell_key]] in their order.
+fn Editor.vacate(mut e: Editor, sheet: u64, frame: sheet_model.PivotFrame, kept: [u64]) fails { Error } {
+    let areas: Vec<sheet_model.Area> = [frame.area]
+    if frame.page_area() is .Some(pages) { areas.push(pages) }
+    let _ = e.text(sheet)?
+    for area in areas {
+        let next: u64 = 0
+        for at in e.cells_in(sheet, area) {
+            let key = cell_key(at.0, at.1)
+            while next < kept.len && kept[next] < key { next += 1 }
+            if next < kept.len && kept[next] == key { continue }
+            if !frame.touches(sheet_model.Area.cell(at.0, at.1)) { continue }
+            e.free_formula(sheet, at.0, at.1)?
+            e.drop_cell(sheet, at.0, at.1)?
+        }
+        e.touch(sheet, area)
+    }
+}
+
+fn cell_key(row: u32, col: u32) -> u64 { row.to_u64() * 65_536 + col.to_u64() }
+
+/// Lets go of a formula in the cell of a pivot table, which only other programs put there.
+fn Editor.free_formula(mut e: Editor, sheet: u64, row: u32, col: u32) fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return }
+    if !cell.has_formula() { return }
+    e.detach_shared(sheet, row, col)?
+    e.states[sheet].marks = .None
+    e.change.has_marks = true
+}
+
+// The looks that cells had
+
+/// A line with what tells it apart from others when its place changes.
+@derive(Copy)
+struct KeyedLine {
+    /// The same number for the same kind of line of the same items.
+    key: u32
+    kind: u32
+    /// How many levels it has.
+    depth: u32
+    data: u32
+}
+
+/// Gives out the numbers of lines: each step from a line to one with another level has its own.
+struct LineKeys {
+    parts: std.BTreeMap<str, u32>
+    steps: std.BTreeMap<(u32, u32), u32>
+}
+
+/// The number of a level without a known item.
+const NO_PART: u32 = 0
+const LINE_KINDS: u32 = 5
+
+fn LineKeys.new() -> LineKeys { LineKeys { parts: std.BTreeMap.new(), steps: std.BTreeMap.new() } }
+
+fn LineKeys.part(mut k: LineKeys, move text: str) -> u32 {
+    if k.parts.get_cloned(text) is .Some(known) { return known }
+    let id = k.parts.len().to_u32() + 1
+    k.parts.insert(text, id)
+    id
+}
+
+fn LineKeys.step(mut k: LineKeys, from: u32, part: u32) -> u32 {
+    if k.steps.get_cloned((from, part)) is .Some(known) { return known }
+    let id = k.steps.len().to_u32() + LINE_KINDS
+    k.steps.insert((from, part), id)
+    id
+}
+
+fn kind_number(kind: sheet_model.LineKind) -> u32 {
+    match kind {
+        .Item => 0
+        .Subtotal(function) => if function.is_none() { 1 } else { 2 }
+        .Grand => 3
+        .Blank => 4
+    }
+}
+
+/// An item of a field in words that no other item has.
+fn item_key(field: str, item: Option<sheet_model.CacheItem>) -> str {
+    let value = match item {
+        .Some(own) => match own {
+            .Blank => "-"
+            .Number(number) => "n${std.f64.to_bits(number)}"
+            .Date(day) => "d${std.f64.to_bits(day)}"
+            .Text(text) => "t$text"
+            .Bool(is_on) => if is_on { "1" } else { "0" }
+            .Error(kind) => "e${kind.name()}"
+        }
+        .None => ""
+    }
+    "${field.len()}:$field$value"
+}
+
+fn LineKeys.lines(
+    mut k: LineKeys, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, lines: [sheet_model.PivotLine], levels: [sheet_model.PivotAxis],
+) -> Vec<KeyedLine> {
+    // The numbers of the items of each level, once they were needed.
+    let known: Vec<Vec<u32>> = []
+    for level in levels {
+        known.push(Vec.filled(match level { .Values => pivot.data.len(), .Field(field) => pivot.fields[field.to_u64()].items.len() }, NO_PART))
+    }
+    let out: Vec<KeyedLine> = Vec.with_capacity<KeyedLine>(lines.len)
+    for line in lines {
+        let kind = kind_number(line.kind)
+        let depth = std.num.min(line.path.len(), levels.len)
+        let key = kind
+        for i in 0..depth {
+            let place = line.path[i].to_u64()
+            let part = NO_PART
+            if place < known[i].len() {
+                part = known[i][place]
+                if part == NO_PART {
+                    part = k.part(match levels[i] {
+                        .Values => "=${pivot.data[place].name}"
+                        .Field(field) => {
+                            let own: view sheet_model.CacheField = cache.fields[field.to_u64()]
+                            let shown = own.shown_items()
+                            let item = pivot.fields[field.to_u64()].items[place].item.to_u64()
+                            item_key(own.name, if item < shown.len { .Some(shown[item].clone()) } else { .None })
+                        }
+                    })
+                    known[i][place] = part
+                }
+            }
+            key = k.step(key, part)
+        }
+        out.push(KeyedLine { key, kind, depth: depth.to_u32(), data: line.data })
+    }
+    out
+}
+
+/// The lines of one side of the pivot table as it was, by their keys.
+struct OldLines {
+    lines: Vec<KeyedLine>
+    /// The last line with a key.
+    last: std.BTreeMap<u32, u32>
+    /// For each line the one before it with the same key: subtotals with several functions have one.
+    before: Vec<Option<u32>>
+}
+
+/// Lines with the same key that are looked through. A real pivot table has one for each function of a subtotal.
+const MAX_SAME_LINES: u64 = 16
+
+fn OldLines.new(move lines: Vec<KeyedLine>) -> OldLines {
+    let last: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    let before: Vec<Option<u32>> = []
+    for i in 0..lines.len() { before.push(last.replace(lines[i].key, i.to_u32())) }
+    OldLines { lines, last, before }
+}
+
+/// For each new line the last one with its key.
+fn OldLines.places(o: OldLines, new: [KeyedLine]) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(new.len)
+    for line in new { out.push(o.last.get_cloned(line.key)) }
+    out
+}
+
+/// The styles that the cells of a pivot table have, to find the one for a cell of its new form.
+struct OldLooks {
+    area: sheet_model.Area
+    first_data_row: u32
+    first_data_col: u32
+    rows: OldLines
+    columns: OldLines
+    /// The style of the first label or value of a kind, for lines that were not there before.
+    labels: std.BTreeMap<(u32, u32, u32), u32>
+    values: std.BTreeMap<(u32, u32, u32), u32>
+    has_kinds: bool = false
+}
+
+fn OldLooks.style(o: OldLooks, rows: sheet_model.Rows, row: u32, col: u32) -> Option<u32> {
+    if row >= o.area.rows() || col >= o.area.cols() { return .None }
+    let .Some(cell) = rows.cell(o.area.top + row, o.area.left + col) else { return .None }
+    .Some(cell.style)
+}
+
+/// Looks through all cells for [[OldLooks.labels]] and [[OldLooks.values]].
+fn OldLooks.find_kinds(mut o: OldLooks, rows: sheet_model.Rows) {
+    if o.has_kinds { return }
+    o.has_kinds = true
+    for place in rows.range(o.area.top, o.area.bottom) {
+        let row = place.number - o.area.top
+        if row < o.first_data_row { continue }
+        let at = (row - o.first_data_row).to_u64()
+        if at >= o.rows.lines.len() { break }
+        let line = o.rows.lines[at]
+        for cell in rows.row(place).cells {
+            if cell.column() > o.area.right { break }
+            if cell.column() < o.area.left { continue }
+            let col = cell.column() - o.area.left
+            if col < o.first_data_col {
+                let key = (col, line.kind, line.depth)
+                if !o.labels.contains(key) { o.labels.insert(key, cell.style) }
+                continue
+            }
+            let own = (col - o.first_data_col).to_u64()
+            if own >= o.columns.lines.len() { break }
+            let key = (std.num.max(line.data, o.columns.lines[own].data), line.kind, o.columns.lines[own].kind)
+            if !o.values.contains(key) { o.values.insert(key, cell.style) }
+        }
+    }
+}
+
+/// The new lines with their old places.
+struct NewLines { lines: Vec<KeyedLine>, places: Vec<Option<u32>> }
+
+fn NewLines.of(move lines: Vec<KeyedLine>, old: OldLines) -> NewLines {
+    let places = old.places(lines)
+    NewLines { lines, places }
+}
+
+/// The style that a cell of the new form had before, or 0. Lines that stay keep their look, also at another place.
+fn OldLooks.find(mut o: OldLooks, stored: sheet_model.Rows, rows: NewLines, columns: NewLines, first: (u32, u32), at: (u32, u32)) -> u32 {
+    if at.0 < first.0 && at.1 < first.1 {
+        if at.0 >= o.first_data_row || at.1 >= o.first_data_col { return 0 }
+        return o.style(stored, at.0, at.1) ?? 0
+    }
+    if at.0 < first.0 {
+        let column = (at.1 - first.1).to_u64()
+        if column >= columns.lines.len() || at.0 >= o.first_data_row { return 0 }
+        let place = columns.places[column]
+        for _ in 0..MAX_SAME_LINES {
+            let .Some(own) = place else { break }
+            if o.style(stored, at.0, o.first_data_col + own) is .Some(style) { return style }
+            place = o.columns.before[own.to_u64()]
+        }
+        return 0
+    }
+    let line = (at.0 - first.0).to_u64()
+    if line >= rows.lines.len() { return 0 }
+    let own_line = rows.lines[line]
+    if at.1 < first.1 {
+        let place = rows.places[line]
+        for _ in 0..MAX_SAME_LINES {
+            let .Some(own) = place else { break }
+            if at.1 < o.first_data_col { if o.style(stored, o.first_data_row + own, at.1) is .Some(style) { return style } }
+            place = o.rows.before[own.to_u64()]
+        }
+        o.find_kinds(stored)
+        return o.labels.get_cloned((at.1, own_line.kind, own_line.depth)) ?? 0
+    }
+    let column = (at.1 - first.1).to_u64()
+    if column >= columns.lines.len() { return 0 }
+    let place = rows.places[line]
+    for _ in 0..MAX_SAME_LINES {
+        let .Some(own) = place else { break }
+        let beside = columns.places[column]
+        for _ in 0..MAX_SAME_LINES {
+            let .Some(other) = beside else { break }
+            if o.style(stored, o.first_data_row + own, o.first_data_col + other) is .Some(style) { return style }
+            beside = o.columns.before[other.to_u64()]
+        }
+        place = o.rows.before[own.to_u64()]
+    }
+    o.find_kinds(stored)
+    let own_column = columns.lines[column]
+    o.values.get_cloned((std.num.max(own_line.data, own_column.data), own_line.kind, own_column.kind)) ?? 0
+}
+
+/// The styles that the cells of a new layout had before, in the order of its cells.
+fn Editor.old_styles(e: Editor, job: PivotJob, cache: sheet_model.PivotCache, layout: sheet_pivots.Layout) -> Vec<u32> {
+    let .Some(old) = job.old else { return Vec.filled(layout.cells.len(), 0) }
+    let was = e.cache_of(old)
+    let keys = LineKeys.new()
+    let looks = OldLooks {
+        area: old.area, first_data_row: old.first_data_row, first_data_col: old.first_data_col
+        rows: OldLines.new(keys.lines(old, was, old.row_lines, old.rows))
+        columns: OldLines.new(keys.lines(old, was, old.column_lines, old.columns))
+        labels: std.BTreeMap.new(), values: std.BTreeMap.new()
+    }
+    let new: view sheet_model.Pivot = job.new
+    let rows = NewLines.of(keys.lines(new, cache, new.row_lines, new.rows), looks.rows)
+    let columns = NewLines.of(keys.lines(new, cache, new.column_lines, new.columns), looks.columns)
+    let first = (new.first_data_row, new.first_data_col)
+    let stored: view sheet_model.Rows = e.book.sheets[job.sheet].rows
+    let out: Vec<u32> = Vec.with_capacity<u32>(layout.cells.len())
+    for cell in layout.cells { out.push(looks.find(stored, rows, columns, first, (cell.row, cell.col))) }
+    out
+}
+
+// Writing
+
+/// Whether a label of merged cells stands in the middle, and whether it did.
+@derive(Copy, Eq)
+enum Centering { Keeps, Centers, Goes }
+
+/// Only labels change where they stand.
+fn Centering.of(role: sheet_pivots.Role, for_label: Centering) -> Centering {
+    if role is .ColumnLabel || role is .RowLabel { .. } { for_label } else { .Keeps }
+}
+
+/// What decides about the style of a cell.
+@derive(Copy, Eq)
+struct PivotLook { base: u32, role: sheet_pivots.Role, centering: Centering }
+
+/// The style that was made last for a column.
+struct MadeLook { look: PivotLook, format: Option<str>, style: u32 }
+
+fn PivotLook.key(look: PivotLook) -> u64 {
+    let (role, indent) = match look.role {
+        .Heading => (0u64, 0u32)
+        .ValueName => (1u64, 0u32)
+        .RowLabel { indent } => (2u64, std.num.min(indent, 250))
+        .ColumnLabel => (3u64, 0u32)
+        .Value => (4u64, 0u32)
+    }
+    let place: u64 = match look.centering { .Keeps => 0, .Centers => 1, .Goes => 2 }
+    look.base.to_u64() * 65_536 + indent.to_u64() * 16 * 3 + role * 3 + place
+}
+
+/// The styles that were made for cells, so that each is made once.
+struct PivotStyles {
+    made: std.BTreeMap<(u64, u32), u32>
+    formats: std.BTreeMap<str, u32>
+    /// For each column of the pivot table.
+    last: Vec<Option<MadeLook>>
+    compact: bool
+}
+
+fn is_same_format(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(own) => match b { .Some(other) => own == other, .None => false }
+        .None => b.is_none()
+    }
+}
+
+/// The style for a cell, made from the one it had.
+fn Editor.pivot_style(mut e: Editor, mut known: PivotStyles, look: PivotLook, cell: sheet_pivots.Placed) -> u32 fails { Error } {
+    let col = std.num.min(cell.col.to_u64(), known.last.len() - 1)
+    if known.last[col] is .Some(own) { if own.look == look && is_same_format(own.format, cell.format) { return own.style } }
+    let format: u32 = 0
+    if cell.format is .Some(code) {
+        format = known.formats.get_cloned(code) ?? known.formats.len().to_u32() + 1
+        known.formats.insert(code.clone(), format)
+    }
+    let key = (look.key(), format)
+    let style = known.made.get_cloned(key) ?? {
+        let made = e.make_pivot_style(look, cell.format, known.compact)?
+        known.made.insert(key, made)
+        made
+    }
+    known.last[col] = .Some(MadeLook { look, format: cell.format.clone(), style })
+    style
+}
+
+fn Editor.make_pivot_style(mut e: Editor, look: PivotLook, format: Option<str>, compact: bool) -> u32 fails { Error } {
+    let patch = sheet_parts.StylePatch { number_format: format.clone() }
+    match look.centering {
+        .Centers => {
+            patch.horizontal = .Some(.Center)
+            patch.vertical = .Some(.Center)
+        }
+        .Goes => {
+            patch.horizontal = .Some(.General)
+            patch.vertical = .Some(.Bottom)
+        }
+        .Keeps => {}
+    }
+    if look.role is .RowLabel { indent } {
+        if compact {
+            // Numbers and dates stand at the left like the other labels.
+            patch.horizontal = .Some(.Left)
+            patch.indent = .Some(std.num.min(indent, 250).to_u8())
+        }
+    }
+    let style = if (patch == sheet_parts.StylePatch {}) { look.base } else { e.patched(look.base, patch)? }
+    let tree = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    let button: sheet_parts.PivotButton = if look.role is .Heading { .Shown } else { .Hidden }
+    let made = e.file.styles.with_pivot_button(mut e.file.package.trees[tree], style.to_u64(), button) catch {
+        sheet_parts.Error { message } => fail error(message)
+    }
+    e.show_new_styles(tree, made)
+    made.to_u32()
+}
+
+/// Writes a value that a pivot table worked out. A cell that has it already stays as it is.
+fn Editor.put_result(mut e: Editor, sheet: u64, row: u32, col: u32, value: sheet_model.Value, style: u32) fails { Error } {
+    if e.model_cell(sheet, row, col) is .Some(old) {
+        if old.style == style && old.extra_id == 0 && !old.has_formula() {
+            let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+            let is_same = match value {
+                .Empty => old.is_empty() && style != 0
+                .Number(number) => match old.number() { .Some(own) => std.f64.to_bits(own) == std.f64.to_bits(number), .None => false }
+                .Text(text) => old.text_id() != 0 && rows.text(old) == text
+                .Bool(is_on) => old.bool() == .Some(is_on)
+                .Error(kind) => old.error() == .Some(kind)
+            }
+            if is_same { return }
+        }
+        e.free_formula(sheet, row, col)?
+    }
+    if value is .Empty && style == 0 {
+        e.drop_cell(sheet, row, col)?
+        return
+    }
+    let text = sheet_files.CellText {}
+    let cell = sheet_model.Cell.at(col)
+    if style > 0 { text.set_style(style) }
+    cell.style = style
+    e.put_value(sheet, mut text, mut cell, value)?
+    e.put(sheet, row, text, cell)?
+}
+
+/// Puts the values and labels into the cells.
+fn Editor.fill_pivot(mut e: Editor, job: PivotJob, change: CacheChange, layout: sheet_pivots.Layout) fails { Error } {
+    let sheet = job.sheet
+    let new: view sheet_model.Pivot = job.new
+    let frame = new.frame()
+    let _ = e.own_text(sheet)?
+    let bases = e.old_styles(job, change.cache, layout)
+    let page_bases = e.page_styles(job, change.cache)?
+    if job.old is .Some(old) {
+        let kept: Vec<u64> = Vec.with_capacity<u64>(layout.cells.len() + layout.pages.len() * 2)
+        for cell in layout.cells { kept.push(cell_key(new.area.top + cell.row, new.area.left + cell.col)) }
+        for i in 0..layout.pages.len() {
+            let at = frame.page_cells(i.to_u32())
+            kept.push(cell_key(at.top, at.left))
+            kept.push(cell_key(at.top, at.right))
+        }
+        let is_sorted = true
+        for i in 1..kept.len() { if kept[i - 1] > kept[i] { is_sorted = false } }
+        if !is_sorted { kept.sort() }
+        e.vacate(sheet, old.frame(), kept)?
+    }
+    let merges: Vec<sheet_model.Area> = []
+    let merged: std.BTreeSet<u64> = std.BTreeSet.new()
+    for own in layout.merges {
+        let .Some(area) = area_at(new.area.top + own.top, new.area.left + own.left, own.rows(), own.cols()) else { continue }
+        merges.push(area)
+        let _ = merged.insert(cell_key(area.top, area.left))
+    }
+    let apart = match job.old { .Some(old) if old.merge_labels => Centering.Goes, _ => Centering.Keeps }
+    let styles = PivotStyles { made: std.BTreeMap.new(), formats: std.BTreeMap.new(), last: [], compact: new.compact }
+    for _ in 0..new.area.cols() { styles.last.push(.None) }
+    for i in 0..layout.cells.len() {
+        let cell: view sheet_pivots.Placed = layout.cells[i]
+        let (row, col) = (new.area.top + cell.row, new.area.left + cell.col)
+        // Labels of merged cells stand in the middle, and go back when they no longer are.
+        let centering = Centering.of(cell.role, if merges.len() > 0 && merged.contains(cell_key(row, col)) { .Centers } else { apart })
+        let style = e.pivot_style(mut styles, PivotLook { base: bases[i], role: cell.role, centering }, cell)?
+        e.put_result(sheet, row, col, cell.value, style)?
+    }
+    for own in mut styles.last { own = .None }
+    for i in 0..layout.pages.len() {
+        let at = frame.page_cells(i.to_u32())
+        let page: view sheet_pivots.PlacedPage = layout.pages[i]
+        let (name, choice) = page_bases[i]
+        let first = e.pivot_style(mut styles, PivotLook { base: name, role: page.name.role, centering: Centering.of(page.name.role, apart) }, page.name)?
+        e.put_result(sheet, at.top, at.left, page.name.value, first)?
+        let second = e.pivot_style(mut styles, PivotLook { base: choice, role: page.choice.role, centering: Centering.of(page.choice.role, apart) }, page.choice)?
+        e.put_result(sheet, at.top, at.right, page.choice.value, second)?
+    }
+    e.add_merges(sheet, merges)?
+    let areas: Vec<sheet_model.Area> = [new.area]
+    if frame.page_area() is .Some(pages) { areas.push(pages) }
+    for area in areas {
+        e.touch(sheet, area)
+        if new.fits_columns && !new.is_empty() { e.fit.push(sheet_formulas.Place { sheet: sheet.to_u32(), area }) }
+    }
+}
+
+/// The styles that the cells of the filters above the table had, by the names of their fields.
+fn Editor.page_styles(mut e: Editor, job: PivotJob, cache: sheet_model.PivotCache) -> Vec<(u32, u32)> fails { Error } {
+    let known: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new()
+    if job.old is .Some(old) {
+        let frame = old.frame()
+        for i in 0..old.pages.len() {
+            let at = frame.page_cells(i.to_u32())
+            if at.right >= sheet_model.MAX_COLS || at.top >= sheet_model.MAX_ROWS { continue }
+            let first = e.style_of(job.sheet, at.top, at.left)?
+            let second = e.style_of(job.sheet, at.top, at.right)?
+            known.insert(e.cache_of(old).fields[old.pages[i].field.to_u64()].name.clone(), (first, second))
+        }
+    }
+    let out: Vec<(u32, u32)> = []
+    for page in job.new.pages { out.push(known.get_cloned(cache.fields[page.field.to_u64()].name) ?? (0, 0)) }
+    out
+}

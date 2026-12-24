@@ -50,6 +50,8 @@ pub struct Editor {
     /// How often passwords were hashed in this call.
     spins: u64 = 0
     moment: sheet_formulas.Moment = sheet_formulas.Moment {}
+    /// Files that the next call can read for its pivot tables.
+    given: Vec<GivenBook> = []
     change: Change
     history: History = History {}
 }
@@ -184,10 +186,12 @@ pub fn Editor.edit(
     let report = e.run(ops) { text, font => measure(text, font) } catch {
         Error { message } => {
             e.give_up()
+            e.given.clear()
             fail Error { message }
         }
     }
     e.finish()
+    e.given.clear()
     report
 }
 
@@ -258,11 +262,18 @@ fn Editor.apply(mut e: Editor, action: Action) -> str fails { Error } {
         .UnprotectWorkbook(password) => e.unprotect_workbook(password)?
         .AllowEdits(op) => e.allow_edits(op)?
         .DocumentProperties(op) => e.change_properties(op)?
+        .CreatePivot(op) => e.create_pivot(op)?
+        .ChangePivot(op) => e.change_pivot(op)?
+        .RefreshPivot(op) => e.refresh_pivot(op)?
+        .DeletePivot(op) => e.delete_pivot(op)?
+        .AddSlicer(op) => e.add_slicer(op)?
+        .ChangeSlicer(op) => e.change_slicer(op)?
+        .Slice(op) => e.slice(op)?
         .Later(_) => fail error(NOT_YET)
     }
 }
 
-/// Drawings, charts, pivot tables, slicers, and changes to macros.
+/// Drawings, charts, and changes to macros.
 const NOT_YET: str = "This operation is not supported yet."
 
 /// What has to happen once after all operations: headers of tables, slicers, formulas, charts, and widths.

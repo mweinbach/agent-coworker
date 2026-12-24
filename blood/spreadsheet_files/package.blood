@@ -19,6 +19,11 @@ Package {
         Dep { name: "workbooks" }
     ]
     test_caps: [.Env, .Process]
+    ffi: Ffi {
+        symbols: ["cowork_sheet_keep"]
+        macos: Link { c_sources: ["src/c/keep.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        linux: Link { c_sources: ["src/c/keep.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+    }
     test_deps: [
         Dep { name: "office_fixtures", caps: [.Fs] }
         Dep { name: "sheet_files" }

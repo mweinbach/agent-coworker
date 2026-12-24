@@ -3,9 +3,15 @@
 /// [[read_snapshot]] shows a workbook, [[read_version]] says whether it changed, and [[patch]] changes it. A file that is too
 /// large for a message is put down with [[stage]] first.
 ///
+/// A program that calls [[patch]] provides [[SystemTraits]] and [[FileTraitsSys]].
+///
 /// Different from Rust on purpose:
 /// - A changed file is on the disk before it takes the place of the old one. Rust only hands it to the system, and a power cut
 ///   can leave an empty file. The folder is flushed as well.
+/// - A changed file keeps its owner and group, its access list, its marks such as the tags of the Finder, and the day when it was
+///   made. When a new file could not have these, or when the old one has a second name (a hard link), the contents are written
+///   into the old file, with a copy beside it until that is done. In Rust all of that is lost. On Windows a changed file still
+///   has the access list of its folder.
 /// - A workbook with the name of a text file is refused. Rust writes the text of its first sheet over it.
 /// - Undoing a change, or putting a prepared file in place, never replaces a workbook of an older format either.
 /// - A whole workbook gets a new name only when the name fits its type: Excel refuses an .xlsx that is an .xlsm inside.

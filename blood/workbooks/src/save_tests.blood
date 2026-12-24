@@ -25,3 +25,22 @@ test "a text that is too long for a cell is cut in a new workbook" {
         assert other.bytes.len() > 72_000 && other.notes.is_empty()
     }
 }
+
+test "a text file is read again as it was saved" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let rows = ["\"sep=\"\t\nx\ty\n", "\"sep=;\"\na;b\n", "a;b;c;d\te\nf\tg\n", "\"a|b|\"\"c|\"\"\"\tx\n1\t2\n", "sep=\n1\n", "a\tb\n"]
+        let wanted = ["\"sep=\",\nx,y\n", "\"sep=;\"\n\"a;b\"\n", "\"a;b;c;d\",e\nf,g\n", "\"a|b|\"\"c|\"\"\",x\n1,2\n", "sep=\n1\n", "a,b\n"]
+        for i in 0..rows.len {
+            let saved = save_as(std.bytes.of_str(rows[i]), "a.tsv", "a.csv", .None, NOON, office_files.Progress.new(), mut fonts)?
+            assert std.bytes.to_str(saved.bytes)? == wanted[i]
+            let old = open(std.bytes.of_str(rows[i]), "a.tsv", NOON, office_files.Progress.new())?.book
+            let new = open(saved.bytes.clone(), "a.csv", NOON, office_files.Progress.new())?.book
+            for row in 0u32..3 { for col in 0u32..3 { assert old.sheets[0].rows.value_at(row, col) == new.sheets[0].rows.value_at(row, col) } }
+        }
+        // The same from a workbook.
+        let book = save_as(std.bytes.of_str("\"sep=;\"\n5\n"), "a.tsv", "a.xlsx", .None, NOON, office_files.Progress.new(), mut fonts)?
+        let text = save_as(book.bytes, "a.xlsx", "a.csv", .None, NOON, office_files.Progress.new(), mut fonts)?
+        assert std.bytes.to_str(text.bytes)? == "\"sep=;\"\n5\n"
+    }
+}

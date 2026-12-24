@@ -888,6 +888,7 @@ fn Editor.shift_table(mut e: Editor, sheet: u64, link: office_files.Relation, sh
         e.touch_table_users(e.file.package.trees[at].attr(root, "displayName") ?? "")
     }
     move_filter_in(mut e.file.package.trees[at], root, shift)
+    fit_filter(mut e.file.package.trees[at], root, new)
     let headers: Vec<(u32, str)> = []
     if shift.columns && new.cols() != old.cols() {
         headers = resize_columns(mut e.file.package.trees[at], old, new) { col => shift.position(col) }?
@@ -895,6 +896,14 @@ fn Editor.shift_table(mut e: Editor, sheet: u64, link: office_files.Relation, sh
     e.states[sheet].tables = .None
     if e.file.package.trees[at].whole(root, "headerRowCount") == .Some(0) { return }
     for (col, name) in headers { e.set_cell(sheet, new.top, col, .Value(.Text(name.clone())))? }
+}
+
+/// Makes the filter of a table end above its totals. Rows that came in right before these belong to the table, but not to what the
+/// filter covered.
+fn fit_filter(mut x: office_files.Xml, root: office_files.NodeId, area: sheet_model.Area) {
+    let .Some(filter) = x.child(root, "autoFilter") else { return }
+    let totals = std.num.min(x.whole(root, "totalsRowCount") ?? 0, area.rows().to_u64() - 1).to_u32()
+    x.set_attr(filter, "ref", "${sheet_model.Area.new(area.top, area.left, area.bottom - totals, area.right)}")
 }
 
 /// Fits a table's list of columns to its new area and gives the columns that are new, with the names they got.

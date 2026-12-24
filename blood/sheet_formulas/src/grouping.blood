@@ -1,0 +1,386 @@
+/// GROUPBY and PIVOTBY.
+///
+/// Rows of values are put into groups by the fields beside them, and each group into groups by the next field. What stands in
+/// a row or a column of the result is a [[GroupLine]]: a group, or one with everything below it, or all rows.
+namespace sheet_formulas
+
+/// More fields than this next to each other are no real question.
+const MAX_FIELDS: u32 = 64
+
+/// One group, some of them together, or everything.
+struct GroupLine {
+    /// What stands in the cells of the fields.
+    labels: Vec<sheet_model.Value>
+    /// The rows of the data, from the first to the last.
+    rows: Vec<u32>
+    /// The groups on the last level, from the first up to but not including the last.
+    first: u32
+    end: u32
+    /// The place of the group around it, or of all rows, in [[Groups.parents]].
+    parent: u32
+}
+
+/// The groups of the rows or the columns.
+struct Groups {
+    fields: Array
+    /// How deep the totals go: 1 for all rows, 2 with those of the first field, and so on. Below zero they come first.
+    depth: i64
+    /// The numbers of the columns to sort by, below zero from the last to the first.
+    sort: Vec<i64>
+    /// Whether the fields are sorted without looking at the ones before them.
+    is_flat: bool = false
+    lines: Vec<GroupLine> = []
+    /// The rows of the groups that have others in them.
+    parents: Vec<Vec<u32>> = []
+    /// How many groups there are on the last level.
+    leaves: u32 = 0
+}
+
+/// What is calculated for each group.
+struct Measures {
+    values: Array
+    functions: Vec<u32>
+    /// Whether the results of several functions stand below each other.
+    is_stacked: bool
+    /// The rows that take part.
+    rows: Vec<u32>
+}
+
+fn Measures.count(m: Measures) -> u32 { m.values.cols * m.functions.len().to_u32() }
+
+/// Which rows a result is compared with, for functions that take two arguments such as PERCENTOF.
+@derive(Copy, Eq)
+enum Compared { Columns, Rows, All, ParentColumn, ParentRow }
+
+/// How headers are treated.
+@derive(Copy)
+struct Headers { has: bool, shown: bool }
+
+fn Calc.grouping_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let is_pivot = fun == .Pivotby
+    let after: u64 = if is_pivot { 2 } else { 1 }
+    let row_fields = c.array(book, args[0])?
+    let col_fields = if is_pivot { c.array(book, args[1])? } else { Array.nothing() }
+    let values = c.array(book, args[after])?
+    let count = values.rows
+    if row_fields.rows != count || (is_pivot && col_fields.rows != count) { fail .Error(.Value) }
+    if row_fields.cols > MAX_FIELDS || col_fields.cols > MAX_FIELDS { fail .TooMuchWork }
+    let (functions, is_stacked): (Vec<u32>, bool) = match args[after + 1] {
+        .Lambda(one) => ([one], false)
+        .Functions(list) => (list.places.clone(), list.is_column)
+        _ => fail .Error(.Value)
+    }
+    let headers = c.headers_wanted(book, e, args, after + 2, values, row_fields.cols > 1 || col_fields.cols > 1)?
+    let first: u32 = if headers.has { 1 } else { 0 }
+    // Whether each row takes part.
+    let filter_at: u64 = if is_pivot { 9 } else { 6 }
+    let rows: Vec<u32> = []
+    if is_missing(args, filter_at) {
+        for row in first..count { rows.push(row) }
+    } else {
+        let keep = c.array(book, args[filter_at])?
+        let own = keep.data.len().to_u32()
+        // The list can be with or without a place for the headers.
+        if (keep.rows != 1 && keep.cols != 1) || (own != count && own + first != count) { fail .Error(.Value) }
+        for row in first..count { if to_bool(keep.data[(row + own - count).to_u64()])? { rows.push(row) } }
+    }
+    if rows.is_empty() { fail .Error(.Calc) }
+    let row_groups = Groups { fields: row_fields, depth: c.depth_of(book, e, args, after + 3)?, sort: c.sort_numbers(book, args, after + 4)? }
+    let col_groups = Groups { fields: col_fields, depth: 0, sort: [] }
+    let compared: Compared = if is_pivot { .Columns } else { .All }
+    if is_pivot {
+        col_groups.depth = c.depth_of(book, e, args, 7)?
+        col_groups.sort = c.sort_numbers(book, args, 8)?
+        compared = match sheet_model.to_i64_sat(c.number_of(book, e, args, 10, 0.0)?) {
+            0 => .Columns
+            1 => .Rows
+            2 => .All
+            3 => .ParentColumn
+            4 => .ParentRow
+            _ => fail .Error(.Value)
+        }
+    } else {
+        let relation = c.number_of(book, e, args, 7, 0.0)?
+        if relation != 0.0 && relation != 1.0 { fail .Error(.Value) }
+        row_groups.is_flat = relation == 1.0
+        if row_groups.is_flat && row_groups.depth.abs() > 1 { fail .Error(.Value) }
+    }
+    let m = Measures { values, functions, is_stacked, rows }
+    c.make_groups(mut s, book, e, mut row_groups, m)?
+    if is_pivot { c.make_groups(mut s, book, e, mut col_groups, m)? } else {
+        col_groups.lines.push(GroupLine { labels: [], rows: m.rows.clone(), first: 0, end: 1, parent: 0 })
+        col_groups.parents.push(m.rows.clone())
+        col_groups.leaves = 1
+    }
+    c.grouped(mut s, book, e, row_groups, col_groups, m, headers, compared)?
+}
+
+fn Calc.headers_wanted(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64, values: Array, is_deep: bool) -> Headers fails { Stop } {
+    if is_missing(args, at) {
+        // A text above a number is a header.
+        let has = values.rows > 1 && values.at(0, 0) is .Text(_) && values.at(1, 0) is .Number(_)
+        return Headers { has, shown: has && is_deep }
+    }
+    let kind = sheet_model.to_i64_sat(c.number_of(book, e, args, at, 0.0)?)
+    if kind < 0 || kind > 3 { fail .Error(.Value) }
+    if values.rows < 2 && (kind == 1 || kind == 3) { fail .Error(.Calc) }
+    Headers { has: kind == 1 || kind == 3, shown: kind >= 2 }
+}
+
+fn Calc.depth_of(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64) -> i64 fails { Stop } { sheet_model.to_i64_sat(c.number_of(book, e, args, at, 1.0)?) }
+
+fn Calc.sort_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], at: u64) -> Vec<i64> fails { Stop } {
+    let numbers: Vec<i64> = []
+    if is_missing(args, at) { return numbers }
+    let own = c.fetch(book, args[at])?
+    let array = array_in(args[at], own)
+    if array.data.len() > MAX_FIELDS.to_u64() { fail .Error(.Value) }
+    for i in 0..array.data.len() {
+        let n = sheet_model.to_i64_sat(to_number(array.data[i])?)
+        if n == 0 { fail .Error(.Value) }
+        numbers.push(n)
+    }
+    numbers
+}
+
+/// Finds the groups and puts them in order, with their totals.
+fn Calc.make_groups(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, mut g: Groups, m: Measures) fails { Stop } {
+    let levels = g.fields.cols
+    if g.depth.unsigned_abs() > levels.to_u64() { fail .Error(.Value) }
+    let last = (levels + m.count()).to_i64()
+    for n in g.sort { if n.abs() > last { fail .Error(.Value) } }
+    g.parents.push(m.rows.clone())
+    c.add_level(mut s, book, e, mut g, m, m.rows, 0, 0)?
+    if g.is_flat { c.sort_flat(mut s, book, e, mut g, m)? }
+    if g.depth == 0 { return }
+    let labels: Vec<sheet_model.Value> = Vec.filled(levels.to_u64(), .Text(""))
+    labels[0] = .Text(if g.depth.abs() > 1 { "Grand Total" } else { "Total" })
+    g.lines.push(GroupLine { labels, rows: m.rows.clone(), first: 0, end: g.leaves, parent: 0 })
+    if g.depth < 0 { take_last_to(mut g.lines, 0) }
+}
+
+/// The rows of a level by the value in its field, each with the ones that have the same.
+fn Calc.split_rows(mut c: Calc, fields: Array, rows: [u32], level: u32) -> Vec<Vec<u32>> fails { Stop } {
+    c.spend(rows.len())?
+    let keys: Vec<SortKey> = [SortKey { values: Vec.with_capacity(rows.len()), is_descending: false }]
+    let errors: Vec<sheet_model.Value> = []
+    let any_error = false
+    for row in rows {
+        let value = fields.at(row, level)
+        keys[0].values.push(value.to_owned())
+        if value is .Error(error) {
+            any_error = true
+            errors.push(.Text(error.name()))
+        } else { errors.push(.Text("")) }
+    }
+    if any_error { keys.push(SortKey { values: errors, is_descending: false }) }
+    let order = c.sorted_order(rows.len().to_u32(), keys)?
+    let parts: Vec<Vec<u32>> = []
+    for i in 0..order.len() {
+        let own = order[i].to_u64()
+        if i == 0 || !is_same_value(keys[0].values[order[i - 1].to_u64()], keys[0].values[own]) { parts.push([]) }
+        parts[parts.len() - 1].push(rows[own])
+    }
+    parts
+}
+
+/// Appends the groups of a level that are in one group of the level before, with everything in them.
+fn Calc.add_level(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, mut g: Groups, m: Measures, rows: [u32], level: u32, parent: u32) fails { Stop } {
+    let parts = c.split_rows(g.fields, rows, level)?
+    let levels = g.fields.cols
+    let keys: Vec<SortKey> = []
+    if !g.is_flat {
+        for n in g.sort {
+            let column = (n.unsigned_abs() - 1).to_u32()
+            if column < levels && column != level { continue }
+            keys.push(SortKey { values: c.sort_values(mut s, book, e, g.fields, m, parts, column)?, is_descending: n < 0 })
+        }
+    }
+    let order: Vec<u32> = []
+    if keys.is_empty() { for i in 0..parts.len() { order.push(i.to_u32()) } } else { order = c.sorted_order(parts.len().to_u32(), keys)? }
+    // Whether the groups of this level have a line with the total of those in them.
+    let has_totals = level + 1 < levels && g.depth.unsigned_abs() > level.to_u64() + 1
+    for at in order {
+        let own = std.mem.take(mut parts[at.to_u64()])
+        if level + 1 == levels {
+            if g.lines.len() > MAX_ARRAY_CELLS { fail .TooMuchWork }
+            g.lines.push(GroupLine { labels: labels_of(g.fields, own[0], level), rows: own, first: g.leaves, end: g.leaves + 1, parent })
+            g.leaves += 1
+            continue
+        }
+        g.parents.push(own.clone())
+        let inner = (g.parents.len() - 1).to_u32()
+        let (line, first) = (g.lines.len(), g.leaves)
+        c.add_level(mut s, book, e, mut g, m, own, level + 1, inner)?
+        if !has_totals { continue }
+        g.lines.push(GroupLine { labels: labels_of(g.fields, own[0], level), rows: own, first, end: g.leaves, parent })
+        if g.depth < 0 { take_last_to(mut g.lines, line) }
+    }
+}
+
+/// The values of a row in the fields up to a level.
+fn labels_of(fields: Array, row: u32, level: u32) -> Vec<sheet_model.Value> {
+    let labels: Vec<sheet_model.Value> = []
+    for col in 0..fields.cols { labels.push(if col <= level { fields.at(row, col).to_owned() } else { .Text("") }) }
+    labels
+}
+
+/// What some groups are sorted by: a field, or a result for all of their rows.
+fn Calc.sort_values(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fields: Array, m: Measures, parts: [Vec<u32>], column: u32) -> Vec<sheet_model.Value> fails { Stop } {
+    let values: Vec<sheet_model.Value> = []
+    for part in parts {
+        values.push(if column < fields.cols { fields.at(part[0], column).to_owned() } else { c.measured(mut s, book, e, m, column - fields.cols, part, m.rows)? })
+    }
+    values
+}
+
+/// Sorts groups of the last level as if they had none around them.
+fn Calc.sort_flat(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, mut g: Groups, m: Measures) fails { Stop } {
+    let parts: Vec<Vec<u32>> = []
+    for line in g.lines { parts.push(line.rows.clone()) }
+    let keys: Vec<SortKey> = []
+    for n in g.sort { keys.push(SortKey { values: c.sort_values(mut s, book, e, g.fields, m, parts, (n.unsigned_abs() - 1).to_u32())?, is_descending: n < 0 }) }
+    if keys.is_empty() { return }
+    let sorted: Vec<GroupLine> = []
+    for at in c.sorted_order(parts.len().to_u32(), keys)? {
+        let line = g.lines[at.to_u64()].clone()
+        line.first = sorted.len().to_u32()
+        line.end = line.first + 1
+        sorted.push(line)
+    }
+    g.lines = sorted
+}
+
+/// One result for some rows. Results are counted by columns of values and in each by functions.
+fn Calc.measured(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, m: Measures, which: u32, rows: [u32], all: [u32]) -> sheet_model.Value fails { Stop } {
+    let functions = m.functions.len().to_u32()
+    let col = which / functions
+    let lambda = m.functions[(which % functions).to_u64()]
+    let given: Vec<Operand> = [.Array(c.some_of(m.values, rows, col)?)]
+    if c.takes_all(lambda) { given.push(.Array(c.some_of(m.values, all, col)?)) }
+    let made = result_of(try c.apply(mut s, book, e, lambda, given))?
+    // A group has room for one value.
+    if is_list(made) { return .Error(.Calc) }
+    c.value_of(book, e, made)?
+}
+
+fn Calc.some_of(mut c: Calc, values: Array, rows: [u32], col: u32) -> Array fails { Stop } {
+    c.spend(rows.len())?
+    let data: Vec<sheet_model.Value> = Vec.with_capacity(rows.len())
+    for row in rows { data.push(values.at(row, col).to_owned()) }
+    Array { rows: rows.len().to_u32(), cols: 1, data }
+}
+
+/// Whether a function also wants the values that a result is compared with.
+fn Calc.takes_all(c: Calc, lambda: u32) -> bool {
+    let own = c.lambdas[lambda.to_u64()]
+    if own.native > 0 { FUNCTIONS[(own.native - 1).to_u64()].fun == .Percentof } else { own.params.len() > 1 }
+}
+
+/// What a function is called above its results.
+fn Calc.label_of(c: Calc, lambda: u32) -> str {
+    let native = c.lambdas[lambda.to_u64()].native
+    if native > 0 { function_name((native - 1).to_u64()) } else { "CUSTOM" }
+}
+
+/// The name of a field or of a column of values.
+fn header_of(source: Array, col: u32, headers: Headers, what: str) -> sheet_model.Value {
+    if headers.has { source.at(0, col).to_owned() } else { .Text("$what ${col + 1}") }
+}
+
+/// Puts the result together.
+fn Calc.grouped(
+    mut c: Calc
+    mut s: Vec<Operand>
+    book: sheet_model.Workbook
+    e: Env
+    rows: Groups
+    cols: Groups
+    m: Measures
+    headers: Headers
+    compared: Compared
+) -> Operand fails { Stop } {
+    let count = m.functions.len().to_u32()
+    // Functions beside each other have columns of their own, and those below each other rows.
+    let (beside, below): (u32, u32) = if m.is_stacked { (1, count) } else { (count, 1) }
+    let own_cols = rows.fields.cols + (if below > 1 { 1 } else { 0 })
+    let width = own_cols.to_u64() + cols.lines.len() * (m.values.cols * beside).to_u64()
+    if (rows.lines.len() * below.to_u64() + MAX_FIELDS.to_u64()) * width > MAX_ARRAY_CELLS { fail .TooMuchWork }
+    let empty: sheet_model.Value = .Text("")
+    let data: Vec<sheet_model.Value> = []
+    let is_pivot = cols.fields.cols > 0
+    if is_pivot {
+        if headers.shown {
+            for _ in 0..own_cols { data.push(empty.clone()) }
+            for at in own_cols.to_u64()..width {
+                let col = (at - own_cols.to_u64()).to_u32()
+                data.push(if col < cols.fields.cols { header_of(cols.fields, col, headers, "Column Field") } else { empty.clone() })
+            }
+        }
+        for level in 0..cols.fields.cols {
+            for _ in 0..own_cols { data.push(empty.clone()) }
+            for line in cols.lines { for _ in 0..m.values.cols * beside { data.push(line.labels[level.to_u64()].clone()) } }
+        }
+    }
+    if headers.shown {
+        for col in 0..rows.fields.cols { data.push(header_of(rows.fields, col, headers, "Row Field")) }
+        for _ in rows.fields.cols..own_cols { data.push(empty.clone()) }
+        for _ in cols.lines { for col in 0..m.values.cols { for _ in 0..beside { data.push(header_of(m.values, col, headers, "Value")) } } }
+    }
+    if beside > 1 {
+        for _ in 0..own_cols { data.push(empty.clone()) }
+        for _ in cols.lines { for _ in 0..m.values.cols { for lambda in m.functions { data.push(.Text(c.label_of(lambda))) } } }
+    }
+    // Which group of columns each row of the data is in.
+    let leaf_of: Vec<u32> = Vec.filled(m.values.rows.to_u64(), 0)
+    for line in cols.lines { if line.end == line.first + 1 { for row in line.rows { leaf_of[row.to_u64()] = line.first } } }
+    let is_compared = false
+    for lambda in m.functions { is_compared = is_compared || c.takes_all(lambda) }
+    for line in rows.lines {
+        for part in 0..below {
+            for label in line.labels { data.push(label.clone()) }
+            if below > 1 { data.push(.Text(c.label_of(m.functions[part.to_u64()]))) }
+            for column in cols.lines {
+                c.spend(line.rows.len())?
+                let own = rows_between(line.rows, leaf_of, column)
+                let with: Vec<u32> = if is_compared { c.compared_rows(rows, cols, line, column, leaf_of, compared, m.rows)? } else { [] }
+                for col in 0..m.values.cols {
+                    for k in 0..beside {
+                        let which = col * count + (if m.is_stacked { part } else { k })
+                        data.push(if own.is_empty() { empty.clone() } else { c.measured(mut s, book, e, m, which, own, with)? })
+                    }
+                }
+            }
+        }
+    }
+    let height = data.len() / width
+    c.spend(data.len())?
+    of_array(Array { rows: height.to_u32(), cols: width.to_u32(), data })
+}
+
+/// The rows that are in some groups of columns.
+fn rows_between(rows: [u32], leaf_of: [u32], column: GroupLine) -> Vec<u32> {
+    let own: Vec<u32> = []
+    for row in rows { if leaf_of[row.to_u64()] >= column.first && leaf_of[row.to_u64()] < column.end { own.push(row) } }
+    own
+}
+
+/// The rows that a result is compared with.
+fn Calc.compared_rows(mut c: Calc, rows: Groups, cols: Groups, line: GroupLine, column: GroupLine, leaf_of: [u32], compared: Compared, all: [u32]) -> Vec<u32> fails { Stop } {
+    let found: Vec<u32> = match compared {
+        .All => all.to_vec()
+        .Columns => column.rows.clone()
+        .Rows => line.rows.clone()
+        .ParentRow => rows_between(rows.parents[line.parent.to_u64()], leaf_of, column)
+        .ParentColumn => {
+            // Those of the row that are in the group around the column.
+            let inside: Vec<bool> = Vec.filled(leaf_of.len(), false)
+            for row in cols.parents[column.parent.to_u64()] { inside[row.to_u64()] = true }
+            let own: Vec<u32> = []
+            for row in line.rows { if inside[row.to_u64()] { own.push(row) } }
+            own
+        }
+    }
+    c.spend(leaf_of.len() / 4)?
+    found
+}

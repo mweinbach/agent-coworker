@@ -1,0 +1,191 @@
+/// Texts in other forms: values as text, wide and narrow letters, amounts in Thai words, and addresses for the web.
+namespace sheet_formulas
+
+/// The narrow katakana from U+FF61 on as wide ones.
+const WIDE_KATAKANA: [u32; 63] = [
+    0x3002, 0x300C, 0x300D, 0x3001, 0x30FB, 0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5, 0x30E7, 0x30C3, 0x30FC
+    0x30A2, 0x30A4, 0x30A6, 0x30A8, 0x30AA, 0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9, 0x30BB, 0x30BD, 0x30BF
+    0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CA, 0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB, 0x30DE, 0x30DF
+    0x30E0, 0x30E1, 0x30E2, 0x30E4, 0x30E6, 0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F3, 0x309B, 0x309C
+]
+const NARROW_KATAKANA: u32 = 0xFF61
+/// The narrow marks that make a sound voiced, such as ガ from カ, and パ from ハ.
+const VOICED: u32 = 0xFF9E
+const HALF_VOICED: u32 = 0xFF9F
+
+const THAI_DIGITS: [str; 10] = ["ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
+const THAI_PLACES: [str; 6] = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน"]
+const MILLION: u64 = 1_000_000
+
+fn letters_scalar(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Valuetotext => {
+            let is_strict = is_strict_form(v, 1)?
+            limited(written_value(v[0], is_strict))?
+        }
+        .Asc => limited(narrow_letters(to_text(v[0])?))?
+        .Encodeurl => limited(for_address(to_text(v[0])?))?
+        .Bahttext => .Text(thai_amount(to_number(v[0])?)?)
+        // DBCS and JIS, which is its older name.
+        _ => limited(wide_letters(to_text(v[0])?))?
+    }
+}
+
+/// The argument that asks for texts in quotes, as they would be written into a formula.
+fn is_strict_form(v: [sheet_model.Value], at: u64) -> bool fails { Stop } {
+    let form = whole_at(v, at, 0.0)?
+    if form != 0 && form != 1 { fail .Error(.Value) }
+    form == 1
+}
+
+fn written_value(value: sheet_model.Value, is_strict: bool) -> str {
+    match value {
+        .Error(error) => error.name()
+        .Text(text) => if is_strict { "\"${text.replace("\"", "\"\"")}\"" } else { text.clone() }
+        _ => (try to_text(value)).ok() ?? ""
+    }
+}
+
+/// ARRAYTOTEXT
+fn Calc.letters_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let form: sheet_model.Value = if is_missing(args, 1) { .Empty } else { c.single(book, e, args[1])? }
+    let is_strict = is_strict_form([form], 0)?
+    let own = c.fetch(book, args[0])?
+    let array = array_in(args[0], own)
+    let out = if is_strict { "{" } else { "" }
+    for row in 0..array.rows {
+        for col in 0..array.cols {
+            if row + col > 0 { out.push(if !is_strict { ", " } else if col == 0 { ";" } else { "," }) }
+            out.push(written_value(array.at(row, col), is_strict))
+            check_text(out)?
+        }
+    }
+    if is_strict { out.push("}") }
+    .Value(limited(out)?)
+}
+
+/// Whether a sound has a voiced form right after it, and one more for those that start with h.
+fn can_be_voiced(c: u32) -> bool {
+    // カ to ヂ stand in pairs, and so do ツ to ド behind the small ッ.
+    (c >= 0x30AB && c <= 0x30C1 && c % 2 == 1) || (c >= 0x30C4 && c <= 0x30C8 && c % 2 == 0) || can_be_half_voiced(c)
+}
+
+fn can_be_half_voiced(c: u32) -> bool { c >= 0x30CF && c <= 0x30DB && c % 3 == 0 }
+
+/// Wide letters and katakana as narrow ones.
+fn narrow_letters(text: str) -> str {
+    let out = ""
+    for letter in text.chars() {
+        let c = scalar_of(letter)
+        if c >= 0xFF01 && c <= 0xFF5E { out.push_scalar(c - 0xFEE0) } else if c == 0x3000 { out.push(" ") } else if c == 0xFFE5 { out.push_scalar(0xA5) } else if c == 0xFFE0 || c == 0xFFE1 { out.push_scalar(c - 0xFF3E) } else if c == 0x30F4 {
+            out.push_scalar(0xFF73)
+            out.push_scalar(VOICED)
+        } else if narrow_katakana(c) is .Some(own) { out.push_scalar(own) } else if c > 0 && narrow_katakana(c - 1) is .Some(own) && can_be_voiced(c - 1) {
+            out.push_scalar(own)
+            out.push_scalar(VOICED)
+        } else if c > 1 && narrow_katakana(c - 2) is .Some(own) && can_be_half_voiced(c - 2) {
+            out.push_scalar(own)
+            out.push_scalar(HALF_VOICED)
+        } else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn narrow_katakana(c: u32) -> Option<u32> {
+    for i in 0..WIDE_KATAKANA.len() { if WIDE_KATAKANA[i] == c { return .Some(NARROW_KATAKANA + i.to_u32()) } }
+    .None
+}
+
+/// Narrow letters and katakana as wide ones.
+fn wide_letters(text: str) -> str {
+    let out = ""
+    // The katakana that a mark can still change.
+    let last: Option<u32> = .None
+    for letter in text.chars() {
+        let c = scalar_of(letter)
+        if last is .Some(before) {
+            last = .None
+            if c == VOICED && (can_be_voiced(before) || before == 0x30A6) {
+                out.push_scalar(if before == 0x30A6 { 0x30F4 } else { before + 1 })
+                continue
+            }
+            if c == HALF_VOICED && can_be_half_voiced(before) {
+                out.push_scalar(before + 2)
+                continue
+            }
+            out.push_scalar(before)
+        }
+        if c >= NARROW_KATAKANA && c <= HALF_VOICED { last = .Some(WIDE_KATAKANA[(c - NARROW_KATAKANA).to_u64()]) } else if c > 0x20 && c < 0x7F { out.push_scalar(c + 0xFEE0) } else if c == 0x20 { out.push_scalar(0x3000) } else if c == 0xA5 { out.push_scalar(0xFFE5) } else if c == 0xA2 || c == 0xA3 { out.push_scalar(c + 0xFF3E) } else { out.push_scalar(c) }
+    }
+    if last is .Some(before) { out.push_scalar(before) }
+    out
+}
+
+/// ENCODEURL
+fn for_address(text: str) -> str {
+    let out = ""
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        let is_plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.' || c == '~'
+        if is_plain { out.push_scalar(c.to_u32()) } else {
+            out.push("%")
+            out.push(HEX_SIGNS[(c >> 4).to_u64()..(c >> 4).to_u64() + 1])
+            out.push(HEX_SIGNS[(c & 15).to_u64()..(c & 15).to_u64() + 1])
+        }
+    }
+    out
+}
+
+const HEX_SIGNS: str = "0123456789ABCDEF"
+
+/// BAHTTEXT: an amount of money in Thai words.
+fn thai_amount(value: f64) -> str fails { Stop } {
+    let amount = std.f64.round(value.abs() * 100.0)
+    // Past this a number does not say the last satang.
+    if !(amount < 1e17) { fail .Error(.Value) }
+    let baht = amount.to_u64() / 100
+    let satang = amount.to_u64() % 100
+    let out = if value < 0.0 && amount > 0.0 { "ลบ" } else { "" }
+    if baht > 0 || satang == 0 {
+        push_thai(mut out, baht)
+        out.push("บาท")
+    }
+    if satang == 0 { out.push("ถ้วน") } else {
+        push_thai(mut out, satang)
+        out.push("สตางค์")
+    }
+    out
+}
+
+fn push_thai(mut out: str, n: u64) {
+    if n == 0 {
+        out.push(THAI_DIGITS[0])
+        return
+    }
+    // The millions are a number of their own.
+    let scale: u64 = 1
+    while n / scale >= MILLION { scale *= MILLION }
+    while scale > 0 {
+        push_thai_block(mut out, n / scale % MILLION)
+        if scale > 1 { out.push("ล้าน") }
+        scale /= MILLION
+    }
+}
+
+/// Up to six digits. One and two have forms of their own before and after ten.
+fn push_thai_block(mut out: str, n: u64) {
+    let divisor: u64 = 100_000
+    for i in 0u64..6 {
+        let place = 5 - i
+        let digit = n / divisor % 10
+        divisor = std.num.max(divisor / 10, 1)
+        if digit == 0 { continue }
+        if place == 1 {
+            if digit == 2 { out.push("ยี่") } else if digit > 2 { out.push(THAI_DIGITS[digit]) }
+        } else if place == 0 && digit == 1 && n % 100 > 10 {
+            out.push("เอ็ด")
+        } else { out.push(THAI_DIGITS[digit]) }
+        out.push(THAI_PLACES[place])
+    }
+}

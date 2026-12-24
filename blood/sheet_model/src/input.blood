@@ -26,9 +26,39 @@ pub struct TypedNumber { pub value: f64, pub format: Option<str> = .None }
 
 /// Reads text typed into a cell that has a number format. A cell for text keeps it as it is, and a percent cell takes 7 as 7%.
 /// Numbers below 1 stay what they are there, so 0.07 is 7% as well.
+///
+/// This leaves a day without a year as text. [[parse_typed_on]] knows the year.
 pub fn parse_typed(raw: str, format: NumberFormat, date1904: bool) -> Input {
     if format.is_text() && !raw.is_empty() { return .Text(raw[apostrophe(raw)..raw.len()].clone()) }
-    let input = parse_input(raw, date1904)
+    as_percent(parse_input(raw, date1904), format)
+}
+
+/// Reads what a person types on a day, whose number counts as the workbook does. Besides what [[parse_typed]] reads:
+///
+/// - A day without a year, such as `3/4`, `4 Mar` or `Mar-4`, is in the year of that day. What can't be a day is a month of a
+///   year: `3/45`, `Mar 2024`, `2024-03`.
+/// - `1 1/2` is a fraction, and so is `1/2` in a cell for fractions.
+/// - A number keeps its first 15 digits. The others become zeros.
+pub fn parse_typed_on(raw: str, format: NumberFormat, date1904: bool, today: f64) -> Input {
+    if format.is_text() || raw.is_empty() || raw.starts_with("'") { return parse_typed(raw, format, date1904) }
+    let text = trim(raw)
+    if format.is_fraction() || text.contains(" ") {
+        if parse_fraction(text) is .Some(found) {
+            if format.is_fraction() || text.contains(" ") { return .Value { value: .Number(found.value), format: found.format.clone() } }
+        }
+    }
+    let input = parse_typed(raw, format, date1904)
+    if input is .Value { value: .Number(v), .. } {
+        if has_long_number(text) && parse_number(text).is_some() { return as_percent(parse_input(with_fifteen_digits(text), date1904), format) }
+        return input
+    }
+    if !(input is .Text(_)) { return input }
+    if parse_day(text, date1904, today) is .Some(found) { return .Value { value: .Number(found.value), format: found.format.clone() } }
+    input
+}
+
+/// A percent cell takes 7 as 7%.
+fn as_percent(move input: Input, format: NumberFormat) -> Input {
     if input is .Value { value, format: own } {
         if value is .Number(v) {
             let is_plain = own.is_none() || own == .Some("#,##0") || own == .Some("#,##0.00")
@@ -37,6 +67,101 @@ pub fn parse_typed(raw: str, format: NumberFormat, date1904: bool) -> Input {
     }
     input
 }
+
+/// Whether a text has more than 15 digits.
+fn has_long_number(text: str) -> bool {
+    let count: u64 = 0
+    for i in 0..text.len() { if is_digit(text.byte(i)) { count += 1 } }
+    count > 15
+}
+
+/// Makes zeros of all digits of a number after the first 15 that count. Those of an exponent stay.
+fn with_fifteen_digits(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    let is_exponent = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 'e' || b == 'E' { is_exponent = true }
+        let own = b
+        if is_digit(b) && !is_exponent {
+            if count > 0 || b != '0' { count += 1 }
+            if count > 15 { own = '0' }
+        }
+        out.push_ascii(std.text.Ascii(own))
+    }
+    out
+}
+
+/// A fraction such as `3/4` or `-1 1/2`.
+pub fn parse_fraction(text: str) -> Option<TypedNumber> {
+    let rest = trim(text)
+    let is_negative = rest.starts_with("-")
+    if is_negative { rest = trim_start(rest[1..rest.len()]) }
+    let slash = rest.find("/") catch { NotFound { .. } => return .None }
+    let whole = 0.0
+    let start: u64 = 0
+    let space = rest.find(" ") catch { NotFound { .. } => slash }
+    if space < slash {
+        whole = (small(rest[0..space], 9) ?? return .None).to_f64()
+        start = space + 1
+        while start < slash && rest.byte(start) == ' ' { start += 1 }
+    }
+    let above = small(rest[start..slash], 5) ?? return .None
+    let below = small(rest[slash + 1..rest.len()], 5) ?? return .None
+    if below == 0 { return .None }
+    let value = whole + above.to_f64() / below.to_f64()
+    .Some(TypedNumber { value: if is_negative { -value } else { value }, format: .Some(if below < 10 { "# ?/?" } else { "# ??/??" }) })
+}
+
+/// A day without a year, or a month with one, also with a time after it.
+pub fn parse_day(raw: str, date1904: bool, today: f64) -> Option<TypedNumber> {
+    let text = trim(raw)
+    if text.len() > 40 || !std.text.is_ascii(text) { return .None }
+    let year = (date_parts(std.f64.max(today, 0.0), date1904, 0) ?? return .None).year
+    if day_or_month(text, date1904, year) is .Some(found) { return .Some(found.clone()) }
+    if !text.contains(":") { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) != ' ' { continue }
+        let date = day_or_month(trim_end(text[0..i]), date1904, year) ?? continue
+        let time = parse_time(trim(text[i + 1..text.len()])) ?? continue
+        if time.value >= 1.0 { return .None }
+        return .Some(TypedNumber { value: date.value + time.value, format: .Some("m/d/yyyy h:mm") })
+    }
+    .None
+}
+
+fn day_or_month(text: str, date1904: bool, year: i64) -> Option<TypedNumber> {
+    let cut = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) is '/' | '-' | ' ' {
+            cut = i
+            break
+        }
+    }
+    if cut == 0 || cut == text.len() { return .None }
+    let by_sign = text.byte(cut) != ' '
+    let a = text[0..cut].clone()
+    let b = trim(text[cut + 1..text.len()]).to_owned()
+    if by_sign && b.len() != text.len() - cut - 1 { return .None }
+    // `2024-03`
+    if by_sign && a.len() == 4 && small(a, 4).is_some() { return month_of_year(.Some(small(b, 2) ?? return .None), full_year(a), date1904) }
+    let first_name = month_by_name(a)
+    let month = first_name
+    let other = b.clone()
+    if month.is_none() {
+        month = month_by_name(b)
+        if month.is_some() { other = a.clone() } else if by_sign { month = small(a, 2) }
+    }
+    if month.is_none() { return .None }
+    if small(other, 2) is .Some(day) {
+        if valid_date(.Some(year), month, .Some(day), date1904, "d-mmm") is .Some(found) { return .Some(found.clone()) }
+    }
+    if first_name.is_none() && other == a { return .None }
+    month_of_year(month, full_year(other), date1904)
+}
+
+fn month_of_year(month: Option<u32>, year: Option<i64>, date1904: bool) -> Option<TypedNumber> { valid_date(year, month, .Some(1), date1904, "mmm-yy") }
 
 fn apostrophe(raw: str) -> u64 { if raw.starts_with("'") { 1 } else { 0 } }
 
@@ -171,6 +296,8 @@ pub fn days_in_month(year: i64, month: u32) -> u32 {
 fn valid_date(year: Option<i64>, month: Option<u32>, day: Option<u32>, date1904: bool, format: str) -> Option<TypedNumber> {
     let (y, m, d) = (year ?? return .None, month ?? return .None, day ?? return .None)
     let first: i64 = if date1904 { 1904 } else { 1900 }
+    // Excel has a day that never was.
+    if y == 1900 && m == 2 && d == 29 && !date1904 { return .Some(TypedNumber { value: 60.0, format: .Some(format.clone()) }) }
     if y < first || y > 9999 || m == 0 || m > 12 || d == 0 || d > days_in_month(y, m) { return .None }
     .Some(TypedNumber { value: serial_from_date(y, m, d, date1904), format: .Some(format.clone()) })
 }

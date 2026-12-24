@@ -195,7 +195,7 @@ fn stretches_of(text: str, from: u64, to: u64, tags: Tags, sizes: BlockSizes) ->
     let theme = sheet_model.Theme.usual()
     let x = office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet) catch { office_files.Error { message } => fail error(message) }
     let styles = sheet_parts.StyleSheet.new(x, theme)
-    let about = Context { strings: none, styles, tables: [], date1904: false }
+    let about = Context { strings: none, styles, tables: [], date1904: false, formats: .None }
     if r.read(text, from, to, tags, about)? == .Unordered || r.lacks_numbers { return .None }
     .Some(r.stretches)
 }

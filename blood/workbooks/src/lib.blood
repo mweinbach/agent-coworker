@@ -39,6 +39,8 @@
 /// - Without fonts, the columns of a text file have the usual width.
 /// - A row of a text file that says the same stays as it is. Rust adds empty fields for formulas in it that show nothing.
 /// - Two different files of older formats with the same name can't bring rows for pivot tables in one call.
+/// - A field of a saved text file that starts or ends with a space, or that a program would read as `sep=` at the start of the file,
+///   gets quotes, so it is read again as it was.
 namespace workbooks
 
 /// What went wrong, in words for the person who uses the app.

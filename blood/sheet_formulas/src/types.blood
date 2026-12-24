@@ -70,6 +70,9 @@ pub fn Array.row(a: Array, row: u32) -> [sheet_model.Value] {
 
 pub fn Array.len(a: Array) -> u64 { a.data.len() }
 
+@derive(Default)
+struct FunctionList { places: Vec<u32>, is_column: bool }
+
 /// What a part of a formula gives.
 @derive(Default)
 enum Operand {
@@ -81,6 +84,8 @@ enum Operand {
     Array(Array)
     /// The place of a LAMBDA in [[Calc]].
     Lambda(u32)
+    /// Several of them beside or below each other, for GROUPBY and PIVOTBY.
+    Functions(FunctionList)
     /// The array in a variable, by its place in [[Calc]]. It is taken from there for the time of a call, so functions never
     /// see this.
     Held(u32)

@@ -19,7 +19,7 @@ struct FormattedValue { value: sheet_model.Value, code: str }
 
 /// Reads a JSON value for a cell with a number format. Text that starts with an equals sign is a formula, and an ISO date is
 /// a date, unless the cell is for text.
-fn read_content(value: std.json.Value, typing: Typing, format: sheet_model.NumberFormat, date1904: bool) -> Content fails { Error } {
+fn read_content(value: std.json.Value, typing: Typing, format: sheet_model.NumberFormat, day: Day) -> Content fails { Error } {
     match value {
         .Null => .Empty
         .Bool { value: is_on } => .Value(.Bool(is_on))
@@ -28,17 +28,23 @@ fn read_content(value: std.json.Value, typing: Typing, format: sheet_model.Numbe
             if !std.f64.is_finite(number) { fail error("The number is too large.") }
             .Value(.Number(number))
         }
-        .Str { value: text } => if typing == .ByPerson { typed_content(text, format, date1904) } else { text_content(text, format, date1904) }
+        .Str { value: text } => if typing == .ByPerson { typed_content(text, format, day) } else { text_content(text, format, day.date1904) }
         _ => fail error("A cell takes text, a number, true, false, or null.")
     }
 }
+
+/// The day of a change, for dates without a year, in the numbers of the workbook.
+@derive(Copy)
+struct Day { today: f64, date1904: bool }
+
+fn Editor.day(e: Editor) -> Day { Day { today: e.moment.now, date1904: e.book.date1904 } }
 
 /// Whether text is read as if a person had typed it, or as models write it.
 @derive(Copy, Eq, Show)
 enum Typing { ByPerson, ByModel }
 
-fn typed_content(text: str, format: sheet_model.NumberFormat, date1904: bool) -> Content {
-    match sheet_model.parse_typed(text, format, date1904) {
+fn typed_content(text: str, format: sheet_model.NumberFormat, day: Day) -> Content {
+    match sheet_model.parse_typed_on(text, format, day.date1904, day.today) {
         .Empty => .Empty
         .Formula(formula) => .Formula(formula)
         .Value { value, format: code } => match code {
@@ -218,12 +224,19 @@ fn Editor.set_style(mut e: Editor, sheet: u64, row: u32, col: u32, style: u32) f
 
 /// The style that is another one with some changes.
 fn Editor.patched(mut e: Editor, base: u32, patch: sheet_parts.StylePatch) -> u32 fails { Error } {
-    let tree = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    let tree = e.open_formats()?
     let style = e.file.styles.patched(mut e.file.package.trees[tree], base.to_u64(), patch) catch {
         sheet_parts.Error { message } => fail error(message)
     }
     e.show_new_styles(tree, style)
     style.to_u32()
+}
+
+/// The styles of the file, ready for a new one for cells.
+fn Editor.open_formats(mut e: Editor) -> u64 fails { Error } {
+    let (tree, count) = e.file.change_formats() catch { sheet_files.Error { message } => fail error(message) }
+    if count is .Some(all) && all > 0 { e.show_new_styles(tree, all - 1) }
+    tree
 }
 
 /// Gives the model the styles that are new in the file, up to `last`.

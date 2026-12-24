@@ -414,7 +414,7 @@ fn Editor.make_pivot_style(mut e: Editor, look: PivotLook, format: Option<str>, 
         }
     }
     let style = if (patch == sheet_parts.StylePatch {}) { look.base } else { e.patched(look.base, patch)? }
-    let tree = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    let tree = e.open_formats()?
     let button: sheet_parts.PivotButton = if look.role is .Heading { .Shown } else { .Hidden }
     let made = e.file.styles.with_pivot_button(mut e.file.package.trees[tree], style.to_u64(), button) catch {
         sheet_parts.Error { message } => fail error(message)

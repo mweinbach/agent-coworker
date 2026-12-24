@@ -222,9 +222,9 @@ fn Values.against_items(
     let siblings = v.sums.tree(side).nodes[line[level].to_u64()].children.view_of()
     let place = (if side == .Rows { v.row_places[node.to_u64()] } else { v.column_places[node.to_u64()] }).to_u64()
     let base: u32 = match field.base_item {
-        // The first item has none before it, and the last none after it.
-        .Previous => if place == 0 { return .None } else { siblings[place - 1] }
-        .Next => if place + 1 >= siblings.len() { return .None } else { siblings[place + 1] }
+        // The first item has none before it, and the last none after it. They are 100% of themselves, without a difference.
+        .Previous => if place == 0 { node } else { siblings[place - 1] }
+        .Next => if place + 1 >= siblings.len() { node } else { siblings[place + 1] }
         .Item(_) => {
             let item = v.bases[data].item ?? return .Some(.Error(.Na))
             v.sums.tree(side).find(line[level], item) ?? return .Some(.Error(.Na))

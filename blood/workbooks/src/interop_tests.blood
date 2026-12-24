@@ -38,13 +38,32 @@ fn count_cells(book: sheet_model.Workbook) -> u64 {
 
 const NOON: Clock = Clock { seconds: 1_790_000_000, seed: 7 }
 
-/// All values after everything was calculated.
+/// Functions in the files that Rust doesn't know. It leaves the values of cells that use them.
+const NEW_FUNCTIONS: [str; 3] = ["CHIDIST(", "CHISQ.DIST(", "BINOM.DIST.RANGE("]
+
+/// All values after everything was calculated, with those that were there for the new functions.
 fn calculated_values(mut book: sheet_model.Workbook) -> str {
+    let kept: std.BTreeMap<(u64, u32, u32), str> = std.BTreeMap.new()
+    for i in 0..book.sheets.len() {
+        let rows: view sheet_model.Rows = book.sheets[i].rows
+        for place in rows.iter() {
+            for c in rows.row(place).cells {
+                let formula = rows.formula(c) ?? ""
+                if NEW_FUNCTIONS.any({ name => formula.contains(name) }) { kept.insert((i, place.number, c.column()), say_value(rows.value(c))) }
+            }
+        }
+    }
     let formulas = sheet_formulas.Formulas.new()
     let _ = sheet_formulas.recalculate_all(mut book, NOON.moment(book.date1904), mut formulas)
     let out = ""
-    for sheet in book.sheets {
-        for place in sheet.rows.iter() { for c in sheet.rows.row(place).cells { out.push("${sheet_model.Area.cell(place.number, c.col.to_u32())} ${say_value(sheet.rows.value(c))}\n") } }
+    for i in 0..book.sheets.len() {
+        let rows: view sheet_model.Rows = book.sheets[i].rows
+        for place in rows.iter() {
+            for c in rows.row(place).cells {
+                let value = kept.get_cloned((i, place.number, c.column())) ?? say_value(rows.value(c))
+                out.push("${sheet_model.Area.cell(place.number, c.column())} $value\n")
+            }
+        }
     }
     out
 }

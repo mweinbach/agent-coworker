@@ -26,6 +26,10 @@ struct Variable {
 
 struct Lambda {
     params: Vec<u32>
+    /// Which of these can be left out.
+    optional: Vec<bool> = []
+    /// The place of a function in [[FUNCTIONS]] plus one, when its name stands for it as in `BYROW(A1:C3,SUM)`.
+    native: u32 = 0
     /// Where the parts of its body are.
     start: u64
     end: u64
@@ -58,6 +62,8 @@ struct Calc {
     lookups: Lookups
     /// Number formats that TEXT was given.
     formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
+    /// The pattern that was used last.
+    pattern: Option<KnownPattern> = .None
     /// Room for the values of a call.
     spare: Vec<Vec<sheet_model.Value>> = []
 }
@@ -410,12 +416,24 @@ fn Calc.variable(c: Calc, e: Env, small: u32) -> Option<Operand> {
     .None
 }
 
+/// What a function without a call is as a value. The name of a function alone is just a name that nothing has.
+fn Calc.no_value(c: Calc, lambda: u32) -> Stop { .Error(if c.lambdas[lambda.to_u64()].native > 0 { .Name } else { .Calc }) }
+
 fn Calc.name(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node) -> Operand fails { Stop } {
     if n.link == 0 {
         if c.variable(e, n.b) is .Some(value) { return value }
     }
     let sheet = c.sheet_of(book, e, n.link)?
-    let program = c.name_program(book, sheet, n.a, n.b) ?? fail .Error(.Name)
+    let known = c.name_program(book, sheet, n.a, n.b)
+    if known.is_none() && n.link == 0 {
+        // The name of a function without parentheses stands for the function.
+        let written = c.code.text(n.a).to_owned()
+        let start = after_start(written, BY_NAME) ?? 0
+        let function = function_at(written[start..written.len()]) ?? fail .Error(.Name)
+        c.lambdas.push(Lambda { params: [], native: function.to_u32() + 1, start: 0, end: 0, variables: 0 })
+        return .Lambda((c.lambdas.len() - 1).to_u32())
+    }
+    let program = known ?? fail .Error(.Name)
     if program == UNREADABLE {
         let name = c.code.text(n.a).to_owned()
         fail c.unsupported("the name $name, which cannot be read")
@@ -509,7 +527,7 @@ fn Calc.kept(c: Calc, move value: Operand) -> Operand {
 
 /// Drops the variables from `mark` on, unless the result is a LAMBDA, which can use them.
 fn Calc.release(mut c: Calc, mark: u64, lambdas: u64, move result: Operand) -> Operand {
-    if result is .Lambda(_) { return result }
+    if result is .Lambda(_) | .Functions(_) { return result }
     let own = result
     if own is .Held(at) {
         if at.to_u64() >= mark { own = std.mem.take(mut c.variables[at.to_u64()].value) }
@@ -526,6 +544,7 @@ fn Calc.release(mut c: Calc, mark: u64, lambdas: u64, move result: Operand) -> O
 /// Calls a LAMBDA.
 fn Calc.apply(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, lambda: u32, move args: Vec<Operand>) -> Operand fails { Stop } {
     let at = lambda.to_u64()
+    if c.lambdas[at].native > 0 { return c.apply_native(mut s, book, e.deeper()?, (c.lambdas[at].native - 1).to_u64(), args)? }
     if args.len() > c.lambdas[at].params.len() { fail .Error(.Value) }
     c.spend(CALL_WORK)?
     let mark = c.variables.len()
@@ -535,11 +554,32 @@ fn Calc.apply(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: E
     own.origin = .None
     for i in 0..c.lambdas[at].params.len() {
         let name = c.lambdas[at].params[i]
+        if i >= args.len() && !c.lambdas[at].optional[i] { fail .Error(.Value) }
         let value: Operand = if i < args.len() { std.mem.take(mut args[i]) } else { .Missing }
         own.variables = c.bind(own, name, value)?
     }
     let result = c.evaluate(mut s, book, own, c.lambdas[at].start, c.lambdas[at].end)?
     c.release(mark, lambdas, result)
+}
+
+/// Calls a function that was given by its name.
+fn Calc.apply_native(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, at: u64, move args: Vec<Operand>) -> Operand fails { Stop } {
+    let count = args.len().to_u32()
+    let function = FUNCTIONS[at]
+    if count < function.min || count > function.max { fail .Error(.Value) }
+    c.spend(CALL_WORK)?
+    let own = e
+    own.arrays = true
+    own.origin = .None
+    let node = Node { part: .Call, op: at.to_u16(), a: count }
+    if function.kind == .Lazy {
+        if !(function.fun is .Iferror | .Ifna) && !(function.fun == .If && count == 3) { fail c.unsupported("${function_name(at)} given to another function") }
+        node.part = .Lazy
+        return c.map(book, own, node, args)?
+    }
+    for given in mut args { s.push(std.mem.take(mut given)) }
+    c.call(mut s, book, own, node)?
+    s.pop() catch { NotFound { .. } => .Missing }
 }
 
 // Operators and functions
@@ -619,6 +659,12 @@ fn Calc.call_scalar(mut c: Calc, book: sheet_model.Workbook, e: Env, at: u64, v:
         .Finance => c.finance_scalar(fun, v)?
         .Dates => c.dates_scalar(book, fun, v)?
         .Lookup => c.lookup_scalar(fun, v)?
+        .Engineering => c.engineering_scalar(fun, v)?
+        .Complex => c.complex_scalar(fun, v)?
+        .Bonds => c.bonds_scalar(book, fun, v)?
+        .Distributions => c.distributions_scalar(fun, v)?
+        .Letters => letters_scalar(fun, v)?
+        .Patterns => c.patterns_scalar(fun, v)?
         _ => fail .Error(.Name)
     }
 }
@@ -635,6 +681,13 @@ fn Calc.call_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, at: u64, 
         .Finance => c.finance_operands(book, e, fun, args)?
         .Arrays => c.arrays_operands(book, e, fun, args)?
         .Pivot => c.pivot_operands(book, e, args)?
+        .Complex => c.complex_operands(book, fun, args)?
+        .Regression => c.regression_operands(book, e, fun, args)?
+        .Bonds => c.bonds_operands(book, e, args)?
+        .Distributions => c.distributions_operands(book, e, fun, args)?
+        .Letters => c.letters_operands(book, e, args)?
+        .Patterns => c.patterns_operands(book, e, args)?
+        _ => fail .Error(.Name)
     }
 }
 
@@ -650,7 +703,12 @@ fn Calc.call(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: En
                 args[i] = c.kept(value)
             }
         }
-        let result = try c.call_calls(mut s, book, own, FUNCTIONS[n.op.to_u64()].fun, args)
+        let fun = FUNCTIONS[n.op.to_u64()].fun
+        let result = match FUNCTIONS[n.op.to_u64()].subject {
+            .Databases => try c.databases_calls(mut s, book, own, fun, args)
+            .Grouping => try c.grouping_calls(mut s, book, own, fun, args)
+            _ => try c.call_calls(mut s, book, own, fun, args)
+        }
         c.finish(mut s, result)?
         return
     }
@@ -678,7 +736,8 @@ fn Calc.single(mut c: Calc, book: sheet_model.Workbook, e: Env, operand: Operand
         .Missing => .Empty
         .Array(array) => array.data[0].clone()
         .Union(_) => fail .Error(.Value)
-        .Lambda(_) => fail .Error(.Calc)
+        .Lambda(lambda) => fail c.no_value(lambda)
+        .Functions(_) => fail .Error(.Calc)
         .Held(at) => {
             if c.variables[at.to_u64()].value is .Array(array) { array.data[0].clone() } else { .Empty }
         }
@@ -827,7 +886,8 @@ fn Calc.fetch(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Arra
         .Area(place) => c.load(book, place)?
         .Missing => Array.single(.Empty)
         .Union(_) => fail .Error(.Value)
-        .Lambda(_) => fail .Error(.Calc)
+        .Lambda(lambda) => fail c.no_value(lambda)
+        .Functions(_) => fail .Error(.Calc)
         .Held(at) => c.kept_array(at)
     }
 }

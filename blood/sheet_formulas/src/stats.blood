@@ -37,60 +37,19 @@ fn Calc.stats_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_mod
             if deviation <= 0.0 || size < 1.0 { fail .Error(.Num) }
             number(normal_quantile(1.0 - alpha / 2.0)? * deviation / std.f64.sqrt(std.f64.trunc(size)))
         }
-        .ExponDist => {
+        .ExponDist | .Expondist => {
             let x = to_number(v[0])?
             let rate = to_number(v[1])?
             if x < 0.0 || rate <= 0.0 { fail .Error(.Num) }
             let below = std.f64.exp(-rate * x)
             number(if to_bool(v[2])? { 1.0 - below } else { rate * below })
         }
-        .PoissonDist => {
-            let k = whole_at(v, 0, 0.0)?
-            let average = to_number(v[1])?
-            if k < 0 || average < 0.0 || k > 100_000 { fail .Error(.Num) }
-            if !to_bool(v[2])? { return number(poisson(k, average)) }
-            c.spend(k.to_u64() / STEPS)?
-            let total = 0.0
-            for i in 0..=k { total += poisson(i, average) }
-            number(total)
-        }
-        _ => {
-            let k = whole_at(v, 0, 0.0)?
-            let n = whole_at(v, 1, 0.0)?
-            let p = to_number(v[2])?
-            if k < 0 || k > n || !(p >= 0.0 && p <= 1.0) || n > 100_000 { fail .Error(.Num) }
-            if !to_bool(v[3])? { return number(binomial(k, n, p)) }
-            c.spend(k.to_u64() / STEPS)?
-            let total = 0.0
-            for i in 0..=k { total += binomial(i, n, p) }
-            number(total)
-        }
+        _ => fail .Error(.Name)
     }
 }
 
-fn poisson(k: i64, average: f64) -> f64 {
-    let log = if average == 0.0 && k == 0 { 0.0 } else { k.to_f64() * std.f64.ln(average) }
-    std.f64.exp(log - average - log_factorial(k))
-}
-
-fn binomial(k: i64, n: i64, p: f64) -> f64 {
-    let ways = log_factorial(n) - log_factorial(k) - log_factorial(n - k)
-    std.f64.exp(ways + log_power(k, p) + log_power(n - k, 1.0 - p))
-}
-
-fn log_power(count: i64, p: f64) -> f64 { if count == 0 { 0.0 } else { count.to_f64() * std.f64.ln(p) } }
-
-fn log_factorial(n: i64) -> f64 {
-    if n < 20 {
-        let product = 1.0
-        for i in 1..=n { product *= i.to_f64() }
-        return std.f64.ln(product)
-    }
-    // The series of Stirling is exact to the last digit from here on.
-    let x = n.to_f64() + 1.0
-    let r = 1.0 / (x * x)
-    (x - 0.5) * std.f64.ln(x) - x + 0.5 * std.f64.ln(2.0 * std.f64.PI) + (1.0 / 12.0 - r * (1.0 / 360.0 - r * (1.0 / 1260.0 - r / 1680.0))) / x
-}
+/// ln(n!)
+fn log_factorial(n: i64) -> f64 { log_gamma(n.to_f64() + 1.0) }
 
 fn normal_density(x: f64) -> f64 { std.f64.exp(-x * x / 2.0) / std.f64.sqrt(2.0 * std.f64.PI) }
 

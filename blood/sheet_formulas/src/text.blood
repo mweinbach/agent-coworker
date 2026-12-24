@@ -111,6 +111,9 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
         }
         .Value => {
             if v[0] is .Bool(_) { fail .Error(.Value) }
+            if v[0] is .Text(text) && text_to_serial(text, book.date1904).is_none() {
+                if sheet_model.parse_day(text, book.date1904, c.now) is .Some(day) { return number(day.value) }
+            }
             number(to_serial(v[0], book.date1904)?)
         }
         .Numbervalue => number_value(v)?
@@ -142,7 +145,9 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
         .Unicode => .Number(first_letter(to_text(v[0])?)?.to_f64())
         .Textbefore | .Textafter => c.text_beside(fun, v, [to_text(v[1])?])?
         .Datevalue => {
-            let found = sheet_model.parse_date_time(to_text(v[0])?, book.date1904) ?? fail .Error(.Value)
+            let text = to_text(v[0])?
+            // Without a year, a day is in this one.
+            let found = sheet_model.parse_date_time(text, book.date1904) ?? sheet_model.parse_day(text, book.date1904, c.now) ?? fail .Error(.Value)
             number(std.f64.floor(found.value))
         }
         _ => {
@@ -357,9 +362,9 @@ fn split_point(v: [sheet_model.Value], text: str, separators: [str]) -> Option<C
     for own in separators { is_empty = is_empty && own.is_empty() }
     if is_empty { return .Some(if nth > 0 { Cut { start: 0, end: 0 } } else { Cut { start: text.len(), end: text.len() } }) }
     let ignores_case = whole_at(v, 3, 0.0)? != 0
-    let searched = if ignores_case { std.text.ascii_lower_str(text) } else { text.clone() }
+    let searched = if ignores_case { small_in_place(text) } else { text.clone() }
     let wanted: Vec<str> = []
-    for own in separators { if !own.is_empty() { wanted.push(if ignores_case { std.text.ascii_lower_str(own) } else { own.clone() }) } }
+    for own in separators { if !own.is_empty() { wanted.push(if ignores_case { small_in_place(own) } else { own.clone() }) } }
     let found: Vec<Cut> = []
     // The end of the text can count as a separator, or its start when they are counted from the end.
     let end_counts = whole_at(v, 4, 0.0)? != 0
@@ -454,13 +459,20 @@ fn Calc.split_text(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Opera
     let between_cols: Vec<str> = if is_missing(args, 1) { [] } else { c.texts_of(book, args[1])? }
     let between_rows: Vec<str> = if is_missing(args, 2) { [] } else { c.texts_of(book, args[2])? }
     let skips_empty = !is_missing(args, 3) && to_bool(c.single(book, e, args[3])?)?
-    if c.number_of(book, e, args, 4, 0.0)? != 0.0 { fail c.unsupported("TEXTSPLIT that ignores case") }
+    // The places are looked for in small letters, and the text is cut as it is.
+    let ignores_case = c.number_of(book, e, args, 4, 0.0)? != 0.0
+    if ignores_case {
+        between_cols = small_separators(between_cols)
+        between_rows = small_separators(between_rows)
+    }
     let pad: sheet_model.Value = if is_missing(args, 5) { .Error(.Na) } else { c.single(book, e, args[5])? }
     c.spend(text.len() * (between_cols.len() + between_rows.len()) / STEPS)?
     let table: Vec<Vec<str>> = []
     let width: u64 = 1
-    for row in split(text, between_rows, skips_empty) {
-        let parts = split(row, between_cols, skips_empty)
+    let rows = Separators { all: between_rows, ignores_case, skips_empty }
+    let cols = Separators { all: between_cols, ignores_case, skips_empty }
+    for row in rows.split(text) {
+        let parts = cols.split(row)
         width = std.num.max(width, parts.len())
         table.push(parts)
     }
@@ -471,15 +483,38 @@ fn Calc.split_text(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Opera
     }?
 }
 
-fn split(text: str, separators: [str], skips_empty: bool) -> Vec<str> {
+fn small_separators(separators: [str]) -> Vec<str> {
+    let small: Vec<str> = []
+    for own in separators { small.push(small_in_place(own)) }
+    small
+}
+
+/// Small letters, as far as they take as many bytes as the large ones, so that places stay the same.
+fn small_in_place(text: str) -> str {
+    if std.text.is_ascii(text) { return std.text.ascii_lower_str(text) }
+    let out = ""
+    for letter in text.chars() {
+        let one = ""
+        one.push_scalar(letter)
+        let small = lower(one)
+        out.push(if small.len() == one.len() { small } else { one })
+    }
+    out
+}
+
+/// What a text is cut at. With `ignores_case` they are in small letters.
+struct Separators { all: Vec<str>, ignores_case: bool, skips_empty: bool }
+
+fn Separators.split(own: Separators, text: str) -> Vec<str> {
+    let searched = if own.ignores_case { small_in_place(text) } else { "" }
     let parts: Vec<str> = []
     let start: u64 = 0
     let at: u64 = 0
     while at < text.len() {
         let size: u64 = 0
-        for i in 0..separators.len() {
-            if !separators[i].is_empty() && std.text.matches_at(text, at, separators[i]) {
-                size = separators[i].len()
+        for i in 0..own.all.len() {
+            if !own.all[i].is_empty() && std.text.matches_at(if own.ignores_case { searched } else { text }, at, own.all[i]) {
+                size = own.all[i].len()
                 break
             }
         }
@@ -487,10 +522,10 @@ fn split(text: str, separators: [str], skips_empty: bool) -> Vec<str> {
             at += std.text.decode_char(text, at).len
             continue
         }
-        if at > start || !skips_empty { parts.push(text[start..at].clone()) }
+        if at > start || !own.skips_empty { parts.push(text[start..at].clone()) }
         at += size
         start = at
     }
-    if at > start || !skips_empty { parts.push(text[start..at].clone()) }
+    if at > start || !own.skips_empty { parts.push(text[start..at].clone()) }
     parts
 }

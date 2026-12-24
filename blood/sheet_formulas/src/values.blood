@@ -33,6 +33,7 @@ pub fn text_to_number(text: str) -> Option<f64> { text_to_serial(text, false) }
 pub fn text_to_serial(text: str, date1904: bool) -> Option<f64> {
     if sheet_model.parse_number(text) is .Some(n) { return .Some(n.value) }
     if sheet_model.parse_date_time(text, date1904) is .Some(n) { return .Some(n.value) }
+    if sheet_model.trim(text).contains(" ") { if sheet_model.parse_fraction(text) is .Some(n) { return .Some(n.value) } }
     .None
 }
 

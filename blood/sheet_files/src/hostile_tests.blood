@@ -90,7 +90,7 @@ test "reading stops at a number of cells and the rest stays" {
     for r in 1..41 { rows.push("<row r=\"$r\"><c r=\"A$r\"><v>$r</v></c><c r=\"C$r\"><f>A$r</f><v>$r</v></c></row>") }
     let theme = sheet_model.Theme.usual()
     let x = office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet)?
-    let about = Context { strings: SharedStrings {}, styles: sheet_parts.StyleSheet.new(x, theme), tables: [], date1904: false }
+    let about = Context { strings: SharedStrings {}, styles: sheet_parts.StyleSheet.new(x, theme), tables: [], date1904: false, formats: .Some(1) }
     for most in [0u64, 1, 2, 7, 79, 80, 100] {
         let r = CellReader.new(most)
         assert r.read(rows, 0, rows.len(), Tags.new(""), about)? == .Done

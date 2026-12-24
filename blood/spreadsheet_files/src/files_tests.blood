@@ -1,7 +1,7 @@
 namespace spreadsheet_files
 
 test "reading has a limit, and refuses folders, links and pipes" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-read")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -22,12 +22,12 @@ test "reading has a limit, and refuses folders, links and pipes" {
     }
 }
 
-fn replace_problem(path: str, source: std.sys.Stat) -> str needs { std.sys.Fs } {
+fn replace_problem(path: str, source: std.sys.Stat) -> str needs { FileTraits, std.sys.Fs } {
     match (try replace_file(path, b"newer", source)) { .Ok(_) => "ok", .Err(e) => e.message.clone() }
 }
 
 test "a save keeps the permissions and refuses links and read-only files" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-mode")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -58,6 +58,67 @@ test "a save keeps the permissions and refuses links and read-only files" {
     }
 }
 
+/// What a program of the system prints.
+fn printed(program: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let done = std.sys.Process.run(std.sys.Command { program: program.clone(), args: args.to_vec(), cwd: "/", stdout: .Capture, stderr: .Null, timeout_ns: 0 })?
+    done.stdout
+}
+
+/// A disk that fails when `newer` is written into a file that was there before.
+priv layer BrokenWrites: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at > 0 && bytes.len < 5 { fail std.sys.io_of(std.os.EIO, "file") }
+        std.sys.Fs.write_at(fd, at, if bytes == b"newer" { bytes[0..3] } else { bytes })?
+    }
+    ..
+}
+
+test "a file with a second name is changed under both" {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        d.put("one.csv", b"a rather long text")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(d.at("one.csv")), std.path.OsPath.from_str(d.at("two.csv")))?
+        for text in ["short", "a text that is longer than the first one"] {
+            let version = replace_file(d.at("one.csv"), std.bytes.of_str(text), std.sys.Fs.lstat(d.at("one.csv"))?)?
+            assert d.bytes("one.csv")? == std.bytes.of_str(text) && d.bytes("two.csv")? == std.bytes.of_str(text)
+            assert version.fingerprint == file_version(d.at("one.csv"))?.fingerprint
+        }
+        assert std.sys.Fs.lstat(d.at("one.csv"))?.file_id() == std.sys.Fs.lstat(d.at("two.csv"))?.file_id()
+        // A disk that fails in the middle leaves the old contents.
+        provide { BrokenWrites } {
+            let message = replace_problem(d.at("one.csv"), std.sys.Fs.lstat(d.at("one.csv"))?)
+            assert message.starts_with("The file could not be saved: ")
+        }
+        assert d.bytes("two.csv")? == b"a text that is longer than the first one".to_vec()
+        assert d.names()? == ["one.csv", "two.csv"]
+    }
+}
+
+test "a save keeps the access list and the marks of a file" {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
+        if !(std.os.target() is .MacOs) { return }
+        let tmp = std.r#test.TempDir.with_prefix("sheet-access")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        for (name, rule) in [("a.csv", "everyone deny execute"), ("b.csv", "everyone deny delete")] {
+            let file = d.at(name)
+            d.put(name, b"old")?
+            let _ = printed("/bin/chmod", ["+a", rule.clone(), file.clone()])?
+            let _ = printed("/usr/bin/xattr", ["-w", "test.mark", "mine", file.clone()])?
+            assert printed("/bin/ls", ["-le", file.clone()])?.contains(rule)
+            let _ = replace_file(file, b"new", std.sys.Fs.lstat(file)?)?
+            assert d.bytes(name)? == b"new".to_vec()
+            assert printed("/bin/ls", ["-le", file.clone()])?.contains(rule)
+            assert printed("/usr/bin/xattr", ["-p", "test.mark", file.clone()])?.trim() == "mine"
+        }
+        assert d.names()? == ["a.csv", "b.csv"]
+        // The folder of the test has to go.
+        let _ = printed("/bin/chmod", ["-N", d.at("b.csv")])?
+    }
+}
+
 test "names say what a file is" {
     assert written_kind("/a/b.CSV") == .Some(.Csv) && written_kind("b.tsv") == .Some(.Csv)
     for name in ["a.xlsx", "a.XLSM", "a.b.xltx", "a.xltm", "a.xlam"] { assert written_kind(name) == .Some(.Xlsx) && read_kind(name) == .Some(.Xlsx) }
@@ -66,7 +127,7 @@ test "names say what a file is" {
 }
 
 test "a path has to lead to a file in the workspace" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-path")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -99,7 +160,7 @@ test "only a name can be saved as" {
 }
 
 test "only staged files are recognized and old ones go away" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-stage")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -129,7 +190,7 @@ test "only staged files are recognized and old ones go away" {
 }
 
 test "ids are of the usual kind and differ" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let one = unique_id("a", 0)
         assert one.len() == 36 && one.byte(14) == '4' && "89ab".contains(one[19..20])
         assert one != unique_id("a", 0)

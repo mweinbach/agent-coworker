@@ -1,0 +1,50 @@
+/// Tests of freeing what no cell has any more.
+namespace sheet_model
+
+/// All cells in words, without any numbers of texts and extras.
+fn said_cells(r: Rows) -> str {
+    let out = ""
+    for place in r.iter() {
+        for cell in r.row(place).cells {
+            let array = if r.extra(cell) is .Some(own) { if own.array is .Some(area) { "$area" } else { "-" } } else { "" }
+            out.push("${place.number}/${cell.column()} ${r.formula(cell)} ${r.text(cell)} $array\n")
+        }
+    }
+    out
+}
+
+test "texts, formulas and extras that nothing has any more are freed, and every earlier state stays right" {
+    let r = Rows {}
+    for row in 0u32..600 { r.set_value(row, 0, .Text("the text that this row had from the start, $row")) }
+    let undo: Vec<RowsBefore> = []
+    let states: Vec<str> = [said_cells(r)]
+    let largest: u64 = 0
+    for turn in 0u32..60 {
+        r.start_watching()
+        for i in 0u32..400 {
+            r.set_value(i, 1, .Text("a text that is only here for one turn, and then is gone: $turn and $i"))
+            r.set_formula(i, 2, "SUM(A$i:B$i)*$turn+${turn * 1000 + i}")
+            r.set_extra(i, 2, CellExtra { array: .Some(Area.new(turn, i, turn, i)) })
+        }
+        undo.push(r.stop_watching() ?? RowsBefore {})
+        states.push(said_cells(r))
+        // Only the last few states are kept.
+        if undo.len() > 3 {
+            for i in 0..3u64 { undo[i] = std.mem.replace(mut undo[i + 1], RowsBefore {}) }
+            let _ = undo.try_pop()
+        }
+        if Tidying.start(mut r) is .Some(own) {
+            let t = own
+            for before in mut undo { t.tidy(mut before) }
+            t.finish(mut r)
+        }
+        assert said_cells(r) == states[turn.to_u64() + 1]
+        largest = std.num.max(largest, r.pool_bytes())
+    }
+    // Everything together would be more than 6 MB.
+    assert largest < 3_500_000
+    for i in 0..3u64 {
+        let _ = r.go_back(undo.pop()?)
+        assert said_cells(r) == states[59 - i]
+    }
+}

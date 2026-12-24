@@ -273,3 +273,42 @@ test "exponents, commas and room for digits are as in Excel" {
     assert shown_as("?,?????????", .Number(1_234_567.0)) == "    1,234,567"
     assert shown_as(",0", .Number(-1_234_567.0)) == "-,1234567"
 }
+
+test "days without a year are in the year of today" {
+    let general = NumberFormat.parse("General")
+    // June 1, 2025
+    let today = 45_809.0
+    let cases: [(str, f64, str); 19] = [
+        ("3/4", 45720.0, "d-mmm"), ("3-4", 45720.0, "d-mmm"), ("4 Mar", 45720.0, "d-mmm"), ("4-Mar", 45720.0, "d-mmm"), ("Mar 4", 45720.0, "d-mmm"), ("march-4", 45720.0, "d-mmm")
+        ("12/31", 46022.0, "d-mmm"), ("3/45", 16497.0, "mmm-yy"), ("3/2024", 45352.0, "mmm-yy"), ("Mar 2024", 45352.0, "mmm-yy"), ("Mar-45", 16497.0, "mmm-yy"), ("2024-03", 45352.0, "mmm-yy")
+        ("2/29", 47150.0, "mmm-yy"), ("3/4 6:00", 45720.25, "m/d/yyyy h:mm"), ("4 Mar 6:00 PM", 45720.75, "m/d/yyyy h:mm"), ("2/29/1900", 60.0, "m/d/yyyy")
+        ("1 1/2", 1.5, "# ?/?"), ("-2 3/16", -2.1875, "# ??/??"), ("0 3/4", 0.75, "# ?/?")
+    ]
+    for case in cases {
+        let .Value { value, format } = parse_typed_on(case.0, general, false, today) else { fail WrongText { text: case.0.clone() } }
+        assert value == .Number(case.1)
+        assert (format ?? "") == case.2
+    }
+    for text in ["13/4", "0/4", "3/", "/4", "3/4/", "Mar", "4 March x", "x 4", "3 4", "4 5 Mar", "1/2/3/4", "Mar 4 25:00", "3/4 x", "1 1/0", "-", "1 -2", "'3/4"] {
+        assert parse_typed_on(text, general, false, today) is .Text(_)
+    }
+    // In a cell for fractions or percentages.
+    assert parse_typed_on("3/4", NumberFormat.parse("# ?/?"), false, today) == .Value { value: .Number(0.75), format: .Some("# ?/?") }
+    assert parse_typed_on("3/4", NumberFormat.parse("@"), false, today) == .Text("3/4")
+    assert parse_typed_on("7", NumberFormat.parse("0%"), false, today) == .Value { value: .Number(0.07), format: .None }
+    // The other system of dates.
+    assert parse_typed_on("3/4", general, true, today - DAYS_1904) == .Value { value: .Number(45720.0 - DAYS_1904), format: .Some("d-mmm") }
+    // Numbers have 15 digits.
+    assert parse_typed_on("1234567890123456789", general, false, today) == .Value { value: .Number(1234567890123450000.0), format: .None }
+    assert parse_typed_on("0.12345678901234567", general, false, today) == .Value { value: .Number(0.123456789012345), format: .None }
+    // What is a text shows a mark, or it would become a day when it is typed again.
+    let book = Workbook.new(.Xlsx)
+    book.sheets = [Sheet.named("S")]
+    book.sheets[0].rows.set_value(0, 0, .Text("3/4"))
+    book.sheets[0].rows.set_value(0, 1, .Text("3/x"))
+    let formats = FormatCache {}
+    for (col, wanted) in [(0u32, "'3/4"), (1u32, "3/x")] {
+        let .Some(cell) = book.sheets[0].cell(0, col) else { fail WrongText { text: "no cell" } }
+        assert book.input(book.sheets[0], cell, mut formats) == wanted
+    }
+}

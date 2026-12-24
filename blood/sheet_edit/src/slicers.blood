@@ -102,11 +102,18 @@ fn years_of(cache: sheet_model.PivotCache, field: u32, date1904: bool) -> Option
     })
 }
 
-/// Writes what is chosen in the pivot tables into the slicers and timelines that filter them.
-fn Editor.sync_slicers(mut e: Editor, links: [SlicerLink], done: [FoundPivot], change: CacheChange) fails { Error } {
+/// Writes what is chosen in the pivot tables into the slicers and timelines that filter them. Those of a field that the data no
+/// longer has go away, as Excel would repair the file otherwise. Gives their names.
+fn Editor.sync_slicers(mut e: Editor, links: [SlicerLink], done: [FoundPivot], change: CacheChange) -> Vec<str> fails { Error } {
     let cache: view sheet_model.PivotCache = change.cache
+    let lost: Vec<str> = []
     for link in links {
-        let field = cache.field(link.field) ?? continue
+        let .Some(field) = cache.field(link.field) else {
+            let is_own = false
+            for pivot in done { if link.has(pivot.sheet, pivot.pivot.name) { is_own = true } }
+            if is_own && change.old.field(link.field).is_some() { for name in e.remove_slicer_cache(link.part)? { lost.push(name.clone()) } }
+            continue
+        }
         let own: Vec<u64> = []
         for i in 0..done.len { if done[i].pivot.obstacle.is_none() && link.has(done[i].sheet, done[i].pivot.name) { own.push(i) } }
         if own.is_empty() { continue }
@@ -125,6 +132,7 @@ fn Editor.sync_slicers(mut e: Editor, links: [SlicerLink], done: [FoundPivot], c
         for i in own { pivots.push(done[i].pivot.clone()) }
         sheet_files.set_items(mut e.file.package.trees[at], slicer_items(pivots, change, field, falls, e.moment.now)?)
     }
+    lost
 }
 
 /// What a timeline shows for the first pivot table that it filters.

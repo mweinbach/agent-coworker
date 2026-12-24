@@ -267,6 +267,22 @@ test "slicers follow the column of their table" {
     assert e.no_slicers()? == ""
 }
 
+test "a slicer goes away with the field that it filters" {
+    let e = with_slicer("Region")?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Product"}"#)?
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!A1","value":"Area"}"#)?
+    let start = e.version()
+    let report = e.does(r#"{"op":"refresh_pivot"}"#)?
+    assert report.steps[0].contains("This took \"Region\" away")
+    let wrong = "${e.odd_pivot()?}${e.odd_name()?}${e.broken_link()?}"
+    assert wrong == ""
+    let left = e.all_slicers()
+    assert left.len() == 1 && left[0].name == "Product"
+    assert !e.part("xl/workbook.xml")?.contains("Slicer_Region")
+    assert e.restore(start)
+    assert e.all_slicers().len() == 2
+}
+
 test "the look of a box can be changed" {
     let e = with_slicer("Region")?
     e.pivots_with_ops(r#"{"op":"change_slicer","slicer":"Region","caption":"Where <&>","columns":3,"row_height":24,"show_caption":false}"#)?
@@ -384,4 +400,14 @@ test "a new slicer has a name that no other has, also without a box" {
     let e = old.reopened([Swap { part: part.clone(), old: entry, new: "$entry${entry.replace("name=\"Region\"", "name=\"Product\"")}" }])?
     e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Product"}"#)?
     assert e.part(part)?.contains("name=\"Product 1\"")
+}
+
+test "a slicer needs room among the drawings of its sheet" {
+    let e = with_slicer("Region")?
+    let part = ""
+    for name in e.part_list()? { if name.starts_with("xl/drawings/drawing") { part = name.clone() } }
+    let shape = r#"<xdr:oneCellAnchor><xdr:from><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="9" cy="9"/><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="9" name="S"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"#
+    let full = e.reopened([Swap { part, old: "</xdr:wsDr>", new: "${std.text.repeat(shape, 1_998)}</xdr:wsDr>" }])?
+    let _ = full.run_text(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Product"}"#)?
+    assert full.failure(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Sales"}"#).contains("The sheet has too many drawings.")
 }

@@ -97,7 +97,7 @@ priv layer NoLocks: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a new file needs no hard links, and never takes a name that is taken" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-one-name")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -120,7 +120,7 @@ test "a new file needs no hard links, and never takes a name that is taken" {
 }
 
 test "a save that fails leaves the file as it was, and nothing else" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-fails")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -146,7 +146,7 @@ test "a save that fails leaves the file as it was, and nothing else" {
 }
 
 test "what someone else saves meanwhile stays" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-meanwhile")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -161,7 +161,7 @@ test "what someone else saves meanwhile stays" {
 
 test "a folder that turns into a link leads nowhere" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-swapped")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -176,7 +176,7 @@ test "a folder that turns into a link leads nowhere" {
 }
 
 test "long names can be saved" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-long")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -228,7 +228,7 @@ fn kinds_in(json: str) -> str {
 }
 
 test "a batch has a limit" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-batch")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -244,7 +244,7 @@ test "a batch has a limit" {
 }
 
 test "one long text in many cells does not fill the memory" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-text")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -258,7 +258,7 @@ test "one long text in many cells does not fill the memory" {
 }
 
 test "damaged files are shown or refused, and never written" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-damaged")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -286,7 +286,7 @@ test "damaged files are shown or refused, and never written" {
 }
 
 test "text of other programs is shown as it was meant, and stays that way" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-encodings")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?

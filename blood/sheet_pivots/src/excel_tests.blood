@@ -107,6 +107,29 @@ test "the layout for dragging fields has a row for the names of the values" {
     s.shows(["|Values", "Row Labels|Sum of Sales|Sum of Units", "North|180|9", "South|240|6", "Grand Total|420|15"])
 }
 
+test "the layout for dragging fields says total above the values when there are no columns" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\"]}")?
+    s.table.parts.table = s.table.parts.table.replace(" name=", " gridDropZones=\"1\" name=")
+    s.change("{}")?
+    s.shows(["Sum of Sales", "Row Labels|Total", "North|180", "South|240", "Grand Total|420"])
+    assert s.table.parts.table.contains("firstHeaderRow=\"2\"") && s.table.parts.table.contains("firstDataRow=\"2\"")
+    // With columns the names of the items stand there.
+    s.change("{\"columns\": [\"Product\"]}")?
+    assert s.rows()[1].starts_with("Row Labels|") && !s.rows()[1].contains("|Total")
+}
+
+test "the first item is all of itself as a part of the one before it" {
+    let cases: [(str, str, u64); 2] = [("previous", "North|100.00%,South|133.33%", 1), ("next", "North|75.00%,South|100.00%", 2)]
+    for (base, wanted, blank) in cases {
+        let value = "{\"field\": \"Sales\", \"show_as\": \"percent_of\", \"base_field\": \"Region\", \"base_item\": \"$base\"}"
+        let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [$value]}")?
+        assert std.text.join(s.rows().slice(1, 3), ",") == wanted
+        // There is no difference to a neighbor that is not there.
+        s.change("{\"values\": [${value.replace("percent_of", "difference")}]}")?
+        assert !s.rows()[blank].contains("|")
+    }
+}
+
 test "a field with dates and numbers says only the ends of its dates" {
     let field = sheet_model.CacheField { name: "Day", items: [.Number(7.0), .Date(45_296.0), .Date(45_298.0)], lists_items: true }
     let m = Markup.new("")

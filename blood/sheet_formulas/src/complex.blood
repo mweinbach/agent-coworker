@@ -1,0 +1,224 @@
+/// Complex numbers, which are texts such as `3+4i`.
+namespace sheet_formulas
+
+@derive(Copy)
+struct Complex { re: f64, im: f64 }
+
+/// A complex number with the letter that it was written with, or none when it is a plain number.
+@derive(Copy)
+struct Written { value: Complex, letter: Letter }
+
+@derive(Copy, Eq)
+enum Letter { None, I, J }
+
+fn Complex.new(re: f64, im: f64) -> Complex { Complex { re, im } }
+
+fn Complex.times(a: Complex, b: Complex) -> Complex { Complex.new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re) }
+
+fn Complex.size(a: Complex) -> f64 { std.f64.hypot(a.re, a.im) }
+
+fn Complex.is_zero(a: Complex) -> bool { a.re == 0.0 && a.im == 0.0 }
+
+fn Complex.angle(a: Complex) -> f64 fails { Stop } {
+    if a.is_zero() { fail .Error(.Div0) }
+    std.f64.atan2(a.im, a.re)
+}
+
+fn Complex.over(a: Complex, b: Complex) -> Complex fails { Stop } {
+    if b.is_zero() { fail .Error(.Num) }
+    // The method of Smith, which does not leave the range of numbers in between.
+    if b.re.abs() >= b.im.abs() {
+        let r = b.im / b.re
+        let d = b.re + b.im * r
+        return Complex.new((a.re + a.im * r) / d, (a.im - a.re * r) / d)
+    }
+    let r = b.re / b.im
+    let d = b.re * r + b.im
+    Complex.new((a.re * r + a.im) / d, (a.im * r - a.re) / d)
+}
+
+fn Complex.turned(size: f64, angle: f64) -> Complex { Complex.new(size * std.f64.cos(angle), size * std.f64.sin(angle)) }
+
+/// Reads a number at the start of a text, with its sign, and gives how long it is.
+fn number_length(b: [u8], from: u64) -> u64 {
+    let at = from
+    if at < b.len() && (b[at] == '+' || b[at] == '-') { at += 1 }
+    let start = at
+    while at < b.len() && (b[at] >= '0' && b[at] <= '9' || b[at] == '.') { at += 1 }
+    if at == start { return at - from }
+    if at < b.len() && (b[at] == 'e' || b[at] == 'E') {
+        let end = at + 1
+        if end < b.len() && (b[end] == '+' || b[end] == '-') { end += 1 }
+        let digits = end
+        while end < b.len() && b[end] >= '0' && b[end] <= '9' { end += 1 }
+        if end > digits { at = end }
+    }
+    at - from
+}
+
+fn part_of(text: str) -> f64 fails { Stop } {
+    if text == "+" || text.is_empty() { return 1.0 }
+    if text == "-" { return -1.0 }
+    let plain = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let n = std.num.parse_f64(plain) catch { _ => fail .Error(.Num) }
+    if !n.is_finite() { fail .Error(.Num) }
+    n
+}
+
+fn read_complex(value: sheet_model.Value) -> Written fails { Stop } {
+    match value {
+        .Number(n) => return Written { value: Complex.new(n, 0.0), letter: .None }
+        .Empty => return Written { value: Complex.new(0.0, 0.0), letter: .None }
+        .Bool(_) => fail .Error(.Value)
+        .Error(error) => fail .Error(error)
+        .Text(_) => {}
+    }
+    let given = to_text(value)?
+    let text = sheet_model.trim(given)
+    let b: [u8] = text
+    if b.is_empty() || b.len() > 255 { fail .Error(.Num) }
+    let last = b[b.len() - 1]
+    if last != 'i' && last != 'j' {
+        if number_length(b, 0) != b.len() { fail .Error(.Num) }
+        return Written { value: Complex.new(part_of(text)?, 0.0), letter: .None }
+    }
+    let letter: Letter = if last == 'i' { .I } else { .J }
+    let first = number_length(b, 0)
+    if first == b.len() - 1 { return Written { value: Complex.new(0.0, part_of(text[0..first])?), letter } }
+    if first == 0 || first + number_length(b, first) != b.len() - 1 || (b[first] != '+' && b[first] != '-') { fail .Error(.Num) }
+    if text[0..first] == "+" || text[0..first] == "-" { fail .Error(.Num) }
+    Written { value: Complex.new(part_of(text[0..first])?, part_of(text[first..b.len() - 1])?), letter }
+}
+
+/// The number as a text with 15 digits.
+fn write_complex(value: Complex, letter: Letter) -> sheet_model.Value fails { Stop } {
+    if !value.re.is_finite() || !value.im.is_finite() { fail .Error(.Num) }
+    let own = if letter == .J { "j" } else { "i" }
+    let re = tidy(value.re)
+    let im = tidy(value.im)
+    if im == 0.0 { return .Text(to_text(.Number(if re == 0.0 { 0.0 } else { re }))?) }
+    let out = if re == 0.0 { "" } else { to_text(.Number(re))? }
+    if im > 0.0 && !out.is_empty() { out.push("+") }
+    if im == -1.0 { out.push("-") } else if im != 1.0 { out.push(to_text(.Number(im))?) }
+    out.push(own)
+    .Text(out)
+}
+
+/// The letter of two numbers that go together.
+fn joined(a: Letter, b: Letter) -> Letter fails { Stop } {
+    if a == .None { return b }
+    if b != .None && a != b { fail .Error(.Value) }
+    a
+}
+
+fn Calc.complex_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    if fun == .Complex {
+        let re = to_number(v[0])?
+        let im = to_number(v[1])?
+        let letter: Letter = .I
+        if v.len() > 2 && !v[2].is_empty() {
+            letter = match to_text(v[2])? {
+                "i" => .I
+                "j" => .J
+                _ => fail .Error(.Value)
+            }
+        }
+        return write_complex(Complex.new(re, im), letter)?
+    }
+    let first = read_complex(v[0])?
+    let a = first.value
+    match fun {
+        .Imreal => number(a.re)
+        .Imaginary => number(a.im)
+        .Imabs => number(a.size())
+        .Imargument => number(a.angle()?)
+        .Imdiv | .Imsub => {
+            let second = read_complex(v[1])?
+            let b = second.value
+            let made = if fun == .Imdiv { a.over(b)? } else { Complex.new(a.re - b.re, a.im - b.im) }
+            write_complex(made, joined(first.letter, second.letter)?)?
+        }
+        .Impower => write_complex(raised(a, to_number(v[1])?)?, first.letter)?
+        _ => write_complex(complex_of_one(fun, a)?, first.letter)?
+    }
+}
+
+/// A power. Small whole ones are multiplied out, which is exact where the way over the angle is not.
+fn raised(a: Complex, power: f64) -> Complex fails { Stop } {
+    if a.is_zero() {
+        if power <= 0.0 { fail .Error(.Num) }
+        return a
+    }
+    if power == std.f64.trunc(power) && power.abs() <= 64.0 {
+        let made = Complex.new(1.0, 0.0)
+        for _ in 0..power.abs().to_u64() { made = made.times(a) }
+        return if power < 0.0 { Complex.new(1.0, 0.0).over(made)? } else { made }
+    }
+    Complex.turned(std.f64.pow(a.size(), power), a.angle()? * power)
+}
+
+fn complex_of_one(fun: Fun, a: Complex) -> Complex fails { Stop } {
+    let one = Complex.new(1.0, 0.0)
+    match fun {
+        .Imconjugate => Complex.new(a.re, -a.im)
+        .Imsqrt => {
+            if a.is_zero() { return a }
+            let size = a.size()
+            // Without the angle, so that whole results are whole.
+            let re = std.f64.sqrt((size + a.re.abs()) / 2.0)
+            let other = a.im.abs() / (2.0 * re)
+            if a.re >= 0.0 { Complex.new(re, std.f64.copysign(other, a.im)) } else { Complex.new(other, std.f64.copysign(re, a.im)) }
+        }
+        .Imexp => Complex.turned(std.f64.exp(a.re), a.im)
+        .Imln | .Imlog10 | .Imlog2 => {
+            if a.is_zero() { fail .Error(.Num) }
+            let scale = if fun == .Imln { 1.0 } else { 1.0 / std.f64.ln(if fun == .Imlog2 { 2.0 } else { 10.0 }) }
+            Complex.new(std.f64.ln(a.size()) * scale, a.angle()? * scale)
+        }
+        .Imsin => sine(a)
+        .Imcos => cosine(a)
+        .Imtan => tangent(a)?
+        .Imsinh => hyperbolic_sine(a)
+        .Imcosh => hyperbolic_cosine(a)
+        .Imsec => one.over(cosine(a))?
+        .Imcsc => one.over(sine(a))?
+        .Imcot => one.over(tangent(a)?)?
+        .Imsech => one.over(hyperbolic_cosine(a))?
+        .Imcsch => one.over(hyperbolic_sine(a))?
+        _ => fail .Error(.Name)
+    }
+}
+
+fn sine(a: Complex) -> Complex { Complex.new(std.f64.sin(a.re) * std.f64.cosh(a.im), std.f64.cos(a.re) * std.f64.sinh(a.im)) }
+
+fn cosine(a: Complex) -> Complex { Complex.new(std.f64.cos(a.re) * std.f64.cosh(a.im), -std.f64.sin(a.re) * std.f64.sinh(a.im)) }
+
+fn tangent(a: Complex) -> Complex fails { Stop } {
+    // Both parts of the quotient are without an end when the second part is large.
+    if a.im.abs() > 20.0 { return Complex.new(4.0 * std.f64.sin(a.re) * std.f64.cos(a.re) * std.f64.exp(-2.0 * a.im.abs()), sign_of(a.im)) }
+    let below = std.f64.cos(2.0 * a.re) + std.f64.cosh(2.0 * a.im)
+    if below == 0.0 { fail .Error(.Num) }
+    Complex.new(std.f64.sin(2.0 * a.re) / below, std.f64.sinh(2.0 * a.im) / below)
+}
+
+fn hyperbolic_sine(a: Complex) -> Complex { Complex.new(std.f64.sinh(a.re) * std.f64.cos(a.im), std.f64.cosh(a.re) * std.f64.sin(a.im)) }
+
+fn hyperbolic_cosine(a: Complex) -> Complex { Complex.new(std.f64.cosh(a.re) * std.f64.cos(a.im), std.f64.sinh(a.re) * std.f64.sin(a.im)) }
+
+/// IMSUM and IMPRODUCT
+fn Calc.complex_operands(mut c: Calc, book: sheet_model.Workbook, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let total = if fun == .Imsum { Complex.new(0.0, 0.0) } else { Complex.new(1.0, 0.0) }
+    let letter: Letter = .None
+    let count: u64 = 0
+    for i in 0..args.len() {
+        c.visit_values<Stop>(book, args[i]) { value, _typed =>
+            if value is .Empty { return }
+            let own = read_complex(value)?
+            letter = joined(letter, own.letter)?
+            total = if fun == .Imsum { Complex.new(total.re + own.value.re, total.im + own.value.im) } else { total.times(own.value) }
+            count += 1
+        }?
+    }
+    if count == 0 { total = Complex.new(0.0, 0.0) }
+    .Value(write_complex(total, letter)?)
+}

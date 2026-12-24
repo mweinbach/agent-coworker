@@ -11,6 +11,8 @@ const DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument.drawing
 const DRAWING_SPACES: str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
 /// Numbers of drawings beyond this are not continued.
 const MAX_DRAWING_ID: u64 = 1 << 30
+/// Charts, pictures, shapes and slicers that a sheet has together, as in `sheet_drawings`.
+const MOST_DRAWINGS: u64 = 2_000
 
 /// The first of these names that is free: the name alone, or with a number. `taken` has them in small letters.
 fn free_name(name: str, between: str, taken: std.BTreeSet<str>) -> str {
@@ -167,6 +169,8 @@ fn Editor.add_slicer_box(mut e: Editor, sheet: u64, content: str, name: str, spo
     let part = e.drawing_part(sheet)?
     let at = e.change_part(sheet, part)?
     let root = e.file.package.trees[at].root()
+    // Those beyond the limit would not be read again.
+    if e.file.package.trees[at].elements(root).len() >= MOST_DRAWINGS { fail error("The sheet has too many drawings.") }
     let last: u64 = 1
     let taken: std.BTreeSet<str> = std.BTreeSet.new()
     for item in named_drawings(e.file.package.trees[at], root) {

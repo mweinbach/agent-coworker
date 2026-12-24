@@ -5,7 +5,13 @@ namespace sheet_files
 const UNREADABLE_STRINGS: str = "The workbook's list of texts cannot be read."
 
 /// The list of texts as it is in the package, ready for more.
-struct PackedStrings { head: office_files.Packed, tail: str, prefix: str }
+struct PackedStrings {
+    head: office_files.Packed
+    tail: str
+    prefix: str
+    /// The texts of the package that are left out of it.
+    left_out: std.BTreeSet<u64> = std.BTreeSet.new()
+}
 
 /// Something to pack for one thread.
 @derive(Copy)
@@ -46,6 +52,7 @@ pub fn XlsxFile.save_together(mut f: XlsxFile, progress: office_files.Progress) 
 fn XlsxFile.start_save(mut f: XlsxFile, progress: office_files.Progress) -> Saving fails { Error } {
     let saving = Saving { version: f.version() }
     f.plan_save(mut saving, progress) catch { Error { message } => {
+        f.left_out.clear()
         let _ = f.restore(saving.version)
         fail error(message)
     } }
@@ -53,12 +60,11 @@ fn XlsxFile.start_save(mut f: XlsxFile, progress: office_files.Progress) -> Savi
 }
 
 fn XlsxFile.finish_save(mut f: XlsxFile, saving: Saving, move made: Vec<Result<Vec<MadePiece>, Error>>) -> Vec<u8> fails { Error } {
-    let bytes = f.write_file(saving, move made) catch { Error { message } => {
-        let _ = f.restore(saving.version)
-        fail error(message)
-    } }
+    let result: Result<Vec<u8>, Error> = try f.write_file(saving, move made)
+    // Cells can have these texts again when the file is saved another time.
+    f.left_out.clear()
     let _ = f.restore(saving.version)
-    bytes
+    (move result)?
 }
 
 fn XlsxFile.plan_save(mut f: XlsxFile, mut saving: Saving, progress: office_files.Progress) fails { Error } {
@@ -75,9 +81,15 @@ fn XlsxFile.plan_save(mut f: XlsxFile, mut saving: Saving, progress: office_file
         saving.add_sheet(f.texts[place], move plan, progress)
         go_on(progress)?
     }
-    if saving.sheets.is_empty() && f.string_count == f.saved_strings && f.package.is_unchanged() { return }
+    if saving.sheets.is_empty() && f.string_count == f.saved_strings && f.package.is_unchanged() {
+        // These are the bytes that were opened.
+        f.left_out.clear()
+        return
+    }
     f.settle_package() catch { office_files.Error { message } => fail error(message) }
-    if f.string_count == f.saved_strings { return }
+    if !f.needs_strings() { return }
+    let left_out = f.left_out_before(f.saved_strings)
+    if f.packed_strings is .Some(start) && start.left_out != left_out { f.packed_strings = .None }
     if f.packed_strings.is_none() {
         let (start, texts) = f.start_of_strings()?
         f.packed_strings = .Some(start)
@@ -162,7 +174,7 @@ fn XlsxFile.write_file(mut f: XlsxFile, saving: Saving, move made: Vec<Result<Ve
         let content = f.texts[plan.place].finish_packing(plan, std.mem.take(mut for_sheets[i]))?
         parts.push(office_files.NewPart { name: plan.part.clone(), content })
     }
-    if f.string_count > f.saved_strings {
+    if f.needs_strings() {
         let start = std.mem.take(mut f.packed_strings) ?? fail error(UNREADABLE_STRINGS)
         start.head.append(old)
         let content = start.head.clone()
@@ -176,12 +188,22 @@ fn XlsxFile.write_file(mut f: XlsxFile, saving: Saving, move made: Vec<Result<Ve
 
 // Texts
 
+/// Whether the list of texts isn't the one of the package.
+fn XlsxFile.needs_strings(f: XlsxFile) -> bool { f.string_count > f.saved_strings || !f.left_out_before(f.saved_strings).is_empty() }
+
+/// The numbers before `end` of texts that are left out.
+fn XlsxFile.left_out_before(f: XlsxFile, end: u64) -> std.BTreeSet<u64> {
+    let all: std.BTreeSet<u64> = std.BTreeSet.new()
+    f.left_out.for_each() { number => if number < end { let _ = all.insert(number) } }
+    all
+}
+
 /// The texts that the package doesn't have, as it would write them.
 fn XlsxFile.new_strings(f: XlsxFile, prefix: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in f.saved_strings..f.string_count {
         out.push_str("<${prefix}si>")
-        let text = sheet_parts.escape_text(f.strings.get(i) ?? "")
+        let text = if f.left_out.contains(i) { "" } else { sheet_parts.escape_text(f.strings.get(i) ?? "") }
         push_text_element(mut out, prefix, ElementText { name: "t", attrs: space_of(text) }, text)
         out.push_str("</${prefix}si>")
     }
@@ -197,6 +219,8 @@ fn XlsxFile.start_of_strings(f: XlsxFile) -> (PackedStrings, str) fails { Error 
     if f.strings_part is .Some(part) && f.package.has(part) {
         text = f.package.text(part) catch { office_files.Error { message } => fail error(message) }
     }
+    let left_out = f.left_out_before(f.saved_strings)
+    if !left_out.is_empty() { text = without_items(text, left_out)? }
     let r = office_files.XmlReader.new(text)
     let tag: (u64, u64) = (0, 0)
     let is_closed = false
@@ -214,8 +238,8 @@ fn XlsxFile.start_of_strings(f: XlsxFile) -> (PackedStrings, str) fails { Error 
     let attrs = plain_attributes(text[tag.0..tag.1].clone())?
     let without = with_attr(with_attr(attrs, "count", .None), "uniqueCount", .None)
     let head = office_files.Packed.new("${text[..tag.0]}<${prefix}sst$without>")
-    if is_closed { return (PackedStrings { head, tail: "</${prefix}sst>${text[tag.1..]}", prefix }, "") }
+    if is_closed { return (PackedStrings { head, tail: "</${prefix}sst>${text[tag.1..]}", prefix, left_out }, "") }
     let end = std.bytes.rfind(text, "</${prefix}sst") ?? fail error(UNREADABLE_STRINGS)
     if end < tag.1 { fail error(UNREADABLE_STRINGS) }
-    (PackedStrings { head, tail: text[end..].clone(), prefix }, text[tag.1..end].clone())
+    (PackedStrings { head, tail: text[end..].clone(), prefix, left_out }, text[tag.1..end].clone())
 }

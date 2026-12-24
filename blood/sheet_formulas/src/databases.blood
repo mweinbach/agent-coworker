@@ -1,0 +1,162 @@
+/// Functions of lists with headers: DSUM and the others, which take their conditions from cells.
+namespace sheet_formulas
+
+/// Rows with a header.
+struct Database {
+    /// The records without the header.
+    records: Place
+    headers: Vec<str>
+}
+
+/// What one cell of the conditions asks for.
+enum Wanted {
+    /// A value in a column.
+    Column { col: u32, criteria: Criteria }
+    /// A formula that is written for the first record.
+    Formula { program: u32, at: Key }
+    /// A value that does not depend on the record.
+    Fixed(bool)
+}
+
+fn Calc.headers_of(mut c: Calc, book: sheet_model.Workbook, place: Place) -> Vec<str> fails { Stop } {
+    let headers: Vec<str> = []
+    let row = place
+    row.area.bottom = place.area.top
+    let own = c.load(book, row)?
+    for value in own.data { headers.push(if value is .Error(_) { "" } else { sheet_model.trim(to_text(value)?).to_owned() }) }
+    headers
+}
+
+fn Calc.database(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Database fails { Stop } {
+    let given = c.area_arg(operand)?
+    let place = clip(book, given)
+    let headers = c.headers_of(book, place)?
+    if place.area.bottom == place.area.top { fail .Error(.Value) }
+    let records = place
+    records.area.top += 1
+    Database { records, headers }
+}
+
+fn Database.column(d: Database, name: str) -> Option<u32> {
+    if name.is_empty() { return .None }
+    for i in 0..d.headers.len() { if same_name(d.headers[i], name) { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The column of the second argument, by name or by number. `None` is all of the record.
+fn Calc.field(mut c: Calc, book: sheet_model.Workbook, e: Env, d: Database, operand: Operand) -> Option<u32> fails { Stop } {
+    if operand is .Missing { return .None }
+    let value = c.single(book, e, operand)?
+    match value {
+        .Empty => .None
+        .Error(error) => fail .Error(error)
+        .Text(text) => .Some(d.column(sheet_model.trim(text)) ?? fail .Error(.Value))
+        _ => {
+            let n = std.f64.trunc(to_number(value)?)
+            if !(n >= 1.0 && n <= d.headers.len().to_f64()) { fail .Error(.Value) }
+            .Some(n.to_u32() - 1)
+        }
+    }
+}
+
+/// Text without a sign finds what starts with it, not only what is the same.
+fn database_criteria(value: sheet_model.Value, date1904: bool) -> Criteria {
+    let own = Criteria.new_in(value, date1904)
+    let .Text(text) = value else { return own }
+    if !own.is_text() || text.starts_with("=") || text.starts_with("<") || text.starts_with(">") { return own }
+    Criteria.new_in(.Text("$text*"), date1904)
+}
+
+/// One list for each row of conditions. A record needs all of a row and any of the rows.
+fn Calc.wanted_rows(mut c: Calc, book: sheet_model.Workbook, d: Database, operand: Operand) -> Vec<Vec<Wanted>> fails { Stop } {
+    let given = c.area_arg(operand)?
+    let place = clip(book, given)
+    if place.area.bottom == place.area.top { fail .Error(.Value) }
+    let headers = c.headers_of(book, place)?
+    let wanted: Vec<Vec<Wanted>> = []
+    for row in place.area.top + 1..=place.area.bottom {
+        let line: Vec<Wanted> = []
+        for col in place.area.left..=place.area.right {
+            let value = c.cell(book, place.sheet, row, col)?
+            if d.column(headers[(col - place.area.left).to_u64()]) is .Some(column) {
+                if value.is_empty() { continue }
+                line.push(.Column { col: column, criteria: database_criteria(value, book.date1904) })
+                continue
+            }
+            let rows = book.sheets[place.sheet.to_u64()].rows
+            let formula: Option<str> = .None
+            if rows.cell(row, col) is .Some(cell) { if rows.formula(cell) is .Some(text) { formula = .Some(text.to_owned()) } }
+            if formula is .Some(text) {
+                let program = c.code.compile(text, row, col)
+                if program == UNREADABLE { fail c.unsupported("a condition whose formula cannot be read") }
+                line.push(.Formula { program, at: Key { sheet: place.sheet, row, col } })
+            } else if !value.is_empty() {
+                line.push(.Fixed((try to_bool(value)).ok() ?? false))
+            }
+        }
+        wanted.push(line)
+    }
+    wanted
+}
+
+/// Whether a record has everything that a row of conditions asks for.
+fn Calc.fits(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, d: Database, line: [Wanted], record: u32) -> bool fails { Stop } {
+    for i in 0..line.len() {
+        match line[i] {
+            .Fixed(is_true) => { if !is_true { return false } }
+            .Column { col, criteria } => {
+                let value = c.cell(book, d.records.sheet, d.records.area.top + record, d.records.area.left + col)?
+                if !criteria.matches(value) { return false }
+            }
+            .Formula { program, at } => {
+                // References without dollar signs go along with the records.
+                let own = e.deeper()?
+                own.key = Key { sheet: at.sheet, row: at.row + record, col: at.col }
+                own.variables = 0
+                own.origin = .None
+                let p = c.code.programs[program.to_u64()]
+                c.spend(CALL_WORK)?
+                let made = c.evaluate(mut s, book, own, p.start.to_u64(), p.start.to_u64() + p.len.to_u64())?
+                let value = c.value_of(book, own, made)?
+                if !((try to_bool(value)).ok() ?? false) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn Calc.databases_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let d = c.database(book, args[0])?
+    let field = c.field(book, e, d, args[1])?
+    if field.is_none() && fun != .Dcount && fun != .Dcounta { fail .Error(.Value) }
+    let wanted = c.wanted_rows(book, d, args[2])?
+    let found: Vec<sheet_model.Value> = []
+    let count: u64 = 0
+    for record in 0..d.records.area.rows() {
+        c.spend(1)?
+        let is_picked = for i in 0..wanted.len() { if c.fits(mut s, book, e, d, wanted[i], record)? { break true } } else { false }
+        if !is_picked { continue }
+        count += 1
+        if field is .Some(col) { found.push(c.cell(book, d.records.sheet, d.records.area.top + record, d.records.area.left + col)?) }
+    }
+    if field.is_none() { return numeric(count.to_f64()) }
+    let code: i64 = match fun {
+        .Daverage => 1
+        .Dcount => 2
+        .Dcounta => 3
+        .Dmax => 4
+        .Dmin => 5
+        .Dproduct => 6
+        .Dstdev => 7
+        .Dstdevp => 8
+        .Dsum => 9
+        .Dvar => 10
+        .Dvarp => 11
+        _ => {
+            if count == 0 { fail .Error(.Value) }
+            if count > 1 { fail .Error(.Num) }
+            return .Value(found[0].clone())
+        }
+    }
+    numeric(statistic(code, found, .None)?)
+}

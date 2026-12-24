@@ -61,4 +61,18 @@
 /// - An order with nothing after it, as `">="`, finds no empty text.
 /// - `SUBTOTAL` leaves out hidden rows as filtered only when the filter of the sheet or table has a rule.
 /// - `ACOT` keeps its digits for large numbers. The last of 15 digits of `BINOM.DIST` and `PDURATION` can differ.
+/// - There are 503 functions. Rust has none of the newer ones such as `GROUPBY`, `PIVOTBY`, `REGEXTEST` or `TRIMRANGE`, none for
+///   complex numbers, databases, bonds and regressions with statistics, and fewer distributions. `POISSON.DIST` and `BINOM.DIST`
+///   take large numbers.
+/// - `IFS`, `SWITCH` and `CHOOSE` take areas and give arrays, `TEXTSPLIT` can ignore case, `ROMAN` has all of its forms, `ADDRESS`
+///   and `INDIRECT` read and write `R1C1`, `SHEETS` counts the sheets of a reference, and `CELL` tells formats, colors and widths.
+/// - A function can stand for itself where one is wanted, as in `BYROW(A1:B9,SUM)`. A `LAMBDA` that gets too few values gives
+///   `#VALUE!`, and an array in an array `#CALC!`.
+/// - A workbook that allows circles calculates them as often as it says, until they change less than it says. Rust gives an error.
+///   Circles through array formulas stay errors.
+/// - Text such as `3/4`, `4 Mar`, `1 1/2` or `29-Feb-1900` is a number where one is wanted. Days without a year are in the year of the
+///   [[Moment]].
+/// - Conditions of the functions for databases find texts that start with a word, as in Excel. A `~` before a letter stands for itself.
+/// - Files have the names that Excel writes: `_xleta.` before a function that stands for itself, `_xlop.` before a parameter that can
+///   be left out, `_xlpm.` before variables that are called, and `_TRO_` for references that are cut to what is filled.
 namespace sheet_formulas

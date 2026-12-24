@@ -49,6 +49,8 @@ struct Context {
     styles: view sheet_parts.StyleSheet
     tables: [sheet_model.Table]
     date1904: bool
+    /// How many styles there are for cells, when somebody wants to know what isn't there.
+    formats: Option<u64>
 }
 
 /// Rows that follow each other in a text.
@@ -112,6 +114,8 @@ struct CellReader {
     is_cut: bool = false
     /// Whether a row has no number that can be used.
     lacks_numbers: bool = false
+    /// Texts and styles that the workbook doesn't have.
+    strays: Strays = Strays {}
     scratch: str = ""
 }
 
@@ -145,6 +149,7 @@ fn CellReader.read(mut r: CellReader, text: str, from: u64, to: u64, tags: Tags,
     r.start = from
     let next_row: u32 = 0
     let usual_cells: u64 = 0
+    let formats = about.formats ?? std.u64.MAX
     let row_tag: [u8] = tags.row
     let cell_tag: [u8] = tags.cell
     loop {
@@ -190,7 +195,10 @@ fn CellReader.read(mut r: CellReader, text: str, from: u64, to: u64, tags: Tags,
                 .Odd => return .Unordered
             }
         }
-        if has_style { row.style = style }
+        if has_style {
+            row.style = style
+            if style is .Some(own) && about.formats is .Some(count) && own.to_u64() >= count { r.strays.styles.add(own.to_u64()) }
+        }
         if number.is_none() {
             r.lacks_numbers = true
             if next_row >= sheet_model.MAX_ROWS { fail unreadable_cells("It has too many rows.") }
@@ -215,6 +223,7 @@ fn CellReader.read(mut r: CellReader, text: str, from: u64, to: u64, tags: Tags,
                         break
                     }
                     r.left -= 1
+                    if cell.style.to_u64() >= formats { r.strays.styles.add(cell.style.to_u64()) }
                     row.cells.push(cell)
                 } else if s.close(row_tag) {
                     break
@@ -549,7 +558,10 @@ fn CellReader.set_odd_number(mut r: CellReader, mut cell: sheet_model.Cell, raw:
 /// Puts a shared text into a cell.
 @inline
 fn CellReader.set_shared(mut r: CellReader, mut cell: sheet_model.Cell, index: u64, about: Context) {
-    if index >= about.strings.len() { return }
+    if index >= about.strings.len() {
+        if about.formats.is_some() { r.strays.texts.add(index) }
+        return
+    }
     let known = r.known[index]
     if known >> 32 == r.reading.to_u64() {
         cell.set_text(low_bits(known))

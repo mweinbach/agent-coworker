@@ -140,22 +140,42 @@ fn Editor.allow_edits(mut e: Editor, op: OpenCells) -> str fails { Error } {
     let at = e.change_frame(sheet)?
     let root = e.file.texts[at].frame.root()
     let count: u64 = 0
+    // The entry with this name, one with a password before others.
+    let old: Option<office_files.NodeId> = .None
     if e.file.texts[at].frame.child(root, "protectedRanges") is .Some(list) {
         let wanted = std.text.lower(op.name)
-        let gone: Vec<office_files.NodeId> = []
+        let same: Vec<office_files.NodeId> = []
         for item in e.file.texts[at].frame.elements(list) {
-            if std.text.lower(e.file.texts[at].frame.attr(item, "name") ?? "") == wanted { gone.push(item) } else { count += 1 }
+            if std.text.lower(e.file.texts[at].frame.attr(item, "name") ?? "") == wanted { same.push(item) } else { count += 1 }
         }
-        if area.is_none() && gone.is_empty() { fail error("There is no range \"${op.name}\" that can be edited.") }
-        for item in gone { e.file.texts[at].frame.detach(item) }
+        if area.is_none() && same.is_empty() { fail error("There is no range \"${op.name}\" that can be edited.") }
+        for item in same { if old.is_none() && has_password(e.file.texts[at].frame, item) { old = .Some(item) } }
+        if old.is_none() { old = same.get_cloned(0) }
+        for item in same { if area.is_none() || old != .Some(item) { e.file.texts[at].frame.detach(item) } }
         if area.is_none() && count == 0 { e.file.texts[at].frame.detach(list) }
     }
     let .Some(place) = area else { return "Removed the range \"${op.name}\"." }
+    let done = "${e.name_of(sheet, place)} can be changed while the sheet is protected."
+    if old is .Some(item) {
+        if op.password.is_none() {
+            let is_locked = has_password(e.file.texts[at].frame, item)
+            e.file.texts[at].frame.set_attr(item, "sqref", "$place")
+            e.file.texts[at].frame.set_attr(item, "name", op.name)
+            return if is_locked { "$done It keeps its password." } else { done }
+        }
+        e.file.texts[at].frame.detach(item)
+    }
     if count >= MAX_OPEN_RANGES { fail error("The sheet has too many such ranges.") }
     let list = e.file.texts[at].frame.ensure(root, "protectedRanges", sheet_files.ORDER)
     let item = fragment_like(mut e.file.texts[at].frame, list, sheet_parts.write_edit_range(op.name, place, password, "")) catch {
         office_files.Error { message } => fail error(message)
     }
     e.file.texts[at].frame.append(list, item)
-    "${e.name_of(sheet, place)} can be changed while the sheet is protected."
+    done
+}
+
+/// Whether something keeps people out of a range: a password, or a list of those who may.
+fn has_password(x: office_files.Xml, item: office_files.NodeId) -> bool {
+    for name in ["hashValue", "password", "securityDescriptor"] { if (x.attr(item, name) ?? "") != "" { return true } }
+    x.first_element(item).is_some()
 }

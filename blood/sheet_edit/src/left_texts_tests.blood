@@ -1,0 +1,75 @@
+/// Tests that a text goes away from the file with its last cell.
+namespace sheet_edit
+
+const TEXTS: str = r#"<si><t>keep</t></si><si><t>secret &amp; co</t></si><si/><si><r><t>secret</t></r><r><rPr><b/></rPr><t> &amp; co</t></r></si><si><t>nobody</t></si>"#
+
+/// A workbook with two sheets, whose cells use the [[TEXTS]].
+fn book_of_texts() -> Vec<u8> fails { Error, office_files.Error } {
+    let one = r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>3</v></c><c r="D1" t="s"><v>2</v></c></row></sheetData>"#
+    let two = r#"<sheetData><row r="5"><c r="A5" t="s"><v>1</v></c></row></sheetData>"#
+    let p = office_files.Package.open(sheets_with([one, two])?, .Sheet)?
+    p.add_part("xl/sharedStrings.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml", "<sst xmlns=\"$MAIN\">$TEXTS</sst>")?
+    let _ = p.relate("xl/workbook.xml", "sharedStrings", .Part("xl/sharedStrings.xml"))?
+    p.save()?
+}
+
+/// The shared texts of the file as it is now, with a line between them.
+fn Editor.listed(mut e: Editor) -> str fails { Error, office_files.Error } {
+    let p = office_files.Package.open(e.save()?, .Sheet)?
+    let x = p.read_xml("xl/sharedStrings.xml")?
+    std.text.join([x.all_text(item) for item in x.all(x.root(), "si")], "|")
+}
+
+test "a deleted text is not in the saved file" {
+    let e = open_book(book_of_texts()?)?
+    let all = "keep|secret & co||secret & co|nobody"
+    let start = e.version()
+    e.run_text(r#"{"op":"set","sheet":"Page1","range":"F1","value":7}"#)?
+    assert e.listed()? == all
+    // Page2 has the text still.
+    e.run_text(r#"{"op":"clear","sheet":"Page1","range":"B1:C1"}"#)?
+    assert e.listed()? == all
+    let before = e.version()
+    e.run_text(r#"{"op":"set","sheet":"Page2","range":"A5","value":"draft"}"#)?
+    assert e.listed()? == "keep||||nobody|draft"
+    e.run_text(r#"{"op":"set","sheet":"Page2","range":"A5","value":"final"}"#)?
+    assert e.listed()? == "keep||||nobody||final"
+    let after = e.version()
+    // Going back brings the text back, and going on takes it away again.
+    assert e.restore(before)
+    assert e.listed()? == all && e.shown(1, "A5") == "secret & co"
+    assert e.restore(after)
+    assert e.listed()? == "keep||||nobody||final"
+    let again = open_book(e.save()?)?
+    assert again.shown(0, "A1") == "keep" && again.shown(1, "A5") == "final"
+    // The same text can come again.
+    e.run_text(r#"{"op":"set","sheet":"Page1","range":"B9","value":"secret & co"}"#)?
+    assert e.listed()?.contains("secret & co")
+    let third = open_book(e.save()?)?
+    assert third.shown(0, "B9") == "secret & co"
+    assert e.restore(start) && e.listed()? == all
+    e.check()?
+}
+
+test "texts are left out of only one file" {
+    let e = open_book(book_of_texts()?)?
+    e.run_text(r#"{"op":"set","sheet":"Page2","range":"A5","value":"draft"},{"op":"clear","sheet":"Page1","range":"B1:C1"}"#)?
+    assert !e.listed()?.contains("secret & co")
+    e.run_text(r#"{"op":"set","sheet":"Page1","range":"B9","value":"secret & co"}"#)?
+    // Whoever saves the file itself gets all texts.
+    let again = open_book(e.save_as_rust()?)?
+    assert again.shown(0, "B9") == "secret & co"
+}
+
+test "the texts of a deleted sheet are not in the saved file" {
+    let e = open_book(book_of_texts()?)?
+    e.run_text(r#"{"op":"set","sheet":"Page2","range":"B5","value":"only here"}"#)?
+    let before = e.version()
+    e.run_text(r#"{"op":"delete_sheet","sheet":"Page2"}"#)?
+    assert e.listed()? == "keep|secret & co||secret & co|nobody|"
+    e.run_text(r#"{"op":"clear","sheet":"Page1","range":"A1:C1"}"#)?
+    assert e.listed()? == "||||nobody|"
+    assert e.restore(before)
+    let again = open_book(e.save()?)?
+    assert again.shown(1, "B5") == "only here"
+}

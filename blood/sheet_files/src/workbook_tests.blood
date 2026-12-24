@@ -414,3 +414,12 @@ test "cells in the usual form are read like the same ones in another form" {
         assert usual == other
     }
 }
+
+test "a format that is not there shows numbers as they are, also when the usual one was given away" {
+    let styles = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"1\"><numFmt numFmtId=\"0\" formatCode=\"0.000\"/></numFmts>"
+        .replace("\n", "")
+    styles.push("<fonts><font/></fonts><fills><fill/></fills><borders><border/></borders><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"281\"/></cellXfs></styleSheet>")
+    let f = open_file(book_with(sheet_with("<row r=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"B1\" s=\"1\"><v>5</v></c></row>"), [PartText { name: "xl/styles.xml", text: styles }])?)?
+    let book = f.read(office_files.Progress.new())?
+    assert book.style(0).number_format == "0.000" && book.style(1).number_format == "General"
+}

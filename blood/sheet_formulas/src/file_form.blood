@@ -4,6 +4,12 @@ namespace sheet_formulas
 
 const THIS_ROW: str = "[#This Row]"
 
+/// What files write before a function that is given to another one by its name.
+const BY_NAME: str = "_xleta."
+
+/// What files write before a parameter that a call can leave out.
+const LEFT_OUT: str = "_xlop."
+
 /// The pieces of a formula, and where its parentheses end.
 struct Pieces {
     tokens: Vec<Token>
@@ -85,6 +91,8 @@ fn Token.is_function(t: Token, formula: str, name: str) -> bool {
 }
 
 /// Whether anything in a formula is written in another way in files.
+///
+/// A function that is given by its name stands in one that has a prefix.
 fn differs_in_files(formula: str) -> bool {
     has_token(formula) {
         token => match token.tok {
@@ -101,7 +109,7 @@ pub fn to_file_into(mut out: str, formula: str, table: Option<str>) -> bool {
     if !differs_in_files(formula) { return false }
     let pieces = Pieces.read(formula) ?? return false
     let count = pieces.tokens.len()
-    let variables = variables_of(formula, pieces.tokens)
+    let special = special_of(formula, pieces.tokens)
     let before: Vec<u32> = Vec.filled(count, 0)
     let after: Vec<u32> = Vec.filled(count, 0)
     // Where the value that a number sign can follow begins.
@@ -125,16 +133,32 @@ pub fn to_file_into(mut out: str, formula: str, table: Option<str>) -> bool {
                     pieces.texts[i].clear()
                     pieces.texts[i].push(prefix)
                     pieces.texts[i].push(token.raw(formula))
+                } else if has_name_like(special.variables, token.name(formula)) {
+                    // A call of a function that a variable holds.
+                    pieces.texts[i].clear()
+                    pieces.texts[i].push("_xlpm.")
+                    pieces.texts[i].push(token.raw(formula))
                 }
             }
             .Name => {
-                if token.body == token.start && has_name_like(variables, token.name(formula)) {
+                if token.body == token.start && has_name_like(special.variables, token.name(formula)) {
                     pieces.texts[i].clear()
                     pieces.texts[i].push("_xlpm.")
                     pieces.texts[i].push(token.name(formula))
+                } else if special.functions.contains(i) {
+                    pieces.texts[i].clear()
+                    pieces.texts[i].push(BY_NAME)
+                    let written = copied(token.name(formula))
+                    pieces.texts[i].push(std.text.ascii_upper_str(written))
                 }
             }
             .Table => {
+                if special.optional.contains(i) {
+                    pieces.texts[i].clear()
+                    pieces.texts[i].push(LEFT_OUT)
+                    pieces.texts[i].push(token.optional_name(formula) ?? "")
+                    continue
+                }
                 let name = token.name(formula)
                 pieces.texts[i].clear()
                 if name.is_empty() { pieces.texts[i].push(table ?? "") } else { pieces.texts[i].push(name) }
@@ -211,35 +235,103 @@ fn columns_from_file(columns: str) -> Option<str> {
 
 /// Who a comma belongs to.
 @derive(Copy, Eq)
-enum Owner { Let, Lambda, Other }
+enum Owner {
+    Let
+    Lambda
+    /// Calls a function that it gets as the argument after this many commas.
+    Caller(u64)
+    /// Calls a function that it gets as its last argument.
+    LastCaller
+    /// All of its arguments are functions for the call around it.
+    Functions
+    Other
+}
+
+fn Owner.of(name: str, outer: Option<Call>) -> Owner {
+    let capitals = std.text.ascii_upper_str(name)
+    match capitals {
+        "LET" => .Let
+        "LAMBDA" => .Lambda
+        "BYROW" | "BYCOL" => .Caller(1)
+        "REDUCE" | "SCAN" | "MAKEARRAY" | "GROUPBY" => .Caller(2)
+        "PIVOTBY" => .Caller(3)
+        "MAP" => .LastCaller
+        "HSTACK" | "VSTACK" => if outer is .Some(own) && own.takes_function(false) { .Functions } else { .Other }
+        _ => .Other
+    }
+}
 
 @derive(Copy)
 struct Call { owner: Owner, commas: u64 = 0 }
 
-/// The names LET and LAMBDA define: the ones right before a comma in their own argument list.
-fn variables_of(formula: str, tokens: [Token]) -> Vec<str> {
-    let variables: Vec<str> = []
+/// Whether the argument after the last comma is a function. `is_last` is for an argument that nothing follows.
+fn Call.takes_function(c: Call, is_last: bool) -> bool {
+    match c.owner {
+        .Caller(at) => c.commas == at
+        .LastCaller => is_last && c.commas > 0
+        .Functions => true
+        _ => false
+    }
+}
+
+/// The names in a formula that are written in another way in files.
+struct Special {
+    /// The names LET and LAMBDA define.
+    variables: Vec<str> = []
+    /// The places of parameters in brackets, which a call can leave out.
+    optional: Vec<u64> = []
+    /// The places of functions that are given to other functions by their name.
+    functions: Vec<u64> = []
+}
+
+/// The name in the brackets of a parameter that can be left out.
+fn Token.optional_name(t: Token, formula: str) -> Option<str> {
+    if t.tok != .Table || !t.name(formula).is_empty() { return .None }
+    let columns = t.columns(formula)
+    if columns.len() < 3 { return .None }
+    let name = sheet_model.trim(columns[1..columns.len() - 1])
+    if name.is_empty() || name.contains("[") || name.starts_with("@") || name.starts_with("#") { .None } else { .Some(copied(name)) }
+}
+
+/// The names LET and LAMBDA define.
+fn variables_of(formula: str, tokens: [Token]) -> Vec<str> { special_of(formula, tokens).variables }
+
+/// Variables are the names right before a comma in the argument list of LET or LAMBDA.
+fn special_of(formula: str, tokens: [Token]) -> Special {
+    let special = Special {}
     let calls: Vec<Call> = []
     for i in 0..tokens.len() {
         match tokens[i].tok {
             .Function => {
-                let owner: Owner = if tokens[i].is_function(formula, "LET") { .Let } else if tokens[i].is_function(formula, "LAMBDA") { .Lambda } else { .Other }
-                calls.push(Call { owner })
+                let outer: Option<Call> = if calls.is_empty() { .None } else { .Some(calls[calls.len() - 1]) }
+                calls.push(Call { owner: Owner.of(tokens[i].name(formula), outer) })
             }
             .Open => calls.push(Call { owner: .Other })
             .Close => { if !calls.is_empty() { calls.truncate(calls.len() - 1) } }
             .Comma => { if !calls.is_empty() { calls[calls.len() - 1].commas += 1 } }
-            .Name => {
+            .Name | .Table => {
                 if tokens[i].body != tokens[i].start || calls.is_empty() { continue }
                 let next = if i + 1 < tokens.len() && tokens[i + 1].tok == .Space { i + 2 } else { i + 1 }
-                if next >= tokens.len() || tokens[next].tok != .Comma { continue }
+                if next >= tokens.len() || !(tokens[next].tok is .Comma | .Close) { continue }
                 let call = calls[calls.len() - 1]
-                if call.owner == .Lambda || (call.owner == .Let && call.commas % 2 == 0) { variables.push(copied(tokens[i].name(formula))) }
+                let is_last = tokens[next].tok == .Close
+                if tokens[i].tok == .Table {
+                    if call.owner != .Lambda || is_last { continue }
+                    if tokens[i].optional_name(formula) is .Some(name) {
+                        special.variables.push(name)
+                        special.optional.push(i)
+                    }
+                } else if !is_last && (call.owner == .Lambda || (call.owner == .Let && call.commas % 2 == 0)) {
+                    special.variables.push(copied(tokens[i].name(formula)))
+                } else if call.takes_function(is_last) && is_supported(tokens[i].name(formula)) {
+                    let before = if i > 0 && tokens[i - 1].tok == .Space { i - 1 } else { i }
+                    if before > 0 && tokens[before - 1].tok is .Comma | .Function { special.functions.push(i) }
+                }
             }
             _ => {}
         }
     }
-    variables
+    special
 }
 
 /// Shows a formula from a file the way Excel does, the reverse of [[to_file_into]]. Forms that would not come back the same
@@ -258,7 +350,10 @@ pub fn from_file_into(mut out: str, formula: str) -> bool {
     each_token_into(mut out, formula) {
         mut out, token => {
             let start: Option<u64> = .None
-            if token.tok == .Function { start = known_function(token.raw(formula)) }
+            if token.tok == .Function {
+                start = known_function(token.raw(formula))
+                if start.is_none() { start = after_start(token.raw(formula), "_xlpm.") }
+            }
             if token.tok == .Name && token.body == token.start { start = after_start(token.raw(formula), "_xlpm.") }
             if start is .Some(at) { out.push(token.raw(formula)[at..(token.end - token.start).to_u64()]) }
             start.is_some()
@@ -308,12 +403,21 @@ fn shown_form(formula: str) -> Option<str> {
                 } else if known_function(pieces.texts[i]) is .Some(start) {
                     let raw = token.raw(formula)
                     pieces.texts[i] = copied(raw[start..raw.len()])
+                } else if after_start(token.raw(formula), "_xlpm.") is .Some(start) {
+                    let raw = token.raw(formula)
+                    pieces.texts[i] = copied(raw[start..raw.len()])
                 }
             }
             .Name => {
                 if token.body == token.start && after_start(token.raw(formula), "_xlpm.") is .Some(start) {
                     let raw = token.raw(formula)
                     pieces.texts[i] = copied(raw[start..raw.len()])
+                } else if after_start(token.raw(formula), BY_NAME) is .Some(start) {
+                    let raw = token.raw(formula)
+                    pieces.texts[i] = copied(raw[start..raw.len()])
+                } else if after_start(token.raw(formula), LEFT_OUT) is .Some(start) {
+                    let raw = token.raw(formula)
+                    pieces.texts[i] = "[${raw[start..raw.len()]}]"
                 }
             }
             .Table => {

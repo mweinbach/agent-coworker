@@ -21,8 +21,6 @@ fn damage_sessions(name: str, seed: u64, rounds: u64) -> Vec<str> needs { std.sy
             let text = e.random_op(mut r)
             let why = e.failure(text)
             done.push("\n$text -> $why")
-            // A new text can take the number that a cell names without there being one.
-            if part == "xl/sharedStrings.xml" { continue }
             let stale = e.stale() catch { Error { message } => message }
             if !stale.is_empty() { return ["$name round $round, $part: $stale$done"] }
         }

@@ -24,6 +24,10 @@ fn Calc.arrays_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
         .Sort => c.sort(book, e, args)?
         .Sortby => c.sort_by(book, e, args)?
         .Unique => c.unique(book, e, args)?
+        .Randarray => c.random_array(book, e, args)?
+        .Trimrange | .TrimAll => c.trimmed(book, e, args, 3.0)?
+        .TrimLeading => c.trimmed(book, e, args, 1.0)?
+        .TrimTrailing => c.trimmed(book, e, args, 2.0)?
         .Sequence => {
             let rows = std.f64.trunc(c.number_of(book, e, args, 0, 1.0)?)
             let cols = std.f64.trunc(c.number_of(book, e, args, 1, 1.0)?)
@@ -35,6 +39,7 @@ fn Calc.arrays_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
         .Take | .Drop => c.cut(book, e, fun, args)?
         .Chooserows => c.choose_lines(book, args, .Rows)?
         .Choosecols => c.choose_lines(book, args, .Columns)?
+        .Vstack | .Hstack if args[0] is .Lambda(_) => stacked_functions(args, fun == .Vstack)?
         .Vstack => c.stack(book, args, .Rows)?
         .Hstack => c.stack(book, args, .Columns)?
         .Tocol | .Torow => {
@@ -56,6 +61,75 @@ fn Calc.arrays_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
             }?
         }
     }
+}
+
+/// Functions that were given by their names or as a LAMBDA, one after the other.
+fn stacked_functions(args: [Operand], is_column: bool) -> Operand fails { Stop } {
+    let places: Vec<u32> = []
+    for i in 0..args.len() {
+        let .Lambda(own) = args[i] else { fail .Error(.Value) }
+        places.push(own)
+    }
+    .Functions(FunctionList { places, is_column })
+}
+
+/// RANDARRAY
+fn Calc.random_array(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let rows = std.f64.trunc(c.number_of(book, e, args, 0, 1.0)?)
+    let cols = std.f64.trunc(c.number_of(book, e, args, 1, 1.0)?)
+    if rows < 0.0 || cols < 0.0 { fail .Error(.Value) }
+    if !(rows >= 1.0) || !(cols >= 1.0) || rows * cols > MAX_ARRAY_CELLS.to_f64() { fail .Error(.Calc) }
+    let low = c.number_of(book, e, args, 2, 0.0)?
+    let high = c.number_of(book, e, args, 3, 1.0)?
+    let is_whole = c.is_set(book, e, args, 4)?
+    if low > high || (is_whole && (std.f64.trunc(low) != low || std.f64.trunc(high) != high)) { fail .Error(.Value) }
+    let random = c.random
+    let made = c.build(rows.to_u32(), cols.to_u32()) { _row, _col =>
+        if is_whole { number(low + std.f64.floor(random.next() * (high - low + 1.0))) } else { number(low + random.next() * (high - low)) }
+    }?
+    c.random = random
+    made
+}
+
+/// TRIMRANGE, which leaves out empty rows and columns at the edges: 1 before the others, 2 after them, 3 both.
+fn Calc.trimmed(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], usual: f64) -> Operand fails { Stop } {
+    let how_rows = c.number_of(book, e, args, 1, usual)?
+    let how_cols = c.number_of(book, e, args, 2, usual)?
+    if !(how_rows >= 0.0 && how_rows < 4.0 && how_cols >= 0.0 && how_cols < 4.0) { fail .Error(.Value) }
+    let (trim_rows, trim_cols) = (how_rows.to_u32(), how_cols.to_u32())
+    let used: Option<sheet_model.Area> = .None
+    let add = sheet_model.Area.cell(0, 0)
+    if args[0] is .Area(place) {
+        let rows = c.open(book, place)?
+        c.visit<Stop>(book, place) { row, cell =>
+            if cell.has_content() {
+                add = sheet_model.Area.cell(row, cell.column())
+                used = .Some(if used is .Some(before) { before.union(add) } else { add })
+            }
+        }?
+        let own = used ?? fail .Error(.Ref)
+        let _ = rows
+        return .Area(Place { sheet: place.sheet, area: trimmed_area(place.area, own, trim_rows, trim_cols) })
+    }
+    let own_array = c.fetch(book, args[0])?
+    let source = array_in(args[0], own_array)
+    for row in 0..source.rows { for col in 0..source.cols {
+        if !source.at(row, col).is_empty() {
+            add = sheet_model.Area.cell(row, col)
+            used = .Some(if used is .Some(before) { before.union(add) } else { add })
+        }
+    } }
+    let area = trimmed_area(sheet_model.Area.new(0, 0, source.rows - 1, source.cols - 1), used ?? fail .Error(.Ref), trim_rows, trim_cols)
+    c.build(area.rows(), area.cols()) { row, col => source.at(area.top + row, area.left + col).to_owned() }?
+}
+
+fn trimmed_area(all: sheet_model.Area, used: sheet_model.Area, rows: u32, cols: u32) -> sheet_model.Area {
+    let own = all
+    if rows & 1 != 0 { own.top = used.top }
+    if rows & 2 != 0 { own.bottom = used.bottom }
+    if cols & 1 != 0 { own.left = used.left }
+    if cols & 2 != 0 { own.right = used.right }
+    own
 }
 
 fn Calc.padding(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64) -> sheet_model.Value fails { Stop } {

@@ -187,6 +187,7 @@ fn Editor.relocate(mut e: Editor, cut: Cut) fails { Error } {
     e.rewrite_charts() { text => follow_formula(relocation, text, sheet_formulas.Reader {}) }?
     e.put_rules(cut, pieces)?
     e.move_frame(cut)?
+    e.move_followers(cut)?
     e.move_links(cut)?
     e.move_tables(cut)?
     e.put_moving(cut, going, relocation)?

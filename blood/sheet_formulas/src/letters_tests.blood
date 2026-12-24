@@ -1,0 +1,42 @@
+/// Expected values come from Excel's documentation, or were worked out by hand from the rules it gives.
+namespace sheet_formulas
+
+test "letters in other forms" {
+    check_all([
+        ("VALUETOTEXT(\"Seattle\")", "\"Seattle\""), ("VALUETOTEXT(\"Seattle\",1)", "\"\"Seattle\"\""), ("VALUETOTEXT(1234.01234,1)", "\"1234.01234\""), ("VALUETOTEXT(TRUE,0)", "\"TRUE\"")
+        ("VALUETOTEXT(#VALUE!,1)&\"\"", "\"#VALUE!\""), ("VALUETOTEXT(\"a\",2)", "#VALUE!"), ("VALUETOTEXT(\"a\"\"b\",1)", "\"\"a\"\"b\"\"")
+        ("ARRAYTOTEXT({TRUE,#VALUE!;1234.01234,\"Seattle\";\"Hello\",1123},0)", "\"TRUE, #VALUE!, 1234.01234, Seattle, Hello, 1123\"")
+        ("ARRAYTOTEXT({TRUE,#VALUE!;1234.01234,\"Seattle\";\"Hello\",1123},1)", "\"{TRUE,#VALUE!;1234.01234,\"Seattle\";\"Hello\",1123}\"")
+        ("ARRAYTOTEXT(F1:F3)", "\"1, 3, 5\""), ("ARRAYTOTEXT(F1:F3,3)", "#VALUE!")
+        ("ASC(\"ＥＸＣＥＬ\")", "\"EXCEL\""), ("ASC(\"エクセル\")", "\"ｴｸｾﾙ\""), ("ASC(\"ガパヴ　\")", "\"ｶﾞﾊﾟｳﾞ \""), ("DBCS(\"EXCEL\")", "\"ＥＸＣＥＬ\""), ("DBCS(\"ｴｸｾﾙ\")", "\"エクセル\"")
+        ("JIS(\"ｶﾞﾊﾟｳﾞ ﾞﾝ\")", "\"ガパヴ　゛ン\""), ("ASC(\"ダヂヅデドバビブベボポ\")", "\"ﾀﾞﾁﾞﾂﾞﾃﾞﾄﾞﾊﾞﾋﾞﾌﾞﾍﾞﾎﾞﾎﾟ\""), ("DBCS(ASC(\"ダヂヅデドバビブベボポッ\"))", "\"ダヂヅデドバビブベボポッ\"")
+        ("ENCODEURL(\"http://contoso.sharepoint.com/Finance/Profit and Loss Statement.xlsx\")", "\"http%3A%2F%2Fcontoso.sharepoint.com%2FFinance%2FProfit%20and%20Loss%20Statement.xlsx\"")
+        ("ENCODEURL(\"é~\")", "\"%C3%A9~\"")
+        ("BAHTTEXT(1234)", "\"หนึ่งพันสองร้อยสามสิบสี่บาทถ้วน\""), ("BAHTTEXT(0)", "\"ศูนย์บาทถ้วน\""), ("BAHTTEXT(0.25)", "\"ยี่สิบห้าสตางค์\""), ("BAHTTEXT(-21.5)", "\"ลบยี่สิบเอ็ดบาทห้าสิบสตางค์\"")
+        ("BAHTTEXT(11000001)", "\"สิบเอ็ดล้านหนึ่งบาทถ้วน\""), ("BAHTTEXT(10)", "\"สิบบาทถ้วน\""), ("BAHTTEXT(1E+300)", "#VALUE!")
+        ("LENB(\"東京\")", "2"), ("LEFTB(\"abc\",2)", "\"ab\""), ("RIGHTB(\"abc\",2)", "\"bc\""), ("MIDB(\"abc\",2,1)", "\"b\""), ("FINDB(\"c\",\"abc\")", "3"), ("SEARCHB(\"B\",\"abc\")", "2"), ("REPLACEB(\"abc\",2,1,\"x\")", "\"axc\"")
+    ])?
+}
+
+test "patterns find, cut out and replace" {
+    check_all([
+        ("REGEXTEST(\"alfalfa\",\"a\")", "TRUE"), ("REGEXTEST(\"alfalfa\",\"[a-z]\")", "TRUE"), ("REGEXTEST(\"alfalfa\",\"\\d\")", "FALSE"), ("REGEXTEST(\"ABC\",\"b\")", "FALSE"), ("REGEXTEST(\"ABC\",\"b\",1)", "TRUE")
+        ("REGEXTEST(\"a\",\"(\")", "#VALUE!"), ("REGEXTEST(\"a\",\"a\",2)", "#VALUE!"), ("REGEXTEST({\"a1\",\"b\"},\"\\d\")", "TRUE,FALSE")
+        ("REGEXEXTRACT(\"DylanWilliams\",\"[A-Z][a-z]+\",0)", "\"Dylan\""), ("REGEXEXTRACT(\"DylanWilliams\",\"[A-Z][a-z]+\",1)", "\"Dylan\",\"Williams\"")
+        ("REGEXEXTRACT(\"Sonia Rees (378) 555-4195\",\"[0-9()]+ [0-9-]+\")", "\"(378) 555-4195\""), ("REGEXEXTRACT(\"tel 378-555\",\"(\\d+)-(\\d+)(x)?\",2)", "\"378\",\"555\",\"\"")
+        ("REGEXEXTRACT(\"abc\",\"\\d\")", "#N/A"), ("REGEXEXTRACT(\"abc\",\"B\",0,1)", "\"b\""), ("REGEXEXTRACT(\"abc\",\"b\",3)", "#VALUE!"), ("REGEXEXTRACT(\"été 5\",\"\\w+\")", "\"été\"")
+        ("REGEXREPLACE(\"SoniaBrown\",\"([A-Z][a-z]+)([A-Z][a-z]+)\",\"$$2, $$1\")", "\"Brown, Sonia\""), ("REGEXREPLACE(\"(378) 555-4195\",\"[0-9]+-\",\"***-\")", "\"(378) ***-4195\"")
+        ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\")", "\"a#b#c#\""), ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\",2)", "\"a1b#c3\""), ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\",-1)", "\"a1b2c#\""), ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\",4)", "\"a1b2c3\"")
+        ("REGEXREPLACE(\"abc\",\"x*\",\"-\")", "\"-a-b-c-\""), ("REGEXREPLACE(\"john smith\",\"\\b(\\w)\",\"\\U$$1\")", "\"John Smith\""), ("REGEXREPLACE(\"ab\",\"(?<n>a)\",\"$${n}$$n$$$$\")", "\"aa$$b\"")
+        ("REGEXREPLACE(\"john\",\"\\w+\",\"\\u$$0 \\U$$0\\E $$0\")", "\"John JOHN john\""), ("REGEXREPLACE(\"a\",\"a\",\"$$1\")", "#VALUE!"), ("REGEXREPLACE(\"éa\",\"\",\".\")", "\".é.a.\"")
+    ])?
+}
+
+test "slow patterns stop" {
+    check_all([
+        ("REGEXTEST(REPT(\"a\",5000),\"(a+)+b\")", "#VALUE!"), ("REGEXTEST(REPT(\"a\",30000),\"a*a*a*a*b\")", "#VALUE!")
+    ])?
+    assert repeats_in("(a+)+b") == (2, true)
+    assert repeats_in("[+*]a+\\+(b*)c") == (2, false)
+    assert repeats_in("((a*)b)*") == (2, true)
+}

@@ -1,0 +1,289 @@
+/// What follows cells that move besides rules, pictures and notes: watched cells, scenarios, controls, the sources that Excel
+/// consolidates data from, and what newer versions of Excel keep among the extensions about ignored errors and cells that may
+/// change on a protected sheet.
+///
+/// The cells of a scenario have to be on its own sheet, so they stay when cells go to another one. So do controls, as pictures do.
+namespace sheet_edit
+
+/// Lets all of these follow a move.
+fn Editor.move_followers(mut e: Editor, cut: Cut) fails { Error } {
+    e.move_newer_errors(cut)?
+    e.move_watches(cut)?
+    if !cut.is_same_sheet() { return }
+    e.move_newer_ranges(cut)?
+    e.move_scenarios(cut)?
+    e.move_controls(cut)?
+}
+
+/// An item with areas, and what a move does to them.
+struct MovedItem { item: office_files.NodeId, stays: Vec<sheet_model.Area>, goes: Vec<sheet_model.Area> }
+
+/// The items of the lists with a name among the extensions of a sheet.
+fn newer_items(x: office_files.Xml, name: str) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    let .Some(extensions) = x.child(x.root(), "extLst") else { return found }
+    for ext in x.elements(extensions) {
+        for list in x.all(ext, name) { for item in x.elements(list) { found.push(item) } }
+    }
+    found
+}
+
+/// The ignored errors of a sheet that a move changes.
+fn Cut.moved_items(cut: Cut, x: office_files.Xml, sheet: u64) -> Vec<MovedItem> {
+    let found: Vec<MovedItem> = []
+    for item in newer_items(x, "ignoredErrors") {
+        let areas = areas_in(rule_areas(x, item) ?? "")
+        let own = MovedItem { item, stays: areas.clone(), goes: [] }
+        if sheet == cut.source {
+            for area in areas { if area.intersect(cut.from) is .Some(part) { own.goes.push(cut.moved(part)) } }
+            own.stays = without(own.stays, cut.from)
+        }
+        if sheet == cut.target { own.stays = without(own.stays, cut.to) }
+        if own.stays != areas { found.push(own) }
+    }
+    found
+}
+
+fn Editor.move_newer_errors(mut e: Editor, cut: Cut) fails { Error } {
+    if !cut.is_same_sheet() {
+        // What is at the new place makes room first.
+        let at = e.text(cut.target)?
+        let there = cut.moved_items(e.file.texts[at].frame, cut.target)
+        if !there.is_empty() { let _ = e.change_frame(cut.target)? }
+        for own in there { set_newer_areas(mut e.file.texts[at].frame, own.item, own.stays) }
+    }
+    let from = e.text(cut.source)?
+    let items = cut.moved_items(e.file.texts[from].frame, cut.source)
+    if items.is_empty() { return }
+    let _ = e.change_frame(cut.source)?
+    if cut.is_same_sheet() {
+        for own in items {
+            let areas = own.stays.clone()
+            for area in own.goes { areas.push(area) }
+            set_newer_areas(mut e.file.texts[from].frame, own.item, areas)
+        }
+        return
+    }
+    let to = e.change_frame(cut.target)?
+    let spare = office_files.Xml.parse("<a/>", .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let source = std.mem.replace(mut e.file.texts[from].frame, spare)
+    let result: Result<(), office_files.Error> = try hand_over(mut source, mut e.file.texts[to].frame, items)
+    e.file.texts[from].frame = source
+    if result is .Err(why) { fail of_package(why) }
+}
+
+/// Gives the items that go along to another sheet.
+fn hand_over(mut source: office_files.Xml, mut target: office_files.Xml, items: [MovedItem]) fails { office_files.Error } {
+    for i in 0..items.len {
+        let own: view MovedItem = items[i]
+        if !own.goes.is_empty() {
+            let copy = target.import(source, own.item)?
+            drop_marks(mut target, copy)
+            set_rule_areas(mut target, copy, list_of(own.goes))
+            let lists: Vec<office_files.NodeId> = []
+            for old in lists_around(source, own.item) {
+                // Only the list itself, but where it stands, as names can be declared further up.
+                let shell = source.clone_shallow(old)
+                source.insert_after(old, shell)
+                lists.push(target.import(source, shell)?)
+                source.detach(shell)
+            }
+            put_rule(mut target, Piece { kind: .Extended, lists, item: copy })
+        }
+        set_newer_areas(mut source, own.item, own.stays)
+    }
+}
+
+/// Puts an item on other cells, or takes it out with its lists when it has none.
+fn set_newer_areas(mut x: office_files.Xml, item: office_files.NodeId, areas: [sheet_model.Area]) {
+    if areas.len > 0 { return set_rule_areas(mut x, item, list_of(areas)) }
+    let node = item
+    loop {
+        let holder = x.parent(node)
+        x.detach(node)
+        let .Some(list) = holder else { return }
+        if x.first_element(list).is_some() || list == x.root() { return }
+        node = list
+    }
+}
+
+/// Cells that may change go along when all of an area moves, like those of the older list.
+fn Editor.move_newer_ranges(mut e: Editor, cut: Cut) fails { Error } {
+    let at = e.text(cut.source)?
+    let news: Vec<(office_files.NodeId, str)> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    for item in newer_items(x, "protectedRanges") {
+        let old = areas_in(rule_areas(x, item) ?? "")
+        let new: Vec<sheet_model.Area> = []
+        for area in old { new.push(if cut.from.covers(area) { cut.moved(area) } else { area }) }
+        if new != old { news.push((item, list_of(new))) }
+    }
+    if news.is_empty() { return }
+    let _ = e.change_frame(cut.source)?
+    for (item, areas) in news { set_rule_areas(mut e.file.texts[at].frame, item, areas) }
+}
+
+fn Editor.move_watches(mut e: Editor, cut: Cut) fails { Error } {
+    let at = e.text(cut.source)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let .Some(list) = x.child(x.root(), "cellWatches") else { return }
+    let going: Vec<(office_files.NodeId, sheet_model.Area)> = []
+    for item in x.elements(list) {
+        let .Some(cell) = sheet_model.Area.parse(x.attr(item, "r") ?? "") else { continue }
+        if cut.from.covers(cell) { going.push((item, cut.moved(cell))) }
+    }
+    if going.is_empty() { return }
+    let _ = e.change_frame(cut.source)?
+    for (item, _) in going { e.file.texts[at].frame.detach(item) }
+    if e.file.texts[at].frame.first_element(list).is_none() { e.file.texts[at].frame.detach(list) }
+    let to = e.change_frame(cut.target)?
+    let root = e.file.texts[to].frame.root()
+    let place = e.file.texts[to].frame.ensure(root, "cellWatches", sheet_files.ORDER)
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in e.file.texts[to].frame.elements(place) { let _ = known.insert(e.file.texts[to].frame.attr(item, "r") ?? "") }
+    for (_, cell) in going {
+        if !known.insert("$cell") { continue }
+        let item = fragment_like(mut e.file.texts[to].frame, place, "<cellWatch r=\"$cell\"/>") catch { office_files.Error { message } => fail error(message) }
+        e.file.texts[to].frame.append(place, item)
+    }
+}
+
+fn Editor.move_scenarios(mut e: Editor, cut: Cut) fails { Error } {
+    let at = e.text(cut.source)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let .Some(list) = x.child(x.root(), "scenarios") else { return }
+    let news: Vec<(office_files.NodeId, str, str)> = []
+    let gone: Vec<office_files.NodeId> = []
+    let results: Vec<sheet_model.Area> = []
+    let old = areas_in(x.attr(list, "sqref") ?? "")
+    for area in old { results.push(if cut.from.covers(area) { cut.moved(area) } else { area }) }
+    if results != old { news.push((list, "sqref", list_of(results))) }
+    for scenario in x.all(list, "scenario") {
+        let taken: std.BTreeSet<str> = std.BTreeSet.new()
+        let cells: Vec<(office_files.NodeId, sheet_model.Area)> = []
+        for item in x.all(scenario, "inputCells") {
+            if sheet_model.Area.parse(x.attr(item, "r") ?? "") is .Some(cell) { cells.push((item, cell)) }
+        }
+        for (item, cell) in cells {
+            if !cut.from.covers(cell) { continue }
+            let new = "${cut.moved(cell)}"
+            let _ = taken.insert(new.clone())
+            news.push((item, "r", new))
+        }
+        // A cell can have only one value.
+        for (item, cell) in cells { if !cut.from.covers(cell) && taken.contains("$cell") { gone.push(item) } }
+    }
+    if news.is_empty() { return }
+    let _ = e.change_frame(cut.source)?
+    for (node, name, text) in news { e.file.texts[at].frame.set_attr(node, name, text) }
+    for item in gone {
+        let holder = e.file.texts[at].frame.parent(item)
+        e.file.texts[at].frame.detach(item)
+        let .Some(scenario) = holder else { continue }
+        if !e.file.texts[at].frame.has_attr(scenario, "count") { continue }
+        let count = e.file.texts[at].frame.all(scenario, "inputCells").len()
+        e.file.texts[at].frame.set_attr(scenario, "count", "$count")
+    }
+}
+
+/// Moves the controls that stand on the cells, in the sheet, the old drawing and the new one.
+fn Editor.move_controls(mut e: Editor, cut: Cut) fails { Error } {
+    let at = e.text(cut.source)?
+    let anchors: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    for name in ["controls", "oleObjects"] {
+        for list in newer_lists(x, name) {
+            for node in x.descendants(list) {
+                if !x.is_element(node) || x.local(node) != "anchor" || !is_yes(x, node, "moveWithCells") { continue }
+                if cut.takes_anchor(x, node) { anchors.push(node) }
+            }
+        }
+    }
+    if !anchors.is_empty() { let _ = e.change_frame(cut.source)? }
+    for node in anchors { cut.move_corners(mut e.file.texts[at].frame, node) }
+    for part in e.drawings_of(cut.source)? {
+        let tree = e.tree(part)?
+        let x: view office_files.Xml = e.file.package.trees[tree]
+        let going: Vec<office_files.NodeId> = []
+        // Pictures and charts are moved already.
+        for newer in x.all(x.root(), "AlternateContent") {
+            for way in x.elements(newer) {
+                for anchor in x.elements(way) { if !x.attr_is(anchor, "editAs", "absolute") && cut.takes_anchor(x, anchor) { going.push(anchor) } }
+            }
+        }
+        for anchor in going { cut.move_corners(mut e.file.package.trees[tree], anchor) }
+        if !going.is_empty() { e.states[cut.source].is_old = true }
+    }
+    for link in e.relations(e.file.sheets[cut.source].part)? {
+        if link.is_external || !link.is("vmlDrawing") || !e.file.package.has(link.path) { continue }
+        let tree = e.tree(link.path)?
+        if cut.move_old_controls(mut e.file.package.trees[tree]) { e.states[cut.source].is_old = true }
+    }
+}
+
+/// Whether a drawing stands on the cells that move. Its end can touch the next cell without covering any of it.
+fn Cut.takes_box(c: Cut, top: u32, left: u32, bottom: u32, right: u32) -> bool {
+    c.from.contains(top, left) && bottom.to_u64() <= c.from.bottom.to_u64() + 1 && right.to_u64() <= c.from.right.to_u64() + 1
+}
+
+/// Where a row or column of a drawing goes.
+fn Cut.moved_row(c: Cut, row: u32) -> u32 { std.num.max(row.to_i64() + c.to.top.to_i64() - c.from.top.to_i64(), 0).to_u32() }
+
+fn Cut.moved_col(c: Cut, col: u32) -> u32 { std.num.max(col.to_i64() + c.to.left.to_i64() - c.from.left.to_i64(), 0).to_u32() }
+
+fn Cut.takes_anchor(c: Cut, x: office_files.Xml, anchor: office_files.NodeId) -> bool {
+    let .Some(top) = corner_at(x, anchor, "from", "row") else { return false }
+    let .Some(left) = corner_at(x, anchor, "from", "col") else { return false }
+    c.takes_box(top, left, corner_at(x, anchor, "to", "row") ?? top, corner_at(x, anchor, "to", "col") ?? left)
+}
+
+fn Cut.move_corners(c: Cut, mut x: office_files.Xml, anchor: office_files.NodeId) {
+    for corner in ["from", "to"] {
+        if corner_at(x, anchor, corner, "row") is .Some(row) { set_corner(mut x, anchor, corner, "row", "", .Some(c.moved_row(row)), 0) }
+        if corner_at(x, anchor, corner, "col") is .Some(col) { set_corner(mut x, anchor, corner, "col", "", .Some(c.moved_col(col)), 0) }
+    }
+}
+
+/// The same in an old drawing, and whether any control moved.
+fn Cut.move_old_controls(c: Cut, mut x: office_files.Xml) -> bool {
+    let is_changed = false
+    for shape in x.elements(x.root()) {
+        let .Some(data) = x.child(shape, "ClientData") else { continue }
+        // Despite its name, the mark says that a box does not move.
+        if x.attr(data, "ObjectType") == .Some("Note") || has_mark(x, data, "MoveWithCells") { continue }
+        let .Some(anchor) = x.child(data, "Anchor") else { continue }
+        let .Some(old) = box_numbers(x.text(anchor)) else { continue }
+        if !c.takes_box(old[2], old[0], old[6], old[4]) { continue }
+        let (left, top, right, bottom) = (c.moved_col(old[0]), c.moved_row(old[2]), c.moved_col(old[4]), c.moved_row(old[6]))
+        x.set_text(anchor, "$left, ${old[1]}, $top, ${old[3]}, $right, ${old[5]}, $bottom, ${old[7]}")
+        is_changed = true
+    }
+    is_changed
+}
+
+// Where data is consolidated from
+
+/// Changes the sources on a sheet that others consolidate: `change` gets the elements that name it. One that has no cells
+/// after that goes away.
+fn Editor.rewrite_sources(mut e: Editor, sheet: str, change: |mut office_files.Xml, office_files.NodeId| -> ()) fails { Error } {
+    for i in 0..e.file.sheets.len() {
+        if !e.file.sheets[i].has_grid { continue }
+        let at = e.text(i)?
+        let places: Vec<office_files.NodeId> = []
+        let x: view office_files.Xml = e.file.texts[at].frame
+        let .Some(list) = x.path(x.root(), ["dataConsolidate", "dataRefs"]) else { continue }
+        for item in x.elements(list) {
+            // With a link it is a sheet of another workbook. A name is followed where it is defined.
+            if x.rel_id(item, "id").is_some() || !x.has_attr(item, "ref") { continue }
+            if sheet_formulas.same_name(x.attr(item, "sheet") ?? e.file.sheets[i].name, sheet) { places.push(item) }
+        }
+        if places.is_empty() { continue }
+        let _ = e.change_frame(i)?
+        for item in places {
+            change(mut e.file.texts[at].frame, item)
+            if !e.file.texts[at].frame.has_attr(item, "ref") { e.file.texts[at].frame.detach(item) }
+        }
+        let left = e.file.texts[at].frame.elements(list).len()
+        if left == 0 { e.file.texts[at].frame.detach(list) } else { e.file.texts[at].frame.set_attr(list, "count", "$left") }
+    }
+}

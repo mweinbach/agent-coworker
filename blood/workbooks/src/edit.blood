@@ -110,8 +110,7 @@ fn edit_text(
         if file.lost_formulas { made.notes.push("Text files hold values, so only the results of the formulas were saved.") }
     }
     if extension_of(source) != extension_of(output) {
-        let book = file.book()
-        made.bytes = sheet_parts.write_csv(book, book.sheets[0], output, .Exact) catch { sheet_parts.Error { message } => fail error(message) }
+        made.bytes = sheet_text(file.book(), 0, output, .Exact)?
     } else {
         made.bytes = if ops.len > 0 { file.save() } else { bytes }
     }

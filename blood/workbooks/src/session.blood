@@ -33,8 +33,8 @@ pub struct FileVersion { own: Option<sheet_edit.EditorVersion> }
 pub fn open_file(
     move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> OpenFile needs { drawing_fonts.FontFiles } fails { Error } {
-    let own = open_with_fonts(bytes.clone(), file_name, clock, progress, mut fonts)?
-    OpenFile.new(own, bytes)
+    let text = text_only(bytes)
+    OpenFile.new(open_with_fonts(bytes, file_name, clock, progress, mut fonts)?, text)
 }
 
 /// The same with the help of other threads, and ready for changes, so that the first one is as quick as later ones. A file that
@@ -42,13 +42,16 @@ pub fn open_file(
 pub fn open_file_together(
     move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> OpenFile needs { drawing_fonts.FontFiles, std.tasks.Tasks } fails { Error } {
-    let own = open_together(bytes.clone(), file_name, clock, progress, mut fonts)?
-    let f = OpenFile.new(own, bytes)
+    let text = text_only(bytes)
+    let f = OpenFile.new(open_together(bytes, file_name, clock, progress, mut fonts)?, text)
     f.start(progress) catch { Error { message } => { if progress.is_stopped() { fail error(message) } } }
     if !f.editor.is_empty() { f.editor[0].get_ready() }
     if !f.text.is_empty() { f.text[0].fit_columns() { text, font => sheet_layout.text_width(mut fonts, text, font) } }
     f
 }
+
+/// The bytes of a text file, which it needs to change. A workbook has its own, and is too large to have them twice.
+fn text_only(bytes: [u8]) -> Vec<u8> { if office_files.is_compound(bytes) || office_files.is_zip(bytes) { [] } else { bytes.to_vec() } }
 
 /// Goes on with a file that is open already. `bytes` are its content, which only a text file needs.
 pub fn OpenFile.new(move own: OpenBook, move bytes: Vec<u8>) -> OpenFile {
@@ -162,9 +165,12 @@ pub fn OpenFile.edit(
     let moment = clock.moment(f.book().date1904)
     if f.text.is_empty() {
         give_books(mut f.editor[0], ops, clock, progress)?
-        return f.editor[0].edit_with_fonts(ops, moment, mut fonts) catch { sheet_edit.Error { message } => fail error(message) }
+        let report = f.editor[0].edit_with_fonts(ops, moment, mut fonts) catch { sheet_edit.Error { message } => fail error(message) }
+        f.editor[0].tidy()
+        return report
     }
     let report = f.text[0].edit(ops, moment) catch { sheet_edit.Error { message } => fail error(message) }
+    f.text[0].tidy()
     f.text[0].fit_columns() { text, font => sheet_layout.text_width(mut fonts, text, font) }
     report
 }

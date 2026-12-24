@@ -1,0 +1,727 @@
+/// Distributions, their inverses, and the tests that use them.
+namespace sheet_formulas
+
+/// ln(sqrt(2 pi))
+const HALF_LOG_TAU: f64 = 0.91893853320467274178
+/// Freedom that Excel takes at most.
+const MAX_FREEDOM: f64 = 1e10
+/// Work of one distribution, and of looking for a value in 64 steps, in cells.
+const DISTRIBUTION_WORK: u64 = 4
+
+// The gamma function
+
+/// ln(gamma(x)) for x above zero.
+fn log_gamma(x: f64) -> f64 {
+    if x == 1.0 || x == 2.0 { return 0.0 }
+    // The series of Stirling is exact for large numbers, and small ones are brought there by gamma(x+1) = x*gamma(x).
+    let shift = 1.0
+    let own = x
+    while own < 15.0 {
+        shift *= own
+        own += 1.0
+    }
+    (own - 0.5) * std.f64.ln(own) - own + HALF_LOG_TAU + stirling_rest(own) - std.f64.ln(shift)
+}
+
+/// What the formula of Stirling for ln(gamma(x)) leaves out, for x from 15 on.
+fn stirling_rest(x: f64) -> f64 {
+    let r = 1.0 / (x * x)
+    (1.0 / 12.0 - r * (1.0 / 360.0 - r * (1.0 / 1260.0 - r * (1.0 / 1680.0 - r * (1.0 / 1188.0 - r * 691.0 / 360360.0))))) / x
+}
+
+fn gamma(x: f64) -> f64 {
+    if x == std.f64.trunc(x) {
+        if x <= 0.0 { return std.f64.NAN }
+        if x <= 171.0 {
+            let product: f64 = 1.0
+            for i in 1..x.to_u64() { product *= i.to_f64() }
+            return product
+        }
+        return std.f64.INFINITY
+    }
+    if x < 0.0 { return std.f64.PI / (std.f64.sin(std.f64.PI * (x - 2.0 * std.f64.floor(x / 2.0))) * gamma(1.0 - x)) }
+    if x > 20.0 { return std.f64.exp(log_gamma(x)) }
+    // Without the logarithm of the shift, which costs digits.
+    let shift = 1.0
+    let own = x
+    while own < 20.0 {
+        shift *= own
+        own += 1.0
+    }
+    std.f64.pow(own, own - 0.5) * std.f64.exp(HALF_LOG_TAU - own + stirling_rest(own)) / shift
+}
+
+/// ln(gamma(n+1)) without the formula of Stirling for it.
+fn stirling_error(n: f64) -> f64 {
+    if n >= 15.0 { return stirling_rest(n) }
+    log_gamma(n + 1.0) - (n + 0.5) * std.f64.ln(n) + n - HALF_LOG_TAU
+}
+
+/// x*ln(x/m)+m-x, also where x and m are nearly the same.
+fn deviance(x: f64, m: f64) -> f64 {
+    if (x - m).abs() < 0.1 * (x + m) {
+        let v = (x - m) / (x + m)
+        let total = (x - m) * v
+        let term = 2.0 * x * v
+        let j: f64 = 1.0
+        while j < 1000.0 {
+            term *= v * v
+            let next = total + term / (2.0 * j + 1.0)
+            if next == total { return next }
+            total = next
+            j += 1.0
+        }
+        return total
+    }
+    x * std.f64.ln(x / m) + m - x
+}
+
+/// m^x*exp(-m)/gamma(x+1), by the method of Loader, which keeps its digits for large numbers.
+fn poisson_part(x: f64, m: f64) -> f64 {
+    if m == 0.0 { return if x == 0.0 { 1.0 } else { 0.0 } }
+    if x == 0.0 { return std.f64.exp(-m) }
+    std.f64.exp(-stirling_error(x) - deviance(x, m)) / std.f64.sqrt(2.0 * std.f64.PI * x)
+}
+
+/// The ways to take x of n, times p^x*q^(n-x). `q` is 1-p.
+fn binomial_part(x: f64, n: f64, p: f64, q: f64) -> f64 {
+    if p == 0.0 { return if x == 0.0 { 1.0 } else { 0.0 } }
+    if q == 0.0 { return if x == n { 1.0 } else { 0.0 } }
+    if x == 0.0 { return std.f64.exp(n * (if p < 0.1 { std.f64.log1p(-p) } else { std.f64.ln(q) })) }
+    if x == n { return std.f64.exp(n * std.f64.ln(p)) }
+    let log = stirling_error(n) - stirling_error(x) - stirling_error(n - x) - deviance(x, n * p) - deviance(n - x, n * q)
+    std.f64.exp(log) * std.f64.sqrt(n / (2.0 * std.f64.PI * x * (n - x)))
+}
+
+/// A distribution at one place: what is below and what is above, each with all of its digits.
+@derive(Copy)
+struct Shares { below: f64, above: f64 }
+
+fn Shares.of_below(below: f64) -> Shares { Shares { below, above: 1.0 - below } }
+
+fn Shares.of_above(above: f64) -> Shares { Shares { below: 1.0 - above, above } }
+
+fn Shares.turned(s: Shares) -> Shares { Shares { below: s.above, above: s.below } }
+
+/// The gamma distribution with the scale 1.
+fn gamma_shares(shape: f64, x: f64) -> Shares {
+    if x <= 0.0 { return Shares.of_below(0.0) }
+    if x == std.f64.INFINITY { return Shares.of_above(0.0) }
+    let front = poisson_part(shape, x)
+    if x < shape + 1.0 {
+        let term: f64 = 1.0
+        let total: f64 = 1.0
+        let k: f64 = 1.0
+        while k < 100_000.0 {
+            term *= x / (shape + k)
+            total += term
+            if term < total * 1e-17 { break }
+            k += 1.0
+        }
+        return Shares.of_below(std.f64.min(front * total, 1.0))
+    }
+    // The continued fraction, see `beta_fraction`.
+    let b = x + 1.0 - shape
+    let c = 1e300
+    let d = 1.0 / b
+    let h = d
+    let i: f64 = 1.0
+    while i < 100_000.0 {
+        let a = -i * (i - shape)
+        b += 2.0
+        d = 1.0 / away_from_zero(a * d + b)
+        c = away_from_zero(b + a / c)
+        let change = d * c
+        h *= change
+        if (change - 1.0).abs() < 1e-16 { break }
+        i += 1.0
+    }
+    Shares.of_above(std.f64.min(front * shape * h, 1.0))
+}
+
+fn away_from_zero(x: f64) -> f64 { if x.abs() < 1e-300 { 1e-300 } else { x } }
+
+/// The beta distribution. `y` is 1-x, which can have digits that x does not show.
+fn beta_shares(a: f64, b: f64, x: f64, y: f64) -> Shares {
+    if x <= 0.0 { return Shares.of_below(0.0) }
+    if y <= 0.0 { return Shares.of_above(0.0) }
+    // The smaller share is calculated, since what is left of 1 has fewer digits.
+    if x <= a / (a + b) { return Shares.of_below(beta_tail(a, b, x, y)) }
+    Shares.of_above(beta_tail(b, a, y, x))
+}
+
+/// The share below when it is the smaller one.
+fn beta_tail(a: f64, b: f64, x: f64, y: f64) -> f64 {
+    // The series only adds, so it keeps its digits. It is too long when what is expected is large.
+    if (a + b) * x < 1000.0 { return beta_series(a, b, x, y) }
+    if (a + b) * y < 1000.0 {
+        let other = beta_series(b, a, y, x)
+        if other < 0.9999 { return 1.0 - other }
+    }
+    beta_fraction(a, b, x, y)
+}
+
+fn beta_series(a: f64, b: f64, x: f64, y: f64) -> f64 {
+    let term: f64 = 1.0
+    let total: f64 = 1.0
+    let k: f64 = 0.0
+    while k < 100_000.0 {
+        term *= (a + b + k) * x / (a + 1.0 + k)
+        total += term
+        if term < total * 1e-17 { break }
+        k += 1.0
+    }
+    std.f64.min(binomial_part(a, a + b, x, y) * b / (a + b) * total, 1.0)
+}
+
+/// The continued fraction by the method of Lentz.
+fn beta_fraction(a: f64, b: f64, x: f64, y: f64) -> f64 {
+    let c: f64 = 1.0
+    let d = 1.0 / away_from_zero(1.0 - (a + b) * x / (a + 1.0))
+    let h = d
+    let m: f64 = 1.0
+    while m < 100_000.0 {
+        let even = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m))
+        d = 1.0 / away_from_zero(1.0 + even * d)
+        c = away_from_zero(1.0 + even / c)
+        h *= d * c
+        let odd = -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))
+        d = 1.0 / away_from_zero(1.0 + odd * d)
+        c = away_from_zero(1.0 + odd / c)
+        let change = d * c
+        h *= change
+        if (change - 1.0).abs() < 1e-16 { break }
+        m += 1.0
+    }
+    std.f64.min(binomial_part(a, a + b, x, y) * b / (a + b) * h, 1.0)
+}
+
+fn student_shares(t: f64, freedom: f64) -> Shares {
+    let square = t * t
+    let all = freedom + square
+    // The share outside of -t and t.
+    let outside = if all == std.f64.INFINITY { Shares.of_below(0.0) } else { beta_shares(freedom / 2.0, 0.5, freedom / all, square / all) }
+    let tail = outside.below / 2.0
+    if t < 0.0 { Shares { below: tail, above: 0.5 + outside.above / 2.0 } } else { Shares { below: 0.5 + outside.above / 2.0, above: tail } }
+}
+
+fn f_shares(x: f64, first: f64, second: f64) -> Shares {
+    if x <= 0.0 { return Shares.of_below(0.0) }
+    let all = first * x + second
+    if all == std.f64.INFINITY { return Shares.of_above(0.0) }
+    beta_shares(first / 2.0, second / 2.0, first * x / all, second / all)
+}
+
+/// The first number above zero where a distribution reaches a share. The numbers are ordered like their bits, so 64 steps
+/// are enough to find it to the last digit. The smaller of both sides is the one with the digits.
+fn reach(share: f64, side: Side, at: |f64| -> Shares) -> f64 {
+    let low: u64 = 0
+    let high = std.f64.MAX.to_bits()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let shares = at(std.f64.from_bits(middle))
+        let is_there = match side {
+            .Below => shares.below >= share
+            .Above => shares.above <= share
+        }
+        if is_there { high = middle } else { low = middle + 1 }
+    }
+    std.f64.from_bits(low)
+}
+
+@derive(Copy, Eq)
+enum Side { Below, Above }
+
+/// The value of t with a share above it, which is at most a half.
+fn student_above(share: f64, freedom: f64) -> f64 { if share >= 0.5 { 0.0 } else { reach(share, .Above) { t => student_shares(t, freedom) } } }
+
+// Single values
+
+fn freedom_at(v: [sheet_model.Value], at: u64) -> f64 fails { Stop } {
+    let freedom = std.f64.trunc(to_number(v[at])?)
+    if !(freedom >= 1.0 && freedom <= MAX_FREEDOM) { fail .Error(.Num) }
+    freedom
+}
+
+/// A share that is above zero and at most 1.
+fn share_at(v: [sheet_model.Value], at: u64) -> f64 fails { Stop } {
+    let share = to_number(v[at])?
+    if !(share >= 0.0 && share <= 1.0) { fail .Error(.Num) }
+    share
+}
+
+fn positive_at(v: [sheet_model.Value], at: u64) -> f64 fails { Stop } {
+    let n = to_number(v[at])?
+    if !(n > 0.0) { fail .Error(.Num) }
+    n
+}
+
+/// Zero or more.
+fn amount_at(v: [sheet_model.Value], at: u64) -> f64 fails { Stop } {
+    let n = to_number(v[at])?
+    if !(n >= 0.0) { fail .Error(.Num) }
+    n
+}
+
+fn count_at(v: [sheet_model.Value], at: u64) -> f64 fails { Stop } {
+    let n = std.f64.trunc(to_number(v[at])?)
+    if !(n >= 0.0 && n < 9e15) { fail .Error(.Num) }
+    n
+}
+
+fn Calc.distributions_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    c.spend(DISTRIBUTION_WORK)?
+    match fun {
+        .Gamma => {
+            let x = to_number(v[0])?
+            if x == 0.0 { fail .Error(.Num) }
+            number(gamma(x))
+        }
+        .Gammaln | .GammalnPrecise => number(log_gamma(positive_at(v, 0)?))
+        .Gauss => {
+            let x = to_number(v[0])?
+            number(std.f64.erf(x / std.f64.sqrt(2.0)) / 2.0)
+        }
+        .Phi => number(normal_density(to_number(v[0])?))
+        .Fisher => {
+            let x = to_number(v[0])?
+            if x.abs() >= 1.0 { fail .Error(.Num) }
+            number(std.f64.copysign(0.5 * std.f64.log1p(2.0 * x.abs() / (1.0 - x.abs())), x))
+        }
+        .Fisherinv => number(std.f64.tanh(to_number(v[0])?))
+        .Permutationa => {
+            let n = count_at(v, 0)?
+            let k = count_at(v, 1)?
+            number(if k == 0.0 { 1.0 } else { std.f64.pow(n, k) })
+        }
+        .BetaDist | .Betadist => c.beta_share(fun, v)?
+        .BetaInv | .Betainv => {
+            let share = share_at(v, 0)?
+            let a = positive_at(v, 1)?
+            let b = positive_at(v, 2)?
+            let low = number_or(v, 3, 0.0)?
+            let high = if v.len() > 4 && !v[4].is_empty() { to_number(v[4])? } else { 1.0 }
+            if share == 0.0 || low >= high { fail .Error(.Num) }
+            c.spend(64 * DISTRIBUTION_WORK)?
+            let x = if share <= 0.5 { reach(share, .Below) { x => beta_shares(a, b, std.f64.min(x, 1.0), std.f64.max(1.0 - x, 0.0)) } } else { 1.0 - reach(1.0 - share, .Below) { y => beta_shares(b, a, std.f64.min(y, 1.0), std.f64.max(1.0 - y, 0.0)) } }
+            number(low + x * (high - low))
+        }
+        .GammaDist | .Gammadist => {
+            let x = amount_at(v, 0)?
+            let shape = positive_at(v, 1)?
+            let scale = positive_at(v, 2)?
+            if to_bool(v[3])? { return number(gamma_shares(shape, x / scale).below) }
+            if x == 0.0 {
+                if shape < 1.0 { fail .Error(.Num) }
+                return number(if shape == 1.0 { 1.0 / scale } else { 0.0 })
+            }
+            number(poisson_part(shape, x / scale) * shape / x)
+        }
+        .GammaInv | .Gammainv => {
+            let share = share_at(v, 0)?
+            let shape = positive_at(v, 1)?
+            let scale = positive_at(v, 2)?
+            if share == 1.0 { fail .Error(.Num) }
+            number(c.gamma_quantile(share, shape, .Below)? * scale)
+        }
+        .ChisqDist | .ChisqDistRt | .Chidist => {
+            let x = amount_at(v, 0)?
+            let half = freedom_at(v, 1)? / 2.0
+            if fun != .ChisqDist { return number(gamma_shares(half, x / 2.0).above) }
+            if to_bool(v[2])? { return number(gamma_shares(half, x / 2.0).below) }
+            if x == 0.0 {
+                if half < 1.0 { fail .Error(.Num) }
+                return number(if half == 1.0 { 0.5 } else { 0.0 })
+            }
+            number(poisson_part(half, x / 2.0) * half / x)
+        }
+        .ChisqInv => {
+            let share = share_at(v, 0)?
+            let half = freedom_at(v, 1)? / 2.0
+            if share == 1.0 { fail .Error(.Num) }
+            number(2.0 * c.gamma_quantile(share, half, .Below)?)
+        }
+        .ChisqInvRt | .Chiinv => {
+            let share = share_at(v, 0)?
+            let half = freedom_at(v, 1)? / 2.0
+            if share == 0.0 { fail .Error(.Num) }
+            number(2.0 * c.gamma_quantile(share, half, .Above)?)
+        }
+        .FDist | .FDistRt | .Fdist => {
+            let x = amount_at(v, 0)?
+            let first = freedom_at(v, 1)?
+            let second = freedom_at(v, 2)?
+            if fun != .FDist { return number(f_shares(x, first, second).above) }
+            if to_bool(v[3])? { return number(f_shares(x, first, second).below) }
+            if x == 0.0 {
+                if first < 2.0 { fail .Error(.Num) }
+                return number(if first == 2.0 { 1.0 } else { 0.0 })
+            }
+            let all = first * x + second
+            number(binomial_part(first / 2.0, (first + second) / 2.0, first * x / all, second / all) * first * second / (2.0 * (first + second) * x) * (second / all) * (all / second))
+        }
+        .FInv | .FInvRt | .Finv => {
+            let share = share_at(v, 0)?
+            let first = freedom_at(v, 1)?
+            let second = freedom_at(v, 2)?
+            c.spend(64 * DISTRIBUTION_WORK)?
+            if fun == .FInv {
+                if share == 1.0 { fail .Error(.Num) }
+                if share == 0.0 { return .Number(0.0) }
+                return number(if share <= 0.5 { reach(share, .Below) { x => f_shares(x, first, second) } } else { reach(1.0 - share, .Above) { x => f_shares(x, first, second) } })
+            }
+            if share == 0.0 { fail .Error(.Num) }
+            if share == 1.0 { return .Number(0.0) }
+            number(if share <= 0.5 { reach(share, .Above) { x => f_shares(x, first, second) } } else { reach(1.0 - share, .Below) { x => f_shares(x, first, second) } })
+        }
+        .TDist => {
+            let t = to_number(v[0])?
+            let freedom = freedom_at(v, 1)?
+            if to_bool(v[2])? { return number(student_shares(t, freedom).below) }
+            number(student_density(t, freedom))
+        }
+        .TDistRt => {
+            let t = to_number(v[0])?
+            number(student_shares(t, freedom_at(v, 1)?).above)
+        }
+        .TDist2t => {
+            let t = amount_at(v, 0)?
+            number(2.0 * student_shares(t, freedom_at(v, 1)?).above)
+        }
+        .Tdist => {
+            let t = amount_at(v, 0)?
+            let tails = whole_at(v, 2, 1.0)?
+            if tails != 1 && tails != 2 { fail .Error(.Num) }
+            number(tails.to_f64() * student_shares(t, freedom_at(v, 1)?).above)
+        }
+        .TInv => {
+            let share = share_at(v, 0)?
+            let freedom = freedom_at(v, 1)?
+            if share == 0.0 || share == 1.0 { fail .Error(.Num) }
+            c.spend(64 * DISTRIBUTION_WORK)?
+            number(if share < 0.5 { -student_above(share, freedom) } else { student_above(1.0 - share, freedom) })
+        }
+        .TInv2t | .Tinv => {
+            let share = share_at(v, 0)?
+            let freedom = freedom_at(v, 1)?
+            if share == 0.0 { fail .Error(.Num) }
+            c.spend(64 * DISTRIBUTION_WORK)?
+            number(student_above(share / 2.0, freedom))
+        }
+        .ConfidenceT => {
+            let alpha = to_number(v[0])?
+            let deviation = positive_at(v, 1)?
+            let size = std.f64.trunc(to_number(v[2])?)
+            if !(alpha > 0.0 && alpha < 1.0) || size < 1.0 { fail .Error(.Num) }
+            if size == 1.0 { fail .Error(.Div0) }
+            c.spend(64 * DISTRIBUTION_WORK)?
+            number(student_above(alpha / 2.0, size - 1.0) * deviation / std.f64.sqrt(size))
+        }
+        .LognormDist | .Lognormdist => {
+            let x = positive_at(v, 0)?
+            let middle = to_number(v[1])?
+            let deviation = positive_at(v, 2)?
+            let z = (std.f64.ln(x) - middle) / deviation
+            number(if fun == .Lognormdist || to_bool(v[3])? { normal_below(z) } else { normal_density(z) / (deviation * x) })
+        }
+        .LognormInv | .Loginv => {
+            let share = to_number(v[0])?
+            let middle = to_number(v[1])?
+            let deviation = positive_at(v, 2)?
+            number(std.f64.exp(middle + deviation * normal_quantile(share)?))
+        }
+        .WeibullDist | .Weibull => {
+            let x = amount_at(v, 0)?
+            let shape = positive_at(v, 1)?
+            let scale = positive_at(v, 2)?
+            let power = std.f64.pow(x / scale, shape)
+            if to_bool(v[3])? { return number(-std.f64.expm1(-power)) }
+            if x == 0.0 { return number(if shape == 1.0 { 1.0 / scale } else if shape > 1.0 { 0.0 } else { std.f64.INFINITY }) }
+            number(shape / x * power * std.f64.exp(-power))
+        }
+        _ => c.counted_scalar(fun, v)?
+    }
+}
+
+/// The method of Loader, which keeps its digits for large freedom.
+fn student_density(t: f64, freedom: f64) -> f64 {
+    let half = freedom / 2.0
+    let log = stirling_error(half + 0.5) - stirling_error(half) - deviance(half, half + 0.5)
+    let spread = std.f64.log1p(t * t / freedom) / 2.0
+    std.f64.exp(log - freedom * spread - spread - HALF_LOG_TAU)
+}
+
+fn Calc.gamma_quantile(mut c: Calc, share: f64, shape: f64, side: Side) -> f64 fails { Stop } {
+    c.spend(64 * DISTRIBUTION_WORK)?
+    if share == 0.0 || share == 1.0 { return 0.0 }
+    if share <= 0.5 { return reach(share, side) { x => gamma_shares(shape, x) } }
+    reach(1.0 - share, if side == .Below { .Above } else { .Below }) { x => gamma_shares(shape, x) }
+}
+
+/// BETA.DIST, and BETADIST, which only knows shares.
+fn Calc.beta_share(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let x = to_number(v[0])?
+    let a = positive_at(v, 1)?
+    let b = positive_at(v, 2)?
+    let next: u64 = if fun == .BetaDist { 4 } else { 3 }
+    let low = number_or(v, next, 0.0)?
+    let high = if v.len() > next + 1 && !v[next + 1].is_empty() { to_number(v[next + 1])? } else { 1.0 }
+    if x < low || x > high || low == high { fail .Error(.Num) }
+    let size = high - low
+    let own = (x - low) / size
+    let rest = (high - x) / size
+    if fun == .Betadist || to_bool(v[3])? { return number(beta_shares(a, b, own, rest).below) }
+    if own == 0.0 || rest == 0.0 {
+        let power = if own == 0.0 { a } else { b }
+        if power < 1.0 { fail .Error(.Num) }
+        return number(if power > 1.0 { 0.0 } else { (if own == 0.0 { b } else { a }) / size })
+    }
+    number(binomial_part(a, a + b, own, rest) * a * b / (a + b) / (own * rest) / size)
+}
+
+/// Distributions of whole numbers.
+fn Calc.counted_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .PoissonDist | .Poisson => {
+            let k = count_at(v, 0)?
+            let average = amount_at(v, 1)?
+            number(if !to_bool(v[2])? { poisson_part(k, average) } else { gamma_shares(k + 1.0, average).above })
+        }
+        .BinomDist | .Binomdist => {
+            let k = count_at(v, 0)?
+            let n = count_at(v, 1)?
+            let p = share_at(v, 2)?
+            if k > n { fail .Error(.Num) }
+            number(if !to_bool(v[3])? { binomial_part(k, n, p, 1.0 - p) } else { binomial_below(k, n, p) })
+        }
+        .BinomDistRange => {
+            let n = count_at(v, 0)?
+            let p = share_at(v, 1)?
+            let first = count_at(v, 2)?
+            let last = if v.len() > 3 && !v[3].is_empty() { count_at(v, 3)? } else { first }
+            if first > n || last > n || last < first { fail .Error(.Num) }
+            if last - first <= 64.0 {
+                let total = 0.0
+                let k = first
+                while k <= last {
+                    total += binomial_part(k, n, p, 1.0 - p)
+                    k += 1.0
+                }
+                return number(total)
+            }
+            number(binomial_below(last, n, p) - (if first == 0.0 { 0.0 } else { binomial_below(first - 1.0, n, p) }))
+        }
+        .BinomInv | .Critbinom => {
+            let n = count_at(v, 0)?
+            let p = to_number(v[1])?
+            let alpha = to_number(v[2])?
+            if !(p > 0.0 && p < 1.0) || !(alpha > 0.0 && alpha < 1.0) { fail .Error(.Num) }
+            c.spend(64 * DISTRIBUTION_WORK)?
+            let low = 0.0
+            let high = n
+            while low < high {
+                let middle = std.f64.floor((low + high) / 2.0)
+                // The last digit of a sum that is exactly the share must not matter.
+                if binomial_below(middle, n, p) >= alpha * (1.0 - 1e-14) { high = middle } else { low = middle + 1.0 }
+            }
+            number(low)
+        }
+        .NegbinomDist | .Negbinomdist => {
+            let failures = count_at(v, 0)?
+            let successes = count_at(v, 1)?
+            let p = share_at(v, 2)?
+            if successes < 1.0 { fail .Error(.Num) }
+            if fun == .NegbinomDist && to_bool(v[3])? { return number(beta_shares(successes, failures + 1.0, p, 1.0 - p).below) }
+            number(successes / (successes + failures) * binomial_part(successes, successes + failures, p, 1.0 - p))
+        }
+        _ => {
+            let k = count_at(v, 0)?
+            let sample = count_at(v, 1)?
+            let good = count_at(v, 2)?
+            let all = count_at(v, 3)?
+            if k > sample || k > good || sample > all || good > all || k < sample - (all - good) || all == 0.0 { fail .Error(.Num) }
+            let part = hypergeometric(k, sample, good, all)
+            if fun == .Hypgeomdist || !to_bool(v[4])? { return number(part) }
+            // Each part comes from the one after it.
+            let total = part
+            let i = k
+            while i > 0.0 && part > 0.0 {
+                part *= i * (all - good - sample + i) / ((sample - i + 1.0) * (good - i + 1.0))
+                if part <= total * 1e-18 && i < sample * good / all { break }
+                total += part
+                i -= 1.0
+                c.left = c.left.saturating_sub(1)
+                if c.left == 0 { fail .TooMuchWork }
+            }
+            number(std.f64.min(total, 1.0))
+        }
+    }
+}
+
+fn binomial_below(k: f64, n: f64, p: f64) -> f64 {
+    if k >= n { return 1.0 }
+    beta_shares(k + 1.0, n - k, p, 1.0 - p).above
+}
+
+fn hypergeometric(k: f64, sample: f64, good: f64, all: f64) -> f64 {
+    let p = sample / all
+    let q = (all - sample) / all
+    let below = binomial_part(sample, all, p, q)
+    if q == 0.0 { return 1.0 }
+    binomial_part(k, good, p, q) * binomial_part(sample - k, all - good, p, q) / below
+}
+
+// Areas
+
+fn Calc.distributions_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    match fun {
+        .ChisqTest | .Chitest => c.chi_test(book, args)?
+        .FTest | .Ftest => {
+            let a = c.collect_numbers(book, args[0..1])?
+            let b = c.collect_numbers(book, args[1..2])?
+            if a.len() < 2 || b.len() < 2 { fail .Error(.Div0) }
+            let first = variance(a, true)?
+            let second = variance(b, true)?
+            if first == 0.0 || second == 0.0 { fail .Error(.Div0) }
+            let shares = f_shares(first / second, a.len().to_f64() - 1.0, b.len().to_f64() - 1.0)
+            numeric(2.0 * std.f64.min(shares.below, shares.above))
+        }
+        .TTest | .Ttest => c.student_test(book, e, args)?
+        .ZTest | .Ztest => {
+            let numbers = c.collect_numbers(book, args[0..1])?
+            let x = c.number_of(book, e, args, 1, 0.0)?
+            if numbers.is_empty() { fail .Error(.Na) }
+            let deviation = if is_missing(args, 2) { std.f64.sqrt(variance(numbers, true)?) } else { c.number_of(book, e, args, 2, 0.0)? }
+            if deviation == 0.0 { fail .Error(.Div0) }
+            if deviation < 0.0 { fail .Error(.Num) }
+            numeric(normal_below((x - mean(numbers)?) * std.f64.sqrt(numbers.len().to_f64()) / deviation))
+        }
+        .Prob => {
+            let low = c.number_of(book, e, args, 2, 0.0)?
+            let high = c.number_of(book, e, args, 3, low)?
+            let own = c.fetch(book, args[0])?
+            let other = c.fetch(book, args[1])?
+            if array_in(args[0], own).data.len() != array_in(args[1], other).data.len() { fail .Error(.Na) }
+            let pairs = c.collect_pairs(book, args[0], args[1])?
+            let sum = 0.0
+            let total = 0.0
+            for p in pairs {
+                if !(p.b > 0.0 && p.b <= 1.0) { fail .Error(.Num) }
+                sum += p.b
+                if p.a >= low && p.a <= high { total += p.b }
+            }
+            if (sum - 1.0).abs() > 1e-9 { fail .Error(.Num) }
+            numeric(total)
+        }
+        .SkewP => {
+            let numbers = c.collect_numbers(book, args)?
+            if numbers.len() < 3 { fail .Error(.Div0) }
+            let deviation = std.f64.sqrt(variance(numbers, false)?)
+            if deviation == 0.0 { fail .Error(.Div0) }
+            let middle = mean(numbers)?
+            let total = 0.0
+            for n in numbers { total += sheet_model.powi((n - middle) / deviation, 3) }
+            numeric(total / numbers.len().to_f64())
+        }
+        .Stdeva => numeric(std.f64.sqrt(variance(c.collect_all(book, args)?, true)?))
+        .Stdevpa => numeric(std.f64.sqrt(variance(c.collect_all(book, args)?, false)?))
+        .Vara => numeric(variance(c.collect_all(book, args)?, true)?)
+        .Varpa => numeric(variance(c.collect_all(book, args)?, false)?)
+        .PercentrankExc => c.percent_rank_outside(book, e, args)?
+        _ => {
+            let numbers = c.collect_numbers(book, args)?
+            let found = modes(numbers)?
+            c.build(found.len().to_u32(), 1) { row, _col => number(found[row.to_u64()]) }?
+        }
+    }
+}
+
+/// All numbers that are there most often, in the order of the first of each.
+fn modes(numbers: [f64]) -> Vec<f64> fails { Stop } {
+    let sorted = in_order(numbers)
+    let most: u64 = 1
+    let at: u64 = 0
+    while at < sorted.len() {
+        let end = at + 1
+        while end < sorted.len() && sorted[end] == sorted[at] { end += 1 }
+        most = std.num.max(most, end - at)
+        at = end
+    }
+    if most < 2 { fail .Error(.Na) }
+    let found: Vec<f64> = []
+    let is_taken: Vec<bool> = Vec.filled(sorted.len(), false)
+    for n in numbers {
+        let first = count_below(sorted, n)
+        if is_taken[first] { continue }
+        is_taken[first] = true
+        if first + most <= sorted.len() && sorted[first + most - 1] == n { found.push(n) }
+    }
+    found
+}
+
+/// PERCENTRANK.EXC
+fn Calc.percent_rank_outside(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let numbers = c.collect_numbers(book, args[0..1])?
+    let value = c.number_of(book, e, args, 1, 0.0)?
+    let digits = std.f64.trunc(c.number_of(book, e, args, 2, 3.0)?)
+    if numbers.is_empty() || digits < 1.0 { fail .Error(.Num) }
+    sort_numbers(mut numbers)
+    if value < numbers[0] || value > numbers[numbers.len() - 1] { fail .Error(.Na) }
+    let below = count_below(numbers, value)
+    let place = below.to_f64() + 1.0
+    if numbers[below] != value { place = below.to_f64() + (value - numbers[below - 1]) / (numbers[below] - numbers[below - 1]) }
+    let scale = std.f64.pow(10.0, std.f64.min(digits, 300.0))
+    numeric(std.f64.floor(place / (numbers.len().to_f64() + 1.0) * scale + 1e-9) / scale)
+}
+
+fn Calc.chi_test(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Operand fails { Stop } {
+    let own = c.fetch(book, args[0])?
+    let other = c.fetch(book, args[1])?
+    let (rows, cols): (u32, u32) = (array_in(args[0], own).rows, array_in(args[0], own).cols)
+    if array_in(args[1], other).rows != rows || array_in(args[1], other).cols != cols { fail .Error(.Na) }
+    if rows == 1 && cols == 1 { fail .Error(.Na) }
+    let pairs = c.collect_pairs(book, args[0], args[1])?
+    let total = 0.0
+    for p in pairs {
+        if p.b == 0.0 { fail .Error(.Div0) }
+        if p.b < 0.0 { fail .Error(.Num) }
+        total += (p.a - p.b) * (p.a - p.b) / p.b
+    }
+    let freedom = if rows == 1 || cols == 1 { (rows * cols).to_f64() - 1.0 } else { (rows.to_f64() - 1.0) * (cols.to_f64() - 1.0) }
+    numeric(gamma_shares(freedom / 2.0, total / 2.0).above)
+}
+
+/// T.TEST: pairs, two samples that spread alike, or two that need not.
+fn Calc.student_test(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let tails = std.f64.trunc(c.number_of(book, e, args, 2, 0.0)?)
+    let kind = std.f64.trunc(c.number_of(book, e, args, 3, 0.0)?)
+    if tails != 1.0 && tails != 2.0 || kind < 1.0 || kind > 3.0 { fail .Error(.Num) }
+    let t = 0.0
+    let freedom = 0.0
+    if kind == 1.0 {
+        let pairs = c.collect_pairs(book, args[0], args[1])?
+        let between: Vec<f64> = []
+        for p in pairs { between.push(p.a - p.b) }
+        let spread = variance(between, true)?
+        if spread == 0.0 { fail .Error(.Div0) }
+        t = mean(between)? / std.f64.sqrt(spread / between.len().to_f64())
+        freedom = between.len().to_f64() - 1.0
+    } else {
+        let a = c.collect_numbers(book, args[0..1])?
+        let b = c.collect_numbers(book, args[1..2])?
+        let m = a.len().to_f64()
+        let n = b.len().to_f64()
+        let first = variance(a, true)?
+        let second = variance(b, true)?
+        let spread = first / m + second / n
+        freedom = m + n - 2.0
+        if kind == 2.0 {
+            spread = ((m - 1.0) * first + (n - 1.0) * second) / freedom * (1.0 / m + 1.0 / n)
+        } else {
+            freedom = spread * spread / (first * first / (m * m * (m - 1.0)) + second * second / (n * n * (n - 1.0)))
+        }
+        if spread == 0.0 { fail .Error(.Div0) }
+        t = (mean(a)? - mean(b)?) / std.f64.sqrt(spread)
+    }
+    numeric(tails * student_shares(t.abs(), freedom).above)
+}

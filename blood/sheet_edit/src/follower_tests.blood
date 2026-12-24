@@ -1,0 +1,102 @@
+/// What goes along when cells are cut and pasted.
+namespace sheet_edit
+
+/// A budget with things that belong to some of its cells.
+fn with_followers() -> Editor fails { Error } {
+    let plain = budget()?
+    let before = r#"<protectedRanges><protectedRange password="CBEB" sqref="B2:B3 D9" name="Input"/><protectedRange sqref="C2" name="Other"/></protectedRanges><scenarios current="0" sqref="B5 D5"><scenario name="Low" locked="1" count="2" user="A"><inputCells r="B2" val="1"/><inputCells r="C4" val="6"/></scenario></scenarios><dataConsolidate><dataRefs count="2"><dataRef ref="A2:B4" sheet="Budget"/><dataRef ref="A1:A2" sheet="Notes"/></dataRefs></dataConsolidate>"#
+    let after = r#"<cellWatches><cellWatch r="B2"/><cellWatch r="C4"/></cellWatches><ignoredErrors><ignoredError sqref="B2:C3" numberStoredAsText="1"/></ignoredErrors>"#
+    plain.reopened([Swap { part: SHEET1, old: "</sheetData>", new: "</sheetData>$before$after" }])?
+}
+
+/// The part of a sheet from one element on, with the rows left out.
+fn Editor.around_rows(mut e: Editor, part: str) -> str fails { Error } {
+    let text = e.part(part)?
+    let from = text.find("</sheetData>") catch { std.NotFound => return "" }
+    let end = text.find("</worksheet>") catch { std.NotFound => return "" }
+    "${text[from + 12..end]}"
+}
+
+test "cells take what belongs to them along" {
+    let e = with_followers()?
+    let start = e.version()
+    let first = e.around_rows(SHEET1)?
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B2:B2","to":"F7"}"#)?
+    let text = e.around_rows(SHEET1)?
+    assert text.contains(r#"<inputCells r="F7" val="1"/><inputCells r="C4" val="6"/>"#) && text.contains(r#"sqref="B5 D5""#)
+    assert text.contains(r#"<cellWatch r="C4"/><cellWatch r="F7"/>"#)
+    assert e.restore(start) && e.around_rows(SHEET1)? == first
+    // What was at the new place gives way, and a scenario has one value for a cell.
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B2","to":"C4"}"#)?
+    let over = e.around_rows(SHEET1)?
+    assert over.contains(r#"count="1" user="A"><inputCells r="C4" val="1"/></scenario>"#) && over.contains(r#"<cellWatches><cellWatch r="C4"/></cellWatches>"#)
+}
+
+test "cells take what belongs to them to another sheet" {
+    let e = with_followers()?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"A2:B3","to":"Notes!C4"}"#)?
+    let (from, to) = (e.around_rows(SHEET1)?, e.around_rows(SHEET2)?)
+    assert from.contains(r#"<cellWatches><cellWatch r="C4"/></cellWatches>"#) && from.contains(r#"<inputCells r="B2" val="1"/>"#)
+    assert to.contains(r#"<cellWatches><cellWatch r="D4"/></cellWatches><ignoredErrors><ignoredError sqref="D4:D5" numberStoredAsText="1"/></ignoredErrors>"#)
+    assert e.restore(start)
+    // All of it goes, so nothing stays behind.
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"A1:D9","to":"Notes!C4"}"#)?
+    let left = e.around_rows(SHEET1)?
+    for name in ["ignoredError", "cellWatch"] { assert !left.contains(name) }
+}
+
+test "newer lists of ignored errors follow too" {
+    let plain = budget()?
+    let list = r#"<extLst><ext uri="{01252117-D84E-4E92-8308-4BE1C098FCBB}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:ignoredErrors xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:ignoredError numberStoredAsText="1"><xm:sqref>B2:B4</xm:sqref></x14:ignoredError></x14:ignoredErrors></ext></extLst>"#
+    let e = plain.reopened([Swap { part: SHEET1, old: "</worksheet>", new: "$list</worksheet>" }])?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B4","to":"D8"}"#)?
+    assert e.part(SHEET1)?.contains("<xm:sqref>B2:B3 D8</xm:sqref>")
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B4","to":"Notes!D8"}"#)?
+    assert e.part(SHEET1)?.contains("<xm:sqref>B2:B3</xm:sqref>") && e.part(SHEET2)?.contains("<xm:sqref>D8</xm:sqref>")
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B2:B4","to":"Notes!D8"}"#)?
+    assert !e.part(SHEET1)?.contains("ext") && e.part(SHEET2)?.contains("<xm:sqref>D8:D10</xm:sqref>")
+}
+
+test "newer ranges that may change follow when all of an area goes" {
+    let plain = budget()?
+    let list = r#"<extLst><ext uri="{FC87AEE6-9EDD-4A0A-B7FB-166176984837}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:protectedRanges xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:protectedRange name="Input"><xm:sqref>B2:B3 D9</xm:sqref></x14:protectedRange></x14:protectedRanges></ext></extLst>"#
+    let e = plain.reopened([Swap { part: SHEET1, old: "</worksheet>", new: "$list</worksheet>" }])?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B2:C3","to":"F7"}"#)?
+    assert e.part(SHEET1)?.contains("<xm:sqref>F7:F8 D9</xm:sqref>")
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B2","to":"F7"}"#)?
+    assert e.part(SHEET1)?.contains("<xm:sqref>B2:B3 D9</xm:sqref>")
+}
+
+test "controls go with the cells they stand on" {
+    let e = with_controls()?
+    let start = e.version()
+    let first = e.control()?
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"A6:B7","to":"D11"}"#)?
+    assert e.control()? == ["$$E$$11 $$A$$2:$$A$$4", "$$E$$11 $$A$$2:$$A$$4", "$$E$$11 $$A$$2:$$A$$4", "4 10 7", "5 12 8", "4 10 7", "5 12 8", "4, 5, 10, 7, 5, 6, 12, 8"]
+    assert e.restore(start) && e.control()? == first
+    // One that is only partly on them stays.
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"A6:B6","to":"D11"}"#)?
+    assert e.control()?.slice(3, 8) == first.slice(3, 8)
+}
+
+test "sources of consolidated data follow" {
+    let e = with_followers()?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3,"count":2},{"op":"rename_sheet","sheet":"Budget","name":"Plan & more"}"#)?
+    assert e.part(SHEET1)?.contains(r#"<dataRefs count="2"><dataRef ref="A2:B6" sheet="Plan &amp; more"/><dataRef ref="A1:A2" sheet="Notes"/></dataRefs>"#)
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"A1:D5","to":"Notes!B2"}"#)?
+    assert e.part(SHEET1)?.contains(r#"<dataRef ref="B3:C5" sheet="Notes"/>"#)
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":2,"count":3}"#)?
+    assert e.part(SHEET1)?.contains(r#"<dataRefs count="1"><dataRef ref="A1:A2" sheet="Notes"/></dataRefs>"#)
+    let _ = e.does(r#"{"op":"delete_sheet","sheet":"Notes"}"#)?
+    let left = e.around_rows(SHEET1)?
+    assert left.contains("<dataConsolidate>") && !left.contains("dataRef")
+}

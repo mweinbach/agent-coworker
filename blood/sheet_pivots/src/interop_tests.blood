@@ -446,8 +446,9 @@ fn TestTable.say_choices(t: TestTable, pivot: sheet_model.Pivot, cache: sheet_mo
 }
 
 /// Chains whose cells are not all as in Rust, because Blood does as Excel: parts of a base item without data, ranks of a count of
-/// zero, and calculated fields that divide by zero where there are no records. The rest of their steps is compared.
-const OWN_CELLS: [u64; 4] = [14, 53, 57, 58]
+/// zero, calculated fields that divide by zero where there are no records, and the first item as a part of the one before it.
+/// The rest of their steps is compared.
+const OWN_CELLS: [u64; 6] = [14, 47, 53, 55, 57, 58]
 /// Chains and their steps where numbers are grouped up to where a step would start. All that follows is not as in Rust.
 const OWN_GROUPS: [(u64, u64); 2] = [(16, 1), (51, 1)]
 

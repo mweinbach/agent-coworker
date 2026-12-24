@@ -65,6 +65,7 @@ fn Change.take_sheet(mut c: Change, id: u64) -> SheetChange { c.sheets.remove(id
 
 /// Gets ready to keep what the operations change.
 fn Editor.start(mut e: Editor) {
+    e.before = if e.history.at + 1 < e.history.points.len() { .Some(e.file.clone()) } else { .None }
     let change = Change.new()
     for state in e.states { change.order.push(state.id) }
     change.style_count = e.book.styles.len()
@@ -100,6 +101,7 @@ fn Editor.keep_rows(mut e: Editor, sheet: u64) {
 
 /// Makes the operations a step in the history.
 fn Editor.finish(mut e: Editor) {
+    e.before = .None
     for i in 0..e.book.sheets.len() { e.keep_rows(i) }
     let change = std.mem.replace(mut e.change, Change.new())
     let version = e.file.version()
@@ -123,32 +125,19 @@ fn Editor.finish(mut e: Editor) {
 
 /// Puts everything back after an operation failed.
 fn Editor.give_up(mut e: Editor) {
-    if e.last_now is .Some(now) { e.file.now = now }
-    e.last_now = .None
     for i in 0..e.book.sheets.len() { e.keep_rows(i) }
     let change = std.mem.replace(mut e.change, Change.new())
     change.has_marks = true
     let _ = e.go_over(move change, e.history.at)
-    e.drop_lost_points()
+    let before = std.mem.take(mut e.before)
+    if before is .Some(_) { e.file = before ?? return }
+    if e.last_now is .Some(now) { e.file.now = now }
+    e.last_now = .None
     e.old = OldParts {}
     e.touched.clear()
     e.typed = std.BTreeSet.new()
     e.fit.clear()
     for state in mut e.states { state.forget() }
-}
-
-/// The file loses the states that were undone as soon as anything changes, also when that is taken back. Points that it
-/// can't go to any more are gone here too.
-fn Editor.drop_lost_points(mut e: Editor) {
-    let at = e.history.at
-    let count = at + 1
-    while count < e.history.points.len() {
-        if !e.file.restore(e.history.points[count].file) { break }
-        count += 1
-    }
-    if at + 1 < e.history.points.len() { let _ = e.file.restore(e.history.points[at].file) }
-    e.history.points.truncate(count)
-    e.history.changes.truncate(count - 1)
 }
 
 /// Forgets what was found out about a sheet.
@@ -281,7 +270,7 @@ fn History.place_of(h: History, version: EditorVersion) -> Option<u64> {
 pub fn Editor.is_at(e: Editor, version: EditorVersion) -> bool { e.history.points[e.history.at].id == version.id }
 
 /// Goes to a version, back or forward. False, with nothing changed, for one that is gone: [[Editor.forget_before]] was called
-/// for a later one, or something else was done after going back from it, even if that failed.
+/// for a later one, or something else was done after going back from it.
 pub fn Editor.restore(mut e: Editor, version: EditorVersion) -> bool {
     let .Some(to) = e.history.place_of(version) else { return false }
     while e.history.at != to {
@@ -310,6 +299,23 @@ pub fn Editor.forget_before(mut e: Editor, version: EditorVersion) {
     e.history.points = points
     e.history.changes = changes
     e.history.at -= place
+}
+
+/// Frees texts and formulas that neither the cells nor any earlier or later state has any more. Does nothing while there are few
+/// of them, so it can be called after every change. No [[sheet_model.Cell]] from before may be used after it.
+pub fn Editor.tidy(mut e: Editor) {
+    for i in 0..e.states.len() {
+        if e.book.sheets[i].rows.is_worth_tidying() { e.note_left_texts(i) }
+        let own: Option<sheet_model.Tidying> = sheet_model.Tidying.start(mut e.book.sheets[i].rows)
+        let t = own ?? continue
+        let id = e.states[i].id
+        for change in mut e.history.changes {
+            let .Some(sheet) = change.sheets.remove(id) else { continue }
+            for before in mut sheet.rows { t.tidy(mut before) }
+            change.sheets.insert(id, sheet)
+        }
+        t.finish(mut e.book.sheets[i].rows)
+    }
 }
 
 fn version_of(v: sheet_files.FileVersion) -> sheet_files.FileVersion { v }

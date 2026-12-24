@@ -627,6 +627,8 @@ pub struct Pivot {
     pub fits_columns: bool = false
     /// Whether the names of several values stand in the first row, without a heading above them.
     pub hides_values_row: bool = false
+    /// The layout for dragging fields, which Excel calls classic. It always has a row for the names of the values.
+    pub is_classic: bool = false
     pub captions: PivotCaptions = PivotCaptions {}
     pub style: PivotStyle = PivotStyle {}
     pub row_lines: Vec<PivotLine> = []

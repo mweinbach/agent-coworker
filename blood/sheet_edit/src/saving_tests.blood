@@ -25,11 +25,12 @@ fn both_ways(mut e: Editor, seed: u64, calls: u64) -> str fails { Error } {
         if text.is_empty() { continue }
         let start = e.version()
         let before = e.save()?
-        let other = open_book(before.clone())?
+        // A text that comes back has its old number in the open workbook, and a new one in the other, so both keep all texts here.
+        let other = open_book(e.save_as_rust()?)?
         let (why, also) = (e.failure(text), other.failure(text))
         if why != also { return "seed $seed call $call: \"$why\" and \"$also\"$log\n$text" }
         let saved = e.save()?
-        let d = files_differ(saved, other.save()?)
+        let d = files_differ(e.save_as_rust()?, other.save_as_rust()?)
         if d != "" { return "seed $seed call $call: $d$log\n$text" }
         if why.is_empty() {
             log.push("\n$text")

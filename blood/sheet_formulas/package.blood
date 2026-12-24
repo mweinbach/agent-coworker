@@ -6,6 +6,7 @@ Package {
     src: "src"
     caps: []
     deps: [
+        Dep { name: "regex", caps: [] }
         Dep { name: "sheet_model" }
     ]
     test_caps: [.Fs, .Stdio]

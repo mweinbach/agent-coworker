@@ -119,7 +119,7 @@ pub const USAGE: [Usage; 67] = [
     Usage {
         name: "allow_edits"
         example: "{\"op\":\"allow_edits\",\"name\":\"Input\",\"range\":\"Budget!B2:B9\"}"
-        more: "Cells that can be changed while the sheet is protected. Optional: \"password\". \"sheet\" without a \"range\" removes the name."
+        more: "Cells that can be changed while the sheet is protected. Optional: \"password\", which a range that has one keeps when it is left out. \"sheet\" without a \"range\" removes the name."
     }
     Usage {
         name: "document_properties"

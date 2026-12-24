@@ -90,6 +90,11 @@ fn lost_fields(gone: [str]) -> str {
     " The data no longer has ${listed(gone, gone.len)}, so the pivot table goes on without it."
 }
 
+fn lost_slicers(names: [str]) -> str {
+    if names.len == 0 { return "" }
+    " This took ${listed(names, MAX_NAMED_SLICERS)} away, which filtered by a field that is gone."
+}
+
 /// The first names of a list in quotes.
 fn listed(names: [str], most: u64) -> str {
     let out = ""
@@ -132,7 +137,7 @@ fn Editor.create_pivot(mut e: Editor, op: NewPivot) -> str fails { Error } {
     if op.at.is_some() { pivot.area = sheet_model.Area.cell(top.saturating_add(pivot.frame().rows_above()), left) }
     change.note_new_fields()
     pivot.part = e.add_pivot_parts(sheet, mut change.cache)?
-    let area = e.store_pivots(mut change, [PivotJob { sheet, old: .None, new: pivot }], op.overwrite)?
+    let area = e.store_pivots(mut change, [PivotJob { sheet, old: .None, new: pivot }], op.overwrite)?.area
     "Created the pivot table \"$name\" in ${e.name_of(sheet, area ?? sheet_model.Area {})}."
 }
 
@@ -152,7 +157,7 @@ fn Editor.change_pivot(mut e: Editor, op: PivotChange) -> str fails { Error } {
     }
     let sheet = found.sheet
     let done = e.revise_pivot(move found, Revision { source, wish: op.wish.clone(), overwrite: op.overwrite }) { mut pivot, _ => pivot.name = name.clone() }?
-    "Changed the pivot table \"$name\", which is now in ${e.name_of(sheet, done.area)}.${lost_fields(done.gone)}"
+    "Changed the pivot table \"$name\", which is now in ${e.name_of(sheet, done.area)}.${lost_fields(done.gone)}${lost_slicers(done.lost_slicers)}"
 }
 
 /// How a pivot table changes.
@@ -163,7 +168,10 @@ struct Revision {
 }
 
 /// Where a pivot table is after a change, and the fields it lost.
-struct Revised { area: sheet_model.Area, gone: Vec<str> }
+struct Revised { area: sheet_model.Area, gone: Vec<str>, lost_slicers: Vec<str> }
+
+/// The area of the pivot table that an operation changed, if there is one, and the slicers whose field is gone.
+struct Stored { area: Option<sheet_model.Area> = .None, lost_slicers: Vec<str> = [] }
 
 /// Changes a pivot table, first as `prepare` does and then as wished.
 fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepare: |mut sheet_model.Pivot, sheet_model.PivotCache| -> ()) -> Revised fails { Error } {
@@ -175,8 +183,8 @@ fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepa
     prepare(mut pivot, change.cache)
     sheet_pivots.apply(mut pivot, mut change.cache, r.wish) catch { sheet_pivots.Error { message } => fail error(message) }
     change.note_new_fields()
-    let area = e.store_pivots(mut change, [PivotJob { sheet, old: .Some(old), new: pivot }], r.overwrite)?
-    Revised { area: area ?? sheet_model.Area {}, gone }
+    let Stored { area, lost_slicers } = e.store_pivots(mut change, [PivotJob { sheet, old: .Some(old), new: pivot }], r.overwrite)?
+    Revised { area: area ?? sheet_model.Area {}, gone, lost_slicers }
 }
 
 fn Editor.refresh_pivot(mut e: Editor, op: PivotRefresh) -> str fails { Error } {
@@ -225,7 +233,7 @@ fn Editor.update_pivots(mut e: Editor, op: PivotRefresh) -> str fails { Error } 
             notes.push(lost_fields(sheet_pivots.rebase(own.pivot, cache, change.origin, []).gone))
             done.push(own.pivot.name.clone())
         }
-        let _ = e.store_pivots(mut change, [], op.overwrite)?
+        notes.push(lost_slicers(e.store_pivots(mut change, [], op.overwrite)?.lost_slicers))
         // Another pivot table can summarize this one.
         e.settle_pivots()?
     }
@@ -272,8 +280,8 @@ fn Editor.refresh_from_file(mut e: Editor, op: PivotRefresh, file: str) -> str f
     }
     let change = e.read_chosen_rows(own, cache, op, file)?
     let records = change.data.records
-    let _ = e.store_pivots(mut change, [], op.overwrite)?
-    "Refreshed ${listed(names, MAX_TOLD_PIVOTS)} with $records rows of $file."
+    let lost = e.store_pivots(mut change, [], op.overwrite)?.lost_slicers
+    "Refreshed ${listed(names, MAX_TOLD_PIVOTS)} with $records rows of $file.${lost_slicers(lost)}"
 }
 
 fn Editor.delete_pivot(mut e: Editor, op: PivotName) -> str fails { Error } {
@@ -326,9 +334,10 @@ fn Editor.share_data(mut e: Editor, move found: FoundPivot, with: sheet_model.Pi
 }
 
 /// Writes changed data and all pivot tables that depend on the change. `own` has the pivot table that an operation changes, if
-/// there is one, which others follow in the slicers that they share. Gives its new area.
-fn Editor.store_pivots(mut e: Editor, mut change: CacheChange, move own: Vec<PivotJob>, overwrite: bool) -> Option<sheet_model.Area> fails { Error } {
+/// there is one, which others follow in the slicers that they share.
+fn Editor.store_pivots(mut e: Editor, mut change: CacheChange, move own: Vec<PivotJob>, overwrite: bool) -> Stored fails { Error } {
     let jobs = own
+    if change.is_refreshed { if sheet_pivots.why_not_in_steps(change.old, change.cache) is .Some(reason) { fail error(reason) } }
     let is_shared = change.is_shared()
     let plain = Renumbering { origin: change.origin.clone(), moved: change.moves() }
     let own_part = if jobs.is_empty() { "" } else { jobs[0].new.part.clone() }
@@ -366,9 +375,9 @@ fn Editor.store_pivots(mut e: Editor, mut change: CacheChange, move own: Vec<Piv
     }
     e.old.pivots = true
     for other in others { done.push(FoundPivot { sheet: other.sheet, pivot: other.pivot.clone() }) }
-    e.sync_slicers(links, done, change)?
+    let lost_slicers = e.sync_slicers(links, done, change)?
     if is_shared || lists || change.cache.records_part.is_none() { e.store_cache(change)? }
-    area
+    Stored { area, lost_slicers }
 }
 
 /// Fields that a pivot table lists need a list in the cache as well. Says whether that is new for one.

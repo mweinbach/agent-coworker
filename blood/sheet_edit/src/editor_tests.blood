@@ -219,6 +219,30 @@ test "a call that fails changes nothing" {
     e.check()?
 }
 
+test "a call that fails leaves what can be done again" {
+    let e = blank(1)?
+    let start = e.version()
+    let _ = e.run_text(r#"{"op":"set","range":"A1:A2","values":[["one"],["=LEN(A1)"]]},{"op":"format","range":"A1","bold":true}"#)?
+    let middle = e.version()
+    let _ = e.run_text(r#"{"op":"add_sheet","name":"More"},{"op":"set","range":"More!B2","value":"two"}"#)?
+    let last = e.version()
+    let end = e.lines()
+    let bytes = e.save()?
+    assert e.restore(start)
+    let before = e.lines()
+    assert e.failure(r#"{"op":"set","range":"A1:B2","value":"other"},{"op":"format","range":"C1","italic":true},{"op":"clear","range":"Nope!A1"}"#) != ""
+    assert e.lines() == before
+    e.check()?
+    assert e.restore(middle) && e.shown(0, "A2") == "3"
+    assert e.failure(r#"{"op":"delete_rows","at":1},{"op":"clear","range":"Nope!A1"}"#) != ""
+    assert e.restore(last) && e.lines() == end && e.save()? == bytes
+    e.check()?
+    // A call that works takes it away as before.
+    assert e.restore(start)
+    let _ = e.run_text(r#"{"op":"set","range":"A1","value":1}"#)?
+    assert !e.restore(last) && !e.restore(middle) && e.restore(start)
+}
+
 test "names and tables that lose their last cells are calculated again" {
     let table = r#"{"op":"add_table","range":"Data!A1:E6","name":"Sales"},{"op":"set","range":"Data!G1","value":"=SUM(Sales[Sales])"}"#
     let name = r#"{"op":"define_name","name":"Own","refers_to":"Data!$D$2:$D$6"},{"op":"define_name","name":"Outer","refers_to":"Own"},{"op":"set","range":"Data!G1","value":"=SUM(Outer)"}"#

@@ -1,6 +1,26 @@
 /// Putting files in place, so that there is always a whole one.
 namespace spreadsheet_files
 
+/// The function of `c/keep.c`. A program provides it, because Blood lets only programs do that.
+pub shareable extern service FileTraitsSys {
+    @target(os: "macos", os: "linux")
+    priv fn keep(from: [u8], to: [u8]) -> i32 = "cowork_sheet_keep";
+}
+
+/// What belongs to a file besides its contents and permissions: its owner, its other names, who else may use it, and marks.
+pub service FileTraits {
+    /// Gives a new file all of that from an old one. False when that isn't possible, or when the old one has a second name that
+    /// would stay behind with the old contents.
+    fn keep(old: str, new: str) -> bool;
+}
+
+/// Asks the system. A new file has the access list of its folder on Windows.
+pub layer SystemTraits: FileTraits needs { FileTraitsSys } {
+    fn keep(old: str, new: str) -> bool {
+        if std.os.target() is .Windows { true } else { FileTraitsSys.keep(std.bytes.of_str(old), std.bytes.of_str(new)) == 1 }
+    }
+}
+
 /// Tries for a name that nothing has. One is enough unless names repeat, as on the file systems of tests.
 const NAME_TRIES: u64 = 100
 /// Of the name of a file in the name of its temporary one, as a name has at most 255 bytes.
@@ -84,8 +104,11 @@ fn check_writable(path: str) needs { std.sys.Fs } fails { Error } {
     if !can_write(path) { fail failure(.WriteError, FILE_READ_ONLY) }
 }
 
-/// Puts new contents in place of the file that `source` describes, in one step and with the same permissions.
-fn replace_file(path: str, data: [u8], source: std.sys.Stat) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } {
+/// Puts new contents in place of the file that `source` describes, in one step and with the same owner and permissions.
+///
+/// Where a new file could not have all of that, the contents are written into the old one. The new file waits beside it until
+/// that is done, so there is a whole one at any time.
+fn replace_file(path: str, data: [u8], source: std.sys.Stat) -> protocol.FileVersion needs { FileTraits, std.sys.Fs } fails { Error } {
     check_writable(path)?
     check_unchanged(path, source)?
     // The rights to run as someone else are not kept, as new contents did not earn them.
@@ -93,12 +116,47 @@ fn replace_file(path: str, data: [u8], source: std.sys.Stat) -> protocol.FileVer
     let tmp = write_beside(path, data, mode)?
     errdefer { let _ = config.removed(tmp) }
     if !is_in_place(path) { fail changed() }
+    if !FileTraits.keep(path, tmp) { return write_into(path, data, source, tmp)? }
     let made = std.sys.Fs.lstat(tmp) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
     check_writable(path)?
     // Last, so that as little time as possible is left for someone else.
     check_unchanged(path, source)?
     std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
     settled(path, made)
+}
+
+/// Writes new contents into the file that `source` describes. `tmp` has them too. It is removed, unless the file is left damaged.
+fn write_into(path: str, data: [u8], source: std.sys.Stat, tmp: str) -> protocol.FileVersion needs { std.sys.Fs } fails { Error } {
+    let old = read_file(path, source.len) catch { _ => fail changed() }
+    if !old.is_steady || !is_same(old.stat, source) { fail changed() }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch { std.sys.IoError { .. } => fail failure(.WriteError, FILE_READ_ONLY) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let now = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+    if !is_same(now, source) { fail changed() }
+    let done = try overwrite(fd, data)
+    if done is .Err(e) {
+        let is_whole = (try overwrite(fd, old.bytes)) is .Ok(_)
+        if is_whole { fail write_failure(e.kind) }
+        // The caller removes it when this fails, so it needs another name.
+        let rescue = "$tmp.saved"
+        let is_kept = (try std.sys.Fs.rename(tmp, rescue)) is .Ok(_)
+        let hint = if is_kept { " The changed file is beside it as ${file_name(rescue)}." } else { "" }
+        fail failure(.WriteError, "The file could not be saved and is damaged now: ${e.kind.message()}.$hint")
+    }
+    let made = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail write_failure(kind) }
+    let _ = config.removed(tmp)
+    settled(path, made)
+}
+
+priv fn overwrite(fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < data.len {
+        let count = std.sys.Fs.write_at(fd, at, data[at..])?
+        if count == 0 { fail std.sys.io(.Other { code: std.os.EIO }, "") }
+        at += count
+    }
+    std.sys.Fs.truncate(fd, data.len)?
+    std.sys.Fs.sync(fd, .Stable)?
 }
 
 /// Writes a file that isn't there yet, and never replaces one.

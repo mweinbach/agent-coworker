@@ -3,7 +3,7 @@ namespace spreadsheet_files
 const SET_A1: str = "[{\"type\":\"cell\",\"address\":\"A1\",\"rawInput\":\"9\"}]"
 
 test "operations of the engine change a file and restoring undoes them" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-undo")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -32,7 +32,7 @@ test "operations of the engine change a file and restoring undoes them" {
 }
 
 test "a new file beside the old one never replaces anything" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-copy")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -56,7 +56,7 @@ test "a new file beside the old one never replaces anything" {
 }
 
 test "an old workbook is saved as a new one and never written" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-old")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -96,7 +96,7 @@ test "an old workbook is saved as a new one and never written" {
 }
 
 test "a prepared file takes the place of the current one" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-swap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -129,7 +129,7 @@ test "a prepared file takes the place of the current one" {
 }
 
 test "a text file keeps how it is written, and versions are checked" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-text")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -154,7 +154,7 @@ test "a text file keeps how it is written, and versions are checked" {
 }
 
 test "a workbook with the name of a text file is not flattened" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-named")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -171,7 +171,7 @@ test "a workbook with the name of a text file is not flattened" {
 }
 
 test "cells, looks, merged cells and widths of a workbook are changed, and the rest stays" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-book")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -210,7 +210,7 @@ test "cells, looks, merged cells and widths of a workbook are changed, and the r
 }
 
 test "the first cell of an empty sheet keeps dollar signs" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-dollar")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -227,7 +227,7 @@ test "the first cell of an empty sheet keeps dollar signs" {
 const SHARED: str = r#"<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>10</v></c><c r="C1"><f t="shared" ref="C1:C4" si="0">A1*$B$1</f><v>10</v></c><c r="D1"><f t="shared" ref="D1:E3" si="1">SUM(A$1:A1)+Sheet1!B1+'My Sheet'!$A1+LOG10(A1)&amp;"A1"</f><v>0</v></c><c r="E1"><f t="shared" si="1"/><v>0</v></c></row><row r="2"><c r="A2"><v>2</v></c><c r="C2"><f t="shared" si="0"/><v>20</v></c><c r="D2"><f t="shared" si="1"></f><v>0</v></c><c r="E2"><f t="shared" si="1"/><v>0</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="C3"><f t="shared" si="0"/><v>30</v></c><c r="D3"><f t="shared" si="1"/><v>0</v></c><c r="E3"><f t="shared" si="1"/><v>0</v></c></row><row r="4"><c r="A4"><v>4</v></c><c r="C4"><f t="shared" si="0"/></c></row></sheetData>"#
 
 test "shared formulas are shown for each cell, and stay valid when one changes" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-shared")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?
@@ -255,7 +255,7 @@ test "shared formulas are shown for each cell, and stay valid when one changes" 
 }
 
 test "shared formulas move whole rows, columns, texts and names of sheets as Excel does" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sheet-shift")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = desk_in(tmp.path())?

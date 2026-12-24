@@ -69,7 +69,18 @@ pub struct XlsxFile {
     priv string_index: sheet_model.Texts = sheet_model.Texts {}
     /// The number of a string for each text in the index.
     priv string_numbers: Vec<u32> = []
+    /// More numbers of the same text, for those that look different in parts, too.
+    priv string_twins: std.BTreeMap<u32, Vec<u32>> = std.BTreeMap.new()
+    /// Texts of the index that a cell had once and lost.
+    priv loose: std.BTreeSet<u32> = std.BTreeSet.new()
+    /// The numbers of the strings that are saved without their text.
+    priv left_out: std.BTreeSet<u64> = std.BTreeSet.new()
     priv packed_strings: Option<PackedStrings> = .None
+    /// Numbers that point at nothing, which no new entry may get.
+    priv strays: Strays = Strays {}
+    /// How many styles for cells and looks the file has, as it is read.
+    priv format_count: u64 = 0
+    priv look_count: u64 = 0
     priv states: Vec<FileState> = []
     priv at: u64 = 0
     priv next_state: u64 = 1
@@ -118,6 +129,12 @@ pub fn XlsxFile.from_package(move package: office_files.Package, progress: offic
     let styles_part = find_link(links, "styles") ?? "xl/styles.xml"
     let styles_tree: Option<u64> = .None
     if package.has(styles_part) { styles_tree = .Some(package.open_xml(styles_part) catch { office_files.Error { message } => fail error(message) }) }
+    let (format_count, look_count) = (1u64, 0u64)
+    if styles_tree is .Some(tree) {
+        settle_formats(mut package.trees[tree])
+        format_count = list_length(package.trees[tree], "cellXfs", "xf")
+        look_count = list_length(package.trees[tree], "dxfs", "dxf")
+    }
     let styles = match styles_tree {
         .Some(tree) => sheet_parts.StyleSheet.new(package.trees[tree], theme)
         .None => sheet_parts.StyleSheet.new(blank, theme)
@@ -133,7 +150,7 @@ pub fn XlsxFile.from_package(move package: office_files.Package, progress: offic
     let count = strings.len()
     let f = XlsxFile {
         package, workbook_part: main, workbook, styles_part, styles, styles_tree, blank, strings_part, strings
-        string_count: count, saved_strings: count
+        string_count: count, saved_strings: count, format_count, look_count
     }
     f.list_sheets(links)?
     f
@@ -238,6 +255,7 @@ fn XlsxFile.read_sheets(
     mut f: XlsxFile, progress: office_files.Progress, read_rows: |mut XlsxFile, GridText, mut Reading| -> Result<(), Error>,
 ) -> sheet_model.Workbook fails { Error } {
     let book = sheet_model.Workbook.new(.Xlsx)
+    f.count_looks()
     f.read_frame(mut book)?
     let reading = Reading { changes: f.changes(), known: Vec.filled(f.string_count, 0), left: f.most_cells, sheet: sheet_model.Sheet.named("") }
     reading.notes = std.mem.take(mut book.notes)
@@ -265,6 +283,21 @@ fn XlsxFile.read_sheets(
     book
 }
 
+/// How many looks there are now, and which ones the styles and the pivot tables name besides.
+fn XlsxFile.count_looks(mut f: XlsxFile) {
+    if f.styles_tree is .Some(tree) {
+        f.format_count = list_length(f.package.trees[tree], "cellXfs", "xf")
+        f.look_count = list_length(f.package.trees[tree], "dxfs", "dxf")
+        note_looks(f.package.trees[tree], f.look_count, mut f.strays.looks)
+    }
+    for part in f.package.names() {
+        if !part.contains("pivotTable") || !part.ends_with(".xml") { continue }
+        // One that can't be read is a mistake where it is used.
+        let x = f.package.read_xml(part) catch { office_files.Error { .. } => continue }
+        note_looks(x, f.look_count, mut f.strays.looks)
+    }
+}
+
 /// Reads the pivot tables, and then the slicers that filter these and the tables.
 fn XlsxFile.read_pivots(f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
     let x: view office_files.Xml = f.package.trees[f.workbook]
@@ -286,6 +319,11 @@ fn XlsxFile.read_frame(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { 
     if x.child(root, "workbookPr") is .Some(own) { book.code_name = x.attr(own, "codeName") }
     if x.path(root, ["bookViews", "workbookView"]) is .Some(view_id) {
         book.active = std.num.min(x.whole(view_id, "activeTab") ?? 0, f.sheets.len() - 1).to_u32()
+    }
+    if x.child(root, "calcPr") is .Some(own) && is_on(x, own, "iterate", false) {
+        let change = x.number(own, "iterateDelta") ?? 0.001
+        let count = std.num.clamp(x.whole(own, "iterateCount") ?? 100, 1, 32_767).to_u32()
+        book.iteration = .Some(sheet_model.Iteration { count, change: if change >= 0.0 { change } else { 0.001 } })
     }
     if x.child(root, "definedNames") is .Some(names) {
         let list = x.all(names, "definedName")
@@ -365,6 +403,8 @@ fn XlsxFile.read_grid(
         rows = find_rows(text)? ?? rows
     }
     read_settings(f.texts[place].frame, f.styles.palette, mut reading.sheet)
+    note_looks(f.texts[place].frame, f.look_count, mut f.strays.looks)
+    for column in reading.sheet.columns { if column.style is .Some(own) && own.to_u64() >= f.format_count { f.strays.styles.add(own.to_u64()) } }
     read_rules(f.texts[place].frame, f.styles.palette, reading.changes, mut reading.sheet)
     f.read_filter(place, mut reading.sheet)
     f.read_parts(mut reading.sheet)?
@@ -388,7 +428,7 @@ fn XlsxFile.read_filter(mut f: XlsxFile, place: u64, mut sheet: sheet_model.Shee
 /// Reads the rows into a sheet, whose tables are known. A new part also remembers where its rows are.
 fn XlsxFile.read_rows(mut f: XlsxFile, grid: GridText, mut reading: Reading) fails { Error } {
     let (rows, place) = (grid.rows, grid.place)
-    let about = Context { strings: f.strings, styles: f.styles, tables: reading.sheet.tables, date1904: f.date1904() }
+    let about = Context { strings: f.strings, styles: f.styles, tables: reading.sheet.tables, date1904: f.date1904(), formats: .Some(f.format_count) }
     let tags = Tags.new(f.texts[place].prefix)
     let r = f.new_reader(mut reading)
     let end = r.read(grid.text, rows.from, rows.to, tags, about)?
@@ -402,6 +442,8 @@ fn XlsxFile.read_rows(mut f: XlsxFile, grid: GridText, mut reading: Reading) fai
         is_untidy = true
     }
     r.finish_shared(about)
+    f.strays.texts.join(r.strays.texts)
+    f.strays.styles.join(r.strays.styles)
     if grid.is_new {
         f.texts[place].is_untidy = is_untidy || r.is_cut || r.lacks_numbers
         if !f.texts[place].is_untidy { f.texts[place].set_stretches(r.stretches) }
@@ -463,6 +505,7 @@ fn XlsxFile.read_parts(mut f: XlsxFile, mut sheet: sheet_model.Sheet) fails { Er
                 } else {
                     read_table(x, link.path, mut f.styles, f.blank)
                 }
+                note_looks(x, f.look_count, mut f.strays.looks)
                 if table is .Some(own) { sheet.tables.push(own) }
             }
             "drawing" => {

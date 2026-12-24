@@ -138,7 +138,7 @@ fn sent(cwd: str, path: str, sheet: Option<str>) -> str needs { std.sys.Fs } {
 }
 
 test "snapshots are those of Rust, byte for byte" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-snapshots")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let desk = desk_in(tmp.path())?
@@ -219,7 +219,7 @@ fn step_ops(step: std.json.Value, sheet: Option<str>, home: str) -> str needs { 
 }
 
 test "saves do what Rust does, with the same refusals" {
-    provide { std.sys.Host } {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sf-saves")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let cases = office_fixtures.json("$RESULTS/patches.json")?

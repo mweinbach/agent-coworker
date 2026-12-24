@@ -416,6 +416,28 @@ fn is_in_steps(field: sheet_model.CacheField) -> bool {
     match field.group { .Some(group) => group.kind is .Steps(_), .None => false }
 }
 
+/// Why data that was read again does not fit the steps of a group, in words: a text or an error came into a column of dates or
+/// numbers. The parts of a pivot table have no place for it. It would be counted under the values before the first step.
+pub fn why_not_in_steps(old: sheet_model.PivotCache, new: sheet_model.PivotCache) -> Option<str> {
+    for field in new.fields {
+        let .Some(group) = field.group else { continue }
+        if !(group.kind is .Steps(_)) || group.base.to_u64() >= new.fields.len() { continue }
+        let base: view sheet_model.CacheField = new.fields[group.base.to_u64()]
+        let stray = first_stray(base.items) ?? continue
+        // Whoever grouped such values before knows them.
+        if old.field(base.name) is .Some(at) { if first_stray(old.fields[at.to_u64()].items).is_some() { continue } }
+        let text = stray.text(sheet_model.LabelFormats.new("General"), false)
+        return .Some("The field \"${base.name}\" is grouped by steps, but its data now has \"$text\", which is no date or number. Correct it, or take the group away first.")
+    }
+    .None
+}
+
+/// The first value of a list that is in no step.
+fn first_stray(items: [sheet_model.CacheItem]) -> Option<sheet_model.CacheItem> {
+    for item in items { if item != .Blank && number_of_item(item).is_none() { return .Some(item.clone()) } }
+    .None
+}
+
 /// For each field the new number of each item it showed before, or nothing when they stayed the same.
 pub fn moves(old: sheet_model.PivotCache, new: sheet_model.PivotCache, origin: [Option<u32>]) -> Vec<Option<Vec<Option<u32>>>> {
     let out: Vec<Option<Vec<Option<u32>>>> = []

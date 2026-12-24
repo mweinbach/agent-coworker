@@ -231,6 +231,9 @@ pub fn NumberFormat.is_percent(f: NumberFormat) -> bool {
     false
 }
 
+/// Whether numbers are shown as fractions, such as 1 1/2.
+pub fn NumberFormat.is_fraction(f: NumberFormat) -> bool { f.sections[0].plan.is_fraction }
+
 pub fn NumberFormat.is_general(f: NumberFormat) -> bool {
     f.sections.len() == 1 && f.sections[0].tokens.len() == 1 && f.sections[0].tokens[0] is .General
 }

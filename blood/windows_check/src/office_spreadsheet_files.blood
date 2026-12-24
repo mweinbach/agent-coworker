@@ -1,7 +1,7 @@
 namespace windows_check
 
 /// The biggest entry points of `spreadsheet_files`, so that they are compiled.
-fn check_spreadsheet_files() needs { std.sys.Clock, std.sys.Fs } {
+fn check_spreadsheet_files() needs { spreadsheet_files.FileTraits, std.sys.Clock, std.sys.Fs } {
     let progress = office_files.Progress.new()
     let _ = spreadsheet_files.read_snapshot("", "a.csv", .None, progress)
     let _ = spreadsheet_files.read_version("", "a.csv")

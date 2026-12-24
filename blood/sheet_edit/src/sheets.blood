@@ -285,6 +285,7 @@ fn Editor.delete_sheet(mut e: Editor, sheet: str) -> str fails { Error } {
     let .Some(model) = e.book.sheets.try_remove(index) else { return "" }
     let .Some(state) = e.states.try_remove(index) else { return "" }
     let has_pivots = !model.pivots.is_empty()
+    e.leave_texts(model)
     if state.id < e.change.first_new { e.change.gone.push(KeptSheet { state, sheet: model }) }
     let is_shared = false
     for other in e.file.sheets { if other.part == gone.part { is_shared = true } }
@@ -299,6 +300,7 @@ fn Editor.delete_sheet(mut e: Editor, sheet: str) -> str fails { Error } {
         let out = ""
         if sheet_formulas.delete_sheet_into(mut out, formula, name, order) { .Some(out) } else { .None }
     }?
+    e.rewrite_sources(name) { mut x, node => x.remove_attr(node, "ref") }?
     "Deleted sheet \"$name\"."
 }
 

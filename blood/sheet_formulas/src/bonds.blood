@@ -1,0 +1,438 @@
+/// Securities: coupons, prices, yields, and what is lost in value each year.
+namespace sheet_formulas
+
+/// How days are counted: 0 is 30 of 360 as in America, 1 the real days, 2 real days of 360, 3 of 365, and 4 is 30 of 360 as
+/// in Europe.
+@derive(Copy)
+struct DayCount { from_1904: bool, basis: i64 }
+
+fn day_count(book: sheet_model.Workbook, v: [sheet_model.Value], at: u64) -> DayCount fails { Stop } {
+    let basis = whole_at(v, at, 0.0)?
+    if basis < 0 || basis > 4 { fail .Error(.Num) }
+    DayCount { from_1904: book.date1904, basis }
+}
+
+fn DayCount.day(k: DayCount, v: [sheet_model.Value], at: u64) -> f64 fails { Stop } {
+    let day = std.f64.floor(to_serial(v[at], k.from_1904)?)
+    let _ = date_at(k.from_1904, day)?
+    day
+}
+
+fn DayCount.between(k: DayCount, start: f64, end: f64) -> f64 fails { Stop } {
+    match k.basis {
+        0 => american_days(k.from_1904, start, end)?
+        4 => days_360(k.from_1904, start, end, .European)?
+        _ => end - start
+    }
+}
+
+fn DayCount.years(k: DayCount, start: f64, end: f64) -> f64 fails { Stop } {
+    let years = year_fraction(k.from_1904, [.Number(start), .Number(end), .Number(k.basis.to_f64())])?
+    if years == 0.0 { fail .Error(.Num) }
+    years
+}
+
+/// Days on which interest is paid, counted from one of them.
+struct Coupons { days: DayCount, from: sheet_model.DateParts, ends_month: bool, months: i64 }
+
+fn frequency_at(v: [sheet_model.Value], at: u64) -> i64 fails { Stop } {
+    let frequency = whole_at(v, at, 0.0)?
+    if frequency != 1 && frequency != 2 && frequency != 4 { fail .Error(.Num) }
+    frequency
+}
+
+fn Coupons.new(days: DayCount, from: f64, frequency: i64) -> Coupons fails { Stop } {
+    let ends_month = date_at(days.from_1904, from + 1.0)?.day == 1
+    Coupons { days, from: date_at(days.from_1904, from)?, ends_month, months: 12 / frequency }
+}
+
+/// The day that is some periods after the first one, or before it.
+fn Coupons.day(k: Coupons, periods: i64) -> f64 fails { Stop } {
+    let month = k.from.month.to_i64() + periods * k.months
+    let start = month_start(k.days.from_1904, k.from.year, month)?
+    let last = month_start(k.days.from_1904, k.from.year, month + 1)? - 1.0
+    if k.ends_month { last } else { std.f64.min(start + k.from.day.to_f64() - 1.0, last) }
+}
+
+/// The number of the last coupon that is not after a day.
+fn Coupons.before(k: Coupons, day: f64) -> i64 fails { Stop } {
+    let own = date_at(k.days.from_1904, day)?
+    let periods = months_between(k.from, own).div_floor(k.months)
+    // The day in the month decides between the two that are near.
+    if k.day(periods + 1)? <= day { return periods + 1 }
+    if k.day(periods)? > day { periods - 1 } else { periods }
+}
+
+/// The normal length of the period that starts at a coupon.
+fn Coupons.length(k: Coupons, period: i64) -> f64 fails { Stop } {
+    match k.days.basis {
+        1 => k.day(period + 1)? - k.day(period)?
+        3 => 365.0 * k.months.to_f64() / 12.0
+        _ => 360.0 * k.months.to_f64() / 12.0
+    }
+}
+
+/// How many normal periods lie between two days, period by period.
+fn Calc.periods_between(mut c: Calc, k: Coupons, start: f64, end: f64) -> f64 fails { Stop } {
+    let total = 0.0
+    let period = k.before(start)?
+    let from = start
+    while from < end {
+        c.spend(1)?
+        let next = k.day(period + 1)?
+        let to = std.f64.min(next, end)
+        total += k.days.between(from, to)? / k.length(period)?
+        from = to
+        period += 1
+    }
+    total
+}
+
+/// A bond at the day it is bought.
+@derive(Copy)
+struct Bond {
+    /// Coupons that are still to come.
+    count: f64
+    /// The part of the period that is over, and what is left of it.
+    gone: f64
+    left: f64
+    frequency: f64
+    /// What one coupon pays for 100.
+    coupon: f64
+    redemption: f64
+}
+
+fn Coupons.bond(k: Coupons, bought: f64, frequency: i64, coupon: f64, redemption: f64) -> Bond fails { Stop } {
+    let period = k.before(bought)?
+    let length = k.length(period)?
+    let gone = k.days.between(k.day(period)?, bought)?
+    // With months of 30 days, both parts have to be one period together.
+    let left = if k.days.basis == 0 || k.days.basis == 4 { length - gone } else { k.day(period + 1)? - bought }
+    Bond { count: (-period).to_f64(), gone: gone / length, left: left / length, frequency: frequency.to_f64(), coupon, redemption }
+}
+
+/// What 1 is worth that is paid now and after each of `count` - 1 periods.
+fn annuity(rate: f64, count: f64) -> f64 { if rate == 0.0 { count } else { -std.f64.expm1(-count * std.f64.log1p(rate)) / rate * (1.0 + rate) } }
+
+fn Bond.price(b: Bond, yield: f64) -> f64 {
+    let rate = yield / b.frequency
+    if b.count <= 1.0 { return (b.coupon + b.redemption) / (1.0 + rate * b.left) - b.coupon * b.gone }
+    let first = std.f64.pow(1.0 + rate, -b.left)
+    b.redemption * std.f64.pow(1.0 + rate, -(b.count - 1.0 + b.left)) + b.coupon * annuity(rate, b.count) * first - b.coupon * b.gone
+}
+
+/// The yield where a price that falls with it is `wanted`.
+fn yield_of(wanted: f64, frequency: f64, price: |f64| -> f64) -> f64 fails { Stop } {
+    let low = -frequency * (1.0 - 1e-9)
+    let high = 1.0
+    while price(high) > wanted {
+        high *= 2.0
+        if high > 1e12 { fail .Error(.Num) }
+    }
+    if price(low) < wanted { fail .Error(.Num) }
+    for _ in 0..200 {
+        let middle = (low + high) / 2.0
+        if middle == low || middle == high { break }
+        if price(middle) > wanted { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}
+
+fn Calc.bonds_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Coupdaybs | .Coupdays | .Coupdaysnc | .Coupncd | .Coupnum | .Couppcd => coupon_part(book, fun, v)?
+        .Price | .Yield | .Duration | .Mduration => c.coupon_bond(book, fun, v)?
+        .Accrint => c.accrued(book, v)?
+        .Accrintm => {
+            let k = day_count(book, v, 4)?
+            let issued = k.day(v, 0)?
+            let settled = k.day(v, 1)?
+            let rate = positive_at(v, 2)?
+            let par = if v.len() > 3 && !v[3].is_empty() { positive_at(v, 3)? } else { 1000.0 }
+            if issued >= settled { fail .Error(.Num) }
+            number(par * rate * k.years(issued, settled)?)
+        }
+        .Disc | .Intrate | .Received | .Pricedisc | .Yielddisc => {
+            let k = day_count(book, v, 4)?
+            let bought = k.day(v, 0)?
+            let due = k.day(v, 1)?
+            let a = positive_at(v, 2)?
+            let b = positive_at(v, 3)?
+            if bought >= due { fail .Error(.Num) }
+            let years = k.years(bought, due)?
+            number(match fun {
+                .Disc => (b - a) / b / years
+                .Intrate | .Yielddisc => (b - a) / a / years
+                .Pricedisc => b - a * b * years
+                _ => {
+                    let left = 1.0 - b * years
+                    if left <= 0.0 { fail .Error(.Num) }
+                    a / left
+                }
+            })
+        }
+        .Pricemat | .Yieldmat => {
+            let k = day_count(book, v, 5)?
+            let bought = k.day(v, 0)?
+            let due = k.day(v, 1)?
+            let issued = k.day(v, 2)?
+            let rate = amount_at(v, 3)?
+            let given = amount_at(v, 4)?
+            if bought >= due || issued > bought { fail .Error(.Num) }
+            let gone = if issued == bought { 0.0 } else { k.years(issued, bought)? * rate }
+            let paid = 1.0 + k.years(issued, due)? * rate
+            let left = k.years(bought, due)?
+            if fun == .Pricemat { return number((paid / (1.0 + left * given) - gone) * 100.0) }
+            let cost = given / 100.0 + gone
+            number((paid - cost) / cost / left)
+        }
+        .Tbilleq | .Tbillprice | .Tbillyield => treasury_bill(book, fun, v)?
+        .Oddfprice | .Oddfyield => c.odd_first(book, fun, v)?
+        .Oddlprice | .Oddlyield => c.odd_last(book, fun, v)?
+        .Amordegrc | .Amorlinc => c.french_decline(book, fun, v)?
+        .Vdb => c.variable_decline(v)?
+        .Dollarde | .Dollarfr => {
+            let value = to_number(v[0])?
+            let parts = std.f64.trunc(to_number(v[1])?)
+            if parts < 0.0 { fail .Error(.Num) }
+            if parts < 1.0 { fail .Error(.Div0) }
+            let whole = std.f64.trunc(value)
+            let digits = 1.0
+            while digits < parts { digits *= 10.0 }
+            let scale = digits / parts
+            number(whole + (if fun == .Dollarde { (value - whole) * scale } else { (value - whole) / scale }))
+        }
+        _ => {
+            let periods = to_number(v[2])?
+            if periods == 0.0 { fail .Error(.Div0) }
+            let rate = to_number(v[0])?
+            let period = to_number(v[1])?
+            number(to_number(v[3])? * rate * (period / periods - 1.0))
+        }
+    }
+}
+
+fn coupon_part(book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let days = day_count(book, v, 3)?
+    let bought = days.day(v, 0)?
+    let due = days.day(v, 1)?
+    let frequency = frequency_at(v, 2)?
+    if bought >= due { fail .Error(.Num) }
+    let k = Coupons.new(days, due, frequency)?
+    let period = k.before(bought)?
+    let length = k.length(period)?
+    let b = k.bond(bought, frequency, 0.0, 0.0)?
+    number(match fun {
+        .Coupdaybs => std.f64.round(b.gone * length)
+        .Coupdays => length
+        .Coupdaysnc => std.f64.round(b.left * length)
+        .Coupncd => k.day(period + 1)?
+        .Couppcd => k.day(period)?
+        _ => b.count
+    })
+}
+
+/// PRICE, YIELD, DURATION and MDURATION
+fn Calc.coupon_bond(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let is_priced = fun is .Price | .Yield
+    let days = day_count(book, v, if is_priced { 6 } else { 5 })?
+    let bought = days.day(v, 0)?
+    let due = days.day(v, 1)?
+    let rate = amount_at(v, 2)?
+    let given = amount_at(v, 3)?
+    let redemption = if is_priced { positive_at(v, 4)? } else { 100.0 }
+    let frequency = frequency_at(v, if is_priced { 5 } else { 4 })?
+    if bought >= due { fail .Error(.Num) }
+    let own = Coupons.new(days, due, frequency)?.bond(bought, frequency, 100.0 * rate / frequency.to_f64(), redemption)?
+    if fun == .Price { return number(own.price(given)) }
+    if fun == .Yield {
+        if given == 0.0 { fail .Error(.Num) }
+        c.spend(32)?
+        return number(yield_of(given, own.frequency) { y => own.price(y) }?)
+    }
+    c.spend(own.count.to_u64())?
+    let growth = 1.0 + given / own.frequency
+    let worth = 0.0
+    let weighted = 0.0
+    let part = std.f64.pow(growth, -own.left)
+    for i in 0..own.count.to_u64() {
+        let is_last = i + 1 == own.count.to_u64()
+        let flow = (own.coupon + (if is_last { own.redemption } else { 0.0 })) * part
+        worth += flow
+        weighted += flow * (i.to_f64() + own.left)
+        part /= growth
+    }
+    let duration = weighted / worth / own.frequency
+    number(if fun == .Duration { duration } else { duration / growth })
+}
+
+/// ACCRINT
+fn Calc.accrued(mut c: Calc, book: sheet_model.Workbook, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let days = day_count(book, v, 6)?
+    let issued = days.day(v, 0)?
+    let first = days.day(v, 1)?
+    let settled = days.day(v, 2)?
+    let rate = positive_at(v, 3)?
+    let par = if v[4].is_empty() { 1000.0 } else { positive_at(v, 4)? }
+    let frequency = frequency_at(v, 5)?
+    if issued >= settled { fail .Error(.Num) }
+    // Otherwise only what came after the first day of interest counts.
+    let from = if v.len() > 7 && !to_bool(v[7])? && settled > first { std.f64.max(first, issued) } else { issued }
+    let k = Coupons.new(days, first, frequency)?
+    number(par * rate / frequency.to_f64() * c.periods_between(k, from, settled)?)
+}
+
+fn treasury_bill(book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let k = DayCount { from_1904: book.date1904, basis: 2 }
+    let bought = k.day(v, 0)?
+    let due = k.day(v, 1)?
+    let given = positive_at(v, 2)?
+    let a = date_at(book.date1904, bought)?
+    if bought >= due || due > month_start(book.date1904, a.year + 1, a.month.to_i64())? + a.day.to_f64() - 1.0 { fail .Error(.Num) }
+    let days = due - bought
+    if fun == .Tbillyield { return number((100.0 - given) / given * (360.0 / days)) }
+    let price = 1.0 - given * days / 360.0
+    if price <= 0.0 { fail .Error(.Num) }
+    if fun == .Tbillprice { return number(100.0 * price) }
+    if days <= 182.0 { return number(365.0 * given / (360.0 - given * days)) }
+    // Over half a year, a bond to compare with pays a coupon in between.
+    let year = days / 365.0
+    let root = std.f64.sqrt(year * year - (2.0 * year - 1.0) * (1.0 - 1.0 / price))
+    number(2.0 * (root - year) / (2.0 * year - 1.0))
+}
+
+/// ODDFPRICE and ODDFYIELD: the first period is shorter or longer than the others.
+fn Calc.odd_first(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let days = day_count(book, v, 8)?
+    let bought = days.day(v, 0)?
+    let due = days.day(v, 1)?
+    let issued = days.day(v, 2)?
+    let first = days.day(v, 3)?
+    let rate = amount_at(v, 4)?
+    let given = amount_at(v, 5)?
+    let redemption = positive_at(v, 6)?
+    let frequency = frequency_at(v, 7)?
+    if !(due > first && first > bought && bought > issued) { fail .Error(.Num) }
+    let k = Coupons.new(days, due, frequency)?
+    let start = k.before(first)?
+    if k.day(start)? != first { fail .Error(.Num) }
+    let period = k.before(bought)?
+    let own = k.bond(bought, frequency, 0.0, 0.0)?
+    // Periods that lie between the next day of the calendar of coupons and the first real one.
+    let between = (start - period - 1).to_f64()
+    let coupon = 100.0 * rate / frequency.to_f64()
+    let odd = coupon * c.periods_between(k, issued, first)?
+    let gone = coupon * c.periods_between(k, issued, bought)?
+    let count = (-start).to_f64()
+    let price = Odd { redemption, coupon, odd, gone, count, delay: between + own.left, frequency: frequency.to_f64() }
+    if fun == .Oddfprice { return number(price.at(given)) }
+    if given == 0.0 { fail .Error(.Num) }
+    c.spend(32)?
+    number(yield_of(given, frequency.to_f64()) { y => price.at(y) }?)
+}
+
+/// A bond whose first coupon is `odd`, `delay` periods from now, with `count` more after it.
+@derive(Copy)
+struct Odd { redemption: f64, coupon: f64, odd: f64, gone: f64, count: f64, delay: f64, frequency: f64 }
+
+fn Odd.at(b: Odd, yield: f64) -> f64 {
+    let rate = yield / b.frequency
+    let rest = b.coupon * annuity(rate, b.count) / (1.0 + rate) + b.redemption * std.f64.pow(1.0 + rate, -b.count)
+    std.f64.pow(1.0 + rate, -b.delay) * (b.odd + rest) - b.gone
+}
+
+/// ODDLPRICE and ODDLYIELD
+fn Calc.odd_last(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let days = day_count(book, v, 7)?
+    let bought = days.day(v, 0)?
+    let due = days.day(v, 1)?
+    let last = days.day(v, 2)?
+    let rate = amount_at(v, 3)?
+    let given = amount_at(v, 4)?
+    let redemption = positive_at(v, 5)?
+    let frequency = frequency_at(v, 6)?
+    if !(due > bought && bought > last) { fail .Error(.Num) }
+    let k = Coupons.new(days, last, frequency)?
+    let coupon = 100.0 * rate / frequency.to_f64()
+    let paid = redemption + coupon * c.periods_between(k, last, due)?
+    let gone = coupon * c.periods_between(k, last, bought)?
+    let left = c.periods_between(k, bought, due)? / frequency.to_f64()
+    if fun == .Oddlprice { return number(paid / (1.0 + left * given) - gone) }
+    let cost = given + gone
+    if given == 0.0 { fail .Error(.Num) }
+    number((paid - cost) / cost / left)
+}
+
+/// AMORDEGRC and AMORLINC, the rules of France.
+fn Calc.french_decline(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let days = day_count(book, v, 6)?
+    if days.basis == 2 { fail .Error(.Num) }
+    let cost = amount_at(v, 0)?
+    let bought = days.day(v, 1)?
+    let first = days.day(v, 2)?
+    let salvage = amount_at(v, 3)?
+    let period = count_at(v, 4)?
+    let rate = positive_at(v, 5)?
+    if bought > first || salvage > cost { fail .Error(.Num) }
+    let share = if bought == first { 1.0 } else { days.years(bought, first)? }
+    if fun == .Amorlinc {
+        let yearly = cost * rate
+        let start = std.f64.min(yearly * share, cost - salvage)
+        if period == 0.0 { return number(start) }
+        let full = std.f64.trunc(snap((cost - salvage - start) / yearly))
+        return number(if period <= full { yearly } else if period == full + 1.0 { std.f64.max(cost - salvage - yearly * full - start, 0.0) } else { 0.0 })
+    }
+    let life = 1.0 / rate
+    let own = rate * (if life < 3.0 { 1.0 } else if life < 5.0 { 1.5 } else if life <= 6.0 { 2.0 } else { 2.5 })
+    let lost = std.f64.round(share * own * cost)
+    let left = cost - lost
+    let rest = left - salvage
+    let n = 0.0
+    while n < period {
+        c.spend(1)?
+        lost = std.f64.round(own * left)
+        rest -= lost
+        if rest < 0.0 { return number(if period - n <= 1.0 { std.f64.round(left * 0.5) } else { 0.0 }) }
+        // Nothing is lost any more, so nothing will be.
+        if lost == 0.0 { return .Number(0.0) }
+        left -= lost
+        n += 1.0
+    }
+    number(lost)
+}
+
+/// VDB: the declining balance until equal parts are more.
+fn Calc.variable_decline(mut c: Calc, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let cost = amount_at(v, 0)?
+    let salvage = amount_at(v, 1)?
+    let life = positive_at(v, 2)?
+    let start = amount_at(v, 3)?
+    let end = amount_at(v, 4)?
+    let factor = if v.len() > 5 && !v[5].is_empty() { positive_at(v, 5)? } else { 2.0 }
+    let stays = v.len() > 6 && to_bool(v[6])?
+    if start > end || end > life { fail .Error(.Num) }
+    c.spend(std.f64.ceil(end).to_u64())?
+    let left = cost
+    let total = 0.0
+    let n = 0.0
+    while n < end {
+        let declining = std.f64.min(left * std.f64.min(factor / life, 1.0), std.f64.max(left - salvage, 0.0))
+        let equal = std.f64.max(left - salvage, 0.0) / std.f64.max(life - n, 1.0)
+        let lost = if stays { declining } else { std.f64.max(declining, equal) }
+        let share = std.f64.min(end, n + 1.0) - std.f64.max(start, n)
+        if share > 0.0 { total += lost * std.f64.min(share, 1.0) }
+        left -= lost
+        n += 1.0
+    }
+    number(total)
+}
+
+/// FVSCHEDULE
+fn Calc.bonds_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let worth = c.number_of(book, e, args, 0, 0.0)?
+    c.visit_values<Stop>(book, args[1]) { value, _typed =>
+        if value is .Text(_) | .Bool(_) { fail .Error(.Value) }
+        worth *= 1.0 + to_number(value)?
+    }?
+    numeric(worth)
+}

@@ -31,7 +31,7 @@ fn ops_of(json: str) -> Vec<Operation> fails { std.json.Bad, wire.Invalid } {
 struct Wish { save_as: Option<str> = .None, expected: Option<protocol.FileVersion> = .None }
 
 fn Desk.save(d: Desk, name: str, json: str, wish: Wish) -> protocol.SpreadsheetPatchResult needs {
-    std.sys.Clock, std.sys.Fs
+    FileTraits, std.sys.Clock, std.sys.Fs
 } fails { std.json.Bad, wire.Invalid } {
     let request = PatchRequest {
         cwd: d.ws.clone(), cowork_home: d.home.clone(), path: name.clone(), operations: ops_of(json)?, expected: wish.expected.clone(),
@@ -42,11 +42,11 @@ fn Desk.save(d: Desk, name: str, json: str, wish: Wish) -> protocol.SpreadsheetP
 }
 
 /// `ok`, or the kind and the message of what went wrong.
-fn Desk.try_save(d: Desk, name: str, json: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.json.Bad, wire.Invalid } {
+fn Desk.try_save(d: Desk, name: str, json: str) -> str needs { FileTraits, std.sys.Clock, std.sys.Fs } fails { std.json.Bad, wire.Invalid } {
     said(d.save(name, json, Wish {})?)
 }
 
-fn Desk.try_copy(d: Desk, name: str, json: str, save_as: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.json.Bad, wire.Invalid } {
+fn Desk.try_copy(d: Desk, name: str, json: str, save_as: str) -> str needs { FileTraits, std.sys.Clock, std.sys.Fs } fails { std.json.Bad, wire.Invalid } {
     said(d.save(name, json, Wish { save_as: .Some(save_as.clone()) })?)
 }
 

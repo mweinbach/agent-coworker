@@ -13,6 +13,8 @@ pub struct Rows {
     pub texts: Texts = Texts {}
     /// Only grows, as the texts do. A [[Cell]] names one by its place plus one.
     extras: Vec<CellExtra> = []
+    /// What the texts and extras took when nothing in them was left over, or 0 when nobody looked yet.
+    tidy_bytes: u64 = 0
     /// The next key of a block.
     next_key: u64 = 1
     /// Blocks with this key or a later one were made or changed since [[Rows.start_watching]]. 0 when nothing is watched.
@@ -171,6 +173,8 @@ fn Rows.cell_hash(texts: Texts, cell: Cell) -> u64 {
         .Error => 4
     }
     let h = mix(mix(cell.col.to_u64() << 8 | kind, bits), cell.style.to_u64() << 32 | cell.extra_id.to_u64())
+    // An extra can have the number that another one had before.
+    if cell.extra_id != 0 && texts.turn != 0 { h = mix(h, texts.turn.to_u64()) }
     if cell.formula_id == 0 { h } else { mix(h, texts.hash(cell.formula_id)) }
 }
 

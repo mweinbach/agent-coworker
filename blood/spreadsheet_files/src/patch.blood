@@ -21,7 +21,7 @@ pub struct PatchRequest {
 /// names.
 pub fn patch(
     request: PatchRequest, clock: workbooks.Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
-) -> protocol.SpreadsheetPatchResult needs { drawing_fonts.FontFiles, std.sys.Clock, std.sys.Fs } {
+) -> protocol.SpreadsheetPatchResult needs { FileTraits, drawing_fonts.FontFiles, std.sys.Clock, std.sys.Fs } {
     try { protocol.SpreadsheetPatchResult.Ok { version: patched(request, clock, progress, mut fonts)? } } catch {
         Error { kind, message } => {
             let kind: protocol.SpreadsheetPatchErrorKind = match kind {
@@ -39,7 +39,7 @@ pub fn patch(
 
 priv fn patched(
     request: PatchRequest, clock: workbooks.Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
-) -> Option<protocol.FileVersion> needs { drawing_fonts.FontFiles, std.sys.Clock, std.sys.Fs } fails { Error } {
+) -> Option<protocol.FileVersion> needs { FileTraits, drawing_fonts.FontFiles, std.sys.Clock, std.sys.Fs } fails { Error } {
     if request.operations.len() > MAX_OPERATIONS {
         fail failure(.ParseError, "Spreadsheet patch batches are limited to $MAX_OPERATIONS operations.")
     }
@@ -75,7 +75,7 @@ fn is_whole(operations: [Operation]) -> bool {
 priv fn patch_locked(
     request: PatchRequest, path: str, copy: Option<str>, clock: workbooks.Clock, progress: office_files.Progress,
     mut fonts: drawing_text.TextFonts,
-) -> protocol.FileVersion needs { drawing_fonts.FontFiles, std.sys.Fs } fails { Error } {
+) -> protocol.FileVersion needs { FileTraits, drawing_fonts.FontFiles, std.sys.Fs } fails { Error } {
     let source = stat_file(path) catch { f => fail failure(if f == .Missing { .NotFound } else { .WriteError }, f.message()) }
     if !is_in_place(path) { fail changed() }
     if request.expected is .Some(expected) {

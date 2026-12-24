@@ -15,9 +15,11 @@ fn check_sheet_model() {
     if rows.stop_watching() is .Some(before) {
         let _ = rows.go_back(before)
     }
+    if rows.is_worth_tidying() && sheet_model.Tidying.start(mut rows) is .Some(tidying) { tidying.finish(mut rows) }
     let format = sheet_model.NumberFormat.parse("#,##0.00;[Red]-0")
     let _ = format.format(.Number(1234.5), false)
     let _ = sheet_model.parse_typed("12/31/2024", format, false)
+    let _ = sheet_model.parse_typed_on("3/4", format, false, 45000.0)
     let _ = sheet_model.parse_input("1.5%", false)
     let _ = sheet_model.date_parts(45000.0, false, 3)
 }

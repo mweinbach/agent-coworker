@@ -65,6 +65,8 @@ pub struct Editor {
     given: Vec<GivenBook> = []
     change: Change
     history: History = History {}
+    /// The file from before this call, only when there is something to redo: any change takes that out of the file.
+    before: Option<sheet_files.XlsxFile> = .None
 }
 
 /// The formula that the cells of a group follow, by the number of the sheet's state and the group's id.
@@ -294,11 +296,13 @@ fn Editor.run(
 
 /// The file as it is now.
 pub fn Editor.save(mut e: Editor) -> Vec<u8> fails { Error } {
+    e.find_left_texts()
     e.file.save() catch { sheet_files.Error { message } => fail error(message) }
 }
 
 /// The same bytes with the work shared among threads. `progress` can stop it, which changes nothing.
 pub fn Editor.save_together(mut e: Editor, progress: office_files.Progress) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    e.find_left_texts()
     e.file.save_together(progress) catch { sheet_files.Error { message } => fail error(message) }
 }
 

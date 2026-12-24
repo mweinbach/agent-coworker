@@ -25,8 +25,8 @@
 /// - [[Block.id]] stands for the content of a block, so what others work out from it (the cells that its formulas use, its
 ///   layout) can be kept beside the sheet under this number.
 ///
-/// The price: the pools only grow while a sheet is open. A text that no cell has any more goes when the sheet is copied to
-/// another one or saved and opened, not before. Earlier states need that, because they name texts by the same numbers.
+/// The price: the pools only grow, as earlier states name texts by the same numbers, and a text stays when no cell has it any more.
+/// So [[Tidying]] gives the texts of a sheet and of its earlier states new numbers once most of them are left over.
 ///
 /// ## Different from Rust on purpose
 ///
@@ -45,4 +45,8 @@
 /// - Formats that were read are kept in a [[FormatCache]] that the caller holds. Rust keeps them for the whole process.
 /// - The width of a text comes from a closure, so that this package knows no fonts.
 /// - What a password is made of is here only as a type. Checking and making one belongs to the package that saves files.
+/// - A typed number keeps 15 digits, as in Excel. `1 1/2` is a fraction, and in a cell for fractions `1/2` is one too.
+/// - [[parse_typed_on]] knows the day of today and takes `3/4` or `4 Mar` for a day of this year. [[parse_input]] does as Rust does.
+/// - 29 February 1900 can be typed and is day 60, as Excel counts it.
+/// - [[Workbook.iteration]] says how circles are calculated. Rust doesn't read it.
 namespace sheet_model

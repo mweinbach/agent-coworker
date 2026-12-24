@@ -1,0 +1,269 @@
+/// REGEXTEST, REGEXEXTRACT and REGEXREPLACE, whose patterns are those of PCRE2.
+namespace sheet_formulas
+
+/// Steps that a search may take at most, and how many count as one cell.
+const MAX_PATTERN_STEPS: u64 = 40_000_000
+const PATTERN_STEPS: u64 = 64
+
+/// A pattern that was read, so that a column of formulas reads it once.
+struct KnownPattern { text: str, ignores_case: bool, matcher: Option<regex.PcreMatcher>, repeats: u64, is_nested: bool }
+
+fn Calc.patterns_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let text = to_text(v[0])?
+    c.know_pattern(to_text(v[1])?, whole_at(v, if fun == .Regextest { 2 } else { 4 }, 0.0)?)?
+    if fun == .Regextest { return .Bool(c.next_match(text, 0)?.is_some()) }
+    let nth = whole_at(v, 3, 0.0)?
+    let matches = c.all_matches(text, if nth > 0 { nth.to_u64() } else { std.u64.MAX })?
+    let chosen = nth.unsigned_abs()
+    if chosen > matches.len() || matches.is_empty() { return .Text(text) }
+    let (first, last) = if nth == 0 { (0u64, matches.len() - 1) } else if nth > 0 { (chosen - 1, chosen - 1) } else { (matches.len() - chosen, matches.len() - chosen) }
+    let with = to_text(v[2])?
+    let out = ""
+    let done: u64 = 0
+    for i in first..=last {
+        let own = matches[i][0] ?? continue
+        out.push(text[done..own.lo])
+        c.spend(with.len() / READ_BYTES + 1)?
+        c.push_replacement(mut out, with, text, matches[i])?
+        check_text(out)?
+        done = own.hi
+    }
+    out.push(text[done..text.len()])
+    limited(out)?
+}
+
+/// REGEXEXTRACT
+fn Calc.patterns_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let mode = sheet_model.to_i64_sat(c.number_of(book, e, args, 2, 0.0)?)
+    if mode < 0 || mode > 2 { fail .Error(.Value) }
+    let ignores_case = sheet_model.to_i64_sat(c.number_of(book, e, args, 3, 0.0)?)
+    if mode > 0 && !is_many(args[0], e.arrays) && !is_many(args[1], e.arrays) {
+        let text = to_text(c.single(book, e, args[0])?)?
+        c.know_pattern(to_text(c.single(book, e, args[1])?)?, ignores_case)?
+        let found = c.extracted(text, mode)?
+        return c.build(1, found.len().to_u32()) { _row, col => .Text(found[col.to_u64()].clone()) }?
+    }
+    // Of several results for one text there is room for the first.
+    c.each(book, e, args[0..2]) { mut c, v => try {
+        let text = to_text(v[0])?
+        c.know_pattern(to_text(v[1])?, ignores_case)?
+        let found = c.extracted(text, mode)?
+        .Text(found[0].clone())
+    } }?
+}
+
+/// The first match, all matches, or the groups of the first one. There is at least one.
+fn Calc.extracted(mut c: Calc, text: str, mode: i64) -> Vec<str> fails { Stop } {
+    let found: Vec<str> = []
+    if mode == 1 {
+        for groups in c.all_matches(text, std.u64.MAX)? {
+            if groups[0] is .Some(own) { found.push(text[own.lo..own.hi].clone()) }
+        }
+    } else if c.next_match(text, 0)? is .Some(groups) {
+        let (first, end) = if mode == 0 { (0u64, 1u64) } else { (1u64, groups.len()) }
+        for i in first..end { found.push(if groups[i] is .Some(own) { text[own.lo..own.hi].clone() } else { "" }) }
+    }
+    if found.is_empty() { fail .Error(.Na) }
+    found
+}
+
+/// Reads a pattern, unless it is the last one.
+fn Calc.know_pattern(mut c: Calc, text: str, case: i64) fails { Stop } {
+    if case != 0 && case != 1 { fail .Error(.Value) }
+    let ignores_case = case == 1
+    let is_known = if c.pattern is .Some(known) { known.ignores_case == ignores_case && known.text == text } else { false }
+    if !is_known {
+        c.spend(1000 + text.len() * 100)?
+        let matcher = (try regex.compile_pcre_with(text, regex.PcreOptions { case_insensitive: ignores_case })).ok()
+        let (repeats, is_nested) = repeats_in(text)
+        c.pattern = .Some(KnownPattern { text: text.clone(), ignores_case, matcher, repeats, is_nested })
+    }
+    if c.pattern is .Some(known) { if known.matcher.is_none() { fail .Error(.Value) } }
+}
+
+/// How many signs in a pattern repeat something without an end, and whether one of them can repeat another one, which is
+/// when a search can take very long.
+fn repeats_in(pattern: str) -> (u64, bool) {
+    let b: [u8] = pattern
+    let count: u64 = 0
+    let is_nested = false
+    // Whether each open group has something that repeats, and the same for the group that was closed last.
+    let open: Vec<bool> = [false]
+    let closed = false
+    let is_in_class = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            // What a group had is searched for again: as slow as a group in a group.
+            if i + 1 < b.len() && !is_in_class && ((b[i + 1] >= '1' && b[i + 1] <= '9') || b[i + 1] == 'k' || b[i + 1] == 'g') { is_nested = true }
+            i += 2
+            closed = false
+            continue
+        }
+        if is_in_class {
+            if c == ']' { is_in_class = false }
+        } else if c == '[' {
+            is_in_class = true
+        } else if c == '(' {
+            open.push(false)
+            // Vec<Option<regex.Span>> that call others, as in `(?R)` and `(?1)`.
+            if i + 2 < b.len() && b[i + 1] == '?' && (b[i + 2] == 'R' || b[i + 2] == '&' || (b[i + 2] >= '0' && b[i + 2] <= '9')) { is_nested = true }
+        } else if c == ')' {
+            closed = open.pop() catch { NotFound { .. } => false }
+            if open.is_empty() { open.push(false) }
+            if closed { open[open.len() - 1] = true }
+            i += 1
+            continue
+        } else if c == '*' || c == '+' || c == '{' {
+            count += 1
+            is_nested = is_nested || closed
+            open[open.len() - 1] = true
+        }
+        closed = false
+        i += 1
+    }
+    (count, is_nested)
+}
+
+/// About how many steps a search in a text can take.
+fn KnownPattern.steps(k: KnownPattern, size: u64) -> u64 {
+    let steps = size + 1
+    if k.is_nested { return if size > 25 { MAX_PATTERN_STEPS } else { 1u64 << size } }
+    for _ in 1..std.num.min(k.repeats, 3) {
+        steps *= size + 1
+        if steps > MAX_PATTERN_STEPS { return MAX_PATTERN_STEPS }
+    }
+    steps
+}
+
+/// The next match: where it is, in bytes, and where its groups are.
+fn Calc.next_match(mut c: Calc, text: str, at: u64) -> Option<Vec<Option<regex.Span>>> fails { Stop } {
+    let steps: u64 = 0
+    if c.pattern is .Some(known) { steps = known.steps(text.len() - at) }
+    c.spend(steps / PATTERN_STEPS + 1)?
+    let result: Option<Vec<Option<regex.Span>>> = .None
+    if c.pattern is .Some(known) {
+        let .Some(matcher) = known.matcher else { fail .Error(.Value) }
+        let found = try matcher.try_captures_at(text, at)
+        match move found {
+            .Ok(groups) => { result = groups }
+            .Err(_) => {
+                c.spend(MAX_PATTERN_STEPS)?
+                fail .Error(.Value)
+            }
+        }
+    }
+    // Matches that do not start and end between characters are none in a text.
+    if result is .Some(groups) {
+        for span in groups {
+            if span is .Some(own) { if !text.is_char_boundary(own.lo) || !text.is_char_boundary(own.hi) || own.lo > own.hi { fail .Error(.Value) } }
+        }
+        if groups.is_empty() || groups[0].is_none() { return .None }
+    }
+    result
+}
+
+/// The matches one after the other, at most `limit` of them.
+fn Calc.all_matches(mut c: Calc, text: str, limit: u64) -> Vec<Vec<Option<regex.Span>>> fails { Stop } {
+    let all: Vec<Vec<Option<regex.Span>>> = []
+    let at: u64 = 0
+    while at <= text.len() && all.len() < limit {
+        let groups = c.next_match(text, at)? ?? break
+        let own = groups[0] ?? break
+        // After an empty match the search goes on one character further.
+        let next = if own.hi > own.lo { own.hi } else if own.hi < text.len() { own.hi + std.text.decode_char(text, own.hi).len } else { text.len() + 1 }
+        all.push(groups)
+        if next <= at { break }
+        at = next
+    }
+    all
+}
+
+/// What the letters that follow become.
+@derive(Copy, Eq)
+enum Letters { Same, Large, Small }
+
+/// Appends what a match is replaced with. `$1` and `${name}` are groups, `$$` is the sign, `\U`, `\L`, `\u` and `\l` change letters.
+fn Calc.push_replacement(c: Calc, mut out: str, with: str, text: str, groups: Vec<Option<regex.Span>>) fails { Stop } {
+    let b: [u8] = with
+    let letters: Letters = .Same
+    let next: Letters = .Same
+    let at: u64 = 0
+    while at < b.len() {
+        let size = std.text.decode_char(with, at).len
+        let piece_text = with[at..at + size].clone()
+        at += size
+        if piece_text == "$$" {
+            if at < b.len() && b[at] == '$' {
+                at += 1
+            } else {
+                let is_braced = at < b.len() && b[at] == '{'
+                if is_braced { at += 1 }
+                let start = at
+                let is_number = at < b.len() && b[at] >= '0' && b[at] <= '9'
+                while at < b.len() && (is_number && b[at] >= '0' && b[at] <= '9' || !is_number && is_word(b[at])) { at += 1 }
+                let name = with[start..at].clone()
+                if name.is_empty() { fail .Error(.Value) }
+                if is_braced {
+                    if at >= b.len() || b[at] != '}' { fail .Error(.Value) }
+                    at += 1
+                }
+                let index = if is_number { (try std.num.parse_u64(name)).ok() } else { c.group_named(name) }
+                let group = index ?? fail .Error(.Value)
+                if group >= groups.len() { fail .Error(.Value) }
+                piece_text = if groups[group] is .Some(own) { text[own.lo..own.hi].clone() } else { "" }
+            }
+        } else if piece_text == "\\" {
+            if at >= b.len() { fail .Error(.Value) }
+            let sign = b[at]
+            at += 1
+            match sign {
+                'U' => { letters = .Large }
+                'L' => { letters = .Small }
+                'E' => { letters = .Same }
+                'u' => { next = .Large }
+                'l' => { next = .Small }
+                'n' => { piece_text = "\n" }
+                't' => { piece_text = "\t" }
+                'r' => { piece_text = "\r" }
+                _ => {
+                    // Any other letter would mean something that is not known here.
+                    if is_word(sign) || sign >= 128 { fail .Error(.Value) }
+                    piece_text = with[at - 1..at].clone()
+                }
+            }
+            if sign is 'U' | 'L' | 'E' {
+                next = .Same
+                continue
+            }
+            if sign is 'u' | 'l' { continue }
+        }
+        if piece_text.is_empty() { continue }
+        if next != .Same {
+            let first = std.text.decode_char(piece_text, 0).len
+            let letter = piece_text[0..first].clone()
+            out.push(changed_letters(letter, next))
+            piece_text = piece_text[first..piece_text.len()].clone()
+            next = .Same
+        }
+        out.push(changed_letters(piece_text, letters))
+    }
+}
+
+fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+fn changed_letters(text: str, letters: Letters) -> str {
+    match letters {
+        .Same => text.clone()
+        .Large => std.text.upper(text)
+        .Small => small_text(text)
+    }
+}
+
+fn Calc.group_named(c: Calc, name: str) -> Option<u64> {
+    let known = c.pattern ?? return .None
+    let matcher = known.matcher ?? return .None
+    let index = matcher.capture_index(name) ?? return .None
+    .Some(index.to_u64())
+}

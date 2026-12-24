@@ -17,8 +17,9 @@ pub fn Pattern.new(pattern: str) -> Pattern {
     let small = lower(pattern)
     let is_quoted = false
     for c in small.chars() {
-        if is_quoted && (c == '*' || c == '?' || c == '~') {
-            // The sign that said so is already there as a character of its own.
+        if is_quoted {
+            // The sign that said so is already there as a character of its own, which it only is at the end. So Excel doesn't
+            // find `a~b` with itself either.
             p.parts[p.parts.len() - 1] = scalar_of(c)
             is_quoted = false
             continue

@@ -19,6 +19,7 @@ fn fill_pivots() -> u64 fails { sheet_pivots.Error, office_files.Error } {
     let known = book.pivot_caches[pivot.cache.to_u64()].clone()
     let filled = sheet_pivots.from_records(known.clone(), "<r/>", false)?
     let fresh = sheet_pivots.from_source(known, book) { _field => true }?
+    let _ = sheet_pivots.why_not_in_steps(known, fresh.cache)
     let moved = sheet_pivots.moves(known, fresh.cache, fresh.origin)
     let _ = sheet_pivots.rebase(pivot, known, fresh.origin, moved)
     let cache = filled.cache.clone()

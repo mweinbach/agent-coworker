@@ -42,10 +42,12 @@ fn bench_xlsx(rows: u64) -> Vec<u8> fails { office_files.Error } {
 @derive(Copy, Eq)
 enum BenchStep { Show, Save }
 
+priv layer NothingToKeep: FileTraits { fn keep(_old: str, _new: str) -> bool { true } }
+
 /// Does a step with a file in memory, again and again.
 fn bench_file(mut b: std.perf.Bencher, name: str, step: BenchStep) -> u64 {
     let done: u64 = 0
-    provide { std.sys.MemFs, std.sys.Clock.Test, drawing_fonts.FontFiles.Nothing } {
+    provide { NothingToKeep, std.sys.MemFs, std.sys.Clock.Test, drawing_fonts.FontFiles.Nothing } {
         try {
             let root = "/bench"
             let cwd = "/bench/ws"

@@ -321,3 +321,17 @@ test "a signed workbook is not changed" {
     let .Err(why) = (try { check_editable(file)? }) else { assert false }
     assert why.message == "This workbook is digitally signed, and any change would break the signature. Remove the signature in Excel first."
 }
+
+test "the filter of a table reaches to its totals after rows went in or out" {
+    let start = r#"{"op":"set","range":"A1","values":[["Item","Sales"],["a",1],["b",2]]},{"op":"add_table","range":"S!A1:B3","name":"T"},{"op":"change_table","name":"T","totals":true}"#
+    for (change, filter) in [
+        (r#"{"op":"insert_rows","sheet":"S","at":4,"count":4}"#, "A1:B7"), (r#"{"op":"insert_rows","sheet":"S","at":3}"#, "A1:B4"),
+        (r#"{"op":"insert_rows","sheet":"S","at":1}"#, "A2:B4"), (r#"{"op":"delete_rows","sheet":"S","at":3}"#, "A1:B2"), (r#"{"op":"delete_rows","sheet":"S","at":4}"#, "A1:B3"),
+    ] {
+        let e = new_book(["S"])?
+        let _ = e.does("$start,$change")?
+        let xml = e.part("xl/tables/table1.xml")?
+        assert "$change ${xml.contains("<autoFilter ref=\"$filter\"")}" == "$change true"
+        assert e.unsound()? == ""
+    }
+}

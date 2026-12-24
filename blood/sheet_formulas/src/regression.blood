@@ -1,0 +1,260 @@
+/// Lines and curves through points with any number of variables: LINEST, LOGEST, TREND and GROWTH.
+namespace sheet_formulas
+
+/// Points with the values that belong to each.
+struct Points {
+    y: Vec<f64>
+    /// One list for each variable.
+    x: Vec<Vec<f64>>
+    /// Whether the variables lie next to each other or below each other.
+    layout: Layout
+}
+
+@derive(Copy, Eq)
+enum Layout { Same, Columns, Rows }
+
+@derive(Copy, Eq)
+enum Curve { Line, Exponential }
+
+@derive(Copy, Eq)
+enum Constant { Free, None }
+
+/// The best line. Variables that others already describe have the factor 0.
+struct BestLine {
+    factors: Vec<f64>
+    constant: f64
+    errors: Vec<f64> = []
+    constant_error: f64 = 0.0
+    freedom: f64 = 0.0
+    explained: f64 = 0.0
+    unexplained: f64 = 0.0
+}
+
+/// The numbers of an operand, where anything else is an error.
+fn Calc.numbers_only(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Matrix fails { Stop } {
+    let own = c.fetch(book, operand)?
+    let array = array_in(operand, own)
+    if !array.full.beyond(array.rows, array.cols).is_none() { fail .Error(.Value) }
+    let data: Vec<f64> = Vec.with_capacity(array.data.len())
+    for i in 0..array.data.len() {
+        match array.data[i] {
+            .Number(n) => data.push(n)
+            .Error(error) => fail .Error(error)
+            _ => fail .Error(.Value)
+        }
+    }
+    Matrix { rows: array.rows.to_u64(), cols: array.cols.to_u64(), data }
+}
+
+/// The lists of variables in an area, when they lie as `layout` says.
+fn variables_in(m: Matrix, layout: Layout) -> Vec<Vec<f64>> {
+    let lists: Vec<Vec<f64>> = []
+    match layout {
+        .Same => {
+            let all: Vec<f64> = []
+            for n in m.data { all.push(n) }
+            lists.push(all)
+        }
+        .Columns => {
+            for col in 0..m.cols {
+                let list: Vec<f64> = Vec.with_capacity(m.rows)
+                for row in 0..m.rows { list.push(m.at(row, col)) }
+                lists.push(list)
+            }
+        }
+        .Rows => {
+            for row in 0..m.rows {
+                let list: Vec<f64> = Vec.with_capacity(m.cols)
+                for col in 0..m.cols { list.push(m.at(row, col)) }
+                lists.push(list)
+            }
+        }
+    }
+    lists
+}
+
+fn Calc.points(mut c: Calc, book: sheet_model.Workbook, args: [Operand], curve: Curve) -> Points fails { Stop } {
+    let m = c.numbers_only(book, args[0])?
+    let y: Vec<f64> = []
+    for n in m.data {
+        if curve == .Exponential && n <= 0.0 { fail .Error(.Num) }
+        y.push(if curve == .Exponential { std.f64.ln(n) } else { n })
+    }
+    if is_missing(args, 1) {
+        let count: Vec<f64> = []
+        for i in 0..y.len() { count.push(i.to_f64() + 1.0) }
+        return Points { y, x: [count], layout: .Same }
+    }
+    let given = c.numbers_only(book, args[1])?
+    let layout: Layout = if given.rows == m.rows && given.cols == m.cols {
+        .Same
+    } else if m.cols == 1 && given.rows == m.rows {
+        .Columns
+    } else if m.rows == 1 && given.cols == m.cols {
+        .Rows
+    } else {
+        fail .Error(.Ref)
+    }
+    Points { y, x: variables_in(given, layout), layout }
+}
+
+fn dot(a: [f64], b: [f64]) -> f64 {
+    let total = 0.0
+    for i in 0..a.len() { total += a[i] * b[i] }
+    total
+}
+
+/// The method of least squares: each variable loses what the ones before it have in common with it.
+fn Calc.best_line(mut c: Calc, p: Points, constant: Constant) -> BestLine fails { Stop } {
+    let n = p.y.len()
+    let k = p.x.len()
+    c.spend(n * (k * k + 1) / 2)?
+    let is_free = constant == .Free
+    let middle = if is_free { mean(p.y)? } else { 0.0 }
+    let rest: Vec<f64> = Vec.with_capacity(n)
+    for y in p.y { rest.push(y - middle) }
+    let whole = dot(rest, rest)
+    let middles: Vec<f64> = []
+    let parts: Vec<Vec<f64>> = []
+    let upper = Matrix.new(k, k)
+    let shares: Vec<f64> = []
+    let is_used: Vec<bool> = []
+    let used: u64 = 0
+    for i in 0..k {
+        let own_middle = if is_free { mean(p.x[i])? } else { 0.0 }
+        middles.push(own_middle)
+        let own: Vec<f64> = Vec.with_capacity(n)
+        for x in p.x[i] { own.push(x - own_middle) }
+        let before = dot(own, own)
+        // Twice, as the first time leaves some of what is in common when they are nearly the same.
+        for _ in 0..2 {
+            for j in 0..i {
+                if !is_used[j] { continue }
+                let common = dot(parts[j], own)
+                upper.set(j, i, upper.at(j, i) + common)
+                for at in 0..n { own[at] -= common * parts[j][at] }
+            }
+        }
+        let size = std.f64.sqrt(dot(own, own))
+        let is_own = before > 0.0 && size > 1e-8 * std.f64.sqrt(before) && used < (if is_free { n - 1 } else { n })
+        is_used.push(is_own)
+        shares.push(0.0)
+        if is_own {
+            used += 1
+            upper.set(i, i, size)
+            for at in 0..n { own[at] /= size }
+            let share = dot(own, rest)
+            shares[i] = share
+            for at in 0..n { rest[at] -= share * own[at] }
+        }
+        parts.push(own)
+    }
+    let line = BestLine { factors: Vec.filled(k, 0.0), constant: middle }
+    line.unexplained = dot(rest, rest)
+    line.explained = std.f64.max(whole - line.unexplained, 0.0)
+    line.freedom = n.to_f64() - used.to_f64() - (if is_free { 1.0 } else { 0.0 })
+    let i = k
+    while i > 0 {
+        i -= 1
+        if !is_used[i] { continue }
+        let value = shares[i]
+        for j in i + 1..k { value -= upper.at(i, j) * line.factors[j] }
+        line.factors[i] = value / upper.at(i, i)
+    }
+    if is_free { for j in 0..k { line.constant -= line.factors[j] * middles[j] } }
+    // The errors come from the inverse of the triangle.
+    let spread = if line.freedom > 0.0 { line.unexplained / line.freedom } else { 0.0 }
+    let inverse = Matrix.new(k, k)
+    for col in 0..k {
+        if !is_used[col] { continue }
+        inverse.set(col, col, 1.0 / upper.at(col, col))
+        let row = col
+        while row > 0 {
+            row -= 1
+            if !is_used[row] { continue }
+            let value = 0.0
+            for j in row + 1..=col { value += upper.at(row, j) * inverse.at(j, col) }
+            inverse.set(row, col, -value / upper.at(row, row))
+        }
+    }
+    for row in 0..k {
+        let total = 0.0
+        for col in row..k { total += inverse.at(row, col) * inverse.at(row, col) }
+        line.errors.push(std.f64.sqrt(spread * total))
+    }
+    if is_free {
+        let total = 1.0 / n.to_f64()
+        for col in 0..k {
+            let sum = 0.0
+            for row in 0..=col { sum += middles[row] * inverse.at(row, col) }
+            total += sum * sum
+        }
+        line.constant_error = std.f64.sqrt(spread * total)
+    }
+    line
+}
+
+fn Calc.flag_of(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64, default: bool) -> bool fails { Stop } {
+    if is_missing(args, at) { default } else { to_bool(c.single(book, e, args[at])?)? }
+}
+
+fn Calc.regression_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let curve: Curve = if fun is .Logest | .Growth { .Exponential } else { .Line }
+    let points = c.points(book, args, curve)?
+    if fun is .Trend | .Growth {
+        let constant: Constant = if c.flag_of(book, e, args, 3, true)? { .Free } else { .None }
+        let line = c.best_line(points, constant)?
+        return c.along(book, args, points, line, curve)?
+    }
+    let constant: Constant = if c.flag_of(book, e, args, 2, true)? { .Free } else { .None }
+    let has_statistics = c.flag_of(book, e, args, 3, false)?
+    let line = c.best_line(points, constant)?
+    let k = line.factors.len()
+    let whole = line.explained + line.unexplained
+    let used = points.y.len().to_f64() - line.freedom - (if constant == .Free { 1.0 } else { 0.0 })
+    let is_curve = curve == .Exponential
+    c.build(if has_statistics { 5 } else { 1 }, (k + 1).to_u32()) { row, col =>
+        let at = col.to_u64()
+        match row {
+            0 => {
+                let factor = if at < k { line.factors[k - 1 - at] } else { line.constant }
+                number(if is_curve { std.f64.exp(factor) } else { factor })
+            }
+            1 => if at < k { number(line.errors[k - 1 - at]) } else if constant == .Free { number(line.constant_error) } else { .Error(.Na) }
+            2 => if at == 0 { number(if whole == 0.0 { 1.0 } else { line.explained / whole }) } else if at == 1 { number(if line.freedom > 0.0 { std.f64.sqrt(line.unexplained / line.freedom) } else { 0.0 }) } else { .Error(.Na) }
+            3 => if at == 0 {
+                if line.freedom <= 0.0 || line.unexplained == 0.0 || used == 0.0 { .Error(.Num) } else { number(line.explained / used / (line.unexplained / line.freedom)) }
+            } else if at == 1 { number(line.freedom) } else { .Error(.Na) }
+            _ => if at == 0 { number(line.explained) } else if at == 1 { number(line.unexplained) } else { .Error(.Na) }
+        }
+    }?
+}
+
+/// The values of the line at other places.
+fn Calc.along(mut c: Calc, book: sheet_model.Workbook, args: [Operand], points: Points, line: BestLine, curve: Curve) -> Operand fails { Stop } {
+    let k = line.factors.len()
+    let new: Vec<Vec<f64>> = []
+    let rows: u32 = 1
+    let cols: u32 = 1
+    if is_missing(args, 2) {
+        // The places that are known.
+        for list in points.x { new.push(list.clone()) }
+        let shape = c.numbers_only(book, args[0])?
+        rows = shape.rows.to_u32()
+        cols = shape.cols.to_u32()
+    } else {
+        let given = c.numbers_only(book, args[2])?
+        let layout = points.layout
+        if layout == .Columns && given.cols != k || layout == .Rows && given.rows != k { fail .Error(.Ref) }
+        for list in variables_in(given, layout) { new.push(list.clone()) }
+        rows = if layout == .Rows { 1 } else { given.rows.to_u32() }
+        cols = if layout == .Columns { 1 } else { given.cols.to_u32() }
+    }
+    c.spend(new[0].len() * k)?
+    c.build(rows, cols) { row, col =>
+        let at = row.to_u64() * cols.to_u64() + col.to_u64()
+        let value = line.constant
+        for i in 0..k { value += line.factors[i] * new[i][at] }
+        number(if curve == .Exponential { std.f64.exp(value) } else { value })
+    }?
+}

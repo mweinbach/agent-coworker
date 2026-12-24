@@ -196,6 +196,9 @@ fn EditReport.lines(r: EditReport) -> Vec<str> {
     ]
 }
 
+/// The file with the texts that no cell has any more, which stay in it in Rust.
+fn Editor.save_as_rust(mut e: Editor) -> Vec<u8> fails { Error } { e.file.save() catch { sheet_files.Error { message } => fail error(message) } }
+
 /// What a call gives that is not what it gave in Rust. `parts` goes from the file before to that after it.
 fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, known: std.BTreeSet<str>, mut parts: std.BTreeMap<str, Vec<str>>) -> str fails { Error } {
     let failure = ""
@@ -218,7 +221,7 @@ fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, know
     let stale = if only_deletes(ops) { stale_in_rust(mut report, wanted) } else { [] }
     let d = office_fixtures.difference(std.text.join(report.lines(), "\n"), std.text.join(report_lines(wanted), "\n"))
     if !d.is_empty() { return "report: $d" }
-    let made = tidy_file(e.save()?, known)?
+    let made = tidy_file(e.save_as_rust()?, known)?
     if stale.is_empty() { return compare_parts(made, wanted, mut parts) }
     let own = e.uncalculated()
     if !own.is_empty() { return own }
@@ -497,7 +500,7 @@ fn result_text(mut e: Editor, ops: std.json.Value, known: std.BTreeSet<str>) -> 
         .Err(problem) => return problem.message
     }
     let out = std.text.join(done.lines(), "\n")
-    tidy_file(e.save()?, known)?.for_each() { name, lines => out.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
+    tidy_file(e.save_as_rust()?, known)?.for_each() { name, lines => out.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
     out
 }
 

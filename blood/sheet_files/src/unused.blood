@@ -1,0 +1,82 @@
+/// Shared texts that no cell has any more.
+///
+/// Cells name a shared text by its number, so one can't be taken out. It becomes empty in the file that is saved, as Excel would
+/// not write it either. The open workbook keeps it: an earlier state may have it.
+namespace sheet_files
+
+/// Gets the index of the shared texts ready.
+fn XlsxFile.index_strings(mut f: XlsxFile) {
+    if !f.string_numbers.is_empty() { return }
+    for i in 0..f.string_count { f.index_string(i, f.strings.get(i) ?? "") }
+}
+
+/// Remembers that a cell with this text was changed or deleted. Whether another cell has it still is for who saves the file to
+/// find out, with [[XlsxFile.loose_strings]] and [[XlsxFile.leave_out_strings]].
+pub fn XlsxFile.loosen_string(mut f: XlsxFile, text: str) {
+    if f.string_count == 0 { return }
+    f.index_strings()
+    if f.string_index.find(text) is .Some(id) && id != 0 { let _ = f.loose.insert(id) }
+}
+
+/// The [[sheet_model.Texts.hash]] of each such text.
+pub fn XlsxFile.loose_strings(f: XlsxFile) -> Set<u64> {
+    let all: Set<u64> = Set.new()
+    f.loose.for_each() { id => let _ = all.insert(f.string_index.hash(id)) }
+    all
+}
+
+/// Takes those of the loose texts that a cell of some sheet has, by their hash. The others are left out of the file that is
+/// saved next, and only of that one.
+pub fn XlsxFile.leave_out_strings(mut f: XlsxFile, kept: Set<u64>) {
+    let gone: Vec<u32> = []
+    f.loose.for_each() { id => if !kept.contains(f.string_index.hash(id)) { gone.push(id) } }
+    let numbers: std.BTreeSet<u64> = std.BTreeSet.new()
+    for id in gone {
+        let text = f.string_index.get(id)
+        if f.string_numbers[id.to_u64()] != 0 {
+            let number = f.string_numbers[id.to_u64()].to_u64() - 1
+            if f.is_string(number, text) { let _ = numbers.insert(number) }
+        }
+        if f.string_twins.get_cloned(id) is .Some(more) {
+            for number in more { if f.is_string(number.to_u64(), text) { let _ = numbers.insert(number.to_u64()) } }
+        }
+    }
+    f.left_out = numbers
+}
+
+/// Whether the present state has this text with this number.
+fn XlsxFile.is_string(f: XlsxFile, number: u64, text: str) -> bool {
+    if number >= f.string_count { return false }
+    if f.strings.get(number) is .Some(own) { own == text } else { false }
+}
+
+/// The part with the shared texts, with nothing in the items that have these numbers. The first number is that of the first item.
+fn without_items(text: str, numbers: std.BTreeSet<u64>) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let (copied, number, depth) = (0u64, 0u64, 0u64)
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next() catch { office_files.Error { .. } => fail error(UNREADABLE_STRINGS) }
+        match event {
+            .Done => break
+            .Start if depth == 0 => depth = 1
+            .Start => {
+                let (from, is_item) = (r.from, r.local() == "si")
+                let name = r.name().to_owned()
+                r.skip() catch { office_files.Error { .. } => fail error(UNREADABLE_STRINGS) }
+                if !is_item { continue }
+                if numbers.contains(number) {
+                    let prefix = name[..name.len() - 2]
+                    out.push_str(text[copied..from])
+                    out.push_str("<$name><${prefix}t></${prefix}t></$name>")
+                    copied = r.to
+                }
+                number += 1
+            }
+            .Empty if depth == 1 => if r.local() == "si" { number += 1 }
+            _ => {}
+        }
+    }
+    out.push_str(text[copied..])
+    written(move out)
+}

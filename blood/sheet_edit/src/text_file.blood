@@ -758,6 +758,9 @@ pub fn TextFile.restore(mut f: TextFile, version: EditorVersion) -> bool {
     true
 }
 
+/// Frees texts that nothing has any more, as [[Editor.tidy]] does.
+pub fn TextFile.tidy(mut f: TextFile) { f.editor.tidy() }
+
 /// Frees what only versions before this one need.
 pub fn TextFile.forget_before(mut f: TextFile, version: EditorVersion) {
     f.editor.forget_before(version)

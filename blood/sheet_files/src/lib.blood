@@ -36,6 +36,12 @@
 /// - Limits, so that a small file can't take all memory: 2 GB of sheets in all, 256 MB of copies of shared formulas,
 ///   10 million copied runs of rich text and choices of slicers, and 100,000 rules on 1 million areas in a sheet.
 /// - The time of filters such as "this month" in slicers comes from the caller, see [[XlsxFile.now]].
+/// - Numbers in a damaged file that point at no text, style or look never point at a new one: new entries go behind them. Styles
+///   that name a font, fill, border or number format that isn't there get the first one, which is what is shown. In Rust an
+///   edit elsewhere can put a text into a cell that was empty.
+/// - A shared text that a cell had and that no cell has any more is empty in the saved file, see [[XlsxFile.loosen_string]]. In
+///   Rust a deleted text can still be read by whoever takes the file apart.
+/// - How circles are calculated is read, see [[sheet_model.Workbook.iteration]].
 namespace sheet_files
 
 /// What went wrong, in words for the person who uses the app.

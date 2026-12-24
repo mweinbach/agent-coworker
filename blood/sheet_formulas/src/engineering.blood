@@ -1,0 +1,264 @@
+/// Number systems, steps, the error function and the functions of Bessel.
+namespace sheet_formulas
+
+/// The largest whole number of the functions for bits, plus one.
+const MAX_BITS: i64 = 1i64 << 48
+const EULER: f64 = 0.5772156649015328606
+
+fn Calc.engineering_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    match fun {
+        .Acoth => {
+            let x = to_number(v[0])?
+            if x.abs() <= 1.0 { fail .Error(.Num) }
+            number(std.f64.copysign(0.5 * std.f64.log1p(2.0 / (x.abs() - 1.0)), x))
+        }
+        .Coth | .Csch => {
+            let x = to_number(v[0])?
+            if x == 0.0 { fail .Error(.Div0) }
+            number(1.0 / (if fun == .Coth { std.f64.tanh(x) } else { std.f64.sinh(x) }))
+        }
+        .Sech => number(1.0 / std.f64.cosh(to_number(v[0])?))
+        .Bitlshift | .Bitrshift => shifted(fun, v)?
+        .Bin2hex | .Bin2oct | .Hex2bin | .Hex2oct | .Oct2bin | .Oct2hex => in_other_base(fun, v)?
+        .Delta => .Number(if to_number(v[0])? == number_or(v, 1, 0.0)? { 1.0 } else { 0.0 })
+        .Gestep => .Number(if to_number(v[0])? >= number_or(v, 1, 0.0)? { 1.0 } else { 0.0 })
+        .Erf => {
+            let low = to_number(v[0])?
+            if v.len() < 2 { return number(std.f64.erf(low)) }
+            number(between_errors(low, to_number(v[1])?))
+        }
+        .ErfPrecise => number(std.f64.erf(to_number(v[0])?))
+        .Erfc | .ErfcPrecise => number(std.f64.erfc(to_number(v[0])?))
+        .Convert => number(convert(to_number(v[0])?, to_text(v[1])?, to_text(v[2])?)?)
+        .Euroconvert => euro(v)?
+        _ => {
+            let x = to_number(v[0])?
+            let n = whole_at(v, 1, 0.0)?
+            if n < 0 || n > 10_000 || x.abs() > 100_000.0 { fail .Error(.Num) }
+            c.spend((n.to_u64() + x.abs().to_u64()) / STEPS + 8)?
+            number(match fun {
+                .Besseli => bessel_i(x, n)
+                .Besselj => bessel_j(x, n)
+                .Besselk => bessel_k(x, n)
+                _ => bessel_y(x, n)
+            })
+        }
+    }
+}
+
+/// The error function between two numbers, without losing the digits of what is far out on one side.
+fn between_errors(low: f64, high: f64) -> f64 {
+    if low > 0.0 && high > 0.0 { return std.f64.erfc(low) - std.f64.erfc(high) }
+    if low < 0.0 && high < 0.0 { return std.f64.erfc(-high) - std.f64.erfc(-low) }
+    std.f64.erf(high) - std.f64.erf(low)
+}
+
+/// BITLSHIFT and BITRSHIFT, which go the other way with a negative count.
+fn shifted(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let given = to_number(v[0])?
+    let value = whole_at(v, 0, 0.0)?
+    let count = whole_at(v, 1, 0.0)?
+    if value < 0 || value >= MAX_BITS || count.abs() > 53 || given != value.to_f64() { fail .Error(.Num) }
+    let left = if fun == .Bitlshift { count } else { -count }
+    if left < 0 { return .Number((value.to_u64() >> std.num.min((-left).to_u64(), 63)).to_f64()) }
+    let made = value.to_f64() * sheet_model.powi(2.0, left)
+    if made >= MAX_BITS.to_f64() { fail .Error(.Num) }
+    .Number(made)
+}
+
+fn in_other_base(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let (from, to): (u32, i64) = match fun {
+        .Bin2hex => (2u32, 16i64)
+        .Bin2oct => (2u32, 8i64)
+        .Hex2bin => (16u32, 2i64)
+        .Hex2oct => (16u32, 8i64)
+        .Oct2bin => (8u32, 2i64)
+        _ => (8u32, 16i64)
+    }
+    let given: Vec<sheet_model.Value> = [signed_from(to_text(v[0])?, from)?]
+    if v.len() > 1 { given.push(v[1].clone()) }
+    signed_to(given, to)?
+}
+
+// The functions of Bessel for whole orders
+
+/// J of every order from 0 to `n`, and as many more as the sum of all of them needs. The recurrence runs from far above, where
+/// they are next to nothing, to 0, which is the way it is stable.
+fn bessel_all(x: f64, n: i64) -> Vec<f64> {
+    let size = x.abs()
+    let top = std.num.max(n, std.f64.ceil(size).to_i64()) + 30 + std.f64.ceil(6.0 * std.f64.cbrt(std.f64.max(size, n.to_f64()))).to_i64()
+    if top % 2 != 0 { top += 1 }
+    let all: Vec<f64> = Vec.filled(top.to_u64() + 1, 0.0)
+    let above = 0.0
+    let now = 1e-250
+    let k = top
+    while k > 0 {
+        all[k.to_u64()] = now
+        let below = 2.0 * k.to_f64() / size * now - above
+        above = now
+        now = below
+        k -= 1
+        if now.abs() > 1e200 {
+            now *= 1e-200
+            above *= 1e-200
+            for i in k.to_u64() + 1..all.len() {
+                if all[i] == 0.0 { break }
+                all[i] *= 1e-200
+            }
+        }
+    }
+    all[0] = now
+    // J0 and twice all even ones are 1 together.
+    let total = all[0]
+    let i: u64 = 2
+    while i < all.len() {
+        total += 2.0 * all[i]
+        i += 2
+    }
+    for one in mut all { one /= total }
+    all
+}
+
+fn odd_sign(n: i64) -> f64 { if n % 2 == 0 { 1.0 } else { -1.0 } }
+
+fn bessel_j(x: f64, n: i64) -> f64 {
+    if x == 0.0 { return if n == 0 { 1.0 } else { 0.0 } }
+    // For small numbers the first parts of the series are all there is.
+    let value = if x * x / 4.0 < n.to_f64() + 1.0 { bessel_series(x.abs(), n, -1.0) } else { bessel_all(x, n)[n.to_u64()] }
+    if x < 0.0 { value * odd_sign(n) } else { value }
+}
+
+/// The series for J with the sign -1, and for I with 1.
+fn bessel_series(x: f64, n: i64, sign: f64) -> f64 {
+    let half = x / 2.0
+    let term = std.f64.exp(n.to_f64() * std.f64.ln(half) - log_factorial(n))
+    if n <= 20 {
+        term = 1.0
+        for i in 1..=n { term *= half / i.to_f64() }
+    }
+    let total = term
+    let k: f64 = 1.0
+    while k < 2_000.0 {
+        term *= sign * half * half / (k * (k + n.to_f64()))
+        total += term
+        if term.abs() <= total.abs() * 1e-17 { break }
+        k += 1.0
+    }
+    total
+}
+
+fn bessel_i(x: f64, n: i64) -> f64 {
+    if x == 0.0 { return if n == 0 { 1.0 } else { 0.0 } }
+    // It is as large as the power of e.
+    if x.abs() > 720.0 { return std.f64.NAN }
+    let value = bessel_series(x.abs(), n, 1.0)
+    if x < 0.0 { value * odd_sign(n) } else { value }
+}
+
+/// The integral over exp(-x cosh t) cosh(n t), whose sum of equal steps is exact to the last digits.
+fn bessel_k(x: f64, n: i64) -> f64 {
+    if x <= 0.0 { return std.f64.NAN }
+    let order = n.to_f64()
+    let step = std.f64.min(1.0 / 16.0, 0.5 / std.f64.sqrt(x + order))
+    let total = 0.5 * std.f64.exp(-x)
+    let i: f64 = 1.0
+    while i < 200_000.0 {
+        let t = i * step
+        let inner = x * std.f64.cosh(t)
+        let part = 0.5 * (std.f64.exp(order * t - inner) + std.f64.exp(-order * t - inner))
+        total += part
+        if inner > order * t && part <= total * 1e-18 { break }
+        i += 1.0
+    }
+    total * step
+}
+
+/// The series of Neumann for the orders 0 and 1, and the recurrence from there, which is stable upwards.
+fn bessel_y(x: f64, n: i64) -> f64 {
+    if x <= 0.0 { return std.f64.NAN }
+    let j = bessel_all(x, 1)
+    let log = std.f64.ln(x / 2.0) + EULER
+    let zero = 0.0
+    let one = 0.0
+    let k: u64 = 1
+    let sign: f64 = -1.0
+    while 2 * k + 1 < j.len() {
+        let own = k.to_f64()
+        zero += sign * j[2 * k] / own
+        one += sign * (2.0 * own + 1.0) / (own * (own + 1.0)) * j[2 * k + 1]
+        sign = -sign
+        k += 1
+    }
+    let scale = 2.0 / std.f64.PI
+    let before = scale * (log * j[0] - 2.0 * zero)
+    let now = scale * (-j[0] / x + (log - 1.0) * j[1] - one)
+    if n == 0 { return before }
+    for i in 1..n {
+        let next = 2.0 * i.to_f64() / x * now - before
+        before = now
+        now = next
+    }
+    now
+}
+
+// The euro
+
+struct Money { code: str, rate: f64, decimals: i64 }
+
+/// How much of an old currency is one euro, as it was fixed.
+const MONEY: [Money; 21] = [
+    Money { code: "EUR", rate: 1.0, decimals: 2 }
+    Money { code: "ATS", rate: 13.7603, decimals: 2 }
+    Money { code: "BEF", rate: 40.3399, decimals: 0 }
+    Money { code: "CYP", rate: 0.585274, decimals: 2 }
+    Money { code: "DEM", rate: 1.95583, decimals: 2 }
+    Money { code: "EEK", rate: 15.6466, decimals: 2 }
+    Money { code: "ESP", rate: 166.386, decimals: 0 }
+    Money { code: "FIM", rate: 5.94573, decimals: 2 }
+    Money { code: "FRF", rate: 6.55957, decimals: 2 }
+    Money { code: "GRD", rate: 340.75, decimals: 0 }
+    Money { code: "HRK", rate: 7.5345, decimals: 2 }
+    Money { code: "IEP", rate: 0.787564, decimals: 2 }
+    Money { code: "ITL", rate: 1936.27, decimals: 0 }
+    Money { code: "LTL", rate: 3.4528, decimals: 2 }
+    Money { code: "LUF", rate: 40.3399, decimals: 0 }
+    Money { code: "LVL", rate: 0.702804, decimals: 2 }
+    Money { code: "MTL", rate: 0.4293, decimals: 2 }
+    Money { code: "NLG", rate: 2.20371, decimals: 2 }
+    Money { code: "PTE", rate: 200.482, decimals: 0 }
+    Money { code: "SIT", rate: 239.64, decimals: 2 }
+    Money { code: "SKK", rate: 30.126, decimals: 2 }
+]
+
+fn money(value: sheet_model.Value) -> Money fails { Stop } {
+    let code = to_text(value)?
+    for i in 0..MONEY.len() { if std.text.eq_ignore_ascii_case(MONEY[i].code, code) { return MONEY[i].clone() } }
+    fail .Error(.Value)
+}
+
+/// EUROCONVERT: from one currency over the euro to another one.
+fn euro(v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    let amount = to_number(v[0])?
+    let from = money(v[1])?
+    let to = money(v[2])?
+    let is_exact = v.len() > 3 && to_bool(v[3])?
+    if from.code == to.code { return number(amount) }
+    let euros = amount / from.rate
+    if v.len() > 4 && !v[4].is_empty() {
+        let digits = whole_at(v, 4, 3.0)?
+        if digits < 3 || digits > 15 { fail .Error(.Value) }
+        // The euro in between is rounded to so many digits in all.
+        euros = to_digits(euros, digits)
+    }
+    let made = euros * to.rate
+    if is_exact { return number(made) }
+    round_with(.Round, [.Number(made), .Number(to.decimals.to_f64())])?
+}
+
+/// Rounds to so many digits, wherever the point is.
+fn to_digits(x: f64, digits: i64) -> f64 {
+    if x == 0.0 || !x.is_finite() { return x }
+    let places = digits - 1 - std.f64.floor(std.f64.log10(x.abs())).to_i64()
+    let scale = sheet_model.powi(10.0, places.abs())
+    if places >= 0 { std.f64.round(tidy(x * scale)) / scale } else { std.f64.round(tidy(x / scale)) * scale }
+}

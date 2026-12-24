@@ -90,6 +90,16 @@
 /// - Form controls, scenarios and saved views of a sheet move with rows and columns, and the cells that controls write to are
 ///   followed wherever they go. In Rust they stay, so a check box writes into another cell. A copied sheet has its own query part.
 /// - Removing a calculated field that a group or an item of a damaged file uses is refused. Rust stops there.
+/// - A text that was deleted from its last cell isn't in the saved file any more, also when its sheet was deleted.
+/// - `3/4` or `4 Mar` that a person types is a day of this year, and typed numbers have 15 digits.
+/// - A call that fails after going back leaves the way forward open. In Rust there is nothing to do again after it.
+/// - `allow_edits` for a range that has a password keeps it when none is given, and says so.
+/// - Watched cells go along with cells that are cut and pasted too, and scenarios and controls on the same sheet. Data that is
+///   consolidated follows its cells wherever they go, and rows, columns and sheets that come, go or get another name.
+/// - Slicers count to the 2,000 drawings that a sheet can have.
+/// - A slicer goes away with the field that it filters, and the report says so. Rust leaves one that filters nothing.
+/// - A refresh that finds a text or an error in a column that is grouped by dates or steps is refused, with that value.
+/// - [[Editor.tidy]] frees the texts and formulas that a long session leaves behind.
 namespace sheet_edit
 
 /// What went wrong, in words for the person who uses the app.

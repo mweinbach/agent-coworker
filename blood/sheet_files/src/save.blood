@@ -26,15 +26,16 @@ pub fn XlsxFile.add_string(mut f: XlsxFile, text: str) -> u64 fails { Error } {
         f.strings.truncate(f.string_count)
         if f.at + 1 < f.states.len() { f.states.truncate(f.at + 1) }
     }
-    if f.string_numbers.is_empty() {
-        for i in 0..f.string_count {
-            if f.strings.runs(i).is_none() { f.index_string(i, f.strings.get(i) ?? "") }
-        }
-    }
+    f.index_strings()
     let id = f.string_index.add(text).to_u64()
     if id < f.string_numbers.len() && f.string_numbers[id] != 0 {
         let known = f.string_numbers[id].to_u64() - 1
         if f.has_string(known, text) { return known }
+    }
+    // Damaged cells can name a text that isn't there. It must not become this one.
+    while f.strays.texts.has(f.string_count) && f.string_count < MAX_STRINGS {
+        f.strings.push("", [])
+        f.string_count += 1
     }
     if f.string_count >= MAX_STRINGS { fail error(TOO_MANY_TEXTS) }
     let number = f.string_count
@@ -44,14 +45,20 @@ pub fn XlsxFile.add_string(mut f: XlsxFile, text: str) -> u64 fails { Error } {
     number
 }
 
-/// Remembers the number of a text, unless an earlier one is the same.
+/// Remembers the number of a text. That of the first one with only this content is what new cells get.
 fn XlsxFile.index_string(mut f: XlsxFile, number: u64, text: str) {
     let id = f.string_index.add(text).to_u64()
     f.string_numbers.reserve(id + 1 - std.num.min(id, f.string_numbers.len()))
     while f.string_numbers.len() <= id { f.string_numbers.push(0) }
     let old = f.string_numbers[id].to_u64()
     // After an undo, the number can be that of another text.
-    if old == 0 || !f.has_string(old - 1, text) { f.string_numbers[id] = (number + 1).to_u32() }
+    if f.strings.runs(number).is_none() && (old == 0 || !f.has_string(old - 1, text)) {
+        f.string_numbers[id] = (number + 1).to_u32()
+        return
+    }
+    let twins = f.string_twins.remove(id.to_u32()) ?? []
+    twins.push(number.to_u32())
+    f.string_twins.insert(id.to_u32(), twins)
 }
 
 /// Whether the text with a number has only this content.
@@ -64,10 +71,34 @@ fn XlsxFile.has_string(f: XlsxFile, number: u64, text: str) -> bool {
 /// The place of the styles in [[Package.trees]], to change them with [[XlsxFile.styles]]. A workbook without styles gets the
 /// part for them.
 pub fn XlsxFile.change_styles(mut f: XlsxFile) -> u64 fails { Error } {
-    if f.styles_tree is .Some(tree) { return tree }
-    let tree = f.add_styles() catch { office_files.Error { message } => fail error(message) }
-    f.styles_tree = .Some(tree)
+    if f.styles_tree is .None {
+        let made = f.add_styles() catch { office_files.Error { message } => fail error(message) }
+        f.styles_tree = .Some(made)
+    }
+    let tree = f.styles_tree ?? 0
+    f.make_room(tree) catch {
+        office_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
     tree
+}
+
+/// Gets the lists of the styles ready for new entries.
+fn XlsxFile.make_room(mut f: XlsxFile, tree: u64) fails { Error, office_files.Error } {
+    fill_lists(mut f.package.trees[tree], f.blank)?
+    keep_off(mut f.package.trees[tree], "dxfs", "dxf", f.strays.looks)?
+}
+
+/// The same as [[XlsxFile.change_styles]] before a style for cells is added. The other number is how many styles there are
+/// then, when some were added that nobody asked for: cells of a damaged file can name styles that it doesn't have.
+pub fn XlsxFile.change_formats(mut f: XlsxFile) -> (u64, Option<u64>) fails { Error } {
+    let tree = f.change_styles()?
+    if f.strays.styles.is_empty() { return (tree, .None) }
+    keep_off(mut f.package.trees[tree], "cellXfs", "xf", f.strays.styles) catch {
+        office_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
+    (tree, .Some(list_length(f.package.trees[tree], "cellXfs", "xf")))
 }
 
 fn XlsxFile.add_styles(mut f: XlsxFile) -> u64 fails { office_files.Error } {

@@ -8,7 +8,7 @@ const NOT_A_DATE: str = "the result would not be a date, time, or percentage."
 /// Reads a JSON value for a cell, whose number format decides what text means.
 fn Editor.read_for(mut e: Editor, sheet: u64, row: u32, col: u32, value: std.json.Value, typing: Typing) -> Content fails { Error } {
     let place = if value is .Str { .. } { e.format_at(sheet, row, col)? } else { e.formats.place("General") }
-    read_content(value, typing, e.formats.at(place), e.book.date1904)?
+    read_content(value, typing, e.formats.at(place), e.day())?
 }
 
 fn Editor.set(mut e: Editor, op: SetCells) -> str fails { Error } {

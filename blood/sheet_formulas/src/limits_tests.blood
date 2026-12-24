@@ -1,0 +1,139 @@
+/// Functions on whole areas, references by numbers, what CELL says, and circles. Expected values come from Excel's documentation
+/// or were worked out by hand.
+namespace sheet_formulas
+
+test "choices on whole areas" {
+    check_all([
+        ("IFS(F1:F4>4,\"big\",F1:F4>1,\"mid\",TRUE,\"small\")", "\"small\";\"mid\";\"big\";\"big\""), ("IFS(F1:F2>1,1)", "#N/A;1"), ("IFS(FALSE,1,{TRUE,FALSE},2)", "2,#N/A")
+        ("SWITCH({1,2,3},1,\"a\",2,\"b\",\"other\")", "\"a\",\"b\",\"other\""), ("SWITCH({1,4},1,\"a\")", "\"a\",#N/A"), ("SWITCH(2,{1,2},\"yes\",\"no\")", "\"no\",\"yes\"")
+        ("CHOOSE({1,2},F1:F2,G1:G2)", "1,\"one\";3,\"three\""), ("CHOOSE({1,3},\"a\",\"b\")", "\"a\",#VALUE!"), ("VLOOKUP(\"three\",CHOOSE({1,2},G1:G4,F1:F4),2,FALSE)", "3")
+        ("TEXTSPLIT(\"1x2X3\",\"x\",,,1)", "\"1\",\"2\",\"3\""), ("TEXTSPLIT(\"1x2X3\",\"X\")", "\"1x2\",\"3\""), ("TEXTSPLIT(\"aÖböc\",\"ö\",,,1)", "\"a\",\"b\",\"c\"")
+    ])?
+}
+
+test "references by numbers" {
+    check_all([
+        ("ADDRESS(2,3)", "\"$$C$$2\""), ("ADDRESS(2,3,2)", "\"C$$2\""), ("ADDRESS(2,3,2,FALSE)", "\"R2C[3]\""), ("ADDRESS(2,3,1,FALSE,\"[Book1]Sheet1\")", "\"'[Book1]Sheet1'!R2C3\""), ("ADDRESS(2,3,1,FALSE,\"EXCEL SHEET\")", "\"'EXCEL SHEET'!R2C3\"")
+        ("ADDRESS(2,3,4,0)", "\"R[2]C[3]\""), ("ADDRESS(2,3,3,0)", "\"R[2]C3\"")
+        ("INDIRECT(\"R2C2\",FALSE)", "10"), ("INDIRECT(\"'My Sheet'!r1c1\",0)", "100"), ("SUM(INDIRECT(\"R2C2:R5C2\",FALSE))", "100"), ("SUM(INDIRECT(\"C6\",FALSE))", "16"), ("INDIRECT(\"RC[-5]\",FALSE)", "0"), ("INDIRECT(\"R0C1\",FALSE)", "#REF!")
+        ("INDIRECT(\"R[-9999]C\",FALSE)", "#REF!"), ("INDIRECT(\"A1\",FALSE)", "#REF!"), ("INDIRECT(\"\",FALSE)", "#REF!"), ("INDIRECT(\"R99999999999C1\",FALSE)", "#REF!")
+        ("SHEETS()", "3"), ("SHEETS(A1)", "1"), ("SHEETS(Data:Third!A1)", "3")
+    ])?
+}
+
+test "roman numerals in shorter forms" {
+    check_all([
+        ("ROMAN(499,0)", "\"CDXCIX\""), ("ROMAN(499,1)", "\"LDVLIV\""), ("ROMAN(499,2)", "\"XDIX\""), ("ROMAN(499,3)", "\"VDIV\""), ("ROMAN(499,4)", "\"ID\"")
+        ("ROMAN(499,TRUE)", "\"CDXCIX\""), ("ROMAN(499,FALSE)", "\"ID\""), ("ROMAN(499,5)", "#VALUE!"), ("ROMAN(2013)", "\"MMXIII\""), ("ROMAN(0)", "\"\""), ("ROMAN(3999)", "\"MMMCMXCIX\"")
+    ])?
+}
+
+test "what CELL says about a format" {
+    for case in [
+        ("General", "G"), ("0", "F0"), ("#,##0", ",0"), ("0.00", "F2"), ("#,##0.00", ",2"), ("$$#,##0_);($$#,##0)", "C0"), ("$$#,##0_);[Red]($$#,##0)", "C0-"), ("$$#,##0.00_);($$#,##0.00)", "C2")
+        ("0%", "P0"), ("0.00%", "P2"), ("0.00E+00", "S2"), ("# ?/?", "G"), ("# ??/??", "G"), ("m/d/yy", "D4"), ("m/d/yy h:mm", "D4"), ("mm/dd/yy", "D4"), ("d-mmm-yy", "D1"), ("d-mmm", "D2"), ("mmm-yy", "D3")
+        ("mm/dd", "D5"), ("h:mm AM/PM", "D7"), ("h:mm:ss AM/PM", "D6"), ("h:mm", "D9"), ("h:mm:ss", "D8"), ("(0)", "F0()"), ("[$$€-407]#,##0.0", "C1"), ("\"m\"0.0", "F1"), ("", "G")
+    ] {
+        let form = NumberForm.of(case.0)
+        let text = form.code.clone()
+        if form.is_coloured { text.push("-") }
+        if form.has_parentheses { text.push("()") }
+        assert text == case.1
+    }
+    check_all([("CELL(\"format\",A1)", "\"G\""), ("CELL(\"prefix\",A2)", "\"'\""), ("CELL(\"protect\",A2)", "1"), ("CELL(\"width\",A2)", "8"), ("CELL(\"nothing\",A2)", "#VALUE!"), ("CELL(\"color\",A2)", "0")])?
+}
+
+fn circle_book(cells: [str], how: Option<sheet_model.Iteration>) -> sheet_model.Workbook {
+    let book = sheet_with(cells)
+    book.iteration = how
+    let _ = all_of(mut book)
+    book
+}
+
+test "circles go around as often as the workbook says" {
+    let usual: Option<sheet_model.Iteration> = .Some(sheet_model.Iteration {})
+    assert shown_at(circle_book(["A1: =A1+1"], usual), 0, 0) == "100"
+    assert shown_at(circle_book(["A1: =A1+1", "B1: =A1*2"], .Some(sheet_model.Iteration { count: 7, change: 0.001 })), 0, 1) == "14"
+    // Interest on what is left after interest: 1000 = x + 0.1 x.
+    let book = circle_book(["A1: 1000", "A2: =A1-A3", "A3: =A2*0.1", "A4: =SUM(A2:A3)", "C1: =A4+1"], .Some(sheet_model.Iteration { count: 100, change: 0.0000000001 }))
+    assert shown_at(book, 1, 0) == "909.090909091" && shown_at(book, 2, 0) == "90.909090909" && shown_at(book, 0, 2) == "1001"
+    // Two circles that share a cell, and one that uses the result of the other.
+    let both = circle_book(["A1: =B1/2+C1/2+1", "B1: =A1/2", "C1: =A1/2", "E1: =(E1+A1)/2"], .Some(sheet_model.Iteration { count: 1000, change: 0.0000000000001 }))
+    assert shown_at(both, 0, 0) == "2" && shown_at(both, 0, 2) == "1" && shown_at(both, 0, 4) == "2"
+    // Without it a circle is a mistake, and nothing changes.
+    let plain = sheet_with(["A1: =A1+1"])
+    assert all_of(mut plain).kept[0].reason == "It is part of a circular reference."
+}
+
+test "circles start from the values they have" {
+    let book = sheet_with(["A1: 1", "B1: =IF(A1=1,B1+1,B1)", "C1: =B1"])
+    book.iteration = .Some(sheet_model.Iteration { count: 1, change: 0.001 })
+    let formulas = Formulas.new()
+    let _ = recalculate_all(mut book, SOME_TIME, mut formulas)
+    assert shown_at(book, 0, 1) == "1"
+    let outcome = recalculate(mut book, [cell_place(0, "A1")], SOME_TIME, mut formulas)
+    assert shown_at(book, 0, 1) == "2" && shown_at(book, 0, 2) == "2" && outcome.kept.is_empty() && outcome.changed.len() == 2
+}
+
+test "a call that reads the formula of a name leaves it intact" {
+    let book = sheet_with(["A1: 5", "A2: 7"])
+    book.names.push(sheet_model.DefinedName { name: "Total", formula: "SUM(S!$$A$$1:$$A$$2)" })
+    let calculator = Calculator.new(1_000_000, SOME_TIME)
+    let key = Key.new(0, 5, 5)
+    for _ in 0..3 {
+        // The name of the first argument is read while the parts of the call are there.
+        let args: Vec<Argument> = [.Value(.Text("Total"))]
+        assert calculator.call(book, key, "INDIRECT", args) is .Some(_)
+        assert calculator.answer(book, key, "Total*2+1") is .Some(.Values(array)) && array.data[0] == .Number(25.0)
+        assert calculator.answer(book, key, "SUM(A1:A2)-1") is .Some(.Values(other)) && other.data[0] == .Number(11.0)
+    }
+}
+
+test "texts, blanks and errors where Excel takes numbers" {
+    check_all([
+        // Typed values are read as numbers, those in cells are not.
+        ("SUM(\"3\",TRUE)", "4"), ("SUM(H2:H2,1)", "1"), ("SUM(\"a\")", "#VALUE!"), ("SUM({\"3\",TRUE,2})", "2"), ("\"3\"+TRUE", "4"), ("\" 12 \"*1", "12"), ("\"\"+1", "#VALUE!"), ("Z99+1", "1"), ("Z99&\"a\"", "\"a\"")
+        ("\"1,234\"+1", "1235"), ("\"50%\"*2", "1"), ("\"$$5\"*2", "10"), ("\"(5)\"*2", "-10"), ("\"1e3\"+0", "1000"), ("\"1/2/2024\"+0", "45293"), ("\"12:00\"+0", "0.5"), ("--\"TRUE\"", "#VALUE!")
+        ("AVERAGE(\"1\",3)", "2"), ("AVERAGE(Z90:Z99)", "#DIV/0!"), ("MAX(Z90:Z99)", "0"), ("COUNT(\"1\",TRUE,\"a\",H1:H3)", "3"), ("COUNTA(\"\",H1:H3)", "4"), ("COUNTBLANK(Z1:Z4)", "4"), ("AND(H2:H3)", "TRUE"), ("AND(Z1:Z4)", "#VALUE!")
+        // An error in an area goes on, unless a function leaves it out.
+        ("SUM(H1:H3)", "#DIV/0!"), ("MAX(H1:H3)", "#DIV/0!"), ("COUNT(H1:H3)", "1"), ("COUNTIF(H1:H3,\"#DIV/0!\")", "1"), ("SUMIF(H1:H3,\">5\")", "12"), ("AGGREGATE(9,6,H1:H3)", "12"), ("AGGREGATE(14,6,H1:H3,1)", "12"), ("IFERROR(SUM(H1:H3),\"x\")", "\"x\"")
+        ("MATCH(12,H1:H3,0)", "3"), ("SUMPRODUCT(H2:H3,H2:H3)", "144"), ("ISERROR(H1:H3)", "TRUE;FALSE;FALSE"), ("SUMPRODUCT(--(H2:H3=12))", "1")
+        // Empty cells are 0 and an empty text at the same time.
+        ("Z99=0", "TRUE"), ("Z99=\"\"", "TRUE"), ("Z99=FALSE", "TRUE"), ("IF(Z99,1,2)", "2"), ("ISBLANK(Z99)", "TRUE"), ("COUNTIF(Z1:Z3,0)", "0"), ("COUNTIF(Z1:Z3,\"\")", "3"), ("COUNTIF(Z1:Z3,\"<>a\")", "3"), ("MATCH(0,Z1:Z3,0)", "#N/A"), ("VLOOKUP(\"one\",G1:J4,4,FALSE)", "0")
+        // Order: numbers, texts, FALSE, TRUE.
+        ("\"a\">99", "TRUE"), ("FALSE>\"z\"", "TRUE"), ("TRUE>FALSE", "TRUE"), ("\"A\"=\"a\"", "TRUE"), ("EXACT(\"A\",\"a\")", "FALSE"), ("\"10\"=10", "FALSE")
+    ])?
+}
+
+test "stars, question marks and wave signs" {
+    check_all([
+        ("COUNTIF(G1:G4,\"*e*\")", "4"), ("COUNTIF(G1:G4,\"t?ree\")", "1"), ("COUNTIF(G1:G4,\"~*\")", "0"), ("COUNTIF(F1:F4,\"*\")", "0"), ("COUNTIF(G1:G4,\"<>*e\")", "1"), ("SUMIF(G1:G4,\"*e\",F1:F4)", "9"), ("COUNTIF(G1:G4,\"=o*\")", "1")
+        ("SEARCH(\"~?\",\"what?\")", "5"), ("SEARCH(\"?h\",\"the\")", "1"), ("FIND(\"?\",\"what?\")", "5"), ("MATCH(\"f*\",G1:G4,0)", "3"), ("XMATCH(\"f*\",G1:G4)", "#N/A"), ("XMATCH(\"f*\",G1:G4,2)", "3")
+        ("MATCH(\"a~b\",{\"a~b\"},0)", "#N/A"), ("MATCH(\"a~~b\",{\"a~b\"},0)", "1"), ("VLOOKUP(\"th*\",G1:G4,1,0)", "\"three\"")
+    ])?
+}
+
+test "fifteen digits" {
+    check_all([
+        ("0.1+0.2=0.3", "TRUE"), ("0.1+0.2-0.3", "0"), ("(43.1-43.2)+1=0.9", "FALSE"), ("ROUND((43.1-43.2)+1,10)=0.9", "TRUE"), ("12345678901234567890", "12345678901234600000")
+        ("INT(4.35*100)", "435"), ("INT(1-0.9*10+8)", "0"), ("MOD(5.4,0.1)<0.1", "TRUE"), ("ROUND(2.675,2)", "2.68"), ("ROUND(1.005,2)", "1.01"), ("ROUND(-2.5,0)", "-3"), ("TRUNC(8.9)", "8"), ("ROUND(1E+300,2)=1E+300", "TRUE")
+        ("9.99E+307*10", "#NUM!"), ("1E-320", "0"), ("2^1024", "#NUM!"), ("-2^2", "4"), ("2^3^2", "64"), ("0^0", "#NUM!"), ("50%%", "0.005")
+        ("TEXT(0.1+0.2,\"0.00000000000000000\")", "\"0.30000000000000000\""), ("(0.1+0.2)&\"\"", "\"0.3\""), ("1/3&\"\"", "\"0.333333333333333\""), ("1E+21&\"\"", "\"1E+21\""), ("123456789012&\"\"", "\"123456789012\"")
+    ])?
+}
+
+test "the day that never was, and the first year" {
+    check_all([
+        ("DATE(1900,2,29)", "60"), ("DAY(60)", "29"), ("MONTH(60)", "2"), ("DATE(1900,3,1)", "61"), ("DAY(0)", "0"), ("MONTH(0)", "1"), ("YEAR(0)", "1900"), ("WEEKDAY(1)", "1"), ("WEEKDAY(60)", "4"), ("WEEKDAY(61)", "5"), ("TEXT(60,\"yyyy-mm-dd\")", "\"1900-02-29\"")
+        ("TEXT(0,\"d.m.yyyy\")", "\"0.1.1900\""), ("DATE(0,1,1)", "1"), ("DATE(1899,12,31)", "693962"), ("DATE(9999,12,31)", "2958465"), ("DATE(10000,1,1)", "#NUM!"), ("DAY(-1)", "#NUM!"), ("EOMONTH(1,1)", "60"), ("EDATE(31,1)", "60"), ("DATEVALUE(\"2/29/1900\")", "60")
+        ("DATE(2024,14,1)", "45689"), ("DATE(2024,1,-1)", "45290"), ("DAYS(61,59)", "2"), ("DAY(EOMONTH(DATE(2100,2,1),0))", "28"), ("DATEVALUE(\"2/29/2100\")", "#VALUE!")
+        // Without a year it is that of today, here 2025. A fraction needs its whole number.
+        ("DATEVALUE(\"22-AUG\")", "45891"), ("DATEVALUE(\"3/4\")", "45720"), ("DATEVALUE(\"August 2024\")", "45505"), ("VALUE(\"1 1/2\")", "1.5"), ("\"-1 1/4\"*2", "-2.5"), ("VALUE(\"3/4\")", "45720")
+    ])?
+    let book = sheet_with(["A1: =DATE(1904,1,1)", "A2: =YEAR(0)", "A3: =DATE(2024,1,1)", "A4: =TEXT(0,\"yyyy-mm-dd\")", "A5: =WEEKDAY(0)", "A6: =DATE(1903,12,31)", "A7: =DATEVALUE(\"1/2/1904\")"])
+    book.date1904 = true
+    let _ = all_of(mut book)
+    let shown: Vec<str> = []
+    for row in 0u32..7 { shown.push(shown_at(book, row, 0)) }
+    assert std.text.join(shown, " ") == "0 1904 43830 \"1904-01-01\" 6 #NUM! 1"
+}

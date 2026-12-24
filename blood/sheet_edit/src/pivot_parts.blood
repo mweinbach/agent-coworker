@@ -155,7 +155,7 @@ fn Editor.drop_from_slicers(mut e: Editor, sheet: u64, name: str) fails { Error 
         }
         if gone.is_empty() { continue }
         e.old.slicers = true
-        if left == 0 { e.remove_slicer_cache(part)? } else { for entry in gone { e.file.package.trees[at].detach(entry) } }
+        if left == 0 { let _ = e.remove_slicer_cache(part)? } else { for entry in gone { e.file.package.trees[at].detach(entry) } }
     }
 }
 
@@ -174,7 +174,7 @@ fn Editor.settle_slicers(mut e: Editor, lost: [str]) fails { Error } {
             e.file.package.trees[at].set_attr(root, "sourceName", stored)
             e.old.slicers = true
         } else if !is_one_of(part, lost) {
-            e.remove_slicer_cache(part)?
+            let _ = e.remove_slicer_cache(part)?
         }
     }
 }
@@ -217,7 +217,9 @@ fn Editor.remove_listed(mut e: Editor, sheet: Option<u64>, part: str) fails { Er
 /// Which boxes of slicers and timelines to take off the sheets.
 enum GoneViews { Named(str), OfCache(str) }
 
-fn Editor.remove_views(mut e: Editor, which: GoneViews) fails { Error } {
+/// Gives the names of the boxes.
+fn Editor.remove_views(mut e: Editor, which: GoneViews) -> Vec<str> fails { Error } {
+    let removed: Vec<str> = []
     for sheet in 0..e.file.sheets.len() {
         let names: std.BTreeSet<str> = std.BTreeSet.new()
         for link in e.relations(e.file.sheets[sheet].part)? {
@@ -234,12 +236,14 @@ fn Editor.remove_views(mut e: Editor, which: GoneViews) fails { Error } {
                 if !is_gone { continue }
                 e.file.package.trees[at].detach(item)
                 let _ = names.insert(std.text.lower(name))
+                removed.push(name)
                 count += 1
             }
             if count > 0 && e.file.package.trees[at].first_element(root).is_none() { e.remove_listed(.Some(sheet), link.path)? }
         }
         if names.len() > 0 { e.remove_boxes(sheet, names)? }
     }
+    removed
 }
 
 /// Takes the boxes with these names, in small letters, out of the drawings of a sheet.
@@ -256,14 +260,17 @@ fn Editor.remove_boxes(mut e: Editor, sheet: u64, names: std.BTreeSet<str>) fail
     }
 }
 
-fn Editor.remove_slicer_cache(mut e: Editor, part: str) fails { Error } {
+/// Gives the names of the slicers or timelines that went with it.
+fn Editor.remove_slicer_cache(mut e: Editor, part: str) -> Vec<str> fails { Error } {
+    let removed: Vec<str> = []
     let at = e.tree(part)?
     let root = e.file.package.trees[at].root()
     if e.file.package.trees[at].attr(root, "name") is .Some(name) {
-        e.remove_views(.OfCache(name.clone()))?
+        removed = e.remove_views(.OfCache(name.clone()))?
         let _ = e.set_name(name, .None, .None)
     }
     e.remove_listed(.None, part)?
+    removed
 }
 
 /// Takes away the slicers that are on a sheet, and those that filter one of its tables.
@@ -305,10 +312,10 @@ fn Editor.delete_slicer(mut e: Editor, sheet: u64, name: str) fails { Error } {
         for drawing in own.drawings { if drawing.kind is .Slicer(slicer) { if slicer.view().cache_part == cache { shared += 1 } } }
     }
     if shared > 1 {
-        e.remove_views(.Named(name.clone()))?
+        let _ = e.remove_views(.Named(name.clone()))?
         return
     }
     let links = e.slicer_links()?
-    e.remove_slicer_cache(cache)?
+    let _ = e.remove_slicer_cache(cache)?
     for link in links { if link.part == cache { e.release(link.field, link.pivots)? } }
 }

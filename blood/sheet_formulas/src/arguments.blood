@@ -50,7 +50,7 @@ fn Calc.visit_values<E>(mut c: Calc, book: sheet_model.Workbook, operand: Operan
                 c.visit<Stop>(book, place) { _row, cell => see(rows.value(cell), false)? }?
             }
         }
-        .Lambda(_) => fail .Error(.Value)
+        .Lambda(_) | .Functions(_) => fail .Error(.Value)
     }
 }
 
@@ -77,7 +77,7 @@ fn Calc.visit_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], 
                     }?
                 }
             }
-            .Lambda(_) => fail .Error(.Value)
+            .Lambda(_) | .Functions(_) => fail .Error(.Value)
         }
     }
 }

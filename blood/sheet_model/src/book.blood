@@ -14,6 +14,8 @@ pub struct DefinedName {
 pub struct Workbook {
     pub kind: FileKind = .Xlsx
     pub date1904: bool = false
+    /// How formulas in a circle are calculated, unless they are an error of the person who wrote them.
+    pub iteration: Option<Iteration> = .None
     pub sheets: Vec<Sheet> = []
     /// The sheet shown when the file opens.
     pub active: u32 = 0
@@ -32,6 +34,10 @@ pub struct Workbook {
     /// What was not read, in plain words.
     pub notes: Vec<str> = []
 }
+
+/// Goes around a circle of formulas at most `count` times, or until no value changes by more than `change`.
+@derive(Copy, Eq, Show)
+pub struct Iteration { pub count: u32 = 100, pub change: f64 = 0.001 }
 
 pub fn Workbook.new(kind: FileKind) -> Workbook { Workbook { kind: kind, styles: [Style {}], theme: Theme.usual() } }
 
@@ -90,7 +96,8 @@ pub fn Workbook.input(b: Workbook, sheet: Sheet, cell: Cell, mut formats: Format
         .Text => {
             let text = sheet.rows.text(cell).to_owned()
             let at = formats.place(b.style(cell.style).number_format)
-            if parse_typed(text, formats.formats[at], b.date1904) is .Text(typed) {
+            // Whatever can be read as something else on any day needs a mark. This one is in a leap year.
+            if parse_typed_on(text, formats.formats[at], b.date1904, 45_351.0) is .Text(typed) {
                 if typed == text { return text }
             }
             "'$text"

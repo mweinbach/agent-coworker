@@ -209,6 +209,7 @@ fn Editor.rewrite_pivots(mut e: Editor, sheet: str, change: |mut office_files.Xm
             e.old.pivots = true
         }
     }
+    e.rewrite_sources(sheet) { mut x, node => change(mut x, node) }?
 }
 
 /// Reads the formulas again that can leave out the name of a table, after the tables of a sheet changed.

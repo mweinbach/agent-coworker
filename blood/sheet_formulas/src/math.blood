@@ -118,15 +118,10 @@ fn Calc.math_scalar(mut c: Calc, fun: Fun, v: [sheet_model.Value]) -> sheet_mode
         }
         .Roman => {
             let n = whole_at(v, 0, 0.0)?
-            if n < 0 || n > 3999 { fail .Error(.Value) }
-            let text = ""
-            for i in 0..ROMAN.len() {
-                while n >= ROMAN[i].value {
-                    text.push(ROMAN[i].letters)
-                    n -= ROMAN[i].value
-                }
-            }
-            .Text(text)
+            // TRUE is the form of the schoolbook and FALSE the shortest.
+            let form = if v.len() < 2 { 0 } else if v[1] is .Bool(is_plain) { if is_plain { 0 } else { 4 } } else { whole_at(v, 1, 0.0)? }
+            if n < 0 || n > 3999 || form < 0 || form > 4 { fail .Error(.Value) }
+            .Text(roman(n, form))
         }
         .Arabic => arabic(to_text(v[0])?)?
         .Csc | .Cot => {
@@ -179,6 +174,35 @@ fn of_one(fun: Fun, x: f64) -> f64 {
 }
 
 fn sign_of(x: f64) -> f64 { std.f64.copysign(1.0, x) }
+
+const ROMAN_VALUES: [i64; 7] = [1000, 500, 100, 50, 10, 5, 1]
+const ROMAN_LETTERS: str = "MDCLXVI"
+
+/// Roman numerals. Each step of `form` allows to take away from a letter that is one further off, as in ID for 499.
+fn roman(given: i64, form: i64) -> str {
+    let n = given
+    let out = ""
+    for i in 0u64..4 {
+        let at = i * 2
+        let digit = n / ROMAN_VALUES[at]
+        if digit % 5 == 4 {
+            let high = if digit == 4 { at - 1 } else { at - 2 }
+            let steps: i64 = 0
+            while steps < form && at < 6 && ROMAN_VALUES[high] - ROMAN_VALUES[at + 1] <= n {
+                at += 1
+                steps += 1
+            }
+            out.push(ROMAN_LETTERS[at..at + 1])
+            out.push(ROMAN_LETTERS[high..high + 1])
+            n += ROMAN_VALUES[at] - ROMAN_VALUES[high]
+        } else {
+            if digit > 4 { out.push(ROMAN_LETTERS[at - 1..at]) }
+            for _ in 0..digit % 5 { out.push(ROMAN_LETTERS[at..at + 1]) }
+            n %= ROMAN_VALUES[at]
+        }
+    }
+    out
+}
 
 struct RomanDigit { value: i64, letters: str }
 
@@ -319,6 +343,30 @@ fn Calc.math_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun,
     match fun {
         .Sum => numeric(c.sum(book, args)?)
         .Sumproduct => numeric(c.sum_product(book, args)?)
+        .Percentof => {
+            let part = c.sum(book, args[0..1])?
+            let all = c.sum(book, args[1..2])?
+            if all == 0.0 { fail .Error(.Div0) }
+            numeric(part / all)
+        }
+        .Multinomial => {
+            let total: f64 = 0.0
+            let product: f64 = 1.0
+            let is_wrong = false
+            c.visit_numbers(book, args) { given =>
+                let n = std.f64.trunc(given)
+                if n < 0.0 || n > 1e6 { is_wrong = true } else {
+                    // Each number adds the ways to choose its places among those so far.
+                    for i in 1..=n.to_u64() {
+                        total += 1.0
+                        product = product * total / i.to_f64()
+                    }
+                }
+            }?
+            if is_wrong { fail .Error(.Num) }
+            c.spend((total / STEPS.to_f64()).to_u64())?
+            numeric(std.f64.round(product))
+        }
         .Sumsq => {
             let total = 0.0
             c.visit_numbers(book, args) { n => total += n * n }?

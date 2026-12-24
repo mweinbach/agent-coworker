@@ -262,6 +262,30 @@ test "changes one after another are the same as each on its own" {
     }
 }
 
+test "a long session keeps only the texts that some state still has" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        for name in ["a.csv", "a.xlsx"] {
+            let bytes = change("a.csv", std.bytes.of_str("start,1\n"), name, "")?.bytes
+            let f = open_file(bytes, name, NOON, going(), mut fonts)?
+            let long = "0123456789".repeat(3000)
+            let before: Option<FileVersion> = .None
+            for i in 0..120u64 {
+                if i == 118 { before = .Some(f.version()) }
+                let op = "{\"op\":\"set\",\"range\":\"A1:B1\",\"values\":[[\"$i $long\",\"=LEN(A1)+$i\"]]}"
+                let _ = f.edit(ops_of(op)?, NOON, going(), mut fonts)?
+            }
+            assert f.book().sheets[0].rows.texts.bytes() < 1_500_000
+            let version = before ?? f.version()
+            assert f.restore(version, mut fonts)
+            let rows: view sheet_model.Rows = f.book().sheets[0].rows
+            let cell = rows.cell(0, 0) ?? sheet_model.Cell.at(0)
+            assert rows.text(cell) == "117 $long"
+            assert shown_cells(read(f.save()?, name, NOON, going())?).contains("117 $long")
+        }
+    }
+}
+
 test "a refused change leaves the file as it was" {
     provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
         let fonts = bundled()

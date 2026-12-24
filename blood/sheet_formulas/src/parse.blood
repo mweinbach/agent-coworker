@@ -89,7 +89,7 @@ pub fn is_reference(formula: str) -> bool {
     found.len() == 1 && found[0]
 }
 
-fn gives_reference(n: Node) -> bool { FUNCTIONS[n.op.to_u64()].fun is .Offset | .Indirect | .Index }
+fn gives_reference(n: Node) -> bool { FUNCTIONS[n.op.to_u64()].fun is .Offset | .Indirect | .Index | .Trimrange | .TrimAll | .TrimLeading | .TrimTrailing }
 
 /// Takes away what stands for `count` values, and says whether all of them were references.
 fn take_all(mut found: Vec<bool>, count: u64) -> bool {

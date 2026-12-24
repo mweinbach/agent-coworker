@@ -21,6 +21,7 @@ fn check_workbook_edits() needs { std.tasks.Tasks } fails { sheet_edit.Error } {
     let _ = e.restore(start) && e.is_at(start) && e.restore(end)
     e.forget_before(end)
     let _ = e.history_bytes()
+    e.tidy()
     let _ = e.save()?
     let progress = office_files.Progress.new()
     let _ = e.save_together(progress)?
@@ -29,6 +30,7 @@ fn check_workbook_edits() needs { std.tasks.Tasks } fails { sheet_edit.Error } {
     check_drawing_edits(mut e, ops, moment)?
     let text = sheet_edit.TextFile.open("a,b\n", "a.csv", office_files.Progress.new())?
     let _ = text.edit(ops, moment)?
+    text.tidy()
     let _ = text.save().len() + text.history_bytes()
     let _ = sheet_edit.restyled(sheet_model.Style {}, .Null, sheet_edit.CellEdges {})?
     let _ = sheet_edit.gets_macros("a.xlsx", "a.xlsm")

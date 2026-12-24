@@ -118,6 +118,34 @@ test "newer functions get their prefix in files" {
     }
 }
 
+test "functions by name and parameters that can be left out are stored as Excel does" {
+    let cases: [(str, str)] = [
+        ("BYROW(A1:B3,SUM)", "_xlfn.BYROW(A1:B3,_xleta.SUM)")
+        ("BYROW(A1:B3, Sum )", "_xlfn.BYROW(A1:B3, _xleta.SUM )")
+        ("MAP(A1:A3,B1:B3,MAX)", "_xlfn.MAP(A1:A3,B1:B3,_xleta.MAX)")
+        ("MAP(Rate,MAX)", "_xlfn.MAP(Rate,_xleta.MAX)")
+        ("GROUPBY(A1:A9,B1:B9,HSTACK(SUM,COUNT),3)", "_xlfn.GROUPBY(A1:A9,B1:B9,_xlfn.HSTACK(_xleta.SUM,_xleta.COUNT),3)")
+        ("PIVOTBY(A1:A9,B1:B9,C1:C9,SUM)", "_xlfn.PIVOTBY(A1:A9,B1:B9,C1:C9,_xleta.SUM)")
+        ("LET(max,LAMBDA(r,1),BYROW(A1:B3,max))", "_xlfn.LET(_xlpm.max,_xlfn.LAMBDA(_xlpm.r,1),_xlfn.BYROW(A1:B3,_xlpm.max))")
+        ("HSTACK(Rate,SUM)+LET(a,Rate,a)", "_xlfn.HSTACK(Rate,SUM)+_xlfn.LET(_xlpm.a,Rate,_xlpm.a)")
+        ("LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(1)", "_xlfn.LAMBDA(_xlpm.x,_xlop.y,IF(_xlfn.ISOMITTED(_xlpm.y),_xlpm.x,_xlpm.x+_xlpm.y))(1)")
+        ("LET(f,LAMBDA(x,x+1),f(f(1)))", "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlpm.f(_xlpm.f(1)))")
+        ("SUM(_TRO_ALL(A1:B9))", "SUM(_xlfn._TRO_ALL(A1:B9))")
+    ]
+    for (typed, stored) in cases {
+        assert to_file(typed, .Some("T")) == stored
+        let shown = from_file(stored)
+        assert shown == typed || typed.contains(" Sum ") && to_file(shown, .None) == stored
+    }
+    // Others keep the way they are written, and their results.
+    for (stored, wanted) in [("_xlfn.LET(_xlpm.f,_xleta.SUM,_xlpm.f(1,2))", "3"), ("_xlfn.LAMBDA(_xlpm.x,_xlop.y,_xlfn.ISOMITTED(_xlpm.y)+_xlfn.SINGLE((Z1)))(1)", "1")] {
+        let book = sheet_with(["A1: =${from_file(stored)}"])
+        let _ = all_of(mut book)
+        assert shown_at(book, 0, 0) == wanted
+    }
+    assert to_file(from_file("_xlfn.LET(_xlpm.f,_xleta.SUM,_xlpm.f(1,2))"), .None) == "_xlfn.LET(_xlpm.f,_xleta.SUM,_xlpm.f(1,2))"
+}
+
 test "signs and rows of tables are stored as Excel does" {
     let cases: [(str, str)] = [
         ("SUM(G1#)", "SUM(_xlfn.ANCHORARRAY(G1))")
@@ -128,7 +156,7 @@ test "signs and rows of tables are stored as Excel does" {
         ("-@A1#+1", "-_xlfn.SINGLE(_xlfn.ANCHORARRAY(A1))+1")
         ("IF(@Names=\"a\",@INDEX(A:A,B1):C3,1)", "IF(_xlfn.SINGLE(Names)=\"a\",_xlfn.SINGLE(INDEX(A:A,B1):C3),1)")
         ("@(A1:A3+1)*2", "_xlfn.SINGLE(A1:A3+1)*2")
-        ("LET(f,LAMBDA(x,x+1),f(A1)#)", "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlfn.ANCHORARRAY(f(A1)))")
+        ("LET(f,LAMBDA(x,x+1),f(A1)#)", "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlfn.ANCHORARRAY(_xlpm.f(A1)))")
         (
             "T[@Qty]*T[@[Unit Price]]+SUM(T[@[A]:[B '#]])+ROWS(T[@])+SUM(T[Qty])",
             "T[[#This Row],[Qty]]*T[[#This Row],[Unit Price]]+SUM(T[[#This Row],[A]:[B '#]])+ROWS(T[#This Row])+SUM(T[Qty])"

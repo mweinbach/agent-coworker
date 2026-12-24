@@ -97,9 +97,10 @@ pub fn Calculator.call(
     c.start()
     let e = Env { key, arrays: true }
     let first = c.calc.code.nodes.len()
+    let known = c.calc.code.programs.len()
     let result = try c.call_with(book, e, function, args)
-    // Its parts were only for this call.
-    c.calc.code.nodes.truncate(first)
+    // Its parts were only for this call. Those of formulas that it read come after them and stay.
+    if c.calc.code.programs.len() == known { c.calc.code.nodes.truncate(first) }
     c.answered(book, result)
 }
 
@@ -298,11 +299,13 @@ fn Calc.need_of_call(mut c: Calc, book: sheet_model.Workbook, key: Key, at: u64,
     let need = Need {}
     if kind == .Arrays && fun != .Sumproduct {
         need = Need { one: .Yes, many: .Yes }
-    } else if fun is .Frequency | .Map | .Scan | .Byrow | .Bycol | .Makearray | .Textsplit | .Munit {
+    } else if fun is .Frequency | .ModeMult | .Linest | .Logest | .Trend | .Growth | .Map | .Scan | .Byrow | .Bycol | .Makearray | .Textsplit | .Munit | .Groupby | .Pivotby {
         need = Need { one: .Yes, many: .Yes }
     } else if c.gives_one_each(book, key, fun, args) {
         need = Need { one: .Yes, many: .Yes }
-    } else if fun is .Xlookup | .Index | .Offset | .Indirect | .Choose | .Let | .Reduce {
+    } else if fun is .Trimrange | .TrimAll | .TrimLeading | .TrimTrailing {
+        need = Need { one: .IfLarge }
+    } else if fun is .Regexextract && args.len() > 2 || fun is .Xlookup | .Index | .Offset | .Indirect | .Choose | .Let | .Reduce {
         need.one = .IfLarge
     }
     for i in 0..args.len() {
@@ -332,6 +335,8 @@ fn takes_one(fun: Fun, index: u64) -> bool {
         .Match | .Xmatch | .Lookup | .Xlookup | .Rank | .RankEq | .RankAvg | .Forecast | .ForecastLinear => index == 0
         .Vlookup | .Hlookup => index == 0 || index == 2
         .Index | .Large | .Small | .Percentile | .PercentileInc | .PercentileExc | .Quartile | .QuartileInc | .QuartileExc | .Countif | .Sumif | .Averageif => index == 1
+        .Linest | .Logest => index >= 2
+        .Trend | .Growth => index == 3
         .Countifs => index % 2 == 1
         .Sumifs | .Averageifs | .Maxifs | .Minifs => index > 0 && index % 2 == 0
         _ => false

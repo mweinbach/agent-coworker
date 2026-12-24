@@ -369,15 +369,19 @@ pub fn lay_out(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data
     let label_cols: u32 = if !places.is_empty() { places[places.len() - 1].col + 1 } else if has_field(pivot.columns) { 1 } else { 0 }
     let only_values = pivot.columns.len() == 1 && has_values(pivot.columns) && pivot.hides_values_row
     let has_column_fields = !pivot.columns.is_empty() && !only_values
-    let first_data_row: u32 = if has_column_fields { 1 + pivot.columns.len().to_u32() } else { 1 }
+    // The layout for dragging fields shows where the columns are, also when there are none.
+    let says_total = pivot.is_classic && pivot.columns.is_empty() && !pivot.rows.is_empty() && !pivot.data.is_empty()
+    let first_data_row: u32 = if has_column_fields { 1 + pivot.columns.len().to_u32() } else if says_total { 2 } else { 1 }
 
     if pivot.show_headers { painter.headings(pivot, cache, places, first_data_row, has_column_fields, label_cols, columns.len()) }
     if pivot.data.len() == 1 {
         let name = pivot.data[0].name.clone()
-        if !has_column_fields { painter.text(0, label_cols, name, .ValueName) } else if pivot.rows.is_empty() {
+        if !has_column_fields && !says_total { painter.text(0, label_cols, name, .ValueName) } else if pivot.rows.is_empty() {
             painter.text(first_data_row, 0, name, .ValueName)
         } else { painter.text(0, 0, name, .ValueName) }
     }
+
+    if says_total { painter.text(1, label_cols, "Total", .ValueName) }
 
     for at in 0..rows.len() {
         painter.line(pivot, cache, rows, at, pivot.rows) { level =>
@@ -433,7 +437,7 @@ pub fn lay_out(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data
     layout.rows = first_data_row + rows.len().to_u32()
     layout.cols = std.num.max(label_cols + columns.len().to_u32(), 1)
     layout.cells = std.mem.take(mut painter.cells)
-    pivot.first_header_row = if only_values { 0 } else { 1 }
+    pivot.first_header_row = if only_values { 0 } else if says_total { 2 } else { 1 }
     pivot.first_data_row = first_data_row
     pivot.first_data_col = label_cols
     pivot.row_lines = only_lines(move rows)

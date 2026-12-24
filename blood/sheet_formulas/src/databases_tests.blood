@@ -1,0 +1,48 @@
+/// The orchard of Excel's documentation, and conditions that are formulas.
+namespace sheet_formulas
+
+fn orchard() -> sheet_model.Workbook {
+    sheet_with([
+        "A1: Tree", "B1: Height", "C1: Age", "D1: Yield", "E1: Profit", "F1: Height"
+        "A2: =\"=Apple\"", "B2: >10", "F2: <16", "A3: =\"=Pear\""
+        "A5: Tree", "B5: Height", "C5: Age", "D5: Yield", "E5: Profit"
+        "A6: Apple", "B6: 18", "C6: 20", "D6: 14", "E6: 105"
+        "A7: Pear", "B7: 12", "C7: 12", "D7: 10", "E7: 96"
+        "A8: Cherry", "B8: 13", "C8: 14", "D8: 9", "E8: 105"
+        "A9: Apple", "B9: 14", "C9: 15", "D9: 10", "E9: 75"
+        "A10: Pear", "B10: 9", "C10: 8", "D10: 8", "E10: 77"
+        "A11: Apple", "B11: 8", "C11: 9", "D11: 6", "E11: 45"
+        "A12: Pineapple", "C12: 1", "D12: none", "E12: 1"
+        "H1: Tree", "H2: app", "I1: Older", "I2: =C6>$$J$$2", "J2: 10", "K1: Profit", "K2: >1000"
+    ])
+}
+
+test "databases of the documentation" {
+    for case in [
+        ("DCOUNT(A5:E11,\"Age\",A1:F2)", "1"), ("DCOUNTA(A5:E11,\"Profit\",A1:F2)", "1"), ("DMAX(A5:E11,\"Profit\",A1:F3)", "96"), ("DMIN(A5:E11,\"Profit\",A1:B2)", "75")
+        ("DSUM(A5:E11,\"Profit\",A1:A2)", "225"), ("DSUM(A5:E11,\"Profit\",A1:F3)", "248"), ("DPRODUCT(A5:E11,\"Yield\",A1:B2)", "140"), ("DAVERAGE(A5:E11,\"Yield\",A1:B2)", "12"), ("DAVERAGE(A5:E11,3,A5:E11)", "13")
+        ("DSTDEV(A5:E11,\"Yield\",A1:A3)", "2.966479395"), ("DSTDEVP(A5:E11,\"Yield\",A1:A3)", "2.653299832"), ("DVAR(A5:E11,\"Yield\",A1:A3)", "8.8"), ("DVARP(A5:E11,\"Yield\",A1:A3)", "7.04")
+        ("DGET(A5:E11,\"Yield\",A1:A3)", "#NUM!"), ("DGET(A5:E11,\"Yield\",A1:F2)", "10"), ("DGET(A5:E11,\"Tree\",K1:K2)", "#VALUE!"), ("DSUM(A5:E11,\"Nothing\",A1:A2)", "#VALUE!")
+        // Without a field, records are counted. Text without a sign finds what it starts.
+        ("DCOUNT(A5:E12,,H1:H2)", "3"), ("DCOUNTA(A5:E12,,H3:H4)", "7"), ("DCOUNT(A5:E12,\"Yield\",H3:H4)", "6"), ("DCOUNTA(A5:E12,\"Yield\",H3:H4)", "7")
+        // A condition under a name of its own is a formula for the first record.
+        ("DSUM(A5:E12,\"Profit\",I1:I2)", "381"), ("DSUM(A5:E12,\"Profit\",H1:I2)", "180"), ("dsum(A5:E12,5,A1:A2)", "225"), ("DSUM({1,2},1,A1:A2)", "kept")
+    ] {
+        let book = orchard()
+        book.sheets[0].rows.set_formula(20, 10, case.0)
+        let outcome = all_of(mut book)
+        let shown = if outcome.kept.is_empty() { shown_at(book, 20, 10) } else { "kept" }
+        assert shown == case.1
+    }
+}
+
+test "databases follow what their conditions use" {
+    let book = orchard()
+    let formulas = Formulas.new()
+    book.sheets[0].rows.set_formula(20, 10, "DSUM(A5:E12,\"Profit\",I1:I2)")
+    let _ = recalculate_all(mut book, SOME_TIME, mut formulas)
+    assert shown_at(book, 20, 10) == "381"
+    book.sheets[0].rows.set_value(1, 9, .Number(14.0))
+    let _ = recalculate(mut book, [cell_place(0, "J2")], SOME_TIME, mut formulas)
+    assert shown_at(book, 20, 10) == "180"
+}

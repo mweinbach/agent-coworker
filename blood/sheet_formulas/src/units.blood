@@ -1,0 +1,277 @@
+/// The units of CONVERT.
+namespace sheet_formulas
+
+@derive(Copy, Eq)
+enum Measure { Area, Energy, Force, Information, Length, Magnetism, Mass, Power, Pressure, Speed, Temperature, Time, Volume }
+
+/// `size` is what one of it is in the base unit of its measure.
+struct Unit {
+    name: str
+    measure: Measure
+    size: f64
+    /// Whether kilo and the others can stand in front of it.
+    prefixed: bool = false
+}
+
+const UNITS: [Unit; 151] = [
+    Unit { name: "g", measure: .Mass, size: 1.0, prefixed: true }
+    Unit { name: "sg", measure: .Mass, size: 14593.902937206363 }
+    Unit { name: "lbm", measure: .Mass, size: 453.59237 }
+    Unit { name: "u", measure: .Mass, size: 1.66053906660e-24, prefixed: true }
+    Unit { name: "ozm", measure: .Mass, size: 28.349523125 }
+    Unit { name: "grain", measure: .Mass, size: 0.06479891 }
+    Unit { name: "cwt", measure: .Mass, size: 45359.237 }
+    Unit { name: "shweight", measure: .Mass, size: 45359.237 }
+    Unit { name: "uk_cwt", measure: .Mass, size: 50802.34544 }
+    Unit { name: "lcwt", measure: .Mass, size: 50802.34544 }
+    Unit { name: "hweight", measure: .Mass, size: 50802.34544 }
+    Unit { name: "stone", measure: .Mass, size: 6350.29318 }
+    Unit { name: "ton", measure: .Mass, size: 907184.74 }
+    Unit { name: "uk_ton", measure: .Mass, size: 1016046.9088 }
+    Unit { name: "LTON", measure: .Mass, size: 1016046.9088 }
+    Unit { name: "brton", measure: .Mass, size: 1016046.9088 }
+    Unit { name: "m", measure: .Length, size: 1.0, prefixed: true }
+    Unit { name: "mi", measure: .Length, size: 1609.344 }
+    Unit { name: "Nmi", measure: .Length, size: 1852.0 }
+    Unit { name: "in", measure: .Length, size: 0.0254 }
+    Unit { name: "ft", measure: .Length, size: 0.3048 }
+    Unit { name: "yd", measure: .Length, size: 0.9144 }
+    Unit { name: "ang", measure: .Length, size: 1e-10, prefixed: true }
+    Unit { name: "ell", measure: .Length, size: 1.143 }
+    Unit { name: "ly", measure: .Length, size: 9460730472580800.0, prefixed: true }
+    Unit { name: "parsec", measure: .Length, size: 30856775814913672.8, prefixed: true }
+    Unit { name: "pc", measure: .Length, size: 30856775814913672.8, prefixed: true }
+    Unit { name: "Picapt", measure: .Length, size: 0.0254 / 72.0 }
+    Unit { name: "Pica", measure: .Length, size: 0.0254 / 72.0 }
+    Unit { name: "pica", measure: .Length, size: 0.0254 / 6.0 }
+    Unit { name: "survey_mi", measure: .Length, size: 5280.0 * 1200.0 / 3937.0 }
+    Unit { name: "yr", measure: .Time, size: 31557600.0 }
+    Unit { name: "day", measure: .Time, size: 86400.0 }
+    Unit { name: "d", measure: .Time, size: 86400.0 }
+    Unit { name: "hr", measure: .Time, size: 3600.0 }
+    Unit { name: "mn", measure: .Time, size: 60.0 }
+    Unit { name: "min", measure: .Time, size: 60.0 }
+    Unit { name: "sec", measure: .Time, size: 1.0, prefixed: true }
+    Unit { name: "s", measure: .Time, size: 1.0, prefixed: true }
+    Unit { name: "Pa", measure: .Pressure, size: 1.0, prefixed: true }
+    Unit { name: "p", measure: .Pressure, size: 1.0, prefixed: true }
+    Unit { name: "atm", measure: .Pressure, size: 101325.0, prefixed: true }
+    Unit { name: "at", measure: .Pressure, size: 101325.0, prefixed: true }
+    Unit { name: "mmHg", measure: .Pressure, size: 133.322, prefixed: true }
+    Unit { name: "psi", measure: .Pressure, size: 6894.757293168361 }
+    Unit { name: "Torr", measure: .Pressure, size: 101325.0 / 760.0 }
+    Unit { name: "N", measure: .Force, size: 1.0, prefixed: true }
+    Unit { name: "dyn", measure: .Force, size: 1e-5, prefixed: true }
+    Unit { name: "dy", measure: .Force, size: 1e-5, prefixed: true }
+    Unit { name: "lbf", measure: .Force, size: 4.4482216152605 }
+    Unit { name: "pond", measure: .Force, size: 0.00980665, prefixed: true }
+    Unit { name: "J", measure: .Energy, size: 1.0, prefixed: true }
+    Unit { name: "e", measure: .Energy, size: 1e-7, prefixed: true }
+    Unit { name: "c", measure: .Energy, size: 4.184, prefixed: true }
+    Unit { name: "cal", measure: .Energy, size: 4.1868, prefixed: true }
+    Unit { name: "eV", measure: .Energy, size: 1.602176634e-19, prefixed: true }
+    Unit { name: "ev", measure: .Energy, size: 1.602176634e-19, prefixed: true }
+    Unit { name: "HPh", measure: .Energy, size: 2684519.537696173 }
+    Unit { name: "hh", measure: .Energy, size: 2684519.537696173 }
+    Unit { name: "Wh", measure: .Energy, size: 3600.0, prefixed: true }
+    Unit { name: "wh", measure: .Energy, size: 3600.0, prefixed: true }
+    Unit { name: "flb", measure: .Energy, size: 1.3558179483314004 }
+    Unit { name: "BTU", measure: .Energy, size: 1055.05585262 }
+    Unit { name: "btu", measure: .Energy, size: 1055.05585262 }
+    Unit { name: "HP", measure: .Power, size: 745.6998715822702 }
+    Unit { name: "h", measure: .Power, size: 745.6998715822702 }
+    Unit { name: "PS", measure: .Power, size: 735.49875 }
+    Unit { name: "W", measure: .Power, size: 1.0, prefixed: true }
+    Unit { name: "w", measure: .Power, size: 1.0, prefixed: true }
+    Unit { name: "T", measure: .Magnetism, size: 1.0, prefixed: true }
+    Unit { name: "ga", measure: .Magnetism, size: 0.0001, prefixed: true }
+    Unit { name: "C", measure: .Temperature, size: 1.0 }
+    Unit { name: "cel", measure: .Temperature, size: 1.0 }
+    Unit { name: "F", measure: .Temperature, size: 1.0 }
+    Unit { name: "fah", measure: .Temperature, size: 1.0 }
+    Unit { name: "K", measure: .Temperature, size: 1.0, prefixed: true }
+    Unit { name: "kel", measure: .Temperature, size: 1.0, prefixed: true }
+    Unit { name: "Rank", measure: .Temperature, size: 1.0 }
+    Unit { name: "Reau", measure: .Temperature, size: 1.0 }
+    Unit { name: "tsp", measure: .Volume, size: 4.92892159375e-6 }
+    Unit { name: "tspm", measure: .Volume, size: 5e-6 }
+    Unit { name: "tbs", measure: .Volume, size: 1.478676478125e-5 }
+    Unit { name: "oz", measure: .Volume, size: 2.95735295625e-5 }
+    Unit { name: "cup", measure: .Volume, size: 2.365882365e-4 }
+    Unit { name: "pt", measure: .Volume, size: 4.73176473e-4 }
+    Unit { name: "us_pt", measure: .Volume, size: 4.73176473e-4 }
+    Unit { name: "uk_pt", measure: .Volume, size: 5.6826125e-4 }
+    Unit { name: "qt", measure: .Volume, size: 9.46352946e-4 }
+    Unit { name: "uk_qt", measure: .Volume, size: 1.1365225e-3 }
+    Unit { name: "gal", measure: .Volume, size: 3.785411784e-3 }
+    Unit { name: "uk_gal", measure: .Volume, size: 4.54609e-3 }
+    Unit { name: "l", measure: .Volume, size: 0.001, prefixed: true }
+    Unit { name: "L", measure: .Volume, size: 0.001, prefixed: true }
+    Unit { name: "lt", measure: .Volume, size: 0.001, prefixed: true }
+    Unit { name: "barrel", measure: .Volume, size: 0.158987294928 }
+    Unit { name: "bushel", measure: .Volume, size: 0.03523907016688 }
+    Unit { name: "GRT", measure: .Volume, size: 2.8316846592 }
+    Unit { name: "regton", measure: .Volume, size: 2.8316846592 }
+    Unit { name: "MTON", measure: .Volume, size: 1.13267386368 }
+    Unit { name: "ang3", measure: .Volume, size: 1e-30, prefixed: true }
+    Unit { name: "ang^3", measure: .Volume, size: 1e-30, prefixed: true }
+    Unit { name: "ft3", measure: .Volume, size: 0.028316846592 }
+    Unit { name: "ft^3", measure: .Volume, size: 0.028316846592 }
+    Unit { name: "in3", measure: .Volume, size: 1.6387064e-5 }
+    Unit { name: "in^3", measure: .Volume, size: 1.6387064e-5 }
+    Unit { name: "ly3", measure: .Volume, size: 8.46786664623715e47 }
+    Unit { name: "ly^3", measure: .Volume, size: 8.46786664623715e47 }
+    Unit { name: "m3", measure: .Volume, size: 1.0, prefixed: true }
+    Unit { name: "m^3", measure: .Volume, size: 1.0, prefixed: true }
+    Unit { name: "mi3", measure: .Volume, size: 4168181825.440579584 }
+    Unit { name: "mi^3", measure: .Volume, size: 4168181825.440579584 }
+    Unit { name: "yd3", measure: .Volume, size: 0.764554857984 }
+    Unit { name: "yd^3", measure: .Volume, size: 0.764554857984 }
+    Unit { name: "Nmi3", measure: .Volume, size: 6352182208.0 }
+    Unit { name: "Nmi^3", measure: .Volume, size: 6352182208.0 }
+    Unit { name: "Picapt3", measure: .Volume, size: 1.6387064e-5 / 373248.0 }
+    Unit { name: "Picapt^3", measure: .Volume, size: 1.6387064e-5 / 373248.0 }
+    Unit { name: "Pica3", measure: .Volume, size: 1.6387064e-5 / 373248.0 }
+    Unit { name: "Pica^3", measure: .Volume, size: 1.6387064e-5 / 373248.0 }
+    Unit { name: "uk_acre", measure: .Area, size: 4046.8564224 }
+    Unit { name: "us_acre", measure: .Area, size: 4046.872609874252 }
+    Unit { name: "ang2", measure: .Area, size: 1e-20, prefixed: true }
+    Unit { name: "ang^2", measure: .Area, size: 1e-20, prefixed: true }
+    Unit { name: "ar", measure: .Area, size: 100.0, prefixed: true }
+    Unit { name: "ft2", measure: .Area, size: 0.09290304 }
+    Unit { name: "ft^2", measure: .Area, size: 0.09290304 }
+    Unit { name: "ha", measure: .Area, size: 10000.0 }
+    Unit { name: "in2", measure: .Area, size: 0.00064516 }
+    Unit { name: "in^2", measure: .Area, size: 0.00064516 }
+    Unit { name: "ly2", measure: .Area, size: 8.95054210748189e31 }
+    Unit { name: "ly^2", measure: .Area, size: 8.95054210748189e31 }
+    Unit { name: "m2", measure: .Area, size: 1.0, prefixed: true }
+    Unit { name: "m^2", measure: .Area, size: 1.0, prefixed: true }
+    Unit { name: "Morgen", measure: .Area, size: 2500.0 }
+    Unit { name: "mi2", measure: .Area, size: 2589988.110336 }
+    Unit { name: "mi^2", measure: .Area, size: 2589988.110336 }
+    Unit { name: "Nmi2", measure: .Area, size: 3429904.0 }
+    Unit { name: "Nmi^2", measure: .Area, size: 3429904.0 }
+    Unit { name: "Picapt2", measure: .Area, size: 0.00064516 / 5184.0 }
+    Unit { name: "Pica2", measure: .Area, size: 0.00064516 / 5184.0 }
+    Unit { name: "Pica^2", measure: .Area, size: 0.00064516 / 5184.0 }
+    Unit { name: "Picapt^2", measure: .Area, size: 0.00064516 / 5184.0 }
+    Unit { name: "yd2", measure: .Area, size: 0.83612736 }
+    Unit { name: "yd^2", measure: .Area, size: 0.83612736 }
+    Unit { name: "bit", measure: .Information, size: 1.0, prefixed: true }
+    Unit { name: "byte", measure: .Information, size: 8.0, prefixed: true }
+    Unit { name: "admkn", measure: .Speed, size: 0.514773333333333333 }
+    Unit { name: "kn", measure: .Speed, size: 1852.0 / 3600.0 }
+    Unit { name: "m/h", measure: .Speed, size: 1.0 / 3600.0, prefixed: true }
+    Unit { name: "m/hr", measure: .Speed, size: 1.0 / 3600.0, prefixed: true }
+    Unit { name: "mph", measure: .Speed, size: 0.44704 }
+]
+
+/// The units that are written with a slash and stand for a second.
+const PER_SECOND: [str; 2] = ["m/s", "m/sec"]
+
+struct Prefix { name: str, power: i64 }
+
+/// Longer ones first, because "da" starts like "d".
+const PREFIXES: [Prefix; 21] = [
+    Prefix { name: "da", power: 1 }
+    Prefix { name: "Y", power: 24 }
+    Prefix { name: "Z", power: 21 }
+    Prefix { name: "E", power: 18 }
+    Prefix { name: "P", power: 15 }
+    Prefix { name: "T", power: 12 }
+    Prefix { name: "G", power: 9 }
+    Prefix { name: "M", power: 6 }
+    Prefix { name: "k", power: 3 }
+    Prefix { name: "h", power: 2 }
+    Prefix { name: "e", power: 1 }
+    Prefix { name: "d", power: -1 }
+    Prefix { name: "c", power: -2 }
+    Prefix { name: "m", power: -3 }
+    Prefix { name: "u", power: -6 }
+    Prefix { name: "n", power: -9 }
+    Prefix { name: "p", power: -12 }
+    Prefix { name: "f", power: -15 }
+    Prefix { name: "a", power: -18 }
+    Prefix { name: "z", power: -21 }
+    Prefix { name: "y", power: -24 }
+]
+
+/// For bits and bytes, in powers of 1024.
+const BINARY: [str; 8] = ["ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi", "Yi"]
+
+/// A unit as it was written: its size with what stood in front of it.
+struct KnownUnit { name: str, measure: Measure, size: f64 }
+
+fn unit_named(name: str) -> Option<u64> {
+    for i in 0..UNITS.len() { if UNITS[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn find_unit(written: str) -> Option<KnownUnit> {
+    if unit_named(written) is .Some(at) { return .Some(KnownUnit { name: UNITS[at].name.clone(), measure: UNITS[at].measure, size: UNITS[at].size }) }
+    for name in PER_SECOND {
+        if written == name { return .Some(KnownUnit { name: name.clone(), measure: .Speed, size: 1.0 }) }
+        if !written.ends_with(name) { continue }
+        for p in PREFIXES {
+            if written.len() == p.name.len() + name.len() && written.starts_with(p.name) {
+                return .Some(KnownUnit { name: name.clone(), measure: .Speed, size: ten_to(p.power) })
+            }
+        }
+    }
+    for i in 0..BINARY.len() {
+        if !written.starts_with(BINARY[i]) { continue }
+        let at = unit_named(written[BINARY[i].len()..written.len()]) ?? continue
+        if UNITS[at].measure != .Information { continue }
+        return .Some(KnownUnit { name: UNITS[at].name.clone(), measure: .Information, size: UNITS[at].size * sheet_model.powi(1024.0, i.to_i64() + 1) })
+    }
+    for p in PREFIXES {
+        if !written.starts_with(p.name) { continue }
+        let at = unit_named(written[p.name.len()..written.len()]) ?? continue
+        if !UNITS[at].prefixed { continue }
+        // A square kilometre is a thousand times a thousand square metres.
+        let dimensions: i64 = if UNITS[at].name.ends_with("2") { 2 } else if UNITS[at].name.ends_with("3") { 3 } else { 1 }
+        return .Some(KnownUnit { name: UNITS[at].name.clone(), measure: UNITS[at].measure, size: UNITS[at].size * ten_to(p.power * dimensions) })
+    }
+    .None
+}
+
+/// A power of ten that is as exact as it can be.
+fn ten_to(power: i64) -> f64 { if power >= 0 { sheet_model.powi(10.0, power) } else { 1.0 / sheet_model.powi(10.0, -power) } }
+
+fn convert(value: f64, from: str, to: str) -> f64 fails { Stop } {
+    let a = find_unit(from) ?? fail .Error(.Na)
+    let b = find_unit(to) ?? fail .Error(.Na)
+    if a.measure != b.measure { fail .Error(.Na) }
+    if a.measure == .Temperature { return from_kelvin(to_kelvin(value * a.size, a.name), b.name) / b.size }
+    if a.size == b.size { return value }
+    value * a.size / b.size
+}
+
+fn to_kelvin(value: f64, name: str) -> f64 {
+    match name {
+        "C" | "cel" => value + 273.15
+        "F" | "fah" => (value + 459.67) / 1.8
+        "Rank" => value / 1.8
+        "Reau" => value * 1.25 + 273.15
+        _ => value
+    }
+}
+
+fn from_kelvin(value: f64, name: str) -> f64 {
+    match name {
+        // The sums with 273.15 leave noise after the last digits.
+        "C" | "cel" => tidy_near(value - 273.15, value)
+        "F" | "fah" => tidy_near(value * 1.8 - 459.67, value)
+        "Rank" => value * 1.8
+        "Reau" => tidy_near((value - 273.15) * 0.8, value)
+        _ => value
+    }
+}
+
+/// Rounds a difference to the digits that the numbers it comes from have.
+fn tidy_near(value: f64, from: f64) -> f64 {
+    let scale = sheet_model.powi(10.0, 12 - std.num.clamp(std.f64.floor(std.f64.log10(std.f64.max(from.abs(), 1.0))).to_i64(), 0, 12))
+    let near = std.f64.round(value * scale) / scale
+    if (near - value).abs() < from.abs() * 1e-15 { near } else { value }
+}

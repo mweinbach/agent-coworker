@@ -14,7 +14,7 @@ const ICON_SETS: [str; 17] = [
 /// The value of a rule as a formula in the form of files.
 fn Editor.rule_value(mut e: Editor, value: std.json.Value) -> str fails { Error } {
     let place = e.formats.place("General")
-    match read_content(value, .ByModel, e.formats.at(place), e.book.date1904)? {
+    match read_content(value, .ByModel, e.formats.at(place), e.day())? {
         .Formula(formula) => rule_formula(formula)?
         .Value(own) => value_text(own)?
         .Formatted(own) => value_text(own.value)?

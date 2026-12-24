@@ -58,7 +58,11 @@
 /// - A count of nothing is an empty cell. Calculated fields count fields without records as zero.
 /// - "Percent of" is an error where a cell has no data and its base has, and empty where the base has none.
 /// - TRUE, FALSE and errors are text in labels, and the labels of dates show their times.
-/// - The layout for dragging fields always has a row for the names of the values.
+/// - The layout for dragging fields always has a row for the names of the values. Without fields in the columns that row says
+///   "Total".
+/// - The first item is 100% of "(previous)" and the last one 100% of "(next)". Differences to them stay empty.
+/// - [[why_not_in_steps]] tells of a text or an error in a column whose dates or numbers are grouped. Rust counts it under the
+///   values before the first step. An empty cell is "(blank)" there, as in Excel, and so are values before a start that was set.
 /// - Filters by label take `*` for any text and `?` for one character, also in the file. `~` before them means the sign itself.
 /// - A field with dates and numbers says only the ends of its dates, and steps never end where they start.
 namespace sheet_pivots

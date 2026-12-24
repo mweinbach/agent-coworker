@@ -1,7 +1,7 @@
 /// The texts of a sheet, each stored once and named by a number.
 namespace sheet_model
 
-/// Texts are only added, so a number stays valid as long as the sheet lives, also for earlier states of its cells.
+/// Texts are only added, so a number stays valid until someone tidies up with [[Tidying]], also for earlier states of the cells.
 /// Number 0 is the empty text.
 @derive(Default)
 pub struct Texts {
@@ -10,6 +10,8 @@ pub struct Texts {
     entries: Vec<TextEntry> = []
     /// Numbers of texts at the place of their hash, or 0. Its length is a power of two.
     slots: Vec<u32> = []
+    /// How often the numbers were given out again, see [[Tidying]].
+    turn: u32 = 0
 }
 
 @derive(Copy)

@@ -80,3 +80,31 @@ test "cells that may be edited follow rows and keep their password" {
     let _ = e.does(r#"{"op":"delete_rows","sheet":"Plan","at":3,"count":2}"#)?
     assert e.book.sheets[0].edit_ranges.is_empty() && !e.part("xl/worksheets/sheet1.xml")?.contains("protectedRange")
 }
+
+test "a range that is given again keeps its password" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"allow_edits","name":"Input","range":"Budget!B2:B3","password":"Zebra"},{"op":"allow_edits","name":"Other","range":"Budget!C3"}"#)?
+    let part = "xl/worksheets/sheet1.xml"
+    let hash = attr_in(e.part(part)?, "hashValue")
+    assert hash != ""
+    let said = e.run_text(r#"{"op":"allow_edits","name":"input","range":"Budget!B2:B9"}"#)?.steps
+    assert said == ["Budget!B2:B9 can be changed while the sheet is protected. It keeps its password."]
+    assert attr_in(e.part(part)?, "hashValue") == hash
+    let ranges = e.book.sheets[0].edit_ranges.clone()
+    assert ranges.len() == 2 && ranges[0].has_password && ranges[0].name == "input" && "${ranges[0].areas[0]}" == "B2:B9" && !ranges[1].has_password
+    e.check()?
+    let _ = e.does(r#"{"op":"allow_edits","name":"Input","range":"Budget!B2:B9","password":"Lion"}"#)?
+    assert attr_in(e.part(part)?, "hashValue") != hash && e.book.sheets[0].edit_ranges[1].has_password
+    // An empty one takes it away.
+    let _ = e.does(r#"{"op":"allow_edits","name":"Input","range":"Budget!B2:B9","password":""}"#)?
+    assert !e.part(part)?.contains("hashValue") && e.book.sheets[0].edit_ranges.len() == 2
+    e.check()?
+}
+
+/// The first value of an attribute in a text.
+fn attr_in(text: str, name: str) -> str {
+    let from = text.find("$name=\"") catch { std.NotFound => return "" }
+    let start = from + name.len() + 2
+    let to = text.find_from("\"", start) catch { std.NotFound => return "" }
+    "${text[start..to]}"
+}

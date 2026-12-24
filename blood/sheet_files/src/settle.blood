@@ -1,0 +1,147 @@
+/// Numbers in damaged files that point at nothing: texts, styles, fonts and the like past the end of their lists.
+///
+/// Such a cell is empty, or has the usual look. When a change adds an entry to the list, the number would suddenly mean it. So
+/// numbers inside of the styles are put right when the file is opened. Those in sheets, tables and pivot tables stay as they
+/// are, and new entries keep off their places.
+namespace sheet_files
+
+/// Numbers of one list that are remembered one by one.
+const MAX_STRAYS: u64 = 100_000
+
+/// How many new entries can come before anybody looks at the places again.
+const ROOM: u64 = 16
+
+/// The most formats of a list that Excel takes.
+const MOST_FORMATS: u64 = 65_000
+
+/// The lists of the styles in the order of the file.
+const LIST_ORDER: [str; 11] = [
+    "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst",
+]
+
+/// Numbers past the end of a list.
+struct StrayList {
+    places: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    last: u64 = 0
+}
+
+fn StrayList.is_empty(s: StrayList) -> bool { s.places.is_empty() }
+
+fn StrayList.add(mut s: StrayList, index: u64) {
+    if index > std.u32.MAX.to_u64() { return }
+    s.last = std.num.max(s.last, index)
+    if s.places.len() < MAX_STRAYS { s.places.insert(index, true) }
+}
+
+/// Whether something points here. With too many to remember, everything up to the last one counts.
+fn StrayList.has(s: StrayList, index: u64) -> bool { s.places.contains(index) || s.places.len() >= MAX_STRAYS && index <= s.last }
+
+fn StrayList.join(mut s: StrayList, other: StrayList) {
+    if other.is_empty() { return }
+    for place in other.places.keys_cloned() { s.add(place) }
+    s.last = std.num.max(s.last, other.last)
+}
+
+/// What the parts of a file name and its lists don't have.
+struct Strays {
+    texts: StrayList = StrayList {}
+    /// Styles of cells, rows and columns.
+    styles: StrayList = StrayList {}
+    /// Looks of conditional formats, filters and tables.
+    looks: StrayList = StrayList {}
+}
+
+fn list_length(x: office_files.Xml, list: str, item: str) -> u64 {
+    match x.child(x.root(), list) { .Some(parent) => x.all(parent, item).len(), .None => 0 }
+}
+
+/// Makes the formats of a file use the first font, fill, border or number format where they name one that isn't there.
+fn settle_formats(mut x: office_files.Xml) {
+    let codes: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    if x.child(x.root(), "numFmts") is .Some(parent) {
+        for e in x.all(parent, "numFmt") { if x.whole(e, "numFmtId") is .Some(id) { codes.insert(id, true) } }
+    }
+    let lists: [(str, u64); 3] = [
+        ("fontId", list_length(x, "fonts", "font")), ("fillId", list_length(x, "fills", "fill")), ("borderId", list_length(x, "borders", "border"))
+    ]
+    let usual: u64 = 0
+    for list in ["cellStyleXfs", "cellXfs"] {
+        let .Some(parent) = x.child(x.root(), list) else { continue }
+        for xf in x.all(parent, "xf") {
+            for own in lists {
+                // Nothing to point at becomes a list with the usual entry before anything is added to it.
+                if x.whole(xf, own.0) is .Some(at) && at > 0 && at >= own.1 { x.set_attr(xf, own.0, "0") }
+            }
+            if x.whole(xf, "numFmtId") is .Some(id) && id >= 164 && !codes.contains(id) {
+                if usual == 0 && codes.contains(0) { usual = add_general(mut x, codes) }
+                x.set_attr(xf, "numFmtId", "$usual")
+            }
+        }
+    }
+}
+
+/// A number format that shows numbers as they are, for a file that gives the usual number for it to another one.
+fn add_general(mut x: office_files.Xml, codes: std.BTreeMap<u64, bool>) -> u64 {
+    let id: u64 = 164
+    while codes.contains(id) { id += 1 }
+    let .Some(parent) = x.child(x.root(), "numFmts") else { return 0 }
+    let own = x.element_like(parent, "numFmt")
+    x.set_attr(own, "numFmtId", "$id")
+    x.set_attr(own, "formatCode", "General")
+    x.append(parent, own)
+    x.set_attr(parent, "count", "${x.all(parent, "numFmt").len()}")
+    id
+}
+
+/// Adds the usual entries to lists of the styles that are empty, because cells without a style have the first ones.
+fn fill_lists(mut x: office_files.Xml, blank: office_files.Xml) fails { office_files.Error } {
+    for (list, item) in [("fonts", "font"), ("fills", "fill"), ("borders", "border"), ("cellXfs", "xf")] {
+        if x.child(x.root(), list) is .Some(own) && x.child(own, item).is_some() { continue }
+        let .Some(usual) = blank.child(blank.root(), list) else { continue }
+        let parent = x.ensure(x.root(), list, LIST_ORDER)
+        let count: u64 = 0
+        let prefix = x.full_name(parent)[..x.full_name(parent).len() - list.len()].clone()
+        for e in blank.all(usual, item) {
+            let own = with_prefix(blank.outer(e), prefix)
+            x.append(parent, x.fragment(own)?)
+            count += 1
+        }
+        x.set_attr(parent, "count", "$count")
+    }
+}
+
+/// Puts a prefix before the names of all elements of a text without prefixes.
+fn with_prefix(text: str, prefix: str) -> str {
+    if prefix.is_empty() { return text.clone() }
+    text.replace("</", "\u{1}").replace("<", "<$prefix").replace("\u{1}", "</$prefix")
+}
+
+/// Fills up a list until its next places are ones that nothing points at.
+fn keep_off(mut x: office_files.Xml, list: str, item: str, strays: StrayList) fails { Error, office_files.Error } {
+    if strays.is_empty() { return }
+    let parent = x.ensure(x.root(), list, LIST_ORDER)
+    let items = x.all(parent, item)
+    let count = items.len()
+    let first = if item == "xf" && !items.is_empty() { x.outer(items[0]) } else { "" }
+    let end = count
+    for at in count..count + ROOM { if strays.has(at) { end = at + 1 } }
+    while end > count {
+        if count >= MOST_FORMATS { fail error("The workbook has too many different styles.") }
+        let own = if first.is_empty() { x.element_like(parent, item) } else { x.fragment(first)? }
+        x.append(parent, own)
+        count += 1
+        if strays.has(count + ROOM - 1) { end = count + ROOM }
+    }
+    if count > items.len() { x.set_attr(parent, "count", "$count") }
+}
+
+/// Notes the looks that elements name and the styles don't have. Tables have several attributes for them.
+fn note_looks(x: office_files.Xml, count: u64, mut strays: StrayList) {
+    for e in x.descendants(x.root()) {
+        if !x.is_element(e) { continue }
+        for a in x.attrs(e) {
+            if !(a.name.ends_with("dxfId") || a.name.ends_with("DxfId")) { continue }
+            if x.whole(e, a.name) is .Some(at) && at >= count { strays.add(at) }
+        }
+    }
+}

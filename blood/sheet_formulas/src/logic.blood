@@ -101,7 +101,13 @@ fn Calc.choose_ifs(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook,
         let check = c.arg(next)
         let result = c.arg(check.to)
         let made = c.evaluate(mut s, book, e, check.from, check.to)?
-        if is_array(made, e.arrays) { fail c.unsupported("IFS on whole areas") }
+        if is_array(made, e.arrays) {
+            // Each position has its own answer, so all that is left is calculated.
+            let start = s.len()
+            s.push(made)
+            c.run_args(mut s, book, e, check.to, left - 1)?
+            return c.pick_many(mut s, book, e, .Ifs, start)?
+        }
         if to_bool(c.single(book, e, made)?)? { return c.evaluate(mut s, book, e, result.from, result.to)? }
         next = result.to
         left -= 2
@@ -111,16 +117,29 @@ fn Calc.choose_ifs(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook,
 
 fn Calc.switch(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
     let first = c.arg(at + 1)
-    let value = c.single_of(mut s, book, e, first)?
+    let given = c.evaluate(mut s, book, e, first.from, first.to)?
+    if is_array(given, e.arrays) {
+        let start = s.len()
+        s.push(given)
+        c.run_args(mut s, book, e, first.to, n.a - 1)?
+        return c.pick_many(mut s, book, e, .Switch, start)?
+    }
+    let value = c.single(book, e, given)?
     if value is .Error(error) { fail .Error(error) }
     let next = first.to
     let left = n.a - 1
     while left > 1 {
         let wanted = c.arg(next)
         let result = c.arg(wanted.to)
-        let candidate = c.single_of(mut s, book, e, wanted)?
-        let is_alike = same_kind(value, candidate) || value.is_empty() || candidate.is_empty()
-        if is_alike && compare(value, candidate) is .Equal { return c.evaluate(mut s, book, e, result.from, result.to)? }
+        let made = c.evaluate(mut s, book, e, wanted.from, wanted.to)?
+        if is_array(made, e.arrays) {
+            let start = s.len()
+            s.push(.Value(value))
+            s.push(made)
+            c.run_args(mut s, book, e, wanted.to, left - 1)?
+            return c.pick_many(mut s, book, e, .Switch, start)?
+        }
+        if is_case(value, c.single(book, e, made)?) { return c.evaluate(mut s, book, e, result.from, result.to)? }
         next = result.to
         left -= 2
     }
@@ -132,12 +151,58 @@ fn Calc.switch(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: 
 fn Calc.choose(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
     let first = c.arg(at + 1)
     let made = c.evaluate(mut s, book, e, first.from, first.to)?
-    if is_array(made, e.arrays) { fail c.unsupported("CHOOSE with several positions") }
+    if is_array(made, e.arrays) {
+        let start = s.len()
+        s.push(made)
+        c.run_args(mut s, book, e, first.to, n.a - 1)?
+        return c.pick_many(mut s, book, e, .Choose, start)?
+    }
     let index = std.f64.trunc(to_number(c.single(book, e, made)?)?)
     if !(index >= 1.0 && index < n.a.to_f64()) { fail .Error(.Value) }
     let own = first
     for _ in 0..index.to_u64() { own = c.arg(own.to) }
     c.evaluate(mut s, book, e, own.from, own.to)?
+}
+
+/// Calculates some arguments one after the other. `next` is where the first one starts.
+fn Calc.run_args(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, next: u64, count: u32) fails { Stop } {
+    let at = next
+    for _ in 0..count {
+        let arg = c.arg(at)
+        c.run(mut s, book, e, arg.from, arg.to)?
+        at = arg.to
+    }
+}
+
+/// Picks one of the operands from `start` on at each position, for IFS, SWITCH and CHOOSE.
+fn Calc.pick_many(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fun: Fun, start: u64) -> Operand fails { Stop } {
+    let own = e
+    own.arrays = true
+    let lent = c.lend(mut s, start)
+    let result = try c.each(book, own, s[start..s.len()]) { mut _c, v => try { pick_among(fun, v)? } }
+    c.give_back(mut s, lent)
+    s.truncate(start)
+    result?
+}
+
+fn pick_among(fun: Fun, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
+    if fun == .Choose {
+        let index = std.f64.trunc(to_number(v[0])?)
+        if !(index >= 1.0 && index < v.len().to_f64()) { fail .Error(.Value) }
+        return v[index.to_u64()].clone()
+    }
+    let at: u64 = if fun == .Switch { 1 } else { 0 }
+    if fun == .Switch { if v[0] is .Error(error) { fail .Error(error) } }
+    while at + 1 < v.len() {
+        if if fun == .Switch { is_case(v[0], v[at]) } else { to_bool(v[at])? } { return v[at + 1].clone() }
+        at += 2
+    }
+    if fun == .Switch && at < v.len() { v[at].clone() } else { fail .Error(.Na) }
+}
+
+/// Whether a value is the one that SWITCH looks for.
+fn is_case(value: sheet_model.Value, candidate: sheet_model.Value) -> bool {
+    (same_kind(value, candidate) || value.is_empty() || candidate.is_empty()) && compare(value, candidate) is .Equal
 }
 
 /// The number of the name that an argument is, in small letters.
@@ -168,13 +233,29 @@ fn Calc.bind_all(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e
 
 fn Calc.make_lambda(mut c: Calc, e: Env, n: Node, at: u64) -> Operand fails { Stop } {
     let params: Vec<u32> = []
+    let optional: Vec<bool> = []
     let next = c.arg(at + 1)
     for _ in 1..n.a {
-        params.push(c.variable_name(next)?)
+        let own = c.code.nodes[next.from]
+        // Brackets are around a name that can be left out, which reads as a column of the table around the formula.
+        let is_optional = own.part == .Table && next.to == next.from + 1 && c.code.text(own.a).is_empty()
+        // The way files write it.
+        let is_from_file = own.part == .Name && next.to == next.from + 1 && c.code.text(own.a).starts_with(LEFT_OUT)
+        if is_optional {
+            let written = c.code.text(own.b)
+            if written.len() < 3 { fail .Error(.Name) }
+            let name = sheet_model.trim(written[1..written.len() - 1]).to_owned()
+            params.push(c.code.add_small(name))
+        } else if is_from_file {
+            let written = c.code.text(own.a)
+            let name = copied(written[LEFT_OUT.len()..written.len()])
+            params.push(c.code.add_small(name))
+        } else { params.push(c.variable_name(next)?) }
+        optional.push(is_optional || is_from_file)
         next = c.arg(next.to)
     }
     if c.lambdas.len() > MAX_HELD_CELLS { fail .TooMuchWork }
-    c.lambdas.push(Lambda { params, start: next.from, end: next.to, variables: e.variables })
+    c.lambdas.push(Lambda { params, optional, start: next.from, end: next.to, variables: e.variables })
     .Lambda((c.lambdas.len() - 1).to_u32())
 }
 
@@ -183,7 +264,7 @@ fn Calc.make_lambda(mut c: Calc, e: Env, n: Node, at: u64) -> Operand fails { St
 fn Calc.call_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
     if fun == .Indirect { return c.indirect(mut s, book, e, args)? }
     let count = args.len() - 1
-    let .Lambda(lambda) = args[count] else { fail .Error(.Value) }
+    let .Lambda(lambda) = args[count] else { fail .Error(if args[count] is .Value(.Error(error)) { error } else { .Value }) }
     match fun {
         .Map => {
             let arrays: Vec<Array> = []
@@ -265,6 +346,15 @@ fn result_of(move result: Result<Operand, Stop>) -> Operand fails { Stop } {
     }
 }
 
+/// Whether a result has more than one value.
+fn is_list(made: Operand) -> bool {
+    match made {
+        .Array(array) => array.data.len() > 1
+        .Area(place) => !place.area.is_cell()
+        _ => false
+    }
+}
+
 /// Builds an array from calls that each give one value.
 fn Calc.fill(
     mut c: Calc
@@ -281,7 +371,8 @@ fn Calc.fill(
     for row in 0..rows {
         for col in 0..cols {
             let made = result_of(call(mut c, mut s, row, col))?
-            data.push(c.value_of(book, e, made)?)
+            // There is room for one value. An array in an array is an error in Excel.
+            data.push(if is_list(made) { .Error(.Calc) } else { c.value_of(book, e, made)? })
         }
     }
     of_array(Array { rows, cols, data })
@@ -340,6 +431,8 @@ fn Calc.logic_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun
             if seen == 0 { fail .Error(.Value) }
             .Value(.Bool(if fun == .And { true_ones == seen } else if fun == .Or { true_ones > 0 } else { true_ones % 2 == 1 }))
         }
+        // Only a parameter that was left out has no value at all.
+        .Isomitted => .Value(.Bool(args[0] is .Missing))
         .Isref => .Value(.Bool(args[0] is .Area(_) | .Union(_)))
         _ => {
             if is_many(args[0], true) { return .Value(.Number(64.0)) }

@@ -52,6 +52,10 @@ fn Editor.run_list(mut e: Editor, ops: std.json.Value) -> ListResult {
     }
 }
 
+/// Cases and their calls after which nothing is as in Rust any more, because Blood does as Excel: a slicer goes away with its
+/// field, and the first item is all of itself as a part of the one before it.
+const OWN_PIVOT_CALLS: [(u64, u64); 2] = [(20, 0), (58, 1)]
+
 /// The cases with a remainder that give something else than in Rust.
 fn different_pivot_cases(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     let cases = office_fixtures.json("$PIVOT_RESULTS/cases.json")?
@@ -77,7 +81,11 @@ fn different_pivot_cases(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails 
             let d = office_fixtures.difference(done.failure, wanted_error)
             if d.is_empty() && done.failure.is_empty() {
                 d = office_fixtures.difference(std.text.join(done.report.lines(), "\n"), std.text.join(report_lines(result), "\n"))
-                if d.is_empty() { d = compare_parts(timeless(e.save()?, known)?, result, mut parts) }
+                if d.is_empty() { d = compare_parts(timeless(e.save_as_rust()?, known)?, result, mut parts) }
+            }
+            if OWN_PIVOT_CALLS.to_vec().contains((i, c)) {
+                if d.is_empty() { out.push("case $i, call $c is as in Rust") }
+                break
             }
             if !d.is_empty() && e.is_otherwise(ops)? { break }
             if !d.is_empty() {
@@ -117,7 +125,7 @@ fn different_pivot_lists(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails 
             let text = done.failure.clone()
             if text.is_empty() {
                 text = std.text.join(done.report.lines(), "\n")
-                timeless(e.save()?, known)?.for_each() { name, lines => text.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
+                timeless(e.save_as_rust()?, known)?.for_each() { name, lines => text.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
             }
             if hash.as_str() == .Some(hash_of(std.bytes.of_str(text))) { continue }
             if e.is_otherwise(ops)? { break }

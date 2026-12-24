@@ -222,8 +222,8 @@ const TYPED_BITS: [str; 27] = [
     "é",
 ]
 
-/// What Rust takes for text: durations, and dates with spaces and a time.
-const TEXTS_IN_RUST: [str; 4] = ["25:00", "123:00", "Mar 15, 2023 6:00", "15 March 2023 18:30:15"]
+/// What Rust takes for text: durations, dates with spaces and a time, and the day that never was.
+const TEXTS_IN_RUST: [str; 5] = ["1900-02-29", "25:00", "123:00", "Mar 15, 2023 6:00", "15 March 2023 18:30:15"]
 
 fn is_text_in_rust(raw: str) -> bool {
     for own in TEXTS_IN_RUST { if own == raw { return true } }

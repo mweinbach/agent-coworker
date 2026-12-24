@@ -1,0 +1,99 @@
+/// Frees texts and extras of a sheet that no cell has any more.
+namespace sheet_model
+
+/// Left-over texts that are not worth the time of looking through all cells.
+const LEAST_LEFT_OVER: u64 = 1 << 20
+/// What an extra takes, about.
+const EXTRA_BYTES: u64 = 120
+
+/// Gives the texts and extras of a sheet new numbers, without those that nothing uses. First come the rows, then every earlier
+/// state of them, as these use the same numbers:
+///
+/// ```text
+/// let t = Tidying.start(mut rows) ?? return
+/// for before in mut earlier { t.tidy(mut before) }
+/// t.finish(mut rows)
+/// ```
+///
+/// Nothing may use a number of a text or an extra from before after that. The [[Block.id]]s stay the same, as the content does.
+pub struct Tidying {
+    old: Texts
+    old_extras: Vec<CellExtra>
+    texts: Texts
+    extras: Vec<CellExtra> = []
+    /// The new number of each text and extra, or 0.
+    text_ids: Vec<u32>
+    extra_ids: Vec<u32>
+}
+
+/// For each number of a text, whether a cell has it. Those that no cell has belong to an earlier state, or to none.
+pub fn Rows.used_texts(r: Rows) -> Vec<bool> {
+    let used: Vec<bool> = Vec.filled(r.texts.len(), false)
+    for block in r.blocks {
+        for row in block.rows {
+            for cell in row.cells {
+                used[cell.text_id().to_u64()] = true
+                used[cell.formula_id.to_u64()] = true
+            }
+        }
+    }
+    used
+}
+
+fn Rows.pool_bytes(r: Rows) -> u64 { r.texts.bytes() + r.extras.len() * EXTRA_BYTES }
+
+/// Whether there is much to free.
+pub fn Rows.is_worth_tidying(r: Rows) -> bool { r.tidy_bytes != 0 && r.pool_bytes() >= r.tidy_bytes * 2 + LEAST_LEFT_OVER }
+
+/// Starts when there is much to free. The work is in proportion to what was added since the last time.
+pub fn Tidying.start(mut r: Rows) -> Option<Tidying> {
+    if r.tidy_bytes == 0 { r.tidy_bytes = r.pool_bytes() + 1 }
+    if !r.is_worth_tidying() { return .None }
+    let old = std.mem.take(mut r.texts)
+    let old_extras = std.mem.take(mut r.extras)
+    let t = Tidying {
+        text_ids: Vec.filled(old.len(), 0), extra_ids: Vec.filled(old_extras.len() + 1, 0), texts: Texts { turn: old.turn + 1 }, old, old_extras
+    }
+    for block in mut r.blocks { t.tidy_block(mut block) }
+    .Some(t)
+}
+
+/// Gives the cells of an earlier state the new numbers.
+pub fn Tidying.tidy(mut t: Tidying, mut before: RowsBefore) {
+    for block in mut before.old { t.tidy_block(mut block) }
+    for change in mut before.changed { for own in mut change.rows { t.tidy_row(mut own.row) } }
+}
+
+/// Puts what is left in place.
+pub fn Tidying.finish(move t: Tidying, mut r: Rows) {
+    let Tidying { texts, extras, .. } = t
+    r.texts = texts
+    r.extras = extras
+    r.tidy_bytes = r.pool_bytes() + 1
+}
+
+fn Tidying.tidy_block(mut t: Tidying, mut block: Block) { for row in mut block.rows { t.tidy_row(mut row) } }
+
+fn Tidying.tidy_row(mut t: Tidying, mut row: Row) {
+    for cell in mut row.cells {
+        if cell.formula_id != 0 { cell.formula_id = t.text(cell.formula_id) }
+        let text = cell.text_id()
+        if text != 0 { cell.set_text(t.text(text)) }
+        if cell.extra_id != 0 { cell.extra_id = t.extra(cell.extra_id) }
+    }
+}
+
+fn Tidying.text(mut t: Tidying, id: u32) -> u32 {
+    let at = id.to_u64()
+    if t.text_ids[at] == 0 { t.text_ids[at] = t.texts.add(t.old.get(id)) }
+    t.text_ids[at]
+}
+
+fn Tidying.extra(mut t: Tidying, id: u32) -> u32 {
+    let at = id.to_u64()
+    if t.extra_ids[at] == 0 {
+        t.extras.push(std.mem.replace(mut t.old_extras[at - 1], CellExtra {}))
+        t.extra_ids[at] = t.extras.len().to_u32()
+    }
+    t.extra_ids[at]
+}

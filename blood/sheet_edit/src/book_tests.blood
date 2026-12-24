@@ -124,6 +124,54 @@ test "values and formulas are stored with their results" {
     assert e.row("Budget", "A2:B2") == "Big desk|3"
 }
 
+test "numbers of a damaged file that point at nothing stay empty" {
+    let e = new_book(["S"])?
+    let _ = e.does(r##"{"op":"set","range":"A1","values":[["a","b"]]},{"op":"format","range":"D1","bold":true,"fill":"#FF0000"}"##)?
+    // Texts 2 and 4, styles 2 and 3, a look and a font that nothing has.
+    let e = e.reopened([
+        Swap { part: "xl/worksheets/sheet1.xml", old: "</sheetData>", new: "<row r=\"5\" s=\"3\" customFormat=\"1\"><c r=\"A5\" t=\"s\"><v>2</v></c><c r=\"B5\" t=\"s\"><v>4</v></c><c r=\"C5\" s=\"2\"><v>1</v></c></row></sheetData><conditionalFormatting sqref=\"C5\"><cfRule type=\"cellIs\" dxfId=\"0\" priority=\"1\" operator=\"equal\"><formula>1</formula></cfRule></conditionalFormatting>" }
+        Swap { part: "xl/styles.xml", old: "<cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"", new: "<cellXfs count=\"2\"><xf numFmtId=\"164\" fontId=\"2\" fillId=\"3\" borderId=\"1\"" }
+    ])?
+    let look = "${e.book.style(0)}"
+    assert e.row("S", "A5:B5") == "|"
+    // Each of these adds an entry to its list.
+    let _ = e.run_text(r##"{"op":"set","range":"A2","values":[["new","newer","newest","last"]]},{"op":"format","range":"D2","italic":true,"number_format":"0.000","fill":"#00FF00","borders":{"top":"thin"}},{"op":"format","range":"D3","size":20},{"op":"conditional_format","range":"D1:D3","rule":{"type":"cell","operator":">","value":1},"format":{"bold":true}}"##)?
+    let e = e.reopened([])?
+    assert e.row("S", "A2:D2") == "new|newer|newest|last"
+    assert e.row("S", "A5:B5") == "|"
+    assert "${e.book.style(0)}" == look
+    for col in 0u32..3 {
+        let .Some(cell) = e.book.sheets[0].cell(4, col) else { continue }
+        assert "${e.book.style(cell.style)}" == look
+    }
+    assert !(e.book.sheets[0].rows.get(4) is .Some(row) && row.style is .Some(style) && "${e.book.style(style)}" != look)
+    for rule in e.book.sheets[0].conditional { if rule.areas[0].top == 4 { assert rule.change == sheet_model.StyleChange {} } }
+}
+
+test "circles go around where the workbook allows it" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","range":"A1","values":[[1000,"=A1-C1","=B1*0.1"]]}"#)?
+    assert e.row("S", "B1:C1") == "|"
+    let e = e.reopened([Swap { part: "xl/workbook.xml", old: "<calcPr", new: "<calcPr iterate=\"1\" iterateCount=\"200\" iterateDelta=\"0.0000001\"" }])?
+    let _ = e.run_text(r#"{"op":"set","range":"A1","value":1100},{"op":"set","range":"D1","value":"=B1+C1"}"#)?
+    assert e.row("S", "B1:D1") == "1000|100|1100"
+    // The setting stays in the file, and goes back with the workbook.
+    assert e.part("xl/workbook.xml")?.contains("iterateCount=\"200\"")
+    let again = e.reopened([])?
+    assert again.book.iteration is .Some(own) && own.count == 200
+}
+
+test "days without a year and fractions are typed" {
+    let e = new_book(["S"])?
+    // The day of the tests is in 2025.
+    let _ = e.does(r#"{"op":"set","range":"A1","as_typed":true,"values":[["3/4","4 Mar","1 1/2","'3/4","Mar 2024"]]}"#)?
+    assert e.row("S", "A1:E1") == "4-Mar|4-Mar|1 1/2|3/4|Mar-24"
+    assert e.book.sheets[0].rows.value_at(0, 0) == .Number(45720.0)
+    // What models write stays as it is.
+    let _ = e.does(r#"{"op":"set","range":"A2","as_typed":false,"values":[["3/4","4 Mar"]]}"#)?
+    assert e.row("S", "A2:B2") == "3/4|4 Mar"
+}
+
 test "typed values become what they look like only when asked" {
     let values = r#""values":[["1,250.50","2024-03-01","12%","'007","true"]]}"#
     let e = new_book(["S"])?

@@ -131,8 +131,43 @@ pub fn text_file(book: sheet_model.Workbook, sheet: Option<str>, output: str) ->
         notes.push("The text file holds only the sheet \"${book.sheets[index].name}\", because it has no room for others.")
     }
     notes.push("Text files hold values as they are shown, without formulas and formatting.")
-    let bytes = sheet_parts.write_csv(book, book.sheets[index], output, .Shown) catch { sheet_parts.Error { message } => fail error(message) }
-    Saved { bytes, notes }
+    Saved { bytes: sheet_text(book, index, output, .Shown)?, notes }
+}
+
+/// As many bytes as decide about the separator when a text file is read.
+const GUESS_BYTES: u64 = 4_096
+
+/// A sheet as a text file that is read again as it is. A first row such as `sep=;` would be taken for a line that names the
+/// separator, and texts with many semicolons for a file that has these between its fields. Such fields get quotes.
+fn sheet_text(book: sheet_model.Workbook, sheet: u64, output: str, numbers: sheet_parts.NumberText) -> Vec<u8> fails { Error } {
+    let bytes = sheet_parts.write_csv(book, book.sheets[sheet], output, numbers) catch { sheet_parts.Error { message } => fail error(message) }
+    let text = std.bytes.to_str(bytes) catch { std.Malformed { .. } => return bytes }
+    let separator: u32 = if extension_of(output) == "tsv" { '\t' } else { ',' }
+    let how = sheet_parts.dialect(text, output)
+    if how.start == 0 && how.delimiter == separator { return bytes }
+    let mark = ""
+    mark.push_scalar(separator)
+    let out = str.with_capacity(text.len() + GUESS_BYTES)
+    let at: u64 = 0
+    while at < text.len() && at < GUESS_BYTES {
+        let row = sheet_parts.raw_row(text, at, separator)
+        let fields = sheet_parts.row_fields(text[at..row.end], separator)
+        for i in 0..fields.len() {
+            if i > 0 { out.push(mark) }
+            if needs_quotes(fields[i], at + i == 0) { out.push("\"${fields[i].replace("\"", "\"\"")}\"") } else { out.push(fields[i]) }
+        }
+        out.push(text[row.end..row.next])
+        at = row.next
+    }
+    out.push(text[at..text.len()])
+    std.bytes.of_str(out)
+}
+
+/// Whether a field would be read in another way without quotes, or says something about the separator.
+fn needs_quotes(field: str, is_first: bool) -> bool {
+    if is_first && field.starts_with("sep=") { return true }
+    for mark in [",", ";", "|", "\t", "\"", "\n", "\r"] { if field.contains(mark) { return true } }
+    field.starts_with(" ") || field.ends_with(" ")
 }
 
 /// Another kind of text file from one, such as .tsv from .csv. All digits stay.
@@ -142,7 +177,7 @@ fn other_text_file(move bytes: Vec<u8>, source: str, output: str, progress: offi
     if sheet.truncated { fail error("The file is too large to convert.") }
     let saved = Saved { bytes: [] }
     if sheet.rows.formula_count() > 0 { saved.notes.push("Text files hold values, so only the results of the formulas were saved.") }
-    saved.bytes = sheet_parts.write_csv(own.book, sheet, output, .Exact) catch { sheet_parts.Error { message } => fail error(message) }
+    saved.bytes = sheet_text(own.book, 0, output, .Exact)?
     saved
 }
 

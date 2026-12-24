@@ -1,0 +1,32 @@
+/// Texts that no cell has any more. The file lists its texts apart from the cells, so a text that was deleted would stay in it,
+/// for everyone who takes the file apart.
+namespace sheet_edit
+
+/// Tells the file about the texts that cells of a sheet had and that none of them has now. Another sheet can still have them.
+fn Editor.note_left_texts(mut e: Editor, sheet: u64) {
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    let used = rows.used_texts()
+    for id in 1..used.len() { if !used[id] { e.file.loosen_string(rows.texts.get(id.to_u32())) } }
+}
+
+/// The same for all texts of a sheet that goes away.
+fn Editor.leave_texts(mut e: Editor, sheet: sheet_model.Sheet) {
+    for id in 1..sheet.rows.texts.len() { e.file.loosen_string(sheet.rows.texts.get(id.to_u32())) }
+}
+
+/// Finds out which texts the file has to leave out when it is saved now.
+fn Editor.find_left_texts(mut e: Editor) {
+    for sheet in 0..e.book.sheets.len() { e.note_left_texts(sheet) }
+    let loose = e.file.loose_strings()
+    if loose.is_empty() { return }
+    // Two texts with the same number for their content both stay.
+    let kept: Set<u64> = Set.new()
+    for sheet in e.book.sheets {
+        let used = sheet.rows.used_texts()
+        for id in 1..used.len() {
+            let hash = sheet.rows.texts.hash(id.to_u32())
+            if used[id] && loose.contains(hash) { let _ = kept.insert(hash) }
+        }
+    }
+    e.file.leave_out_strings(kept)
+}

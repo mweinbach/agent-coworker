@@ -379,6 +379,25 @@ test "dates are grouped between two days" {
     assert lines[1] == "2024|10" && lines[2] == ">1/1/2025|5" && lines[3] == "Grand Total|15"
 }
 
+test "text among grouped dates is told, not counted under a wrong date" {
+    let e = with_pivot(r#""rows":["Day"],"columns":[],"values":["Units"],"fields":{"Day":{"group":{"by":"years"}}}"#)?
+    let before = e.whole()?
+    assert before[1] == "2024|10"
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!C3","value":"soon"}"#)?
+    let message = e.failure(r#"{"op":"refresh_pivot"}"#)
+    assert message.contains("\"Day\" is grouped") && message.contains("\"soon\"")
+    assert e.whole()? == before
+    // An empty cell has a place of its own.
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!C3","value":null}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert e.whole()?[1] == "(blank)|2" && e.whole()?[2] == "2024|8"
+    // Without the group the text is an item like others.
+    e.pivots_with_ops(r#"{"op":"set","range":"Data!C3","value":"soon"}"#)?
+    e.changed_pivot(r#""fields":{"Day":{"group":null}}"#)?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
+    assert std.text.join(e.whole()?, "\n").contains("soon|2")
+}
+
 test "a calculated field works with the sums" {
     let e = simple()?
     e.changed_pivot(r#""columns":[],"calculated":{"Each":"=Sales/Units"},"values":["Sales","Each"]"#)?

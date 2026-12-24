@@ -320,7 +320,7 @@ fn Code.traits_of(c: Code, start: u64) -> u32 {
             .Call | .Lazy | .Bad => {
                 match FUNCTIONS[n.op.to_u64()].fun {
                     .Today | .Now | .Offset | .Indirect | .Cell | .Sheet | .Sheets => { traits |= VOLATILE }
-                    .Rand | .Randbetween => { traits |= RANDOM }
+                    .Rand | .Randbetween | .Randarray => { traits |= RANDOM }
                     .Subtotal | .Aggregate => { traits |= TOTALS }
                     _ => {}
                 }

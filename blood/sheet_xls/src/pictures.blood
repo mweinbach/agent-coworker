@@ -86,6 +86,9 @@ fn Store.forget_from(mut s: Store, place: u64) {
     let patterns: Vec<u64> = []
     s.patterns.for_each_range(.Included(place), .Unbounded) { at, _ => patterns.push(at) }
     for at in patterns { let _ = s.patterns.remove(at) }
+    let drawn: Vec<u64> = []
+    s.drawn.for_each_range(.Included(place), .Unbounded) { at, _ => drawn.push(at) }
+    for at in drawn { let _ = s.drawn.remove(at) }
 }
 
 /// Draws the pictures of older Macs again, as far as `vectors` knows them.

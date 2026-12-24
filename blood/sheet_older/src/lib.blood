@@ -4,7 +4,15 @@
 /// edited and saved is the new workbook, and the old file stays as it is. What the new workbook leaves out is said in its notes.
 ///
 /// A reader fills a [[Book]]: it adds a [[Sheet]] with its [[Cells]] and [[Settings]] for each sheet, formats to [[Looks]] and
-/// texts to [[Strings]], and then [[Book.finish]] gives the file.
+/// texts to [[Strings]], and then [[Book.finish]] gives the file. Pivot tables come in with [[Book.add_pivot_data]] and
+/// [[Book.add_pivot]], which refuse what Excel would repair.
+///
+/// Many files named `.xls` are text: XML Spreadsheet 2003, web pages with tables, or web archives. [[text_book_of]] tells whether
+/// a file is one of them, and [[convert_text_book]] converts it.
+///
+/// A file of Office 2007 or later with a password is a compound file with the package in it. [[is_locked_package]] tells so, and
+/// [[unlock_package]] gives the package, also for documents and presentations. The older ways to lock records are in
+/// [[RecordLock]].
 ///
 /// Different from Rust on purpose:
 /// - A size of a font that is no number becomes the smallest size, where Rust writes "NaN" into the file.
@@ -19,12 +27,16 @@
 /// - The cells are packed on one thread, in pieces of a megabyte.
 /// - A name for a sheet that Excel doesn't allow is changed, with a note, also in formulas. Rust does so only for `.ods` files.
 /// - A name such as `Tax2010`, which is a cell in the larger sheets of an .xlsx, gets an underscore, as in Excel. Without it,
-///   formulas that use it would take an empty cell. A name that belongs to another sheet is written with that sheet.
+///   formulas that use it would take an empty cell. So do names such as `R2C3`, `RC` and `TRUE`, which other programs allow, and a
+///   table with such a name gets the name that Excel gives. Links lead to the new names of sheets and names. A name that belongs to
+///   another sheet is written with that sheet.
 /// - Of several defined names that are the same, the first one that can be read stays. Excel repairs a workbook with more.
 /// - Formulas with MMULT and LENB are read. Rust waits for another number of arguments, and only their values stay.
 ///
 /// And of `.xlsb` files:
-/// - [[convert_xlsb]] says itself that a file has a password, and takes the progress that Rust has as a global.
+/// - A file with a password opens with [[convert_locked_xlsb]]. Without it, only what Excel opens without asking is opened. The sum
+///   that shows whether somebody changed a locked file is not compared.
+/// - [[convert_xlsb]] takes the progress that Rust has as a global.
 /// - Links to places in the workbook, such as `#Data!A1`, stay. Rust leaves them out of drawings, which then name a link that
 ///   isn't there, and makes an address of a file from those of cells.
 /// - A view of a sheet has one pane, the first one. Rust writes all that a damaged file has.
@@ -42,6 +54,16 @@
 /// - A part that isn't XML is left out when a damaged file calls it a drawing, a chart, a theme, or something else of that kind,
 ///   and one of XML that is damaged is refused.
 /// - When all sheets are hidden, one is shown, with a note. Excel opens no other workbook.
+/// - Pivot tables stay pivot tables, with their data, groups, calculations, filters, order, settings and looks, and so do the
+///   charts that show them. In Rust their cells stay, with a note. That is so here for a pivot table of a database or a cube, and
+///   for one that says something that Excel would repair. Colours of single parts of a pivot table stay with the cells only.
+/// - The scenarios of a sheet come along with their values. Rust leaves them out.
+///
+/// Rust doesn't read workbooks that are text. What is different from Excel there, on purpose:
+/// - In a web page, `007`, numbers with more than 15 digits and texts such as `1-2` stay text unless the cell says that it is a
+///   number or a date. Excel makes 7 and a date of them, and the code or number of an account is gone.
+/// - A line break in a cell of a page stays in the cell. Excel makes two rows of it unless the page says not to.
+/// - Pictures of a page and what programs need its scripts for are left out. A note counts the pictures.
 namespace sheet_older
 
 /// What went wrong, in words for the person who uses the app.

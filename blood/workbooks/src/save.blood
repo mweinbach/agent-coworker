@@ -45,7 +45,8 @@ pub fn draft(
     let (from, to) = (extension_of(source), extension_of(output))
     let is_office = sheet_older.is_workbook(output)
     let is_text = is_text_name(to)
-    let found = look_at(bytes.clone(), source)?
+    bytes = without_own_lock(bytes, progress)?
+    let found = look_at(bytes.clone(), source, progress)?
     if found.kind == .Csv && is_text { return Draft { bytes, is_text: true } }
     if found.kind == .Xlsx {
         if !is_office && !is_text { fail error("The output has to end in .xlsx, .csv, or .tsv.") }

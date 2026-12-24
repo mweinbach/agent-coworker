@@ -15,21 +15,23 @@ const NO_WORKBOOK: str = "The file has no workbook in it."
 /// Converts an .xlsb. Its macros are kept only when the new file can have them. `progress` can stop it, and then it fails with
 /// `office_files.STOPPED`.
 pub fn convert_xlsb(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
-    if is_encrypted(bytes) { fail error(PASSWORD_PROTECTED) }
-    let package = office_files.Package.open(bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    convert_file(bytes, .None, keeps_macros, progress)?
+}
+
+/// Like [[convert_xlsb]] for a file with a password. Fails with [[WRONG_PASSWORD]] when it is another one.
+pub fn convert_locked_xlsb(move bytes: Vec<u8>, password: str, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
+    convert_file(bytes, .Some("$password"), keeps_macros, progress)?
+}
+
+fn convert_file(move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
+    let own = if is_locked_package(bytes) { unlock_package(bytes, password, progress)? } else { bytes }
+    let package = office_files.Package.open(own, .Sheet) catch { office_files.Error { message } => fail error(message) }
     convert_xlsb_package(package, keeps_macros, progress)?
 }
 
 /// The same for a file that is open already.
 pub fn convert_xlsb_package(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
     convert_package(package, keeps_macros, progress) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
-}
-
-/// Whether the bytes are a package with a password, which is a compound file with the package in it.
-fn is_encrypted(bytes: [u8]) -> bool {
-    if !is_compound_file(bytes) { return false }
-    let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return false }
-    file.is_stream("EncryptedPackage") || file.is_stream("EncryptionInfo")
 }
 
 fn convert_package(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error, office_files.Error } {
@@ -56,7 +58,9 @@ fn convert_package(move package: office_files.Package, keeps_macros: bool, progr
     globals.read_outside(copier.package, links)?
     globals.links.write_outside(mut book)
     copy_rest(mut copier, roots, links, mut book)?
+    copier.pivots.find_data(globals.pivots, links)
     read_sheets(mut copier, mut globals, links, progress, mut book)?
+    copier.finish_charts(globals.links, mut book)?
     book.finish()?
 }
 
@@ -171,7 +175,10 @@ fn read_sheets(
         chosen.push(ChosenSheet { name: entries[i].name.clone(), visibility, kind, part })
     }
     let names = book.fit_names(old)
-    for i in 0..chosen.len() { chosen[i].name = names[i].clone() }
+    for i in 0..chosen.len() {
+        globals.links.move_sheet(old[i], names[i])
+        chosen[i].name = names[i].clone()
+    }
     for i in 0..places.len() { if places[i] is .Some(at) { globals.links.sheets[i] = .Some(names[at].clone()) } }
     book.set_windows(std.mem.take(mut globals.windows), places)
     let looks: Vec<u32> = []

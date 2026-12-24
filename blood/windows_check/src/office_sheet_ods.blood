@@ -6,4 +6,6 @@ fn check_sheet_ods() {
     let _ = sheet_ods.is_ods(package)
     let made = sheet_ods.convert_ods(b"PK", office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
     let _ = made
+    let locked = office_files.Package.empty(.Sheet)
+    let _ = sheet_ods.convert_locked_ods_package(locked, "a", office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
 }

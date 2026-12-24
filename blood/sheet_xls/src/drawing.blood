@@ -40,17 +40,27 @@ struct Sketch {
 
 /// Adds everything to the sheet. The drawing of the sheet stands behind those of the workbook in the meantime, so that places in
 /// both are places in the same bytes.
-fn ShapeReader.write(
-    mut s: ShapeReader, stream: [u8], grid: Grid, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book,
+fn ShapeReader.write<V: drawing_raster.VectorPictures>(
+    mut s: ShapeReader, stream: [u8], grid: Grid, vectors: V, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book,
 ) fails { sheet_older.Error, office_files.Error } {
     let base = globals.drawings.len()
+    // Before Excel 97 every shape had its picture with it, so that the sheets share none.
+    let is_old = !s.old.is_empty() && s.bytes.is_empty()
+    if is_old { s.bytes = s.old.write(grid, mut s.objects) } else if !s.old.is_empty() { s.old.has_lost_shapes = true }
+    s.old.say_what_is_lost(mut book)
     globals.drawings.push_bytes(s.bytes)
+    if is_old {
+        s.old.write_pictures(mut globals.drawings, mut shared.shelf, mut shared.pictures)
+        shared.pictures.redraw(globals.drawings, shared.shelf, vectors)
+    }
     s.bytes = []
+    s.old = OldShapes {}
     let sketch = Sketch { store: std.mem.replace(mut shared.pictures, Store {}) }
     let notes = s.draw(stream, grid, globals, shared.shelf, base, progress, mut sketch, mut book)?
     globals.drawings.truncate(base)
     sketch.store.forget_from(base)
     shared.pictures = std.mem.replace(mut sketch.store, Store {})
+    if is_old { shared.shelf.pictures = [] }
     if sketch.is_too_large { fail error(TOO_LARGE) }
     let out = std.mem.replace(mut sketch.out, std.bytes.Bytes.new())
     if !out.is_empty() { book.add_shapes(mut sheet, out.into_str_lossy(), sketch.links)? }
@@ -70,7 +80,6 @@ fn ShapeReader.draw(
     for i in 0..s.objects.len() { places.insert(s.objects[i].place + base, i) }
     let canvas = Canvas { file, stream, grid, globals, shelf, shapes: drawing.shapes, objects: s.objects, places }
     let notes = canvas.notes(s, drawing.order)?
-    if globals.letters.is_old() && !s.objects.is_empty() { book.note("Pictures, shapes, and charts from before Excel 97 are left out.") }
     for i in 0..s.objects.len() {
         if s.objects[i].is_embedded {
             book.note("Files that were embedded in sheets are pictures now, and cannot be opened.")
@@ -357,9 +366,9 @@ fn Canvas.click(c: Canvas, shape: slide_older.Shape, mut sketch: Sketch) -> Opti
     // The kind of object that a link is, always the same.
     r.skip(16)?
     let link = sheet_older.Link.read(sheet_model.Area.cell(0, 0), mut r)?
-    let place = if link.place is .Some(own) { "#$own" } else { "" }
-    if link.address is .Some(address) { return .Some(sketch.links.add_outside("hyperlink", "$address$place")) }
-    if place.is_empty() { .None } else { .Some(sketch.links.add("hyperlink", place)) }
+    let place = link.place ?? ""
+    if link.address is .Some(address) { return .Some(sketch.links.add_outside("hyperlink", if place.is_empty() { address } else { "$address#$place" })) }
+    if place.is_empty() { .None } else { .Some(sketch.links.add("hyperlink", "#${c.globals.links.names.place_now(place)}")) }
 }
 
 /// How far the text is from an edge of its shape.

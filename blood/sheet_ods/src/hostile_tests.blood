@@ -293,3 +293,19 @@ test "every cell style has a name of its own" {
     for e in x.all(x.child(x.root(), "cellStyles") ?? x.root(), "cellStyle") { names.push(x.attr(e, "name") ?? "") }
     assert std.text.join(names, "|") == "Normal|Normal 2|normal 3|Mine|MINE 2"
 }
+
+test "controls of forms are shapes with their text" {
+    let place = "svg:x=\"1cm\" svg:y=\"1cm\" svg:width=\"3cm\" svg:height=\"1cm\""
+    let forms = "<office:forms><form:form form:name=\"a\"><form:button xml:id=\"c1\" form:label=\"Go &amp; see\"/><form:form><form:checkbox form:id=\"c2\" form:label=\"Paid\" form:value=\"on\"/><form:text form:id=\"c3\" form:current-value=\"Ann\"/><form:password form:id=\"c4\" form:value=\"secret\"/></form:form></form:form></office:forms>"
+    let shapes = ""
+    for id in ["c1", "c2", "c3", "c4", "none"] { shapes.push("<draw:control draw:control=\"$id\" $place/>") }
+    let cell = "<table:table-row><table:table-cell office:value-type=\"float\" office:value=\"1\"/></table:table-row>"
+    let made = made_of("<table:table table:name=\"A\">$forms<table:shapes>$shapes</table:shapes>$cell</table:table><table:table table:name=\"B\"><table:shapes>$shapes</table:shapes>$cell</table:table>")?
+    assert what_is_wrong(made.bytes)? == ""
+    let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+    let drawing = package.text("xl/drawings/drawing1.xml")?
+    assert drawing.split("<xdr:sp ").len() == 4 && drawing.contains("<a:t>Go &amp; see</a:t>") && drawing.contains("<a:t>Paid</a:t>") && drawing.contains("<a:t>Ann</a:t>")
+    // The controls of one sheet are not those of the next one.
+    assert !drawing.contains("secret") && !package.has("xl/drawings/drawing2.xml")
+    assert made.notes == ["Form controls are now plain shapes, or left out when they had no text.", "Form controls, such as buttons and lists, are left out."]
+}

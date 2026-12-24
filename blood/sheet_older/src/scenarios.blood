@@ -1,0 +1,63 @@
+/// Scenarios: values that people can try in some cells of a sheet, each set with a name.
+namespace sheet_older
+
+/// Excel has at most this many cells in a scenario, and as many with results.
+const MAX_SCENARIO_CELLS: u64 = 32
+const MAX_SCENARIOS: u64 = 5000
+const MAX_SCENARIO_TEXT: u64 = 255
+
+pub struct Scenario {
+    pub name: str
+    pub comment: str = ""
+    pub user: str = ""
+    pub is_locked: bool = false
+    pub is_hidden: bool = false
+    /// The cells with their values, as somebody would type them.
+    pub cells: Vec<(CellAt, str)> = []
+}
+
+pub struct Scenarios {
+    pub list: Vec<Scenario> = []
+    /// The numbers of the one that is chosen, and of the one that was shown last.
+    pub current: Option<u64> = .None
+    pub shown: Option<u64> = .None
+    /// Cells whose results people want to compare.
+    pub results: Vec<sheet_model.Area> = []
+}
+
+const LOST_SCENARIOS: str = "Some scenarios are left out because they cannot be read or have the name of another one."
+
+/// Adds the scenarios of a sheet. Those without a name or cells and those with the name of an earlier one, which Excel would refuse,
+/// are left out with a note.
+pub fn Sheet.add_scenarios(mut sheet: Sheet, s: Scenarios, mut book: Book) {
+    let names: std.Set<str> = std.Set.new()
+    // The new number of each one.
+    let places: Vec<Option<u64>> = []
+    let out = Element.new("scenarios")
+    let own: Vec<Element> = []
+    for scenario in s.list {
+        let place: Option<u64> = .None
+        let name = first_chars(scenario.name, MAX_SCENARIO_TEXT).to_owned()
+        if own.len() < MAX_SCENARIOS && !name.is_empty() && !scenario.cells.is_empty() && names.insert(std.text.lower(name)) {
+            place = .Some(own.len())
+            let count = std.num.min(scenario.cells.len(), MAX_SCENARIO_CELLS)
+            let made = Element.new("scenario").with("name", name)
+            if scenario.is_locked { made.set("locked", "1") }
+            if scenario.is_hidden { made.set("hidden", "1") }
+            made.set("count", "$count")
+            if !scenario.user.is_empty() { made.set("user", first_chars(scenario.user, 54).to_owned()) }
+            if !scenario.comment.is_empty() { made.set("comment", first_chars(scenario.comment, MAX_SCENARIO_TEXT).to_owned()) }
+            for (at, value) in scenario.cells[..count] { made.push(Element.new("inputCells").with("r", at.name()).with("val", first_chars(value, MAX_SCENARIO_TEXT).to_owned())) }
+            own.push(made)
+        }
+        places.push(place)
+    }
+    if own.len() < s.list.len() { book.note(LOST_SCENARIOS) }
+    for (name, chosen) in [("current", s.current), ("show", s.shown)] {
+        let at = chosen ?? continue
+        if at < places.len() && places[at] is .Some(place) { out.set(name, "$place") }
+    }
+    if !s.results.is_empty() { out.set("sqref", area_list(s.results[..std.num.min(s.results.len(), MAX_SCENARIO_CELLS)])) }
+    for element in own { out.push(element.clone()) }
+    if !out.children.is_empty() { sheet.add(out) }
+}

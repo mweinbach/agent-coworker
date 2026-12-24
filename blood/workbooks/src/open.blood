@@ -67,21 +67,31 @@ const TOO_MUCH: str = "This workbook holds too much data to open here. Split it 
 /// A file after a first look at it.
 struct Found {
     kind: sheet_model.FileKind
+    name: str
+    /// What the person gave to open it.
+    password: Option<str> = .None
     /// Empty when the package has them.
     bytes: Vec<u8> = []
     /// For the formats that are ZIP files.
     package: Option<office_files.Package> = .None
 }
 
-fn look_at(move bytes: Vec<u8>, file_name: str) -> Found fails { Error } {
+fn look_at(move bytes: Vec<u8>, file_name: str, progress: office_files.Progress) -> Found fails { Error } {
+    let own = without_own_lock(bytes, progress)?
+    let name = file_name.clone()
     // Whether there is a workbook in a compound file turns out when it is read.
-    if office_files.is_compound(bytes) { return Found { kind: .Xls, bytes } }
-    if office_files.is_zip(bytes) {
-        let package = open_package(bytes)?
-        return Found { kind: kind_of_package(package)?, package: .Some(package) }
+    if office_files.is_compound(own) { return Found { kind: .Xls, name, bytes: own } }
+    if office_files.is_zip(own) {
+        let package = open_package(own)?
+        return Found { kind: kind_of_package(package)?, name, package: .Some(package) }
     }
-    check_text(bytes, file_name)?
-    Found { kind: .Csv, bytes }
+    Found { kind: kind_of_text(own, file_name)?, name, bytes: own }
+}
+
+/// The package in a file that Office locks by itself and opens without asking. Fails for one with a password.
+fn without_own_lock(move bytes: Vec<u8>, progress: office_files.Progress) -> Vec<u8> fails { Error } {
+    if !sheet_older.is_locked_package(bytes) { return bytes }
+    sheet_older.unlock_package(bytes, .None, progress) catch { sheet_older.Error { message } => fail plain(message) }
 }
 
 /// The package of a file that has one.
@@ -98,10 +108,39 @@ fn xls_error(message: str, bytes: [u8]) -> Error {
     plain(message)
 }
 
+/// Whether a file could not be opened because it has a password, which [[unlock]] takes.
+pub fn Error.needs_password(e: Error) -> bool { e.message == sheet_older.PASSWORD_PROTECTED }
+
+/// Whether the password for [[unlock]] was another one.
+pub fn Error.has_wrong_password(e: Error) -> bool { e.message == sheet_older.WRONG_PASSWORD }
+
+/// Opens a file with its password, and gives a workbook without one for all other functions here: a new .xlsx or .xlsm, as from
+/// [[convert_with_fonts]], also for one that has a newer format already. A note says that the password is gone, so nobody should
+/// write it over the file without asking.
+pub fn unlock(
+    move bytes: Vec<u8>, file_name: str, password: str, macros: Macros, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> sheet_older.Converted needs { drawing_fonts.FontFiles } fails { Error } {
+    let own = if sheet_older.is_locked_package(bytes) {
+        sheet_older.unlock_package(bytes, .Some(password.clone()), progress) catch { sheet_older.Error { message } => fail plain(message) }
+    } else { bytes }
+    let found = look_at(own.clone(), file_name, progress)?
+    if found.kind == .Csv { fail error("A text file has no password.") }
+    found.password = .Some(password.clone())
+    let made = found.converted_with_fonts(macros, progress, mut fonts)? ?? {
+        let package = found.take_package()?
+        let part = vba_projects.project_part(package) catch { office_files.Error { message } => fail plain(message) }
+        sheet_older.Converted { bytes: own, has_macros: part.is_some(), notes: [] }
+    }
+    made.notes.push(NO_PASSWORD.clone())
+    made
+}
+
+const NO_PASSWORD: str = "The new file has no password."
+
 /// Opens a workbook of any format. The columns of a text file have the usual width, and pictures of old Macs stay as they are:
 /// see [[open_with_fonts]]. `progress` can stop it, and then it fails with `office_files.STOPPED`.
 pub fn open(move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress) -> OpenBook fails { Error } {
-    let found = look_at(bytes, file_name)?
+    let found = look_at(bytes, file_name, progress)?
     if found.kind == .Csv { return open_text(found.bytes, file_name, progress)? }
     let new = found.converted(.Keep, progress)?
     open_found(mut found, new, file_name, clock, progress)?
@@ -127,7 +166,7 @@ fn open_by(
     move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts
     read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
 ) -> OpenBook needs { drawing_fonts.FontFiles } fails { Error } {
-    let found = look_at(bytes, file_name)?
+    let found = look_at(bytes, file_name, progress)?
     if found.kind == .Csv {
         let own = open_text(found.bytes, file_name, progress)?
         sheet_parts.fit_columns(mut own.book) { text, font => sheet_layout.text_width(mut fonts, text, font) }

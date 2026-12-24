@@ -1,0 +1,252 @@
+/// Fonts and formats of Excel 2 to 4 as the ones of Excel 5.
+namespace sheet_xls
+
+const SYSTEM_TEXT: u32 = 64
+const SYSTEM_PAPER: u32 = 65
+/// The kind of a format that belongs to a style, and has none that it comes from.
+const STYLE_KIND: u16 = 0xFFF5
+
+/// The four lines around a cell, in the order of the record: top, left, bottom and right.
+@derive(Copy)
+struct OldLines { styles: [u32; 4], colors: [u32; 4] }
+
+/// A format of cells the way Excel 5 stores it.
+@derive(Copy)
+struct OldFormat {
+    font: u16 = 0
+    number: u16 = 0
+    kind: u16 = 1
+    align: u8 = 0x20
+    /// The turn of the text, and what counts of the format.
+    more: u8 = 0
+    pattern: u32 = 0
+    front: u32 = SYSTEM_TEXT
+    back: u32 = SYSTEM_PAPER
+    lines: OldLines = OldLines { styles: [0, 0, 0, 0], colors: [SYSTEM_TEXT, SYSTEM_TEXT, SYSTEM_TEXT, SYSTEM_TEXT] }
+}
+
+fn OldFormat.write(f: OldFormat, mut out: std.bytes.Bytes) {
+    push_head(mut out, 0xE0, 16)
+    for value in [f.font, f.number, f.kind] { out.push_u16_le(value) }
+    out.push_byte(f.align)
+    out.push_byte(f.more)
+    let styles = f.lines.styles
+    let colors = f.lines.colors
+    out.push_u32_le(f.front | f.back << 7 | f.pattern << 16 | styles[2] << 22 | colors[2] << 25)
+    out.push_u32_le(styles[0] | styles[1] << 3 | styles[3] << 6 | colors[0] << 9 | colors[1] << 16 | colors[3] << 23)
+}
+
+/// The two numbers after the 16 colors of Excel 3 and 4 are the colors of Windows, which have other numbers later.
+fn later_color(old: u32) -> u32 { if old == 24 { SYSTEM_TEXT } else if old == 25 { SYSTEM_PAPER } else { old } }
+
+/// The looks of all sheets of a file, which are in the workbook since Excel 5.
+struct OldLooks {
+    fonts: std.bytes.Bytes = std.bytes.Bytes.new()
+    font_count: u64 = 0
+    numbers: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The numbers of the codes that are not built in.
+    codes: std.BTreeMap<str, u16> = std.BTreeMap.new()
+    formats: std.bytes.Bytes = std.bytes.Bytes.new()
+    format_count: u64 = 0
+    styles: std.bytes.Bytes = std.bytes.Bytes.new()
+    style_count: u64 = 0
+    /// Excel 2 has the looks of a cell in the cell, for files without a list of formats.
+    from_cells: std.BTreeMap<u32, u16> = std.BTreeMap.new()
+}
+
+/// What the numbers of a sheet stand for in the lists of the workbook.
+struct OldNumbers {
+    fonts: Vec<u16> = []
+    codes: Vec<u16> = []
+    formats: Vec<u16> = []
+}
+
+fn at_or_first(list: [u16], index: u64, other: u16) -> u16 { if index < list.len { list[index] } else if list.len > 0 { list[0] } else { other } }
+
+/// The new number of a cell's format.
+fn OldNumbers.look(n: OldNumbers, old: u64) -> u16 { if old < n.formats.len() { n.formats[old] } else { USUAL.to_u16() } }
+
+/// Adds a font and gives its number.
+fn OldLooks.add_font(mut looks: OldLooks, height: u16, flags: u16, color: u32, name: [u8]) -> u16 {
+    if looks.font_count >= MAX_LOOK_PARTS { return 0 }
+    push_head(mut looks.fonts, 0x31, 15 + name.len)
+    let shown = if color == 0x7FFF { color } else { later_color(color) & 0x7F }
+    for value in [height, flags, shown.to_u16(), if flags & 1 != 0 { 700 } else { 400 }, 0] { looks.fonts.push_u16_le(value) }
+    looks.fonts.push_byte(if flags & 4 != 0 { 1 } else { 0 })
+    looks.fonts.push_byte(0)
+    looks.fonts.push_byte(if std.text.ascii_lower_str(plain_text(name) ?? "") == "symbol" { 2 } else { 1 })
+    looks.fonts.push_byte(0)
+    looks.fonts.push_byte(name.len.to_u8())
+    looks.fonts.push_bytes(name)
+    looks.font_count += 1
+    // Number 4 is never used.
+    (if looks.font_count > 4 { looks.font_count } else { looks.font_count - 1 }).to_u16()
+}
+
+/// The number of a format of numbers.
+fn OldLooks.add_code(mut looks: OldLooks, code: [u8]) -> u16 {
+    let text = plain_text(code) ?? ""
+    if text.is_empty() || std.text.ascii_lower_str(text) == "general" { return 0 }
+    for id in 1..50u32 { if sheet_model.builtin_format(id) is .Some(known) && known == text { return id.to_u16() } }
+    if looks.codes.get_cloned(text) is .Some(known) { return known }
+    if looks.codes.len() >= 4096 { return 0 }
+    let id = 164 + looks.codes.len().to_u16()
+    push_head(mut looks.numbers, 0x41E, 3 + code.len)
+    looks.numbers.push_u16_le(id)
+    looks.numbers.push_byte(code.len.to_u8())
+    looks.numbers.push_bytes(code)
+    looks.codes.insert(text, id)
+    id
+}
+
+/// Adds a format, and gives its number if there is room for it.
+fn OldLooks.add_format(mut looks: OldLooks, format: OldFormat) -> u16 {
+    if looks.format_count >= MAX_LOOK_PARTS { return USUAL.to_u16() }
+    format.write(mut looks.formats)
+    looks.format_count += 1
+    (looks.format_count - 1).to_u16()
+}
+
+/// The styles that Excel writes first. Its other lists count on them.
+fn OldLooks.add_usual_styles(mut looks: OldLooks, font: u16) {
+    if looks.format_count > 0 { return }
+    for _ in 0..USUAL { let _ = looks.add_format(OldFormat { font, kind: STYLE_KIND }) }
+    push_head(mut looks.styles, 0x293, 4)
+    looks.styles.push_bytes([0x00u8, 0x80, 0, 0xFF])
+    looks.style_count += 1
+}
+
+/// Adds the lists of a sheet, in the order of its records.
+fn OldLooks.add_sheet(mut looks: OldLooks, stream: [u8], records: [u64], level: u8) -> OldNumbers {
+    let out = OldNumbers {}
+    let formats: Vec<Piece> = []
+    let styles: Vec<Piece> = []
+    for i in 0..records.len {
+        let at = records[i]
+        let .Some(piece) = next_piece(stream, mut at) else { break }
+        match piece.kind {
+            0x31 | 0x231 => {
+                // The color of a font of Excel 2 follows in a record of its own.
+                let color: Option<u16> = .None
+                if i + 1 < records.len {
+                    let next = records[i + 1]
+                    if next_piece(stream, mut next) is .Some(after) && after.kind == 0x45 && after.data.len >= 2 { color = .Some(std.bytes.load_u16_le(after.data, 0)) }
+                }
+                if out.fonts.len() < 256 { out.fonts.push(looks.read_font(piece, color)) }
+            }
+            0x1E | 0x41E => if out.codes.len() < 256 {
+                let r = sheet_older.ByteReader.new(piece.data)
+                if piece.kind == 0x41E { let _ = r.skip(2) }
+                let size = (r.u8() ?? 0).to_u64()
+                out.codes.push(looks.add_code(r.take(size) ?? []))
+            }
+            0x43 | 0x243 | 0x443 => if formats.len() < MAX_LOOK_PARTS { formats.push(piece) }
+            0x293 => if styles.len() < MAX_LOOK_PARTS { styles.push(piece) }
+            _ => {}
+        }
+    }
+    if out.fonts.is_empty() { out.fonts.push(looks.add_font(200, 0, 0x7FFF, b"Arial")) }
+    // The first cell format of the file has to be the usual one, which stands after fifteen styles.
+    let has_styles = formats.len() > USUAL && old_format(formats[USUAL], out, level) is .Some(usual) && usual.kind & 4 == 0
+    let base = if has_styles && looks.format_count == 0 { 0 } else {
+        looks.add_usual_styles(out.fonts[0])
+        looks.format_count
+    }
+    if formats.is_empty() && looks.format_count == USUAL { let _ = looks.add_format(OldFormat { font: out.fonts[0], more: 0xFC }) }
+    for i in 0..formats.len() {
+        let own = old_format(formats[i], out, level) ?? OldFormat {}
+        if own.kind & 4 == 0 {
+            let parent = base + (own.kind >> 4).to_u64()
+            let is_known = level > 2 && (own.kind >> 4).to_u64() < formats.len() && parent < 0xFFF
+            own.kind = own.kind & 15 | (if is_known { parent } else { 0 }).to_u16() << 4
+        }
+        out.formats.push(looks.add_format(own))
+    }
+    for i in 0..styles.len() { looks.read_named_style(styles[i], out) }
+    out
+}
+
+fn OldLooks.read_font(mut looks: OldLooks, piece: Piece, color: Option<u16>) -> u16 {
+    let r = sheet_older.ByteReader.new(piece.data)
+    let height = r.u16() ?? 200
+    let flags = r.u16() ?? 0
+    let own = if piece.kind == 0x31 { color ?? 0x7FFF } else { r.u16() ?? 0x7FFF }
+    let size = (r.u8() ?? 0).to_u64()
+    let name = r.take(size) ?? r.rest()
+    looks.add_font(height, flags, own.to_u32(), name)
+}
+
+fn OldLooks.read_named_style(mut looks: OldLooks, piece: Piece, numbers: OldNumbers) {
+    if piece.data.len < 4 || looks.style_count >= MAX_LOOK_PARTS { return }
+    let head = std.bytes.load_u16_le(piece.data, 0)
+    let format = numbers.look((head & 0xFFF).to_u64())
+    if format > 0xFFF { return }
+    push_head(mut looks.styles, 0x293, piece.data.len)
+    looks.styles.push_u16_le(head & 0xF000 | format)
+    looks.styles.push_bytes(piece.data[2..])
+    looks.style_count += 1
+}
+
+/// The code that a number stands for in files without a list of codes, which some programs write.
+fn usual_code(index: u64, level: u8) -> u16 {
+    let own = if level < 4 && index >= 12 { index + 2 } else { index }
+    if own < 23 { own.to_u16() } else { 0 }
+}
+
+fn OldNumbers.code(n: OldNumbers, index: u8, level: u8) -> u16 { if n.codes.is_empty() { usual_code(index.to_u64(), level) } else { at_or_first(n.codes, index.to_u64(), 0) } }
+
+fn OldNumbers.font(n: OldNumbers, index: u8) -> u16 { at_or_first(n.fonts, font_index(index.to_u16()), 0) }
+
+/// A format as its record has it. Its parent still has the number of the sheet.
+fn old_format(piece: Piece, numbers: OldNumbers, level: u8) -> Option<OldFormat> {
+    let r = sheet_older.ByteReader.new(piece.data)
+    let font = numbers.font(r.u8()?)
+    if piece.kind == 0x43 {
+        r.skip(1)?
+        let cell = r.u8()?
+        return .Some(plain_format(font, numbers.code(cell & 0x3F, level), cell, r.u8()?))
+    }
+    let out = OldFormat { font, number: numbers.code(r.u8()?, level) }
+    if piece.kind == 0x243 {
+        out.kind = (r.u8()? & 7).to_u16()
+        out.more = r.u8()? & 0xFC
+        let align = r.u16()?
+        out.kind |= align & 0xFFF0
+        // Text stood at the bottom of the cell before Excel 4.
+        out.align = (align & 15).to_u8() | 0x20
+    } else {
+        out.kind = r.u16()? & 0xFFF7
+        let align = r.u8()?
+        out.align = align & 0x3F
+        out.more = r.u8()? & 0xFC | align >> 6
+    }
+    let area = r.u16()?.to_u32()
+    out.pattern = area & 0x3F
+    out.front = later_color(area >> 6 & 31)
+    out.back = later_color(area >> 11)
+    for i in 0..4u64 {
+        let line = r.u8()?.to_u32()
+        out.lines.styles[i] = line & 7
+        out.lines.colors[i] = later_color(line >> 3)
+    }
+    .Some(out)
+}
+
+/// A format of Excel 2, which has black lines on some sides, and a light pattern or none. `cell` has two bits about protection.
+fn plain_format(font: u16, number: u16, cell: u8, style: u8) -> OldFormat {
+    let out = OldFormat { font, number, kind: (cell >> 6).to_u16(), align: style & 7 | 0x20, more: 0xFC }
+    out.lines.styles = [(style >> 5 & 1).to_u32(), (style >> 3 & 1).to_u32(), (style >> 6 & 1).to_u32(), (style >> 4 & 1).to_u32()]
+    if style & 0x80 != 0 { out.pattern = 17 }
+    out
+}
+
+/// The format of a cell of Excel 2 in a file without a list of them, from the three bytes in the cell.
+fn OldLooks.look_of_cell(mut looks: OldLooks, numbers: OldNumbers, bytes: [u8], level: u8) -> u16 {
+    let key = (bytes[0] & 0xC0).to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16
+    // Locked, with the first font and format, and nothing else.
+    if key == 0x40 { return USUAL.to_u16() }
+    if looks.from_cells.get_cloned(key) is .Some(known) { return known }
+    let number = looks.add_format(plain_format(numbers.font(bytes[1] >> 6), numbers.code(bytes[1] & 0x3F, level), bytes[0], bytes[2]))
+    looks.from_cells.insert(key, number)
+    number
+}

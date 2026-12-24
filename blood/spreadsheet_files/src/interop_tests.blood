@@ -173,6 +173,8 @@ fn is_known(what: str, own: str) -> bool {
     let known = [
         // Rust leaves out a last row that is only an empty field in quotes.
         (r#"{"text":"\"\""}"#, r#""rowCount":1,"colCount":1"#)
+        // A note about the pivot table names its sheet.
+        (r#"{"fixture":"macros.xlsb"}"#, "A pivot table on the sheet \\\"Data\\\" is now ordinary cells")
         // Blood says what the file is.
         (r#"{"fixture":"deck.ppt"}"#, "The file is a PowerPoint presentation, not a spreadsheet.")
         (r#"{"fixture":"macros.doc"}"#, "The file is a Word document, not a spreadsheet.")

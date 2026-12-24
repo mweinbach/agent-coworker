@@ -50,12 +50,21 @@ struct Reader {
     outside_text: u64 = 0
     /// What was found out about styles, so that no row looks for it again.
     recent: Vec<RecentStyle> = []
+    /// Pivot tables that are worked out, the sheets of those that are cells now, and whether the reader found their part.
+    ready_pivots: Vec<ReadyPivot> = []
+    plain_pivots: Vec<str> = []
+    has_pivots: bool = false
+    /// The cells of names, by their names in small letters.
+    named_cells: std.BTreeMap<str, str> = std.BTreeMap.new()
     row_styles: std.BTreeMap<str, RowStyle> = std.BTreeMap.new()
     column_styles: std.BTreeMap<str, ColumnStyle> = std.BTreeMap.new()
 }
 
-/// Whether the package is an OpenDocument file and not one of Office. Texts and drawings have the same parts.
-pub fn is_ods(package: office_files.Package) -> bool { package.has("content.xml") && !package.has(office_files.CONTENT_TYPES) }
+/// Whether the package is an OpenDocument file and not one of Office. Texts and drawings have the same parts, and one that is locked
+/// as a whole has only one.
+pub fn is_ods(package: office_files.Package) -> bool {
+    (package.has("content.xml") || package.has(WHOLE_PACKAGE)) && !package.has(office_files.CONTENT_TYPES)
+}
 
 /// Converts an .ods. `progress` can stop it, and then it fails with `office_files.STOPPED`.
 pub fn convert_ods(move bytes: Vec<u8>, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
@@ -65,7 +74,22 @@ pub fn convert_ods(move bytes: Vec<u8>, progress: office_files.Progress) -> shee
 
 /// The same for a file that is open already.
 pub fn convert_ods_package(move package: office_files.Package, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
-    let book = convert_package(package, Limits {}, progress) catch { office_files.Error { message } => fail sheet_older.Error { message } }
+    convert_opened(package, .None, progress) catch { office_files.Error { message } => fail sheet_older.Error { message }, sheet_older.Error { message } => fail sheet_older.Error { message } }
+}
+
+/// Like [[convert_ods_package]] for a file with a password. Fails with `sheet_older.WRONG_PASSWORD` when it is another one. The
+/// new file has none.
+pub fn convert_locked_ods_package(move package: office_files.Package, password: str, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
+    convert_opened(package, .Some("$password"), progress) catch {
+        office_files.Error { message } => fail sheet_older.Error { message }
+        sheet_older.Error { message } => fail sheet_older.Error { message }
+    }
+}
+
+fn convert_opened(
+    move package: office_files.Package, password: Option<str>, progress: office_files.Progress,
+) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
+    let book = convert_package(unlocked(package, password, progress)?, Limits {}, progress)?
     book.finish()?
 }
 
@@ -74,10 +98,6 @@ pub fn convert_ods_package(move package: office_files.Package, progress: office_
 struct Limits { cells: u64 = sheet_older.MAX_CELLS, steps: u64 = MAX_STEPS }
 
 fn convert_package(move package: office_files.Package, limits: Limits, progress: office_files.Progress) -> sheet_older.Book fails { office_files.Error } {
-    if package.has("META-INF/manifest.xml") {
-        let manifest = package.read_xml("META-INF/manifest.xml")?
-        if manifest.find(manifest.root(), "encryption-data").is_some() { fail failed(sheet_older.PASSWORD_PROTECTED) }
-    }
     if !package.has("content.xml") { fail failed(NO_SPREADSHEET) }
     let content = package.text("content.xml")?
     progress.expect(content.len())
@@ -111,40 +131,45 @@ fn has_macros(package: office_files.Package) -> bool {
     false
 }
 
-/// Takes the title and the author of the file along.
+/// Takes along what the file says about itself.
 fn copy_properties(package: office_files.Package, mut book: sheet_older.Book) fails { office_files.Error } {
     if !package.has("meta.xml") { return }
     let x = package.read_xml("meta.xml")?
     let .Some(meta) = x.child(x.root(), "meta") else { return }
-    let root = sheet_older.Element.new("cp:coreProperties")
-        .with("xmlns:cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
-        .with("xmlns:dc", "http://purl.org/dc/elements/1.1/").with("xmlns:dcterms", "http://purl.org/dc/terms/")
-        .with("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
-    let keywords = ""
+    let about = sheet_older.Properties { title: text_of(x, meta, "title"), subject: text_of(x, meta, "subject"), description: text_of(x, meta, "description") }
+    let has_first = x.child(meta, "initial-creator").is_some()
+    about.author = text_of(x, meta, if has_first { "initial-creator" } else { "creator" })
+    if has_first { about.last_author = text_of(x, meta, "creator") }
+    about.created = text_of(x, meta, "creation-date")
+    about.changed = text_of(x, meta, "date")
     let count: u64 = 0
     let next = x.first_element(meta)
     while next is .Some(word) && count < MAX_KEYWORDS {
         next = x.next_element(word)
-        if x.local(word) != "keyword" { continue }
-        if count > 0 { keywords.push(", ") }
-        keywords.push(x.all_text(word))
+        let name = x.local(word).to_owned()
+        if name == "keyword" {
+            if !about.keywords.is_empty() { about.keywords.push(", ") }
+            about.keywords.push(x.all_text(word))
+        } else if name == "user-defined" {
+            if x.attr(word, "meta:name") is .Some(own) { about.own.push((own, own_property(x.attr(word, "meta:value-type") ?? "string", x.all_text(word)))) }
+        } else { continue }
         count += 1
     }
-    let author = text_of(x, meta, if x.child(meta, "initial-creator").is_some() { "initial-creator" } else { "creator" })
-    push_property(mut root, "dc:title", text_of(x, meta, "title"))
-    push_property(mut root, "dc:subject", text_of(x, meta, "subject"))
-    push_property(mut root, "dc:creator", author)
-    push_property(mut root, "cp:keywords", keywords)
-    push_property(mut root, "dc:description", text_of(x, meta, "description"))
-    if root.children.is_empty() { return }
-    book.add_part("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", sheet_older.part_xml(root))
-    let _ = book.roots.add("http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", "docProps/core.xml")
+    book.add_properties(about)
+}
+
+fn own_property(kind: str, text: str) -> sheet_older.PropertyValue {
+    match kind {
+        "float" => if sheet_model.parse_float(text) is .Some(number) { return .Number(number) }
+        "boolean" => return .Flag(text == "true")
+        "date" => if sheet_older.moment_text(if text.len() == 10 { "${text}T00:00:00Z" } else { "$text" }) is .Some(moment) { return .Moment(moment) }
+        _ => {}
+    }
+    .Text("$text")
 }
 
 /// The text of a child, or nothing at all.
 fn text_of(x: office_files.Xml, e: office_files.NodeId, name: str) -> str { if x.child(e, name) is .Some(child) { x.all_text(child) } else { "" } }
-
-fn push_property(mut root: sheet_older.Element, name: str, text: str) { if !text.is_empty() { root.push(sheet_older.Element.new(name).with_text(text)) } }
 
 /// Whether a part is read as a whole, or not at all, or its parts one after the other.
 @derive(Copy, Eq)
@@ -197,7 +222,9 @@ fn Reader.read_own_names(mut r: Reader, content: str) {
             let tag = office_files.XmlReader.from_place(content, at)
             at = std.bytes.find(b, at + 1, b.len, start)
             let _ = tag.next() catch { office_files.Error { .. } => continue }
-            if tag.attr("table:name") is .Some(name) { names.push(name) }
+            let .Some(name) = tag.attr("table:name") else { continue }
+            if tag.attr("table:cell-range-address") is .Some(place) { r.named_cells.insert(std.text.lower(name), place) }
+            names.push(name)
         }
     }
     if r.formulas.fit_names(names) is .Some(note) { r.book.note(note) }
@@ -254,7 +281,10 @@ fn Reader.read(mut r: Reader, content: str, progress: office_files.Progress) fai
             continue
         }
         // All styles are known now.
-        if r.book.looks.cells.is_empty() { r.looks = Looks.new(mut r.styles, mut r.book) }
+        if r.book.looks.cells.is_empty() {
+            r.looks = Looks.new(mut r.styles, mut r.book)
+            r.read_pivots(content)?
+        }
         r.read_table(content, mut x, count, progress)?
         count += 1
     }
@@ -283,6 +313,7 @@ fn Reader.read_outside_table(mut r: Reader, mut x: office_files.XmlReader, move 
 }
 
 fn Reader.read_table(mut r: Reader, content: str, mut x: office_files.XmlReader, place: u64, progress: office_files.Progress) fails { office_files.Error } {
+    r.media.controls = std.BTreeMap.new()
     let table = Table {
         name: r.names.get_cloned(place) ?? "Sheet${place + 1}", old_name: x.attr("table:name") ?? "", place
         sheet: sheet_older.Sheet.new(.Cells), style: x.attr("table:style-name") ?? "", print_ranges: x.attr("table:print-ranges") ?? ""
@@ -360,7 +391,7 @@ fn Reader.read_common_part(mut r: Reader, move x: office_files.Xml) {
             }
             r.entries.push(x)
         }
-        "data-pilot-tables" => if x.first_element(x.root()).is_some() { r.book.note("Pivot tables are now ordinary cells with the values they had.") }
+        "data-pilot-tables" => if (!r.has_pivots && x.first_element(x.root()).is_some()) || r.has_lost_pivots() { r.book.note("Pivot tables are now ordinary cells with the values they had.") }
         "named-expressions" => r.read_names(x, .None)
         _ => {}
     }
@@ -370,6 +401,7 @@ fn Reader.read_common_part(mut r: Reader, move x: office_files.Xml) {
 fn Reader.read_table_part(mut r: Reader, move x: office_files.Xml, mut table: Table) {
     match x.local(x.root()) {
         "named-expressions" => r.read_names(x, .Some(table.place))
+        "forms" => r.media.read_controls(x, x.root(), 0)
         "shapes" => {
             let has_shapes = false
             let next = x.first_element(x.root())

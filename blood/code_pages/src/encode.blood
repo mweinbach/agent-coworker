@@ -22,7 +22,7 @@ pub fn Encoder.new(encoding: Encoding) -> Encoder {
     for _ in 0..END / 256 { e.blocks.push(0) }
     grow(mut e)
     if page_start(encoding) is .Some(start) {
-        for i in 0..SINGLE_PAGE { put(mut e, code_at(start + i), (0x80 + i).to_u16()) }
+        for i in 0x80..=0xffu16 { put(mut e, code_of_byte(start, i.to_u8()), i) }
         return e
     }
     // The first pair that is put for a character stays.

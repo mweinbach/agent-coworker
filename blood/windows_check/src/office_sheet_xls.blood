@@ -4,4 +4,5 @@ namespace windows_check
 fn check_sheet_xls() {
     let made = sheet_xls.convert_xls(b"\xD0\xCF", true, office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
     let _ = made
+    let _ = sheet_xls.convert_locked_xls(b"\xD0\xCF", "a", true, office_files.Progress.new(), drawing_raster.NoVectors {}) catch { sheet_older.Error { .. } => return }
 }

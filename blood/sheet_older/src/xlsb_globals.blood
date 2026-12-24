@@ -22,6 +22,8 @@ struct Globals {
     outside: Vec<OutsideLink> = []
     /// The windows with their settings.
     windows: Vec<Element> = []
+    /// The data of pivot tables: numbers with their connections.
+    pivots: Vec<(u32, str)> = []
 }
 
 /// The number of a cell format, or 0 for one that isn't there.
@@ -45,6 +47,10 @@ fn Globals.read(mut g: Globals, record: Record, mut book: Book) -> Option<()> {
             g.sheets.push(SheetEntry { state, link, name: counted_text(mut r)? })
         }
         0x9E if g.windows.len() < MAX_WINDOWS => g.windows.push(read_window(mut r)?)
+        0x182 if g.pivots.len() < MAX_PIVOT_DATA => {
+            let number = r.u32()?
+            g.pivots.push((number, counted_text(mut r)?))
+        }
         0x9D => read_calculation(mut r, mut book)?
         0x27 => g.links.names.push(read_name(mut r)?)
         0x163 => {

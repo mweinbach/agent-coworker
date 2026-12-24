@@ -1,0 +1,153 @@
+/// Workbooks with a password, locked in each of the ways that Excel had. Python and OpenSSL made what stands in their records about
+/// the password, and the hashes of the locked streams.
+namespace sheet_xls
+
+const TEST_PASSWORD: str = "Käse 12"
+
+/// RC4 with MD5, as Excel 97 and 2000 do it.
+const SHORT_LOCK: str = """
+01000100010014f825b2bbc32dd8d196367fa8776873c522ca8a586bb44f884f0f3beb59c8f8771b2a5756412a17c773ec7319fa0254
+"""
+/// RC4 with SHA-1 and keys of 40 and 128 bits, from Excel 2002 on.
+const LONG_LOCK_40: str = """
+010002000200040000007e00000004000000000000000168000004800000000000000100000000000000000000004d006900630072006f0073006f0066007400200045006e00
+680061006e006300650064002000430072007900700074006f0067007200610070006800690063002000500072006f00760069006400650072002000760031002e0030000000
+1000000014f825b2bbc32dd8d196367fa8776873b477abb017f82c7af412ab6fb7777e101400000071ecdad50fc21e6078b85d29bf30d8ee8c722788
+"""
+const LONG_LOCK_128: str = """
+010002000200040000007e00000004000000000000000168000004800000800000000100000000000000000000004d006900630072006f0073006f0066007400200045006e00
+680061006e006300650064002000430072007900700074006f0067007200610070006800690063002000500072006f00760069006400650072002000760031002e0030000000
+1000000014f825b2bbc32dd8d196367fa8776873e0316f39db5fb255891ac8feb29790fa14000000c1d457366a1d6819d7710e6d4401fc7bb1052939
+"""
+
+fn from_hex_lines(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits = text.replace("\n", "").trim().clone()
+    for i in 0..digits.len() / 2 { out.push((std.num.parse_u64_radix(digits[i * 2..i * 2 + 2], 16) ?? 0).to_u8()) }
+    out
+}
+
+/// The lock of the oldest way, for a password that others tested: "abc".
+fn pattern_lock(version: u16) -> Vec<u8> {
+    let own = Data.new()
+    if version >= 0x600 { own = own.n16([0]) }
+    own.n16([0x514A, 0xCC1A]).bytes.into_vec()
+}
+
+/// The lock of the oldest way in the direction that Excel writes.
+fn pattern_locked(mut stream: Vec<u8>, from: u64, pattern: [u8; 16]) {
+    let at = from
+    while next_piece_place(stream, mut at) is .Some(own) {
+        for i in own.0 + std.num.min(plain_bytes(own.1, own.2), own.2)..own.0 + own.2 { stream[i] = (stream[i] << 5u8 | stream[i] >> 3u8) ^ pattern[(i + own.2) & 15] }
+    }
+}
+
+/// The start of the contents, the kind and the length.
+fn next_piece_place(stream: [u8], mut at: u64) -> Option<(u64, u16, u64)> {
+    let start = at + 4
+    let own = next_piece(stream, mut at)?
+    .Some((start, own.kind, own.data.len))
+}
+
+/// A workbook that is long enough for several keys.
+fn long_book(version: u16, lock: [u8]) -> TestBook {
+    let old_label = Data.new().n16([0, 0, 15, 12]).n8(b"Hidden words").record(0x204)
+    let cells: Vec<Vec<u8>> = [if version < 0x600 { old_label } else { label_cell(0, 0, "Hidden words") }]
+    for row in 1..300u16 { cells.push(number_cell(row, 0, row.to_f64())) }
+    let book = one_sheet(cells)
+    book.version = version
+    book.before = joined_bytes([made_record(FILE_PASS, lock), book.before.clone()])
+    book
+}
+
+/// The stream of a workbook, locked with the same lock that will open it.
+fn locked_stream(book: TestBook, password: str) -> Vec<u8> fails { sheet_older.Error } {
+    let stream = book.stream()
+    lock_records(mut stream, password)?
+    stream
+}
+
+fn lock_records(mut stream: Vec<u8>, password: str) fails { sheet_older.Error } {
+    let .Some(found) = find_lock(stream) else { return }
+    let lock = sheet_older.RecordLock.read(found.1, if found.0 < 0x600 { .Old } else { .Xls }, .Some("$password"))?
+    let from = found.2
+    if lock is .Pattern(own) { pattern_locked(mut stream, from, own) } else { lock.unlock(mut stream, from) { kind, size => plain_bytes(kind, size) } }
+}
+
+fn opened(stream: [u8], version: u16, password: str) -> str fails { office_files.Error } {
+    let file = container(if version < 0x600 { "Book" } else { "Workbook" }, stream)?
+    let made = convert_locked_xls(file, password, true, office_files.Progress.new(), drawing_raster.NoVectors {}) catch { sheet_older.Error { message } => return message }
+    first_sheet(made)?
+}
+
+test "workbooks with a password open with it" {
+    for own in [
+        (SHORT_LOCK, "44c31db90b754b150b2b904c2a4c49d095ef2fc19ec9a3a517516166ccfaa26f"),
+        (LONG_LOCK_40, "65aec7c31f1d7f9bbab51b674804c11cb31d141f0b462de9e3fed468038ba0f5"),
+        (LONG_LOCK_128, "d4a63cc4a3b6cdd5ced758dc29e501a7d2f32c139460030793312e3952ca33e4"),
+    ] {
+        let stream = locked_stream(long_book(0x600, from_hex_lines(own.0)), TEST_PASSWORD)?
+        assert std.enc.hex_32(std.crypto.sha256(stream)) == own.1
+        let sheet = opened(stream, 0x600, TEST_PASSWORD)?
+        assert sheet.contains("<v>299</v>") && sheet.contains("Hidden words")
+        assert opened(stream, 0x600, "Käse 13")? == sheet_older.WRONG_PASSWORD
+        assert stream_outcome(stream)? == sheet_older.PASSWORD_PROTECTED
+    }
+}
+
+test "workbooks that are locked with a pattern open with their password" {
+    for version in [0x500u16, 0x600u16] {
+        let stream = locked_stream(long_book(version, pattern_lock(version)), "abc")?
+        assert std.bytes.find(stream, 0, stream.len(), "Hidden") == stream.len()
+        let sheet = opened(stream, version, "abc")?
+        assert sheet.contains("<v>299</v>") && sheet.contains("Hidden words")
+        assert opened(stream, version, "abd")? == sheet_older.WRONG_PASSWORD
+    }
+}
+
+test "what Excel locks by itself opens without a password" {
+    let lock = Data.new().n16([0, 0xB359, 0x9A0A]).bytes
+    let stream = locked_stream(long_book(0x600, lock), "VelvetSweatshop")?
+    assert stream_outcome(stream)? == "done"
+}
+
+test "the data of pivot tables is locked too" {
+    let table = plain_pivot()
+    laid_out(mut table)?
+    let f = sales_file(table)
+    let book = one_sheet([number_cell(3, 5, 7.0), f.sheet.clone()])
+    book.after = joined_bytes([own_links(), f.entry.clone()])
+    book.before = joined_bytes([made_record(FILE_PASS, from_hex_lines(SHORT_LOCK)), book.before.clone()])
+    let lock = sheet_older.RecordLock.read(from_hex_lines(SHORT_LOCK), .Xls, .Some(TEST_PASSWORD.clone()))?
+    let data = f.stream.clone()
+    lock.unlock(mut data, 0) { kind, size => plain_bytes(kind, size) }
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("Workbook", locked_stream(book, TEST_PASSWORD)?)?
+    file.make_storage(PIVOT_STREAMS)?
+    file.put("$PIVOT_STREAMS/0001", data)?
+    let made = convert_locked_xls(file.write()?, TEST_PASSWORD, true, office_files.Progress.new(), drawing_raster.NoVectors {})?
+    assert made.notes == [] && what_is_wrong(made.bytes)? == ""
+    assert part_of(made, "xl/pivotTables/pivotTable1.xml")?.contains("<dataField")
+}
+
+test "damaged locks end with a message" {
+    let whole = from_hex_lines(LONG_LOCK_128)
+    let book = long_book(0x600, whole)
+    for len in 0..whole.len() {
+        let end = opened(long_book(0x600, whole[..len]).stream(), 0x600, TEST_PASSWORD)?
+        assert end == DAMAGED || end == sheet_older.UNKNOWN_LOCK || end == sheet_older.WRONG_PASSWORD
+    }
+    // Another cipher, and a key that is too long.
+    for own in [(22u64, 2u8), (30u64, 1u8)] {
+        let other = whole.clone()
+        other[own.0] = other[own.0] + own.1
+        assert opened(long_book(0x600, other).stream(), 0x600, TEST_PASSWORD)? == sheet_older.UNKNOWN_LOCK
+    }
+    let noise = Noise { state: 77 }
+    for _ in 0..60 {
+        let stream = locked_stream(book, TEST_PASSWORD)?
+        for _ in 0..4 { stream[whole.len() + 40 + noise.pick(stream.len() - whole.len() - 40)] = noise.pick(256).to_u8() }
+        let end = opened(stream, 0x600, TEST_PASSWORD)?
+        assert end.starts_with("<") || end.contains("cannot be read") || end == TOO_LARGE || end == "The workbook has no sheets."
+    }
+}

@@ -1,0 +1,331 @@
+/// The cells and settings of a sheet of Excel 2 to 4 as the records of Excel 5.
+namespace sheet_xls
+
+/// The width of a column in 256ths of a character when nothing says it.
+const USUAL_WIDTH: u16 = 2340
+
+const NO_CELL: [u8] = b"\0\0\0\0"
+
+/// The next bytes of a record, which stay there while the reader goes on.
+fn taken(data: [u8], mut r: sheet_older.ByteReader, count: u64) -> Option<[u8]> {
+    let from = r.at
+    r.skip(count)?
+    .Some(data[from..from + count])
+}
+
+/// What Excel 2 says about each column in records of its own.
+struct OldColumns { widths: Vec<Option<u16>> = [], looks: Vec<Option<u16>> = [], usual: u16 = USUAL_WIDTH }
+
+fn OldColumns.new() -> OldColumns {
+    let out = OldColumns {}
+    for _ in 0..256u64 {
+        out.widths.push(.None)
+        out.looks.push(.None)
+    }
+    out
+}
+
+/// Writes the columns with a width or a look, those next to each other with the same ones together.
+fn OldColumns.write(c: OldColumns, mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    while from < 256 {
+        let to = from + 1
+        while to < 256 && c.widths[to] == c.widths[from] && c.looks[to] == c.looks[from] { to += 1 }
+        if c.widths[from].is_some() || c.looks[from].is_some() {
+            let width = c.widths[from] ?? c.usual
+            push_head(mut out, 0x7D, 12)
+            for value in [from.to_u16(), (to - 1).to_u16(), width, c.looks[from] ?? USUAL.to_u16(), if width == 0 { 1u16 } else { 0 }, 0] { out.push_u16_le(value) }
+        }
+        from = to
+    }
+}
+
+/// What the cells of a sheet need while they are written.
+struct OldCells {
+    level: u8
+    numbers: OldNumbers
+    /// The format of the next cell, when its own number is too large for the cell.
+    look: Option<u16> = .None
+    columns: OldColumns = OldColumns.new()
+}
+
+/// The number of the format that a cell of Excel 2 has in its three bytes.
+fn OldCells.look_of(mut c: OldCells, bytes: [u8], mut looks: OldLooks) -> u16 {
+    let next = std.mem.take(mut c.look)
+    if c.numbers.formats.is_empty() { return looks.look_of_cell(c.numbers, bytes, c.level) }
+    let index = bytes[0] & 0x3F
+    c.numbers.look(if index == 63 { (next ?? 63).to_u64() } else { index.to_u64() })
+}
+
+fn write_old_sheet(
+    stream: [u8], sheet: OldSheet, book: OldBook, numbers: OldNumbers, mut looks: OldLooks, progress: office_files.Progress, mut out: std.bytes.Bytes,
+) fails { office_files.Error } {
+    let c = OldCells { level: sheet.start.level, numbers: numbers.clone() }
+    let at = sheet.from
+    let depth: u64 = 0
+    let count: u64 = 0
+    while next_record(stream, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if is_begin(record.kind) { depth += 1 }
+        if record.kind == EOF {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        // The charts in a sheet.
+        if depth > 0 { continue }
+        let _ = c.write(record, sheet, book, mut looks, mut out)
+    }
+    c.columns.write(mut out)
+}
+
+/// Writes a record in the way of Excel 5, unless it is about something that belongs to the workbook now.
+fn OldCells.write(mut c: OldCells, record: Record, sheet: OldSheet, book: OldBook, mut looks: OldLooks, mut out: std.bytes.Bytes) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x0C | 0x0D | 0x0F | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x1A | 0x1B | 0x1C | 0x1D | 0x26 | 0x27 | 0x28 | 0x29 | 0x2A | 0x2B => push_same(mut out, record)
+        0x7F | 0xA9 | 0x63 | 0x80 | 0x81 | 0x83 | 0x84 | 0x99 | 0xA0 | 0xDD | 0x207 | 0x225 | 0x236 => push_same(mut out, record)
+        0x55 => {
+            c.columns.usual = (std.num.min(r.u16()?, 200) * 256 + 182)
+            push_same(mut out, record)
+        }
+        0x5D => push_record(mut out, 0x5D, later_object(record.joined(), c.level, c.numbers)?)
+        0x44 => { c.look = .Some(r.u16()?) }
+        0x01 | 0x02 | 0x03 | 0x04 | 0x05 => {
+            let place = taken(record.data, mut r, 4)?
+            let look = c.look_of(taken(record.data, mut r, 3)?, mut looks)
+            let kind: u16 = match record.kind {
+                0x01 => 0x201
+                0x02 | 0x03 => 0x203
+                0x04 => 0x204
+                _ => 0x205
+            }
+            // A whole number of two bytes, and a text with a count of one byte.
+            let whole: f64 = if record.kind == 0x02 { r.u16()?.to_f64() } else { 0.0 }
+            let length: u8 = if record.kind == 0x04 { r.u8()? } else { 0 }
+            let rest: [u8] = record.data[r.at..]
+            push_head(mut out, kind, 6 + (if record.kind == 0x02 { 8 } else if record.kind == 0x04 { rest.len + 2 } else { rest.len }))
+            out.push_bytes(place)
+            out.push_u16_le(look)
+            if record.kind == 0x02 {
+                out.push_u64_le(whole.to_bits())
+            } else {
+                if record.kind == 0x04 { out.push_u16_le(length.to_u16()) }
+                out.push_bytes(rest)
+            }
+        }
+        0x201 | 0x203 | 0x204 | 0x205 | 0x27E => {
+            let place = taken(record.data, mut r, 4)?
+            let look = c.numbers.look(r.len16()?)
+            push_head(mut out, record.kind, record.data.len)
+            out.push_bytes(place)
+            out.push_u16_le(look)
+            out.push_bytes(r.rest())
+        }
+        0x06 | 0x206 | 0x406 => c.write_formula(record, sheet, book, mut looks, mut out)?
+        0x07 => {
+            let length = r.u8()?
+            push_head(mut out, 0x207, 2 + r.left())
+            out.push_u16_le(length.to_u16())
+            out.push_bytes(r.rest())
+        }
+        0x08 => {
+            let place = taken(record.data, mut r, 6)?
+            let height = r.u16()?
+            r.skip(2)?
+            let has_look = r.u8()? != 0
+            r.skip(2)?
+            let look: Option<u16> = .None
+            if has_look && taken(record.data, mut r, 3) is .Some(bytes) { look = .Some(if r.u16() is .Some(own) { c.numbers.look(own.to_u64()) } else { c.look_of(bytes, mut looks) }) }
+            push_row(mut out, place, height, if height & 0x8000 == 0 { 0x140 } else { 0x100 }, look)
+        }
+        0x208 => {
+            let place = taken(record.data, mut r, 6)?
+            let height = r.u16()?
+            r.skip(4)?
+            let flags = r.u16()?
+            push_row(mut out, place, height, flags & 0xFF7F, if flags & 0x80 != 0 { .Some(c.numbers.look((r.u16()? & 0xFFF).to_u64())) } else { .None })
+        }
+        0x21 | 0x221 => {
+            let area = taken(record.data, mut r, 6)?
+            let is_first = record.kind == 0x21
+            let flags = if is_first { r.u8()?.to_u16() } else { r.u16()? }
+            let size = if is_first { r.u8()?.to_u64() } else { r.len16()? }
+            let tokens = sheet.places.tokens(book, taken(record.data, mut r, size)?, .Cell)?
+            if tokens.len() + r.left() + 14 > MAX_RECORD { return .None }
+            push_head(mut out, 0x221, 14 + tokens.len() + r.left())
+            out.push_bytes(area)
+            out.push_u16_le(flags)
+            out.push_u32_le(0)
+            out.push_u16_le(tokens.len().to_u16())
+            out.push_bytes(tokens)
+            out.push_bytes(r.rest())
+        }
+        0x36 | 0x37 => {
+            let area = taken(record.data, mut r, 6)?
+            let always = r.u8()?.to_u16()
+            let is_across = r.u8()? != 0
+            push_head(mut out, 0x236, 16)
+            out.push_bytes(area)
+            out.push_u16_le(always & 1 | (if record.kind == 0x37 { 8 } else if is_across { 4 } else { 0 }))
+            out.push_bytes(taken(record.data, mut r, 4)?)
+            out.push_bytes(if record.kind == 0x37 { taken(record.data, mut r, 4) ?? NO_CELL } else { NO_CELL })
+        }
+        0x20 => {
+            r.skip(2)?
+            let first = r.len16()?
+            for col in first..first + r.len16()? + 1 {
+                if col >= 256 { break }
+                let bytes = taken(record.data, mut r, 3)?
+                c.columns.looks[col] = .Some(c.look_of(bytes, mut looks))
+            }
+        }
+        0x24 => {
+            let first = r.u8()?.to_u64()
+            let last = r.u8()?.to_u64()
+            let width = r.u16()?
+            for col in first..last + 1 { c.columns.widths[col] = .Some(width) }
+        }
+        0x7D => {
+            let start = taken(record.data, mut r, 6)?
+            let look = c.numbers.look(r.len16()?)
+            push_head(mut out, 0x7D, record.data.len)
+            out.push_bytes(start)
+            out.push_u16_le(look)
+            out.push_bytes(r.rest())
+        }
+        0x25 => {
+            let height = r.u16()?
+            push_head(mut out, 0x225, 4)
+            out.push_u16_le(if height & 0x8000 == 0 { 1 } else { 0 })
+            out.push_u16_le(height & 0x7FFF)
+        }
+        0x3E | 0x23E => {
+            let flags: u16 = 0
+            if record.kind == 0x3E {
+                // Formulas, lines, headings, frozen panes and zeros, with a byte each.
+                for i in 0..5u16 { if r.u8()? != 0 { flags |= 1 << i } }
+                flags |= 0x80
+            } else {
+                flags = r.u16()? & 0xF1FF
+            }
+            let first = taken(record.data, mut r, 4)?
+            if record.kind == 0x3E && r.u8()? != 0 { flags |= 0x20 }
+            if sheet.places.sheet == 0 { flags |= 0x600 }
+            push_head(mut out, 0x23E, 10)
+            out.push_u16_le(flags)
+            out.push_bytes(first)
+            out.push_bytes(taken(record.data, mut r, 4) ?? NO_CELL)
+        }
+        0x41 => {
+            push_head(mut out, 0x41, 10)
+            out.push_bytes(taken(record.data, mut r, 9)?)
+            out.push_byte(0)
+        }
+        0xA1 => {
+            let start = taken(record.data, mut r, 4)?
+            let first_page = r.u16()?
+            let fit = taken(record.data, mut r, 4)?
+            let flags = r.u16()? & 15
+            push_head(mut out, 0xA1, 34)
+            out.push_bytes(start)
+            out.push_u16_le(first_page)
+            out.push_bytes(fit)
+            out.push_u16_le(if first_page != 1 { flags | 0x80 } else { flags })
+            out.push_u32_le(0)
+            for _ in 0..2 { out.push_u64_le(0.5f64.to_bits()) }
+            out.push_u16_le(1)
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// An object of Excel 3 or 4 in the way of Excel 5, which has a name and says more about texts and pictures.
+fn later_object(data: [u8], level: u8, numbers: OldNumbers) -> Option<std.bytes.Bytes> {
+    let r = sheet_older.ByteReader.new(data)
+    let out = std.bytes.Bytes.with_capacity(data.len + 16)
+    out.push_bytes(taken(data, mut r, 26)?)
+    let macro_size = r.len16()?
+    r.skip(2)?
+    // Without the macro and the name.
+    out.push_u64_le(0)
+    let kind = std.bytes.load_u16_le(data, 4)
+    if kind != TEXT_OBJECT && kind != BUTTON {
+        if kind == PICTURE_OBJECT {
+            // The frame and more, and then the length of a formula.
+            out.push_bytes(taken(data, mut r, 16)?)
+            r.skip(2)?
+            out.push_u16_le(0)
+            out.push_bytes(taken(data, mut r, 4)?)
+            out.push_u32_le(0)
+        } else {
+            out.push_bytes(r.rest())
+        }
+        return .Some(out)
+    }
+    out.push_bytes(taken(data, mut r, 10)?)
+    let length = r.len16()?
+    let filler = r.u16()?
+    let runs = r.len16()? / 8
+    let font = numbers.font(std.num.min(r.u16()?, 255).to_u8())
+    for value in [length.to_u16(), filler, (runs * 8).to_u16(), font] { out.push_u16_le(value) }
+    out.push_bytes(taken(data, mut r, 6)?)
+    r.skip(8)?
+    // The rest of what Excel 5 says, without a formula.
+    for _ in 0..6u64 { out.push_u16_le(0) }
+    r.skip(macro_size)?
+    if level == 3 { to_even(mut r) }
+    out.push_bytes(taken(data, mut r, length)?)
+    if length & 1 == 1 {
+        out.push_byte(0)
+        let _ = r.skip(1)
+    }
+    for _ in 0..runs {
+        let .Some(at) = r.u16() else { break }
+        let .Some(own) = r.u16() else { break }
+        let _ = r.skip(4)
+        for value in [at, numbers.font(std.num.min(own, 255).to_u8()), 0, 0] { out.push_u16_le(value) }
+    }
+    .Some(out)
+}
+
+fn push_row(mut out: std.bytes.Bytes, place: [u8], height: u16, flags: u16, look: Option<u16>) {
+    push_head(mut out, 0x208, 16)
+    out.push_bytes(place)
+    out.push_u16_le(height)
+    out.push_u32_le(0)
+    let own = look ?? 0
+    let is_known = look.is_some() && own <= 0xFFF
+    out.push_u16_le(if is_known { flags | 0x80 } else { flags })
+    out.push_u16_le(if is_known { own } else { 0 })
+}
+
+fn OldCells.write_formula(mut c: OldCells, record: Record, sheet: OldSheet, book: OldBook, mut looks: OldLooks, mut out: std.bytes.Bytes) -> Option<()> {
+    let r = record.reader()
+    let place = taken(record.data, mut r, 4)?
+    let is_first = record.kind == 0x06
+    let look = if is_first { c.look_of(taken(record.data, mut r, 3)?, mut looks) } else { c.numbers.look(r.len16()?) }
+    let result = taken(record.data, mut r, 8)?
+    let flags = if is_first { r.u8()?.to_u16() } else { r.u16()? }
+    let size = if is_first { (r.u8() ?? 0).to_u64() } else { r.len16() ?? 0 }
+    // The value stays where the formula can't be read.
+    let tokens: Vec<u8> = [0]
+    if taken(record.data, mut r, size) is .Some(old) && sheet.places.tokens(book, old, .Cell) is .Some(own) { tokens = own }
+    let extra: [u8] = record.data[r.at..]
+    if tokens.len() + extra.len + 22 > MAX_RECORD {
+        tokens = [0]
+        extra = []
+    }
+    push_head(mut out, FORMULA, 22 + tokens.len() + extra.len)
+    out.push_bytes(place)
+    out.push_u16_le(look)
+    out.push_bytes(result)
+    out.push_u16_le(flags)
+    out.push_u32_le(0)
+    out.push_u16_le(tokens.len().to_u16())
+    out.push_bytes(tokens)
+    out.push_bytes(extra)
+    .Some(())
+}

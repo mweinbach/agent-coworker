@@ -108,3 +108,28 @@ test "languages and fonts" {
     assert page_of_charset(204) == .Some(1251)
     assert page_of_charset(3).is_none()
 }
+
+test "encodings have names" {
+    assert Encoding.of_name(" UTF-8 ") == .Some(.Utf8) && Encoding.of_name("x-sjis") == .Some(.ShiftJis)
+    assert Encoding.of_name("ISO-8859-1") == .Some(.Windows1252) && Encoding.of_name("ks_c_5601-1987") == .Some(.EucKr)
+    assert Encoding.of_name("").is_none() && Encoding.of_name("utf-9").is_none()
+}
+
+test "pages of DOS and of older Macs" {
+    assert decode_page([0x91, 0xa2, 0xab, 0xa5], 852) == "Ĺóźą" && decode_page([0x80, 0x98, 0xe1], 737) == "Ααά" && decode_page([0x9b, 0x9d], 865) == "øØ"
+    assert decode_page([0x88, 0x8e, 0x90], 10029) == "ąéź" && decode_page([0xa1, 0xb1, 0xf3], 10006) == "Γ±σ" && decode_page([0xda, 0xdc], 10081) == "Ğİ"
+    // The Macs of East Asia have the pages of Windows.
+    assert decode_page([0x93, 0xfa, 0x96, 0x7b], 10001) == "日本"
+    // A byte without a character.
+    assert decode([0xd5, 0x41], .Ibm857) == "\u{fffd}A"
+    for page in [720u16, 737, 775, 852, 855, 857, 860, 861, 862, 863, 864, 865, 869, 10004, 10006, 10010, 10029, 10079, 10081, 10082] {
+        let known = Encoding.of_page(page) ?? .Windows1252
+        assert known != .Windows1252
+        for byte in 0x80..=0xffu16 {
+            let text = decode([byte.to_u8()], known)
+            // What is written is read as the same, also when two bytes have one character.
+            if text != "\u{fffd}" { assert decode(encode(text, known)?, known) == text }
+        }
+    }
+    assert Encoding.of_name("CP852") == .Some(Encoding.Ibm852) && Encoding.of_name("x-mac-ce") == .Some(Encoding.MacCentralEurope)
+}

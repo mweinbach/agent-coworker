@@ -1,0 +1,222 @@
+/// Formulas whose references count rows and columns, such as `R[-1]C`, which XML Spreadsheet 2003 has.
+namespace sheet_older
+
+/// What formulas of a file with texts refer to by names that are others in the new workbook.
+struct TextNames {
+    /// New names by the old ones in small letters.
+    sheets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The names of other workbooks, whose places plus one are the numbers that formulas have for them.
+    books: Vec<str> = []
+}
+
+/// Where a row or a column is.
+@derive(Copy, Eq)
+struct PlacePart { index: u32, is_fixed: bool }
+
+/// A reference to a cell, or to a whole row or column.
+@derive(Copy)
+struct CountedPlace { row: Option<PlacePart>, col: Option<PlacePart>, end: u64 }
+
+/// The row or column after the letter at `at`. References that leave the sheet come in again on the other side, as in Excel.
+fn place_part(b: [u8], mut at: u64, own: u32, most: u32) -> Option<PlacePart> {
+    let i = at + 1
+    let is_offset = i < b.len && b[i] == '['
+    if is_offset { i += 1 }
+    let is_negative = is_offset && i < b.len && b[i] == '-'
+    if is_negative || (is_offset && i < b.len && b[i] == '+') { i += 1 }
+    let from = i
+    let number: u64 = 0
+    while i < b.len && b[i] >= '0' && b[i] <= '9' {
+        number = std.num.min(number * 10 + (b[i] - '0').to_u64(), 100_000_000)
+        i += 1
+    }
+    if is_offset {
+        if i == from || i >= b.len || b[i] != ']' { return .None }
+        at = i + 1
+        let shift = number % most.to_u64()
+        if is_negative { shift = most.to_u64() - shift }
+        return .Some(PlacePart { index: ((own.to_u64() + shift) % most.to_u64()).to_u32(), is_fixed: false })
+    }
+    at = i
+    if i == from { return .Some(PlacePart { index: std.num.min(own, most - 1), is_fixed: false }) }
+    if number == 0 || number > most.to_u64() { return .None }
+    .Some(PlacePart { index: (number - 1).to_u32(), is_fixed: true })
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '\\' || c == '?' || c >= 0x80
+}
+
+/// The reference that starts at `from`. None when something else does.
+fn counted_place(b: [u8], from: u64, cell: CellAt) -> Option<CountedPlace> {
+    let at = from
+    let row: Option<PlacePart> = .None
+    let col: Option<PlacePart> = .None
+    if at < b.len && b[at] & 0xDF == 'R' { row = .Some(place_part(b, mut at, cell.row, sheet_model.MAX_ROWS)?) }
+    if at < b.len && b[at] & 0xDF == 'C' { col = .Some(place_part(b, mut at, cell.col, sheet_model.MAX_COLS)?) }
+    if at == from { return .None }
+    if at < b.len && (is_word_byte(b[at]) || b[at] == '(' || b[at] == '!' || b[at] == '[') { return .None }
+    .Some(CountedPlace { row, col, end: at })
+}
+
+fn push_place_row(mut out: str, part: PlacePart) {
+    if part.is_fixed { out.push("$$") }
+    std.text.push_u64(mut out, part.index.to_u64() + 1)
+}
+
+fn push_place_column(mut out: str, part: PlacePart) {
+    if part.is_fixed { out.push("$$") }
+    sheet_model.push_col_name(mut out, part.index)
+}
+
+fn CountedPlace.write(p: CountedPlace, mut out: str) {
+    if p.col is .Some(col) { push_place_column(mut out, col) }
+    if p.row is .Some(row) { push_place_row(mut out, row) }
+}
+
+/// The end of a text or of a quoted name that starts at `from`. Two quotes in it stand for one.
+fn quoted_end(b: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < b.len {
+        at = std.bytes.find_byte(b, at, b.len, b[from])
+        if at + 1 < b.len && b[at + 1] == b[from] {
+            at += 2
+            continue
+        }
+        return std.num.min(at + 1, b.len)
+    }
+    b.len
+}
+
+/// The name of a sheet, or of some in a row, that stands before an exclamation mark, without its quotes.
+fn TextNames.sheet(mut names: TextNames, text: str) -> str {
+    let book: Option<u64> = .None
+    let own = text.clone()
+    let close = text.rfind("]") catch { NotFound { .. } => 0 }
+    if close > 0 {
+        // The folder of the other workbook stands before the bracket.
+        let open = text.find("[") catch { NotFound { .. } => return text.clone() }
+        if open > close { return text.clone() }
+        book = .Some(names.book("${text[..open]}${text[open + 1..close]}"))
+        own = text[close + 1..].clone()
+    }
+    let colon = own.find(":") catch { NotFound { .. } => own.len() }
+    let span = SheetSpan { first: own[..colon].clone() }
+    if colon < own.len() { span.last = .Some(own[colon + 1..].clone()) }
+    if book.is_none() {
+        span.first = names.sheets.get_cloned(std.text.lower(span.first)) ?? span.first
+        if span.last is .Some(last) { span.last = .Some(names.sheets.get_cloned(std.text.lower(last)) ?? last.clone()) }
+    }
+    sheet_prefix(book, span)
+}
+
+/// The number of another workbook.
+fn TextNames.book(mut names: TextNames, address: str) -> u64 {
+    for i in 0..names.books.len() { if names.books[i] == address { return i + 1 } }
+    if names.books.len() < MAX_OUTSIDE { names.books.push(address.clone()) }
+    names.books.len()
+}
+
+/// The formula with the names that sheets and names have now, and with letters for columns when its references count them.
+fn TextNames.formula(mut names: TextNames, text: str, cell: CellAt, is_counted: bool) -> str {
+    let b: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    while at < b.len {
+        let c = b[at]
+        if c == '"' {
+            let end = quoted_end(b, at)
+            out.push(text[at..end])
+            at = end
+            continue
+        }
+        if c == '\'' {
+            let end = quoted_end(b, at)
+            let own = text[at..end].clone()
+            if end < b.len && b[end] == '!' { own = names.sheet(own[1..own.len() - 1].clone().replace("''", "'")) }
+            out.push(own)
+            at = end
+            continue
+        }
+        // `[Book1.xls]Sheet1!A1`. Brackets after a name are a part of a table.
+        if c == '[' {
+            let close = std.bytes.find_byte(b, at, b.len, ']')
+            let end = std.num.min(close + 1, b.len)
+            while end < b.len && (is_word_byte(b[end]) || b[end] == ':') { end += 1 }
+            let own = text[at..end].clone()
+            out.push(if end < b.len && b[end] == '!' { names.sheet(own) } else { own })
+            at = end
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let from = at
+            while at < b.len && (is_word_byte(b[at]) || ((b[at] == '+' || b[at] == '-') && b[at - 1] & 0xDF == 'E' && at > from)) { at += 1 }
+            out.push(text[from..at])
+            continue
+        }
+        if !is_word_byte(c) {
+            out.push(text[at..at + 1])
+            at += 1
+            continue
+        }
+        if is_counted && counted_place(b, at, cell) is .Some(place) {
+            place.write(mut out)
+            at = place.end
+            if place.row.is_some() && place.col.is_some() { continue }
+            // A whole row or column is a range of one, unless it is the start or the end of a range.
+            out.push(":")
+            if at + 1 < b.len && b[at] == ':' && counted_place(b, at + 1, cell) is .Some(end) && end.row.is_some() == place.row.is_some() && end.col.is_some() == place.col.is_some() {
+                end.write(mut out)
+                at = end.end
+            } else {
+                place.write(mut out)
+            }
+            continue
+        }
+        let from = at
+        while at < b.len && is_word_byte(b[at]) { at += 1 }
+        let word = text[from..at].clone()
+        let next: u8 = if at < b.len { b[at] } else { 0 }
+        if next == '!' && word != "" {
+            out.push(names.sheet(word))
+        } else if next == '(' || names.names.is_empty() {
+            out.push(word)
+        } else {
+            out.push(names.names.get_cloned(std.text.lower(word)) ?? word)
+        }
+    }
+    out
+}
+
+/// The areas of a list such as `R1C1:R3C2,R5C1`, from the first sheet's own cells.
+fn counted_areas(text: str, cell: CellAt) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for piece in text.split(",") {
+        if out.len() >= MAX_LISTED_AREAS { break }
+        if counted_area(piece, cell) is .Some(area) { out.push(area) }
+    }
+    out
+}
+
+/// Areas that a rule or a list in a file with texts can have.
+const MAX_LISTED_AREAS: u64 = 20_000
+
+fn counted_area(text: str, cell: CellAt) -> Option<sheet_model.Area> {
+    let own = sheet_model.trim(text)
+    let from = if own.starts_with("=") { 1u64 } else { 0u64 }
+    let mark = own.rfind("!") catch { NotFound { .. } => from }
+    if mark > from { from = mark + 1 }
+    let first = counted_place(own, from, cell)?
+    let last = first
+    if first.end < own.len() {
+        if own.byte(first.end) != ':' { return .None }
+        last = counted_place(own, first.end + 1, cell)?
+        if last.end != own.len() { return .None }
+    }
+    let top: u32 = if first.row is .Some(row) { row.index } else { 0 }
+    let left: u32 = if first.col is .Some(col) { col.index } else { 0 }
+    let bottom = if last.row is .Some(row) { row.index } else { sheet_model.MAX_ROWS - 1 }
+    let right = if last.col is .Some(col) { col.index } else { sheet_model.MAX_COLS - 1 }
+    .Some(sheet_model.Area.new(top, left, bottom, right))
+}

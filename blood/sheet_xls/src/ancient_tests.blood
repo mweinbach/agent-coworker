@@ -1,0 +1,280 @@
+/// Workbooks of Excel 2 to 4, and sheets without a workbook around them.
+namespace sheet_xls
+
+/// The start of a sheet of Excel 2, 3 or 4.
+fn ancient_start(level: u8, kind: u16) -> Vec<u8> {
+    match level {
+        2 => Data.new().n16([2, kind]).record(BEGIN_2)
+        3 => Data.new().n16([0, kind, 0]).record(BEGIN_3)
+        _ => Data.new().n16([0, kind, 0]).record(BEGIN_4)
+    }
+}
+
+/// A file of one sheet.
+fn ancient_file(level: u8, records: [Vec<u8>]) -> Vec<u8> { joined_bytes([ancient_start(level, CELLS_START), joined_bytes(records), made_record(EOF, [])]) }
+
+fn ancient_made(file: Vec<u8>) -> sheet_older.Converted fails { sheet_older.Error } { convert_xls(file.clone(), true, office_files.Progress.new())? }
+
+/// A cell of Excel 2: its place, its looks and the rest.
+fn cell_2(kind: u16, row: u16, col: u16, looks: [u8; 3], rest: [u8]) -> Vec<u8> { Data.new().n16([row, col]).n8(looks).n8(rest).record(kind) }
+
+fn formula_2(row: u16, col: u16, number: f64, tokens: [u8]) -> Vec<u8> {
+    cell_2(0x06, row, col, [0x40, 0, 0], Data.new().real(number).n8([0, tokens.len.to_u8()]).n8(tokens).bytes)
+}
+
+/// A text with its length in two bytes.
+fn Data.long_old(move d: Data, text: str) -> Data { d.n16([text.len().to_u16()]).n8(std.bytes.of_str(text)) }
+
+/// A formula of Excel 3 or 4.
+fn formula_3(level: u8, row: u16, col: u16, number: f64, tokens: [u8]) -> Vec<u8> {
+    Data.new().n16([row, col, 0]).real(number).n16([0, tokens.len.to_u16()]).n8(tokens).record(if level == 3 { 0x206 } else { 0x406 })
+}
+
+test "a sheet of Excel 2 opens with its values, formulas and looks" {
+    let real = Data.new().real(1.25).bytes.into_vec()
+    let made = ancient_made(ancient_file(2, [
+        Data.new().n16([1252]).record(0x42),
+        Data.new().n16([200, 0]).n8(old_text("Helv")).record(0x31),
+        Data.new().n16([240, 3]).n8(old_text("Courier")).record(0x31),
+        Data.new().n16([10]).record(0x45),
+        made_record(0x1E, old_text("General")),
+        made_record(0x1E, old_text("0.00")),
+        made_record(0x1E, old_text("0.000 \"kg\"")),
+        made_record(0x24, Data.new().n8([1, 2]).n16([5120]).bytes),
+        Data.new().n8([1, 0, 1, 1, 1]).n16([1, 1]).n8([1]).n32([0x00FF0000]).record(0x3E),
+        Data.new().n16([1, 1]).n16([1, 1]).n8([0]).record(0x41),
+        cell_2(0x04, 0, 0, [0x40, 0x40, 0x0B], [5, 'C', 'a', 'f', 0xE9, ' ']),
+        cell_2(0x02, 1, 0, [0x40, 0, 0], [7, 0]),
+        cell_2(0x03, 1, 1, [0x40, 2, 0x83], real),
+        cell_2(0x05, 2, 0, [0x40, 0, 0], [1, 0]),
+        cell_2(0x05, 2, 1, [0x40, 0, 0], [7, 1]),
+        cell_2(0x01, 2, 2, [0x00, 0, 0x78], []),
+        // =SUM(A2:B2)*2, =IF(A3,"y",1.25) and =Rate.
+        formula_2(3, 0, 16.5, [0x25, 1, 0xC0, 1, 0xC0, 0, 1, 0x22, 1, 4, 0x1E, 2, 0, 5]),
+        formula_2(3, 1, 0.0, joined_bytes([[0x44u8, 2, 0xC0, 0, 0x19, 2, 7, 0x17, 1, 'y', 0x19, 8, 12, 0x1F], real.clone(), [0x19u8, 8, 3, 0x42, 3, 1]])),
+        formula_2(3, 2, 7.0, [0x43, 1, 0, 0, 0, 0, 0, 0]),
+        Data.new().n8([0, 0, 0, 4, 4]).n8(std.bytes.of_str("Rate")).n8([0x44, 1, 0, 0, 4]).record(0x18),
+        formula_2(4, 0, 14.0, [1, 4, 0, 0]),
+        Data.new().n16([4, 6]).n8([0, 0, 0, 8]).n8([0x24, 1, 0xC0, 0, 0x1E, 2, 0, 5]).record(0x21),
+    ]))?
+    assert what_is_wrong(made.bytes)? == "" && made.notes == []
+    let sheet = first_sheet(made)?
+    for own in [
+        "<c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">Café </t></is></c>", "<c r=\"A2\"><v>7</v></c><c r=\"B2\" s=\"2\"><v>1.25</v></c>",
+        "<c r=\"A3\" t=\"b\"><v>1</v></c><c r=\"B3\" t=\"e\"><v>#DIV/0!</v></c><c r=\"C3\" s=\"3\"/>", "<f>SUM(A2:B2)*2</f><v>16.5</v>",
+        "<f>IF(A3,&quot;y&quot;,1.25)</f>", "<f>Rate</f><v>7</v>", "<f t=\"array\" ref=\"A5:A7\">A2*2</f>",
+        "showFormulas=\"1\" showGridLines=\"0\"", "<pane xSplit=\"1\" ySplit=\"1\" topLeftCell=\"B2\" activePane=\"bottomRight\" state=\"frozen\"/>",
+        "<col min=\"2\" max=\"3\" width=\"20\"/>",
+    ] { assert sheet.contains(own) }
+    let looks = part_of(made, "xl/styles.xml")?
+    assert looks.contains("<font><b/><i/><sz val=\"12\"/><color indexed=\"10\"/><name val=\"Courier\"/></font>") && looks.contains("0.000 &quot;kg&quot;")
+    assert looks.contains("<xf numFmtId=\"164\" fontId=\"0\" fillId=\"2\"") && looks.contains("<protection locked=\"0\"/>")
+    assert part_of(made, "xl/workbook.xml")?.contains("<definedName name=\"Rate\">Sheet1!$$A$$2</definedName>")
+}
+
+/// The looks of Excel 3 and 4: two fonts, a format of numbers, and the formats of fifteen styles and two cells.
+fn ancient_looks(level: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(Data.new().n16([200, 0, 0x7FFF]).n8(old_text("Helv")).record(0x231))
+    out.push_bytes(Data.new().n16([280, 1, 12]).n8(old_text("Times")).record(0x231))
+    for code in ["General", "0.0 \"m\""] { out.push_bytes(if level == 3 { made_record(0x1E, old_text(code)) } else { Data.new().n16([0]).n8(old_text(code)).record(0x41E) }) }
+    for i in 0..17u64 {
+        let own: [u8; 2] = if i == 16 { [1, 1] } else { [0, 0] }
+        let kind: u16 = if i < 15 { 0xFFF5 } else { 1 }
+        // Yellow on red with a thick blue line below, which is wrapped and in the middle.
+        let area: [u8; 6] = if i == 16 { [0x41, 0x53, 0, 0, 0x65, 0] } else { [0, 0xCE, 0, 0, 0, 0] }
+        out.push_bytes(if level == 3 { Data.new().n8(own).n8([(kind & 255).to_u8(), 0xFC]).n16([if i == 16 { 0x0A } else { 0 }]).n8(area).record(0x243) } else {
+            Data.new().n8(own).n16([kind]).n8([if i == 16 { 0x1A } else { 0x20 }, 0xFC]).n8(area).record(0x443)
+        })
+    }
+    out
+}
+
+/// A reference to another sheet, with what Excel 3 and 4 have around it.
+fn beside(link: u16, token: [u8]) -> Vec<u8> { Data.new().n8([0x1A, 0, 0, 0, 0, 0, 0]).n16([link]).n8([0, 0]).n8(token).n8([0x1B, 0, 0, 0, 0]).bytes.into_vec() }
+
+test "sheets of Excel 3 and 4 open with their looks and links" {
+    for level in [3u8, 4] {
+        let sum: Vec<u8> = if level == 3 { [0x42, 2, 4] } else { [0x42, 2, 4, 0] }
+        let made = ancient_made(ancient_file(level, [
+            ancient_looks(level),
+            old_link("\u{1}\u{1}C\\DATA\u{3}RATES.XLS"),
+            Data.new().n16([0]).n8(old_text("Tax")).record(0x223),
+            Data.new().n16([0]).n8([0, 4]).n16([3]).n8(std.bytes.of_str("Rate")).n8([0x1E, 5, 0]).record(0x218),
+            Data.new().n16([0x20]).n8([0, 1]).n16([7]).n8([6, 0x25, 0, 0, 3, 0, 0, 2]).record(0x218),
+            Data.new().n16([0, 0, 16]).long_old("Title").record(0x204),
+            Data.new().n16([1, 0, 15]).real(4.0).record(0x203),
+            Data.new().n16([1, 1, 15]).n32([26]).record(0x27E),
+            formula_3(level, 2, 0, 9.0, joined_bytes([beside(1, [0x44, 4, 0, 1]), [0x43u8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0], sum.clone()])),
+            formula_3(level, 3, 0, 1.0, [0x43, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Data.new().n16([1, 0, 2, 0x8000 | 300]).n16([0, 0, 0x80, 16]).record(0x208),
+        ]))?
+        assert what_is_wrong(made.bytes)? == "" && made.notes == []
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">Title</t></is></c>") && sheet.contains("<c r=\"B2\"><v>6</v></c>")
+        assert sheet.contains("<f>SUM([1]RATES!$$B$$5,Rate)</f><v>9</v>") && sheet.contains("<f>[1]!Tax</f>") && sheet.contains("<row r=\"2\" s=\"1\" customFormat=\"1\">")
+        let names = part_of(made, "xl/workbook.xml")?
+        assert names.contains("<definedName name=\"Rate\">5</definedName>") && names.contains("<definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">Sheet1!$$A$$1:$$C$$4</definedName>")
+        let looks = part_of(made, "xl/styles.xml")?
+        assert looks.contains("<font><b/><sz val=\"14\"/><color indexed=\"12\"/><name val=\"Times\"/></font>")
+        assert looks.contains("<patternFill patternType=\"solid\"><fgColor indexed=\"13\"/><bgColor indexed=\"10\"/></patternFill>")
+        assert looks.contains("<bottom style=\"thick\"><color indexed=\"12\"/></bottom>") && looks.contains("0.0 &quot;m&quot;")
+        // Text could only stand in the middle since Excel 4.
+        assert looks.contains(if level == 3 { "<alignment horizontal=\"center\" wrapText=\"1\"/>" } else { "<alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/>" })
+        let outside = part_of(made, "xl/externalLinks/externalLink1.xml")?
+        assert outside.contains("<sheetName val=\"RATES\"/>") && outside.contains("<definedName name=\"Tax\"/>")
+        assert part_of(made, "xl/externalLinks/_rels/externalLink1.xml.rels")?.contains("RATES.XLS")
+    }
+}
+
+/// A workbook of Excel 4 with several sheets.
+fn bound_file(sheets: [(str, Vec<u8>)]) -> Vec<u8> {
+    let out = joined_bytes([ancient_start(4, FILES_START), Data.new().n16([1252]).record(0x42)])
+    for i in 0..sheets.len {
+        out.push_bytes(Data.new().n32([0]).n8(old_text(sheets[i].0)).record(SHEET_HEAD))
+        out.push_bytes(ancient_file(4, [sheets[i].1.clone()]))
+    }
+    out.push_bytes(made_record(EOF, []))
+    out
+}
+
+test "a workbook of Excel 4 keeps its sheets with the formulas between them" {
+    let first = joined_bytes([
+        ancient_looks(4),
+        old_link("\u{1}\u{9}Costs 91"),
+        Data.new().n16([0]).n8(old_text("Total")).record(0x223),
+        Data.new().n16([0, 0, 16]).real(3.5).record(0x203),
+        formula_3(4, 1, 0, 8.0, beside(0xFFFF, [0x44, 2, 0, 1])),
+        formula_3(4, 2, 0, 8.0, [0x43, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ])
+    let second = joined_bytes([
+        ancient_looks(4),
+        Data.new().n16([0]).n8([0, 5]).n16([4]).n8(std.bytes.of_str("Total")).n8([0x44, 2, 0, 1]).record(0x218),
+        Data.new().n16([2, 1, 15]).real(8.0).record(0x203),
+        formula_3(4, 3, 0, 8.0, [0x43, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ])
+    let file = bound_file([("Sales", first), ("Costs 91", second)])
+    let made = ancient_made(file)?
+    assert what_is_wrong(made.bytes)? == "" && made.notes == []
+    let sheet = first_sheet(made)?
+    assert sheet.contains("<f>'Costs 91'!$$B$$3</f>") && sheet.contains("<f>'Costs 91'!Total</f>")
+    assert part_of(made, "xl/worksheets/sheet2.xml")?.contains("<f>Total</f>")
+    let book = part_of(made, "xl/workbook.xml")?
+    assert book.contains("<sheet name=\"Sales\"") && book.contains("<sheet name=\"Costs 91\"")
+    assert book.contains("<definedName name=\"Total\" localSheetId=\"1\">'Costs 91'!$$B$$3</definedName>")
+    // Also inside a container.
+    assert first_sheet(ancient_made(container("Book", file)?)?)? == sheet
+}
+
+test "sheets that programs write without a workbook open" {
+    let made = ancient_made(joined_bytes([
+        made_record(BEGIN, Data.new().n16([0, 0x10, 0, 0]).bytes),
+        Data.new().n16([0, 0, 0]).long_old("Größe").record(0x204),
+        Data.new().n16([0, 1, 0]).real(12.5).record(0x203),
+        Data.new().n16([1, 0, 0]).long_old("plain").record(0x204),
+        made_record(EOF, []),
+    ]))?
+    assert what_is_wrong(made.bytes)? == "" && made.notes == []
+    let sheet = first_sheet(made)?
+    assert sheet.contains("<t xml:space=\"preserve\">Größe</t>") && sheet.contains("<v>12.5</v>") && sheet.contains("plain")
+    // The end may be missing, and Excel 97 has other texts.
+    let later = ancient_made(joined_bytes([
+        made_start(0x600, 0x10), Data.new().n16([0, 0, 0]).long_text("new").record(0x204), Data.new().n16([0, 1, 0]).real(2.0).record(0x203),
+    ]))?
+    assert what_is_wrong(later.bytes)? == "" && first_sheet(later)?.contains("new") && first_sheet(later)?.contains("<c r=\"B1\" s=\"1\"><v>2</v></c>")
+}
+
+test "files of old Excel without cells say what they are" {
+    for level in [2u8, 3, 4] {
+        for own in [(CHART_START, ONLY_CHART), (MACROS_START, ONLY_MACROS), (FILES_START, ONLY_FILES)] {
+            assert outcome(joined_bytes([ancient_start(level, own.0), made_record(EOF, [])])) == own.1
+        }
+        assert outcome(ancient_start(level, CELLS_START)) == "done"
+    }
+    assert outcome(joined_bytes([made_start(0x500, FILES_START), made_record(EOF, [])])) == ONLY_FILES
+    assert outcome([9, 0, 4, 0, 2]) == DAMAGED
+}
+
+/// A sheet with a record of nearly every kind, for each old version.
+fn mixed_ancient(level: u8) -> Vec<u8> {
+    let place: [u8] = [2, 0, 1, 0]
+    let own: [Vec<u8>] = [
+        Data.new().n16([1252]).record(0x42), if level == 2 { Data.new().n16([200, 0]).n8(old_text("Helv")).record(0x31) } else { ancient_looks(level) },
+        old_link("RATES.XLS"), made_record(if level == 2 { 0x23 } else { 0x223 }, if level == 2 { old_text("Tax") } else { Data.new().n16([0]).n8(old_text("Tax")).bytes.into_vec() }),
+        Data.new().n16([1]).record(0x59), Data.new().n8([1, 0]).n16([4]).n8([1]).real(2.5).n8([2]).n8(old_text("yes")).record(0x5A),
+        Data.new().n16([0, 4]).n8([0x40, 0, 0]).record(0x20), Data.new().n8([0, 3]).n16([3000]).record(0x24), Data.new().n16([300]).record(0x25),
+        Data.new().n16([1, 4, 2500, 0, 0]).record(0x7D), Data.new().n16([9]).record(0x55),
+        Data.new().n16([1, 0, 9, 300, 0]).n8([1]).n16([0]).n8([0x40, 0, 0]).record(0x08), Data.new().n16([2, 0, 9, 300, 0, 0, 0x80, 0]).record(0x208),
+        cell_2(0x04, 5, 0, [0x40, 0, 0], old_text("words")), cell_2(0x02, 5, 1, [0x40, 0, 0], [7, 0]), Data.new().n16([3]).record(0x44),
+        cell_2(0x03, 5, 2, [0x7F, 0, 0], Data.new().real(1.5).bytes), formula_2(6, 0, 2.0, [0x44, 1, 0, 1, 0x1E, 2, 0, 5]), made_record(0x07, old_text("result")),
+        formula_3(level, 7, 0, 2.0, [0x44, 1, 0, 1, 0x1E, 2, 0, 5]), Data.new().long_old("result").record(0x207),
+        Data.new().n16([0, 0, 0]).long_old("Title").record(0x204), Data.new().n16([1, 0, 0]).real(4.0).record(0x203),
+        Data.new().n16([8, 9]).n8([0, 1, 0, 4]).n8([0x24, 1, 0, 0]).record(0x21), Data.new().n16([8, 9]).n8([2, 3]).n16([0, 4]).n8([0x24, 1, 0, 0]).record(0x221),
+        Data.new().n16([10, 12]).n8([1, 1, 0, 0]).n8(place).record(0x36), Data.new().n16([10, 12]).n8([3, 4, 0, 1]).n8(place).n8(place).record(0x37),
+        Data.new().n8([1, 0, 1, 1, 1]).n16([1, 1]).n8([1]).n32([0x00FF0000]).record(0x3E), Data.new().n16([0xB6, 0, 0]).n32([0]).record(0x23E),
+        Data.new().n16([1, 1, 1, 1]).n8([0]).record(0x41), Data.new().n16([9, 100, 1, 1, 1, 2]).record(0xA1), made_record(0x14, old_text("&CHead")),
+        Data.new().n16([0, 0, 8000, 6000]).n8([0]).record(0x3D),
+        if level == 2 { Data.new().n8([0, 0, 0, 4, 4]).n8(std.bytes.of_str("Rate")).n8([0x44, 1, 0, 0, 4]).record(0x18) } else { Data.new().n16([0]).n8([0, 4]).n16([3]).n8(std.bytes.of_str("Rate")).n8([0x1E, 5, 0]).record(0x218) },
+    ]
+    joined_bytes(own)
+}
+
+test "damaged files of old Excel end with a workbook or a message" {
+    let noise = Noise { state: 4711 }
+    for level in [2u8, 3, 4, 5] {
+        let sheet = mixed_ancient(std.num.min(level, 4))
+        let whole = if level == 5 { bound_file([("One", sheet.clone()), ("Two", sheet)]) } else { ancient_file(level, [sheet]) }
+        assert what_is_wrong(ancient_made(whole)?.bytes)? == ""
+        for round in 0..60u64 {
+            let file = whole.clone()
+            match round % 3 {
+                0 => file.truncate(12 + noise.pick(whole.len() - 12))
+                1 => for _ in 0..1 + noise.pick(12) { file[10 + noise.pick(whole.len() - 10)] = noise.pick(256).to_u8() }
+                _ => {
+                    // Whole records with other contents.
+                    let at: u64 = 10
+                    while at + 4 < file.len() {
+                        let size = std.bytes.load_u16_le(file, at + 2).to_u64()
+                        if noise.pick(4) == 0 { for i in 0..std.num.min(size, file.len() - at - 4) { if noise.pick(3) == 0 { file[at + 4 + i] = noise.pick(256).to_u8() } } }
+                        at += 4 + size
+                    }
+                }
+            }
+            let made = convert_xls(file, true, office_files.Progress.new()) catch { sheet_older.Error { message } => {
+                assert is_known_end(message) || message == NO_START || message == ONLY_CHART || message == ONLY_FILES || message == ONLY_MACROS
+                continue
+            } }
+            assert what_is_wrong(made.bytes)? == ""
+        }
+    }
+}
+
+test "files of old Excel with a password open with it" {
+    for level in [2u8, 3, 4] {
+        let stream = ancient_file(level, [made_record(FILE_PASS, pattern_lock(0x500)), mixed_ancient(level)])
+        let whole = first_sheet(ancient_made(ancient_file(level, [mixed_ancient(level)]))?)?
+        lock_records(mut stream, "abc")?
+        assert outcome(stream.clone()) == sheet_older.PASSWORD_PROTECTED
+        let made = convert_locked_xls(stream, "abc", true, office_files.Progress.new(), drawing_raster.NoVectors {})?
+        assert first_sheet(made)? == whole && whole.contains("Title")
+    }
+}
+
+test "colors of Excel 5 stay as they were" {
+    let paint = Data.new().n16([0, 0, 1]).n8([0x20, 0xFC]).n32([24 | 65 << 7 | 1 << 16, 0]).record(0xE0)
+    let before: Vec<u8> = []
+    before.push_bytes(Data.new().n16([200, 0, 57, 400, 0]).n8([0, 2, 0, 0]).n8(old_text("Arial")).record(0x31))
+    for _ in 0..15 { before.push_bytes(Data.new().n16([0, 0, 0xFFF5]).n8([0x20, 0xFC]).n32([0, 0]).record(0xE0)) }
+    before.push_bytes(paint)
+    let view = Data.new().n16([0x96, 0, 0]).n8([0x82, 0x20, 0x61, 0]).record(0x23E)
+    let sheets: Vec<TestSheet> = [TestSheet { records: joined_bytes([view, number_cell(0, 0, 1.0)]) }]
+    let made = converted(TestBook { version: 0x500, before, sheets: sheets.clone() })?
+    assert what_is_wrong(made.bytes)? == ""
+    let looks = part_of(made, "xl/styles.xml")?
+    // Numbers 24, 25 and 57 of the list, which Excel 97 has other colors for.
+    assert looks.contains("<rgbColor rgb=\"008080FF\"/><rgbColor rgb=\"00802060\"/>") && looks.contains("<rgbColor rgb=\"00286676\"/>")
+    assert first_sheet(made)?.contains("defaultGridColor=\"0\" colorId=\"25\"")
+    // Without such colors no list is needed, and the grid has the one of Excel 97 that is most like it.
+    let plain = converted(TestBook { version: 0x500, sheets })?
+    assert !part_of(plain, "xl/styles.xml")?.contains("rgbColor") && first_sheet(plain)?.contains("colorId=\"25\"")
+}

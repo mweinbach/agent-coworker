@@ -41,32 +41,142 @@ fn parts_shown(made: sheet_older.Converted) -> std.BTreeMap<str, str> fails { of
     out
 }
 
-/// A checksum of a new workbook and its notes.
-fn sum_of(made: sheet_older.Converted) -> str fails { office_files.Error, std.Malformed } {
+fn checksum(text: [u8]) -> str { office_files.sha256_hex(text)[0..12].clone() }
+
+/// All parts with their names, one behind the other, and another text for one of the parts about other workbooks.
+fn parts_text(made: sheet_older.Converted, own: str, other: str) -> std.bytes.Bytes fails { office_files.Error, std.Malformed } {
     let all = std.bytes.Bytes.new()
-    all.push_str(std.text.join(made.notes, "\n"))
     for (name, text) in parts_shown(made)?.entries_cloned() {
         all.push_str(name)
-        all.push_str(text)
+        all.push_str(if own != "" && name.starts_with("xl/externalLinks/") { text.replace(own, other) } else { text.clone() })
     }
-    office_files.sha256_hex(all)[0..12].clone()
+    all
 }
 
-/// Whether names were left out or changed that Excel would repair. Rust keeps them as they are.
-fn has_own_names(made: sheet_older.Converted) -> bool {
-    for note in made.notes { if note.starts_with("Some names are there more") || note.ends_with("because Excel does not allow its name.") { return true } }
+/// The parts as they are, and as Rust has them when they only differ in the sheet of a name in another workbook. Before Excel 97 a name
+/// has the number of a record there, which Rust takes for that of a sheet, also when there is none.
+fn parts_of_rust(made: sheet_older.Converted) -> Vec<std.bytes.Bytes> fails { office_files.Error, std.Malformed } {
+    let area = "<externalBook r:id=\"rId1\"><definedNames><definedName name=\"_xlnm.Consolidate_Area\" sheetId=\"340\"/></definedNames></externalBook>"
+    [
+        parts_text(made, "", "")?,
+        parts_text(made, "<definedName name=\"Data\"/>", "<definedName name=\"Data\" sheetId=\"2\"/>")?,
+        parts_text(made, "<externalBook r:id=\"rId1\"/>", area)?
+    ]
+}
+
+/// Whether a new workbook has the parts with this checksum.
+fn has_parts(made: sheet_older.Converted, sum: str) -> bool fails { office_files.Error, std.Malformed } {
+    for parts in parts_of_rust(made)? { if checksum(parts) == sum { return true } }
     false
 }
 
-const OLD_SHAPES: str = "Pictures, shapes, and charts from before Excel 97 are left out."
+/// The workbook with the colors that Rust gives files from before Excel 97: always those of Excel 97, and for the grid the first two
+/// bytes of its color as if they were a number.
+fn with_later_colors(move made: sheet_older.Converted, file: Vec<u8>) -> sheet_older.Converted fails { office_files.Error, std.Malformed } {
+    let stream = main_stream(office_files.CompoundFile.open(file.clone())?) ?? return made
+    let has_palette = false
+    let is_first = true
+    // What the views of each sheet have in Rust.
+    let views: Vec<Vec<str>> = []
+    let at: u64 = 0
+    while next_piece(stream, mut at) is .Some(piece) {
+        if is_first && (piece.kind != BEGIN || piece.data.len < 2 || std.bytes.load_u16_le(piece.data, 0) >= 0x600) { return made }
+        is_first = false
+        if piece.kind == EOF { break }
+        if piece.kind == 0x92 { has_palette = true }
+        if piece.kind != 0x85 || piece.data.len < 6 || piece.data[5] == 1 || piece.data[5] == 2 || piece.data[5] == 6 { continue }
+        let place = std.bytes.load_u32_le(piece.data, 0).to_u64()
+        let _ = next_piece(stream, mut place)
+        let depth: u64 = 0
+        let list: Vec<str> = []
+        while next_piece(stream, mut place) is .Some(own) {
+            if own.kind == EOF {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            if own.kind == BEGIN { depth += 1 }
+            if depth > 0 || own.kind != 0x23E || own.data.len < 9 { continue }
+            let color = std.bytes.load_u16_le(own.data, 6)
+            list.push(if own.data[0] & 0x20 == 0 && color <= 64 { " defaultGridColor=\"0\" colorId=\"$color\"" } else { "" })
+        }
+        views.push(list)
+    }
+    let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+    let used: u64 = 0
+    for (name, shown) in parts_shown(made)?.entries_cloned() {
+        let text = shown.clone()
+        if name.starts_with("xl/worksheets/sheet") {
+            let parts = text.split("<sheetView ")
+            for i in 1..parts.len() {
+                if used >= views.len() || i > views[used].len() { break }
+                let wanted = views[used][i - 1].clone()
+                let own = between(parts[i], " defaultGridColor=\"0\" colorId=\"", "\"")
+                // Without a color of its own there is nothing to replace, but maybe one to add.
+                parts[i] = if own.starts_with("(no") { parts[i].replace(" workbookViewId=", "$wanted workbookViewId=") } else { parts[i].replace(" defaultGridColor=\"0\" colorId=\"$own\"", wanted) }
+            }
+            used += 1
+            text = std.text.join(parts, "<sheetView ")
+        } else if !has_palette && name == "xl/styles.xml" {
+            text = text.replace("<colors>${between(text, "<colors>", "</colors>")}</colors>", "")
+        } else if !has_palette && name.starts_with("xl/charts/chart") {
+            for i in 24..64u64 {
+                let old = old_palette()[i - 8]
+                let new = colors_of([])[i]
+                text = text.replace("val=\"${std.text.ascii_upper_str(std.enc.hex_str(old))}\"", "val=\"${std.text.ascii_upper_str(std.enc.hex_str(new))}\"")
+            }
+        }
+        if text != shown { package.set(name, std.bytes.of_str(text)) }
+    }
+    made.bytes = package.save()?
+    made
+}
 
-/// Whether a workbook is the same as in Rust but for the note about shapes of older versions, which Rust only writes for damaged ones.
-fn has_only_own_note(move made: sheet_older.Converted, wanted: str) -> bool fails { office_files.Error, std.Malformed } {
-    if !made.notes.contains(OLD_SHAPES) { return false }
-    let notes: Vec<str> = []
-    for note in made.notes { if note != OLD_SHAPES { notes.push(note.clone()) } }
-    made.notes = notes
-    sum_of(made)? == wanted
+/// What only Rust says, as Blood keeps these things.
+const RUST_NOTES: [str; 5] = [
+    // Rust says this of every older workbook with shapes.
+    "Pictures, shapes, and charts from before Excel 97 are left out."
+    // This it says as soon as the settings of a workbook name a pivot table. Here those that can't be kept have a note with their sheet.
+    "Pivot tables are now ordinary cells with the values they had."
+    "Pictures behind the cells of sheets are left out."
+    "Pictures in headers and footers are left out."
+    "The scenarios of sheets are left out. Their cells keep the values they have now."
+]
+/// Records that Rust only says a word about, and Blood keeps. Without them both have to make the same.
+const KEPT_RECORDS: [u16; 4] = [0xAE, 0xAF, 0xE9, 0x866]
+
+fn is_own_note(note: str) -> bool {
+    for own in RUST_NOTES { if note == own { return true } }
+    note.contains("pivot table") || note.starts_with("Some shapes and charts from before Excel 97")
+}
+
+fn common_notes(notes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for note in notes { if !is_own_note(note) { out.push(note.clone()) } }
+    out
+}
+
+/// Makes [[KEPT_RECORDS]] ones that nobody knows. The workbook is at `from` in the file.
+fn forget_kept_records(mut file: Vec<u8>, from: u64, length: u64) {
+    let starts: Vec<u64> = [0]
+    let next: u64 = 0
+    while next < starts.len() && next < 100 {
+        let at = starts[next]
+        let is_first = next == 0
+        next += 1
+        while at + 4 <= length {
+            let place = from + at
+            let kind = std.bytes.load_u16_le(file, place)
+            let size = std.bytes.load_u16_le(file, place + 2).to_u64()
+            for own in KEPT_RECORDS {
+                if kind == own {
+                    file[place] = 0xF0
+                    file[place + 1] = 0x0F
+                }
+            }
+            if is_first && kind == 0x85 && at + 8 <= length { starts.push(std.bytes.load_u32_le(file, place + 4).to_u64()) }
+            at += 4 + size
+        }
+    }
 }
 
 /// The files that become new workbooks here: two that Excel made, and those of the tests in Rust.
@@ -89,23 +199,26 @@ fn interop_files(all: std.json.Value) -> Vec<Vec<u8>> needs { std.sys.Fs } fails
 test "workbooks become the same workbooks as in Rust" {
     provide { std.sys.Host } {
         let all = office_fixtures.json("${INTEROP}workbooks.json")?
+        let places = office_fixtures.json("${INTEROP}damaged.json")?.at(0)?.clone()
         let files = interop_files(all)?
         assert files.len() == 32
         let report = ""
         for i in 0..files.len() {
             let entry = all.at(i)?
             let keeps_macros = entry.at(1)?.as_bool() ?? false
+            forget_kept_records(mut files[i], places.at(i)?.at(0)?.as_u64() ?? 0, places.at(i)?.at(1)?.as_u64() ?? 0)
             let made = convert_xls(files[i].clone(), keeps_macros, office_files.Progress.new()) catch {
                 sheet_older.Error { message } => {
                     report.push("$i: $message\n")
                     continue
                 }
             }
+            made = with_later_colors(made, files[i])?
             if made.has_macros != (entry.at(2)?.as_bool() ?? false) { report.push("$i: macros\n") }
-            let notes = office_fixtures.difference(std.json.encode(made.notes), entry.at(3)?.encode())
+            let notes = office_fixtures.difference(std.json.encode(common_notes(made.notes)), std.json.encode(common_notes(texts_of(entry.at(3)?)?)))
             if notes != "" { report.push("$i notes: $notes\n") }
             if entry.at(4)?.as_str() is .Some(sum) {
-                if sum_of(made)? != sum { report.push("$i is different\n") }
+                if !has_parts(made, sum)? { report.push("$i is different\n") }
                 continue
             }
             let parts = parts_shown(made)?
@@ -119,6 +232,12 @@ test "workbooks become the same workbooks as in Rust" {
         }
         assert report == ""
     }
+}
+
+fn texts_of(list: std.json.Value) -> Vec<str> fails { std.NotFound } {
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push("${list.at(i)?.as_str() ?? ""}") }
+    out
 }
 
 /// Damages the records of a workbook where they are in the file, as Rust does.
@@ -148,35 +267,63 @@ fn damage_in_place(mut n: Noise, mut file: Vec<u8>, at: u64, length: u64) {
     }
 }
 
+/// What differs on purpose: names that Excel would repair are left out or changed.
+fn has_own_names(made: sheet_older.Converted) -> bool {
+    for note in made.notes { if note.starts_with("Some names are there more") || note.ends_with("because Excel does not allow its name.") { return true } }
+    false
+}
+
+/// What differs between a new workbook and the one of Rust, which is a checksum and the numbers of its notes.
+fn difference_to(made: sheet_older.Converted, wanted: std.json.Value, notes: Vec<str>) -> str fails { office_files.Error, std.Malformed, std.NotFound } {
+    let own: Vec<str> = []
+    for i in 0..wanted.at(1)?.len() { own.push(notes[wanted.at(1)?.at(i)?.as_u64() ?? 0].clone()) }
+    let out = office_fixtures.difference(std.json.encode(common_notes(made.notes)), std.json.encode(common_notes(own)))
+    if !has_parts(made, wanted.at(0)?.as_str() ?? "")? { out.push(" Its parts differ.") }
+    out
+}
+
 /// Converts one part of the damaged workbooks, and says what differs from Rust.
 fn compare_damaged(share: u64, shares: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
     let files = interop_files(office_fixtures.json("${INTEROP}workbooks.json")?)?
     let all = office_fixtures.json("${INTEROP}damaged.json")?
+    let notes = texts_of(all.at(all.len() - 1)?)?
     let report = ""
-    for seed in 0..all.len() - 1 {
+    for seed in 0..all.len() - 2 {
         if seed % shares != share { continue }
+        let wanted = all.at(seed + 1)?
+        // Rust stops here, or this differs on purpose.
+        if wanted.as_str().is_none() && wanted.len() == 0 { continue }
         let noise = Noise { state: seed * 48271 + 11 }
         let number = seed % files.len()
         let file = files[number].clone()
         let at = all.at(0)?.at(number)?.at(0)?.as_u64() ?? 0
         let length = all.at(0)?.at(number)?.at(1)?.as_u64() ?? 0
         for _ in 0..noise.pick(3) + 1 { damage_in_place(mut noise, mut file, at, length) }
-        let known = "${all.at(seed + 1)?.as_str() ?? ""}"
-        let made = try {
-            let new = convert_xls(file, true, office_files.Progress.new())?
-            if has_own_names(new) || has_only_own_note(new.clone(), known)? { continue }
-            sum_of(new)?
+        forget_kept_records(mut file, at, length)
+        let end = try {
+            let made = with_later_colors(convert_xls(file.clone(), true, office_files.Progress.new())?, file)?
+            if has_own_names(made) { continue }
+            if wanted.as_str().is_some() { "no message" } else { difference_to(made, wanted, notes)? }
         } catch {
-            sheet_older.Error { message } => message
+            // Only here is it known which locks are none that Excel had.
+            sheet_older.Error { message } => {
+                // Blood can say more about some files.
+                let own = if message == sheet_older.UNKNOWN_LOCK { sheet_older.PASSWORD_PROTECTED.clone() } else if message == NO_START { "This Excel file is older than Excel 5 or damaged, and cannot be read." } else { message }
+                if wanted.as_str() is .Some(text) && text == own { "" } else { own }
+            }
             office_files.Error { message } => message
             std.Malformed { .. } => "no text"
+            std.NotFound { .. } => "no place"
         }
-        // There is nothing to compare with where Rust stops, or where this differs on purpose.
-        if all.at(seed + 1)?.as_str() is .Some(wanted) { if made != wanted { report.push("$seed: $made, not $wanted\n") } }
+        if end != "" { report.push("$seed: $end\n") }
     }
     report
 }
 
-test "damaged workbooks become the same as in Rust, first part" { provide { std.sys.Host } { assert compare_damaged(0, 2)? == "" } }
+test "damaged workbooks become the same as in Rust, first part" { provide { std.sys.Host } { assert compare_damaged(0, 4)? == "" } }
 
-test "damaged workbooks become the same as in Rust, second part" { provide { std.sys.Host } { assert compare_damaged(1, 2)? == "" } }
+test "damaged workbooks become the same as in Rust, second part" { provide { std.sys.Host } { assert compare_damaged(1, 4)? == "" } }
+
+test "damaged workbooks become the same as in Rust, third part" { provide { std.sys.Host } { assert compare_damaged(2, 4)? == "" } }
+
+test "damaged workbooks become the same as in Rust, fourth part" { provide { std.sys.Host } { assert compare_damaged(3, 4)? == "" } }

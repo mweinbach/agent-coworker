@@ -94,6 +94,7 @@ pub struct Sheet {
     pub root: Element
     pub cells: Cells = Cells {}
     pub links: Connections = Connections {}
+    priv pivots: PivotPlaces = PivotPlaces {}
 }
 
 pub fn Sheet.new(kind: SheetKind) -> Sheet {
@@ -125,7 +126,41 @@ pub fn is_name(name: str) -> bool {
         if !is_fine { return false }
         is_first = false
     }
-    sheet_model.Area.parse(name).is_none()
+    !is_read_as_other(name)
+}
+
+/// The end of a row or a column as `R1C1` has them: the letter and maybe a number, of which there are so many. None when something
+/// else is there.
+fn end_of_place(text: str, from: u64, letter: u8, most: u32) -> Option<u64> {
+    if from >= text.len() || text.byte(from) & 0xDF != letter { return .None }
+    let at = from + 1
+    let number: u64 = 0
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        number = number * 10 + (text.byte(at) - '0').to_u64()
+        if number > most.to_u64() { return .None }
+        at += 1
+    }
+    // There is no row zero.
+    if at > from + 1 && number == 0 { .None } else { .Some(at) }
+}
+
+/// Whether Excel reads the name as something else: as a cell such as `MIN1` or `R2C3`, as a row or column such as `R` or `R2C`, or
+/// as `TRUE`. It repairs a workbook that has such a name.
+pub fn is_read_as_other(name: str) -> bool {
+    if sheet_model.Area.parse(name).is_some() { return true }
+    if name.len() <= 5 && (std.text.ascii_upper_str(name) == "TRUE" || std.text.ascii_upper_str(name) == "FALSE") { return true }
+    let from: u64 = 0
+    if end_of_place(name, 0, 'R', sheet_model.MAX_ROWS) is .Some(end) { from = end }
+    if end_of_place(name, from, 'C', sheet_model.MAX_COLS) is .Some(end) { from = end }
+    from > 0 && from == name.len()
+}
+
+/// Says that names got an underscore. `first` starts the sentence with one of them, and there are so many `others`. `are_cells`
+/// says that all of them are cells in an .xlsx.
+pub fn renamed_note(first: str, others: u64, are_cells: bool) -> str {
+    if others == 0 { return if are_cells { "$first, because it is a cell in an .xlsx." } else { "$first, because Excel reads it as a cell or a value." } }
+    let reason = if are_cells { "they are cells in an .xlsx" } else { "Excel reads them as cells or values" }
+    "$first, and ${counted(others, "other name")} got an underscore too, because $reason."
 }
 
 /// How far out of sight a sheet is.
@@ -165,6 +200,8 @@ pub struct Book {
     pub names: Vec<Element> = []
     priv outside: Vec<Element> = []
     priv table_names: std.BTreeSet<str> = std.BTreeSet.new()
+    priv pivot_data: Vec<StoredCache> = []
+    priv pivot_list: Vec<Element> = []
     pub theme: Option<Vec<u8>> = .None
     priv macros: Option<Vec<u8>> = .None
     /// How many windows the workbook has.
@@ -371,7 +408,9 @@ pub fn Book.finish(move book: Book) -> Converted fails { Error } {
     Converted { bytes, notes: std.mem.take(mut book.notes), has_macros: macros.is_some() }
 }
 
-const BOOK_ORDER: [str; 8] = ["fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "externalReferences", "definedNames", "calcPr"]
+const BOOK_ORDER: [str; 9] = [
+    "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "externalReferences", "definedNames", "calcPr", "pivotCaches",
+]
 
 fn list_of(name: str, move items: Vec<Element>) -> Element {
     let list = Element.new(name)
@@ -386,6 +425,7 @@ fn Book.write_workbook(mut book: Book, has_macros: bool) {
     root.insert_ordered(list_of("sheets", std.mem.take(mut book.sheets)), BOOK_ORDER)
     if !book.outside.is_empty() { root.insert_ordered(list_of("externalReferences", std.mem.take(mut book.outside)), BOOK_ORDER) }
     if !book.names.is_empty() { root.insert_ordered(list_of("definedNames", std.mem.take(mut book.names)), BOOK_ORDER) }
+    if !book.pivot_list.is_empty() { root.insert_ordered(list_of("pivotCaches", std.mem.take(mut book.pivot_list)), BOOK_ORDER) }
     let kind = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml" } else { "$TYPES.sheet.main+xml" }
     book.add_part(BOOK, kind, part_xml(root))
     let links = std.mem.replace(mut book.links, Connections {})

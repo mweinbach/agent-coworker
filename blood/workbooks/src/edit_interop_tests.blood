@@ -48,6 +48,13 @@ fn wanted_report(v: std.json.Value) -> str {
     std.text.join(out, " ")
 }
 
+fn wanted_notes(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(all) = v.get_view("notes") else { return out }
+    for i in 0..all.len() { if all.at_view(i) is .Some(note) { out.push(said(note.to_owned())) } }
+    out
+}
+
 const ONLY_EMPTY: str = "only empty fields"
 
 /// How a result differs from the one of Rust, or nothing.
@@ -64,7 +71,7 @@ fn edit_difference(made: Result<EditedFile, Error>, output: str, wanted: std.jso
     if file != wanted_file && without_empty_ends(file) == without_empty_ends(wanted_file) { return ONLY_EMPTY }
     let out = ""
     let pairs = [
-        ("file", file, wanted_file), ("notes", std.json.encode(own.notes), field_words(wanted, "notes")),
+        ("file", file, wanted_file), ("notes", std.json.encode(common_notes(own.notes)), std.json.encode(common_notes(wanted_notes(wanted)))),
         ("report", report_words(own.report), wanted_report(wanted)),
     ]
     for (what, a, b) in pairs { if a != b { out.push("$what: $a\n  not: $b\n") } }

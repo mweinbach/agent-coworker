@@ -122,10 +122,9 @@ test "workbooks from before Excel 97 are read" {
 
 test "protected and damaged workbooks say so" {
     assert outcome(container("EncryptedPackage", b"x")?) == sheet_older.PASSWORD_PROTECTED
-    // Three ways to encrypt the records.
-    for own in [[1u8, 0, 1, 0], [0u8, 0, 1, 2], [1u8, 0, 2, 0]] {
-        let locked = TestBook { before: made_record(0x2F, own), sheets: [TestSheet {}] }
-        assert outcome(locked.file()?) == sheet_older.PASSWORD_PROTECTED
+    // One of the ways to lock the records, and another that nobody knows.
+    for own in [([0u8, 0, 1, 0, 2, 0], sheet_older.PASSWORD_PROTECTED), ([9u8, 0, 1, 0, 2, 0], sheet_older.UNKNOWN_LOCK)] {
+        assert outcome(TestBook { before: made_record(0x2F, own.0), sheets: [TestSheet {}] }.file()?) == own.1
     }
     assert outcome(container("WordDocument", b"x")?) == NO_WORKBOOK
     assert outcome(container("Workbook", b"nothing")?).contains("cannot be read")
@@ -390,10 +389,42 @@ test "shapes keep the links that a click follows" {
     for words in ["Target=\"https://example.org/a?b&amp;c\" TargetMode=\"External\"", "Target=\"#Data!B2\"/>", "Target=\"https://example.org/#top\" TargetMode=\"External\""] { assert links.contains(words) }
 }
 
-test "a note says that shapes from before Excel 97 are left out" {
-    // How many objects there are, what kind this one is, its number and flags.
-    let rectangle = Data.new().n32([1]).n16([2, 1, 0x6011, 1, 0, 1, 0, 3, 0, 3, 0, 0]).record(0x5D)
-    let arrow = Data.new().n32([1]).n16([0x14, 1, 0x6011, 1, 0, 1, 0, 3, 0, 3, 0, 0]).record(0x5D)
-    assert converted(TestBook { version: 0x500, sheets: [TestSheet { records: rectangle }] })?.notes.contains("Pictures, shapes, and charts from before Excel 97 are left out.")
-    assert converted(TestBook { version: 0x500, sheets: [TestSheet { records: arrow }] })?.notes.is_empty()
+test "links to a sheet or a name that had to change lead to the new one" {
+    let link = Data.new().n16([4, 4, 1, 1]).n8([0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0, 0xAA, 0, 0x4B, 0xA9, 0x0B]).n8(link_bytes("", "'Q1/Q2'!A1"))
+    let named = Data.new().n16([5, 5, 1, 1]).n8([0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0, 0xAA, 0, 0x4B, 0xA9, 0x0B]).n8(link_bytes("", "Tax2010"))
+    let book = drawn_sheet(linked_shape(2, link_bytes("", "'Q1/Q2'!B2"), ""), joined_bytes([link.record(0x1B8), named.record(0x1B8)]))
+    book.sheets.push(TestSheet { name: "Q1/Q2" })
+    book.after.push_bytes(cell_name("Tax2010", 0, 5))
+    let made = converted(book)?
+    let sheet = first_sheet(made)?
+    assert sheet.contains("location=\"Q1_Q2!A1\"") && sheet.contains("location=\"_Tax2010\"")
+    assert part_of(made, "xl/drawings/_rels/drawing1.xml.rels")?.contains("Target=\"#Q1_Q2!B2\"/>")
+}
+
+fn made_scenario(name: str, user: str, comment: str, cells: [(u16, u16, str)]) -> Vec<u8> {
+    let out = Data.new().n16([cells.len.to_u16()]).n8([1, 0, name.len().to_u8(), comment.len().to_u8(), user.len().to_u8()]).text(name)
+    if user != "" { out = out.long_text(user) }
+    if comment != "" { out = out.long_text(comment) }
+    for (row, col, _) in cells { out = out.n16([row, col]) }
+    for (_, _, value) in cells { out = out.long_text(value) }
+    out.n16([0]).record(0xAF)
+}
+
+test "scenarios stay in their sheet" {
+    let head = Data.new().n16([3, 2, 0, 1, 4, 5]).n8([1, 2]).record(0xAE)
+    let own = joined_bytes([
+        number_cell(0, 0, 1.0), head.clone(), made_scenario("Best", "Me", "Hope", [(0, 0, "10"), (1, 0x4001, "x"), (2, 1, "=A1")]), made_scenario("best", "", "", [(0, 0, "3")])
+        made_scenario("Worst", "", "", [(0, 0, "-1")])
+    ])
+    let made = converted(one_sheet([own]))?
+    assert made.notes == ["Some scenarios are left out because they cannot be read or have the name of another one."] && what_is_wrong(made.bytes)? == ""
+    // Excel takes a name only once, so that the last one is the second.
+    let wanted = "<scenarios current=\"1\" show=\"0\" sqref=\"B5:C6\"><scenario name=\"Best\" locked=\"1\" count=\"2\" user=\"Me\" comment=\"Hope\"><inputCells r=\"A1\" val=\"10\"/><inputCells r=\"B3\" val=\"=A1\"/></scenario><scenario name=\"Worst\" locked=\"1\" count=\"1\"><inputCells r=\"A1\" val=\"-1\"/></scenario></scenarios>"
+    assert first_sheet(made)?.contains(wanted)
+    // Cut off anywhere, a scenario is whole or not there.
+    for size in 0..60u64 {
+        let short = made_scenario("Best", "Me", "Hope", [(0, 0, "10"), (2, 1, "=A1")])
+        let cut = converted(one_sheet([head.clone(), made_record(0xAF, short[4..std.num.min(4 + size, short.len())])]))?
+        assert what_is_wrong(cut.bytes)? == ""
+    }
 }

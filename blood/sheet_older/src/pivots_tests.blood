@@ -1,0 +1,151 @@
+/// Pivot tables that a reader gives to the new workbook.
+namespace sheet_older
+
+/// Sales by region and year, with a group and a calculation.
+fn sales_data() -> PivotData {
+    let place = PivotItems.new()
+    let year = PivotItems.new()
+    let sales = PivotItems.new()
+    let columns: Vec<Vec<u32>> = [[], [], [], [], []]
+    for i in 0..12u32 {
+        let name: str = if i % 3 == 0 { "East" } else if i % 3 == 1 { "West" } else { "North" }
+        columns[0].push(place.add(.Text(name)))
+        columns[1].push(year.add(.Number(2001.0 + (i % 2).to_f64())))
+        columns[2].push(sales.add(.Number(i.to_f64() * 1.5)))
+    }
+    let group = sheet_model.PivotGroup { base: 0, kind: .Picked([0, 0, 1]), items: [.Text("Sides"), .Text("Top")] }
+    let cache = sheet_model.PivotCache {
+        source: .Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 12, 2) }
+        fields: [
+            sheet_model.CacheField { name: "Region", items: place.items, is_stored: true, lists_items: true }
+            sheet_model.CacheField { name: "Year", items: year.items, is_stored: true, lists_items: true }
+            sheet_model.CacheField { name: "Sales", items: sales.items, is_stored: true, format: "0.00 \"a & b\"" }
+            sheet_model.CacheField { name: "Region2", group: .Some(group) }
+            sheet_model.CacheField { name: "Twice", formula: .Some("Sales*2") }
+        ]
+    }
+    PivotData { cache, data: .Some(sheet_pivots.Data { columns, records: 12 }), refreshed: .Some(38_000.5), refreshed_by: .Some("A & B") }
+}
+
+fn shown_items(count: u32) -> Vec<sheet_model.PivotItem> {
+    let out: Vec<sheet_model.PivotItem> = []
+    for i in 0..count { out.push(sheet_model.PivotItem { item: i }) }
+    out
+}
+
+/// A pivot table of the data, laid out at A3.
+fn sales_table(own: PivotData) -> sheet_model.Pivot fails { Error } {
+    let plain = sheet_model.PivotField { compact: false, outline: false }
+    let pivot = sheet_model.Pivot {
+        name: "Sales & more", fields: [plain.clone(), plain.clone(), plain.clone(), plain.clone(), plain], rows: [.Field(3), .Field(0)], columns: [.Values]
+        pages: [sheet_model.PivotPage { field: 1, item: .Some(1) }]
+        data: [sheet_model.DataField { field: 2, name: "Sum of Sales", format: .Some("0.000") }, sheet_model.DataField { field: 4, name: "Double" }]
+        total_row: true, show_headers: true
+    }
+    pivot.fields[0].items = shown_items(3)
+    pivot.fields[1].items = shown_items(2)
+    pivot.fields[3].items = shown_items(2)
+    let layout = sheet_pivots.lay_out(mut pivot, own.cache, own.data ?? sheet_pivots.Data {}, sheet_formulas.Moment {}) catch { sheet_pivots.Error { message } => fail error(message) }
+    pivot.area = sheet_model.Area.new(2, 0, 1 + layout.rows, layout.cols - 1)
+    pivot
+}
+
+fn with_pivots(own: PivotData, tables: [sheet_model.Pivot]) -> Vec<u8> fails { Error } {
+    let book = Book.new()
+    let sheet = Sheet.new(.Cells)
+    let number = book.add_pivot_data(own.clone()) ?? fail error("no data")
+    for table in tables { if !book.add_pivot(mut sheet, number, table.clone(), PivotLook {}) { fail error("no table") } }
+    sheet.cells.row(0, RowLook {})
+    sheet.cells.cell(0, 0, .Number(1.0), .None)
+    book.add_sheet("Data", .Shown, sheet)
+    book.finish()?.bytes
+}
+
+fn why_refused(own: PivotData, tables: [sheet_model.Pivot]) -> str {
+    let _ = with_pivots(own, tables) catch { Error { message } => return message }
+    ""
+}
+
+test "a pivot table is there with its data when the workbook is opened again" {
+    let own = sales_data()
+    let table = sales_table(own)?
+    let book = reopened(with_pivots(own, [table.clone()])?)?
+    assert book.notes == []
+    let back = book.sheets[0].pivots[0]
+    assert back.name == "Sales & more"
+    assert back.area == table.area
+    assert back.row_lines == table.row_lines
+    assert back.column_lines == table.column_lines
+    assert back.pages == table.pages
+    assert back.data[0].format == .Some("0.000")
+    let cache = book.pivot_caches[0]
+    assert cache.source == own.cache.source
+    assert cache.fields[2].format == "0.00 \"a & b\""
+    assert cache.fields[3].group == own.cache.fields[3].group
+    assert cache.fields[4].formula == .Some("Sales*2")
+    assert back.why_fixed(cache).is_none()
+}
+
+test "a pivot table that names something that isn't there is refused" {
+    let own = sales_data()
+    let table = sales_table(own)?
+    for change in 0..14u32 {
+        let bad = table.clone()
+        match change {
+            0 => bad.rows[0] = .Field(9)
+            1 => bad.rows[0] = .Field(0)
+            2 => bad.fields[0].items[1].item = 3
+            3 => bad.fields[0].items[1].item = 0
+            4 => bad.fields[0].items = []
+            5 => bad.pages[0].item = .Some(5)
+            6 => bad.data[1].name = "sum of sales"
+            7 => bad.data[1].field = 5
+            8 => bad.row_lines[0].path[1] = 3
+            9 => bad.area.bottom += 1
+            10 => bad.area.right += 1
+            11 => bad.area = sheet_model.Area.new(0, 0, bad.area.rows() - 1, bad.area.right)
+            12 => { let _ = bad.fields.try_pop() }
+            _ => bad.columns = []
+        }
+        assert why_refused(own, [bad]) == "no table"
+    }
+    assert why_refused(own, [table.clone(), table]) == "no table"
+}
+
+test "data that is damaged is refused" {
+    for change in 0..8u32 {
+        let own = sales_data()
+        let data = own.data ?? sheet_pivots.Data {}
+        match change {
+            0 => data.columns[0][3] = 3
+            1 => { let _ = data.columns[1].try_pop() }
+            2 => own.cache.fields[0].items[1] = .Text("EAST")
+            3 => own.cache.fields[3].group = .Some(sheet_model.PivotGroup { base: 7, kind: .Picked([0, 0, 1]), items: [.Text("a"), .Text("b")] })
+            4 => own.cache.fields[3].group = .Some(sheet_model.PivotGroup { base: 0, kind: .Picked([0, 0, 2]), items: [.Text("a"), .Text("b")] })
+            5 => own.cache.fields = []
+            6 => own.cache.source = .Other("a database")
+            _ => own.cache.fields[3].group = .None
+        }
+        own.data = .Some(data)
+        let book = Book.new()
+        assert book.add_pivot_data(own).is_none()
+    }
+}
+
+test "data can come from other places and be left out" {
+    let own = sales_data()
+    own.data = .None
+    own.cache.fields[0].name = "sales"
+    own.cache.source = .File { file: "file:///C:/Old/Costs.xls", place: .Some(std.Box.new(own.cache.source.clone())) }
+    let table = sales_table(sales_data())?
+    let book = reopened(with_pivots(own, [table.clone()])?)?
+    assert book.pivot_caches[0].fields[2].name == "Sales2"
+    assert book.pivot_caches[0].source is .File { .. }
+    assert book.pivot_caches[0].lacks_data()
+
+    own = sales_data()
+    let part = sheet_model.SourcePart { place: .Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 5, 2) }, pages: [.Some("One"), .None] }
+    own.cache.source = .Ranges([part.clone(), sheet_model.SourcePart { place: .Name("Data!Other"), pages: [.Some("Two"), .Some("x")] }])
+    book = reopened(with_pivots(own, [table.clone()])?)?
+    assert book.pivot_caches[0].source == own.cache.source
+}

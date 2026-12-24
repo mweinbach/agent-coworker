@@ -1,0 +1,203 @@
+/// The settings of a sheet as Excel writes them into XML Spreadsheet 2003 and into web pages, which have them in a comment.
+namespace sheet_older
+
+/// An attribute by its name after any prefix.
+fn named_attr(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<str> {
+    for own in x.attrs(id) { if own.local() == name { return .Some(own.value.clone()) } }
+    .None
+}
+
+/// The first child with this name after any prefix.
+fn named_child(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    let next = x.first_element(id)
+    while next is .Some(own) {
+        if x.local(own) == name { return next }
+        next = x.next_element(own)
+    }
+    .None
+}
+
+fn child_text(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<str> {
+    let own = named_child(x, id, name)?
+    .Some(sheet_model.trim(x.all_text(own)).to_owned())
+}
+
+fn child_count(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<u64> { sheet_model.parse_count(child_text(x, id, name)?) }
+
+/// Whether there is an element that says yes, which it does by being there.
+fn child_flag(x: office_files.Xml, id: office_files.NodeId, name: str) -> bool {
+    let text = child_text(x, id, name) ?? return false
+    let small = std.text.ascii_lower_str(text)
+    small != "false" && small != "0"
+}
+
+fn cell_index(value: Option<u64>, count: u32) -> u32 { std.num.min(value ?? 0, count.to_u64() - 1).to_u32() }
+
+/// What the options say that isn't in [[Settings]].
+@derive(Copy)
+struct SheetOptions { visibility: Visibility = .Shown, is_selected: bool = false }
+
+/// What people may do on a protected sheet, by the names in both formats.
+const XML_ALLOWED: [(str, str); 11] = [
+    ("AllowFormatCells", "formatCells"), ("AllowSizeCols", "formatColumns"), ("AllowSizeRows", "formatRows"), ("AllowInsertCols", "insertColumns"),
+    ("AllowInsertRows", "insertRows"), ("AllowInsertHyperlinks", "insertHyperlinks"), ("AllowDeleteCols", "deleteColumns"),
+    ("AllowDeleteRows", "deleteRows"), ("AllowSort", "sort"), ("AllowFilter", "autoFilter"), ("AllowUsePivotTables", "pivotTables"),
+]
+
+/// Reads `WorksheetOptions`. `view` is the view of the sheet, which the caller adds.
+fn Settings.read_options(mut s: Settings, x: office_files.Xml, id: office_files.NodeId, mut view: Element) -> SheetOptions {
+    let out = SheetOptions {}
+    match child_text(x, id, "Visible") ?? "" {
+        "SheetHidden" => { out.visibility = .Hidden }
+        "SheetVeryHidden" => { out.visibility = .VeryHidden }
+        _ => {}
+    }
+    out.is_selected = child_flag(x, id, "Selected")
+    if child_count(x, id, "TabColorIndex") is .Some(index) && index >= 8 && index < 64 { s.properties.push(Color.indexed(index.to_u32()).element("tabColor")) }
+    for (name, own) in [
+        ("DoNotDisplayGridlines", "showGridLines"), ("DoNotDisplayHeadings", "showRowColHeaders"), ("DoNotDisplayZeros", "showZeros")
+        ("DoNotDisplayOutline", "showOutlineSymbols")
+    ] {
+        if child_flag(x, id, name) { view.set(own, "0") }
+    }
+    if child_flag(x, id, "DisplayFormulas") { view.set("showFormulas", "1") }
+    if child_flag(x, id, "DisplayRightToLeft") { view.set("rightToLeft", "1") }
+    if child_flag(x, id, "ShowPageBreakZoom") { view.set("view", "pageBreakPreview") }
+    if child_count(x, id, "Zoom") is .Some(zoom) && zoom >= 10 && zoom <= 400 && zoom != 100 { view.set("zoomScale", "$zoom") }
+    read_panes(x, id, mut view)
+    s.fits_page = child_flag(x, id, "FitToPage")
+    if named_child(x, id, "PageSetup") is .Some(own) { s.page.read_setup(x, own) }
+    if named_child(x, id, "Print") is .Some(own) { s.page.read_print(x, own) }
+    if child_flag(x, id, "ProtectObjects") { s.protection.set("objects", "1") }
+    if child_flag(x, id, "ProtectScenarios") { s.protection.set("scenarios", "1") }
+    if child_text(x, id, "EnableSelection") is .Some(what) {
+        if what == "NoSelection" || what == "UnlockedCells" { s.protection.set("selectLockedCells", "1") }
+        if what == "NoSelection" { s.protection.set("selectUnlockedCells", "1") }
+    }
+    for (name, own) in XML_ALLOWED { if named_child(x, id, name).is_some() { s.protection.set(own, "0") } }
+    out
+}
+
+/// Where the sheet is split, and which cells are selected.
+fn read_panes(x: office_files.Xml, id: office_files.NodeId, mut view: Element) {
+    let is_frozen = child_flag(x, id, "FreezePanes")
+    let down = child_count(x, id, "SplitHorizontal") ?? 0
+    let across = child_count(x, id, "SplitVertical") ?? 0
+    let top = cell_index(child_count(x, id, "TopRowVisible"), sheet_model.MAX_ROWS)
+    let left = cell_index(child_count(x, id, "LeftColumnVisible"), sheet_model.MAX_COLS)
+    let is_split = down > 0 || across > 0
+    let has_room = !is_frozen || (down < sheet_model.MAX_ROWS.to_u64() && across < sheet_model.MAX_COLS.to_u64())
+    let active = child_count(x, id, "ActivePane") ?? 3
+    if top > 0 || left > 0 { view.set("topLeftCell", sheet_model.cell_name(top, left)) }
+    if is_split && has_room {
+        // The pane that is active has to be one of those that the split makes.
+        let has_active = active == 3 || (active == 0 && down > 0 && across > 0) || (active == 1 && across > 0) || (active == 2 && down > 0)
+        if !has_active { active = 3 }
+        let after_top = if is_frozen { top.to_u64() + down } else { 0 }
+        let after_left = if is_frozen { left.to_u64() + across } else { 0 }
+        let first = CellAt {
+            row: if down > 0 { cell_index(.Some(child_count(x, id, "TopRowBottomPane") ?? after_top), sheet_model.MAX_ROWS) } else { top }
+            col: if across > 0 { cell_index(.Some(child_count(x, id, "LeftColumnRightPane") ?? after_left), sheet_model.MAX_COLS) } else { left }
+        }
+        view.push(Pane { across: across.to_f64(), down: down.to_f64(), first, active: active.to_u16(), is_frozen }.element())
+    } else { active = 3 }
+    let .Some(panes) = named_child(x, id, "Panes") else { return }
+    let seen: [bool; 4] = [false, false, false, false]
+    for own in x.elements(panes) {
+        let number = child_count(x, own, "Number") ?? 3
+        if x.local(own) != "Pane" || number > 3 || seen[number] { continue }
+        // A selection in a pane that isn't there is one too many for Excel.
+        let is_there = match number {
+            0 => is_split && has_room && down > 0 && across > 0
+            1 => is_split && has_room && across > 0
+            2 => is_split && has_room && down > 0
+            _ => true
+        }
+        if !is_there { continue }
+        seen[number] = true
+        let cell = CellAt { row: cell_index(child_count(x, own, "ActiveRow"), sheet_model.MAX_ROWS), col: cell_index(child_count(x, own, "ActiveCol"), sheet_model.MAX_COLS) }
+        let areas = counted_areas(child_text(x, own, "RangeSelection") ?? "", CellAt {})
+        let has_cell = false
+        for area in areas { if area.contains(cell.row, cell.col) { has_cell = true } }
+        let e = Element.new("selection")
+        if number < 3 { e.set("pane", PANES[number].clone()) }
+        e.set("activeCell", cell.name())
+        e.set("sqref", if has_cell && areas.len() <= 1000 { area_list(areas) } else { cell.name() })
+        view.push(e)
+    }
+}
+
+fn Page.read_setup(mut p: Page, x: office_files.Xml, id: office_files.NodeId) {
+    let setup = std.mem.replace(mut p.setup, .None) ?? Element.new("pageSetup")
+    for own in x.elements(id) {
+        let margin = named_attr(x, own, "Margin") ?? ""
+        match x.local(own) {
+            "Layout" => {
+                if named_attr(x, own, "Orientation") == .Some("Landscape") { setup.set("orientation", "landscape") }
+                p.is_centered_across = named_attr(x, own, "CenterHorizontal") == .Some("1")
+                p.is_centered_down = named_attr(x, own, "CenterVertical") == .Some("1")
+                if sheet_model.parse_count(named_attr(x, own, "StartPageNumber") ?? "") is .Some(first) && first <= 32_767 {
+                    setup.set("firstPageNumber", "$first")
+                    setup.set("useFirstPageNumber", "1")
+                }
+            }
+            "Header" => {
+                p.margins.header = sheet_model.parse_float(margin)
+                p.texts[0] = page_text(named_attr(x, own, "Data") ?? "")
+            }
+            "Footer" => {
+                p.margins.footer = sheet_model.parse_float(margin)
+                p.texts[1] = page_text(named_attr(x, own, "Data") ?? "")
+            }
+            "PageMargins" => {
+                p.margins.left = sheet_model.parse_float(named_attr(x, own, "Left") ?? "")
+                p.margins.right = sheet_model.parse_float(named_attr(x, own, "Right") ?? "")
+                p.margins.top = sheet_model.parse_float(named_attr(x, own, "Top") ?? "")
+                p.margins.bottom = sheet_model.parse_float(named_attr(x, own, "Bottom") ?? "")
+            }
+            _ => {}
+        }
+    }
+    p.setup = .Some(setup)
+}
+
+/// The text of a header, which Excel limits to 255 characters.
+fn page_text(text: str) -> str { first_chars(text, 255).to_owned() }
+
+fn Page.read_print(mut p: Page, x: office_files.Xml, id: office_files.NodeId) {
+    let setup = std.mem.replace(mut p.setup, .None) ?? Element.new("pageSetup")
+    for (name, own, low, high) in [
+        ("PaperSizeIndex", "paperSize", 1u64, 255u64), ("Scale", "scale", 10, 400), ("FitWidth", "fitToWidth", 0, 32_767)
+        ("FitHeight", "fitToHeight", 0, 32_767), ("HorizontalResolution", "horizontalDpi", 1, 32_767)
+        ("VerticalResolution", "verticalDpi", 1, 32_767), ("NumberofCopies", "copies", 1, 32_767)
+    ] {
+        if child_count(x, id, name) is .Some(value) && value >= low && value <= high { setup.set(own, "$value") }
+    }
+    if child_flag(x, id, "LeftToRight") { setup.set("pageOrder", "overThenDown") }
+    if child_flag(x, id, "BlackAndWhite") { setup.set("blackAndWhite", "1") }
+    if child_flag(x, id, "DraftQuality") { setup.set("draft", "1") }
+    match child_text(x, id, "CommentsLayout") ?? "" {
+        "InPlace" => setup.set("cellComments", "asDisplayed")
+        "SheetEnd" => setup.set("cellComments", "atEnd")
+        _ => {}
+    }
+    match child_text(x, id, "PrintErrors") ?? "" {
+        "Blank" => setup.set("errors", "blank")
+        "Dash" => setup.set("errors", "dash")
+        "NA" => setup.set("errors", "NA")
+        _ => {}
+    }
+    p.prints_grid = child_flag(x, id, "Gridlines")
+    p.prints_headings = child_flag(x, id, "RowColHeadings")
+    p.setup = .Some(setup)
+}
+
+/// The page breaks that people set.
+fn Page.read_breaks(mut p: Page, x: office_files.Xml, id: office_files.NodeId) {
+    for list in x.elements(id) {
+        for own in x.elements(list) {
+            if child_count(x, own, "Row") is .Some(row) && row > 0 && row < sheet_model.MAX_ROWS.to_u64() { p.row_breaks.push(Break { place: row.to_u32(), is_own: true }) }
+            if child_count(x, own, "Column") is .Some(col) && col > 0 && col < sheet_model.MAX_COLS.to_u64() { p.col_breaks.push(Break { place: col.to_u32(), is_own: true }) }
+        }
+    }
+}

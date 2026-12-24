@@ -17,7 +17,7 @@ pub fn decode(bytes: [u8], encoding: Encoding) -> str {
         at = end
         if page is .Some(start) {
             while at < bytes.len() && bytes[at] >= 0x80 {
-                push_code(mut out, code_at(start + (bytes[at] - 0x80).to_u64()))
+                push_code(mut out, code_of_byte(start, bytes[at]))
                 at += 1
             }
         } else {

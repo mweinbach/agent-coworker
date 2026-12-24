@@ -5,6 +5,8 @@ const FORMULA: u16 = 0x0006
 const EOF: u16 = 0x000A
 const CONTINUE: u16 = 0x003C
 const BEGIN: u16 = 0x0809
+/// How the records after it are locked.
+const FILE_PASS: u16 = 0x002F
 
 /// The newer records repeat their kind and more at the start.
 const NEWER_HEADER: u64 = 12

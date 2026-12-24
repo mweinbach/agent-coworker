@@ -4,6 +4,15 @@
 /// read as a stream, one row at a time. Only small parts of it become trees: styles, notes, shapes, rules and lists.
 ///
 /// Different from Rust on purpose:
+/// - Files with a password open with it ([[convert_locked_ods_package]]): those of OpenOffice with Blowfish, those with AES, and the
+///   newest ones of LibreOffice, which lock the whole package. Rust opens none of them.
+/// - Names that Excel reads as a cell or a value, such as `R2C3`, `RC` and `TRUE`, get an underscore, also in all formulas that use them.
+///   Rust keeps them, and Excel repairs the file.
+/// - Pivot tables stay pivot tables when their data is in this workbook, with fields, groups, filters, subtotals and values. The file
+///   has no copy of the data, so the cells are read again, and the table has to be as large as the file says. Otherwise it becomes
+///   ordinary cells, and a note names its sheet. Excel works one out again when its data changed since. Rust makes cells of all.
+/// - Shapes with a name of their own keep their outline, where Rust makes rectangles of most.
+/// - The last author, the dates and the properties that people added come along with the title and the author.
 /// - XML that is damaged or cut short is refused, in other words than in Rust, which makes a workbook of what comes before.
 /// - A text in CDATA inside a paragraph is kept. Of a text with an entity that nobody knows, only the entity stays as it is.
 /// - Work without an end is counted for more things: joined cells of tables, charts that are in the file once and shown often,
@@ -33,5 +42,6 @@
 ///   that formulas with it use the cell. A name of another sheet, such as `Sheet2.Rate`, stays one.
 /// - Outlines can have smooth curves, which LibreOffice writes and Rust makes rectangles of.
 /// - A click on a shape follows the link that is around it.
+/// - Buttons, boxes to check and other controls with a text are shapes with it now, as from an .xls. Rust leaves them out.
 /// - `progress` is a parameter, and Rust has a global.
 namespace sheet_ods

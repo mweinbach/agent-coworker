@@ -1,0 +1,522 @@
+/// The part of CSS that says how cells look, which web pages and the rules of XML Spreadsheet 2003 have.
+namespace sheet_older
+
+/// Bytes of style sheets that are kept for one file.
+const MAX_STYLE_BYTES: u64 = 4 * 1024 * 1024
+const MAX_SELECTORS: u64 = 64
+
+/// The color of a name or of a number. The inner None is for the usual color.
+fn css_color(text: str) -> Option<Option<[u8; 3]>> {
+    let word = std.text.ascii_lower_str(sheet_model.trim(text).to_owned())
+    if word.starts_with("#") {
+        let digits = word[1..].clone()
+        if digits.len() == 3 { digits = "${digits[..1]}${digits[..1]}${digits[1..2]}${digits[1..2]}${digits[2..]}${digits[2..]}" }
+        if digits.len() != 6 && digits.len() != 8 { return .None }
+        let value: u32 = 0
+        for i in 0u64..6 { value = value << 4 | hex_digit(digits.byte(i))? }
+        return .Some(.Some(rgb_of_number(value)))
+    }
+    if word.starts_with("rgb") { return .Some(.Some(rgb_of_call(word)?)) }
+    match word {
+        "windowtext" | "automatic" | "auto" | "transparent" | "none" | "initial" | "window" => return .Some(.None)
+        _ => {}
+    }
+    let low: u64 = 0
+    let high = COLOR_NAMES.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match COLOR_NAMES[middle].0.cmp(word) {
+            .Equal => return .Some(.Some(rgb_of_number(COLOR_NAMES[middle].1)))
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+        }
+    }
+    .None
+}
+
+fn rgb_of_number(value: u32) -> [u8; 3] { [(value >> 16 & 0xFF).to_u8(), (value >> 8 & 0xFF).to_u8(), (value & 0xFF).to_u8()] }
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    let small = c | 0x20
+    if small >= 'a' && small <= 'f' { .Some((small - 'a').to_u32() + 10) } else { .None }
+}
+
+/// `rgb(1, 2, 3)` and `rgba(10% 20% 30% / 1)`.
+fn rgb_of_call(word: str) -> Option<[u8; 3]> {
+    let out: [u8; 3] = [0, 0, 0]
+    let count: u64 = 0
+    let from = std.num.min(std.bytes.find_byte(word, 0, word.len(), '(') + 1, word.len())
+    for piece in word[from..].clone().replace(",", " ").replace(")", " ").replace("/", " ").split(" ") {
+        if piece.is_empty() || count == 3 { continue }
+        let is_share = piece.ends_with("%")
+        let number = sheet_model.parse_float(if is_share { piece[..piece.len() - 1].clone() } else { piece.clone() })?
+        out[count] = clamped((if is_share { number * 2.55 } else { number }).round(), 0.0, 255.0).to_u8()
+        count += 1
+    }
+    if count == 3 { .Some(out) } else { .None }
+}
+
+/// A length in points. None for one that depends on something else.
+fn css_length(text: str) -> Option<f64> {
+    let word = std.text.ascii_lower_str(sheet_model.trim(text).to_owned())
+    let end = word.len()
+    while end > 0 && !((word.byte(end - 1) >= '0' && word.byte(end - 1) <= '9') || word.byte(end - 1) == '.') { end -= 1 }
+    let number = sheet_model.parse_float(word[..end])?
+    let points = match sheet_model.trim(word[end..]).to_owned() {
+        "pt" => number
+        "px" | "" => number * 0.75
+        "in" => number * 72.0
+        "cm" => number * 72.0 / 2.54
+        "mm" => number * 72.0 / 25.4
+        "pc" => number * 12.0
+        _ => return .None
+    }
+    if points.is_finite() { .Some(points) } else { .None }
+}
+
+struct Declaration { name: str, value: str }
+
+/// The next of `a: b; c: d`. A semicolon in quotation marks doesn't end a value.
+fn next_declaration(text: str, mut at: u64) -> Option<Declaration> {
+    while at < text.len() {
+        let from = at
+        let quote: u8 = 0
+        while at < text.len() {
+            let c = text.byte(at)
+            if c == ';' && quote == 0 { break }
+            if c == '\\' { at += 1 } else if c == quote { quote = 0 } else if quote == 0 && (c == '"' || c == '\'') { quote = c }
+            at += 1
+        }
+        let end = std.num.min(at, text.len())
+        at = end + 1
+        let colon = std.bytes.find_byte(text, from, end, ':')
+        if colon == end { continue }
+        let value = sheet_model.trim(text[colon + 1..end]).to_owned()
+        if value.ends_with("!important") { value = sheet_model.trim(value[..value.len() - 10]).to_owned() }
+        return .Some(Declaration { name: std.text.ascii_lower_str(sheet_model.trim(text[from..colon]).to_owned()), value })
+    }
+    .None
+}
+
+/// The words of a value. Spaces in parentheses and quotation marks don't end one.
+fn css_words(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let depth: u64 = 0
+    for at in 0..=value.len() {
+        let c: u8 = if at < value.len() { value.byte(at) } else { ' ' }
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 { depth -= 1 }
+        if at < value.len() && (depth > 0 || (c != ' ' && c != '\n' && c != '\t' && c != '\r')) { continue }
+        if from < at { out.push(value[from..at].clone()) }
+        from = at + 1
+    }
+    out
+}
+
+/// A line such as `.5pt solid windowtext`. The inner None is for no line.
+fn css_edge(value: str) -> Option<Edge> {
+    let width: f64 = 1.5
+    let kind = ""
+    let color: Option<Color> = .None
+    for word in css_words(value) {
+        let small = std.text.ascii_lower_str(word)
+        match small {
+            "none" | "hidden" => return .None
+            "solid" | "dashed" | "dotted" | "double" | "hairline" | "dot-dash" | "dot-dot-dash" | "dot-dash-slanted" => {
+                kind = small
+                continue
+            }
+            "thin" => {
+                width = 0.5
+                continue
+            }
+            "medium" => {
+                width = 1.0
+                continue
+            }
+            "thick" => {
+                width = 1.5
+                continue
+            }
+            _ => {}
+        }
+        if css_length(small) is .Some(own) { width = own } else if css_color(small) is .Some(.Some(own)) { color = .Some(Color.new(.Rgb(own))) }
+    }
+    if width <= 0.0 { return .None }
+    let is_wide = width >= 0.95
+    let line: u32 = match kind {
+        "" => return .None
+        "solid" => if width >= 1.45 { 5 } else if is_wide { 2 } else { 1 }
+        "dashed" => if is_wide { 8 } else { 3 }
+        "dotted" => 4
+        "double" => 6
+        "hairline" => 7
+        "dot-dash" => if is_wide { 10 } else { 9 }
+        "dot-dot-dash" => if is_wide { 12 } else { 11 }
+        _ => 13
+    }
+    .Some(Edge { line, color })
+}
+
+/// The name of a font without its quotation marks, from a list of them.
+fn font_name(value: str) -> str {
+    let end = std.bytes.find_byte(value, 0, value.len(), ',')
+    let own = value[..end].clone().replace("\"", "").replace("'", "")
+    sheet_model.trim(own).to_owned()
+}
+
+/// Changes a look as a list of declarations says.
+fn PlainLook.add_css(mut look: PlainLook, text: str) {
+    let at: u64 = 0
+    while next_declaration(text, mut at) is .Some(own) { look.declare(own.name, own.value) }
+}
+
+fn PlainLook.declare(mut look: PlainLook, name: str, value: str) {
+    let small = std.text.ascii_lower_str(value)
+    match name {
+        "color" => if css_color(small) is .Some(color) { look.font.color = color.map() { move rgb => Color.new(.Rgb(rgb)) } }
+        "background" | "background-color" => {
+            for word in css_words(small) {
+                let .Some(color) = css_color(word) else { continue }
+                look.set_fill(color)
+                break
+            }
+        }
+        "font-weight" => { look.font.bold = small == "bold" || small == "bolder" || (sheet_model.parse_count(small) ?? 0) >= 600 }
+        "font-style" => { look.font.italic = small.starts_with("italic") || small.starts_with("oblique") }
+        "font-size" => if css_length(small) is .Some(size) && size > 0.0 { look.font.size = size }
+        "font-family" => { look.font.name = font_name(value) }
+        "font" => look.declare_font(value)
+        "text-decoration" | "text-decoration-line" => {
+            look.font.underline = if small.contains("underline") { 1 } else { 0 }
+            look.font.strike = small.contains("line-through")
+        }
+        "text-underline-style" => match small {
+            "none" => { look.font.underline = 0 }
+            "single" => { look.font.underline = 1 }
+            "double" => { look.font.underline = 2 }
+            "single-accounting" => { look.font.underline = 0x21 }
+            "double-accounting" => { look.font.underline = 0x22 }
+            _ => {}
+        }
+        "text-line-through" => { look.font.strike = small != "none" }
+        "vertical-align" => look.declare_place(small)
+        "text-align" => { look.align.horizontal = place_across(small) }
+        "white-space" => { look.align.is_wrapped = if small == "normal" || small == "pre-wrap" { .Some(true) } else { .None } }
+        "mso-rotate" => if sheet_model.parse_float(small) is .Some(turn) { look.align.rotation = if turn == 0.0 { .None } else { .Some(turned(turn)) } }
+        "mso-char-indent-count" => if sheet_model.parse_count(small) is .Some(count) { look.align.indent = .Some(std.num.min(count, 250).to_u16()) }
+        "mso-text-control" => if small == "shrinktofit" { look.align.shrinks = .Some(true) }
+        "direction" => { look.align.reading_order = .Some(if small == "rtl" { 2 } else { 1 }) }
+        "mso-number-format" => { look.code = format_code(css_text(value)) }
+        "mso-protection" => {
+            look.is_locked = !small.contains("unlocked")
+            look.is_hidden = small.contains("hidden")
+        }
+        "mso-pattern" => look.declare_pattern(small)
+        "border" => for side in ["left", "right", "top", "bottom"] { look.set_edge(side, css_edge(value)) }
+        "border-left" | "border-right" | "border-top" | "border-bottom" => look.set_edge(name[7..], css_edge(value))
+        "mso-diagonal-down" | "mso-diagonal-up" => {
+            let edge = css_edge(value)
+            if edge.is_none() { return }
+            look.border.diagonal = edge
+            if name == "mso-diagonal-down" { look.border.is_down = true } else { look.border.is_up = true }
+        }
+        _ => {}
+    }
+}
+
+fn PlainLook.set_fill(mut look: PlainLook, color: Option<[u8; 3]>) {
+    look.fill = Fill { pattern: .Some(if color.is_some() { 1 } else { 0 }), front: color.map() { move rgb => Color.new(.Rgb(rgb)) } }
+}
+
+fn PlainLook.set_edge(mut look: PlainLook, side: str, edge: Option<Edge>) {
+    match side {
+        "left" => { look.border.left = edge }
+        "right" => { look.border.right = edge }
+        "top" => { look.border.top = edge }
+        _ => { look.border.bottom = edge }
+    }
+}
+
+/// `italic bold 12px/30px Georgia, serif`
+fn PlainLook.declare_font(mut look: PlainLook, value: str) {
+    look.font.bold = false
+    look.font.italic = false
+    let words = css_words(value)
+    for i in 0..words.len() {
+        let small = std.text.ascii_lower_str(words[i])
+        let size = small[..std.bytes.find_byte(small, 0, small.len(), '/')].clone()
+        if small == "bold" { look.font.bold = true } else if small == "italic" { look.font.italic = true } else if sheet_model.parse_count(small) is .Some(weight) {
+            look.font.bold = weight >= 600
+        } else if css_length(size) is .Some(points) {
+            if points > 0.0 { look.font.size = points }
+            let rest = ""
+            for own in words[i + 1..] {
+                if !rest.is_empty() { rest.push(" ") }
+                rest.push(own)
+            }
+            if !rest.is_empty() { look.font.name = font_name(rest) }
+            return
+        }
+    }
+}
+
+/// Where text is down the cell, or whether it is raised.
+fn PlainLook.declare_place(mut look: PlainLook, value: str) {
+    match value {
+        "super" => { look.font.script = 1 }
+        "sub" => { look.font.script = 2 }
+        "top" => { look.align.vertical = .Some(0) }
+        "middle" => { look.align.vertical = .Some(1) }
+        "bottom" | "baseline" => { look.align.vertical = .None }
+        "justify" => { look.align.vertical = .Some(3) }
+        _ => {}
+    }
+}
+
+fn place_across(value: str) -> Option<u8> {
+    match value {
+        "left" | "start" => .Some(1)
+        "center" => .Some(2)
+        "right" | "end" => .Some(3)
+        "fill" => .Some(4)
+        "justify" => .Some(5)
+        "center-across" => .Some(6)
+        "distributed" => .Some(7)
+        _ => .None
+    }
+}
+
+/// How far text is turned, as files count it: on from 90 for text that goes down.
+fn turned(degrees: f64) -> u16 {
+    let turn = clamped(degrees, -90.0, 90.0).round()
+    if turn >= 0.0 { turn.to_u16() } else { 90 + (-turn).to_u16() }
+}
+
+/// `black gray-50`: a color and a pattern on top of the background.
+fn PlainLook.declare_pattern(mut look: PlainLook, value: str) {
+    let front: Option<Color> = .None
+    let pattern: Option<u32> = .None
+    for word in css_words(value) {
+        let own: Option<u32> = match word {
+            "gray-50" => .Some(2)
+            "gray-75" => .Some(3)
+            "gray-25" => .Some(4)
+            "horz-stripe" => .Some(5)
+            "vert-stripe" => .Some(6)
+            "reverse-diag-stripe" => .Some(7)
+            "diag-stripe" => .Some(8)
+            "diag-cross" => .Some(9)
+            "thick-diag-cross" => .Some(10)
+            "thin-horz-stripe" => .Some(11)
+            "thin-vert-stripe" => .Some(12)
+            "thin-reverse-diag-stripe" => .Some(13)
+            "thin-diag-stripe" => .Some(14)
+            "thin-horz-cross" => .Some(15)
+            "thin-diag-cross" => .Some(16)
+            "gray-125" => .Some(17)
+            "gray-0625" => .Some(18)
+            _ => .None
+        }
+        if own.is_some() { pattern = own } else if css_color(word) is .Some(.Some(rgb)) { front = .Some(Color.new(.Rgb(rgb))) }
+    }
+    if pattern.is_none() { return }
+    let back = look.fill.front
+    look.fill = Fill { pattern, front, back }
+}
+
+/// A text of CSS without its quotation marks and its backslashes: `"\#\,\#\#0"` is `#,##0`, and `\0022` is a quotation mark.
+fn css_text(value: str) -> str {
+    let from: u64 = 0
+    let to = value.len()
+    if to >= 2 && (value.byte(0) == '"' || value.byte(0) == '\'') && value.byte(to - 1) == value.byte(0) {
+        from = 1
+        to -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    while from < to {
+        let c = value.byte(from)
+        from += 1
+        if c != '\\' || from >= to {
+            out.push_byte(c)
+            continue
+        }
+        // Excel writes four digits for the characters that would end the text.
+        if from + 4 <= to && value.byte(from) == '0' && value.byte(from + 1) == '0' {
+            let high = hex_digit(value.byte(from + 2))
+            let low = hex_digit(value.byte(from + 3))
+            if high is .Some(first) && low is .Some(second) {
+                let _ = out.push_scalar(first << 4 | second)
+                from += 4
+                continue
+            }
+        }
+        out.push_byte(value.byte(from))
+        from += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The code of a number format, some of which have names.
+fn format_code(name: str) -> str {
+    match name {
+        "General" | "General Number" => ""
+        "Text" => "@"
+        "General Date" => "m/d/yyyy h:mm"
+        "Long Date" => "dddd, mmmm dd, yyyy"
+        "Medium Date" => "d-mmm-yy"
+        "Short Date" => "m/d/yyyy"
+        "Long Time" => "h:mm:ss AM/PM"
+        "Medium Time" => "h:mm AM/PM"
+        "Short Time" => "h:mm"
+        "Currency" => "\"$$\"#,##0.00_);[Red]\\(\"$$\"#,##0.00\\)"
+        "Euro Currency" => "[$$€-2] #,##0.00_);[Red]\\([$$€-2] #,##0.00\\)"
+        "Fixed" => "0.00"
+        "Standard" => "#,##0.00"
+        "Percent" => "0.00%"
+        "Scientific" => "0.00E+00"
+        "Yes/No" => "\"Yes\";\"Yes\";\"No\""
+        "True/False" => "\"True\";\"True\";\"False\""
+        "On/Off" => "\"On\";\"On\";\"Off\""
+        _ => name.clone()
+    }
+}
+
+/// What a rule changes with these declarations.
+fn css_change(text: str) -> Change {
+    let look = PlainLook { font: Font {} }
+    look.add_css(text)
+    let font: Vec<Element> = []
+    let has_font = false
+    let has_border = false
+    let at: u64 = 0
+    while next_declaration(text, mut at) is .Some(own) {
+        match own.name {
+            "font-weight" => font.push(value_element("b", if look.font.bold { "1" } else { "0" }))
+            "font-style" => font.push(value_element("i", if look.font.italic { "1" } else { "0" }))
+            "text-line-through" => font.push(value_element("strike", if look.font.strike { "1" } else { "0" }))
+            "text-underline-style" => font.push(value_element("u", underline_name(look.font.underline) ?? "none"))
+            "font" => { has_font = true }
+            _ => if own.name.starts_with("border") { has_border = true }
+        }
+    }
+    if has_font {
+        font.push(value_element("b", if look.font.bold { "1" } else { "0" }))
+        font.push(value_element("i", if look.font.italic { "1" } else { "0" }))
+    }
+    if look.font.color is .Some(color) { font.push(color.element("color")) }
+    let change = Change { font: font_element(font) }
+    // The background is what fills a cell in a rule.
+    if look.fill.pattern == .Some(1) { change.fill = .Some(Fill { back: look.fill.front }.element()) } else if look.fill.pattern is .Some(pattern) && pattern > 1 {
+        change.fill = .Some(look.fill.element())
+    }
+    if has_border { change.border = .Some(look.border.element(true)) }
+    change
+}
+
+/// The rules of style sheets for tags and classes. Others say nothing about cells.
+struct StyleRules {
+    /// The declarations for a tag, `.class` or `tag.class`. One of these after `.class ` or `#id ` counts inside of that.
+    rules: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// What `@page` says.
+    page: str = ""
+    size: u64 = 0
+}
+
+fn StyleRules.read(mut sheet: StyleRules, css: str) {
+    let text = without_css_comments(css.replace("<!--", " ").replace("-->", " "))
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len {
+        let open = std.bytes.find_byte(b, at, b.len, '{')
+        if open == b.len { return }
+        let selectors = sheet_model.trim(text[at..open]).to_owned()
+        at = open + 1
+        // What is for screens or paper only counts as the rest does.
+        if selectors.starts_with("@media") { continue }
+        let end = std.bytes.find_byte(b, open, b.len, '}')
+        at = std.num.min(end + 1, b.len)
+        while selectors.starts_with("}") { selectors = sheet_model.trim(selectors[1..]).to_owned() }
+        if selectors.starts_with("@page") && sheet.page.is_empty() { sheet.page = text[open + 1..end].clone() }
+        if selectors.starts_with("@") { continue }
+        sheet.add(selectors, text[open + 1..end].clone())
+    }
+}
+
+fn StyleRules.add(mut sheet: StyleRules, selectors: str, body: str) {
+    let count: u64 = 0
+    for piece in selectors.split(",") {
+        count += 1
+        if count > MAX_SELECTORS || sheet.size > MAX_STYLE_BYTES { return }
+        let .Some(key) = style_key(piece) else { continue }
+        let own = sheet.rules.remove(key) ?? ""
+        own.push(body)
+        own.push(";")
+        sheet.size += body.len() + key.len() + 1
+        sheet.rules.insert(key, own)
+    }
+}
+
+/// Where the declarations of a selector are kept. None for one that doesn't only depend on names around it.
+fn style_key(selector: str) -> Option<str> {
+    let words = css_words(selector.replace(">", " "))
+    if words.is_empty() { return .None }
+    let key = words[words.len() - 1].clone()
+    if key.contains("#") || !is_plain_selector(key) { return .None }
+    let dot = std.bytes.find_byte(key, 0, key.len(), '.')
+    key = "${std.text.ascii_lower_str(key[..dot].clone())}${key[dot..]}"
+    let scope = ""
+    for i in 0..words.len() - 1 {
+        let word = words[i].clone()
+        // `table td` is a rule for cells, as all of them are in tables.
+        match std.text.ascii_lower_str(word) {
+            "html" | "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "div" => continue
+            _ => {}
+        }
+        let mark = std.num.min(std.bytes.find_byte(word, 0, word.len(), '.'), std.bytes.find_byte(word, 0, word.len(), '#'))
+        if !scope.is_empty() || mark == word.len() || !is_plain_selector(word) { return .None }
+        let name = word[mark..].clone()
+        if name[1..].contains(".") || name[1..].contains("#") { return .None }
+        scope = "$name "
+    }
+    .Some("$scope$key")
+}
+
+fn is_plain_selector(text: str) -> bool {
+    for c in [":", "[", "+", "~", "*"] { if text.contains(c) { return false } }
+    true
+}
+
+/// Lets a look follow the rules for a tag with these classes, the most exact ones last. The scopes are the classes and names around.
+fn StyleRules.apply(sheet: StyleRules, mut look: PlainLook, tag: str, classes: str, scopes: [str]) {
+    let own = sheet.declarations(tag, classes, scopes)
+    if !own.is_empty() { look.add_css(own) }
+}
+
+/// All that the rules say for a tag with these classes.
+fn StyleRules.declarations(sheet: StyleRules, tag: str, classes: str, scopes: [str]) -> str {
+    let out = ""
+    if sheet.rules.is_empty() { return out }
+    for i in 0..=scopes.len {
+        let scope = if i == 0 { "" } else { "${scopes[i - 1]} " }
+        if sheet.rules.get_view("$scope$tag") is .Some(own) { out.push(own) }
+        for before in ["", tag.clone()] {
+            for class in css_words(classes) { if sheet.rules.get_view("$scope$before.$class") is .Some(own) { out.push(own) } }
+        }
+    }
+    out
+}
+
+/// A comment that never ends takes the rest with it.
+fn without_css_comments(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = std.bytes.find(text, at, text.len(), "/*")
+        out.push(text[at..open])
+        if open == text.len() { return out }
+        at = std.num.min(std.bytes.find(text, open + 2, text.len(), "*/") + 2, text.len())
+    }
+}

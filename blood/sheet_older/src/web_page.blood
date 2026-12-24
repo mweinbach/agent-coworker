@@ -1,0 +1,876 @@
+/// Web pages as workbooks: many programs write a table of HTML and call it .xls, and Excel can save workbooks as such pages.
+///
+/// Every table starts in column A, below what came before it. A table in a cell takes as many rows and columns as it has, which
+/// moves the cells after it. Text outside of tables gets a row for each paragraph.
+namespace sheet_older
+
+const MAX_WEB_CELLS: u64 = 8_000_000
+/// Tables in tables, and elements in elements, that are followed.
+const MAX_NESTED: u64 = 60
+const MAX_OPEN: u64 = 400
+/// Looks of elements that are kept, and the bytes that they are looked up by.
+const MAX_WEB_LOOKS: u64 = 60_000
+const MAX_LOOK_KEYS: u64 = 64 * 1024 * 1024
+/// Parts of a text that look different.
+const MAX_WEB_RUNS: u64 = 4_000
+
+/// How an element and what is in it look.
+struct WebLook {
+    look: PlainLook
+    /// The font as files have it, to tell whether two are the same.
+    font: str
+    /// Whether spaces and line breaks in the text count.
+    keeps_space: bool = false
+    is_unseen: bool = false
+    /// Whether cells of this table have lines around them.
+    has_lines: bool = false
+    /// The classes and names of the tables around that rules can depend on.
+    scopes: Vec<str> = []
+    /// Its number in the new workbook, and that with a format for dates.
+    number: Option<u32> = .None
+}
+
+struct WebRun { text: str, look: u64 }
+
+/// A cell or a paragraph while its text is read.
+struct WebCell {
+    col: u32 = 0
+    /// The row that its text goes into, which is lower once there was a table in it.
+    row: u32 = 0
+    cols: u32 = 1
+    rows: u32 = 1
+    look: u64 = 0
+    runs: Vec<WebRun> = []
+    size: u64 = 0
+    /// Whether there was a space, and how many lines ended, since the last text.
+    has_space: bool = false
+    breaks: u64 = 0
+    /// Whether it had something that takes a line but shows nothing.
+    is_blank_line: bool = false
+    tag: PageTag
+    link: Option<str> = .None
+    tip: Option<str> = .None
+    /// How many elements were open before it.
+    base: u64 = 0
+    has_table: bool = false
+    /// The column after the tables in it.
+    right: u32 = 0
+}
+
+/// Columns that a cell from a row above covers, up to the row of the table with this number.
+@derive(Copy)
+struct WebCover { from: u32, to: u32, end: u64 }
+
+struct WebTable {
+    left: u32
+    row: u32
+    col: u32 = 0
+    /// The first row below everything so far.
+    next: u32
+    look: u64
+    row_look: u64 = 0
+    has_row: bool = false
+    is_unseen: bool = false
+    /// The cell that is read, if there is one.
+    cell: WebCell
+    has_cell: bool = false
+    /// In order, and the first of them that the next cell can meet.
+    covers: Vec<WebCover> = []
+    next_cover: u64 = 0
+    new_covers: Vec<WebCover> = []
+    /// How many rows there were, and the first number of a row that ends one of the covers.
+    count: u64 = 0
+    first_end: u64 = 0
+    columns: u32 = 0
+    base: u64 = 0
+}
+
+struct OpenElement { name: str, look: u64 }
+
+/// A cell that is done. Covers are the empty ones under a joined one.
+struct WebValue { row: u32, col: u32, look: u32, content: Content = .Empty, formula: Option<Formula> = .None, cover: Option<u64> = .None }
+
+@derive(Copy)
+struct WebColumn { points: Option<f64> = .None, chars: u64 = 0, is_hidden: bool = false, level: u32 = 0, look: u64 = 0 }
+
+@derive(Copy)
+struct WebRow { height: Option<f64> = .None, is_hidden: bool = false, level: u32 = 0 }
+
+/// A page while it is read.
+struct WebPage {
+    rules: StyleRules = StyleRules {}
+    looks: Vec<WebLook> = []
+    known: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    key_bytes: u64 = 0
+    open: Vec<OpenElement> = []
+    tables: Vec<WebTable> = []
+    /// Text outside of tables, and the row where the next of it goes.
+    loose: WebCell
+    row: u32 = 0
+    values: Vec<WebValue> = []
+    rows: std.BTreeMap<u32, WebRow> = std.BTreeMap.new()
+    columns: std.BTreeMap<u32, WebColumn> = std.BTreeMap.new()
+    merges: Vec<sheet_model.Area> = []
+    covered: u64 = 0
+    links: Vec<Link> = []
+    /// What Excel wrote about the workbook in comments.
+    options: Vec<office_files.Xml> = []
+    title: str = ""
+    pictures: u64 = 0
+    has_frames: bool = false
+}
+
+fn unseen_cell() -> WebCell { WebCell { tag: PageTag { name: "" } } }
+
+fn WebPage.new() -> WebPage {
+    let page = WebPage { loose: unseen_cell() }
+    let look = PlainLook.new()
+    page.looks.push(WebLook { font: look.font.element(.Run).to_xml(), look })
+    page
+}
+
+/// The look that a paragraph, a cell or a letter has inside of the last open element.
+fn WebPage.now(page: WebPage) -> u64 {
+    if !page.open.is_empty() { return page.open[page.open.len() - 1].look }
+    if page.tables.is_empty() { 0 } else { page.tables[page.tables.len() - 1].look }
+}
+
+fn is_cell_tag(name: str) -> bool { name == "td" || name == "th" }
+
+/// Whether an attribute says how things look. Only tables have names that count.
+fn is_look_name(name: str, tag: str) -> bool {
+    match name {
+        "class" | "style" | "bgcolor" | "align" | "valign" | "color" | "face" | "size" | "nowrap" | "border" | "dir" | "text" => true
+        "id" => tag == "table"
+        _ => false
+    }
+}
+
+/// The look of an element with this tag in one with the look `parent`.
+fn WebPage.look_in(mut page: WebPage, parent: u64, tag: PageTag) -> u64 {
+    let key = "$parent ${tag.name}"
+    for (name, value) in tag.attributes {
+        if is_look_name(name, tag.name) { key.push("|$name=$value") } else if name == "href" { key.push("|href") }
+    }
+    if page.known.get_cloned(key) is .Some(own) { return own }
+    if page.looks.len() >= MAX_WEB_LOOKS || page.key_bytes > MAX_LOOK_KEYS { return parent }
+    let own = page.looks[parent].clone()
+    own.number = .None
+    let is_cell = is_cell_tag(tag.name)
+    let is_part = is_cell || tag.name == "table" || tag.name == "tr" || tag.name == "body" || tag.name == "col" || tag.name == "colgroup" || is_row_group(tag.name)
+    let before = own.look.clone()
+    if is_cell || tag.name == "table" { own.look.border = Border {} }
+    if tag.name == "table" {
+        own.look.align = Align {}
+        own.has_lines = tag.has("border") && tag.attr("border") != .Some("0")
+        for class in css_words(tag.attr("class") ?? "") { if own.scopes.len() < 8 { own.scopes.push(".$class") } }
+        if tag.attr("id") is .Some(id) && own.scopes.len() < 8 { own.scopes.push("#$id") }
+    }
+    if is_cell && own.has_lines { for side in ["left", "right", "top", "bottom"] { own.look.set_edge(side, .Some(Edge { line: 1, color: .None })) } }
+    own.look.add_tag(tag)
+    let declared = page.rules.declarations(tag.name, tag.attr("class") ?? "", own.scopes)
+    declared.push(tag.attr("style") ?? "")
+    own.look.add_css(declared)
+    let small = std.text.ascii_lower_str(declared).replace(" ", "")
+    if small.contains("white-space:pre") || small.contains("mso-spacerun:yes") { own.keeps_space = true }
+    // A row that isn't shown still has its cells.
+    if small.contains("display:none") && tag.name != "tr" && tag.name != "col" { own.is_unseen = true }
+    if !is_part {
+        // What says how a whole cell looks doesn't count for words in it.
+        own.look.fill = before.fill
+        own.look.border = before.border
+        own.look.code = before.code
+        own.look.align.vertical = before.align.vertical
+    }
+    if tag.name == "pre" { own.keeps_space = true }
+    own.font = own.look.font.element(.Run).to_xml()
+    let number = page.looks.len()
+    page.looks.push(own)
+    page.key_bytes += key.len()
+    page.known.insert(key, number)
+    number
+}
+
+fn is_row_group(name: str) -> bool { name == "tbody" || name == "thead" || name == "tfoot" }
+
+const FONT_SIZES: [f64; 7] = [8.0, 10.0, 12.0, 14.0, 18.0, 24.0, 36.0]
+
+/// What a tag and its attributes say without any rules.
+fn PlainLook.add_tag(mut look: PlainLook, tag: PageTag) {
+    match tag.name {
+        "b" | "strong" => { look.font.bold = true }
+        "i" | "em" | "cite" | "var" => { look.font.italic = true }
+        "u" | "ins" => { look.font.underline = 1 }
+        "s" | "strike" | "del" => { look.font.strike = true }
+        "sub" => { look.font.script = 2 }
+        "sup" => { look.font.script = 1 }
+        "center" => { look.align.horizontal = .Some(2) }
+        "big" => { look.font.size += 2.0 }
+        "small" => { look.font.size = clamped(look.font.size - 2.0, 1.0, 409.0) }
+        "pre" | "code" | "tt" | "kbd" | "samp" => { look.font.name = "Courier New" }
+        "th" => {
+            look.font.bold = true
+            look.align.horizontal = .Some(2)
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            look.font.bold = true
+            look.font.size = [24.0f64, 18.0, 14.0, 12.0, 10.0, 8.0][(tag.name.byte(1) - '1').to_u64()]
+        }
+        "a" => if tag.has("href") {
+            look.font.underline = 1
+            look.font.color = .Some(Color.new(.Rgb([0, 0, 255])))
+        }
+        _ => {}
+    }
+    for (name, value) in tag.attributes {
+        let small = std.text.ascii_lower_str(sheet_model.trim(value).to_owned())
+        match name {
+            "bgcolor" => if css_color(small) is .Some(color) { look.set_fill(color) } else if css_color("#$small") is .Some(color) { look.set_fill(color) }
+            "align" => if tag.name != "table" && place_across(small) is .Some(place) { look.align.horizontal = .Some(place) }
+            "valign" => look.declare_place(small)
+            "nowrap" => { look.align.is_wrapped = .None }
+            "dir" => look.declare("direction", small)
+            "color" | "text" => if css_color(small) is .Some(color) { look.font.color = color.map() { move rgb => Color.new(.Rgb(rgb)) } }
+            "face" => { look.font.name = font_name(value) }
+            "size" => if tag.name == "font" {
+                let is_change = small.starts_with("+") || small.starts_with("-")
+                let own = sheet_model.parse_float(small.replace("+", "")) ?? 3.0
+                let step = clamped(if is_change { own + 2.0 } else { own - 1.0 }, 0.0, 6.0).to_u64()
+                look.font.size = FONT_SIZES[step]
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The number of the look in the new workbook, with a format of its own when the value brings one.
+fn WebPage.look_number(mut page: WebPage, at: u64, code: Option<str>, mut r: XmlBook) -> u32 {
+    if code is .Some(own) && page.looks[at].look.code.is_empty() {
+        let look = page.looks[at].look.clone()
+        look.code = own.clone()
+        return r.looks.add(look, 0, mut r.book)
+    }
+    if page.looks[at].number is .Some(number) { return number }
+    let number = r.looks.add(page.looks[at].look, 0, mut r.book)
+    page.looks[at].number = .Some(number)
+    number
+}
+
+/// Whether what comes next is a part of a cell, and not of the table around it.
+fn WebPage.is_in_cell(page: WebPage) -> bool { !page.tables.is_empty() && page.tables[page.tables.len() - 1].has_cell }
+
+fn WebCell.add_break(mut cell: WebCell, is_line: bool) {
+    cell.has_space = false
+    if is_line {
+        if cell.runs.is_empty() { cell.is_blank_line = true } else { cell.breaks = std.num.min(cell.breaks + 1, 20) }
+    } else if !cell.runs.is_empty() { cell.breaks = std.num.max(cell.breaks, 1) }
+}
+
+fn WebCell.push(mut cell: WebCell, text: str, look: u64) {
+    let has_run = !cell.runs.is_empty()
+    let last = if has_run { cell.runs.len() - 1 } else { 0 }
+    if has_run {
+        if cell.breaks > 0 { cell.runs[last].text.push("\n".repeat(cell.breaks)) } else if cell.has_space { cell.runs[last].text.push(" ") }
+    }
+    cell.breaks = 0
+    cell.has_space = false
+    if cell.size > 4 * sheet_model.MAX_CELL_CHARS { return }
+    cell.size += text.len()
+    if has_run && (cell.runs[last].look == look || cell.runs.len() >= MAX_WEB_RUNS) { cell.runs[last].text.push(text) } else {
+        cell.runs.push(WebRun { text: text.clone(), look })
+    }
+}
+
+/// Adds text, whose white space is one space unless it counts.
+fn WebCell.add_text(mut cell: WebCell, text: str, look: u64, keeps_space: bool) {
+    let b: [u8] = text
+    if keeps_space {
+        if text.is_empty() { return }
+        return cell.push(text.replace("\r\n", "\n").replace("\r", "\n"), look)
+    }
+    let at: u64 = 0
+    while at < b.len {
+        let from = at
+        while at < b.len && is_blank(b[at]) { at += 1 }
+        if at > from { cell.has_space = !cell.runs.is_empty() && cell.breaks == 0 }
+        if at == b.len { return }
+        from = at
+        while at < b.len && !is_blank(b[at]) { at += 1 }
+        // Words with one space between them are the text as it is.
+        while at + 1 < b.len && b[at] == ' ' && !is_blank(b[at + 1]) {
+            at += 1
+            while at < b.len && !is_blank(b[at]) { at += 1 }
+        }
+        cell.push(text[from..at].clone(), look)
+    }
+}
+
+fn WebPage.add_text(mut page: WebPage, text: str) {
+    let look = page.now()
+    if page.looks[look].is_unseen { return }
+    let keeps = page.looks[look].keeps_space
+    if page.tables.is_empty() { return page.loose.add_text(text, look, keeps) }
+    let last = page.tables.len() - 1
+    // Text between the cells of a table isn't shown in its place by anything.
+    if page.tables[last].has_cell { page.tables[last].cell.add_text(text, look, keeps) }
+}
+
+fn WebPage.add_break(mut page: WebPage, is_line: bool, mut r: XmlBook) fails { office_files.Error } {
+    if page.tables.is_empty() {
+        if is_line && page.loose.runs.is_empty() { page.loose.is_blank_line = true }
+        return page.end_paragraph(mut r)?
+    }
+    let last = page.tables.len() - 1
+    if page.tables[last].has_cell { page.tables[last].cell.add_break(is_line) }
+}
+
+/// Gives the text outside of tables its row.
+fn WebPage.end_paragraph(mut page: WebPage, mut r: XmlBook) fails { office_files.Error } {
+    let cell = std.mem.replace(mut page.loose, unseen_cell())
+    if cell.runs.is_empty() {
+        if cell.is_blank_line { page.row = std.num.min(page.row + 1, sheet_model.MAX_ROWS) }
+        return
+    }
+    cell.row = page.row
+    cell.look = cell.runs[0].look
+    let (_, has_text) = page.write_cell(mut cell, mut r)?
+    if has_text { page.row = std.num.min(page.row + 1, sheet_model.MAX_ROWS) }
+}
+
+/// Reads what counts for the whole page wherever it is: style sheets, and the settings that Excel puts in comments for itself.
+fn WebPage.read_head(mut page: WebPage, text: str) {
+    for name in ["style", "xml"] {
+        for start in ["<$name", "<${std.text.ascii_upper_str(name)}"] {
+            let at = std.bytes.find(text, 0, text.len(), start)
+            while at < text.len() {
+                let next = at + start.len()
+                at += 1
+                if next < text.len() && (text.byte(next) == '>' || is_blank(text.byte(next))) {
+                    let _ = read_tag(text, mut at)
+                    let body = page_body(text, mut at, name)
+                    if name == "style" { page.rules.read(body) } else { page.read_options(body) }
+                }
+                at = std.bytes.find(text, at, text.len(), start)
+            }
+        }
+    }
+}
+
+fn WebPage.read_options(mut page: WebPage, body: str) {
+    if page.options.len() >= 20 || !body.contains("Excel") { return }
+    let text = "<xml xmlns:x=\"urn:schemas-microsoft-com:office:excel\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:v=\"urn:schemas-microsoft-com:vml\">$body</xml>"
+    let own = office_files.Xml.parse(text, .Sheet) catch { office_files.Error { .. } => return }
+    page.options.push(own)
+}
+
+/// Whether what `<![if ...]>` is about isn't for programs like Excel.
+fn is_for_others(condition: str) -> bool {
+    for word in ["supportMisalignedColumns", "!supportAnnotations", "!vml", "!excel", "!mso"] { if condition.contains(word) { return true } }
+    false
+}
+
+/// Reads a page into rows and columns.
+fn WebPage.read(mut page: WebPage, text: str, mut r: XmlBook, progress: office_files.Progress) fails { office_files.Error } {
+    let at: u64 = 0
+    let from: u64 = 0
+    let is_skipping = false
+    while next_token(text, mut at) is .Some(token) {
+        progress.add(at - from)?
+        from = at
+        match token {
+            .When(condition) => {
+                if condition.is_empty() { is_skipping = false } else if is_for_others(condition) { is_skipping = true }
+            }
+            _ if is_skipping => {}
+            .Text(own) => page.add_text(own)
+            .Comment(_) => {}
+            .Close(name) => page.close(name, mut r)?
+            .Open(tag) => page.open_tag(tag, mut r)?
+        }
+    }
+    while !page.tables.is_empty() { page.end_table(mut r)? }
+    page.end_paragraph(mut r)?
+}
+
+fn is_block(name: str) -> bool {
+    match name {
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "ul" | "ol" | "dl" | "dt" | "dd" | "pre" | "blockquote" | "center" | "address" | "caption" | "form" | "hr" | "section"
+        | "article" | "header" | "footer" | "nav" | "main" | "fieldset" | "legend" => true
+        _ => false
+    }
+}
+
+fn is_single(name: str) -> bool {
+    match name {
+        "br" | "img" | "input" | "hr" | "meta" | "link" | "base" | "col" | "area" | "wbr" | "param" | "embed" | "source" => true
+        _ => false
+    }
+}
+
+fn WebPage.open_tag(mut page: WebPage, tag: PageTag, mut r: XmlBook) fails { office_files.Error } {
+    match tag.name {
+        "frameset" | "frame" => {
+            page.has_frames = true
+            return
+        }
+        "title" => {
+            if page.title.is_empty() { page.title = sheet_model.trim(page_text_of(tag.body, false)).to_owned() }
+            return
+        }
+        "style" | "xml" | "script" | "noscript" | "template" | "svg" | "math" | "object" | "iframe" | "meta" | "link" | "base" | "html" | "head" => return
+        "textarea" => return page.add_text(page_text_of(tag.body, false))
+        "select" => return page.add_text(chosen_option(tag.body))
+        "input" => {
+            match std.text.ascii_lower_str(tag.attr("type") ?? "text") {
+                "hidden" | "checkbox" | "radio" | "password" | "file" | "image" => {}
+                _ => page.add_text(tag.attr("value") ?? "")
+            }
+            return
+        }
+        "img" => {
+            page.pictures += 1
+            return
+        }
+        "br" => return page.add_break(true, mut r)?
+        "table" => return page.start_table(tag, mut r)?
+        "tr" => return page.start_row(tag, mut r)?
+        "td" | "th" => return page.start_cell(tag, mut r)?
+        "col" => return page.add_column(tag)
+        "tbody" | "thead" | "tfoot" | "colgroup" => return
+        "body" => {
+            // The look of the page is that of everything in it.
+            let look = page.look_in(0, tag)
+            page.looks[0].look.font = page.looks[look].look.font.clone()
+            page.looks[0].font = page.looks[look].font.clone()
+            return
+        }
+        "a" => page.add_link(tag)
+        _ => {}
+    }
+    if is_block(tag.name) { page.add_break(false, mut r)? }
+    if is_single(tag.name) || page.open.len() >= MAX_OPEN { return }
+    let look = page.look_in(page.now(), tag)
+    // The comments of a page are at its end, and belong to cells above.
+    page.open.push(OpenElement { name: tag.name.clone(), look })
+}
+
+/// The text of the option that is chosen, or of the first one.
+fn chosen_option(body: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let takes = false
+    let count: u64 = 0
+    while next_token(body, mut at) is .Some(token) {
+        match token {
+            .Open(tag) => if tag.name == "option" {
+                takes = count == 0 || tag.has("selected")
+                if takes { out = "" }
+                count += 1
+            }
+            .Text(text) => if takes { out.push(text) }
+            .Close(_) => { takes = false }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn WebPage.add_link(mut page: WebPage, tag: PageTag) {
+    let .Some(address) = tag.attr("href") else { return }
+    if address.is_empty() || !page.is_in_cell() { return }
+    let last = page.tables.len() - 1
+    if page.tables[last].cell.link.is_some() { return }
+    page.tables[last].cell.link = .Some(sheet_model.trim(address).to_owned())
+    page.tables[last].cell.tip = tag.attr("title")
+}
+
+fn WebPage.close(mut page: WebPage, name: str, mut r: XmlBook) fails { office_files.Error } {
+    match name {
+        "table" => return if !page.tables.is_empty() { page.end_table(mut r)? }
+        "tr" | "tbody" | "thead" | "tfoot" => return if !page.tables.is_empty() { page.end_row(mut r)? }
+        "td" | "th" => return if !page.tables.is_empty() { page.end_cell(mut r)? }
+        _ => {}
+    }
+    let base: u64 = 0
+    if !page.tables.is_empty() {
+        let last = page.tables.len() - 1
+        base = if page.tables[last].has_cell { page.tables[last].cell.base } else { page.tables[last].base }
+    }
+    let at = page.open.len()
+    while at > base && page.open[at - 1].name != name { at -= 1 }
+    if at > base {
+        page.open.truncate(at - 1)
+        if is_block(name) { page.add_break(false, mut r)? }
+    } else if name == "p" { page.add_break(true, mut r)? }
+}
+
+fn WebPage.start_table(mut page: WebPage, tag: PageTag, mut r: XmlBook) fails { office_files.Error } {
+    if page.tables.len() >= MAX_NESTED { fail failed("The page has too many tables in each other.") }
+    let parent = page.now()
+    let left: u32 = 0
+    if page.tables.is_empty() {
+        page.end_paragraph(mut r)?
+    } else {
+        let last = page.tables.len() - 1
+        if !page.tables[last].has_cell {
+            // A table right in another one, which belongs in a cell of it.
+            page.start_cell(PageTag { name: "td" }, mut r)?
+        }
+        let own = std.mem.replace(mut page.tables[last].cell, unseen_cell())
+        if !own.runs.is_empty() {
+            let (has_value, _) = page.write_cell(mut own, mut r)?
+            if has_value { own.row += 1 }
+            own.runs = []
+            own.size = 0
+            own.link = .None
+        }
+        own.has_table = true
+        left = own.col
+        page.row = own.row
+        page.tables[last].cell = own
+    }
+    let look = page.look_in(parent, tag)
+    let is_unseen = page.looks[look].is_unseen
+    page.tables.push(WebTable { left, row: page.row, next: page.row, look, is_unseen, base: page.open.len(), cell: unseen_cell() })
+}
+
+fn WebPage.end_table(mut page: WebPage, mut r: XmlBook) fails { office_files.Error } {
+    page.end_row(mut r)?
+    let .Some(table) = page.tables.try_pop() else { return }
+    page.open.truncate(std.num.min(page.open.len(), table.base))
+    page.row = std.num.min(table.next, sheet_model.MAX_ROWS)
+    if page.tables.is_empty() { return }
+    let last = page.tables.len() - 1
+    if !page.tables[last].has_cell { return }
+    page.tables[last].cell.row = std.num.max(page.tables[last].cell.row, page.row)
+    page.tables[last].cell.right = std.num.max(page.tables[last].cell.right, table.left + table.columns)
+}
+
+fn WebPage.start_row(mut page: WebPage, tag: PageTag, mut r: XmlBook) fails { office_files.Error } {
+    if page.tables.is_empty() { page.start_table(PageTag { name: "table" }, mut r)? }
+    page.end_row(mut r)?
+    let last = page.tables.len() - 1
+    let look = page.look_in(page.tables[last].look, tag)
+    let row = std.num.min(page.tables[last].next, sheet_model.MAX_ROWS)
+    page.tables[last].row = row
+    page.tables[last].next = std.num.min(row + 1, sheet_model.MAX_ROWS)
+    page.tables[last].col = page.tables[last].left
+    page.tables[last].has_row = true
+    page.tables[last].row_look = look
+    if row >= sheet_model.MAX_ROWS { r.is_cut = true }
+    let height = tag.length("height")
+    let is_hidden = std.text.ascii_lower_str(tag.style("display") ?? "") == "none"
+    let level = std.num.min(sheet_model.parse_count(tag.style("mso-outline-level") ?? "") ?? 0, 7).to_u32()
+    if (height.is_some() || is_hidden || level > 0) && row < sheet_model.MAX_ROWS {
+        let is_known = page.rows.contains(row)
+        if !is_known { page.rows.insert(row, WebRow { height: height.map() { move own => clamped(own, 0.0, 409.5) }, is_hidden, level }) }
+    }
+}
+
+fn WebPage.end_row(mut page: WebPage, mut r: XmlBook) fails { office_files.Error } {
+    page.end_cell(mut r)?
+    let last = page.tables.len() - 1
+    if !page.tables[last].has_row { return }
+    page.tables[last].has_row = false
+    page.tables[last].count += 1
+    page.tables[last].next_cover = 0
+    let count = page.tables[last].count
+    let new = std.mem.take(mut page.tables[last].new_covers)
+    if new.is_empty() && (page.tables[last].covers.is_empty() || count < page.tables[last].first_end) { return }
+    let covers = std.mem.take(mut page.tables[last].covers)
+    for cover in new { covers.push(cover) }
+    covers.retain() { cover => cover.end > count }
+    covers.sort_by() { (a: WebCover, b: WebCover) -> Ordering => a.from.cmp(b.from) }
+    let first_end: u64 = std.u64.MAX
+    for cover in covers { first_end = std.num.min(first_end, cover.end) }
+    page.tables[last].covers = covers
+    page.tables[last].first_end = first_end
+}
+
+fn WebPage.start_cell(mut page: WebPage, tag: PageTag, mut r: XmlBook) fails { office_files.Error } {
+    if page.tables.is_empty() || !page.tables[page.tables.len() - 1].has_row { page.start_row(PageTag { name: "tr" }, mut r)? }
+    page.end_cell(mut r)?
+    r.take_cells(1)?
+    let last = page.tables.len() - 1
+    let look = page.look_in(page.tables[last].row_look, tag)
+    let col = page.tables[last].col
+    let at = page.tables[last].next_cover
+    while at < page.tables[last].covers.len() && page.tables[last].covers[at].from <= col {
+        col = std.num.max(col, page.tables[last].covers[at].to)
+        at += 1
+    }
+    page.tables[last].next_cover = at
+    let cols = std.num.min(tag.count("colspan"), 16_384)
+    let own = WebCell { col, row: page.tables[last].row, cols, rows: tag.count("rowspan"), look, base: page.open.len(), right: col + cols, tag: tag.clone() }
+    page.tables[last].cell = own
+    page.tables[last].has_cell = true
+    page.open.push(OpenElement { name: "", look })
+}
+
+fn WebPage.end_cell(mut page: WebPage, mut r: XmlBook) fails { office_files.Error } {
+    let last = page.tables.len() - 1
+    if !page.tables[last].has_cell { return }
+    page.tables[last].has_cell = false
+    let cell = std.mem.replace(mut page.tables[last].cell, unseen_cell())
+    page.open.truncate(std.num.min(page.open.len(), cell.base))
+    let (col, cols, rows, row) = (cell.col, cell.cols, cell.rows, page.tables[last].row)
+    let is_unseen = page.looks[cell.look].is_unseen || page.tables[last].is_unseen
+    if !is_unseen {
+        let (_, has_text) = if cell.has_table && cell.runs.is_empty() { (false, false) } else { page.write_cell(mut cell, mut r)? }
+        let next = if cell.has_table && has_text { cell.row + 1 } else if cell.has_table { cell.row } else { row + 1 }
+        page.tables[last].next = std.num.min(std.num.max(page.tables[last].next, next), sheet_model.MAX_ROWS)
+        let end = std.num.min(std.num.max(cell.right, col + cols), sheet_model.MAX_COLS)
+        page.tables[last].col = std.num.max(end, col)
+        page.tables[last].columns = std.num.max(page.tables[last].columns, end.saturating_sub(page.tables[last].left))
+        if rows > 1 && end > col { page.tables[last].new_covers.push(WebCover { from: col, to: end, end: page.tables[last].count + rows.to_u64() }) }
+    }
+}
+
+fn WebPage.column(mut page: WebPage, col: u32) -> WebColumn { page.columns.get_cloned(col) ?? WebColumn {} }
+
+/// Follows `<col>`, which says how wide the columns of the table are.
+fn WebPage.add_column(mut page: WebPage, tag: PageTag) {
+    if page.tables.is_empty() { return }
+    let last = page.tables.len() - 1
+    if page.tables[last].has_row { return }
+    let from = page.tables[last].left + page.tables[last].col
+    let to = std.num.min(from.saturating_add(std.num.min(tag.count("span"), 16_384)), sheet_model.MAX_COLS)
+    page.tables[last].col = to.saturating_sub(page.tables[last].left)
+    let look = page.look_in(0, tag)
+    let width = tag.length("width")
+    let is_hidden = std.text.ascii_lower_str(tag.style("display") ?? "") == "none"
+    let level = std.num.min(sheet_model.parse_count(tag.style("mso-outline-level") ?? "") ?? 0, 7).to_u32()
+    for col in from..to {
+        let own = page.column(col)
+        if width is .Some(points) { own.points = .Some(std.num.max(points, own.points ?? 0.0)) }
+        // What the page of one table hides, another one may need.
+        if page.tables.len() == 1 && page.row == 0 {
+            own.is_hidden = is_hidden
+            own.level = level
+            if tag.has("class") { own.look = look }
+        }
+        page.columns.insert(col, own)
+    }
+}
+
+/// The value of a cell, and the format of numbers that it brings.
+struct WebContent { content: Content = .Empty, code: Option<str> = .None, formula: Option<str> = .None, is_text: bool = false }
+
+/// A number as a page shows it. Codes such as `007`, long numbers and what might be a date stay text, unless the cell says more.
+fn shown_number(text: str, code: str, is_1904: bool) -> Option<(f64, Option<str>)> {
+    if text.is_empty() || text.len() > 60 { return .None }
+    let is_bare = code.is_empty()
+    let digits: u64 = 0
+    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { digits += 1 } }
+    if digits == 0 { return .None }
+    if is_bare {
+        let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+        let is_code = digits > 15 || (text.len() > start + 1 && text.byte(start) == '0' && text.byte(start + 1) >= '0' && text.byte(start + 1) <= '9')
+        if is_code || text.contains("e") || text.contains("E") { return .None }
+        if sheet_model.parse_number(text) is .Some(own) { return .Some((own.value, own.format.clone())) }
+        return .None
+    }
+    if sheet_model.parse_number(text) is .Some(own) { return .Some((own.value, .None)) }
+    if sheet_model.NumberFormat.parse(code).is_date() && sheet_model.parse_input(text, is_1904) is .Value { value: .Number(value), format: _ } { return .Some((value, .None)) }
+    .None
+}
+
+fn WebCell.text(cell: WebCell) -> str {
+    let out = ""
+    for i in 0..cell.runs.len() { out.push(cell.runs[i].text) }
+    out
+}
+
+/// Without spaces at its ends, also those that never break.
+fn without_edges(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    loop {
+        if from < to && is_blank(text.byte(from)) { from += 1 } else if from + 1 < to && text.byte(from) == 0xc2 && text.byte(from + 1) == 0xa0 { from += 2 } else { break }
+    }
+    loop {
+        if to > from && is_blank(text.byte(to - 1)) { to -= 1 } else if to > from + 1 && text.byte(to - 2) == 0xc2 && text.byte(to - 1) == 0xa0 { to -= 2 } else { break }
+    }
+    text[from..to].clone()
+}
+
+/// An attribute that programs give a cell under several names.
+fn PageTag.any(tag: PageTag, names: [str]) -> Option<str> {
+    for name in names { if tag.attr(name) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+/// What a cell holds: what its attributes say, or else what its text says.
+fn WebPage.content(page: WebPage, cell: WebCell, look: PlainLook, mut r: XmlBook) -> WebContent {
+    let text = without_edges(cell.text())
+    let out = WebContent {}
+    let tag: view PageTag = cell.tag
+    if tag.any(["x:fmla", "data-f"]) is .Some(formula) { out.formula = .Some(formula) }
+    let kind = std.text.ascii_lower_str(tag.any(["data-t", "t", "data-type"]) ?? "")
+    if tag.has("x:err") {
+        let own = tag.attr("x:err") ?? ""
+        if sheet_model.ErrorKind.parse(if own.is_empty() { text } else { own }) is .Some(_) {
+            out.content = .Error(if own.is_empty() { text } else { own })
+            return out
+        }
+    }
+    if tag.has("x:bool") || kind == "b" || kind == "boolean" {
+        let own = std.text.ascii_lower_str(tag.any(["x:bool", "data-v"]) ?? text)
+        if own.is_empty() { own = std.text.ascii_lower_str(text) }
+        if own == "true" || own == "1" || own == "false" || own == "0" {
+            out.content = .Bool(own == "true" || own == "1")
+            return out
+        }
+    }
+    let is_said_text = tag.has("x:str") || look.code == "@" || kind == "s" || kind == "str" || kind == "string"
+    let exact = tag.any(["x:num", "sdval", "data-v"]) ?? ""
+    if !is_said_text && sheet_model.parse_float(exact) is .Some(value) && value.is_finite() {
+        out.content = .Number(value)
+        out.code = tag.any(["data-z", "z"])
+        // LibreOffice writes the language, a second one, and the code.
+        if tag.attr("sdnum") is .Some(own) {
+            let first = std.bytes.find_byte(own, 0, own.len(), ';')
+            let second = std.bytes.find_byte(own, std.num.min(first + 1, own.len()), own.len(), ';')
+            if second + 1 < own.len() { out.code = .Some(own[second + 1..].clone()) }
+        }
+        return out
+    }
+    if text.is_empty() { return out }
+    let has_one_font = cell.has_one_font(page)
+    if !is_said_text && has_one_font {
+        if shown_number(text, look.code, r.is_1904) is .Some((value, code)) {
+            out.content = .Number(value)
+            out.code = code
+            return out
+        }
+        let small = std.text.ascii_lower_str(text)
+        if text == "TRUE" || text == "FALSE" {
+            out.content = .Bool(small == "true")
+            return out
+        }
+        if sheet_model.ErrorKind.parse(text) is .Some(_) {
+            out.content = .Error(text)
+            return out
+        }
+    }
+    out.is_text = true
+    if has_one_font {
+        out.content = r.looks.text(r.fitting(text), mut r.book)
+        return out
+    }
+    let parts: Vec<TextPart> = []
+    let last = ""
+    let left = sheet_model.MAX_CELL_CHARS
+    for i in 0..cell.runs.len() {
+        let own = cell.runs[i].text.clone()
+        if i == 0 { own = std.text.trim_start(own).clone() }
+        let cut = first_chars(own, left).to_owned()
+        if cut.len() < own.len() { r.is_cut = true }
+        if cut.is_empty() { continue }
+        left -= std.utf16.utf8_to_utf16(cut).len()
+        let font = page.looks[cell.runs[i].look].font.clone()
+        if !parts.is_empty() && font == last {
+            parts[parts.len() - 1].text.push(cut)
+            continue
+        }
+        last = font
+        let run: Option<Element> = if i == 0 { .None } else { .Some(page.looks[cell.runs[i].look].look.font.element(.Run)) }
+        parts.push(TextPart { text: cut, look: run })
+    }
+    out.content = .Rich(rich_text("is", parts))
+    out
+}
+
+fn WebCell.has_one_font(cell: WebCell, page: WebPage) -> bool {
+    for i in 1..cell.runs.len() { if page.looks[cell.runs[i].look].font != page.looks[cell.runs[0].look].font { return false } }
+    true
+}
+
+/// Writes a cell with its joined ones. Says whether it has a value, and whether it had text.
+fn WebPage.write_cell(mut page: WebPage, mut cell: WebCell, mut r: XmlBook) -> (bool, bool) fails { office_files.Error } {
+    if cell.row >= sheet_model.MAX_ROWS || cell.col >= sheet_model.MAX_COLS {
+        r.is_cut = r.is_cut || !cell.runs.is_empty()
+        return (false, false)
+    }
+    if page.values.len() >= MAX_WEB_CELLS { fail failed(TOO_MUCH_TEXT) }
+    let has_text = !cell.runs.is_empty()
+    // A cell with one word in bold is bold itself, and one whose words are in the middle has them there.
+    let first = if has_text { cell.runs[0].look } else { cell.look }
+    let own = first
+    if first != cell.look {
+        let look = page.looks[cell.look].clone()
+        look.look.font = page.looks[first].look.font.clone()
+        look.look.align.horizontal = page.looks[first].look.align.horizontal
+        look.number = .None
+        look.font = page.looks[first].font.clone()
+        own = page.kept_look("= $first in ${cell.look}", look)
+    }
+    let made = page.content(cell, page.looks[own].look, mut r)
+    if made.is_text && cell.text().contains("\n") && page.looks[own].look.align.is_wrapped != .Some(true) {
+        let look = page.looks[own].clone()
+        look.look.align.is_wrapped = .Some(true)
+        look.number = .None
+        own = page.kept_look("wrapped $own", look)
+    }
+    let look = page.look_number(own, made.code, mut r)
+    let at = CellAt { row: cell.row, col: cell.col }
+    let value = WebValue { row: cell.row, col: cell.col, look, content: made.content }
+    if made.formula is .Some(text) { if r.formula(text, at) is .Some(new) { value.formula = .Some(.Own(new)) } else { r.book.unread += 1 } }
+    let area = sheet_model.Area {
+        top: cell.row, left: cell.col, bottom: std.num.min(cell.row.saturating_add(cell.rows), sheet_model.MAX_ROWS) - 1
+        right: std.num.min(cell.col.saturating_add(cell.cols), sheet_model.MAX_COLS) - 1
+    }
+    if cell.has_table { area = sheet_model.Area { top: cell.row, left: cell.col, bottom: cell.row, right: cell.col } }
+    let has_value = !(value.content is .Empty) || value.formula.is_some()
+    if cell.link is .Some(address) && page.links.len() < 65_000 && has_value { page.add_cell_link(address, cell.tip.clone(), area, mut r) }
+    page.measure(cell, if made.is_text || has_value { cell.text() } else { "" })
+    if has_value || look != 0 { page.values.push(value) }
+    if !area.is_cell() {
+        page.merges.push(area)
+        if look != 0 && area.cells() <= MAX_COVERED && page.covered + area.cells() <= MAX_WEB_CELLS {
+            page.covered += area.cells()
+            r.take_cells(area.cells())?
+            for row in area.top..=area.bottom {
+                for col in area.left..=area.right {
+                    if row != area.top || col != area.left { page.values.push(WebValue { row, col, look, cover: .Some(page.merges.len() - 1) }) }
+                }
+            }
+        }
+    }
+    (has_value, has_text)
+}
+
+/// Keeps a look that no element has by itself.
+fn WebPage.kept_look(mut page: WebPage, key: str, move look: WebLook) -> u64 {
+    if page.known.get_cloned(key) is .Some(own) { return own }
+    if page.looks.len() >= 2 * MAX_WEB_LOOKS { return 0 }
+    let number = page.looks.len()
+    page.looks.push(look)
+    page.known.insert(key.clone(), number)
+    number
+}
+
+/// The places in a page that links go to are none in a workbook, unless they are cells.
+fn WebPage.add_cell_link(mut page: WebPage, address: str, move tip: Option<str>, area: sheet_model.Area, mut r: XmlBook) {
+    if std.text.ascii_lower_str(address).starts_with("javascript:") { return }
+    if address.starts_with("#") && area_of(address[1..]).is_none() { return }
+    page.links.push(r.link(address, tip, area))
+}
+
+/// Learns how wide a column has to be.
+fn WebPage.measure(mut page: WebPage, cell: WebCell, text: str) {
+    let points = cell.tag.length("width")
+    let longest: u64 = 0
+    let from: u64 = 0
+    let b: [u8] = text
+    while from < b.len {
+        let end = std.bytes.find_byte(b, from, b.len, '\n')
+        longest = std.num.max(longest, std.text.char_count(text[from..end]))
+        from = end + 1
+    }
+    if cell.cols != 1 || (points.is_none() && longest < 9) { return }
+    let own = page.column(cell.col)
+    if points is .Some(width) && (own.points is .None || own.points is .Some(old) && old < width) { own.points = points } else if longest <= own.chars { return }
+    own.chars = std.num.max(own.chars, longest)
+    page.columns.insert(cell.col, own)
+}

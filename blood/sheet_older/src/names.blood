@@ -43,7 +43,13 @@ pub struct Name {
 
 /// A book in [[NameLinks.books]], and its first and last sheet. Numbers below zero stand for no sheet.
 @derive(Copy)
-pub struct LinkPlace { pub book: u64, pub first: i32, pub last: i32 }
+pub struct LinkPlace {
+    pub book: u64
+    pub first: i32
+    pub last: i32
+    /// Which of the names of the book formulas count from. Before Excel 97 every sheet has a list of its own.
+    pub names_from: u64 = 0
+}
 
 /// The numbers that formulas have for things in this workbook and in others.
 pub struct NameLinks {
@@ -53,12 +59,58 @@ pub struct NameLinks {
     /// The names of all sheets. None for one that the new workbook leaves out.
     pub sheets: Vec<Option<str>> = []
     pub names: Vec<Name> = []
+    /// The code page of texts in formulas from before Excel 97.
+    pub page: u16 = code_pages.WESTERN
     priv outside: u64 = 0
     /// The sheet that the values after it come from.
     pub known_sheet: u64 = 0
     priv is_cut: bool = false
     /// The tables that formulas can name, by their number.
     pub tables: std.BTreeMap<u32, TableName> = std.BTreeMap.new()
+    /// The new names of sheets and of defined names that could not stay, by their old ones in small letters.
+    priv moved_sheets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    priv moved_names: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// Remembers that a sheet has another name now, for the links to it.
+pub fn NameLinks.move_sheet(mut links: NameLinks, old: str, new: str) {
+    let key = std.text.lower(old)
+    // Of two sheets with the same name, links lead to the first one.
+    if old != new && !links.moved_sheets.contains(key) { links.moved_sheets.insert(key, new.clone()) }
+}
+
+/// The place that a link leads to, such as `'My sheet'!A1` or `Rate`, with the names that sheets have now.
+pub fn NameLinks.place_now(links: NameLinks, place: str) -> str {
+    let .Some(end) = place_end(place) else { return links.moved_names.get_cloned(std.text.lower(place)) ?? place.clone() }
+    let sheet = place[..end].clone()
+    if sheet.len() > 1 && sheet.starts_with("'") && sheet.ends_with("'") { sheet = sheet[1..sheet.len() - 1].clone().replace("''", "'") }
+    let rest = place[end + 1..].clone()
+    let name = links.moved_names.get_cloned(std.text.lower(rest)) ?? rest.clone()
+    if links.moved_sheets.get_cloned(std.text.lower(sheet)) is .Some(own) { return "${sheet_formulas.quote_sheet(own)}!$name" }
+    if name == rest { place.clone() } else { "${place[..end]}!$name" }
+}
+
+/// The name that a sheet has now.
+pub fn NameLinks.sheet_now(links: NameLinks, name: str) -> str { links.moved_sheets.get_cloned(std.text.lower(name)) ?? name.clone() }
+
+/// Where the name of the sheet ends in such a place: its last exclamation mark.
+fn place_end(place: str) -> Option<u64> {
+    let at = place.len()
+    while at > 0 {
+        at -= 1
+        if place.byte(at) == '!' { return .Some(at) }
+    }
+    .None
+}
+
+/// Lets links to places in the workbook lead to the names that these have now.
+pub fn NameLinks.fit_links(links: NameLinks, mut list: Vec<Link>) {
+    if links.moved_sheets.is_empty() && links.moved_names.is_empty() { return }
+    for i in 0..list.len() {
+        // A place in another file.
+        if list[i].address.is_some() { continue }
+        if list[i].place is .Some(place) { list[i].place = .Some(links.place_now(place)) }
+    }
 }
 
 pub fn NameLinks.new() -> NameLinks { NameLinks {} }
@@ -89,30 +141,43 @@ pub fn NameLinks.set_outside(mut links: NameLinks, index: u64, move outside: Out
     links.books[index] = Linked { source: .Outside(outside), number: links.outside, names }
 }
 
-/// Changes names such as `Tax2010`, which are cells in the larger sheets of an .xlsx, as Excel does. This has to be done before
-/// any formula is read.
+/// Changes names such as `Tax2010`, which are cells in the larger sheets of an .xlsx, as Excel does, and those that only other
+/// programs allow, such as `R2C3` and `TRUE`. This has to be done before any formula is read.
 pub fn NameLinks.fit_names(mut links: NameLinks, mut book: Book) {
-    let clashes: Vec<u64> = []
-    for i in 0..links.names.len() { if sheet_model.Area.parse(links.names[i].name).is_some() { clashes.push(i) } }
-    if clashes.is_empty() { return }
-    let taken: std.BTreeSet<str> = std.BTreeSet.new()
-    for i in 0..links.names.len() { taken.insert(std.text.lower(links.names[i].name)) }
-    // The same name on several sheets stays the same name.
+    let old: Vec<str> = Vec.with_capacity(links.names.len())
+    for i in 0..links.names.len() { old.push(links.names[i].name.clone()) }
+    links.moved_names = moved_names(old, mut book)
+    if links.moved_names.is_empty() { return }
+    for i in 0..links.names.len() {
+        if links.moved_names.get_cloned(std.text.lower(links.names[i].name)) is .Some(name) { links.names[i].name = name }
+    }
+}
+
+/// The new names of those that Excel reads as something else, by the old ones in small letters. The same name on several sheets
+/// stays the same name.
+fn moved_names(names: [str], mut book: Book) -> std.BTreeMap<str, str> {
     let known: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let clashes: Vec<u64> = []
+    let are_cells = true
+    for i in 0..names.len {
+        if !is_read_as_other(names[i]) { continue }
+        clashes.push(i)
+        are_cells = are_cells && sheet_model.Area.parse(names[i]).is_some()
+    }
+    if clashes.is_empty() { return known }
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..names.len { taken.insert(std.text.lower(names[i])) }
     let first = ""
     for i in clashes {
-        let old = links.names[i].name.clone()
-        let small = std.text.lower(old)
-        let name = known.get_cloned(small) ?? {
-            let made = "_$old"
-            while !taken.insert(std.text.lower(made)) { made = "_$made" }
-            if known.is_empty() { first = "The name \"$old\" is now \"$made\"" }
-            known.insert(small, made.clone())
-            made
-        }
-        links.names[i].name = name
+        let small = std.text.lower(names[i])
+        if known.contains(small) { continue }
+        let made = "_${names[i]}"
+        while !taken.insert(std.text.lower(made)) { made = "_$made" }
+        if known.is_empty() { first = "The name \"${names[i]}\" is now \"$made\"" }
+        known.insert(small, made)
     }
-    book.note(if known.len() == 1 { "$first, because it is a cell in an .xlsx." } else { "$first, and ${counted(known.len() - 1, "other name")} got an underscore too, because they are cells in an .xlsx." })
+    book.note(renamed_note(first, known.len() - 1, are_cells))
+    known
 }
 
 /// Writes the names of the workbook. `places` has the new number of each sheet.
@@ -184,6 +249,8 @@ fn NameLinks.own_sheets(links: NameLinks, first: u64, last: u64) -> Option<str> 
 fn text_at(list: [str], index: u64) -> Option<str> { if index < list.len { .Some(list[index].clone()) } else { .None } }
 
 impl Names for NameLinks {
+    fn page(names: NameLinks) -> u16 { names.page }
+
     fn sheet(names: NameLinks, link: u16) -> Option<str> {
         if link.to_u64() >= names.places.len() { return .None }
         let place = names.places[link.to_u64()]
@@ -213,7 +280,7 @@ impl Names for NameLinks {
         if number == 0 || link.to_u64() >= names.places.len() { return .None }
         let place = names.places[link.to_u64()]
         if place.book >= names.books.len() { return .None }
-        let index = number.to_u64() - 1
+        let index = place.names_from + number.to_u64() - 1
         let known = text_at(names.books[place.book].names, index)
         let before = "[${names.books[place.book].number}]"
         match names.books[place.book].source {
@@ -223,7 +290,7 @@ impl Names for NameLinks {
                 let name = NameLinks.name(names, number)?
                 let at = place.first.to_i64()
                 // Without a sheet here, it can still be a name that another sheet has for itself.
-                if at < 0 { at = names.names[index].sheet.to_i64() - 1 }
+                if at < 0 { at = names.names[number.to_u64() - 1].sheet.to_i64() - 1 }
                 if at < 0 { return .Some(name) }
                 let .Some(sheet) = names.sheet_name(at.to_u64()) else { return .Some(name) }
                 .Some("${sheet_prefix(.None, SheetSpan { first: sheet })}!$name")
@@ -246,4 +313,6 @@ impl Names for NameLinks {
         let table = names.tables.get_view(number)?
         text_at(table.columns, column)
     }
+
+    fn pivot_name(names: NameLinks, number: u32) -> Option<str> { .None }
 }

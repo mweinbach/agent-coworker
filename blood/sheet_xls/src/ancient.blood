@@ -1,0 +1,566 @@
+/// Workbooks of Excel 2 to 4, and sheets that programs write without a workbook around them, as the records of Excel 5.
+///
+/// Before Excel 5 a file was one sheet with its own fonts, formats and names. Excel 4 could also put several of them into one file.
+/// Here they become a workbook of Excel 5, which the other parts of this package read.
+namespace sheet_xls
+
+/// The kinds of records that start a sheet or a workbook of Excel 2, 3 and 4.
+const BEGIN_2: u16 = 0x0009
+const BEGIN_3: u16 = 0x0209
+const BEGIN_4: u16 = 0x0409
+/// The name of a sheet in a workbook of Excel 4.
+const SHEET_HEAD: u16 = 0x008F
+/// What such a start is for.
+const CELLS_START: u16 = 0x10
+const CHART_START: u16 = 0x20
+const MACROS_START: u16 = 0x40
+const FILES_START: u16 = 0x100
+/// The version of Excel 5 in its records.
+const BOOK_5: u16 = 0x0500
+const MAX_RECORD: u64 = 0xFFFF
+const ONLY_FILES: str = "This file only says which workbooks were open together. Open these workbooks themselves."
+const ONLY_CHART: str = "This file is a chart from before Excel 5, which cannot be read."
+const ONLY_MACROS: str = "This file only has macros from before Excel 5, which do not run here."
+
+fn is_begin(kind: u16) -> bool { kind == BEGIN || kind == BEGIN_2 || kind == BEGIN_3 || kind == BEGIN_4 }
+
+/// Which version of Excel a sheet or workbook is for, and what it has. Version 8 is Excel 97.
+@derive(Copy)
+struct Start { level: u8, kind: u16 }
+
+fn Start.of(piece: Piece) -> Option<Start> {
+    if !is_begin(piece.kind) || piece.data.len < 4 { return .None }
+    let kind = std.bytes.load_u16_le(piece.data, 2)
+    .Some(Start { kind, level: match piece.kind {
+        BEGIN_2 => 2
+        BEGIN_3 => 3
+        BEGIN_4 => 4
+        // Some programs have the kind of Excel 5 with an older version.
+        _ => match std.bytes.load_u16_le(piece.data, 0) {
+            0x0200 => 2
+            0x0300 => 3
+            0x0400 => 4
+            0x0600 => 8
+            _ => 5
+        }
+    } })
+}
+
+/// Whether a file has the records of a sheet or workbook without a container around them.
+fn is_bare(bytes: [u8]) -> bool {
+    if bytes.len < 8 { return false }
+    let at: u64 = 0
+    let .Some(first) = next_piece(bytes, mut at) else { return false }
+    if first.data.len > 32 { return false }
+    let .Some(start) = Start.of(first) else { return false }
+    match start.kind {
+        5 | CELLS_START | CHART_START | MACROS_START | FILES_START => true
+        _ => false
+    }
+}
+
+/// The records of a workbook of Excel 5 or later, made of what came before if it is something else.
+fn later_stream(move stream: Vec<u8>, progress: office_files.Progress) -> Vec<u8> fails { sheet_older.Error, office_files.Error } {
+    let at: u64 = 0
+    let .Some(first) = next_piece(stream, mut at) else { return stream }
+    let .Some(start) = Start.of(first) else { return stream }
+    if start.level >= 5 {
+        return match start.kind {
+            CELLS_START | CHART_START | MACROS_START => single_sheet(stream, at, start, progress)?
+            FILES_START => fail error(ONLY_FILES)
+            _ => stream
+        }
+    }
+    older_book(stream, at, start, progress)?
+}
+
+/// The kind and the length of a record.
+fn push_head(mut out: std.bytes.Bytes, kind: u16, size: u64) {
+    out.push_u16_le(kind)
+    out.push_u16_le(size.to_u16())
+}
+
+/// Adds a record, if it is not too long to be one.
+fn push_record(mut out: std.bytes.Bytes, kind: u16, data: [u8]) {
+    if data.len > MAX_RECORD { return }
+    push_head(mut out, kind, data.len)
+    out.push_bytes(data)
+}
+
+/// Adds a record as it is, with those that continue it.
+fn push_same(mut out: std.bytes.Bytes, record: Record) {
+    push_record(mut out, record.kind, record.data)
+    out.push_bytes(record.more)
+}
+
+fn push_begin(mut out: std.bytes.Bytes, version: u16, kind: u16) {
+    push_head(mut out, BEGIN, 8)
+    for value in [version, kind, 0x0DBB, 0x07CC] { out.push_u16_le(value) }
+}
+
+/// A sheet in the list of the workbook. Its place gets its number later.
+struct ListedSheet { place: u64, kind: u8, name: Vec<u8> }
+
+/// Puts the workbook together: its own records, the list of sheets, and the sheets.
+fn joined_book(version: u16, first: [u8], sheets: [ListedSheet], last: [u8], body: [u8]) -> Vec<u8> fails { sheet_older.Error } {
+    let out = std.bytes.Bytes.with_capacity(first.len + last.len + body.len + 64 + sheets.len * 32)
+    push_begin(mut out, version, 5)
+    out.push_bytes(first)
+    let size: u64 = 4
+    let is_new = version >= 0x0600
+    for i in 0..sheets.len { size += 11 + std.num.min(sheets[i].name.len(), 255) + (if is_new { 1 } else { 0 }) }
+    let start = out.len() + size + last.len
+    if start + body.len > MAX_BYTES { fail error(TOO_LARGE) }
+    for i in 0..sheets.len {
+        let count = std.num.min(sheets[i].name.len(), 255)
+        push_head(mut out, 0x85, 7 + count + (if is_new { 1 } else { 0 }))
+        out.push_u32_le((start + sheets[i].place).to_u32())
+        out.push_byte(0)
+        out.push_byte(sheets[i].kind)
+        out.push_byte(count.to_u8())
+        if is_new { out.push_byte(0) }
+        out.push_bytes(sheets[i].name[..count])
+    }
+    out.push_bytes(last)
+    push_head(mut out, EOF, 0)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// The number of a kind of sheet in the list of the workbook.
+fn listed_kind(start: u16) -> u8 { if start == CHART_START { 2 } else if start == MACROS_START { 1 } else { 0 } }
+
+/// The records that a workbook has and not its sheets, of those that some programs put into a sheet without a workbook.
+fn is_for_workbook(kind: u16) -> bool {
+    match kind {
+        0x0E | 0x19 | 0x22 | 0x31 | 0x3D | 0x40 | 0x42 | 0x5B | 0x8D | 0x92 | 0xDA | 0xE0 | 0x293 | 0x41E => true
+        0x18 | 0xEB | 0xFC | 0x1AE | 0x1B7 | 0x87D | 0x88D | 0x88E | 0x88F | 0x890 | 0x892 | 0x894 | 0x896 => true
+        _ => false
+    }
+}
+
+/// Text that is in no code page but in UTF-8, which only programs that never read the format have.
+@derive(Copy)
+struct Guess { has_other: bool = false, is_valid: bool = true }
+
+fn Guess.see(mut g: Guess, record: Record) {
+    let start: u64 = if record.kind == 0x04 { 8 } else if record.kind == 0x204 { 8 } else { return }
+    if !g.is_valid || record.data.len <= start || std.bytes.is_ascii(record.data[start..]) { return }
+    g.has_other = true
+    g.is_valid = std.bytes.is_valid_utf8(record.data[start..])
+}
+
+/// A single sheet with the records of Excel 5 or later, which only programs write.
+fn single_sheet(stream: [u8], from: u64, start: Start, progress: office_files.Progress) -> Vec<u8> fails { sheet_older.Error, office_files.Error } {
+    let at = from
+    let version: u16 = if start.level == 8 { 0x0600 } else { BOOK_5 }
+    let first = std.bytes.Bytes.new()
+    let last = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    push_begin(mut body, version, start.kind)
+    let depth: u64 = 0
+    let count: u64 = 0
+    let has_font = false
+    let has_format = false
+    let has_page = false
+    let guess = Guess {}
+    while next_record(stream, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if record.kind == EOF {
+            if depth == 0 { break }
+            depth -= 1
+        } else if record.kind == BEGIN {
+            depth += 1
+        } else if depth == 0 {
+            has_font = has_font || record.kind == 0x31
+            has_format = has_format || record.kind == 0xE0
+            has_page = has_page || record.kind == 0x42
+            guess.see(record)
+            if is_about_links(record.kind) {
+                push_same(mut last, record)
+                if start.level == 8 { continue }
+            } else if is_for_workbook(record.kind) {
+                if record.kind == 0x18 || record.kind == 0x1AE || record.kind == 0x894 { push_same(mut last, record) } else { push_same(mut first, record) }
+                continue
+            }
+        }
+        push_same(mut body, record)
+    }
+    push_head(mut body, EOF, 0)
+    let usual = std.bytes.Bytes.new()
+    if !has_page && start.level == 5 && guess.has_other && guess.is_valid {
+        push_head(mut usual, 0x42, 2)
+        usual.push_u16_le(65001)
+    }
+    if !has_font { push_usual_font(mut usual, start.level) }
+    if !has_format { push_usual_formats(mut first, start.level) }
+    usual.push_bytes(first)
+    let sheets = [ListedSheet { place: 0, kind: listed_kind(start.kind), name: std.bytes.of_str("Sheet1") }]
+    joined_book(version, usual, sheets, last, body)?
+}
+
+fn push_usual_font(mut out: std.bytes.Bytes, level: u8) {
+    push_head(mut out, 0x31, if level == 8 { 21 } else { 20 })
+    for value in [200u16, 0, 0x7FFF, 400, 0] { out.push_u16_le(value) }
+    out.push_bytes([0u8, 0, 1, 0, 5])
+    if level == 8 { out.push_byte(0) }
+    out.push_str("Arial")
+}
+
+/// The formats of styles, and one of cells after them.
+fn push_usual_formats(mut out: std.bytes.Bytes, level: u8) {
+    for i in 0..=USUAL {
+        let kind = if i == USUAL { 1 } else { STYLE_KIND }
+        if level < 8 {
+            OldFormat { kind }.write(mut out)
+            continue
+        }
+        push_head(mut out, 0xE0, 20)
+        for value in [0u16, 0, kind, 0x20, 0, 0, 0, 0, 0, 0x20C0] { out.push_u16_le(value) }
+    }
+}
+
+/// A sheet of a file from before Excel 5, and what its records about looks, links and names say.
+struct OldSheet {
+    name: Vec<u8>
+    start: Start
+    from: u64
+    places: OldPlaces
+    /// The records about links as they are in Excel 5.
+    links: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the records about looks and names are.
+    looks: Vec<u64> = []
+    names: Vec<u64> = []
+}
+
+/// A file from before Excel 5 while it becomes a workbook.
+struct OldFile {
+    sheets: Vec<OldSheet> = []
+    book: OldBook = OldBook {}
+    page: u16 = code_pages.WESTERN
+    looks: OldLooks = OldLooks {}
+    /// The first records of the workbook of each kind that is there once.
+    settings: std.BTreeMap<u16, Vec<u8>> = std.BTreeMap.new()
+    /// Whether it is a workbook of Excel 4 with several sheets.
+    is_bound: bool = false
+}
+
+fn older_book(stream: [u8], from: u64, start: Start, progress: office_files.Progress) -> Vec<u8> fails { sheet_older.Error, office_files.Error } {
+    let file = OldFile { is_bound: start.kind == FILES_START }
+    file.find_sheets(stream, from, start, progress)?
+    if file.sheets.is_empty() { fail error(ONLY_FILES) }
+    if file.sheets.len() == 1 && file.sheets[0].start.kind == CHART_START { fail error(ONLY_CHART) }
+    if file.sheets.len() == 1 && file.sheets[0].start.kind == MACROS_START { fail error(ONLY_MACROS) }
+    file.page = page_of(stream, progress)?
+    for i in 0..file.sheets.len() { file.book.sheets.insert(std.text.lower(code_pages.decode_page(file.sheets[i].name, file.page)), i) }
+    let name_count: u64 = 0
+    let link_count: u64 = 0
+    for i in 0..file.sheets.len() {
+        file.sheets[i].places.base = link_count
+        file.read_places(stream, i, mut name_count, progress)?
+        link_count += file.sheets[i].places.links.len()
+    }
+    let body = std.bytes.Bytes.new()
+    let list: Vec<ListedSheet> = []
+    let known: Option<u64> = .None
+    let numbers = OldNumbers {}
+    for i in 0..file.sheets.len() {
+        let kind = listed_kind(file.sheets[i].start.kind)
+        list.push(ListedSheet { place: body.len(), kind, name: file.sheets[i].name.clone() })
+        push_begin(mut body, BOOK_5, if kind == 2 { CHART_START } else { CELLS_START })
+        if kind == 0 {
+            // The sheets of a workbook mostly have the same lists.
+            if known is .Some(before) && has_same_looks(stream, file.sheets[before].looks, file.sheets[i].looks) {} else {
+                numbers = file.looks.add_sheet(stream, file.sheets[i].looks, file.sheets[i].start.level)
+                known = .Some(i)
+            }
+            body.push_bytes(file.sheets[i].links)
+            write_old_sheet(stream, file.sheets[i], file.book, numbers, mut file.looks, progress, mut body)?
+        }
+        push_head(mut body, EOF, 0)
+        if body.len() > MAX_BYTES { fail error(TOO_LARGE) }
+    }
+    let first = std.bytes.Bytes.new()
+    push_head(mut first, 0x42, 2)
+    first.push_u16_le(file.page)
+    for kind in file.settings.keys_cloned() { if file.settings.get_cloned(kind) is .Some(data) { push_record(mut first, kind, data) } }
+    file.looks.add_usual_styles(0)
+    if file.looks.font_count == 0 { push_usual_font(mut first, 5) }
+    for part in [file.looks.fonts.clone(), file.looks.numbers.clone(), file.looks.formats.clone(), file.looks.styles.clone()] { first.push_bytes(part) }
+    let last = std.bytes.Bytes.new()
+    for i in 0..file.sheets.len() { push_links(mut last, file.sheets[i].links) }
+    for i in 0..file.sheets.len() { file.write_names(stream, i, mut last) }
+    joined_book(BOOK_5, first, list, last, body)?
+}
+
+/// The records about links that names need: all but the values of other workbooks.
+fn push_links(mut out: std.bytes.Bytes, links: [u8]) {
+    let at: u64 = 0
+    while next_record(links, mut at) is .Some(record) { if record.kind != 0x59 && record.kind != 0x5A { push_same(mut out, record) } }
+}
+
+fn has_same_looks(stream: [u8], a: [u64], b: [u64]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let first = a[i]
+        let second = b[i]
+        let .Some(one) = next_piece(stream, mut first) else { return false }
+        let .Some(other) = next_piece(stream, mut second) else { return false }
+        if one.kind != other.kind || one.data != other.data { return false }
+    }
+    true
+}
+
+/// The code page of the texts. Where the file doesn't say, all of them can be in UTF-8.
+fn page_of(stream: [u8], progress: office_files.Progress) -> u16 fails { office_files.Error } {
+    let at: u64 = 0
+    let guess = Guess {}
+    let count: u64 = 0
+    while next_record(stream, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if record.kind == 0x42 && record.data.len >= 2 { return std.bytes.load_u16_le(record.data, 0) }
+        guess.see(record)
+    }
+    if guess.has_other && guess.is_valid { 65001 } else { code_pages.WESTERN }
+}
+
+/// Moves behind the end of the sheet that starts before this place.
+fn skip_sheet(stream: [u8], mut at: u64, progress: office_files.Progress) fails { office_files.Error } {
+    let depth: u64 = 0
+    let count: u64 = 0
+    while next_piece(stream, mut at) is .Some(piece) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if is_begin(piece.kind) { depth += 1 }
+        if piece.kind == EOF {
+            if depth == 0 { return }
+            depth -= 1
+        }
+    }
+}
+
+/// Finds the sheets of a file, and the settings of a workbook of Excel 4.
+fn OldFile.find_sheets(mut f: OldFile, stream: [u8], from: u64, start: Start, progress: office_files.Progress) fails { office_files.Error } {
+    if !f.is_bound {
+        f.sheets.push(OldSheet { name: std.bytes.of_str("Sheet1"), start, from, places: OldPlaces { level: start.level, sheet: 0 } })
+        return
+    }
+    let at = from
+    let name: Vec<u8> = []
+    while next_piece(stream, mut at) is .Some(piece) {
+        if piece.kind == EOF { break }
+        if piece.kind == SHEET_HEAD {
+            let r = sheet_older.ByteReader.new(piece.data)
+            let _ = r.skip(4)
+            let size = (r.u8() ?? 0).to_u64()
+            name = (r.take(size) ?? r.rest()).to_vec()
+        } else if Start.of(piece) is .Some(own) {
+            // One more than a workbook may have is enough to refuse it.
+            if f.sheets.len() > MAX_SHEETS { return }
+            if name.is_empty() { name = std.bytes.of_str("Sheet${f.sheets.len() + 1}") }
+            f.sheets.push(OldSheet { name: std.mem.take(mut name), start: own, from: at, places: OldPlaces { level: own.level, sheet: f.sheets.len() } })
+            skip_sheet(stream, mut at, progress)?
+        } else {
+            f.keep_setting(piece, true)
+        }
+    }
+}
+
+/// Keeps a record that is there once for the whole workbook since Excel 5.
+fn OldFile.keep_setting(mut f: OldFile, piece: Piece, is_of_book: bool) {
+    match piece.kind {
+        0x0E | 0x19 | 0x22 | 0x40 | 0x5B | 0x8D | 0x92 | 0xDA => {}
+        // In a sheet they say that the sheet is protected.
+        0x12 | 0x13 => if !is_of_book { return }
+        0x3D => {
+            if piece.data.len < 8 || f.settings.contains(0x3D) { return }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(piece.data[..8])
+            // With both scroll bars and the names of the sheets.
+            out.push_u16_le(if piece.data.len > 8 && piece.data[8] != 0 { 0x39 } else { 0x38 })
+            for value in [0u16, 0, 1, 600] { out.push_u16_le(value) }
+            f.settings.insert(0x3D, out.into_vec())
+            return
+        }
+        _ => return
+    }
+    if !f.settings.contains(piece.kind) { f.settings.insert(piece.kind, piece.data.to_vec()) }
+}
+
+/// Reads what the formulas of a sheet refer to, and finds its records about looks and names.
+fn OldFile.read_places(mut f: OldFile, stream: [u8], index: u64, mut name_count: u64, progress: office_files.Progress) fails { office_files.Error } {
+    let at = f.sheets[index].from
+    let level = f.sheets[index].start.level
+    let depth: u64 = 0
+    let count: u64 = 0
+    loop {
+        let place = at
+        let .Some(record) = next_record(stream, mut at) else { break }
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if is_begin(record.kind) { depth += 1 }
+        if record.kind == EOF {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if depth > 0 { continue }
+        match record.kind {
+            0x31 | 0x231 | 0x45 | 0x1E | 0x41E | 0x43 | 0x243 | 0x443 | 0x293 => f.sheets[index].looks.push(place)
+            0x17 => {
+                let own = later_link(record.data, f.page)
+                push_record(mut f.sheets[index].links, 0x17, own.1)
+                f.sheets[index].places.links.push(OldLink { target: own.0 })
+            }
+            0x23 | 0x223 => {
+                let use = read_outer(record, f.page, mut f.sheets[index].places.links, mut f.sheets[index].links)
+                f.sheets[index].places.uses.push(use)
+            }
+            0x59 | 0x5A => push_same(mut f.sheets[index].links, record)
+            0x18 | 0x218 => {
+                name_count += 1
+                f.sheets[index].places.uses.push(.Own(name_count))
+                f.sheets[index].names.push(place)
+                if old_name(record, level) is .Some(name) {
+                    let key = OldBook.name_key(index, code_pages.decode_page(name.name, f.page))
+                    if !f.book.names.contains(key) { f.book.names.insert(key, name_count) }
+                }
+            }
+            _ => f.keep_setting(Piece { kind: record.kind, data: record.data }, false)
+        }
+    }
+}
+
+/// A record about a sheet or a file that formulas name, as Excel 5 has it: with the name of the sheet, which was the name of the file
+/// for files with one sheet.
+fn later_link(data: [u8], page: u16) -> (OldTarget, Vec<u8>) {
+    if data.len < 2 { return (.This, [1u8, 2]) }
+    let end = std.num.min(data[0].to_u64() + 1, data.len)
+    let path: [u8] = data[1..std.num.max(end, 2)]
+    let mark = path[0]
+    if mark == 0 || (mark == 2 && path.len == 1) { return (.This, [1u8, 2]) }
+    // The count of these is one too small.
+    if mark == 3 { return (.Sibling(code_pages.decode_page(data[2..std.num.min(end + 1, data.len)], page)), data.to_vec()) }
+    if mark == 4 { return (.Sibling(""), data.to_vec()) }
+    if mark == 1 && path.len > 1 && path[1] == 9 {
+        let out = [data[0] - 2, 3u8].to_vec()
+        out.push_bytes(path[2..])
+        return (.Sibling(code_pages.decode_page(path[2..], page)), out)
+    }
+    if mark == ':' || (mark != 1 && std.bytes.find_byte(path, 0, path.len, 3) < path.len) { return (.Outside, data.to_vec()) }
+    let start: u64 = 0
+    let at: u64 = if mark == 1 { 1 } else { 0 }
+    start = at
+    while at < path.len {
+        match path[at] {
+            // A letter for the drive, or the length of an address.
+            1 | 5 => {
+                at += 1
+                start = at + 1
+            }
+            2 | 3 | 4 | 6 | 7 | 8 | '\\' | '/' | ':' => { start = at + 1 }
+            '[' => return (.Outside, data.to_vec())
+            _ => {}
+        }
+        at += 1
+    }
+    if start >= path.len { return (.Outside, data.to_vec()) }
+    let file: [u8] = path[start..]
+    let stem = file.len
+    for i in 1..file.len { if file[i] == '.' { stem = i } }
+    if path.len + 2 + stem > 255 { return (.Outside, data.to_vec()) }
+    let out: Vec<u8> = [(path.len + 2 + stem).to_u8()]
+    out.push_bytes(path[..start])
+    out.push('[')
+    out.push_bytes(file)
+    out.push(']')
+    out.push_bytes(file[..stem])
+    (.Outside, out)
+}
+
+/// A name of another file, or an item of another program, as Excel 5 has it.
+fn read_outer(record: Record, page: u16, mut links: Vec<OldLink>, mut out: std.bytes.Bytes) -> OldUse {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    let flags: u16 = if record.kind == 0x23 { 0 } else { r.u16() ?? 0 }
+    let .Some(size) = r.u8() else { return .Missing }
+    let .Some(name) = r.take(size.to_u64()) else { return .Missing }
+    if links.is_empty() { return .Missing }
+    let last = links.len() - 1
+    if links[last].target is .Sibling(_) { return .Sibling { link: last, name: code_pages.decode_page(name, page) } }
+    if links[last].target is .This { return .Missing }
+    let own = std.bytes.Bytes.new()
+    own.push_u16_le(flags)
+    own.push_u32_le(0)
+    own.push_byte(size)
+    own.push_bytes(name)
+    own.push_bytes(r.rest())
+    if own.len() > MAX_RECORD { return .Missing }
+    push_record(mut out, 0x23, own)
+    links[last].names += 1
+    .Outer { link: last, number: links[last].names }
+}
+
+/// A name of a sheet, with the flags and the built-in names of Excel 5.
+struct AncientName { flags: u16, key: u8, name: Vec<u8>, tokens: Vec<u8>, extra: Vec<u8> }
+
+fn old_name(record: Record, level: u8) -> Option<AncientName> {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    if level > 2 {
+        let flags = r.u16()?
+        let key = r.u8()?
+        let count = r.u8()?.to_u64()
+        let size = r.len16()?
+        let name = r.take(count)?.to_vec()
+        let tokens = r.take(size)?.to_vec()
+        return .Some(AncientName { flags, key, name, tokens, extra: r.rest().to_vec() })
+    }
+    let old = r.u8()?
+    let macro_kind = r.u8()?
+    let key = r.u8()?
+    let count = r.u8()?.to_u64()
+    let size = r.u8()?.to_u64()
+    let name = r.take(count)?.to_vec()
+    let tokens = r.take(size)?.to_vec()
+    // The size is there once more.
+    let _ = r.skip(1)
+    let flags: u16 = if old & 2 == 0 { 0 } else if macro_kind == 1 { 0x0A } else { 8 }
+    if old & 4 != 0 { flags |= 0x10 }
+    let text = std.text.ascii_lower_str(plain_text(name) ?? "")
+    // Later versions have a number for them.
+    for i in 3..8u64 {
+        if std.text.ascii_lower_str(BUILT_IN[i]) != text { continue }
+        name = [i.to_u8()]
+        flags |= 0x20
+    }
+    .Some(AncientName { flags, key, name, tokens, extra: r.rest().to_vec() })
+}
+
+fn OldFile.write_names(f: OldFile, stream: [u8], index: u64, mut out: std.bytes.Bytes) {
+    for i in 0..f.sheets[index].names.len() {
+        let at = f.sheets[index].names[i]
+        let .Some(record) = next_record(stream, mut at) else { return }
+        // Formulas count them, so that a damaged one still needs its place.
+        let own = old_name(record, f.sheets[index].start.level) ?? AncientName { flags: 0, key: 0, name: [], tokens: [], extra: [] }
+        // Something that is no formula is counted as one that could not be read.
+        let tokens = if own.tokens.is_empty() { [] } else { f.sheets[index].places.tokens(f.book, own.tokens, .Name) ?? [0u8] }
+        if own.name.len() + tokens.len() + own.extra.len() + 14 > MAX_RECORD {
+            tokens = [0u8]
+            own.extra = []
+        }
+        let belongs = f.is_bound || own.flags & 0x20 != 0
+        push_head(mut out, 0x18, 14 + own.name.len() + tokens.len() + own.extra.len())
+        out.push_u16_le(own.flags)
+        out.push_byte(own.key)
+        out.push_byte(own.name.len().to_u8())
+        out.push_u16_le(tokens.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(if belongs { (index + 1).to_u16() } else { 0 })
+        out.push_u32_le(0)
+        out.push_bytes(own.name)
+        out.push_bytes(tokens)
+        out.push_bytes(own.extra)
+    }
+}

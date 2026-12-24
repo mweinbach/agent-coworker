@@ -74,3 +74,11 @@ test "names stay names, also those that are cells in an .xlsx" {
     for (text, wanted) in cases { assert formulas.formula(text) == .Some(wanted.clone()) }
     assert formulas.formula("of:=Nowhere.Rate") == .Some("Nowhere.Rate")
 }
+
+test "names that Excel reads as cells or values get an underscore" {
+    let formulas = Formulas {}
+    let note = formulas.fit_names(["R2C3", "TRUE", "rc", "C", "R2X", "Rate"])
+    assert note == .Some("The name \"R2C3\" is now \"_R2C3\", and 3 other names got an underscore too, because Excel reads them as cells or values.")
+    assert formulas.formula("of:=r2c3+R2X*Rate") == .Some("_R2C3+R2X*Rate")
+    assert formulas.formula("of:=IF(TRUE;RC;C)") == .Some("IF(_TRUE,_rc,_C)")
+}

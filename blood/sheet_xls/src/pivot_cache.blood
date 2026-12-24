@@ -1,0 +1,416 @@
+/// The data of pivot tables: where it comes from, which the workbook says, and the copy of it, which has a stream of its own.
+namespace sheet_xls
+
+/// Workbooks have this many at most. Further ones are not read.
+const MAX_PIVOT_DATA: u64 = 1000
+/// Ranges that are put together for one pivot table.
+const MAX_PIVOT_PARTS: u64 = 1000
+
+@derive(Copy, Eq)
+enum PivotOrigin { Unknown, Cells, Outside, Several, Scenario }
+
+/// The data of a pivot table in the workbook: the name of its stream and where it comes from.
+struct PivotEntry {
+    stream: u16
+    origin: PivotOrigin = .Unknown
+    places: Vec<sheet_model.PivotSource> = []
+    /// For each of several ranges the item in each page field.
+    pages: Vec<Vec<i16>> = []
+    /// The names of those items.
+    names: Vec<Vec<str>> = []
+    page_count: u64 = 0
+    state: PivotState = .Unread
+}
+
+/// Reads a record about the data of pivot tables. None for one of another kind.
+fn PivotEntry.read(mut e: PivotEntry, record: Record, links: sheet_older.NameLinks) -> Option<()> {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    match record.kind {
+        0xE3 => {
+            e.origin = match r.u16()? {
+                1 => .Cells
+                2 => .Outside
+                4 => .Several
+                16 => .Scenario
+                _ => .Unknown
+            }
+        }
+        0x51 => {
+            let (top, bottom) = (r.u16()?.to_u32(), r.u16()?.to_u32())
+            let left = r.u8()?.to_u32()
+            let area = sheet_model.Area.new(top, left, bottom, r.u8()?.to_u32())
+            // All rows of the older sheets, or of these.
+            if top == 0 && (bottom == 16_383 || bottom == 0xFFFF) { area.bottom = sheet_model.MAX_ROWS - 1 }
+            e.add_place(r.long_text()?, .Range { sheet: "", area }, links)
+        }
+        0x52 => {
+            let name = r.long_text()?
+            e.add_place(r.long_text() ?? "", .Name(name), links)
+        }
+        0x1B5 => {
+            let name = text_at(BUILT_IN, r.u8()?.to_u64())?
+            r.skip(3)?
+            e.add_place(r.long_text() ?? "", .Name("_xlnm.$name"), links)
+        }
+        0xD0 => {
+            r.skip(4)?
+            e.page_count = (r.u16()? & 0x7FFF).to_u64()
+        }
+        0xD1 => { if e.names.len() < e.page_count { e.names.push([]) } }
+        0xCD => {
+            let at = e.names.len()
+            if at > 0 { e.names[at - 1].push(read_string(record)?) }
+        }
+        0xD2 => {
+            let own: Vec<i16> = []
+            for _ in 0..e.page_count { own.push(r.i16()?) }
+            if e.pages.len() < MAX_PIVOT_PARTS { e.pages.push(own) }
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// Adds cells or a name on a sheet, which `file` names, or in another workbook.
+fn PivotEntry.add_place(mut e: PivotEntry, file: str, move place: sheet_model.PivotSource, links: sheet_older.NameLinks) {
+    if e.places.len() >= MAX_PIVOT_PARTS { return }
+    let is_own = file.is_empty() || file.byte(0) == 2
+    let sheet = if file.is_empty() { "" } else { file[1..].clone() }
+    let path = ""
+    if !is_own {
+        // Such as `C:\Files\[Costs.xls]Sales`, with marks between the folders.
+        path = file.clone()
+        sheet = ""
+        if last_of(file, '[') is .Some(start) && last_of(file, ']') is .Some(end) && start < end {
+            path = "${file[..start]}${file[start + 1..end]}"
+            sheet = file[end + 1..].clone()
+        }
+    }
+    let own: sheet_model.PivotSource = match place {
+        .Range { area, .. } => .Range { sheet: sheet.clone(), area }
+        .Name(name) => {
+            let known = if is_own { links.place_now(name) } else { name.clone() }
+            .Name(if sheet.is_empty() { known } else { "${sheet_formulas.quote_sheet(sheet)}!$known" })
+        }
+        other => other.clone()
+    }
+    e.places.push(if is_own { own } else { .File { file: address_of(path), place: .Some(std.Box.new(own)) } })
+}
+
+/// Where the data comes from, with the names that sheets have now. None when an .xlsx has no way to say it.
+fn PivotEntry.source(e: PivotEntry, links: sheet_older.NameLinks) -> Option<sheet_model.PivotSource> {
+    if e.origin == .Cells { return .Some(with_sheets_now(e.places.get_cloned(0)?, links)) }
+    if e.origin != .Several || e.places.is_empty() { return .None }
+    let parts: Vec<sheet_model.SourcePart> = []
+    for i in 0..e.places.len() {
+        let place = with_sheets_now(e.places[i], links)
+        if place.is_outside() { return .None }
+        let pages: Vec<Option<str>> = []
+        for at in 0..e.page_count {
+            let item: Option<str> = .None
+            if i < e.pages.len() && at < e.names.len() && e.pages[i][at] >= 0 { item = e.names[at].get_cloned(e.pages[i][at].to_u64()) }
+            pages.push(item)
+        }
+        parts.push(sheet_model.SourcePart { place, pages })
+    }
+    .Some(.Ranges(parts))
+}
+
+fn with_sheets_now(place: sheet_model.PivotSource, links: sheet_older.NameLinks) -> sheet_model.PivotSource {
+    match place {
+        .Range { sheet, area } => .Range { sheet: links.sheet_now(sheet), area }
+        .Name(name) => .Name(links.place_now(name))
+        other => other.clone()
+    }
+}
+
+/// Goes through the records of a stream, and shows the next one before it is taken.
+@derive(Copy)
+struct PivotRecords { stream: [u8], at: u64 = 0 }
+
+fn PivotRecords.kind(r: PivotRecords) -> u16 {
+    let at = r.at
+    let piece = next_piece(r.stream, mut at) ?? return EOF
+    piece.kind
+}
+
+fn PivotRecords.next(mut r: PivotRecords) -> Option<Record> { next_record(r.stream, mut r.at) }
+
+fn PivotRecords.must(mut r: PivotRecords, kind: u16) -> Option<Record> { if r.kind() == kind { r.next() } else { .None } }
+
+fn read_string(record: Record) -> Option<str> {
+    let j = Joined.new(record)
+    let count = j.u16()?
+    // The start of a text that was never given.
+    if count == 0xFFFF { return .Some("") }
+    let is_wide = j.u8()? & 1 != 0
+    j.text(count.to_u64(), is_wide)
+}
+
+/// One value of a field.
+fn read_pivot_value(mut records: PivotRecords, date1904: bool) -> Option<sheet_model.CacheItem> {
+    let kind = records.kind()
+    if kind < 0xC9 || kind > 0xCF { return .None }
+    let record = records.next()?
+    let r = record.reader()
+    match kind {
+        0xC9 => {
+            let value = r.f64()?
+            .Some(if std.f64.is_finite(value) { .Number(value) } else { .Error(.Num) })
+        }
+        0xCA => .Some(.Bool(r.u16()? != 0))
+        0xCB => .Some(.Error(sheet_model.ErrorKind.parse(sheet_older.error_name((r.u16()? & 0xFF).to_u8())) ?? .Value))
+        0xCC => .Some(.Number(r.i16()?.to_f64()))
+        0xCD => .Some(.Text(read_string(record)?))
+        0xCE => .Some(.Date(sheet_older.read_pivot_moment(mut r, date1904)?))
+        _ => .Some(.Blank)
+    }
+}
+
+/// What the start of a field says.
+struct RawField {
+    flags: u32
+    base: u16
+    /// Items of a group, items of the field below that are in it, and items of its own.
+    groups: u64
+    grouped: u64
+    items: u64
+    name: str
+}
+
+fn RawField.read(record: Record) -> Option<RawField> {
+    let r = record.reader()
+    let flags = r.u16()?.to_u32()
+    r.skip(2)?
+    let base = r.u16()?
+    r.skip(2)?
+    let groups = r.len16()?
+    let grouped = r.len16()?
+    let items = r.len16()?
+    .Some(RawField { flags, base, groups, grouped, items, name: r.long_text()? })
+}
+
+/// Reads a formula with the fields and items that it names.
+fn read_pivot_formula(mut records: PivotRecords, fields: [str], items: |u16, u16| -> Option<str>) -> Option<str> {
+    let record = records.must(0xF9)?
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    let size = r.len16()?
+    let count = r.u16()?
+    let tokens = r.take(size)?
+    let names = sheet_older.PivotNames { names: [] }
+    for _ in 0..count {
+        let own = records.must(0xF6)?.reader()
+        own.skip(2)?
+        let field = own.i16()?
+        own.skip(2)?
+        let pairs = own.u16()?
+        let name: Option<str> = if field >= 0 { .Some(sheet_older.pivot_word(text_at(fields, field.to_u64())?)) } else { .None }
+        for _ in 0..pairs {
+            let pair = records.must(0xF8)?.reader()
+            let place = pair.u16()?
+            let item = pair.i16()?
+            pair.skip(2)?
+            // One that is named by its place among those that are shown now.
+            if pair.u16()? & 8 != 0 || item < 0 { return .None }
+            name = .Some("${sheet_older.pivot_word(text_at(fields, place.to_u64())?)}[${sheet_older.pivot_word(items(place, item.to_u16())?)}]")
+        }
+        names.names.push(name)
+    }
+    sheet_older.formula_text(names, .Xls, sheet_older.Tokens { tokens, extra: [] }, sheet_older.CellAt {}, .All)
+}
+
+/// A formula for an item, which stands before the fields that it is about. So it is read when these are known.
+@derive(Copy)
+struct ItemFormula { at: u64, field: u16, item: u16 }
+
+/// Reads which item a formula is for. None when it is for more than one, or for a part of the table.
+fn read_formula_place(mut records: PivotRecords) -> Option<(u16, u16)> {
+    let _ = records.must(0xF0)?
+    let filter = records.must(0xF2)?.reader()
+    filter.skip(2)?
+    let field = filter.u16()? & 0x3FF
+    filter.skip(2)?
+    if filter.u16()? != 1 { return .None }
+    let found = records.must(0xF5)?.reader()
+    let item = found.u16()?
+    let own = records.must(0x103)?.reader()
+    own.skip(2)?
+    if own.u16()? != field { return .None }
+    .Some((field, item))
+}
+
+/// Skips a formula and gives the place after it.
+fn skip_pivot_formula(mut records: PivotRecords) -> Option<()> {
+    let _ = records.must(0xF9)?
+    while records.kind() == 0xF6 || records.kind() == 0xF8 { let _ = records.next()? }
+    .Some(())
+}
+
+/// Reads the stream with the copy of the data. `formats` gives the number format of each field. None when it is damaged, or when
+/// it has something that isn't understood here.
+fn read_pivot_data(stream: [u8], source: sheet_model.PivotSource, formats: [str], date1904: bool, progress: office_files.Progress) -> Option<sheet_older.PivotData> fails { office_files.Error } {
+    let records = PivotRecords { stream }
+    let start = records.must(0xC6)?.reader()
+    let count = start.u32()?.to_u64()
+    start.skip(2)?
+    let flags = start.u16()?.to_u32()
+    // Behind the fields of the data come its groups and calculations.
+    let head = first_numbers(stream)?
+    let out = sheet_older.PivotData { cache: sheet_model.PivotCache { source: source.clone() }, date1904, refresh_on_load: has_bit(flags, 2), refreshed_by: head.who.clone() }
+    let more = records.must(0x122)?.reader()
+    out.refreshed = more.f64()
+    let calculated: Vec<ItemFormula> = []
+    while records.kind() == 0xF9 {
+        let at = records.at
+        skip_pivot_formula(mut records)?
+        let (field, item) = read_formula_place(mut records)?
+        calculated.push(ItemFormula { at, field, item })
+    }
+
+    let formulas: Vec<(u64, u64)> = []
+    let is_short: Vec<bool> = []
+    let is_listed: Vec<bool> = []
+    while records.kind() == 0xC7 {
+        let at = out.cache.fields.len()
+        if at >= head.all { return .None }
+        let raw = RawField.read(records.next()?)?
+        if records.kind() == 0x1BB { let _ = records.next() }
+        let field = sheet_model.CacheField { name: raw.name.clone(), format: text_at(formats, at) ?? "General", is_stored: at < head.stored, lists_items: has_bit(raw.flags, 0) }
+        if has_bit(raw.flags, 15) {
+            formulas.push((at, records.at))
+            skip_pivot_formula(mut records)?
+        } else if raw.groups > 0 {
+            field.group = .Some(read_pivot_group(mut records, raw, if field.is_stored { .Some(at) } else { .None }, date1904)?)
+        }
+        for _ in 0..raw.items { field.items.push(read_pivot_value(mut records, date1904)?) }
+        if field.format == "General" && field.has_dates() { field.format = sheet_model.builtin_format(14) ?? "General" }
+        is_short.push(has_bit(raw.flags, 9))
+        is_listed.push(field.lists_items)
+        out.cache.fields.push(field)
+    }
+    if out.cache.fields.len() != head.all { return .None }
+    join_groups(mut out.cache)?
+
+    let names: Vec<str> = []
+    for field in out.cache.fields { names.push(field.name.clone()) }
+    for (at, place) in formulas {
+        let own = PivotRecords { stream, at: place }
+        out.cache.fields[at].formula = .Some(read_pivot_formula(mut own, names) { _, _ => .None }?)
+    }
+    for own in calculated {
+        let formula = PivotRecords { stream, at: own.at }
+        let text = read_pivot_formula(mut formula, names) { field, item => item_word(out.cache, field, item, date1904) }?
+        out.cache.calculated.push(sheet_model.CalculatedItem { field: own.field.to_u32(), item: own.item.to_u32(), formula: text })
+    }
+
+    if !has_bit(flags, 0) || count == 0 || count > sheet_model.MAX_PIVOT_RECORDS || count * head.stored > sheet_model.MAX_PIVOT_VALUES { return .Some(out) }
+    let columns: Vec<Vec<u32>> = []
+    for _ in 0..out.cache.fields.len() { columns.push([]) }
+    let values: Vec<sheet_older.PivotItems> = []
+    let has_listed = false
+    for at in 0..head.stored {
+        values.push(sheet_older.PivotItems.new())
+        has_listed = has_listed || is_listed[at]
+    }
+    for number in 0..count {
+        if number % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        if has_listed {
+            // A copy that ends early is no copy. The pivot table can be refreshed.
+            let .Some(own) = records.must(0xC8) else { return .Some(out) }
+            let row = own.reader()
+            for at in 0..head.stored {
+                if !is_listed[at] { continue }
+                let item = if is_short[at] { row.u16()?.to_u32() } else { row.u8()?.to_u32() }
+                columns[at].push(item)
+            }
+        }
+        for at in 0..head.stored {
+            if is_listed[at] { continue }
+            let .Some(value) = read_pivot_value(mut records, date1904) else { return .Some(out) }
+            columns[at].push(values[at].add(value))
+        }
+    }
+    for at in 0..head.stored { if !is_listed[at] { out.cache.fields[at].items = std.mem.take(mut values[at].items) } }
+    out.data = .Some(sheet_pivots.Data { columns, records: count })
+    .Some(out)
+}
+
+/// The numbers at the start of the stream.
+struct PivotHead { stored: u64, all: u64, who: Option<str> }
+
+fn first_numbers(stream: [u8]) -> Option<PivotHead> {
+    let at: u64 = 0
+    let r = next_record(stream, mut at)?.reader()
+    r.skip(10)?
+    let stored = r.len16()?
+    let all = r.len16()?
+    r.skip(4)?
+    let length = r.u16()?
+    if stored > all || all > 0x7FFF { return .None }
+    .Some(PivotHead { stored, all, who: if length == 0xFFFF { .None } else { r.text(length.to_u64()) } })
+}
+
+/// The groups of a field, which is the field `own` when the records have values for it.
+fn read_pivot_group(mut records: PivotRecords, raw: RawField, own: Option<u64>, date1904: bool) -> Option<sheet_model.PivotGroup> {
+    let items: Vec<sheet_model.CacheItem> = []
+    for _ in 0..raw.groups { items.push(read_pivot_value(mut records, date1904)?) }
+    if !has_bit(raw.flags, 4) {
+        let places: Vec<u32> = []
+        while places.len() < raw.grouped {
+            let joined = records.must(0xD9)?.joined()
+            let r = sheet_older.ByteReader.new(joined)
+            if joined.is_empty() { return .None }
+            while !r.is_empty() { places.push(r.u16()?.to_u32()) }
+        }
+        return .Some(sheet_model.PivotGroup { base: raw.base.to_u32(), kind: .Picked(places), items })
+    }
+    let found = records.must(0xD8)?.reader()
+    let flags = found.u16()?.to_u32()
+    let ends: Vec<f64> = []
+    for _ in 0..3 {
+        match read_pivot_value(mut records, date1904)? {
+            .Number(v) | .Date(v) => ends.push(v)
+            _ => return .None
+        }
+    }
+    let by = sheet_model.GROUP_STEPS[(flags >> 2 & 7).to_u64()]
+    let steps = sheet_model.GroupSteps { by, start: ends[0], end: ends[1], interval: ends[2], auto_start: has_bit(flags, 0), auto_end: has_bit(flags, 1) }
+    .Some(sheet_model.PivotGroup { base: (own ?? raw.base.to_u64()).to_u32(), kind: .Steps(steps), items })
+}
+
+/// Lets groups of groups name the field with the values, as an .xlsx has them.
+fn join_groups(mut cache: sheet_model.PivotCache) -> Option<()> {
+    for at in 0..cache.fields.len() {
+        let group = cache.fields[at].group.clone() ?? continue
+        let steps: u64 = 0
+        while group.base.to_u64() < cache.fields.len() && !cache.fields[group.base.to_u64()].is_stored {
+            steps += 1
+            if steps > 256 { return .None }
+            let below = cache.fields[group.base.to_u64()].group.clone()?
+            group.base = below.base
+            let upper = match group.kind {
+                .Picked(own) => own.clone()
+                // Steps of steps are counted from the values themselves.
+                .Steps(_) => continue
+            }
+            let .Picked(lower) = below.kind else { return .None }
+            let joined: Vec<u32> = Vec.with_capacity(lower.len())
+            for place in lower { joined.push(upper.get_cloned(place.to_u64())?) }
+            group.kind = .Picked(joined)
+        }
+        cache.fields[at].group = .Some(group)
+    }
+    .Some(())
+}
+
+/// The item of a field as formulas name it.
+fn item_word(cache: sheet_model.PivotCache, field: u16, item: u16, date1904: bool) -> Option<str> {
+    if field.to_u64() >= cache.fields.len() { return .None }
+    let own = cache.fields[field.to_u64()]
+    if item.to_u64() >= own.items.len() { return .None }
+    .Some(own.items[item.to_u64()].text(sheet_model.LabelFormats.new(own.format), date1904))
+}
+
+fn text_at(list: [str], at: u64) -> Option<str> { if at < list.len() { .Some(list[at].clone()) } else { .None } }

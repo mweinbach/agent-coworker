@@ -6,6 +6,7 @@
 /// - [[OpenBook.pages]], [[OpenBook.range]] and [[OpenBook.to_pdf]] draw it.
 /// - [[kind]], [[is_old]] and [[check_in_place]] say what a file is, and [[convert]] and [[convert_with_fonts]] make an .xlsx of
 ///   an older one.
+/// - [[unlock]] opens a file with its password. All others fail for it, and [[Error.needs_password]] says so.
 /// - [[save_as]] saves a file in another format without changing its content.
 ///
 /// - [[edit_file]] changes a file with the operations of `sheet_edit` and saves it under the name of the output.
@@ -22,6 +23,8 @@
 /// [[OpenBook.to_pdf]] and what is called `together` need `std.tasks.Tasks`.
 ///
 /// Different from Rust on purpose:
+/// - Files with a password open with [[unlock]], and web pages, XML Spreadsheet 2003 and sheets of Excel 2 to 4 with all functions.
+///   Rust refuses all of these.
 /// - A Word document, slides, a PDF and other files that are no workbook get a sentence that says what they are. [[kind]] fails
 ///   for them, and [[convert]] does too, where Rust gives nothing.
 /// - A file that unpacks to more than the limits says that the workbook holds too much data, wherever it is opened. In Rust some

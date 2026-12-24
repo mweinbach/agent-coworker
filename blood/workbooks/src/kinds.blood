@@ -3,21 +3,24 @@ namespace workbooks
 
 const NO_SPREADSHEET: str = "The file is not a spreadsheet. It may be a web page or a text export."
 const NO_WORKBOOK: str = "The file has no workbook in it."
-const TOO_OLD: str = "This Excel file is older than Excel 5, and cannot be read."
 const OPEN_DOCUMENT: str = "application/vnd.oasis.opendocument."
 /// Bytes of a small part that are looked at.
 const MAX_MIME: u64 = 200
 
-/// The format of a file. Fails with a sentence for the person when it is no workbook, such as a letter or slides, which have the
+/// The format of a file. A workbook that is text, such as a web page called .xls, and sheets of Excel 2 to 4 count as .xls, like
+/// one that has a password and can't be looked into. Fails with a sentence for the person when it is no workbook, such as a letter or slides, which have the
 /// same containers.
 pub fn kind(bytes: [u8], file_name: str) -> sheet_model.FileKind fails { Error } {
     if office_files.is_compound(bytes) {
+        if sheet_older.is_locked_package(bytes) {
+            let package = sheet_older.unlock_package(bytes, .None, office_files.Progress.new()) catch { sheet_older.Error { .. } => return .Xls }
+            return kind_of_package(open_package(package)?)?
+        }
         check_compound(bytes.to_vec())?
         return .Xls
     }
     if office_files.is_zip(bytes) { return kind_of_package(open_package(bytes.to_vec())?)? }
-    check_text(bytes, file_name)?
-    .Csv
+    kind_of_text(bytes, file_name)?
 }
 
 /// Whether a file has one of the older formats, or that of another program, whatever its name says. Such a file is converted
@@ -81,19 +84,21 @@ fn stem_of(name: str) -> str {
     if to <= from + 1 { name[from..].clone() } else { name[from..to - 1].clone() }
 }
 
-/// Refuses what is neither text nor a file that is called one.
-fn check_text(bytes: [u8], file_name: str) fails { Error } {
+/// Which workbook is in a file without a container. Refuses what is neither one nor called a text file.
+fn kind_of_text(bytes: [u8], file_name: str) -> sheet_model.FileKind fails { Error } {
     if std.bytes.starts_with(bytes, b"%PDF-") { fail error("The file is a PDF, not a spreadsheet.") }
     match extension_of(file_name) {
-        "csv" | "tsv" | "tab" | "txt" => {}
+        "csv" | "tsv" | "tab" | "txt" => .Csv
         _ => {
             if std.bytes.starts_with(bytes, b"{\\rtf") { fail wrong_kind("a text document") }
-            // The first record of Excel 2 to 4, which had no container yet.
-            if bytes.len >= 4 && bytes[0] == 9 && bytes[3] == 0 && (bytes[1] == 0 || bytes[1] == 2 || bytes[1] == 4) { fail error(TOO_OLD) }
+            if is_bare_sheet(bytes) || sheet_older.text_book_of(bytes).is_some() { return .Xls }
             fail error(NO_SPREADSHEET)
         }
     }
 }
+
+/// Whether the file starts with the first record of a sheet. Excel 2 to 4 had no container yet, and some programs still write none.
+fn is_bare_sheet(bytes: [u8]) -> bool { bytes.len >= 4 && bytes[0] == 9 && bytes[3] == 0 && (bytes[1] == 0 || bytes[1] == 2 || bytes[1] == 4 || bytes[1] == 8) }
 
 fn wrong_kind(what: str) -> Error { error("The file is $what, not a spreadsheet.") }
 

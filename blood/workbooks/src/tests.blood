@@ -69,9 +69,9 @@ test "files that are no workbook say what they are" {
         }
         assert kind_words("%PDF-1.7", "a.csv") == "The file is a PDF, not a spreadsheet."
         assert kind_words("{\\rtf1 a}", "a.xls") == "The file is a text document, not a spreadsheet."
-        assert kind_words("<html><table>", "a.xls") == NO_SPREADSHEET
+        assert kind_words("<html><p>Hello", "a.docx") == "${sheet_model.FileKind.Xls}" && kind_words("Hello <b>you</b>", "a.xls") == NO_SPREADSHEET
         assert kind_words("", "a.xlsx") == NO_SPREADSHEET
-        assert kind_words([9, 4, 6, 0, 0, 0, 16, 0], "a.xls") == TOO_OLD
+        assert kind_words([9, 4, 6, 0, 0, 0, 16, 0], "a.xls") == "${sheet_model.FileKind.Xls}"
         assert kind_words(zip_of([("Index/Document.iwa", "a"), ("Data/a", "b")])?, "a.numbers").starts_with("This is a file of an Apple app")
         // Those who open such a file hear the same, and nobody gets an empty workbook.
         for (name, wanted) in [("macros.doc", "a Word document"), ("deck.ppt", "a PowerPoint presentation"), ("made-by-textutil.doc", "a Word document")] {

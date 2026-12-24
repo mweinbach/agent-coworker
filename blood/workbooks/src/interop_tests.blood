@@ -68,12 +68,51 @@ fn calculated_values(mut book: sheet_model.Workbook) -> str {
     out
 }
 
+/// Whether a note is about something that Rust leaves out of files of older formats, and Blood keeps, or the other way around. The
+/// packages that read these formats compare all of them.
+fn is_own_note(note: str) -> bool {
+    for own in [
+        "ivot table", "before Excel 97", "Pictures behind the cells", "Pictures in headers and footers", "scenarios of sheets"
+        "left out because they cannot be read", "as a cell or a value.", "as cells or values."
+    ] { if note.contains(own) { return true } }
+    false
+}
+
+/// Names that Excel reads as a cell or a value get an underscore here, and stay as they are in Rust.
+const NEW_NAMES: [str; 4] = ["_R1C1", "_R2C3", "_TRUE", "_R"]
+
+/// The lines with the names of Rust, without those about pivot tables, and without what a file says about itself.
+fn common_lines(book: sheet_model.Workbook) -> str {
+    let out: Vec<str> = []
+    for line in book_lines(book) {
+        if line.starts_with("pivot ") || line.starts_with("texts ") || line.starts_with("property ") || line.starts_with("note ") && is_own_note(line) { continue }
+        let own = line.clone()
+        for start in ["name ", "table "] { for name in NEW_NAMES { if own.starts_with("$start$name ") { own = "$start${own[start.len() + 1..]}" } } }
+        // A table with such a name gets the one that Excel gives.
+        if own.starts_with("table Table1 1 A11:C15 ") { own = own.replace("table Table1 ", "table R1C1 ") }
+        out.push(own)
+    }
+    std.text.join(out, "\n")
+}
+
+fn common_text(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { if !(line.starts_with("Note: ") && is_own_note(line)) { out.push(line.clone()) } }
+    std.text.join(out, "\n")
+}
+
+fn common_notes(notes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for note in notes { if !is_own_note(note) { out.push(note.clone()) } }
+    out
+}
+
 /// What is in a file: everything that is read, its text, and its values after they were calculated.
 fn facts_of(move bytes: Vec<u8>, name: str) -> Vec<str> {
     let book = read(bytes, name, NOON, office_files.Progress.new()) catch { Error { message } => return [message] }
     let count = count_cells(book)
     if count > MAX_CELLS { return ["$count"] }
-    let out: Vec<str> = [hash_of(std.text.join(book_lines(book), "\n")), hash_of(sheet_parts.workbook_text(book))]
+    let out: Vec<str> = [hash_of(common_lines(book)), hash_of(common_text(sheet_parts.workbook_text(book)))]
     out.push(hash_of(calculated_values(mut book)))
     out
 }
@@ -95,7 +134,7 @@ test "files of older formats are read, calculated and saved as text as in Rust" 
             let saved = try { save_as(own.bytes, own.name, "out.csv", .None, NOON, office_files.Progress.new(), mut fonts)? }
             if saved is .Ok(s) {
                 made.push(hash_of(std.text.from_utf8(s.bytes.clone())?))
-                made.push(hash_of(std.text.join(s.notes, "\n")))
+                made.push(hash_of(std.text.join(common_notes(s.notes), "\n")))
             }
             for k in 0..std.num.max(made.len(), wanted.len()) {
                 let a = if k < made.len() { made[k].clone() } else { "nothing" }
@@ -306,7 +345,8 @@ test "pages of older files are drawn as in Rust" {
             }
             let drawn = own.pages(mut fonts, drawing.PageSelection { first: 0, count: 3 }, NOON)
             // Rust stops at some charts. It draws the lines of rows that are nearly closed, and text of these that nobody sees.
-            if all.at(i)?.at(1)?.len() == 0 || files[i].name == "8.xls" || files[i].name == "31.xls" { continue }
+            // One file has the colors of Excel 5, for which Rust takes those of Excel 97.
+            if all.at(i)?.at(1)?.len() == 0 || files[i].name == "8.xls" || files[i].name == "31.xls" || files[i].name == "21.xls" { continue }
             let has_sideways = false
             for sheet in own.book.sheets { for d in sheet.drawings { has_sideways = has_sideways || std.f64.rem_euclid(d.setup.rotation + 45.0, 180.0) >= 90.0 } }
             let better: Vec<str> = if is_drawn_better(files[i].name) { sheets_with_drawings(own.book) } else { [] }

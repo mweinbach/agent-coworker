@@ -1,0 +1,43 @@
+namespace sheet_older
+
+fn lettered(text: str, row: u32, col: u32) -> str {
+    let names = TextNames {}
+    names.sheets.insert("a/b", "a_b")
+    names.names.insert("tax2010", "_Tax2010")
+    names.formula(text, CellAt { row, col }, true)
+}
+
+test "formulas that count rows and columns get letters" {
+    for (text, wanted) in [
+        ("SUM(R[-3]C:R[-1]C)", "SUM(C2:C4)")
+        ("RC[-1]*R1C1+R2C", "B5*$$A$$1+C$$2")
+        ("SUM(C[-1])+SUM(R1:R3)+SUM(R)", "SUM(B:B)+SUM($$1:$$3)+SUM(5:5)")
+        ("SUM(C1:C2)", "SUM($$A:$$B)")
+        ("ROUND(RC1,2)&\"R1C1\"", "ROUND($$A5,2)&\"R1C1\"")
+        ("'a/b'!R1C1+Data!R[1]C[1]", "a_b!$$A$$1+Data!D6")
+        ("Rate*Tax2010+Column", "Rate*_Tax2010+Column")
+        ("1E5+1.5E-3+COLUMN(RC)", "1E5+1.5E-3+COLUMN(C5)")
+        ("IF(R1C1=\"it''s \"\"x\"\"\",TRUE,FALSE)", "IF($$A$$1=\"it''s \"\"x\"\"\",TRUE,FALSE)")
+        ("[Book2.xls]Sheet1!R1C1+'C:\\My files\\[Book2.xls]My sheet'!RC", "[1]Sheet1!$$A$$1+'[2]My sheet'!C5")
+        ("R1C1:R[2]C3", "$$A$$1:$$C7")
+        ("SUM('Jan:Mar'!RC)", "SUM(Jan:Mar!C5)")
+        ("#REF!+R0C1+Rx", "#REF!+R0C1+Rx")
+    ] {
+        assert lettered(text, 4, 2) == wanted
+    }
+    // References come in again on the other side of the sheet.
+    assert lettered("R[-1]C[-1]", 0, 0) == "XFD1048576"
+}
+
+test "formulas that end in the middle don't stop the reader" {
+    for text in ["'", "\"", "[", "[a]", "R[", "R[-", "R[-1", "C[1]!", "'a'!", "1E", "1E+", "é!", "'''"] { assert !lettered(text, 0, 0).is_empty() }
+}
+
+test "ranges that count rows and columns" {
+    let at = CellAt {}
+    assert counted_area("R2C1:R5C3", at) == sheet_model.Area.parse("A2:C5")
+    assert counted_area("=Data!R2C1", at) == sheet_model.Area.parse("A2")
+    assert counted_area("C2", at) == sheet_model.Area.parse("B1:B1048576")
+    assert counted_area("R1C1:x", at).is_none()
+    assert counted_areas("R1C1,R3C2:R4C2,x", at).len() == 2
+}

@@ -271,3 +271,23 @@ test "a formula with a name that is a cell in an .xlsx keeps its value" {
     assert times_in(part_of(made, "xl/workbook.xml")?, "<definedName name=\"_MIN1\"") == 2
     assert made.notes == ["The name \"MIN1\" is now \"_MIN1\", because it is a cell in an .xlsx."]
 }
+
+test "what a file says about itself comes along" {
+    let content = "$PIVOT_START${word_sheet("Data", "1")}</office:spreadsheet></office:body></office:document-content>"
+    let meta = "<office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><office:meta><meta:initial-creator>First</meta:initial-creator><meta:creation-date>2024-02-03T04:05:06.123456789</meta:creation-date><dc:date>2024-02-04T00:00:00+02:00</dc:date><dc:creator>Last</dc:creator><dc:title>Sales</dc:title><meta:keyword>a</meta:keyword><meta:keyword>b</meta:keyword><meta:user-defined meta:name=\"Client\">Someone</meta:user-defined><meta:user-defined meta:name=\"Rate\" meta:value-type=\"float\">2.5</meta:user-defined><meta:user-defined meta:name=\"Paid\" meta:value-type=\"boolean\">true</meta:user-defined><meta:user-defined meta:name=\"Due\" meta:value-type=\"date\">2024-05-06</meta:user-defined></office:meta></office:document-meta>"
+    let made = convert_ods(file_of([FilePart { name: "content.xml", text: content }, FilePart { name: "meta.xml", text: meta }])?, office_files.Progress.new())?
+    assert what_is_wrong(made.bytes)? == ""
+    let core = part_of(made, "docProps/core.xml")?
+    assert core.contains("<dc:title>Sales</dc:title><dc:creator>First</dc:creator><cp:keywords>a, b</cp:keywords><cp:lastModifiedBy>Last</cp:lastModifiedBy>")
+    assert core.contains(">2024-02-03T04:05:06Z</dcterms:created>") && core.contains(">2024-02-04T00:00:00+02:00</dcterms:modified>")
+    let own = part_of(made, "docProps/custom.xml")?
+    assert own.contains("name=\"Client\"><vt:lpwstr>Someone</vt:lpwstr>") && own.contains("name=\"Rate\"><vt:r8>2.5</vt:r8>") && own.contains("name=\"Paid\"><vt:bool>true</vt:bool>")
+    assert own.contains("name=\"Due\"><vt:filetime>2024-05-06T00:00:00Z</vt:filetime>")
+}
+
+test "shapes with a name of their own keep their outline" {
+    provide { std.sys.Host } {
+        let drawing = part_of(converted_case("kinds of shapes")?, "xl/drawings/drawing1.xml")?
+        for name in ["cloud", "donut", "wave", "star16", "bentArrow"] { assert drawing.contains("prst=\"$name\"") }
+    }
+}

@@ -1,0 +1,100 @@
+/// What workbooks say about themselves.
+namespace sheet_xls
+
+/// A property with its kind and its content, which gets a length of whole four bytes.
+fn property_value(kind: u32, content: [u8]) -> Vec<u8> {
+    let out = Data.new().n32([kind]).n8(content).bytes.into_vec()
+    while out.len() & 3 != 0 { out.push(0) }
+    out
+}
+
+fn narrow_property(text: [u8]) -> Vec<u8> { property_value(30, Data.new().n32([text.len.to_u32() + 1]).n8(text).n8([0]).bytes) }
+
+/// A group of properties with their numbers.
+fn property_group(list: [(u32, Vec<u8>)]) -> Vec<u8> {
+    let places = Data.new()
+    let values = std.bytes.Bytes.new()
+    for (number, value) in list {
+        places = places.n32([number, 8 + 8 * list.len.to_u32() + values.len().to_u32()])
+        values.push_bytes(value)
+    }
+    Data.new().n32([8 + places.bytes.len().to_u32() + values.len().to_u32(), list.len.to_u32()]).n8(places.bytes).n8(values).bytes.into_vec()
+}
+
+/// A stream with groups and the first four bytes of their kinds.
+fn property_stream(groups: [(u32, Vec<u8>)]) -> Vec<u8> {
+    let head = Data.new().n16([0xFFFE, 0]).n32([0x20005, 0, 0, 0, 0, groups.len.to_u32()])
+    let from = 28 + 20 * groups.len.to_u32()
+    let all = std.bytes.Bytes.new()
+    for (kind, group) in groups {
+        head = head.n32([kind, 0, 0, 0, from + all.len().to_u32()])
+        all.push_bytes(group)
+    }
+    head.n8(all).bytes.into_vec()
+}
+
+/// 2005-03-01 12:00:00 as Windows counts it.
+const NOON_IN_MARCH: u64 = 127_541_520_000_000_000
+
+fn moment_property(ticks: u64) -> Vec<u8> { property_value(64, Data.new().n32([(ticks & 0xFFFFFFFF).to_u32(), (ticks >> 32).to_u32()]).bytes) }
+
+fn about_stream() -> Vec<u8> {
+    property_stream([(0xF29F85E0, property_group([
+        (1, property_value(2, [0xE3, 0x04])), (2, narrow_property([0xCE, 0xF2, 0xF7, 0xE5, 0xF2])), (4, narrow_property(b"A. <Writer>")), (5, narrow_property(b"")), (6, narrow_property(b"Two\r\nlines")),
+        (8, narrow_property(b"Somebody")), (12, moment_property(NOON_IN_MARCH)), (13, moment_property(0)),
+    ]))])
+}
+
+fn document_stream() -> Vec<u8> {
+    // The names of own properties in UTF-16, each with its length in letters and a zero.
+    let names = Data.new().n32([4])
+    for (number, name) in [(2u32, "Größe"), (3, "Done"), (4, "größe"), (5, "When")] {
+        let letters: Vec<u16> = []
+        for c in name.chars() { letters.push(c.to_u16()) }
+        letters.push(0)
+        names = names.n32([number, letters.len().to_u32()]).n16(letters)
+        while names.bytes.len() & 3 != 0 { names = names.n8([0]) }
+    }
+    let own = property_group([
+        (0, names.bytes.into_vec()), (1, property_value(2, [0xB0, 0x04])), (2, property_value(5, Data.new().real(1.5).bytes)), (3, property_value(11, [0xFF, 0xFF])), (4, property_value(3, [1, 0, 0, 0])),
+        (5, moment_property(NOON_IN_MARCH)), (6, property_value(65, [1, 0, 0, 0, 9]))
+    ])
+    property_stream([(0xD5CDD502, property_group([(1, property_value(2, [0xE9, 0xFD])), (2, narrow_property(b"Plans")), (15, narrow_property(b"M\xC3\xBCller & Co"))])), (0xD5CDD505, own)])
+}
+
+fn made_with(about: [u8], document: [u8]) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("Workbook", one_sheet([number_cell(0, 0, 1.0)]).stream())?
+    file.put("\u{5}SummaryInformation", about)?
+    file.put("\u{5}DocumentSummaryInformation", document)?
+    convert_xls(file.write()?, true, office_files.Progress.new())?
+}
+
+test "a workbook keeps its title, author, dates and own properties" {
+    let made = made_with(about_stream(), document_stream())?
+    assert made.notes == [] && what_is_wrong(made.bytes)? == ""
+    let core = part_of(made, "docProps/core.xml")?
+    assert core.contains("<dc:title>Отчет</dc:title>") && core.contains("<dc:creator>A. &lt;Writer&gt;</dc:creator>") && !core.contains("keywords")
+    assert core.contains("<cp:lastModifiedBy>Somebody</cp:lastModifiedBy><cp:category>Plans</cp:category><dcterms:created xsi:type=\"dcterms:W3CDTF\">2005-03-01T12:00:00Z</dcterms:created></cp:")
+    assert part_of(made, "docProps/app.xml")?.contains("<Company>Müller &amp; Co</Company>")
+    let own = part_of(made, "docProps/custom.xml")?
+    assert own.contains("pid=\"2\" name=\"Größe\"><vt:r8>1.5</vt:r8>") && own.contains("pid=\"3\" name=\"Done\"><vt:bool>true</vt:bool>")
+    // Excel takes a name only once.
+    assert !own.contains("größe") && own.contains("pid=\"4\" name=\"When\"><vt:filetime>2005-03-01T12:00:00Z</vt:filetime></property></Properties>")
+    let roots = part_of(made, "_rels/.rels")?
+    assert roots.contains("custom-properties") && roots.contains("extended-properties") && roots.contains("core-properties")
+}
+
+test "damaged properties never stop the reader" {
+    let noise = Noise { state: 5 }
+    for round in 0..400u64 {
+        let about = about_stream()
+        let document = document_stream()
+        for _ in 0..1 + round % 6 {
+            about[noise.pick(about.len())] = noise.pick(256).to_u8()
+            document[noise.pick(document.len())] = [0u8, 1, 0x7F, 0xFF][noise.pick(4)]
+        }
+        if round % 5 == 0 { document.truncate(noise.pick(document.len())) }
+        assert what_is_wrong(made_with(about, document)?.bytes)? == ""
+    }
+}

@@ -1,0 +1,236 @@
+/// Workbooks that are text although their name ends in `.xls`: XML Spreadsheet 2003, web pages, and web archives.
+namespace sheet_older
+
+/// What a file of text is. Excel opens all of them, whatever their name says.
+@derive(Copy, Eq, Show)
+pub enum TextBook {
+    /// XML Spreadsheet 2003.
+    Xml
+    /// A web page with tables.
+    Page
+    /// A web page with all that belongs to it in one file, as mails have it.
+    Archive
+}
+
+/// Bytes at the start of a file that say what it is.
+const MAX_LOOKED_AT: u64 = 64 * 1024
+const MAX_ARCHIVE_PARTS: u64 = 10_000
+
+/// Whether a file is a workbook as text, whatever its name is. None for other text, such as values with tabs between them, and
+/// for everything else.
+pub fn text_book_of(bytes: [u8]) -> Option<TextBook> {
+    let start = page_string(bytes[..std.num.min(bytes.len, MAX_LOOKED_AT)])
+    if start.contains("\0") { return .None }
+    if is_xml_book(start) { return .Some(.Xml) }
+    let small = std.text.ascii_lower_str(start)
+    let own = without_edges(small)
+    if own.starts_with("<") {
+        for tag in ["<html", "<!doctype html", "<table", "<body", "<head", "<tr", "<td"] { if own.contains(tag) { return .Some(.Page) } }
+        return .None
+    }
+    let mark = std.bytes.find_byte(own, 0, own.len(), ':')
+    let is_header = mark > 0 && mark < own.len() && !own[..mark].contains(" ") && !own[..mark].contains("\n") && !own[..mark].contains("\t")
+    if is_header && own.contains("mime-version:") && own.contains("content-type:") { return .Some(.Archive) }
+    if own.contains("<table") && own.contains("<td") { .Some(.Page) } else { .None }
+}
+
+/// Converts a workbook that is text to an .xlsx. A page without a name for its sheet gets that of the file.
+pub fn convert_text_book(bytes: [u8], file_name: str, progress: office_files.Progress) -> Converted fails { Error } {
+    match text_book_of(bytes) ?? fail error("The file is neither an Excel workbook nor a page with tables.") {
+        .Xml => convert_xml_book(page_string(bytes), progress)?
+        .Page => convert_pages(PageSource { text: page_string(bytes) }, [], [], file_name, progress)?
+        .Archive => convert_archive(bytes, file_name, progress)?
+    }
+}
+
+/// The text of a page, in the encoding that it says it has.
+fn page_string(bytes: [u8]) -> str {
+    let n = bytes.len
+    if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return code_pages.decode(bytes[3..], .Utf8) }
+    if n >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { return code_pages.decode(bytes[2..], .Utf16Le) }
+    if n >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { return code_pages.decode(bytes[2..], .Utf16Be) }
+    if n >= 4 && bytes[0] == '<' && bytes[1] == 0 { return code_pages.decode(bytes, .Utf16Le) }
+    if n >= 4 && bytes[0] == 0 && bytes[1] == '<' { return code_pages.decode(bytes, .Utf16Be) }
+    page_string_in(bytes, .None)
+}
+
+/// Text in the encoding that the page names, or else in the one with the given name, UTF-8 or that of Western Europe.
+fn page_string_in(bytes: [u8], move name: Option<str>) -> str {
+    let start = std.text.ascii_lower_str(code_pages.decode(bytes[..std.num.min(bytes.len, 4_096)], .Windows1252))
+    let own = name
+    for mark in ["encoding=", "charset="] {
+        if own.is_some() { break }
+        let at = std.bytes.find(start, 0, start.len(), mark)
+        if at < start.len() { own = .Some(first_word(start[at + mark.len()..])) }
+    }
+    let known: Option<code_pages.Encoding> = if own is .Some(label) { code_pages.Encoding.of_name(label) } else { .None }
+    // A page that says this in single bytes is not in UTF-16.
+    if known is .Some(encoding) && encoding != .Utf16Le && encoding != .Utf16Be && encoding != .Utf8 { return code_pages.decode(bytes, encoding) }
+    // Many pages say that they are UTF-8 and are not, and others have one byte that is wrong.
+    let text = code_pages.decode(bytes, .Utf8)
+    let lost: u64 = 0
+    let others: u64 = 0
+    for c in text.chars() { if c == 0xfffd { lost += 1 } else if c >= 0x80 { others += 1 } }
+    if lost == 0 || (known.is_some() && lost < others) { text } else { code_pages.decode(bytes, .Windows1252) }
+}
+
+/// The first word, without quotation marks around it.
+fn first_word(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() && (is_blank(text.byte(from)) || text.byte(from) == '"' || text.byte(from) == '\'') { from += 1 }
+    let to = from
+    while to < text.len() && !is_blank(text.byte(to)) && text.byte(to) != '"' && text.byte(to) != '\'' && text.byte(to) != '>' && text.byte(to) != ';' && text.byte(to) != '?' { to += 1 }
+    text[from..to].clone()
+}
+
+/// A part of an archive.
+struct ArchivePart { kind: str = "", charset: Option<str> = .None, location: str = "", content: Vec<u8> = [] }
+
+fn convert_archive(bytes: [u8], file_name: str, progress: office_files.Progress) -> Converted fails { Error } {
+    let parts = archive_parts(bytes)
+    let styles: Vec<str> = []
+    let main: Option<u64> = .None
+    for i in 0..parts.len() {
+        if parts[i].kind == "text/css" { styles.push(page_string_in(parts[i].content, parts[i].charset.clone())) }
+        if main.is_none() && (parts[i].kind == "text/html" || parts[i].kind == "application/xhtml+xml") { main = .Some(i) }
+    }
+    let .Some(first) = main else { fail error("The web archive has no page in it.") }
+    let page = PageSource { text: page_string_in(parts[first].content, parts[first].charset.clone()) }
+    let head = WebPage.new()
+    head.read_head(page.text)
+    let sheets: Vec<PageSource> = []
+    for listed in head.listed_sheets() {
+        if listed.file.is_empty() { continue }
+        for i in 0..parts.len() {
+            if i == first || !is_same_file(parts[i].location, listed.file) { continue }
+            sheets.push(PageSource { text: page_string_in(parts[i].content, parts[i].charset.clone()), name: .Some(listed.name.clone()) })
+            break
+        }
+    }
+    convert_pages(page, sheets, styles, file_name, progress)?
+}
+
+/// Whether an address ends in the name of a file, which the page has without its folder or with one.
+fn is_same_file(address: str, file: str) -> bool {
+    let own = address.replace("\\", "/").replace("%20", " ")
+    let name = file.replace("\\", "/").replace("%20", " ")
+    let mark = name.rfind("/") catch { NotFound { .. } => return own == name || own.ends_with("/$name") }
+    own.ends_with(name[mark..])
+}
+
+/// The parts of a mail with several of them, also of those in each other.
+fn archive_parts(bytes: [u8]) -> Vec<ArchivePart> {
+    let out: Vec<ArchivePart> = []
+    // Parts that are still to be read, as places in the file, with how deep they are.
+    let open: Vec<(u64, u64, u64)> = [(0, bytes.len, 0)]
+    while open.try_pop() is .Some((from, to, depth)) {
+        if out.len() >= MAX_ARCHIVE_PARTS { break }
+        let part = ArchivePart {}
+        let transfer = ""
+        let boundary = ""
+        let at = from
+        let line = ""
+        // Headers go on in the next line when that starts with a space.
+        loop {
+            let end = std.bytes.find_byte(bytes, at, to, '\n')
+            let text = code_pages.decode(bytes[at..end], .Windows1252)
+            let is_more = !line.is_empty() && (text.starts_with(" ") || text.starts_with("\t"))
+            let own = sheet_model.trim(text).to_owned()
+            at = std.num.min(end + 1, to)
+            if is_more && line.len() < 10_000 {
+                line.push(" ")
+                line.push(own)
+                if end < to { continue }
+            }
+            let mark = std.bytes.find_byte(line, 0, line.len(), ':')
+            if mark < line.len() {
+                let value = sheet_model.trim(line[mark + 1..]).to_owned()
+                match std.text.ascii_lower_str(line[..mark].clone()) {
+                    "content-type" => {
+                        part.kind = std.text.ascii_lower_str(first_word(value))
+                        part.charset = header_value(value, "charset")
+                        boundary = header_value(value, "boundary") ?? ""
+                    }
+                    "content-transfer-encoding" => { transfer = std.text.ascii_lower_str(value) }
+                    "content-location" => { part.location = value }
+                    _ => {}
+                }
+            }
+            line = own
+            // Lines before the first header are empty.
+            if end >= to || (line.is_empty() && at > from + 2) { break }
+        }
+        if !boundary.is_empty() && depth < 8 {
+            let places = split_parts(bytes, at, to, boundary)
+            for i in 0..places.len() { open.push((places[places.len() - 1 - i].0, places[places.len() - 1 - i].1, depth + 1)) }
+            continue
+        }
+        part.content = match transfer {
+            "base64" => std.enc.base64_decode_vec(base64_letters(bytes[at..to]), .Standard) catch { std.Malformed { .. } => [] }
+            "quoted-printable" => unquoted(bytes[at..to])
+            _ => bytes[at..to].to_vec()
+        }
+        out.push(part)
+    }
+    out
+}
+
+/// The places of the parts between lines with the boundary.
+fn split_parts(bytes: [u8], from: u64, to: u64, boundary: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let mark = "--$boundary"
+    let at = std.bytes.find(bytes, from, to, mark)
+    while at < to && out.len() < MAX_ARCHIVE_PARTS {
+        let line = at + mark.len()
+        if line + 1 < to && bytes[line] == '-' && bytes[line + 1] == '-' { break }
+        let start = std.num.min(std.bytes.find_byte(bytes, line, to, '\n') + 1, to)
+        at = std.bytes.find(bytes, start, to, mark)
+        if at > start { out.push((start, at)) }
+    }
+    out
+}
+
+/// A value such as the name in `text/html; charset="utf-8"`.
+fn header_value(text: str, name: str) -> Option<str> {
+    let small = std.text.ascii_lower_str(text)
+    let mark = "$name="
+    let at = std.bytes.find(small, 0, small.len(), mark)
+    if at == small.len() { return .None }
+    let own = text[at + mark.len()..].clone()
+    if own.starts_with("\"") { return .Some(own[1..std.bytes.find_byte(own, 1, own.len(), '"')].clone()) }
+    .Some(first_word(own))
+}
+
+/// Only what base64 has, with its end filled up.
+fn base64_letters(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    for c in bytes { if (c | 0x20 >= 'a' && c | 0x20 <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' { out.push(c) } }
+    if out.len() % 4 == 1 { let _ = out.try_pop() }
+    while out.len() % 4 != 0 { out.push('=') }
+    out
+}
+
+/// Text in which `=3D` stands for a byte, and an equals sign at the end of a line for nothing.
+fn unquoted(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    let at: u64 = 0
+    while at < bytes.len {
+        let c = bytes[at]
+        at += 1
+        if c != '=' {
+            out.push(c)
+            continue
+        }
+        let end = at
+        while end < bytes.len && (bytes[end] == ' ' || bytes[end] == '\t' || bytes[end] == '\r') { end += 1 }
+        if end == bytes.len || bytes[end] == '\n' {
+            at = std.num.min(end + 1, bytes.len)
+            continue
+        }
+        if at + 1 < bytes.len && hex_digit(bytes[at]) is .Some(high) && hex_digit(bytes[at + 1]) is .Some(low) {
+            out.push((high * 16 + low).to_u8())
+            at += 2
+        } else { out.push(c) }
+    }
+    out
+}

@@ -27,7 +27,7 @@ fn named_part(text: str) -> FilePart {
 }
 
 fn file_cases() -> Vec<FileCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
-    let all = office_fixtures.text("interop/sheet_ods/cases.txt")?
+    let all = office_fixtures.ods_cases()?
     let out: Vec<FileCase> = []
     for case in all[4..all.len() - 1].clone().split("\n=== ") {
         let parts: Vec<FilePart> = []

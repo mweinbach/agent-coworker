@@ -1746,6 +1746,7 @@ const DAMAGED: u64 = 600;
 fn damaged() {
     let packages: Vec<_> = (0..=MADE).map(|s| parts_of(&workbook_file(s))).collect();
     let mut cases = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     for seed in 0..DAMAGED {
         let noise = &mut Noise(seed * 48_271 + 11);
         let mut parts = packages[(seed % (MADE + 1)) as usize].clone();
@@ -1761,16 +1762,25 @@ fn damaged() {
         }
         let outcome = match converted(&zip_of(&parts), true) {
             Ok(new) => {
-                let mut all = new.notes.concat().into_bytes();
+                let mut all = Vec::new();
                 for (name, content) in parts_of(&new.bytes) {
                     all.extend(name.into_bytes());
                     all.extend(content);
                 }
-                json!(crate::sha256_hex(&all)[..12])
+                let own = new.notes.iter().map(|note| {
+                    notes.iter().position(|n| n == note).unwrap_or_else(|| {
+                        notes.push(note.clone());
+                        notes.len() - 1
+                    })
+                });
+                let own: Vec<usize> = own.collect();
+                json!([&crate::sha256_hex(&all)[..12], own])
             }
             Err(e) => json!(e),
         };
         cases.push(outcome);
     }
+    // The texts of the notes, whose numbers stand with each workbook.
+    cases.push(json!(notes));
     lines(AREA, "damaged.json", &cases);
 }

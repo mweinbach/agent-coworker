@@ -20,6 +20,7 @@ struct SheetReader {
     controls: Element = Element {}
     parts: Vec<NamedPart> = []
     tables: Vec<str> = []
+    scenarios: Scenarios = Scenarios {}
     /// Whether page breaks that come now are between columns.
     is_across: bool = false
 }
@@ -29,7 +30,6 @@ fn left_out(kind: u16) -> Option<str> {
     match kind {
         423 => .Some("Views of sheets that people saved are left out.")
         495 => .Some("Settings for combining ranges are left out.")
-        500 => .Some("The scenarios of sheets are left out. Their cells keep the values they have now.")
         554 => .Some("Settings for publishing sheets as web pages are left out.")
         _ => .None
     }
@@ -90,6 +90,8 @@ fn read_sheet(
     if chosen.kind == .Chart {
         own.write_chart(mut sheet, book)
     } else {
+        sheet.add_scenarios(reader.scenarios, mut book)
+        globals.links.fit_links(mut own.links)
         own.write(mut sheet, looks, mut book)
         let built = filters.build(.Sheet, mut book.looks)
         push_part(mut sheet, built.filter)
@@ -100,7 +102,7 @@ fn read_sheet(
         sheet.add_list(more, false)
         read_sheet_tables(reader.tables, links, globals.links, mut copier, mut sheet, mut book)?
     }
-    reader.write(links, globals, mut copier, mut sheet, mut book)?
+    reader.write(links, chosen.name, globals, progress, mut copier, mut sheet, mut book)?
     book.add_sheet(chosen.name, chosen.visibility, sheet)
 }
 
@@ -118,6 +120,14 @@ fn read_sheet_tables(
         if read_table(content, names, mut book.looks) is .Some(table) { tables.push(table) } else { book.note("Some tables could not be read. Their cells stay.") }
     }
     book.add_tables(mut sheet, tables)
+}
+
+fn read_scenario(mut r: ByteReader) -> Option<Scenario> {
+    r.skip(2)?
+    let (is_locked, is_hidden) = (r.u32()? != 0, r.u32()? != 0)
+    let name = counted_text(mut r)?
+    let comment = (maybe_text(mut r) ?? .None) ?? ""
+    .Some(Scenario { name, comment, user: (maybe_text(mut r) ?? .None) ?? "", is_locked, is_hidden })
 }
 
 fn SheetReader.read(mut s: SheetReader, record: Record, names: NameLinks, links: [office_files.Relation]) -> Option<()> {
@@ -156,6 +166,24 @@ fn SheetReader.read(mut s: SheetReader, record: Record, names: NameLinks, links:
             let shape = r.u32()?
             let id = counted_text(mut r)?
             s.controls.push(Element.new("control").with("shapeId", shape).with("r:id", id).with("name", counted_text(mut r)?))
+        }
+        500 => {
+            let (current, shown) = (r.u16()?, r.u16()?)
+            s.scenarios.current = if current == 0xFFFF { .None } else { .Some(current.to_u64()) }
+            s.scenarios.shown = if shown == 0xFFFF { .None } else { .Some(shown.to_u64()) }
+            s.scenarios.results = read_areas(mut r)?
+        }
+        502 => {
+            // One that can't be read has no name, so that its cells don't become those of the one before it.
+            s.scenarios.list.push(read_scenario(mut r) ?? Scenario { name: "" })
+        }
+        504 => {
+            let (row, col) = (r.u32()?, r.u32()?)
+            r.skip(10)?
+            let value = (maybe_text(mut r) ?? .None) ?? ""
+            if s.scenarios.list.is_empty() || row >= sheet_model.MAX_ROWS || col >= sheet_model.MAX_COLS { return .None }
+            let last = s.scenarios.list.len() - 1
+            if s.scenarios.list[last].cells.len() < MAX_SCENARIO_CELLS { s.scenarios.list[last].cells.push((CellAt { row, col }, value)) }
         }
         _ => {}
     }
@@ -517,13 +545,15 @@ fn leads_to(links: [office_files.Relation], id: str, kinds: [str]) -> bool {
 
 /// Adds everything that has a part of its own, which is copied as it is.
 fn SheetReader.write(
-    mut s: SheetReader, links: [office_files.Relation], globals: Globals, mut copier: Copier, mut sheet: Sheet, mut book: Book,
+    mut s: SheetReader, links: [office_files.Relation], name: str, globals: Globals, progress: office_files.Progress, mut copier: Copier
+    mut sheet: Sheet, mut book: Book,
 ) fails { office_files.Error } {
     s.ranges.name = "protectedRanges"
     s.ignored.name = "ignoredErrors"
     sheet.add_list(std.mem.replace(mut s.ranges, Element {}), false)
     sheet.add_list(std.mem.replace(mut s.ignored, Element {}), false)
     let has_boxes = false
+    let has_pivots = false
     let added: Vec<str> = []
     for i in 0..s.parts.len() {
         // A sheet has room for one of each, and Excel refuses a second one.
@@ -559,7 +589,11 @@ fn SheetReader.write(
             "ctrlProp" | "threadedComment" => {
                 if leads_to(links, links[i].id, [links[i].word().to_owned()]) { let _ = copier.connect(mut sheet, links, links[i].id, mut book)? }
             }
-            "pivotTable" => book.note("Pivot tables are now ordinary cells with the values they had.")
+            // All of them at the first one.
+            "pivotTable" if !has_pivots => {
+                has_pivots = true
+                copier.add_pivots(links, name, globals, progress, mut sheet, mut book)?
+            }
             "queryTable" => book.note("Cells with data from outside keep their values, but cannot be refreshed.")
             "slicer" | "timeline" => book.note("Slicers and timelines are left out.")
             _ => {}

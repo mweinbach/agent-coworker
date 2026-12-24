@@ -192,6 +192,7 @@ fn Reader.finish_table(mut r: Reader, move table: Table, progress: office_files.
     settings.write(mut table.sheet, looks, mut r.book)
     r.write_rules(mut table)?
     r.write_shapes(mut table, progress)?
+    r.write_pivots(table.name, mut table.sheet)
     r.room -= std.num.min(table.sheet.cells.size(), r.room)
     let visibility: sheet_older.Visibility = if props.is("table:display", "false") { .Hidden } else { .Shown }
     let sheet = std.mem.replace(mut table.sheet, sheet_older.Sheet.new(.Cells))

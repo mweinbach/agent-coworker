@@ -1,0 +1,205 @@
+/// Pivot tables of .ods files.
+namespace sheet_ods
+
+const PIVOT_START: str = "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:tableooo=\"http://openoffice.org/2009/table\" office:version=\"1.3\"><office:body><office:spreadsheet>"
+
+/// A cell from a word: a number, a day such as `2024-01-31`, a text, or nothing.
+fn word_cell(word: str) -> str {
+    if word.is_empty() { return "<table:table-cell/>" }
+    if office_files.number_of(word) is .Some(_) { return "<table:table-cell office:value-type=\"float\" office:value=\"$word\"><text:p>$word</text:p></table:table-cell>" }
+    if word.len() == 10 && word.byte(4) == '-' && word.byte(7) == '-' {
+        return "<table:table-cell office:value-type=\"date\" office:date-value=\"$word\"><text:p>$word</text:p></table:table-cell>"
+    }
+    "<table:table-cell office:value-type=\"string\"><text:p>$word</text:p></table:table-cell>"
+}
+
+/// A sheet from lines of words with bars between.
+fn word_sheet(name: str, lines: str) -> str {
+    let out = "<table:table table:name=\"$name\">"
+    for line in lines.split("\n") {
+        out.push("<table:table-row>")
+        for word in line.split("|") { out.push(word_cell(word)) }
+        out.push("</table:table-row>")
+    }
+    out.push("</table:table>")
+    out
+}
+
+/// Seven rows of sales, in which the order of the regions is not the one of the alphabet.
+const SALES: str = "Region|Year|Sales|Day\nWest|2023|10|2023-01-05\nEast|2023|20|2023-02-10\nWest|2024|5|2024-01-07\nNorth|2024|7|2024-03-01\nEast|2024|1|2024-03-09\nWest|2023|2|2023-02-11\nNorth|2023|4|2023-01-31"
+
+fn pivot_field(name: str, place: str, inside: str) -> str { "<table:data-pilot-field table:source-field-name=\"$name\" table:orientation=\"$place\">$inside</table:data-pilot-field>" }
+
+/// A field whose items stand in the order of their names.
+fn sorted_field(name: str, place: str, members: str) -> str {
+    pivot_field(name, place, "<table:data-pilot-level table:show-empty=\"false\"><table:data-pilot-members>$members</table:data-pilot-members><table:data-pilot-sort-info table:order=\"ascending\" table:sort-mode=\"name\"/></table:data-pilot-level>")
+}
+
+fn pivot_member(name: str, is_shown: bool) -> str { "<table:data-pilot-member table:name=\"$name\" table:display=\"$is_shown\" table:show-details=\"true\"/>" }
+
+struct OdsPivot { cells: str, target: str, fields: str, settings: str = "", source: str = "<table:source-cell-range table:cell-range-address=\"Data.A1:Data.D8\"/>", names: str = "" }
+
+fn OdsPivot.file(p: OdsPivot) -> Vec<u8> fails { office_files.Error } {
+    let content = "$PIVOT_START${word_sheet("Pivot", p.cells)}${word_sheet("Data", SALES)}<table:named-expressions>${p.names}</table:named-expressions><table:data-pilot-tables><table:data-pilot-table table:name=\"DataPilot1\" table:target-range-address=\"${p.target}\"${p.settings}>${p.source}${p.fields}</table:data-pilot-table></table:data-pilot-tables></office:spreadsheet></office:body></office:document-content>"
+    file_of([FilePart { name: "content.xml", text: content }])?
+}
+
+fn OdsPivot.open(p: OdsPivot) -> sheet_model.Workbook fails { sheet_older.Error, office_files.Error } {
+    let made = convert_ods(p.file()?, office_files.Progress.new())?
+    reopened(made.bytes)?
+}
+
+/// Regions in the rows and years in the columns, with the button for the filter above.
+fn plain_ods_pivot() -> OdsPivot {
+    OdsPivot {
+        cells: "Filter\n\nSum - Sales|Year\nRegion|2023|2024|Total Result\nEast|20|1|21\nNorth|4|7|11\nWest|12|5|17\nTotal Result|36|13|49", target: "Pivot.A1:Pivot.D8"
+        fields: "${sorted_field("Region", "row", "")}${sorted_field("Year", "column", "")}${pivot_field("Sales", "data", "")}".replace("\"data\">", "\"data\" table:function=\"sum\">")
+    }
+}
+
+test "pivot tables of .ods files stay pivot tables" {
+    let own = plain_ods_pivot()
+    let made = convert_ods(own.file()?, office_files.Progress.new())?
+    assert made.notes == []
+    let book = reopened(made.bytes)?
+    let pivot = book.sheets[0].pivots[0]
+    assert pivot.name == "DataPilot1"
+    assert "${pivot.area}" == "A3:D8"
+    assert pivot.rows == [.Field(0)] && pivot.columns == [.Field(1)]
+    assert pivot.data[0].name == "Sum - Sales"
+    assert pivot.captions.grand == .Some("Total Result")
+    assert pivot.total_row && pivot.total_column
+    let cache = book.pivot_caches[0]
+    assert cache.source == .Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 7, 3) }
+    assert !cache.lacks_data() && cache.fields.len() == 4
+    assert cache.fields[0].items == [.Text("West"), .Text("East"), .Text("North")]
+    assert cache.fields[3].format == "yyyy\\-mm\\-dd"
+    assert !part_of(made, "xl/pivotCache/pivotCacheDefinition1.xml")?.contains("refreshOnLoad")
+    // The cells stay as they were.
+    assert first_sheet(made)?.contains("<v>49</v>")
+}
+
+test "pivot tables of .ods files keep hidden items, page fields and several values" {
+    let own = plain_ods_pivot()
+    own.cells = "Filter\nYear|2023\n\n|Data\nRegion|Sum - Sales|Average - Sales\nEast|20|20\nWest|12|6\nTotal Result|32|10.6666666666667"
+    own.target = "Pivot.A1:Pivot.C8"
+    own.fields = "${sorted_field("Region", "row", "${pivot_member("North", false)}${pivot_member("gone", false)}")}${sorted_field("Year", "page", "${pivot_member("2023", true)}${pivot_member("2024", false)}")}${pivot_field("Sales", "data\" table:function=\"sum", "")}${pivot_field("Sales", "data\" table:function=\"average", "")}<table:data-pilot-field table:is-data-layout-field=\"true\" table:orientation=\"column\" table:source-field-name=\"\"/>"
+    let book = own.open()?
+    assert book.sheets[0].pivots.len() == 1
+    let pivot = book.sheets[0].pivots[0]
+    assert "${pivot.area}" == "A4:C8"
+    assert pivot.pages == [sheet_model.PivotPage { field: 1, item: .Some(0) }]
+    assert pivot.fields[0].items.filter { item => item.hidden } == [sheet_model.PivotItem { item: 2, hidden: true }]
+    assert pivot.columns == [.Values]
+    assert pivot.data[1].name == "Average - Sales" && pivot.data[1].function == .Average
+}
+
+test "pivot tables of .ods files keep their groups" {
+    let own = plain_ods_pivot()
+    own.cells = "Sum - Sales|\nDay|Total\nJan|19\nFeb|22\nMar|8\nTotal Result|49"
+    own.settings = " table:show-filter-button=\"false\" table:header-grid-layout=\"true\""
+    own.target = "Pivot.A1:Pivot.B6"
+    let groups = "<table:data-pilot-groups table:source-field-name=\"Day\" table:date-start=\"auto\" table:date-end=\"auto\" table:step=\"1\" table:grouped-by=\"months\"/>"
+    own.fields = "${pivot_field("Day", "row", "<table:data-pilot-level table:show-empty=\"false\"/>$groups")}${pivot_field("Sales", "data", "")}"
+    let book = own.open()?
+    assert book.sheets[0].pivots.len() == 1
+    assert "${book.sheets[0].pivots[0].area}" == "A1:B6"
+    let group = book.pivot_caches[0].fields[3].group ?? fail std.NotFound {}
+    assert group.base == 3 && group.items.len() == 14
+
+    own = plain_ods_pivot()
+    own.cells = "Region2|Region|\nNorth|North|11\nSides|East|21\n|West|17\nTotal Result||49"
+    own.settings = " table:show-filter-button=\"false\""
+    own.target = "Pivot.A1:Pivot.C5"
+    let picked = "<table:data-pilot-groups table:source-field-name=\"Region\"><table:data-pilot-group table:name=\"Sides\"><table:data-pilot-group-member table:name=\"East\"/><table:data-pilot-group-member table:name=\"West\"/></table:data-pilot-group></table:data-pilot-groups>"
+    own.fields = "${pivot_field("Region2", "row", picked)}${sorted_field("Region", "row", "")}${pivot_field("Sales", "data", "")}"
+    book = own.open()?
+    assert book.sheets[0].pivots.len() == 1
+    group = book.pivot_caches[0].fields[4].group ?? fail std.NotFound {}
+    assert group == sheet_model.PivotGroup { base: 0, kind: .Picked([0, 0, 1]), items: [.Text("Sides"), .Text("North")] }
+}
+
+test "pivot tables of .ods files can take their data from a name" {
+    let own = plain_ods_pivot()
+    own.source = "<table:source-cell-range table:name=\"R2C3\"/>"
+    own.names = "<table:named-range table:name=\"R2C3\" table:base-cell-address=\"$$Data.$$A$$1\" table:cell-range-address=\"$$Data.$$A$$1:.$$D$$8\"/>"
+    let book = own.open()?
+    assert book.sheets[0].pivots.len() == 1
+    assert book.pivot_caches[0].source == .Name("_R2C3")
+}
+
+test "data that changed since a pivot table was made is worked out again in Excel" {
+    let own = plain_ods_pivot()
+    own.cells = own.cells.replace("|49", "|50")
+    let made = convert_ods(own.file()?, office_files.Progress.new())?
+    assert reopened(made.bytes)?.sheets[0].pivots.len() == 1
+    assert part_of(made, "xl/pivotCache/pivotCacheDefinition1.xml")?.contains("refreshOnLoad=\"1\"")
+}
+
+test "pivot tables of .ods files that can't be told stay cells, and a note says so" {
+    for kind in 0..6u32 {
+        let own = plain_ods_pivot()
+        match kind {
+            0 => own.source = "<table:database-source-table table:database-name=\"Bibliography\" table:database-table-name=\"biblio\"/>"
+            1 => own.target = "Pivot.A1:Pivot.D9"
+            2 => own.fields = own.fields.replace("Region", "Nobody")
+            3 => own.source = "<table:source-cell-range table:cell-range-address=\"Data.A1:Data.D8\"><table:filter><table:filter-condition table:field-number=\"0\" table:value=\"East\" table:operator=\"=\"/></table:filter></table:source-cell-range>"
+            4 => own.source = "<table:source-cell-range table:cell-range-address=\"Data.A1:Data.E8\"/>"
+            _ => own.source = "<table:source-cell-range table:name=\"nothing\"/>"
+        }
+        let made = convert_ods(own.file()?, office_files.Progress.new())?
+        assert reopened(made.bytes)?.sheets[0].pivots == []
+        assert made.notes.len() == 1 && made.notes[0].contains("A pivot table on the sheet \"Pivot\"")
+        assert first_sheet(made)?.contains("<v>49</v>")
+    }
+}
+
+test "damaged pivot tables of .ods files give a sound workbook or a message" {
+    let first = plain_ods_pivot()
+    let second = plain_ods_pivot()
+    second.cells = "Region2|Region|\nNorth|North|11\nSides|East|21\n|West|17\nTotal Result||49"
+    second.settings = " table:show-filter-button=\"false\""
+    second.target = "Pivot.A1:Pivot.C5"
+    let picked = "<table:data-pilot-groups table:source-field-name=\"Region\"><table:data-pilot-group table:name=\"Sides\"><table:data-pilot-group-member table:name=\"East\"/><table:data-pilot-group-member table:name=\"West\"/></table:data-pilot-group></table:data-pilot-groups>"
+    second.fields = "${pivot_field("Region2", "row", picked)}${sorted_field("Region", "row", "")}${pivot_field("Sales", "data", "")}"
+    // Words that are swapped for each other.
+    let words = ["Region", "Year", "Sales", "Region2", "Day", "row", "column", "page", "data", "hidden", "East", "Pivot.A1", "Data.A1", "Data.D8", "name", "manual", "ascending", "sum", "auto", "2024", "Total Result", "49"]
+    let state: u64 = 5
+    let kept: u64 = 0
+    for round in 0..300u64 {
+        let own = if round % 2 == 0 { OdsPivot { cells: first.cells.clone(), target: first.target.clone(), fields: first.fields.clone() } } else {
+            OdsPivot { cells: second.cells.clone(), target: second.target.clone(), fields: second.fields.clone(), settings: second.settings.clone() }
+        }
+        state = state * 1103515245 + 12345 & 0xFFFFFFFF
+        let from = words[(state >> 8) % words.len()].clone()
+        let to = words[(state >> 16) % words.len()].clone()
+        let parts = own.fields.split("\"$from\"")
+        if parts.len() > 1 {
+            // One of them, wherever it is.
+            let chosen = (state >> 5) % (parts.len() - 1)
+            let text = ""
+            for i in 0..parts.len() { text.push("${parts[i]}${if i + 1 == parts.len() { "" } else if i == chosen { "\"$to\"" } else { "\"$from\"" }}") }
+            own.fields = text
+        } else if round % 3 == 0 { own.cells = own.cells.replace(from, to) } else { own.target = own.target.replace("8", "${state % 12 + 1}") }
+        kept += own.open()?.sheets[0].pivots.len()
+    }
+    assert kept > 30 && kept < 300
+}
+
+test "grand totals of .ods pivot tables stand where LibreOffice has them" {
+    let below = plain_ods_pivot()
+    below.cells = "Filter\n\nSum - Sales|Year\nRegion|2023|2024\nEast|20|1\nNorth|4|7\nWest|12|5\nTotal Result|36|13"
+    below.target = "Pivot.A1:Pivot.C8"
+    below.settings = " table:grand-total=\"row\""
+    let book = below.open()?
+    let pivot = book.sheets[0].pivots[0].clone()
+    assert pivot.total_row && !pivot.total_column
+
+    let beside = plain_ods_pivot()
+    beside.cells = "Filter\n\nSum - Sales|Year\nRegion|2023|2024|Total Result\nEast|20|1|21\nNorth|4|7|11\nWest|12|5|17"
+    beside.target = "Pivot.A1:Pivot.D7"
+    beside.settings = " table:grand-total=\"column\""
+    let other = beside.open()?
+    let second = other.sheets[0].pivots[0].clone()
+    assert second.total_column && !second.total_row
+}

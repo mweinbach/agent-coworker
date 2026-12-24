@@ -61,8 +61,8 @@ test "many joined cells take little time" {
 }
 
 test "names that formulas can use" {
-    for name in ["Rate", "_a.b", "\\x", "Größe", "R2D2X1"] { assert is_name(name) }
-    for name in ["", "A1", "1a", "a b", "a-b", ".a"] { assert !is_name(name) }
+    for name in ["Rate", "_a.b", "\\x", "Größe", "R2D2X1", "RCX", "R0C1", "R2C16385", "R1048577C1", "Trues"] { assert is_name(name) }
+    for name in ["", "A1", "1a", "a b", "a-b", ".a", "R", "c", "RC", "R2C", "R2C3", "rc3", "R1048576C16384", "TRUE", "False"] { assert !is_name(name) }
 }
 
 test "new files are called like the old ones" {

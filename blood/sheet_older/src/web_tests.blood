@@ -1,0 +1,150 @@
+namespace sheet_older
+
+fn converted_page(text: str) -> Converted fails { Error } {
+    assert text_book_of(text) == .Some(.Page)
+    convert_text_book(text, "folder/Report 1.xls", office_files.Progress.new())?
+}
+
+test "a page with a table opens as a sheet" {
+    let made = converted_page(r##"<html><head><meta charset="utf-8"><style>td{font-family:Calibri;font-size:11pt} .n{mso-number-format:"\#\,\#\#0\.00";text-align:right}</style></head><body><h1>Sales</h1><p>All of it</p>
+<table border="1"><tr><th>Name</th><th colspan=2>Sum &amp; more</th></tr><tr><td rowspan="2" bgcolor="#ffff00">Zo&euml;<br>B</td><td>1,234.50</td><td class=n>7</td></tr>
+<tr><td>007</td><td><b>bold</b> <font color="red">red</font></td></tr><tr><td><a href="http://example.com/?a=1&b=2">site</a></td><td x:num="0.5" x:fmla="=B4/2">50%</td><td style="mso-number-format:'\@'">12</td></tr></table></body></html>"##)?
+    assert what_is_wrong(made.bytes)? == ""
+    let book = reopened(made.bytes)?
+    assert book.sheets[0].name == "Report 1"
+    let report = ""
+    for (name, shown) in [
+        ("A1", "Sales"), ("A2", "All of it"), ("A3", "Name"), ("B3", "Sum & more"), ("A4", "Zoë\nB"), ("B4", "1,234.50"), ("C4", "7.00"), ("B5", "007"), ("C5", "bold red")
+        ("A6", "site"), ("B6", "0.5"), ("C6", "12")
+    ] {
+        if shown_cell(book, 0, name) != shown { report.push("$name is ${shown_cell(book, 0, name)}. ") }
+    }
+    assert report == ""
+    let sheet = part_text(made.bytes, "xl/worksheets/sheet1.xml")?
+    for wanted in ["<mergeCell ref=\"B3:C3\"/>", "<mergeCell ref=\"A4:A5\"/>", "<f>B4/2</f>", "<color rgb=\"FFFF0000\"/>"] { assert sheet.contains(wanted) }
+    assert part_text(made.bytes, "xl/worksheets/_rels/sheet1.xml.rels")?.contains("http://example.com/?a=1&amp;b=2")
+}
+
+/// A page as Excel writes one, whose head is for all programs that know it.
+const EXCEL_PAGE: str = r##"<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40"><head><meta http-equiv=Content-Type content="text/html; charset=windows-1252"><meta name=ProgId content=Excel.Sheet>
+<style><!-- table {mso-displayed-decimal-separator:"\.";} @page {margin:1.0in .75in 1.0in .5in; mso-header-margin:.5in; mso-footer-margin:.25in; mso-header-data:"&LLeft &P"; mso-page-orientation:landscape;}
+.font5 {color:red;font-size:10.0pt;font-family:Arial;} tr {mso-height-source:auto;} col {mso-width-source:auto;} br {mso-data-placement:same-cell;}
+.style0 {mso-number-format:General;text-align:general;vertical-align:bottom;white-space:nowrap;color:windowtext;font-size:10.0pt;font-weight:400;font-family:Verdana;border:none;mso-protection:locked visible;mso-style-name:Normal;}
+td {mso-style-parent:style0;padding:0px;color:windowtext;font-size:10.0pt;font-weight:400;font-family:Verdana;mso-number-format:General;text-align:general;vertical-align:bottom;border:none;mso-background-source:auto;mso-pattern:auto;white-space:nowrap;mso-rotate:0;}
+.xl24 {mso-style-parent:style0;mso-number-format:"Short Date";} .xl25 {mso-style-parent:style0;font-weight:700;border-top:none;border-bottom:.5pt solid windowtext;background:#CCFFCC;mso-pattern:auto none;} --></style>
+<!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Q1 Data</x:Name><x:WorksheetOptions><x:DefaultRowHeight>255</x:DefaultRowHeight><x:Selected/><x:FreezePanes/><x:FrozenNoSplit/><x:SplitHorizontal>1</x:SplitHorizontal><x:TopRowBottomPane>1</x:TopRowBottomPane><x:ActivePane>2</x:ActivePane><x:ProtectContents>False</x:ProtectContents></x:WorksheetOptions></x:ExcelWorksheet></x:ExcelWorksheets><x:ProtectStructure>False</x:ProtectStructure></x:ExcelWorkbook>
+<x:ExcelName><x:Name>Rate</x:Name><x:Formula>='Q1 Data'!$B$2</x:Formula></x:ExcelName><x:ExcelName><x:Name>Print_Titles</x:Name><x:SheetIndex>1</x:SheetIndex><x:Formula>='Q1 Data'!$1:$1</x:Formula></x:ExcelName><x:ExcelName><x:Name>_FilterDatabase</x:Name><x:Hidden/><x:SheetIndex>1</x:SheetIndex><x:Formula>='Q1 Data'!$A$1:$C$3</x:Formula></x:ExcelName></xml><![endif]--></head>
+<body link=blue vlink=purple><table x:str border=0 cellpadding=0 cellspacing=0 width=256 style='border-collapse:collapse;table-layout:fixed;width:192pt'><col width=128 style='mso-width-source:userset;mso-width-alt:4681;width:96pt'><col width=64 span=2 style='width:48pt'>
+<tr class=xl25 height=17 style='height:12.75pt'><td height=17 class=xl25 width=128 style='height:12.75pt;width:96pt'>Item</td><td class=xl25 width=64>Price</td><td class=xl25 width=64>When</td></tr>
+<tr height=34 style='mso-height-source:userset;height:25.5pt'><td height=34 style='height:25.5pt'>Caf<font class="font5">&eacute;</font><span style='mso-spacerun:yes'>&nbsp; </span>1</td><td align=right x:num="1.123456789">1.12</td><td class=xl24 align=right x:num="38412">3/1/2005</td></tr>
+<tr height=17 style='height:12.75pt;display:none'><td height=17 style='height:12.75pt'>Sum</td><td align=right x:num x:fmla="=SUM(B2:B2)*Rate">1.26</td><td class=xl24 align=right>4/2/2006</td></tr>
+<![if supportMisalignedColumns]><tr height=0 style='display:none'><td width=128 style='width:96pt'></td><td width=64 style='width:48pt'></td></tr><![endif]></table></body></html>"##
+
+test "a page that Excel wrote keeps its settings" {
+    let made = converted_page(EXCEL_PAGE)?
+    assert what_is_wrong(made.bytes)? == ""
+    let book = reopened(made.bytes)?
+    assert book.sheets.len() == 1 && book.sheets[0].name == "Q1 Data"
+    let report = ""
+    for (name, shown) in [("A1", "Item"), ("A2", "Café\u{a0} 1"), ("C2", "3/1/2005"), ("C3", "4/2/2006"), ("A4", "")] {
+        if shown_cell(book, 0, name) != shown { report.push("$name is ${shown_cell(book, 0, name)}. ") }
+    }
+    assert report == ""
+    let sheet = part_text(made.bytes, "xl/worksheets/sheet1.xml")?
+    for wanted in [
+        "<v>1.123456789</v>", "<f>SUM(B2:B2)*Rate</f>", "state=\"frozen\"", "orientation=\"landscape\"", "left=\"0.5\" right=\"0.75\" top=\"1\" bottom=\"1\" header=\"0.5\" footer=\"0.25\""
+        "<oddHeader>&amp;LLeft &amp;P</oddHeader>", "<autoFilter ref=\"A1:C3\"/>", "<row r=\"3\" ht=\"12.75\" hidden=\"1\">", "tabSelected=\"1\""
+    ] {
+        if !sheet.contains(wanted) { fail error("$wanted is missing in $sheet") }
+    }
+    let main = part_text(made.bytes, "xl/workbook.xml")?
+    assert main.contains(">'Q1 Data'!$$B$$2<") && main.contains("_xlnm.Print_Titles")
+}
+
+const ARCHIVE: str = "MIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\tboundary=\"----=_Next\"\r\n\r\nThis is a page.\r\n\r\n------=_Next\r\nContent-Location: file:///C:/1/Book.htm\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Type: text/html; charset=\"us-ascii\"\r\n\r\n<html><head><!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>One</x:Name><x:WorksheetSource HRef=3D\"Book_files/sheet001.htm\"/></x:ExcelWorksheet><x:ExcelWorksheet><x:Name>Two</x:Name><x:WorksheetSource HRef=3D\"Book_files/sheet002.htm\"/></x:ExcelWorksheet></x:ExcelWorksheets><x:ActiveSheet>1</x:ActiveSheet></x:ExcelWorkbook></xml><![endif]--></head><frameset><frame src=3D\"Book_files/sheet001.htm\"></frameset></html>\r\n\r\n------=_Next\r\nContent-Location: file:///C:/1/Book_files/stylesheet.css\r\nContent-Type: text/css\r\n\r\n.xl24 {font-weight:700;}\r\n------=_Next\r\nContent-Location: file:///C:/1/Book_files/sheet002.htm\r\nContent-Transfer-Encoding: base64\r\nContent-Type: text/html; charset=\"utf-8\"\r\n\r\nPHRhYmxlPjx0cj48dGQgY2xhc3M9eGwyNCB4OmZtbGE9Ij1P\r\nbmUhQTEiPlrDvHJpY2g8L3RkPjwvdHI+PC90YWJsZT4=\r\n------=_Next\r\nContent-Location: file:///C:/1/Book_files/sheet001.htm\r\nContent-Type: text/html\r\n\r\n<table><tr><td>first</td></tr></table>\r\n------=_Next--\r\n"
+
+test "a web archive opens with all of its sheets" {
+    let text = ARCHIVE
+    assert text_book_of(text) == .Some(.Archive)
+    let made = convert_text_book(text, "Book.xls", office_files.Progress.new())?
+    let book = reopened(made.bytes)?
+    assert book.sheets.len() == 2 && book.sheets[1].name == "Two"
+    assert shown_cell(book, 0, "A1") == "first" && shown_cell(book, 1, "A1") == "Zürich"
+    assert part_text(made.bytes, "xl/worksheets/sheet2.xml")?.contains("<f>One!A1</f>")
+    assert part_text(made.bytes, "xl/workbook.xml")?.contains("activeTab=\"1\"")
+}
+
+test "tables in tables and cells that reach down have their places" {
+    let made = converted_page("<table><tr><td>a<td>Before<table><tr><td>x<td>y<tr><td>z</table>after<td>b<tr><td rowspan=2>c<td>d<tr><td>e<td>f</table><p>&nbsp;<p>last<table><tr><td colspan=3 bgcolor=red></table>")?
+    assert what_is_wrong(made.bytes)? == ""
+    let book = reopened(made.bytes)?
+    let report = ""
+    for (name, shown) in [
+        ("A1", "a"), ("B1", "Before"), ("B2", "x"), ("C2", "y"), ("B3", "z"), ("B4", "after"), ("D1", "b"), ("A5", "c"), ("B5", "d"), ("B6", "e"), ("C6", "f"), ("A8", "last"), ("A9", "")
+    ] {
+        if shown_cell(book, 0, name) != shown { report.push("$name is ${shown_cell(book, 0, name)}. ") }
+    }
+    assert report == ""
+    assert part_text(made.bytes, "xl/worksheets/sheet1.xml")?.contains("<mergeCell ref=\"A9:C9\"/>")
+}
+
+test "files of text are told apart" {
+    for text in ["", "a\tb\n1\t2", "<?xml version=\"1.0\"?><a/>", "PK\u{3}\u{4}", "a < b", "Name: x\nmore"] { assert text_book_of(text).is_none() }
+    for text in ["\n <HTML><body>", "<table>", "Report<br><TABLE><tr><td>1"] { assert text_book_of(text) == .Some(.Page) }
+    let wide: Vec<u8> = [0xff, 0xfe]
+    for c in "<table><tr><td>é</td></tr></table>".chars() {
+        wide.push(c.to_u8())
+        wide.push(0)
+    }
+    assert text_book_of(wide) == .Some(.Page)
+    let made = convert_text_book(wide, "", office_files.Progress.new())?
+    assert shown_cell(reopened(made.bytes)?, 0, "A1") == "é"
+    assert page_string("<meta charset=\"iso-8859-2\">") == "<meta charset=\"iso-8859-2\">" && page_string([0xb5, 'a']) == "µa"
+}
+
+test "damaged pages give a sound workbook or an error" {
+    let n = Noise { state: 5 }
+    let words = [
+        "<table>", "</table>", "<tr>", "</tr>", "<td>", "<td colspan=99999 rowspan=99999999>", "<td rowspan=3>", "</td>", "<!--", "-->", "\"", ">", "<", "&#0;", "&#x110000;", "<style>", "</style>"
+        "<xml>", "<col span=99999>", "<b>", "</p>", "<br>", "<a href=\"#x\">", "x:num=\"1e999\"", "x:fmla=\"=(\"", "é", "=", "<![if !vml]>", "<body>", "display:none", "<select><option>1", "\u{0}"
+    ]
+    let opened: u64 = 0
+    for _ in 0u64..150 {
+        let text = EXCEL_PAGE.clone()
+        for _ in 0..n.pick(8) + 1 {
+            let from = text.floor_char_boundary(n.pick(text.len()))
+            let to = text.floor_char_boundary(std.num.min(from + (if n.flag() { 0 } else { n.pick(60) }), text.len()))
+            text = "${text[..from]}${if n.some() { words[n.pick(words.len())] } else { "" }}${text[to..]}"
+        }
+        let made = convert_pages(PageSource { text: text.clone() }, [], [], "a.xls", office_files.Progress.new()) catch { Error { message } => {
+            assert !message.is_empty()
+            continue
+        } }
+        opened += 1
+        let wrong = what_is_wrong(made.bytes)?
+        if wrong != "" { fail error("$wrong in $text") }
+        let _ = reopened(made.bytes)?
+    }
+    assert opened > 100
+}
+
+test "damaged web archives give a sound workbook or an error" {
+    let n = Noise { state: 9 }
+    let words = ["------=_Next", "------=_Next--", "\r\n", "\r\n\r\n", "=", "=3", "=3D", "boundary=\"\"", "boundary=\"x\"", "base64", "Content-Type: text/html\r\n", ":", "\"", "multipart/related;", "é"]
+    let opened: u64 = 0
+    for _ in 0u64..100 {
+        let text = ARCHIVE.clone()
+        for _ in 0..n.pick(4) + 1 {
+            let from = text.floor_char_boundary(n.pick(text.len()))
+            let to = text.floor_char_boundary(std.num.min(from + (if n.flag() { 0 } else { n.pick(60) }), text.len()))
+            text = "${text[..from]}${if n.some() { words[n.pick(words.len())] } else { "" }}${text[to..]}"
+        }
+        let made = convert_archive(text, "a.xls", office_files.Progress.new()) catch { Error { message } => {
+            assert !message.is_empty()
+            continue
+        } }
+        opened += 1
+        let _ = reopened(made.bytes)?
+    }
+    assert opened > 20
+}

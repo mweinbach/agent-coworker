@@ -63,11 +63,16 @@ struct Globals {
     protection: Option<sheet_older.Element> = .None
     /// The pictures of all sheets.
     drawings: Vec<u8> = []
+    /// Those in headers and footers.
+    headers: HeaderPictures = HeaderPictures {}
     /// The colors that shapes and charts name by number.
     colors: Vec<[u8; 3]> = []
+    /// The colors by number in the new workbook.
+    written_colors: Vec<[u8; 3]> = []
     is_exact: bool = true
-    /// The records of pivot tables were seen.
-    has_pivots: bool = false
+    /// The data of pivot tables, and the streams with the copies of it by their numbers.
+    pivots: Vec<PivotEntry> = []
+    pivot_streams: std.BTreeMap<u16, Vec<u8>> = std.BTreeMap.new()
     /// Pieces of text that may still have looks of their own.
     pieces: u64 = MAX_RICH_PIECES
 }
@@ -81,7 +86,7 @@ fn read_globals(stream: [u8], progress: office_files.Progress, mut book: sheet_o
         let r = record.reader()
         version = r.u16() ?? 0
     } else {
-        fail error(TOO_OLD)
+        fail error(NO_START)
     }
     let g = Globals {}
     if version < 0x0600 { g.letters.page = .Some(code_pages.WESTERN) }
@@ -91,8 +96,6 @@ fn read_globals(stream: [u8], progress: office_files.Progress, mut book: sheet_o
         if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
         count += 1
         if record.kind == EOF { break }
-        // Everything after this one is encrypted.
-        if record.kind == 0x2F { fail error(sheet_older.PASSWORD_PROTECTED) }
         match record.kind {
             0xFC => {
                 let written: u64 = 0
@@ -111,16 +114,19 @@ fn read_globals(stream: [u8], progress: office_files.Progress, mut book: sheet_o
     }
     if size > MAX_SETTINGS { book.note("Some settings of the workbook are left out, because it has too many.") }
     g.string_count = book.strings.count()
-    g.colors = g.looks.colors()
+    if g.letters.is_old() && g.looks.palette.is_empty() {
+        let own = old_palette()
+        g.colors = colors_of(own)
+        if g.looks.has_late_colors() { g.looks.palette = own }
+    } else {
+        g.colors = colors_of(g.looks.palette)
+    }
+    g.written_colors = colors_of(g.looks.palette)
     g
 }
 
 fn Globals.read(mut g: Globals, record: Record, mut book: sheet_older.Book) -> Option<()> {
     let kind = record.kind
-    if (kind >= 0xB0 && kind <= 0xB9) || kind == 0xD5 {
-        g.has_pivots = true
-        return .Some(())
-    }
     let r = record.reader()
     match kind {
         0x0E => { g.is_exact = r.u16()? != 0 }
@@ -140,7 +146,13 @@ fn Globals.read(mut g: Globals, record: Record, mut book: sheet_older.Book) -> O
             2 => book.properties.set("showObjects", "none")
             _ => {}
         }
+        HEADER_PICTURE => g.headers.read(record)?
         0x92 => g.looks.read_palette(record)
+        0xD5 => if g.pivots.len() < MAX_PIVOT_DATA { g.pivots.push(PivotEntry { stream: r.u16()? }) }
+        0x51 | 0x52 | 0xCD | 0xD0 | 0xD1 | 0xD2 | 0xE3 | 0x1B5 => if !g.pivots.is_empty() && !g.letters.is_old() {
+            let last = g.pivots.len() - 1
+            g.pivots[last].read(record, g.links.names)?
+        }
         0xDA => if r.u16()? & 1 != 0 { book.properties.set("saveExternalLinkValues", "0") }
         0xE0 => g.looks.read_format(mut r, g.letters)?
         0x1B7 => if r.u16()? != 0 { book.properties.set("refreshAllConnections", "1") }

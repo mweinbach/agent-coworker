@@ -1,0 +1,691 @@
+/// Pivot tables of .xlsb files, which the tests write record by record.
+namespace sheet_older
+
+const NO_PLACE: u32 = 0xFFFFFFFF
+
+fn Data.real(move d: Data, number: f64) -> Data {
+    d.bytes.push_u64_le(number.to_bits())
+    d
+}
+
+/// The three lower bytes of a number.
+fn Data.low_bytes(move d: Data, number: u32) -> Data { d.n8([(number & 255).to_u8(), (number >> 8 & 255).to_u8(), (number >> 16 & 255).to_u8()]) }
+
+/// The bytes that the example of the published format has for a record.
+fn put_hex(mut part: std.bytes.Bytes, kind: u16, text: str) fails { Error } {
+    let bytes = std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => fail error("bad digits") }
+    put(mut part, kind, Data.new().n8(bytes))
+}
+
+/// The parts of a pivot table.
+struct PivotParts { cache: std.bytes.Bytes, records: std.bytes.Bytes, table: std.bytes.Bytes, number: u32 = 65 }
+
+/// The workbook of the tests with this pivot table on its first sheet, which has the number 7 in F4 and a chart.
+fn PivotParts.package(p: PivotParts) -> office_files.Package needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    let package = sample()?
+    let sheet = std.bytes.Bytes.new()
+    put_row(mut sheet, 3)
+    put_number(mut sheet, 5, 7.0)
+    put(mut sheet, 550, Data.new().text("rId4"))
+    package.set("xl/worksheets/sheet1.bin", sheet)
+    package.set("xl/pivotTables/pivotTable1.bin", p.table)
+    package.set("xl/pivotCache/pivotCacheDefinition1.bin", p.cache)
+    package.set("xl/pivotCache/pivotCacheRecords1.bin", p.records)
+    let start = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id"
+    let links = "$start=\"rId1\" Type=\"$TYPE_BASE/pivotCacheRecords\" Target=\"pivotCacheRecords1.bin\"/><Relationship Id=\"rId2\" Type=\"$TYPE_BASE/externalLinkPath\" Target=\"file:///C:/Old/Costs.xlsb\" TargetMode=\"External\"/></Relationships>"
+    package.set("xl/pivotCache/_rels/pivotCacheDefinition1.bin.rels", std.bytes.of_str(links))
+    let own = package.text("xl/_rels/workbook.bin.rels")?
+    let more = "<Relationship Id=\"rId30\" Type=\"$TYPE_BASE/pivotCacheDefinition\" Target=\"pivotCache/pivotCacheDefinition1.bin\"/></Relationships>"
+    package.set("xl/_rels/workbook.bin.rels", std.bytes.of_str(own.replace("</Relationships>", more)))
+    let book = std.bytes.Bytes.new()
+    book.push_bytes(package.read("xl/workbook.bin")?)
+    put(mut book, 386, Data.new().n32([p.number]).text("rId30"))
+    package.set("xl/workbook.bin", book)
+    package
+}
+
+fn PivotParts.convert(p: PivotParts) -> Converted needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error, Error } {
+    convert_package(p.package()?, false, office_files.Progress.new())?
+}
+
+/// What the notes say about pivot tables and charts.
+fn PivotParts.notes(p: PivotParts) -> str needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error, Error } {
+    let out = ""
+    for note in p.convert()?.notes { if note.contains("pivot") { out.push("$note\n") } }
+    out
+}
+
+/// Opens the new workbook again, which has to be sound.
+fn PivotParts.open(p: PivotParts) -> sheet_model.Workbook needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error, Error } {
+    reopened(p.convert()?.bytes)?
+}
+
+/// The example of [MS-XLSB] 3.8, which Excel made. The records that it leaves out are like those next to them.
+fn published_example() -> PivotParts fails { Error } {
+    let cache = std.bytes.Bytes.new()
+    put_hex(mut cache, 179, "03030311ffffffffe8e5278e7555e34003070000000a0000004a006f0068006e00200053006d00690074006800040000007200490064003100")?
+    put_hex(mut cache, 185, "0000000000000000")?
+    put_hex(mut cache, 187, "0000020b00000053006f00750072006300650020004400610074006100000000002c0000000000000004000000")?
+    put_hex(mut cache, 183, "04000000000000000000000000000000000000000c00000043007500730074006f006d00650072004e0061006d006500")?
+    put_hex(mut cache, 189, "0b0005000000")?
+    put_hex(mut cache, 24, "170000004700720065006100740020004c0061006b0065007300200046006f006f00640020004d00610072006b0065007400")?
+    put_hex(mut cache, 24, "0e000000490073006c0061006e0064002000540072006100640069006e006700")?
+    for name in ["Lazy K", "Old World", "Trail's Head"] { put(mut cache, 24, Data.new().text(name)) }
+    put(mut cache, 190, Data.new())
+    put_hex(mut cache, 183, "04000e0000000000000000000000000000000000090000004f0072006400650072004400610074006500")?
+    put_hex(mut cache, 189, "04011400000000000000805ce14000000000607de140")?
+    let days = "200014000000cd07050006000000cd0705000f000000cd07060013000000cd07060018000000cd0707000f000000cd0707001f000000cd07080005000000cd0708000e000000"
+    put_hex(mut cache, 191, "${days}cd07090004000000cd0709000f000000cd07090016000000cd070a0010000000cd070a001b000000cd070b0014000000cd070b0018000000cd070b001c000000cd070c0017000000cd070c001a000000ce07010006000000ce07010017000000")?
+    put_hex(mut cache, 183, "04000000000000000000000000000000000000000b000000500072006f0064007500630074004e0061006d006500")?
+    put(mut cache, 189, Data.new().n16(0xB).n32([6]))
+    for name in ["Chai", "Chang", "Ikura", "Konbu", "Tofu", "Pavlova"] { put(mut cache, 24, Data.new().text(name)) }
+    put_hex(mut cache, 183, "04002c00000000000000000000000000000000000900000055006e006900740050007200690063006500")?
+    put(mut cache, 189, Data.new().n16(0xC2).n32([0]))
+    put_hex(mut cache, 183, "0400000000000000000000000000000000000000080000005100750061006e007400690074007900")?
+    put_hex(mut cache, 189, "c2010000000000000000000008400000000000004c40")?
+    let records = std.bytes.Bytes.new()
+    put_hex(mut records, 193, "2c000000")?
+    for row in [
+        "00000000000000000000000000000000000004400000000000002040", "02000000100000000400000000000000000043400000000000002640"
+        "02000000100000000300000000000000000047400000000000001040", "02000000100000000500000066666666666622400000000000003040"
+        "04000000110000000000000000000000000004400000000000003740", "03000000110000000300000000000000000047400000000000804b40"
+        "0400000011000000020000000000000000804b400000000000004840"
+    ] { put_hex(mut records, 33, row)? }
+    let table = std.bytes.Bytes.new()
+    put_hex(mut table, 280, "03514000f0650b20df02000002000303ffffffff010000000000000041000000100000004f00720064006500720073005000690076006f0074005400610062006c00650006000000560061006c00750065007300")?
+    put_hex(mut table, 314, "040000000b00000001000000020000000500000005000000020000000100000001000000")?
+    put_hex(mut table, 285, "01010010000000005fa104000a000000ffffffff")?
+    for own in ["00000001000000", "00000003000000", "00000004000000", "00020002000000", "00000000000000", "010000ffffffff"] { put_hex(mut table, 282, own)? }
+    put_hex(mut table, 285, "040100100e0000005fa10c000a000000ffffffff")?
+    put_hex(mut table, 282, "00010000000000")?
+    for i in 1..16u32 { put(mut table, 282, Data.new().n8([0, 1, 0]).n32([i])) }
+    for own in ["00000010000000", "00000011000000", "00010012000000", "00010013000000", "010000ffffffff"] { put_hex(mut table, 282, own)? }
+    put_hex(mut table, 285, "01010010000000005fa104000a000000ffffffff")?
+    for i in 0..6u32 { put(mut table, 282, Data.new().n8([0, 0, 0]).n32([i])) }
+    put_hex(mut table, 282, "010000ffffffff")?
+    put_hex(mut table, 285, "000100102c0000005fa104000a000000ffffffff")?
+    put_hex(mut table, 285, "08010010000000005fa104000a000000ffffffff")?
+    put_hex(mut table, 309, "020000000000000002000000")?
+    put_hex(mut table, 299, "07000000")?
+    put_hex(mut table, 297, "000000000100000000000000")?
+    put_hex(mut table, 388, "02000000")?
+    put_hex(mut table, 297, "010000000100000000000000")?
+    put_hex(mut table, 388, "02000000")?
+    put(mut table, 297, Data.new().n8([1, 0, 0, 0]).n32([1, 0]))
+    put(mut table, 388, Data.new().n32([3]))
+    for item in [1u32, 3] {
+        put(mut table, 297, Data.new().n8([0, 0, 0, 0]).n32([1, 0]))
+        put(mut table, 388, Data.new().n32([item]))
+    }
+    put(mut table, 297, Data.new().n8([1, 0, 0, 0]).n32([1, 0]))
+    put(mut table, 388, Data.new().n32([3]))
+    put_hex(mut table, 297, "00000d000100000000000000")?
+    put_hex(mut table, 388, "00000000")?
+    put_hex(mut table, 301, "01000000")?
+    put_hex(mut table, 297, "000000000000000000000000")?
+    put_hex(mut table, 289, "01000000fe001000ffffffff00")?
+    put_hex(mut table, 293, "040000000000000000000000000000000000000000000000010f000000530075006d0020006f00660020005100750061006e007400690074007900")?
+    PivotParts { cache, records, table }
+}
+
+test "the example of the published format is a pivot table" {
+    provide { std.sys.Host } {
+        let parts = published_example()?
+        let notes = parts.notes()?
+        assert notes == "A chart of a pivot table is now an ordinary chart with the values it had.\n"
+        let book = parts.open()?
+        assert book.notes == []
+        let back = book.sheets[0].pivots[0]
+        assert back.name == "OrdersPivotTable" && "${back.area}" == "B5:C12"
+        assert back.rows == [.Field(0), .Field(2)] && back.columns == []
+        assert back.pages == [sheet_model.PivotPage { field: 1, item: .None }]
+        assert back.data == [sheet_model.DataField { field: 4, name: "Sum of Quantity" }]
+        assert back.fields[0].items[3].collapsed && back.fields[0].items[3].item == 2 && !back.fields[0].items[2].collapsed
+        assert back.fields[1].items[0].hidden && !back.fields[1].items[16].hidden && back.fields[1].several
+        assert back.fields[0].compact && back.fields[0].outline && back.fields[0].subtotal_on_top && back.fields[0].default_subtotal
+        assert back.row_lines[1].path == [2, 2] && back.row_lines[6].kind == .Grand
+        let cache = book.pivot_caches[0]
+        assert cache.source == .Range { sheet: "Source Data", area: sheet_model.Area.new(0, 0, 44, 4) }
+        assert cache.fields[0].items[0] == .Text("Great Lakes Food Market")
+        assert cache.fields[1].items.len() == 20 && cache.fields[1].items[19] == .Date(sheet_model.serial_from_date(1998, 1, 23, false))
+        assert cache.fields[1].format == (sheet_model.builtin_format(14) ?? "")
+        assert cache.fields[3].format == (sheet_model.builtin_format(44) ?? "")
+        let made = parts.convert()?
+        let records = part_of(made, "xl/pivotCache/pivotCacheRecords1.xml")?
+        assert between(records, "<r>", "</r>") == "<x v=\"0\"/><x v=\"0\"/><x v=\"0\"/><n v=\"2.5\"/><n v=\"8\"/>"
+        assert part_of(made, "xl/pivotCache/pivotCacheDefinition1.xml")?.contains("refreshedBy=\"John Smith\"")
+        assert back.why_fixed(cache).is_none()
+    }
+}
+
+/// One value of a field, and with `more` as those that say more about it.
+fn put_item(mut part: std.bytes.Bytes, item: sheet_model.CacheItem, more: u16) {
+    match item {
+        .Blank => put(mut part, 20 + more, Data.new())
+        .Number(v) => put(mut part, 21 + more, Data.new().real(v))
+        .Bool(v) => put(mut part, 22 + more, Data.new().n8([if v { 1 } else { 0 }]))
+        .Error(_) => put(mut part, 23 + more, Data.new().n8([0x2A]))
+        .Text(text) => put(mut part, 24 + more, Data.new().text(text))
+        // The first of March 2001 at six.
+        .Date(_) => put(mut part, 25 + more, Data.new().n16(2001).n16(3).n8([1, 6, 0, 0]))
+    }
+}
+
+/// The start of a field with its flags and the number of its format.
+fn put_field(mut part: std.bytes.Bytes, name: str, flags: u16, format: u32) {
+    put(mut part, 183, Data.new().n16(flags).n32([format, 0, 0, 0]).n16(0).text(name))
+}
+
+/// A field with a formula, which is twice another one.
+fn put_twice(mut part: std.bytes.Bytes, name: str, field: u32) {
+    let tokens: Vec<u8> = [0x18, 0x1D, 0, 0, 0, 0, 0x1E, 2, 0, 0x05]
+    put(mut part, 183, Data.new().n16(0x100).n32([0, 0, 0, 0]).n16(0).text(name).formula(tokens))
+    put(mut part, 255, Data.new().n32([field]).n8([0xFF, 0]))
+}
+
+fn put_cache_start(mut part: std.bytes.Bytes, count: u32, source: u32) {
+    put(mut part, 179, Data.new().n8([3, 3, 3, 0x11]).n32([NO_PLACE]).real(38_000.5).n8([3]).n32([count]).text("A & B").text("rId1"))
+    put(mut part, 185, Data.new().n32([source, 0]))
+}
+
+/// The data of [[sales_data]].
+fn sales_parts(pivot: sheet_model.Pivot) -> PivotParts {
+    let cache = std.bytes.Bytes.new()
+    put_cache_start(mut cache, 12, 0)
+    put(mut cache, 187, Data.new().n8([0, 0, 2]).text("Data").n32([0, 12, 0, 2]))
+    put_field(mut cache, "Region", 4, 0)
+    put(mut cache, 189, Data.new().n16(0xB).n32([3]))
+    for name in ["East", "West", "North"] { put_item(mut cache, .Text(name.clone()), 0) }
+    put(mut cache, 219, Data.new().n32([3, NO_PLACE]))
+    put(mut cache, 220, Data.new())
+    put_field(mut cache, "Year", 4, 0)
+    put(mut cache, 189, Data.new().n16(0x1C2).n32([2]).real(2001.0).real(2002.0))
+    put(mut cache, 191, Data.new().n16(1).n32([2]).real(2001.0).real(2002.0))
+    put_field(mut cache, "Sales", 4, 4)
+    put(mut cache, 189, Data.new().n16(0xC2).n32([0]))
+    put_field(mut cache, "Region2", 0, 0)
+    put(mut cache, 219, Data.new().n32([NO_PLACE, 0]))
+    put(mut cache, 225, Data.new().n32([3]))
+    for place in [0u32, 0, 1] { put(mut cache, 26, Data.new().n32([place])) }
+    put(mut cache, 226, Data.new())
+    put(mut cache, 221, Data.new().n32([2]))
+    for name in ["Sides", "Top"] { put_item(mut cache, .Text(name.clone()), 0) }
+    put(mut cache, 222, Data.new())
+    put(mut cache, 220, Data.new())
+    put_twice(mut cache, "Twice", 2)
+    let records = std.bytes.Bytes.new()
+    for i in 0..12u32 { put(mut records, 33, Data.new().n32([i % 3, i % 2]).real(i.to_f64() * 1.5)) }
+    PivotParts { cache, records, table: pivot_part(pivot) }
+}
+
+fn flag(is_set: bool, bit: u32) -> u32 { if is_set { 1u32 << bit } else { 0 } }
+
+/// A text that is there when there is one.
+fn Data.some_text(move d: Data, text: Option<str>) -> Data { if text is .Some(own) { d.text(own) } else { d } }
+
+fn place_of<T: Eq>(list: [T], own: T) -> u32 {
+    for i in 0..list.len { if list[i] == own { return i.to_u32() } }
+    NO_PLACE
+}
+
+fn put_axis(mut part: std.bytes.Bytes, kind: u16, axis: [sheet_model.PivotAxis]) {
+    if axis.len == 0 { return }
+    let d = Data.new().n32([axis.len.to_u32()])
+    for i in 0..axis.len {
+        let own: u32 = match axis[i] { .Field(field) => field, .Values => 0xFFFFFFFE }
+        d = d.n32([own])
+    }
+    put(mut part, kind, d)
+}
+
+/// The lines as Excel writes them: what repeats the line before is not said again.
+fn put_lines(mut part: std.bytes.Bytes, start: u16, lines: [sheet_model.PivotLine]) {
+    put(mut part, start, Data.new().n32([lines.len.to_u32()]))
+    for i in 0..lines.len {
+        let line = lines[i]
+        let kind: u8 = match line.kind {
+            .Item => 0
+            .Subtotal(own) => match own { .Some(function) => (place_of(PIVOT_FUNCTIONS, function) + 2).to_u8(), .None => 1 }
+            .Grand => 13
+            .Blank => 14
+        }
+        let same: u64 = 0
+        if i > 0 && kind < 13 { while same + 1 < line.path.len() && same < lines[i - 1].path.len() && line.path[same] == lines[i - 1].path[same] { same += 1 } }
+        let rest: Vec<u32> = if kind == 13 { [0] } else { line.path[same..].to_vec() }
+        put(mut part, 297, Data.new().n16(same.to_u16()).n8([kind, 0]).n32([rest.len().to_u32(), line.data]))
+        if !rest.is_empty() { put(mut part, 388, Data.new().n32(rest)) }
+    }
+    put(mut part, start + 1, Data.new())
+}
+
+/// All records of a pivot table.
+fn pivot_part(pivot: sheet_model.Pivot) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let (area, captions) = (pivot.area, pivot.captions.clone())
+    let more = pivot.indent << 16 | flag(!pivot.show_headers, 23)
+    let flags = flag(pivot.fits_columns, 8) | flag(captions.error.is_some(), 9) | flag(captions.missing != .Some("0"), 10) | flag(pivot.page_across, 11)
+    flags |= flag(pivot.total_column, 13) | flag(pivot.total_row, 14) | flag(pivot.merge_labels, 18) | 1u32 << 19 | flag(captions.grand.is_some(), 20) | 1u32 << 30
+    let texts = flag(pivot.compact, 0) | flag(pivot.outline, 1) | 16 | flag(captions.error.is_none(), 6) | flag(captions.missing.is_none() || captions.missing == .Some("0"), 7)
+    texts |= flag(captions.rows.is_some(), 10) | flag(captions.columns.is_some(), 11)
+    let d = Data.new().n8([3]).low_bytes(more).n32([flags, texts])
+    d = d.n8([1, pivot.page_wrap.to_u8(), 3, 3]).n32([NO_PLACE]).n16(1).n32([0]).n16(0).n32([65]).text(pivot.name).text(captions.values).some_text(captions.grand)
+    if captions.error is .Some(text) { d = d.text(text) }
+    if captions.missing != .Some("0") { d = d.some_text(captions.missing) }
+    put(mut out, 280, d.text("a tag").some_text(captions.columns).some_text(captions.rows))
+    let first = [area.top + pivot.first_header_row, area.top + pivot.first_data_row, area.left + pivot.first_data_col]
+    put(mut out, 314, Data.new().n32([area.top, area.bottom, area.left, area.right]).n32(first).n32([0, 0]))
+    for i in 0..pivot.fields.len() {
+        let field = pivot.fields[i]
+        let axis: u8 = if pivot.rows.contains(.Field(i.to_u32())) { 1 } else if pivot.columns.contains(.Field(i.to_u32())) { 2 } else { 0 }
+        let looks = flag(field.default_subtotal, 0) | flag(field.compact, 20) | flag(field.caption.is_some(), 21)
+        for own in field.subtotals { looks |= 1u32 << (place_of(PIVOT_FUNCTIONS, own) + 1) }
+        let own = 0x1Fu32 | flag(field.show_empty, 5) | flag(field.outline, 6) | flag(field.blank_line, 7) | flag(field.subtotal_on_top, 8) | flag(field.order != .Manual, 12)
+        own |= flag(field.order == .Ascending, 13) | flag(!field.include_new, 18) | flag(field.several, 19)
+        let (count, by) = (10u32, NO_PLACE)
+        for filter in pivot.filters {
+            if filter.field.to_u64() != i { continue }
+            if filter.kind is .Top { count: number, top } {
+                own |= 1u32 << 14 | flag(top, 15)
+                count = number.to_u32()
+                by = filter.measure
+            }
+        }
+        d = Data.new().n8([axis]).low_bytes(looks).n32([0, own, count, by])
+        put(mut out, 285, d.some_text(field.caption))
+        for item in field.items {
+            let bits = flag(item.hidden, 0) | flag(item.collapsed, 1) | flag(item.gone, 3) | flag(item.caption.is_some(), 4)
+            put(mut out, 282, Data.new().n8([0]).n16(bits.to_u16()).n32([item.item]).some_text(item.caption))
+        }
+        if field.default_subtotal { put(mut out, 282, Data.new().n8([1, 0, 0]).n32([NO_PLACE])) }
+        if field.order_by is .Some(measure) {
+            put(mut out, 459, Data.new())
+            put(mut out, 251, Data.new().n32([0xFFFFFFFE, 1]).n8([1, 0, 0]))
+            put(mut out, 382, Data.new().n32([measure]))
+            for own in field.order_in {
+                put(mut out, 251, Data.new().n32([own.field, 1]).n8([1, 0, 0]))
+                let place: u32 = 0
+                for at in 0..pivot.fields[own.field.to_u64()].items.len() { if pivot.fields[own.field.to_u64()].items[at].item == own.item { place = at.to_u32() } }
+                put(mut out, 382, Data.new().n32([place]))
+            }
+            put(mut out, 460, Data.new())
+        }
+        if field.repeat_labels { put(mut out, 1061, Data.new().n32([0, 1, 0]).n8([0])) }
+    }
+    put_axis(mut out, 309, pivot.rows)
+    if !pivot.rows.is_empty() { put_lines(mut out, 299, pivot.row_lines) }
+    put_axis(mut out, 311, pivot.columns)
+    put_lines(mut out, 301, pivot.column_lines)
+    for page in pivot.pages { put(mut out, 289, Data.new().n32([page.field, page.item ?? ALL_ITEMS, NO_PLACE]).n8([0])) }
+    for data in pivot.data {
+        let base: u32 = match data.base_item { .Previous => ITEM_BEFORE, .Next => ITEM_AFTER, .Item(item) => item }
+        let shown = place_of(SHOWN_AS, data.show_as)
+        let format: u32 = if data.format.is_some() { 10 } else { 0 }
+        d = Data.new().n32([data.field, place_of(PIVOT_FUNCTIONS, data.function), if shown > 8 { 0 } else { shown }, data.base_field, base, format])
+        put(mut out, 293, if data.name.is_empty() { d.n8([0]) } else { d.n8([1]).text(data.name) })
+        if shown > 8 { put(mut out, 1044, Data.new().n32([0, shown])) }
+    }
+    if pivot.style.name is .Some(name) {
+        let bits = flag(pivot.style.row_stripes, 2) | flag(pivot.style.column_stripes, 3) | flag(pivot.style.row_headers, 4) | flag(pivot.style.column_headers, 5)
+        put(mut out, 513, Data.new().n16(bits.to_u16()).text(name))
+    }
+    for filter in pivot.filters { put_filter(mut out, filter) }
+    if pivot.hides_values_row { put(mut out, 1062, Data.new().n32([0]).n32([0, 0, 0])) }
+    out
+}
+
+fn put_filter(mut out: std.bytes.Bytes, filter: sheet_model.PivotFilter) {
+    let texts: Vec<str> = []
+    let numbers: Vec<f64> = []
+    let kind: u32 = match filter.kind {
+        // This one stands with its field.
+        .Top { .. } => return
+        .TopPercent { percent, .. } => {
+            numbers = [percent]
+            2
+        }
+        .TopSum { sum, .. } => {
+            numbers = [sum]
+            3
+        }
+        .Name { compare, first, second } => {
+            texts = [first.clone(), second.clone()]
+            4 + place_of(NAME_FILTERS, compare)
+        }
+        .Value { compare, first, second } => {
+            numbers = [first, second]
+            18 + place_of(VALUE_FILTERS, compare)
+        }
+        .Date { first, second, .. } => {
+            numbers = [first, second]
+            29
+        }
+        .Period(own) => match own { .Quarter(n) => 45 + n.to_u32(), .Month(n) => 49 + n.to_u32(), _ => 30 + place_of(DAY_FILTERS, own) }
+    }
+    let d = Data.new().n32([filter.field, 0, kind, 0, 1, if filter.kind.needs_value() { filter.measure } else { NO_PLACE }, NO_PLACE])
+    d = d.n16(if texts.is_empty() { 0 } else { 12 })
+    for text in texts { d = d.text(text) }
+    put(mut out, 601, d)
+    if filter.kind is .TopPercent { top, .. } { put(mut out, 170, Data.new().n8([if top { 3 } else { 2 }]).real(numbers[0]).real(0.0)) } else if filter.kind is .TopSum { top, .. } {
+        put(mut out, 170, Data.new().n8([if top { 1 } else { 0 }]).real(numbers[0]).real(0.0))
+    } else { for number in numbers { put(mut out, 174, Data.new().n8([4, 2]).real(number)) } }
+    if filter.kind is .Date { .. } { put(mut out, 2079, Data.new().n32([0, 1])) }
+}
+
+/// Lays out the pivot table of [[sales_table]] again after a change.
+fn laid_again(mut pivot: sheet_model.Pivot) fails { Error } {
+    let own = sales_data()
+    let layout = sheet_pivots.lay_out(mut pivot, own.cache, own.data ?? sheet_pivots.Data {}, sheet_formulas.Moment {}) catch { sheet_pivots.Error { message } => fail error(message) }
+    pivot.area = sheet_model.Area.new(6, 0, 5 + layout.rows, layout.cols - 1)
+}
+
+test "pivot tables of binary workbooks keep their settings" {
+    provide { std.sys.Host } {
+        for kind in 0..14u32 {
+            let table = sales_table(sales_data())?
+            table.data[0].format = sheet_model.builtin_format(10)
+            table.style.name = .None
+            match kind {
+                0 => {
+                    table.fields[0].items = [sheet_model.PivotItem { item: 2, caption: .Some("The top"), collapsed: true }, sheet_model.PivotItem { item: 0 }, sheet_model.PivotItem { item: 1, hidden: true }]
+                    table.pages[0].item = .None
+                    table.fields[1].several = true
+                    table.fields[1].items[1].hidden = true
+                }
+                1 => {
+                    table.rows = [.Field(3), .Values, .Field(0)]
+                    table.columns = [.Field(1)]
+                    table.pages = []
+                    table.total_column = true
+                }
+                2 => {
+                    table.fields[3].default_subtotal = false
+                    table.fields[3].subtotals = [.Sum, .VarP]
+                    table.fields[3].blank_line = true
+                    table.fields[0].caption = .Some("Place")
+                }
+                3 => {
+                    table.compact = true
+                    table.indent = 2
+                    for field in mut table.fields {
+                        field.compact = true
+                        field.outline = true
+                    }
+                    table.fields[3].subtotal_on_top = true
+                    table.fields[3].repeat_labels = true
+                }
+                4 => {
+                    table.rows = [.Field(0)]
+                    table.columns = [.Field(1), .Values]
+                    table.pages = []
+                    table.fields[0].order = .Descending
+                    table.fields[0].order_by = .Some(1)
+                    table.fields[0].order_in = [sheet_model.FieldItem { field: 1, item: 1 }]
+                    table.hides_values_row = true
+                }
+                5 => table.filters = [sheet_model.PivotFilter { field: 0, kind: .Top { count: 2.0, top: true }, measure: 1 }]
+                6 => table.filters = [sheet_model.PivotFilter { field: 0, kind: .TopPercent { percent: 50.0, top: false } }]
+                7 => table.filters = [sheet_model.PivotFilter { field: 0, kind: .Name { compare: .Contains, first: "st", second: "" } }]
+                8 => table.filters = [sheet_model.PivotFilter { field: 0, kind: .Value { compare: .Between, first: 10.0, second: 40.0 }, measure: 1 }, sheet_model.PivotFilter { field: 3, kind: .TopSum { sum: 5.0, top: true } }]
+                9 => {
+                    table.data[0].show_as = .PercentDifference
+                    table.data[0].base_field = 1
+                    table.data[0].base_item = .Item(1)
+                    table.data[1].show_as = .RankDescending
+                    table.data[1].base_field = 0
+                    table.data[1].function = .Max
+                }
+                10 => {
+                    table.captions = sheet_model.PivotCaptions { rows: .Some("Places"), columns: .Some("Kinds"), grand: .Some("All"), values: "Numbers", missing: .Some("none"), error: .Some("bad") }
+                    table.style = sheet_model.PivotStyle { name: .Some("PivotStyleMedium4"), row_stripes: true, column_headers: true, row_headers: false, column_stripes: false }
+                    table.page_across = true
+                    table.page_wrap = 3
+                    table.merge_labels = true
+                }
+                11 => {
+                    table.captions.missing = .None
+                    table.total_row = false
+                    table.show_headers = false
+                    table.fits_columns = false
+                }
+                12 => {
+                    table.fields[3].show_empty = true
+                    table.fields[3].include_new = false
+                    table.fields[3].order = .Ascending
+                }
+                _ => table.data[1].name = ""
+            }
+            laid_again(mut table)?
+            let parts = sales_parts(table)
+            if kind == 13 { table.data[1].name = "Sum of Twice" }
+            assert "$kind: ${parts.notes()?}" == "$kind: A chart of a pivot table is now an ordinary chart with the values it had.\n"
+            let book = parts.open()?
+            assert book.notes == []
+            let back = book.sheets[0].pivots[0]
+            assert back.fields == table.fields
+            assert back.rows == table.rows && back.columns == table.columns
+            assert back.data == table.data
+            assert back.pages == table.pages
+            assert back.filters == table.filters
+            assert back.row_lines == table.row_lines
+            assert back.column_lines == table.column_lines
+            assert back.style == table.style
+            assert back.captions == table.captions
+            assert back.total_row == table.total_row && back.total_column == table.total_column
+            assert back.page_wrap == table.page_wrap && back.page_across == table.page_across && back.merge_labels == table.merge_labels
+            assert back.show_headers == table.show_headers && back.fits_columns == table.fits_columns && back.indent == table.indent
+            assert back.area == table.area && back.hides_values_row == table.hides_values_row
+            let cache = book.pivot_caches[0]
+            let own = sales_data()
+            assert cache.source == own.cache.source
+            assert cache.fields[0] == own.cache.fields[0]
+            assert cache.fields[1].items == own.cache.fields[1].items
+            assert cache.fields[2].format == (sheet_model.builtin_format(4) ?? "")
+            assert cache.fields[3].group == own.cache.fields[3].group
+            assert cache.fields[4].formula == .Some("Sales*2")
+            assert !cache.lacks_data()
+        }
+    }
+}
+
+/// The data of a consolidation: months in days, an item that is calculated, and values without a list.
+fn mixed_parts() -> PivotParts {
+    let cache = std.bytes.Bytes.new()
+    put_cache_start(mut cache, 2, 2)
+    for name in ["One", "Two"] {
+        if name == "One" { put(mut cache, 211, Data.new().n32([2])) }
+        put(mut cache, 213, Data.new().text(name))
+    }
+    put(mut cache, 217, Data.new().n32([0, NO_PLACE, NO_PLACE, NO_PLACE]).n8([0, 0, 2]).text("Data").n32([0, 9, 0, 2]))
+    put(mut cache, 217, Data.new().n32([1, NO_PLACE, NO_PLACE, NO_PLACE]).n8([1, 0, 2]).text("Data").text("Other"))
+    put_field(mut cache, "Kind", 4, 0)
+    put(mut cache, 189, Data.new().n16(0x1B).n32([3]))
+    // The first two say more about them than others do.
+    put_item(mut cache, .Text("Old one"), 7)
+    put_item(mut cache, .Blank, 7)
+    put_item(mut cache, .Text("Double"), 0)
+    put_field(mut cache, "Day", 4, 14)
+    put(mut cache, 189, Data.new().n16(0x104).n32([1]))
+    put_item(mut cache, .Date(0.0), 0)
+    put(mut cache, 219, Data.new().n32([NO_PLACE, 1]))
+    put(mut cache, 223, Data.new().n8([5, 7]).real(36_951.25).real(36_952.0).real(1.0))
+    put(mut cache, 221, Data.new().n32([3]))
+    for name in ["<3/1/2001", "Mar", ">3/2/2001"] { put_item(mut cache, .Text(name.clone()), 0) }
+    put(mut cache, 222, Data.new())
+    put(mut cache, 220, Data.new())
+    put_field(mut cache, "Good", 4, 0)
+    put(mut cache, 189, Data.new().n16(0x1F).n32([0]))
+    put_field(mut cache, "Page1", 4, 0)
+    put(mut cache, 189, Data.new().n16(0xB).n32([2]))
+    put(mut cache, 191, Data.new().n16(2).n32([2]).text("One").text("Two"))
+    put_twice(mut cache, "More", 2)
+    // The item is twice the first one: its formula, the names in it, and what it is for.
+    put(mut cache, 245, Data.new().n32([NO_PLACE]).formula([0x18, 0x1D, 0, 0, 0, 0, 0x1E, 2, 0, 0x05]))
+    put(mut cache, 255, Data.new().n32([NO_PLACE]).n8([0xFF, 0]))
+    put(mut cache, 259, Data.new().n8([0]).n32([0, 0]))
+    put(mut cache, 251, Data.new().n32([0, 1]).n8([1, 0, 0]))
+    put(mut cache, 382, Data.new().n32([2]))
+    let records = std.bytes.Bytes.new()
+    for i in 0..2u32 {
+        put(mut records, 34, Data.new())
+        put(mut records, 26, Data.new().n32([i]))
+        put(mut records, 26, Data.new().n32([0]))
+        put_item(mut records, if i == 0 { .Bool(true) } else { .Error(.Na) }, 0)
+        put(mut records, 26, Data.new().n32([i]))
+    }
+    PivotParts { cache, records, table: pivot_part(mixed_table()) }
+}
+
+/// Kinds in the rows and months in the columns.
+fn mixed_table() -> sheet_model.Pivot {
+    let plain = sheet_model.PivotField { compact: false, outline: false }
+    let table = sheet_model.Pivot {
+        name: "Mixed", area: sheet_model.Area.new(2, 0, 7, 2), fields: [plain.clone(), plain.clone(), plain.clone(), plain.clone(), plain], rows: [.Field(0)], columns: [.Field(1)]
+        data: [sheet_model.DataField { field: 4, name: "Sum of More" }], total_row: true, total_column: true, show_headers: true
+        first_header_row: 1, first_data_row: 2, first_data_col: 1, style: sheet_model.PivotStyle { name: .None }
+        filters: [sheet_model.PivotFilter { field: 1, kind: .Period(.Quarter(1)) }, sheet_model.PivotFilter { field: 0, kind: .Name { compare: .NotBeginsWith, first: "x", second: "" } }]
+    }
+    table.fields[0].items = shown_items(3)
+    table.fields[1].items = [sheet_model.PivotItem { item: 1 }]
+    table.fields[3].items = shown_items(2)
+    for i in 0..3u32 { table.row_lines.push(sheet_model.PivotLine { path: [i] }) }
+    table.row_lines.push(sheet_model.PivotLine { kind: .Grand })
+    table.column_lines = [sheet_model.PivotLine { path: [0] }, sheet_model.PivotLine { kind: .Grand }]
+    table
+}
+
+test "groups of dates, calculated items and several ranges of binary pivot tables are kept" {
+    provide { std.sys.Host } {
+        let parts = mixed_parts()
+        assert parts.notes()? == "A chart of a pivot table is now an ordinary chart with the values it had.\n"
+        let book = parts.open()?
+        let cache = book.pivot_caches[0]
+        let sheet = sheet_model.PivotSource.Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 9, 2) }
+        assert cache.source == .Ranges([sheet_model.SourcePart { place: sheet, pages: [.Some("One")] }, sheet_model.SourcePart { place: .Name("Data!Other"), pages: [.Some("Two")] }])
+        assert cache.calculated == [sheet_model.CalculatedItem { field: 0, item: 2, formula: "Kind['Old one']*2" }]
+        let day = sheet_model.serial_from_date(2001, 3, 1, false) + 0.25
+        assert cache.fields[0].items == [.Text("Old one"), .Blank, .Text("Double")]
+        assert cache.fields[1].items == [.Date(day)]
+        assert cache.fields[1].group is .Some(sheet_model.PivotGroup { base: 1, kind: .Steps(_), .. })
+        let records = part_of(parts.convert()?, "xl/pivotCache/pivotCacheRecords1.xml")?
+        assert between(records, "<r>", "</r>") == "<x v=\"0\"/><x v=\"0\"/><b v=\"1\"/><x v=\"0\"/>"
+        assert records.contains("<e v=\"#N/A\"/>")
+        assert book.sheets[0].pivots[0].filters == mixed_table().filters
+        assert book.sheets[0].pivots[0].row_lines.len() == 4
+    }
+}
+
+test "binary pivot tables of other workbooks name them, and names are not mixed up" {
+    provide { std.sys.Host } {
+        let parts = sales_parts(sales_table(sales_data())?)
+        let whole = parts.cache.clone()
+        for is_name in [false, true] {
+            parts.cache = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while next_record(whole, mut at) is .Some(record) {
+                if record.kind == 187 {
+                    let start = Data.new().n8([if is_name { 1 } else { 0 }, 0, 3]).text("Sales").text("rId2")
+                    put(mut parts.cache, 187, if is_name { start.text("Rates") } else { start.n32([0, 12, 0, 2]) })
+                } else { put(mut parts.cache, record.kind, Data.new().n8(record.data)) }
+            }
+            let place: sheet_model.PivotSource = if is_name { .Name("Rates") } else { .Range { sheet: "Sales", area: sheet_model.Area.new(0, 0, 12, 2) } }
+            assert parts.open()?.pivot_caches[0].source == .File { file: "Costs.xlsb", place: .Some(std.Box.new(place)) }
+            assert part_of(parts.convert()?, "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels")?.contains("Target=\"file:///C:/Old/Costs.xlsb\"")
+        }
+    }
+}
+
+test "a chart follows the pivot table that it shows" {
+    provide { std.sys.Host } {
+        let parts = sales_parts(sales_table(sales_data())?)
+        for name in ["[Old book.xlsb]Data!Sales &amp; more", "Data!sales &amp; MORE", "[Old book.xlsb]Data!Sales", "[]!", "!", "[", "[x.xlsb]"] {
+            let package = parts.package()?
+            package.set("xl/charts/chart1.xml", std.bytes.of_str(package.text("xl/charts/chart1.xml")?.replace("<c:name>P</c:name>", "<c:name>$name</c:name>")))
+            let made = convert_package(package, false, office_files.Progress.new())?
+            let _ = reopened(made.bytes)?
+            let chart = part_of(made, "xl/charts/chart1.xml")?
+            let is_kept = std.text.lower(name).contains("more")
+            assert chart.contains("<c:pivotSource>") == is_kept
+            assert std.text.join(made.notes, "\n").contains("is now an ordinary chart") == !is_kept
+            if is_kept { assert std.text.lower(between(chart, "<c:name>", "</c:name>")) == "[workbook.xlsx]data!sales &amp; more" }
+        }
+    }
+}
+
+test "binary pivot tables that can't be read stay cells, and a note says so" {
+    provide { std.sys.Host } {
+        let table = sales_table(sales_data())?
+        let whole = sales_parts(table)
+        for kind in 0..7u32 {
+            let parts = PivotParts { cache: whole.cache.clone(), records: whole.records.clone(), table: whole.table.clone() }
+            match kind {
+                // A cube in either part, a database, and a number that no data has.
+                0 => put(mut parts.table, 316, Data.new())
+                1 => put(mut parts.cache, 195, Data.new())
+                2 => put(mut parts.cache, 185, Data.new().n32([1, 1]))
+                3 => parts.number = 66
+                // Records that end early leave a table that Excel can fill again.
+                4 => parts.records = std.bytes.Bytes.new()
+                5 => parts.cache = std.bytes.Bytes.new()
+                _ => parts.table = std.bytes.Bytes.new()
+            }
+            let notes = parts.notes()?
+            let book = parts.open()?
+            if kind == 4 {
+                assert !notes.contains("ordinary cells")
+                assert book.sheets[0].pivots.len() == 1 && book.pivot_caches[0].records_part.is_none()
+            } else {
+                assert notes.contains("A pivot table on the sheet \"Data\" is now ordinary cells")
+                assert book.sheets[0].pivots == []
+            }
+            assert first_sheet(parts.convert()?)?.contains("<c r=\"F4\"><v>7</v></c>")
+        }
+    }
+}
+
+/// Changes a few bytes of the contents of records, or their order.
+fn disturbed_part(part: std.bytes.Bytes, mut noise: Noise) -> std.bytes.Bytes {
+    let count: u64 = 0
+    let at: u64 = 0
+    while next_record(part, mut at).is_some() { count += 1 }
+    let out = std.bytes.Bytes.new()
+    let (chosen, way) = (noise.pick(count), noise.pick(6))
+    at = 0
+    let i: u64 = 0
+    while next_record(part, mut at) is .Some(record) {
+        let is_chosen = i == chosen
+        i += 1
+        if is_chosen && way == 0 { continue }
+        let own = record.data.to_vec()
+        if is_chosen && way > 1 && !own.is_empty() {
+            let place = noise.pick(own.len())
+            own[place] = [0u8, 1, 2, 0x7F, 0x80, 0xFF, own[place] ^ 1, own[place] ^ 0x10][noise.pick(8)]
+        }
+        put(mut out, record.kind, Data.new().n8(own))
+        if is_chosen && way == 1 { put(mut out, record.kind, Data.new().n8(own)) }
+    }
+    out
+}
+
+/// Opens a few hundred damaged pivot tables. Each of them has to give a sound workbook.
+fn open_disturbed(seed: u64) needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error, Error } {
+    let table = sales_table(sales_data())?
+    let noise = Noise { state: seed }
+    let kept: u64 = 0
+    for round in 0..200u64 {
+        let parts = match round % 3 { 0 => mixed_parts(), 1 => published_example()?, _ => sales_parts(table) }
+        match noise.pick(3) {
+            0 => parts.table = disturbed_part(parts.table, mut noise)
+            1 => parts.cache = disturbed_part(parts.cache, mut noise)
+            _ => parts.records = disturbed_part(parts.records, mut noise)
+        }
+        kept += parts.open()?.sheets[0].pivots.len()
+    }
+    if kept < 40 || kept == 200 { fail error("$kept are left") }
+}
+
+test "damaged binary pivot tables give a sound workbook" {
+    provide { std.sys.Host } {
+        open_disturbed(77)?
+        assert true
+    }
+}

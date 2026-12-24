@@ -31,6 +31,7 @@ struct Copier {
     types: std.BTreeMap<str, str> = std.BTreeMap.new()
     /// Whether parts that somebody needs as XML are XML.
     is_xml: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    pivots: PivotStore = PivotStore {}
 }
 
 fn Copier.new(move package: office_files.Package) -> Copier fails { office_files.Error } {
@@ -126,13 +127,18 @@ fn Copier.bring(mut c: Copier, part: str, mut book: Book) -> bool fails { office
 }
 
 /// The content of a part without what the new workbook can't have.
-fn Copier.content(c: Copier, part: str, mut book: Book) -> Vec<u8> fails { office_files.Error } {
+fn Copier.content(mut c: Copier, part: str, mut book: Book) -> Vec<u8> fails { office_files.Error } {
     let kind = c.type_of(part) ?? ""
     let is_drawing = kind.ends_with(".drawing+xml")
     if !is_drawing && !kind.ends_with(".chart+xml") { return c.package.read(part)? }
     let tree = c.package.read_xml(part)?
-    if !(if is_drawing { leave_slicers(mut tree) } else { leave_pivot(mut tree) }) { return c.package.read(part)? }
-    if is_drawing { book.note("Slicers and timelines are left out.") }
+    if !is_drawing {
+        // Whether its pivot table is there is known when all sheets are.
+        if tree.child(tree.root(), "pivotSource").is_some() { c.pivots.charts.push(part.clone()) }
+        return c.package.read(part)?
+    }
+    if !leave_slicers(mut tree) { return c.package.read(part)? }
+    book.note("Slicers and timelines are left out.")
     std.bytes.of_str(tree.write()?)
 }
 

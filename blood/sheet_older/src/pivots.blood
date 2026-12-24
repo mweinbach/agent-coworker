@@ -1,0 +1,418 @@
+/// Pivot tables of older files, which become those of an .xlsx.
+///
+/// A reader fills the same model that `sheet_pivots` has, [[Book.add_pivot_data]] writes the data that one or more of them show,
+/// and [[Book.add_pivot]] writes a pivot table. Both look at every number first: a file that is damaged leads to `false`, and
+/// then the cells stay what they are, which are the values that the pivot table had.
+namespace sheet_older
+
+/// The data of pivot tables, as an older file has it.
+pub struct PivotData {
+    pub cache: sheet_model.PivotCache
+    /// None when the file has no copy of the records.
+    pub data: Option<sheet_pivots.Data> = .None
+    /// When the records were read, as a serial, and by whom.
+    pub refreshed: Option<f64> = .None
+    pub refreshed_by: Option<str> = .None
+    pub refresh_on_load: bool = false
+    pub date1904: bool = false
+}
+
+/// The data of pivot tables that is in the new workbook.
+struct StoredCache { cache: sheet_model.PivotCache, part: str }
+
+/// What a sheet has to know about its pivot tables.
+struct PivotPlaces { names: std.BTreeSet<str> = std.BTreeSet.new(), areas: Vec<sheet_model.Area> = [] }
+
+/// Settings of a pivot table that the model doesn't have.
+@derive(Copy)
+pub struct PivotLook {
+    /// Whether it has the layout that Excel had before 2007, with a row for the name of the values.
+    pub is_classic: bool = false
+}
+
+/// A pivot table that Excel can show has no more than this.
+const MAX_PIVOT_LEVELS: u64 = 256
+
+/// The number formats of the new workbook, by their codes too.
+struct PivotFormats { codes: std.BTreeMap<u32, str>, ids: std.BTreeMap<str, u32>, next: u32 = 164 }
+
+fn PivotFormats.of(looks: Looks) -> PivotFormats {
+    let f = PivotFormats { codes: looks.numbers.clone(), ids: std.BTreeMap.new() }
+    looks.numbers.for_each() { id, code => if !f.ids.contains(code) { f.ids.insert(code.clone(), id) } }
+    f
+}
+
+impl sheet_pivots.Formats for PivotFormats {
+    fn code(formats: PivotFormats, id: u32) -> str {
+        if formats.codes.get_cloned(id) is .Some(own) { return own }
+        sheet_model.builtin_format(id) ?? "General"
+    }
+
+    fn id(mut formats: PivotFormats, code: str) -> u32 {
+        if formats.ids.get_cloned(code) is .Some(id) { return id }
+        // A workbook can give a number that Excel has built in to a format of its own.
+        if sheet_model.builtin_id(code) is .Some(id) && !formats.codes.contains(id) { return id }
+        while formats.codes.contains(formats.next) { formats.next += 1 }
+        let id = formats.next
+        formats.codes.insert(id, code.clone())
+        formats.ids.insert(code.clone(), id)
+        id
+    }
+}
+
+/// What makes two values of a field the same one in a list.
+fn item_key(item: sheet_model.CacheItem) -> str {
+    match item {
+        .Blank => "m"
+        .Number(v) => "n${std.f64.to_bits(if v == 0.0 { 0.0 } else { v })}"
+        .Date(v) => "d${std.f64.to_bits(v)}"
+        .Text(text) => "s${std.text.lower(text)}"
+        .Bool(v) => if v { "b1" } else { "b0" }
+        .Error(e) => "e${e.name()}"
+    }
+}
+
+fn has_twice(items: [sheet_model.CacheItem]) -> bool {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in items { if !known.insert(item_key(item)) { return true } }
+    false
+}
+
+/// Finds the numbers of values, and gives new ones to values that are new.
+pub struct PivotItems {
+    pub items: Vec<sheet_model.CacheItem> = []
+    priv known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    /// Numbers and dates, of which there can be a million.
+    priv numbers: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+    priv dates: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+}
+
+pub fn PivotItems.new() -> PivotItems { PivotItems {} }
+
+pub fn PivotItems.add(mut list: PivotItems, move item: sheet_model.CacheItem) -> u32 {
+    let number = list.items.len().to_u32()
+    match item {
+        .Number(v) => {
+            let key = std.f64.to_bits(if v == 0.0 { 0.0 } else { v })
+            if list.numbers.get_cloned(key) is .Some(own) { return own }
+            list.numbers.insert(key, number)
+        }
+        .Date(v) => {
+            let key = std.f64.to_bits(v)
+            if list.dates.get_cloned(key) is .Some(own) { return own }
+            list.dates.insert(key, number)
+        }
+        _ => {
+            let key = item_key(item)
+            if list.known.get_cloned(key) is .Some(own) { return own }
+            list.known.insert(move key, number)
+        }
+    }
+    list.items.push(item)
+    number
+}
+
+/// Whether the groups of a field name only what is there.
+fn is_group_whole(cache: sheet_model.PivotCache, group: sheet_model.PivotGroup) -> bool {
+    let base = group.base.to_u64()
+    if base >= cache.fields.len() || !cache.fields[base].is_stored || group.items.is_empty() || has_twice(group.items) { return false }
+    match group.kind {
+        .Steps(steps) => {
+            // Those that Excel writes have an item before the first step and one after the last.
+            steps.interval > 0.0 && std.f64.is_finite(steps.interval) && std.f64.is_finite(steps.start) && std.f64.is_finite(steps.end) && group.items.len() >= 3
+        }
+        .Picked(places) => {
+            if places.len() != cache.fields[base].items.len() || !cache.fields[base].lists_items { return false }
+            for place in places { if place.to_u64() >= group.items.len() { return false } }
+            true
+        }
+    }
+}
+
+/// Whether every number in the data names something that is there.
+fn is_data_whole(cache: sheet_model.PivotCache, data: Option<sheet_pivots.Data>) -> bool {
+    if cache.fields.is_empty() || cache.fields.len() > sheet_model.MAX_PIVOT_FIELDS { return false }
+    let stored: u64 = 0
+    let is_behind = false
+    for field in cache.fields {
+        if field.items.len() > sheet_model.MAX_PIVOT_ITEMS || (field.lists_items && has_twice(field.items)) { return false }
+        // The columns of the data come before the groups and calculations.
+        if field.is_stored {
+            if is_behind || field.formula.is_some() { return false }
+            stored += 1
+        } else {
+            is_behind = true
+            if field.formula.is_none() && field.group.is_none() { return false }
+        }
+        if field.group is .Some(group) { if !is_group_whole(cache, group) { return false } }
+    }
+    for own in cache.calculated {
+        if own.field.to_u64() >= cache.fields.len() || own.item.to_u64() >= cache.fields[own.field.to_u64()].items.len() || own.formula.is_empty() { return false }
+        if !cache.fields[own.field.to_u64()].lists_items || cache.fields[own.field.to_u64()].group.is_some() { return false }
+    }
+    let .Some(own) = data else { return true }
+    if own.records > sheet_model.MAX_PIVOT_RECORDS || own.records * stored > sheet_model.MAX_PIVOT_VALUES || own.columns.len() != cache.fields.len() { return false }
+    for i in 0..cache.fields.len() {
+        if !cache.fields[i].is_stored { continue }
+        if own.columns[i].len() != own.records { return false }
+        for item in own.columns[i] { if item.to_u64() >= cache.fields[i].items.len() { return false } }
+    }
+    true
+}
+
+/// Gives each field a name that no other has, which Excel needs.
+fn fit_field_names(mut cache: sheet_model.PivotCache) {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..cache.fields.len() {
+        let name = cache.fields[i].name.clone()
+        if sheet_model.trim(name).is_empty() { name = "Column${i + 1}" }
+        let stem = name.clone()
+        let number: u64 = 1
+        while !taken.insert(std.text.lower(name)) {
+            number += 1
+            name = "$stem$number"
+        }
+        cache.fields[i].name = name
+    }
+}
+
+/// Writes the place that the records come from. None for one that the new workbook cannot have.
+fn source_element(source: sheet_model.PivotSource, mut links: Connections) -> Option<Element> {
+    match source {
+        .Range { .. } | .Name(_) => .Some(Element.new("cacheSource").with("type", "worksheet").with_child(place_element("worksheetSource", source)?))
+        .File { file, place } => {
+            let e = Element.new("worksheetSource")
+            if place is .Some(own) { e = place_element("worksheetSource", own.view())? }
+            e.set("r:id", links.add_outside("externalLinkPath", file))
+            .Some(Element.new("cacheSource").with("type", "worksheet").with_child(e))
+        }
+        .Ranges(parts) => {
+            let pages: u64 = 0
+            for part in parts { pages = std.num.max(pages, part.pages.len()) }
+            if parts.is_empty() || pages > 4 { return .None }
+            let names: Vec<Vec<str>> = []
+            for _ in 0..pages { names.push([]) }
+            let sets = Element.new("rangeSets").with("count", parts.len())
+            for part in parts {
+                let set = place_element("rangeSet", part.place)?
+                for at in 0..part.pages.len() {
+                    let .Some(name) = part.pages[at] else { continue }
+                    let number = names[at].len()
+                    for i in 0..names[at].len() { if names[at][i] == name { number = i } }
+                    if number == names[at].len() { names[at].push(name.clone()) }
+                    set.set("i${at + 1}", "$number")
+                }
+                sets.push(set)
+            }
+            let e = Element.new("consolidation").with("autoPage", "0")
+            if pages > 0 {
+                let list = Element.new("pages").with("count", pages)
+                for own in names {
+                    let page = Element.new("page").with("count", own.len())
+                    for name in own { page.push(Element.new("pageItem").with("name", name)) }
+                    list.push(page)
+                }
+                e.push(list)
+            }
+            .Some(Element.new("cacheSource").with("type", "consolidation").with_child(e.with_child(sets)))
+        }
+        .Other(_) => .None
+    }
+}
+
+/// Cells or a name.
+fn place_element(name: str, place: sheet_model.PivotSource) -> Option<Element> {
+    match place {
+        .Range { sheet, area } => {
+            // Whole columns are written with their first and last row here.
+            let last = sheet_model.Area.cell(area.bottom, area.right)
+            let first = sheet_model.Area.cell(area.top, area.left)
+            .Some(Element.new(name).with("ref", if area.cells() == 1 { "$first" } else { "$first:$last" }).with("sheet", sheet))
+        }
+        .Name(own) => {
+            let parts = sheet_parts.split_range(own) catch { sheet_parts.Error { .. } => return .None }
+            let e = Element.new(name).with("name", if parts.sheet.is_some() { parts.cells } else { own.clone() })
+            if parts.sheet is .Some(sheet) { e.set("sheet", sheet.clone()) }
+            .Some(e)
+        }
+        _ => .None
+    }
+}
+
+/// The text of a tree, with more in front of an element.
+fn with_before(text: str, element: str, more: str) -> Option<str> {
+    let at = text.find("<$element") catch { NotFound { .. } => return .None }
+    .Some("${text[..at]}$more${text[at..]}")
+}
+
+/// Adds the data that pivot tables show, and gives its number for [[Book.add_pivot]]. None when something in it isn't right, or
+/// when an .xlsx has no way to say where it comes from.
+pub fn Book.add_pivot_data(mut book: Book, move own: PivotData) -> Option<u64> {
+    fit_field_names(mut own.cache)
+    if !is_data_whole(own.cache, own.data) { return .None }
+    let links = Connections {}
+    let source = source_element(own.cache.source, mut links)?
+    let formats = PivotFormats.of(book.looks)
+    let origin: Vec<Option<u32>> = []
+    for _ in 0..own.cache.fields.len() { origin.push(.None) }
+
+    let records: Option<str> = .None
+    if own.data is .Some(data) {
+        let limit = office_files.Family.Workbook.max_part("xl/pivotCache/pivotCacheRecords1.xml")
+        records = sheet_pivots.write_records(own.cache, data, own.date1904, limit)
+    }
+    let tree = sheet_pivots.new_cache() catch { sheet_pivots.Error { .. } => return .None }
+    let used = own.data.clone() ?? sheet_pivots.Data {}
+    sheet_pivots.write_cache(mut tree, own.cache, used, origin, own.date1904, mut formats) catch { sheet_pivots.Error { .. } => return .None }
+    let root = tree.root()
+    if own.refreshed is .Some(time) && std.f64.is_finite(time) { tree.set_attr(root, "refreshedDate", number_text(time)) }
+    if own.refreshed_by is .Some(name) { tree.set_attr(root, "refreshedBy", sheet_parts.escape_text(name)) }
+    if own.refresh_on_load { tree.set_attr(root, "refreshOnLoad", "1") }
+    if records is .Some(text) {
+        let part = book.part_name("xl/pivotCache/pivotCacheRecords", "xml")
+        book.add_part(part, "$TYPES.pivotCacheRecords+xml", text)
+        tree.set_attr(root, "r:id", links.add("pivotCacheRecords", part))
+        own.cache.records_part = .Some(part)
+    } else {
+        tree.remove_attr(root, "recordCount")
+        tree.set_attr(root, "saveData", "0")
+    }
+    let text = tree.write() catch { office_files.Error { .. } => return .None }
+    let whole = with_before(text, "cacheFields", source.to_xml())?
+    let part = book.part_name("xl/pivotCache/pivotCacheDefinition", "xml")
+    book.add_part(part, "$TYPES.pivotCacheDefinition+xml", whole)
+    book.connect(part, links)
+    book.looks.numbers = formats.codes
+    let id = book.pivot_data.len().to_u32() + 1
+    own.cache.id = id
+    book.pivot_list.push(Element.new("pivotCache").with("cacheId", id).with("r:id", book.links.add("pivotCacheDefinition", part)))
+    book.pivot_data.push(StoredCache { cache: own.cache, part })
+    .Some(book.pivot_data.len() - 1)
+}
+
+/// Whether the lines name items that are there, and no more levels than the axis has.
+fn are_lines_whole(pivot: sheet_model.Pivot, lines: [sheet_model.PivotLine], axis: [sheet_model.PivotAxis]) -> bool {
+    for i in 0..lines.len {
+        let line = lines[i]
+        if line.path.len() > axis.len || line.data.to_u64() >= std.num.max(pivot.data.len(), 1) { return false }
+        for level in 0..line.path.len() {
+            let count = match axis[level] { .Field(field) => pivot.fields[field.to_u64()].items.len(), .Values => pivot.data.len() }
+            if line.path[level].to_u64() >= count { return false }
+        }
+    }
+    true
+}
+
+/// Whether everything that the pivot table names is there, and its size is that of its lines.
+fn is_pivot_whole(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache) -> bool {
+    let count = pivot.fields.len()
+    if count != cache.fields.len() || pivot.rows.len() > MAX_PIVOT_LEVELS || pivot.columns.len() > MAX_PIVOT_LEVELS || pivot.pages.len() > MAX_PIVOT_LEVELS { return false }
+    if pivot.data.len() > MAX_PIVOT_LEVELS { return false }
+    for i in 0..count {
+        let known: Vec<bool> = Vec.filled(cache.fields[i].shown_items().len(), false)
+        for item in pivot.fields[i].items {
+            if item.item.to_u64() >= known.len() || known[item.item.to_u64()] { return false }
+            known[item.item.to_u64()] = true
+        }
+        // Items are named by their place in the list of the field.
+        if !pivot.fields[i].items.is_empty() && cache.fields[i].is_stored && cache.fields[i].group.is_none() && !cache.fields[i].lists_items { return false }
+        if pivot.fields[i].order_by is .Some(data) { if data.to_u64() >= pivot.data.len() { return false } }
+        for own in pivot.fields[i].order_in { if own.field.to_u64() >= count { return false } }
+    }
+    // A field is at one place only, and has its items there.
+    let is_used: Vec<bool> = Vec.filled(count, false)
+    let values: u64 = 0
+    let shown: Vec<u32> = []
+    for axis in [pivot.rows.view_of(), pivot.columns.view_of()] { for own in axis { match own { .Field(field) => shown.push(field), .Values => values += 1 } } }
+    for page in pivot.pages { shown.push(page.field) }
+    for field in shown {
+        let at = field.to_u64()
+        if at >= count || is_used[at] || pivot.fields[at].items.is_empty() || cache.fields[at].formula.is_some() { return false }
+        is_used[at] = true
+    }
+    if values != (if pivot.data.len() > 1 { 1u64 } else { 0u64 }) { return false }
+    for page in pivot.pages {
+        if page.item is .Some(item) {
+            let is_there = false
+            for own in pivot.fields[page.field.to_u64()].items { is_there = is_there || own.item == item }
+            if !is_there { return false }
+        }
+    }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for data in pivot.data {
+        if data.field.to_u64() >= count || data.base_field.to_u64() >= count || data.name.is_empty() || !names.insert(std.text.lower(data.name)) { return false }
+        if cache.fields[data.field.to_u64()].group.is_some() && !cache.fields[data.field.to_u64()].is_stored { return false }
+        if data.show_as.needs_item() && data.base_item is .Item(item) {
+            if item.to_u64() >= cache.fields[data.base_field.to_u64()].shown_items().len() { return false }
+        }
+    }
+    for own in pivot.filters { if own.field.to_u64() >= count || (own.kind.needs_value() && own.measure.to_u64() >= pivot.data.len()) { return false } }
+    if !are_lines_whole(pivot, pivot.row_lines, pivot.rows) || !are_lines_whole(pivot, pivot.column_lines, pivot.columns) { return false }
+    if pivot.is_empty() { return pivot.first_data_row <= pivot.area.rows() && pivot.first_data_col <= pivot.area.cols() }
+    pivot.area.rows() == pivot.first_data_row + pivot.row_lines.len().to_u32()
+        && (pivot.data.is_empty() || pivot.area.cols() == std.num.max(pivot.first_data_col + pivot.column_lines.len().to_u32(), 1))
+        && pivot.first_header_row <= pivot.first_data_row
+}
+
+/// Adds a pivot table that shows the data with the number. False when something in it isn't right, or when it stands on another
+/// one: then its cells stay as they are.
+pub fn Book.add_pivot(mut book: Book, mut sheet: Sheet, data: u64, move pivot: sheet_model.Pivot, look: PivotLook) -> bool {
+    if data >= book.pivot_data.len() { return false }
+    pivot.cache = data.to_u32()
+    // Without a name, a value is called after its field.
+    for own in mut pivot.data {
+        if !own.name.is_empty() || own.field.to_u64() >= book.pivot_data[data].cache.fields.len() { continue }
+        own.name = "${own.function.caption()} of ${book.pivot_data[data].cache.fields[own.field.to_u64()].name}"
+    }
+    if !is_pivot_whole(pivot, book.pivot_data[data].cache) { return false }
+    let frame = pivot.frame()
+    // The filters stand above the rest, with an empty row between.
+    if pivot.area.top < frame.rows_above() || frame.whole().right >= sheet_model.MAX_COLS || pivot.area.bottom >= sheet_model.MAX_ROWS { return false }
+    for other in sheet.pivots.areas { if frame.touches(other) { return false } }
+    let name = if sheet_model.trim(pivot.name).is_empty() { "PivotTable${sheet.pivots.areas.len() + 1}" } else { pivot.name.clone() }
+    let stem = name.clone()
+    let number: u64 = 1
+    while sheet.pivots.names.contains(std.text.lower(name)) {
+        number += 1
+        name = "$stem$number"
+    }
+    pivot.name = name.clone()
+    // Values that have the name of a field get a space, as in Excel.
+    let fields: std.BTreeSet<str> = std.BTreeSet.new()
+    for field in book.pivot_data[data].cache.fields { fields.insert(std.text.lower(field.name)) }
+    for own in mut pivot.data { while fields.contains(std.text.lower(own.name)) { own.name.push(" ") } }
+
+    let formats = PivotFormats.of(book.looks)
+    let tree = sheet_pivots.new_table() catch { sheet_pivots.Error { .. } => return false }
+    let _ = sheet_pivots.write_table(mut tree, pivot, book.pivot_data[data].cache, .None, 0.0, mut formats) catch { sheet_pivots.Error { .. } => return false }
+    let root = tree.root()
+    if pivot.page_wrap > 0 { tree.set_attr(root, "pageWrap", "${pivot.page_wrap}") }
+    if pivot.page_across { tree.set_attr(root, "pageOverThenDown", "1") }
+    if pivot.captions.missing is .Some(text) && text == "0" { tree.set_attr(root, "showMissing", "0") } else if pivot.captions.missing is .Some(text) { tree.set_attr(root, "missingCaption", sheet_parts.escape_text(text)) }
+    if pivot.captions.error is .Some(text) {
+        tree.set_attr(root, "showError", "1")
+        tree.set_attr(root, "errorCaption", sheet_parts.escape_text(text))
+    }
+    if !pivot.show_headers { tree.set_attr(root, "showHeaders", "0") }
+    if look.is_classic { tree.set_attr(root, "gridDropZones", "1") }
+    let text = tree.write() catch { office_files.Error { .. } => return false }
+    let part = book.part_name("xl/pivotTables/pivotTable", "xml")
+    book.add_part(part, "$TYPES.pivotTable+xml", text)
+    let links = Connections {}
+    let _ = links.add("pivotCacheDefinition", book.pivot_data[data].part)
+    book.connect(part, links)
+    let _ = sheet.links.add("pivotTable", part)
+    book.looks.numbers = formats.codes
+    let _ = sheet.pivots.names.insert(std.text.lower(name))
+    sheet.pivots.areas.push(pivot.area)
+    if frame.page_area() is .Some(area) { sheet.pivots.areas.push(area) }
+    true
+}
+
+/// Says that so many pivot tables of a sheet are only cells now.
+pub fn Book.note_plain_pivots(mut book: Book, sheet: str, count: u64) {
+    if count == 0 { return }
+    let start = if count == 1 { "A pivot table" } else { "$count pivot tables" }
+    let end = if count == 1 { "is now ordinary cells with the values it had" } else { "are now ordinary cells with the values they had" }
+    book.note("$start on the sheet \"$sheet\" $end, because the file says something about ${if count == 1 { "it" } else { "them" }} that an .xlsx cannot have or that cannot be read.")
+}

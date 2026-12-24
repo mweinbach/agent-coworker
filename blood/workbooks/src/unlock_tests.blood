@@ -1,0 +1,62 @@
+/// Files with a password, and workbooks that are text or older than containers.
+namespace workbooks
+
+fn locked_xlsb() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed, office_files.Error } {
+    let parts = office_fixtures.json("interop/sheet_older/locked.json")?
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("EncryptionInfo", base64_of("${parts.get("about")?.as_str() ?? ""}")?)?
+    file.put("EncryptedPackage", base64_of("${parts.get("locked")?.as_str() ?? ""}")?)?
+    file.write()?
+}
+
+fn unlocked_text(bytes: [u8], name: str, password: str) -> str {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let made = unlock(bytes.to_vec(), name, password, .Keep, going(), mut fonts) catch {
+            Error { message } => {
+                let e = error(message)
+                return "${e.needs_password()} ${e.has_wrong_password()} $message"
+            }
+        }
+        let last = made.notes[made.notes.len() - 1]
+        "${made.has_macros} $last\n${to_text(made.bytes, "a.xlsx", NOON, going()) catch { Error { message } => message }}"
+    }
+}
+
+test "files with a password open with it, and say so without" {
+    provide { std.sys.Host } {
+        for (bytes, name, wanted) in [
+            (locked_xlsb()?, "a.xlsb", "true $NO_PASSWORD\n"), (office_fixtures.bytes("interop/sheet_ods/locked_aes.ods")?, "a.ods", "false $NO_PASSWORD\n")
+            (office_fixtures.bytes("interop/sheet_ods/locked_argon2.ods")?, "a.ods", "false $NO_PASSWORD\n")
+        ] {
+            let text = unlocked_text(bytes, name, "Grüße 1")
+            assert text.starts_with(wanted) && text.contains(if name == "a.ods" { "178.5" } else { "Sheet \"Data\"" })
+            assert unlocked_text(bytes, name, "other") == "false true ${sheet_older.WRONG_PASSWORD}"
+            let e = (try { read(bytes.clone(), name, NOON, going())? }).err() ?? error("")
+            assert e.needs_password() && !e.has_wrong_password()
+            // It counts as an older file, so nothing is written over it.
+            assert is_old(bytes, name) && kind(bytes, name)? != .Xlsx
+        }
+        assert unlocked_text("a,b", "a.csv", "x") == "false false A text file has no password."
+    }
+}
+
+const XML_BOOK: str = r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Plan"><Table><Row><Cell><Data ss:Type="String">Desk</Data></Cell><Cell><Data ss:Type="Number">7</Data></Cell></Row></Table></Worksheet></Workbook>"#
+
+test "web pages, XML and bare sheets named .xls open and can be changed" {
+    let sheet: Vec<u8> = [9, 4, 6, 0, 0, 0, 16, 0, 0, 0, 3, 2, 14, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 64, 10, 0, 0, 0]
+    let page = "<html><body><table><tr><td>Desk</td><td>7</td></tr></table></body></html>"
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let ops = sheet_edit.parse_ops(std.json.Value.parse(r#"[{"op":"set","range":"C1","value":"=B1*6"}]"#)?)?
+        for bytes in [sheet, std.bytes.of_str(page), std.bytes.of_str(XML_BOOK)] {
+            assert kind(bytes, "Plan.xls")? == .Xls && is_old(bytes, "Plan.xls") && kind(bytes, "Plan.csv")? == .Csv
+            let own = open(bytes.clone(), "Plan.xls", NOON, going())?
+            assert own.needs_new_name() && own.book.sheets[0].rows.value_at(0, 1) == .Number(7.0)
+            let refused = try { check_in_place(bytes, "Plan.xls")? }
+            assert refused.is_err()
+            let made = edit_file(bytes.clone(), "Plan.xls", "Plan.xlsx", ops, .None, NOON, going(), mut fonts)?
+            assert read(made.bytes, "Plan.xlsx", NOON, going())?.sheets[0].rows.value_at(0, 2) == .Number(42.0)
+        }
+    }
+}

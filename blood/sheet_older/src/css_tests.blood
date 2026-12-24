@@ -1,0 +1,56 @@
+namespace sheet_older
+
+fn styled(text: str) -> PlainLook {
+    let look = PlainLook.new()
+    look.add_css(text)
+    look
+}
+
+test "colors by name, by number and by parts" {
+    for (text, wanted) in [
+        ("red", "FF0000"), ("#1f497D", "1F497D"), ("#abc", "AABBCC"), ("rgb(1, 2,3)", "010203"), ("rgba(100% 0% 0% / 50%)", "FF0000")
+        ("AliceBlue", "F0F8FF"), ("yellowgreen", "9ACD32"), ("#11223344", "112233")
+    ] {
+        assert css_color(text) is .Some(.Some(rgb)) && rgb_text(rgb) == wanted
+    }
+    assert css_color("windowtext") is .Some(.None)
+    for text in ["", "#12", "#ggg", "rgb(1,2)", "rgb", "nice"] { assert css_color(text).is_none() }
+}
+
+test "declarations give a cell its look" {
+    let look = styled("FONT-WEIGHT:700; font-style:italic;color:#ff0000;background:yellow none;font-family:\"Times New Roman\", serif;font-size:16px;text-align:center;vertical-align:middle;white-space:normal;mso-number-format:\"\\0022;\\0022\\#\\,\\#\\#0\\.00\";border-top:.5pt solid windowtext;border-left:2.0pt double red !important;mso-rotate:-45")
+    assert look.font.bold && look.font.italic && look.font.size == 12.0 && look.font.name == "Times New Roman"
+    assert look.font.element(.Styles).to_xml().contains("rgb=\"FFFF0000\"")
+    assert look.fill.element().to_xml().contains("solid") && look.fill.element().to_xml().contains("FFFFFF00")
+    assert look.code == "\";\"#,##0.00"
+    assert look.align.element() is .Some(e) && e.to_xml() == "<alignment horizontal=\"center\" vertical=\"center\" textRotation=\"135\" wrapText=\"1\"/>"
+    let border = look.border.element(false).to_xml()
+    assert border.contains("<left style=\"double\"><color rgb=\"FFFF0000\"/></left>") && border.contains("<top style=\"thin\"><color auto=\"1\"/></top>")
+    assert styled("font:bold 12pt/14pt Arial Black,sans-serif").font.name == "Arial Black"
+    assert styled("mso-number-format:\"Short Date\"").code == "m/d/yyyy"
+    assert styled("mso-number-format:\\@").code == "@"
+    assert styled("background:silver;mso-pattern:red gray-50").fill.element().to_xml().contains("mediumGray")
+}
+
+test "rules count for tags and classes, and others are left out" {
+    let rules = StyleRules {}
+    rules.read("<!-- /* a { } */ td {color:red} .xl24, table td.big {font-weight:bold} th > b, a:hover, #x {color:blue} @page {margin:1in} @media screen { tr {color:green} td.last{font-style:italic} } -->")
+    let look = PlainLook.new()
+    rules.apply(mut look, "td", "xl24 last", [])
+    assert look.font.bold && look.font.italic
+    assert look.font.color is .Some(color) && color.element("color").to_xml().contains("FF0000")
+    assert rules.rules.get_view("b").is_none() && rules.rules.get_view("td.big").is_some()
+    // Rules for what is in a table with a name count there only.
+    rules.read(".report td, #grid > .sum { text-align: right } @page { margin: 1in }")
+    let inside = PlainLook.new()
+    rules.apply(mut inside, "td", "", [])
+    assert inside.align.horizontal.is_none()
+    rules.apply(mut inside, "td", "", [".report"])
+    assert inside.align.horizontal == .Some(3)
+    assert rules.declarations("td", "sum", ["#grid"]).contains("right") && rules.page.contains("margin")
+    // None of these may trap.
+    for text in ["{", "}", "a{", "/*", "a{b", "@media{", "a{b:c", "a{:}", ",,{x:y}", "a{b:\"", "é{ü:ö}", "a{b:\\"] {
+        rules.read(text)
+        look.add_css(text)
+    }
+}

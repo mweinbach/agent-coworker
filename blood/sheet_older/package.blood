@@ -12,10 +12,12 @@ Package {
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
         Dep { name: "sheet_parts" }
+        Dep { name: "sheet_pivots" }
         Dep { name: "vba_projects" }
     ]
     test_caps: [.Fs]
     test_deps: [
         Dep { name: "office_fixtures", caps: [.Fs] }
+        Dep { name: "sheet_files" }
     ]
 }

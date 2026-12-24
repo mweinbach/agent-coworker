@@ -108,15 +108,18 @@ struct OutsidePlace { book: u64, sheet: u64 }
 
 fn Formulas.sheet_name(f: Formulas, name: str) -> str { f.renamed.get_cloned(name) ?? name.clone() }
 
-/// Learns the names of the file before any formula is read. A name such as `MIN1`, which is a cell in an .xlsx, gets an underscore,
-/// as Excel does it. Gives a note about these.
+/// Learns the names of the file before any formula is read. A name such as `MIN1`, which is a cell in an .xlsx, or `TRUE` gets an
+/// underscore, as Excel does it. Gives a note about these.
 fn Formulas.fit_names(mut f: Formulas, names: [str]) -> Option<str> {
     let clashes: Vec<str> = []
+    let are_cells = true
     for i in 0..names.len {
         let key = std.text.lower(names[i])
         if f.names.contains(key) { continue }
         f.names.insert(key, names[i].clone())
-        if sheet_model.Area.parse(names[i]).is_some() { clashes.push(names[i].clone()) }
+        if !sheet_older.is_read_as_other(names[i]) { continue }
+        clashes.push(names[i].clone())
+        are_cells = are_cells && sheet_model.Area.parse(names[i]).is_some()
     }
     if clashes.is_empty() { return .None }
     let first = ""
@@ -127,7 +130,7 @@ fn Formulas.fit_names(mut f: Formulas, names: [str]) -> Option<str> {
         f.names.insert(std.text.lower(made), made.clone())
         f.names.insert(std.text.lower(old), made)
     }
-    .Some(if clashes.len() == 1 { "$first, because it is a cell in an .xlsx." } else { "$first, and ${sheet_older.counted(clashes.len() - 1, "other name")} got an underscore too, because they are cells in an .xlsx." })
+    .Some(sheet_older.renamed_note(first, clashes.len() - 1, are_cells))
 }
 
 fn Formulas.new_name(f: Formulas, name: str) -> str {

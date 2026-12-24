@@ -16,6 +16,31 @@ struct Media {
     /// Folders of charts that were read already.
     charts: std.BTreeSet<str> = std.BTreeSet.new()
     shapes: u64 = 0
+    /// The controls of the forms in this sheet that have a text, by their names in the file.
+    controls: std.BTreeMap<str, Control> = std.BTreeMap.new()
+}
+
+/// A button, a box to check, or another part of a form.
+struct Control { text: str, is_button: bool }
+
+/// How deep forms can be inside of each other.
+const MAX_FORM_DEPTH: u64 = 100
+
+/// Reads the controls of a form, and those of the forms in it.
+fn Media.read_controls(mut m: Media, x: office_files.Xml, form: office_files.NodeId, depth: u64) {
+    if depth > MAX_FORM_DEPTH { return }
+    let next = x.first_element(form)
+    while next is .Some(own) {
+        next = x.next_element(own)
+        let kind = x.local(own).clone()
+        let id = attr(x, own, if x.has_attr(own, "xml:id") { "xml:id" } else { "form:id" })
+        let text = attr(x, own, "form:label")
+        // What stands in a field. The others have a value that nobody sees.
+        let is_field = kind == "text" || kind == "textarea" || kind == "combobox" || kind == "number" || kind == "date" || kind == "time" || kind == "formatted-text"
+        for name in ["form:current-value", "form:value"] { if text.is_empty() && is_field { text = attr(x, own, name) } }
+        if !id.is_empty() && !text.trim().is_empty() && m.controls.len() < MAX_SHAPES { m.controls.insert(id, Control { text, is_button: kind == "button" }) }
+        m.read_controls(x, own, depth + 1)
+    }
 }
 
 /// Text that an attribute or an element can have.
@@ -263,10 +288,7 @@ fn Reader.shape(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Can
             return r.shape(x, ShapeAt { id: inner, origin: at.origin, depth: at.depth + 1 }, mut canvas, mut out)?
         }
         "g" => return r.shape_group(x, at, mut canvas, mut out)?
-        "control" => {
-            r.book.note("Form controls, such as buttons and lists, are left out.")
-            return .None
-        }
+        "control" => return r.control(x, at, mut canvas, mut out)
         "glue-point" | "page-thumbnail" | "layer-set" => return .None
         _ => {}
     }
@@ -298,6 +320,25 @@ fn Reader.shape(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Can
     .Some(frame)
 }
 
+/// A control becomes a shape with its text, as from other older workbooks.
+fn Reader.control(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Canvas, mut out: str) -> Option<Frame> {
+    let .Some(control) = r.media.controls.get_cloned(attr(x, at.id, "draw:control")) else {
+        r.book.note("Form controls, such as buttons and lists, are left out.")
+        return .None
+    }
+    r.book.note("Form controls are now plain shapes, or left out when they had no text.")
+    let frame = Frame.read(x, at.id, at.origin)
+    let look = if control.is_button { "<a:solidFill><a:srgbClr val=\"F0F0F0\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"808080\"/></a:solidFill></a:ln>" } else { "<a:noFill/>" }
+    let name = canvas.name(x, at.id, if control.is_button { "Button" } else { "Control" })
+    out.push("<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>$name<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>${frame.placed()}</a:xfrm>${preset("rect")}$look</xdr:spPr>")
+    out.push("<xdr:txBody><a:bodyPr vertOverflow=\"clip\" wrap=\"square\" lIns=\"18288\" tIns=\"0\" rIns=\"18288\" bIns=\"0\" anchor=\"ctr\"/><a:lstStyle/>")
+    for line in control.text.lines() {
+        out.push("<a:p><a:pPr algn=\"${if control.is_button { "ctr" } else { "l" }}\"/><a:r><a:rPr lang=\"en-US\" sz=\"1000\"><a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill></a:rPr><a:t>${escaped(line)}</a:t></a:r></a:p>")
+    }
+    out.push("</xdr:txBody></xdr:sp>")
+    .Some(frame)
+}
+
 /// The outline of a shape. Some can be flipped by it.
 fn Reader.geometry(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, mut frame: Frame) -> str {
     match x.local(e) {
@@ -312,9 +353,11 @@ fn Reader.geometry(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, m
                 if flag(x, own, "draw:mirror-vertical", false) { frame.is_flipped_down = !frame.is_flipped_down }
                 kind = attr(x, own, "draw:type")
             }
-            let name = doc_odt.preset_of(kind)
-            let is_plain = kind == "rectangle" || kind.is_empty() || kind == "ooxml-rect" || kind == "mso-spt202" || kind == "mso-spt1"
-            if name == "rect" && !is_plain { r.book.note("Some shapes with an outline of their own are rectangles now.") }
+            if kind.is_empty() || kind == "mso-spt1" { return preset("rect") }
+            let .Some(name) = doc_odt.known_shape(kind) else {
+                r.book.note("Some shapes with an outline of their own are rectangles now.")
+                return preset("rect")
+            }
             preset(name)
         }
         _ => preset("rect")

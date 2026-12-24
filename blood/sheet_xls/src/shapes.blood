@@ -69,6 +69,8 @@ struct ShapeReader {
     objects: Vec<Object> = []
     notes: Vec<NotePlace> = []
     old_notes: Vec<OldNote> = []
+    /// The shapes of a file from before Excel 97.
+    old: OldShapes = OldShapes {}
     fonts_left: u64 = MAX_SHAPE_FONTS
 }
 
@@ -85,18 +87,20 @@ fn ShapeReader.read(mut s: ShapeReader, record: Record, letters: Letters) -> Opt
             push_pieces(mut s.bytes, record.more)
         }
         0x5D => {
-            let object = read_object(record, s.bytes.len())
-            // Before Excel 97 an object had no parts, but the count of all objects and its kind. It isn't read, and a note says so,
-            // unless it is the arrow of a filter or a list, which Excel makes itself.
-            if letters.is_old() && object.is_none() {
-                let r = record.reader()
-                r.skip(4)?
-                if r.u16()? != 0x14 { object = .Some(Object { place: 0, kind: 0, id: 0, flags: 0 }) }
+            // Some programs write the objects of Excel 97 into older files.
+            if letters.is_old() && !std.bytes.starts_with(record.data, b"\x15\0\x12\0") {
+                s.old.read(record, letters, mut s.fonts_left)
+                return .Some(())
             }
+            let object = read_object(record, s.bytes.len())
             // Long drawings go on after the objects in them.
             push_pieces(mut s.bytes, record.more)
             s.objects.push(object?)
         }
+        0x7F => if letters.is_old() { s.old.read_picture(record) }
+        // The picture behind the cells. Older versions have a hidden object for it.
+        0xE9 => { s.old.background = .Some(record.joined()) }
+        0xA9 => if letters.is_old() { s.old.read_points(record) }
         0x1B6 => {
             if s.objects.is_empty() { return .None }
             let last = s.objects.len() - 1
@@ -135,10 +139,11 @@ fn ShapeReader.read_old_note(mut s: ShapeReader, record: Record, letters: Letter
     .Some(())
 }
 
-fn ShapeReader.is_empty(s: ShapeReader) -> bool { s.bytes.is_empty() && s.objects.is_empty() && s.notes.is_empty() && s.old_notes.is_empty() }
+fn ShapeReader.is_empty(s: ShapeReader) -> bool { s.bytes.is_empty() && s.objects.is_empty() && s.notes.is_empty() && s.old_notes.is_empty() && s.old.is_empty() }
 
 /// The chart that starts here belongs to the object before it.
 fn ShapeReader.add_chart(mut s: ShapeReader, place: u64) {
+    s.old.add_chart(place)
     if s.objects.is_empty() { return }
     let last = s.objects.len() - 1
     if s.objects[last].kind == CHART { s.objects[last].chart = .Some(place) }

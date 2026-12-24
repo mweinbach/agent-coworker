@@ -1,0 +1,277 @@
+/// The sheets of a workbook that is a web page, and what Excel wrote about them.
+namespace sheet_older
+
+/// A page of the workbook, and its name when the file has one.
+struct PageSource { text: str, name: Option<str> = .None }
+
+/// The sheets that the comments of a page list: their names, and the files that they are in.
+struct ListedSheet { name: str, file: str = "" }
+
+fn WebPage.find_options(page: WebPage, name: str) -> Option<(u64, office_files.NodeId)> {
+    for i in 0..page.options.len() { if named_child(page.options[i], page.options[i].root(), name) is .Some(id) { return .Some((i, id)) } }
+    .None
+}
+
+fn WebPage.listed_sheets(page: WebPage) -> Vec<ListedSheet> {
+    let out: Vec<ListedSheet> = []
+    let .Some((at, book)) = page.find_options("ExcelWorkbook") else { return out }
+    let x: view office_files.Xml = page.options[at]
+    let .Some(list) = named_child(x, book, "ExcelWorksheets") else { return out }
+    for id in x.elements(list) {
+        if x.local(id) != "ExcelWorksheet" || out.len() >= MAX_TEXT_SHEETS { continue }
+        let own = ListedSheet { name: child_text(x, id, "Name") ?? "" }
+        if named_child(x, id, "WorksheetSource") is .Some(source) { own.file = named_attr(x, source, "HRef") ?? "" }
+        out.push(own)
+    }
+    out
+}
+
+/// Converts the pages of a workbook. The first one is the main one, which has the settings, and `styles` are for all of them.
+fn convert_pages(main: PageSource, sheets: [PageSource], styles: [str], file_name: str, progress: office_files.Progress) -> Converted fails { Error } {
+    let own = read_pages(main, sheets, styles, file_name, progress) catch { office_files.Error { message } => fail error(message) }
+    own.finish()?
+}
+
+fn read_pages(main: PageSource, sheets: [PageSource], styles: [str], file_name: str, progress: office_files.Progress) -> Book fails { office_files.Error } {
+    let total: u64 = main.text.len()
+    for own in sheets { total += own.text.len() }
+    progress.expect(total)
+    let head = WebPage.new()
+    head.read_head(main.text)
+    let listed = head.listed_sheets()
+    let old: Vec<str> = []
+    if sheets.len == 0 {
+        old.push(if !listed.is_empty() && !listed[0].name.is_empty() { listed[0].name.clone() } else { stem_of(file_name) })
+    } else { for own in sheets { old.push(own.name.clone() ?? "Sheet${old.len() + 1}") } }
+    let book = Book.new()
+    let r = XmlBook { book, looks: PlainLooks {}, is_counted: false, room: office_files.Family.Workbook.max_total(), view: Element.new("workbookView") }
+    r.sheets = r.book.fit_names(old)
+    for i in 0..old.len() { if old[i] != r.sheets[i] { r.names.sheets.insert(std.text.lower(old[i]), r.sheets[i].clone()) } }
+    if head.find_options("ExcelWorkbook") is .Some((at, id)) { r.read_settings(head.options[at], id) }
+    let usual = PlainLook.new()
+    let pictures: u64 = 0
+    let has_frames = false
+    for i in 0..old.len() {
+        let page = WebPage.new()
+        for text in styles { page.rules.read(text) }
+        if sheets.len > 0 { page.read_head(sheets[i].text) } else { page = std.mem.replace(mut head, WebPage.new()) }
+        if i == 0 {
+            for (tag, class) in [("body", ""), ("table", ""), ("td", ""), ("", "style0")] {
+                let own = PlainLook.new()
+                own.add_css(page.rules.declarations(tag, class, []))
+                if own.font.name != "Arial" { usual.font.name = own.font.name.clone() }
+                if own.font.size != 10.0 { usual.font.size = own.font.size }
+            }
+            r.looks = PlainLooks.new(usual, mut r.book)
+        }
+        page.looks[0] = WebLook { font: usual.font.element(.Run).to_xml(), look: usual.clone() }
+        page.read(if sheets.len > 0 { sheets[i].text } else { main.text }, mut r, progress)?
+        pictures += page.pictures
+        has_frames = has_frames || page.has_frames
+        r.add_page(mut page, i)?
+    }
+    if has_frames && r.left == MAX_CELLS { fail failed("The page has its sheets in other files, which are in a folder next to it. Save it as an Excel workbook to open it here.") }
+    if pictures > 0 { r.book.note("${counted(pictures, "picture")} of the page ${if pictures == 1 { "is" } else { "are" }} left out.") }
+    r.finish(old.len())
+    r.book
+}
+
+/// The name of a file without its folder and its ending.
+fn stem_of(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 } }
+    let end = path[from..].rfind(".") catch { NotFound { .. } => path.len() - from }
+    if end == 0 { "Sheet1" } else { path[from..from + end].clone() }
+}
+
+/// Writes what the page became.
+fn XmlBook.add_page(mut r: XmlBook, mut page: WebPage, place: u64) fails { office_files.Error } {
+    let sheet = Sheet.new(.Cells)
+    let settings = Settings { has_row_height: true }
+    let view = Element.new("sheetView")
+    let formats: Vec<Element> = []
+    let checks = Element.new("dataValidations")
+    let visibility: Visibility = .Shown
+    let is_selected = place == r.active
+    // The settings are with the list of sheets, or in the page of the sheet itself.
+    let place_of: Option<(u64, office_files.NodeId)> = .None
+    if page.find_options("ExcelWorkbook") is .Some((at, book)) {
+        place_of = .Some((at, listed_sheet(page.options[at], book, place) ?? page.options[at].root()))
+    } else if page.find_options("WorksheetOptions") is .Some((at, _)) { place_of = .Some((at, page.options[at].root())) }
+    if place_of is .Some((at, id)) {
+        let x: view office_files.Xml = page.options[at]
+        let priority: i32 = 0
+        for own in x.elements(id) {
+            match x.local(own) {
+                "WorksheetOptions" => {
+                    let options = settings.read_options(x, own, mut view)
+                    visibility = options.visibility
+                    is_selected = options.is_selected
+                }
+                "PageBreaks" => settings.page.read_breaks(x, own)
+                "ConditionalFormatting" => if r.conditional_format(x, own, mut priority) is .Some(format) { formats.push(format) }
+                "DataValidation" => if r.validation(x, own) is .Some(check) { checks.push(check) }
+                _ => {}
+            }
+        }
+    }
+    r.add_page_names(page, place, mut sheet)
+    settings.page.read_style(page.rules.page)
+    if is_selected { view.set("tabSelected", "1") }
+    settings.views = [view]
+    settings.row_format.set("defaultRowHeight", decimal((r.looks.usual_size * 1.275 / 0.75).ceil() * 0.75))
+    page.write_columns(mut settings, mut r)
+    page.sort_values()
+    page.write_rows(mut sheet)
+    settings.merges = std.mem.take(mut page.merges)
+    settings.links = std.mem.take(mut page.links)
+    if sheet.cells.size() > std.num.min(r.room, office_files.MAX_CELLS_PART) { fail failed(TOO_MUCH_TEXT) }
+    let looks: Vec<u32> = []
+    for i in 0..r.book.looks.cells.len() { looks.push(i.to_u32()) }
+    settings.write(mut sheet, looks, mut r.book)
+    for own in formats { sheet.add(own.clone()) }
+    sheet.add_list(checks, true)
+    r.room -= std.num.min(sheet.cells.size(), r.room)
+    r.book.add_sheet(r.sheets[place], visibility, sheet)
+}
+
+fn listed_sheet(x: office_files.Xml, book: office_files.NodeId, place: u64) -> Option<office_files.NodeId> {
+    let list = named_child(x, book, "ExcelWorksheets")?
+    let at: u64 = 0
+    for id in x.elements(list) {
+        if x.local(id) != "ExcelWorksheet" { continue }
+        if at == place { return .Some(id) }
+        at += 1
+    }
+    .None
+}
+
+/// The names that Excel lists in a comment. Those of the workbook come with its first sheet.
+fn XmlBook.add_page_names(mut r: XmlBook, page: WebPage, place: u64, mut sheet: Sheet) {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..page.options.len() {
+        let x: view office_files.Xml = page.options[i]
+        for id in x.elements(x.root()) {
+            if x.local(id) != "ExcelName" { continue }
+            let name = child_text(x, id, "Name") ?? ""
+            let formula = child_text(x, id, "Formula") ?? ""
+            let own = child_count(x, id, "SheetIndex")
+            if own.is_some() && own != .Some(place + 1) || own.is_none() && place > 0 { continue }
+            if name == "_FilterDatabase" && own.is_some() {
+                if area_of(formula) is .Some(area) { r.add_plain_filter(area, [], place, mut sheet) }
+            } else { r.add_name(name, formula, own.map() { move _ => place }, child_flag(x, id, "Hidden"), mut taken) }
+        }
+    }
+}
+
+/// Follows what `@page` says about the paper.
+fn Page.read_style(mut p: Page, text: str) {
+    let at: u64 = 0
+    while next_declaration(text, mut at) is .Some(own) {
+        let inches: Option<f64> = css_length(own.value).map() { move points => points / 72.0 }
+        match own.name {
+            "margin" => {
+                let sides: Vec<f64> = []
+                for word in css_words(own.value) { if css_length(word) is .Some(points) { sides.push(points / 72.0) } }
+                if sides.len() == 1 || sides.len() == 2 || sides.len() == 4 {
+                    p.margins.top = .Some(sides[0])
+                    p.margins.right = .Some(sides[1 % sides.len()])
+                    p.margins.bottom = .Some(sides[2 % sides.len()])
+                    p.margins.left = .Some(sides[3 % sides.len()])
+                }
+            }
+            "mso-header-margin" => { p.margins.header = inches }
+            "mso-footer-margin" => { p.margins.footer = inches }
+            "mso-header-data" => { p.texts[0] = page_text(css_text(own.value)) }
+            "mso-footer-data" => { p.texts[1] = page_text(css_text(own.value)) }
+            "mso-horizontal-page-align" => { p.is_centered_across = own.value == "center" }
+            "mso-vertical-page-align" => { p.is_centered_down = own.value == "center" }
+            "mso-page-orientation" | "size" => if std.text.ascii_lower_str(own.value).contains("landscape") {
+                let setup = std.mem.replace(mut p.setup, .None) ?? Element.new("pageSetup")
+                setup.set("orientation", "landscape")
+                p.setup = .Some(setup)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How wide a column is for this many characters.
+fn width_for(chars: u64) -> f64 { if chars < 58 { chars.to_f64() * 1.05 + 1.7 } else { 62.0 } }
+
+fn WebPage.write_columns(mut page: WebPage, mut settings: Settings, mut r: XmlBook) {
+    let deepest: u32 = 0
+    for (col, own) in page.columns.entries_cloned() {
+        let width: f64 = if own.points is .Some(points) { chars_of(points) } else { width_for(own.chars) }
+        if own.points.is_none() && width < 9.140625 { width = 9.140625 }
+        let is_own = own.points.is_some() || width > 9.140625
+        let flags = (if own.is_hidden { 1u16 } else { 0 }) | (if is_own { 2u16 } else { 0 }) | own.level.to_u16() << 8
+        deepest = std.num.max(deepest, own.level)
+        let look = page.look_number(own.look, .None, mut r)
+        let last = settings.columns.len()
+        if last > 0 {
+            let before = settings.columns[last - 1]
+            if before.last == col && before.width == width && before.flags == flags && before.look == look {
+                settings.columns[last - 1].last = col + 1
+                continue
+            }
+        }
+        settings.columns.push(ColumnSpan { first: col + 1, last: col + 1, width, look, flags })
+    }
+    if deepest > 0 { settings.levels.cols = deepest + 1 }
+    let rows: u32 = 0
+    for (_, own) in page.rows.entries_cloned() { rows = std.num.max(rows, own.level) }
+    if rows > 0 { settings.levels.rows = rows + 1 }
+}
+
+/// Puts the cells in order, each once. Joined cells with something else under them come apart, so that nothing is hidden.
+fn WebPage.sort_values(mut page: WebPage) {
+    let is_sorted = true
+    for i in 1..page.values.len() {
+        let before = (page.values[i - 1].row, page.values[i - 1].col)
+        if before.0 > page.values[i].row || (before.0 == page.values[i].row && before.1 >= page.values[i].col) { is_sorted = false }
+    }
+    if is_sorted { return }
+    page.values.sort_by() { (a: WebValue, b: WebValue) -> Ordering =>
+        if a.row != b.row { a.row.cmp(b.row) } else if a.col != b.col { a.col.cmp(b.col) } else { a.cover.is_some().cmp(b.cover.is_some()) }
+    }
+    let broken: std.BTreeSet<u64> = std.BTreeSet.new()
+    let out: Vec<WebValue> = Vec.with_capacity(page.values.len())
+    for own in std.mem.take(mut page.values) {
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].row == own.row && out[last].col == own.col {
+                if own.cover is .Some(merge) { broken.insert(merge) }
+                continue
+            }
+        }
+        out.push(own.clone())
+    }
+    page.values = out
+    if broken.is_empty() { return }
+    let merges: Vec<sheet_model.Area> = []
+    for i in 0..page.merges.len() { if !broken.contains(i) { merges.push(page.merges[i]) } }
+    page.merges = merges
+}
+
+fn WebRow.look(own: WebRow) -> RowLook { RowLook { height: own.height, is_hidden: own.is_hidden, level: own.level.to_u8() } }
+
+fn WebPage.write_rows(mut page: WebPage, mut sheet: Sheet) {
+    let at: u64 = 0
+    let rows = page.rows.entries_cloned()
+    let place: u64 = 0
+    let values = std.mem.take(mut page.values)
+    while at < values.len() || place < rows.len() {
+        let row = if at == values.len() { rows[place].0 } else if place == rows.len() { values[at].row } else { std.num.min(rows[place].0, values[at].row) }
+        let look = RowLook {}
+        if place < rows.len() && rows[place].0 == row {
+            look = rows[place].1.look()
+            place += 1
+        }
+        sheet.cells.row(row, look)
+        while at < values.len() && values[at].row == row {
+            sheet.cells.cell(values[at].col, values[at].look, values[at].content.clone(), values[at].formula.clone())
+            at += 1
+        }
+    }
+}

@@ -1,12 +1,34 @@
-/// `sheet_xls`: reads .xls workbooks of Excel 5 to 2003, and makes new workbooks of them.
+/// `sheet_xls`: reads .xls workbooks of Excel 2 to 2003, and makes new workbooks of them.
 ///
 /// [[convert_xls]] reads a whole file: [[Links]], [[Globals]] and formats first, then each sheet with [[SheetCells]], [[SheetReader]],
-/// [[RuleReader]], [[ListReader]] and [[ShapeReader]], and the charts that its shapes hold. What `sheet_older` has in common for the
-/// older formats becomes the new file. [[convert_xls_with]] can also draw the pictures of older Macs.
+/// [[RuleReader]], [[ListReader]], [[PivotReader]] and [[ShapeReader]] with [[OldShapes]], and the charts that its shapes hold. What
+/// `sheet_older` has in common for the older formats becomes the new file. [[convert_xls_with]] can also draw the pictures of older
+/// Macs, and [[convert_locked_xls]] opens a file with its password.
 ///
 /// Different from Rust on purpose:
-/// - It says itself that a file has a password, and takes the progress that Rust has as a global. A long file can be stopped.
+/// - Files with a password open with it, in all the ways that Excel had: a pattern of 16 bytes, and RC4 with MD5 or SHA-1. Those
+///   that Excel locks by itself, as only their structure has a password, open without one. Rust opens none of them.
+/// - Files of Excel 2, 3 and 4 open, also workbooks of Excel 4 with several sheets: [[later_stream]] makes the records of Excel 5 of
+///   them. So do sheets of any version that have no container around them, which many programs write; without a code page their texts
+///   are read as UTF-8 when all of them can be. Rust refuses all of these. A file that is only a chart, only macros or only a list of
+///   files says so.
+/// - Shapes, text boxes, groups, pictures, controls and charts in sheets of Excel 5 and 95, and the shapes and pictures of Excel 3 and
+///   4, come along: [[OldShapes]] writes the drawing of Excel 97 for them. Rust leaves them out. Controls without a text, the macros
+///   of buttons and the charts in sheets of Excel 3 and 4 are left out, and a note says so.
+/// - Excel 5 and 95 had other colors than Excel 97 for the numbers from 24. A file that uses them brings them along, and the color of
+///   the grid is the one that is most like that of the file. Rust shows the colors of Excel 97, and takes the grid's for a number.
+/// - It takes the progress that Rust has as a global. A long file can be stopped.
 /// - A damaged container is read as far as `office_files` can, which is more often than in Rust.
+/// - Pivot tables of Excel 97 to 2003 stay pivot tables, with their source, fields, groups, calculations, filters, settings and the
+///   copy of their data. Those about cubes, databases and scenarios, those of Excel 5 and 95, and damaged ones become ordinary cells,
+///   and a note names their sheet. In Rust all of them become cells. The formats of their single parts are only in the cells.
+/// - The title, the author, the dates and what else a file says about itself come along, also properties that people added. Rust
+///   leaves them out.
+/// - The picture behind the cells of a sheet stays there, and the scenarios of a sheet come along with their values. So
+///   do the pictures in headers and footers, with their size and what is cut off. Rust leaves all of these out. The scenarios of
+///   Excel 5 and 95 are left out with a note.
+/// - Every sheet of Excel 5 and 95 has a list of links of its own, which its formulas count from one, and their texts have the letters
+///   of the file. Rust has one list for all sheets, so that such formulas lead elsewhere, and reads the texts as Western ones.
 /// - Pictures of older Macs (PICT) stay as they are, unless [[convert_xls_with]] gets something that draws them.
 /// - A point of a chart has one label. For a damaged file Rust writes several with one number, and Excel refuses that.
 /// - A sheet or a view that has several records about its panes has the first one. Rust writes them all.
@@ -15,7 +37,7 @@
 /// - The limits of an axis with dates, which such a file counts in days, months or years, become days, and the other axis meets it on
 ///   the day that the file says. Where a logarithmic axis is met, and its steps, are powers of ten. A pie with a second one keeps the
 ///   lines between them, and the labels that a chart of Excel 95 remembers are read as that version writes them.
-/// - Shapes and pictures keep the link that a click on them follows. That shapes from before Excel 97 are left out is always said.
+/// - Shapes and pictures keep the link that a click on them follows. Links to a sheet or a name that had to change lead to the new one.
 /// - Areas that end before they start are left out or turned. In Rust their size is a number below zero.
 /// - A number that lies exactly between two shortest texts gets the even digit, as in all packages. It is the same number.
 /// - Limits for damaged files: 64 MiB of settings for the workbook and for each sheet, 65,000 fonts and 65,000 number formats,

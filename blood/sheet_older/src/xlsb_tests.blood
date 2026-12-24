@@ -186,7 +186,8 @@ test "drawings, tables, notes and other workbooks come along" {
             The macros are left out. To keep them, save as a file that ends in .xlsm.
             Connections to data outside of the workbook are left out.
             Slicers and timelines are left out.
-            Pivot tables are now ordinary cells with the values they had.
+            A pivot table on the sheet "Data" is now ordinary cells with the values it had, because the file says something about it that an .xlsx cannot have or that cannot be read.
+            A chart of a pivot table is now an ordinary chart with the values it had.
             1 formula could not be read. The last value stays instead.
             """
     }
@@ -237,15 +238,15 @@ test "macros are kept only where they can be" {
     }
 }
 
-test "a file with a password says so" {
+test "a file that nobody can unlock says so" {
     let file = office_files.CompoundFile.new(.Small)
     file.put("EncryptionInfo", b"about it")?
     file.put("EncryptedPackage", b"nobody can read this")?
-    assert file_outcome(file.write()?) == PASSWORD_PROTECTED
+    assert file_outcome(file.write()?) == UNKNOWN_LOCK
     let other = office_files.CompoundFile.new(.Small)
     other.put("Workbook", b"an .xls")?
     let answer = file_outcome(other.write()?)
-    assert answer != PASSWORD_PROTECTED && answer != "done"
+    assert answer != UNKNOWN_LOCK && answer != "done"
 }
 
 test "work that somebody stopped ends" {
@@ -549,5 +550,44 @@ test "a binary part that a damaged file calls a drawing, a chart or a theme is l
         let package = sample()?
         package.set("xl/drawings/drawing1.xml", std.bytes.of_str("<xdr:wsDr"))
         assert outcome(package, office_files.Progress.new()).starts_with("xl/drawings/drawing1.xml: ")
+    }
+}
+
+/// The format has two bytes for rows here, also in an .xlsb: [MS-XLSB] 2.5.120 and 2.5.121. Excel writes an error for a place after them.
+test "names of other workbooks have rows of two bytes" {
+    let cell = ByteReader.new(Data.new().n8([0x3A]).n16(0).n16(0).n16(65535).n16(2).bytes)
+    assert read_place(mut cell, ["S"]) == .Some("S!$$C$$65536")
+    let area = ByteReader.new(Data.new().n8([0x3B]).n16(0).n16(0).n16(4).n16(9).n16(0).n16(1).bytes)
+    assert read_place(mut area, ["S"]) == .Some("S!$$A$$5:$$B$$10")
+    let lost = ByteReader.new([0x1Cu8, 0x17])
+    assert read_place(mut lost, ["S"]) == .Some("#REF!")
+}
+
+test "links lead to the names that sheets have now" {
+    let links = NameLinks.new()
+    links.move_sheet("Q1:Q2", "Q1_Q2")
+    links.move_sheet("It's/on", "It's_on")
+    links.move_sheet("Same", "Same")
+    assert links.place_now("'Q1:Q2'!A1") == "Q1_Q2!A1"
+    assert links.place_now("q1:q2!A1:B2") == "Q1_Q2!A1:B2"
+    assert links.place_now("'It''s/on'!C3") == "'It''s_on'!C3"
+    assert links.place_now("Same!A1") == "Same!A1" && links.place_now("Rate") == "Rate" && links.place_now("!") == "!"
+}
+
+test "scenarios of a binary workbook stay in their sheet" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        put(mut sheet, 500, Data.new().n16(0).n16(0xFFFF).n32([1, 4, 5, 1, 2]))
+        put(mut sheet, 502, Data.new().n16(1).n32([0, 1]).text("Best").text("Hope").text("Me"))
+        put(mut sheet, 504, Data.new().n32([2, 1, 0, 0]).n16(0).text("10"))
+        put(mut sheet, 504, Data.new().n32([1048576, 1, 0, 0]).n16(0).text("far"))
+        // One that is cut short, whose cell is not one of the scenario before it.
+        put(mut sheet, 502, Data.new().n16(1).n32([0]))
+        put(mut sheet, 504, Data.new().n32([7, 1, 0, 0]).n16(0).text("99"))
+        put(mut sheet, 503, Data.new())
+        put(mut sheet, 501, Data.new())
+        let made = with_sheet(sheet)?
+        assert what_is_wrong(made.bytes)? == "" && made.notes.contains(LOST_SCENARIOS)
+        assert first_sheet(made)?.contains("<scenarios current=\"0\" sqref=\"B5:C6\"><scenario name=\"Best\" hidden=\"1\" count=\"1\" user=\"Me\" comment=\"Hope\"><inputCells r=\"B3\" val=\"10\"/></scenario></scenarios>")
     }
 }

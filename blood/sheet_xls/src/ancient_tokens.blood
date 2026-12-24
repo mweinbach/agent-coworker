@@ -1,0 +1,247 @@
+/// Formulas of Excel 2 to 4 as those of Excel 5.
+///
+/// They have shorter numbers, and say before and behind a reference to another sheet which one it is.
+namespace sheet_xls
+
+/// What a record about links stands for.
+enum OldTarget {
+    /// The sheet itself.
+    This,
+    /// Another sheet of the same workbook of Excel 4, by its name.
+    Sibling(str),
+    Outside,
+}
+
+struct OldLink { target: OldTarget, names: u64 = 0 }
+
+/// What the number of a name stands for. Names of the sheet and of other files share one list.
+enum OldUse {
+    /// The place in the list of all names, counted from one.
+    Own(u64),
+    /// The number of a link from zero, and of the name behind it from one.
+    Outer { link: u64, number: u64 },
+    /// A name of another sheet of the workbook.
+    Sibling { link: u64, name: str },
+    Missing,
+}
+
+/// What the formulas of a sheet need to become newer.
+struct OldPlaces {
+    level: u8
+    /// The number of the sheet in the new workbook.
+    sheet: u64
+    links: Vec<OldLink> = []
+    uses: Vec<OldUse> = []
+    /// How many links of other sheets stand before those of this one in the list of the workbook, which its names use.
+    base: u64 = 0
+}
+
+/// The sheets of the workbook, and their names, by small letters.
+struct OldBook {
+    sheets: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The numbers of names from one, by the number of their sheet and their text.
+    names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+fn OldBook.name_key(sheet: u64, name: str) -> str { "$sheet ${std.text.lower(name)}" }
+
+/// Whether a formula belongs to a cell or to a name.
+@derive(Copy, Eq)
+enum OldOwner { Cell, Name }
+
+/// Functions that had a fixed number of arguments and have another one since then, with the old number.
+const GROWN: [(u16, u8); 6] = [(14, 2), (70, 1), (101, 3), (102, 3), (197, 1), (220, 2)]
+
+/// Turns the tokens of a formula into those of Excel 5. None when it has something that was only in macros, or is damaged.
+fn OldPlaces.tokens(p: OldPlaces, book: OldBook, old: [u8], owner: OldOwner) -> Option<Vec<u8>> {
+    let r = sheet_older.ByteReader.new(old)
+    let out = std.bytes.Bytes.with_capacity(old.len + 16)
+    let link: Option<u64> = .None
+    let is_first = p.level == 2
+    while !r.is_empty() {
+        if out.len() > 0xF000 { return .None }
+        let first = r.u8()?
+        let token = if first >= 0x40 { first & 0x1F | 0x20 } else { first }
+        match token {
+            0x01 | 0x02 => {
+                out.push_byte(first)
+                out.push_u16_le(r.u16()?)
+                out.push_u16_le(if is_first { r.u8()?.to_u16() } else { r.u16()? })
+            }
+            0x17 => {
+                let size = r.u8()?
+                out.push_byte(first)
+                out.push_byte(size)
+                out.push_bytes(r.take(size.to_u64())?)
+            }
+            0x19 => push_attribute(mut r, p.level, mut out)?
+            0x1A => {
+                r.skip(if is_first { 4 } else { 6 })?
+                let number = r.i16()?
+                r.skip(if is_first { 1 } else { 2 })?
+                if number == 0 { return .None }
+                // Below zero for sheets of the same workbook.
+                link = .Some((if number < 0 { -number.to_i32() } else { number.to_i32() }).to_u64() - 1)
+                if link is .Some(at) && at >= p.links.len() { return .None }
+            }
+            0x1B => {
+                r.skip(if is_first { 3 } else { 4 })?
+                link = .None
+            }
+            0x1C | 0x1D => {
+                out.push_byte(first)
+                out.push_byte(r.u8()?)
+            }
+            0x1E => {
+                out.push_byte(first)
+                out.push_bytes(r.take(2)?)
+            }
+            0x1F => {
+                out.push_byte(first)
+                out.push_bytes(r.take(8)?)
+            }
+            0x20 => {
+                r.skip(if is_first { 6 } else { 7 })?
+                out.push_byte(first)
+                out.push_bytes([0u8, 0, 0, 0, 0, 0, 0])
+            }
+            0x21 => {
+                let number = if p.level < 4 { r.u8()?.to_u16() } else { r.u16()? }
+                let count: Option<u8> = .None
+                for (grown, own) in GROWN { if grown == number { count = .Some(own) } }
+                if count is .Some(own) {
+                    out.push_byte(first + 1)
+                    out.push_byte(own)
+                } else {
+                    out.push_byte(first)
+                }
+                out.push_u16_le(number)
+            }
+            0x22 => {
+                out.push_byte(first)
+                out.push_byte(r.u8()?)
+                out.push_u16_le(if p.level < 4 { r.u8()?.to_u16() } else { r.u16()? })
+            }
+            0x23 => {
+                let number = r.len16()?
+                r.skip(if is_first { 5 } else { 8 })?
+                p.push_name(book, number, first, owner, mut out)?
+            }
+            0x24 | 0x2C => p.push_place(book, link, first, r.take(3)?, owner, mut out)?
+            0x25 | 0x2D => p.push_place(book, link, first, r.take(6)?, owner, mut out)?
+            0x26 | 0x27 | 0x28 => {
+                r.skip(if is_first { 3 } else { 4 })?
+                out.push_byte(first)
+                out.push_u32_le(0)
+                out.push_u16_le(if is_first { r.u8()?.to_u16() } else { r.u16()? })
+            }
+            0x29 | 0x2E | 0x2F => {
+                out.push_byte(first)
+                out.push_u16_le(if is_first { r.u8()?.to_u16() } else { r.u16()? })
+            }
+            0x2A => {
+                out.push_byte(first)
+                out.push_bytes(r.take(3)?)
+            }
+            0x2B => {
+                out.push_byte(first)
+                out.push_bytes(r.take(6)?)
+            }
+            _ => {
+                if token < 0x03 || token > 0x16 { return .None }
+                out.push_byte(first)
+            }
+        }
+    }
+    .Some(out.into_vec())
+}
+
+/// What steers the calculation, which has numbers of one byte in Excel 2.
+fn push_attribute(mut r: sheet_older.ByteReader, level: u8, mut out: std.bytes.Bytes) -> Option<()> {
+    let kind = r.u8()?
+    if level > 2 {
+        let own = r.u16()?
+        // Spaces had no place in Excel 3. They were only in macros.
+        if level == 3 && kind & 0x40 != 0 { return .Some(()) }
+        out.push_byte(0x19)
+        out.push_byte(kind)
+        out.push_u16_le(own)
+        if kind & 0x44 == 4 { out.push_bytes(r.take(2 * (own.to_u64() + 1))?) }
+        return .Some(())
+    }
+    let own = r.u8()?
+    out.push_byte(0x19)
+    out.push_byte(kind & 0x3F)
+    out.push_u16_le(own.to_u16())
+    if kind & 4 != 0 { for byte in r.take(own.to_u64() + 1)? { out.push_u16_le(byte.to_u16()) } }
+    .Some(())
+}
+
+/// The number that formulas have for a link in the list that their owner uses, below zero for this workbook.
+fn OldPlaces.link_number(p: OldPlaces, link: u64, owner: OldOwner) -> Option<u16> {
+    let number = link + 1 + (if owner == .Name { p.base } else { 0 })
+    if number > 0x7FFF { .None } else { .Some(number.to_u16()) }
+}
+
+fn below_zero(number: u16) -> u16 { (0x10000 - number.to_u32() & 0xFFFF).to_u16() }
+
+/// A cell or an area, with its sheet if that is another one. Names need the sheet always.
+fn OldPlaces.push_place(p: OldPlaces, book: OldBook, link: Option<u64>, first: u8, place: [u8], owner: OldOwner, mut out: std.bytes.Bytes) -> Option<()> {
+    let number: u16 = 0xFFFF
+    let sheet: u64 = p.sheet
+    if link is .Some(at) {
+        number = p.link_number(at, owner)?
+        match p.links[at].target {
+            .This => { number = below_zero(number) }
+            .Sibling(name) => {
+                number = below_zero(number)
+                sheet = book.sheets.get_cloned(std.text.lower(name)) ?? 0xFFFF
+            }
+            .Outside => { sheet = 0 }
+        }
+    }
+    if owner == .Cell && sheet == p.sheet && number >= 0x8000 {
+        out.push_byte(first)
+        out.push_bytes(place)
+        return .Some(())
+    }
+    out.push_byte(first & 0x60 | 0x1A | (if place.len > 3 { 1u8 } else { 0 }))
+    out.push_u16_le(number)
+    out.push_u64_le(0)
+    out.push_u16_le(sheet.to_u16())
+    out.push_u16_le(sheet.to_u16())
+    out.push_bytes(place)
+    .Some(())
+}
+
+fn OldPlaces.push_name(p: OldPlaces, book: OldBook, number: u64, first: u8, owner: OldOwner, mut out: std.bytes.Bytes) -> Option<()> {
+    if number == 0 || number > p.uses.len() { return .None }
+    let link: u16 = 0
+    let index: u64 = 0
+    match p.uses[number - 1] {
+        .Own(own) => {
+            if own > 0xFFFF { return .None }
+            out.push_byte(first)
+            out.push_u16_le(own.to_u16())
+            for _ in 0..12u64 { out.push_byte(0) }
+            return .Some(())
+        }
+        .Outer { link: at, number: own } => {
+            link = p.link_number(at, owner)?
+            index = own
+        }
+        .Sibling { link: at, name } => {
+            link = below_zero(p.link_number(at, owner)?)
+            let .Sibling(sheet) = p.links[at].target else { return .None }
+            index = book.names.get_cloned(OldBook.name_key(book.sheets.get_cloned(std.text.lower(sheet))?, name))?
+        }
+        .Missing => return .None
+    }
+    if index > 0xFFFF { return .None }
+    out.push_byte(first & 0x60 | 0x19)
+    out.push_u16_le(link)
+    out.push_u64_le(0)
+    out.push_u16_le(index.to_u16())
+    for _ in 0..12u64 { out.push_byte(0) }
+    .Some(())
+}

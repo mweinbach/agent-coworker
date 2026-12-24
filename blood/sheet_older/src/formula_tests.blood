@@ -3,12 +3,14 @@ namespace sheet_older
 struct KnownNames { table: TableName }
 
 impl Names for KnownNames {
+    fn page(names: KnownNames) -> u16 { 1251 }
     fn sheet(names: KnownNames, link: u16) -> Option<str> { if link == 0 { .Some("Data") } else if link == 1 { .Some("'My sheet'") } else { .None } }
     fn old_sheet(names: KnownNames, link: i16, first: u16, last: u16) -> Option<str> { .None }
     fn name(names: KnownNames, number: u32) -> Option<str> { if number == 1 { .Some("Rate") } else { .None } }
     fn outer_name(names: KnownNames, link: u16, number: u32) -> Option<str> { if number == 1 { .Some("_xlfn.IFERROR") } else { .None } }
     fn table(names: KnownNames, number: u32) -> Option<str> { if number == 1 { .Some(names.table.name.clone()) } else { .None } }
     fn table_column(names: KnownNames, number: u32, column: u64) -> Option<str> { text_at(names.table.columns, column) }
+    fn pivot_name(names: KnownNames, number: u32) -> Option<str> { .None }
 }
 
 fn known_names() -> KnownNames { KnownNames { table: TableName { name: "Sales", columns: ["City", "Net [EUR]"] } } }

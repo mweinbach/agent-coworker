@@ -1,0 +1,53 @@
+/// The ciphers against the examples that were published with them.
+namespace sheet_older
+
+fn as_hex(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len { for half in [bytes[i] >> 4, bytes[i] & 15] { out.push("0123456789abcdef"[half.to_u64()..half.to_u64() + 1]) } }
+    out
+}
+
+test "RC4 gives the streams of its examples" {
+    for own in [("Key", "Plaintext", "bbf316e8d940af0ad3"), ("Wiki", "pedia", "1021bf0420"), ("Secret", "Attack at dawn", "45a01f645fc35b383552544b9bf5")] {
+        let bytes = std.bytes.of_str(own.1)
+        let first = Rc4.new(std.bytes.of_str(own.0))
+        first.apply(mut bytes)
+        assert as_hex(bytes) == own.2
+        let rest = from_hex(own.2)[2..].to_vec()
+        let c = Rc4.new(std.bytes.of_str(own.0))
+        c.skip(2)
+        c.apply(mut rest)
+        assert rest == std.bytes.of_str(own.1)[2..].to_vec()
+    }
+}
+
+test "AES unlocks the examples of FIPS 197 and SP 800-38A" {
+    let key = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    for own in [(16u64, "69c4e0d86a7b0430d8cdb78070b4c55a"), (24u64, "dda97ca4864cdfe06eaf70a0ec0d7191"), (32u64, "8ea2b7ca516745bfeafc49904b496089")] {
+        let block = from_hex(own.1)
+        let .Some(r) = AesReader.new(key[..own.0]) else { fail error("no key") }
+        r.unlock_blocks(mut block)
+        assert as_hex(block) == "00112233445566778899aabbccddeeff"
+    }
+    let chained = from_hex("f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d")
+    let .Some(own) = AesReader.new(from_hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")) else { fail error("no key") }
+    own.unlock_chain(key[..16], mut chained)
+    assert as_hex(chained) == "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+    assert AesReader.new(key[..15]).is_none() && AesReader.new([]).is_none()
+}
+
+test "Blowfish gives its examples" {
+    let zero = Blowfish.new([0u8, 0, 0, 0, 0, 0, 0, 0])
+    assert zero.locked([0, 0]) == [0x4EF99745u32, 0x6198DD78u32]
+    assert Blowfish.new(from_hex("0123456789abcdef")).locked([0x11111111, 0x11111111]) == [0x61F9C380u32, 0x2281B096u32]
+    // The stream of the examples of Eric Young, where the last block is cut short.
+    let stream = from_hex("e73214a2822139caf26ecf6d2eb9e76e3da3de04d1517200519d57a6c3")
+    Blowfish.new(from_hex("0123456789abcdeff0e1d2c3b4a59687")).unlock_stream(from_hex("fedcba9876543210"), mut stream)
+    assert stream == from_hex("37363534333231204e6f77206973207468652074696d6520666f722000")
+}
+
+test "keys are stretched as in RFC 6070" {
+    let progress = office_files.Progress.new()
+    assert as_hex(stretched_key(b"password", b"salt", 2, 20, progress)?) == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+    assert as_hex(stretched_key(b"passwordPASSWORDpassword", b"saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 25, progress)?) == "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"
+}

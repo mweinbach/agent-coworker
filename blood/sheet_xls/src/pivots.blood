@@ -1,0 +1,379 @@
+/// The pivot tables of a sheet.
+namespace sheet_xls
+
+/// Pivot tables that one sheet may have.
+const MAX_SHEET_PIVOTS: u64 = 2000
+
+/// What the first record says about a pivot table.
+struct PivotSize {
+    area: sheet_model.Area
+    first_header_row: u32
+    first_data_row: u32
+    first_data_col: u32
+    data: u16
+    fields: u64
+    rows: u64
+    columns: u64
+    pages: u64
+    values: u64
+    flags: u32
+}
+
+/// A pivot table while its records are read. Those of its fields follow each other, so the last field is the one that is meant.
+struct RawPivot {
+    size: PivotSize
+    own: sheet_model.Pivot
+    /// The number formats of the fields.
+    formats: Vec<str> = []
+    /// The items of each field by their places, as the lines name them.
+    axes: u64 = 0
+    /// How many of the two lists of lines were read.
+    lists: u64 = 0
+    pages: Vec<(u16, u16)> = []
+    data: Vec<RawData> = []
+    look: sheet_older.PivotLook = sheet_older.PivotLook {}
+    /// Something in it isn't understood here.
+    is_strange: bool = false
+}
+
+/// A value that is shown, whose item is a place in the list of its field until all fields are known.
+struct RawData { own: sheet_model.DataField, item: u16 }
+
+struct PivotReader { tables: Vec<RawPivot> = [], more: u64 = 0 }
+
+/// Functions by the numbers that values have.
+const VALUE_FUNCTIONS: [sheet_model.PivotFunction; 11] = [.Sum, .Count, .Average, .Max, .Min, .Product, .CountNumbers, .StdDev, .StdDevP, .Var, .VarP]
+/// Functions by the bits that subtotals have, from the second one on.
+const SUBTOTALS: [sheet_model.PivotFunction; 11] = [.Sum, .Count, .Average, .Max, .Min, .Product, .CountNumbers, .StdDev, .StdDevP, .Var, .VarP]
+/// Functions by the numbers that lines have, from 2 on.
+const LINE_FUNCTIONS: [sheet_model.PivotFunction; 11] = [.Sum, .Count, .CountNumbers, .Average, .Max, .Min, .Product, .StdDev, .StdDevP, .Var, .VarP]
+const SHOWN_AS: [sheet_model.ShowAs; 9] = [
+    .Normal, .Difference, .PercentOf, .PercentDifference, .RunningTotal, .PercentOfRow, .PercentOfColumn, .PercentOfTotal, .Index,
+]
+fn value_function(number: u64) -> Option<sheet_model.PivotFunction> { if number < VALUE_FUNCTIONS.len() { .Some(VALUE_FUNCTIONS[number]) } else { .None } }
+
+/// Stands for no text.
+const NO_TEXT: u16 = 0xFFFF
+
+/// A text whose length stands apart from it.
+fn read_name(mut r: sheet_older.ByteReader, count: u16) -> Option<str> { if count == NO_TEXT { .None } else { r.text(count.to_u64()) } }
+
+/// Reads a record if it is about a pivot table.
+fn PivotReader.read(mut p: PivotReader, record: Record, g: Globals) {
+    if record.kind == 0xB0 {
+        let at = p.tables.len()
+        if at >= MAX_SHEET_PIVOTS || g.letters.is_old() { p.more += 1 } else {
+            match read_pivot_size(record) { .Some(own) => p.tables.push(own), .None => p.more += 1 }
+        }
+        return
+    }
+    if p.tables.is_empty() || p.more > 0 && g.letters.is_old() { return }
+    let last = p.tables.len() - 1
+    if p.tables[last].read(record, g).is_none() { p.tables[last].is_strange = true }
+}
+
+fn read_pivot_size(record: Record) -> Option<RawPivot> {
+    let r = record.reader()
+    let (top, bottom) = (r.u16()?.to_u32(), r.u16()?.to_u32())
+    let (left, right) = (r.u16()?.to_u32(), r.u16()?.to_u32())
+    if bottom < top || right < left { return .None }
+    let first_header_row = r.u16()?.to_u32().saturating_sub(top)
+    let first_data_row = r.u16()?.to_u32().saturating_sub(top)
+    let first_data_col = r.u16()?.to_u32().saturating_sub(left)
+    let data = r.u16()?
+    r.skip(2)?
+    // Whether the names of the values are in the rows is also in the list of the fields there.
+    r.skip(4)?
+    let size = PivotSize {
+        area: sheet_model.Area.new(top, left, bottom, right), first_header_row, first_data_row, first_data_col, data, fields: r.len16()?, rows: r.len16()?
+        columns: r.len16()?, pages: r.len16()?, values: r.len16()?, flags: 0
+    }
+    r.skip(4)?
+    size.flags = r.u16()?.to_u32()
+    r.skip(2)?
+    let (name, values) = (r.u16()?, r.u16()?)
+    let own = sheet_model.Pivot {
+        name: read_name(mut r, name) ?? "", area: size.area, first_header_row, first_data_row, first_data_col, total_row: has_bit(size.flags, 1)
+        total_column: has_bit(size.flags, 0), show_headers: true, indent: 1, style: sheet_model.PivotStyle { name: .None }, fits_columns: has_bit(size.flags, 9)
+    }
+    own.captions.values = read_name(mut r, values) ?? "Values"
+    .Some(RawPivot { size, own })
+}
+
+/// Reads a record of a pivot table. None when it can't be read, or when it is about a cube.
+fn RawPivot.read(mut p: RawPivot, record: Record, g: Globals) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0xB1 => {
+            r.skip(4)?
+            let bits = r.u16()?.to_u32()
+            r.skip(2)?
+            let name = r.u16()?
+            if p.own.fields.len() >= p.size.fields { return .None }
+            let field = sheet_model.PivotField { caption: read_name(mut r, name), compact: false, outline: false, subtotal_on_top: false, default_subtotal: has_bit(bits, 0) }
+            for i in 0..SUBTOTALS.len() { if has_bit(bits, i.to_u32() + 1) { field.subtotals.push(SUBTOTALS[i]) } }
+            p.own.fields.push(field)
+            p.formats.push("General")
+        }
+        0xB2 => {
+            // Subtotals are items too, which come last.
+            if r.u16()? != 0 { return .Some(()) }
+            let flags = r.u16()?.to_u32()
+            let item = r.i16()?
+            let name = r.u16()?
+            if item < 0 || p.own.fields.is_empty() { return .None }
+            let at = p.own.fields.len() - 1
+            p.own.fields[at].items.push(sheet_model.PivotItem {
+                item: item.to_u32(), hidden: has_bit(flags, 0), collapsed: has_bit(flags, 1), gone: has_bit(flags, 4), caption: read_name(mut r, name)
+            })
+        }
+        0x100 => p.read_field(mut r, g)?
+        0xB4 => {
+            // The rows come first, unless there are none.
+            let is_row = p.axes == 0 && p.size.rows > 0
+            let axis: Vec<sheet_model.PivotAxis> = []
+            for _ in 0..(if is_row { p.size.rows } else { p.size.columns }) {
+                let field = r.i16()?
+                axis.push(if field == -2 { .Values } else if field >= 0 { .Field(field.to_u32()) } else { return .None })
+            }
+            if is_row { p.own.rows = axis } else { p.own.columns = axis }
+            p.axes += 1
+        }
+        0xB6 => {
+            for _ in 0..p.size.pages {
+                p.pages.push((r.u16()?, r.u16()?))
+                r.skip(2)?
+            }
+        }
+        0xC5 => {
+            let field = r.u16()?.to_u32()
+            let function = value_function(r.u16()?.to_u64())?
+            let shown = r.u16()?.to_u64()
+            if shown >= SHOWN_AS.len() { return .None }
+            let show_as = SHOWN_AS[shown]
+            let base = r.u16()?.to_u32()
+            let item = r.u16()?
+            let format = r.u16()?
+            let name = r.u16()?
+            p.data.push(RawData {
+                own: sheet_model.DataField {
+                    field, name: read_name(mut r, name) ?? "", function, show_as, base_field: if show_as.needs_field() { base } else { 0 }
+                    format: if format == 0 { .None } else { g.looks.number_code(format) }
+                }
+                item
+            })
+        }
+        0xB5 => {
+            let is_row = p.lists == 0
+            let lines = read_pivot_lines(record, if is_row { p.size.rows } else { p.size.columns })?
+            if is_row { p.own.row_lines = lines } else { p.own.column_lines = lines }
+            p.lists += 1
+        }
+        0xF1 => p.read_settings(mut r)?
+        // About fields and items of a cube.
+        0x80C | 0x80D | 0x80E | 0x80F => return .None
+        0x810 => {
+            r.skip(14)?
+            if r.long_text() is .Some(text) { if !text.is_empty() { p.own.captions.grand = .Some(text) } }
+        }
+        0x864 => p.read_more(record)?
+        _ => {}
+    }
+    .Some(())
+}
+
+/// Reads what newer versions know about a field.
+fn RawPivot.read_field(mut p: RawPivot, mut r: sheet_older.ByteReader, g: Globals) -> Option<()> {
+    let flags = r.u32()?
+    let (by, top) = (r.i16()?, r.i16()?)
+    let format = r.u16()?
+    if p.own.fields.is_empty() { return .None }
+    let at = p.own.fields.len() - 1
+    p.own.fields[at].show_empty = has_bit(flags, 0)
+    p.own.fields[at].outline = has_bit(flags, 21)
+    p.own.fields[at].blank_line = has_bit(flags, 22)
+    p.own.fields[at].subtotal_on_top = has_bit(flags, 23)
+    if has_bit(flags, 9) {
+        p.own.fields[at].order = if has_bit(flags, 10) { .Ascending } else { .Descending }
+        if by >= 0 { p.own.fields[at].order_by = .Some(by.to_u32()) }
+    }
+    if has_bit(flags, 11) && top >= 0 {
+        p.own.filters.push(sheet_model.PivotFilter { field: at.to_u32(), kind: .Top { count: (flags >> 24).to_f64(), top: has_bit(flags, 12) }, measure: top.to_u32() })
+    }
+    if format != 0 { p.formats[at] = g.looks.number_code(format) ?? "General" }
+    .Some(())
+}
+
+fn RawPivot.read_settings(mut p: RawPivot, mut r: sheet_older.ByteReader) -> Option<()> {
+    r.skip(2)?
+    let (error, missing) = (r.u16()?, r.u16()?)
+    r.skip(8)?
+    let pages = r.u16()?.to_u32()
+    let flags = r.u16()?.to_u32()
+    r.skip(6)?
+    p.own.page_across = has_bit(pages, 0)
+    p.own.page_wrap = pages >> 1 & 0xFF
+    p.own.merge_labels = has_bit(flags, 4)
+    let shown = read_name(mut r, error)
+    if has_bit(flags, 5) { p.own.captions.error = .Some(shown ?? "") }
+    let text = read_name(mut r, missing)
+    p.own.captions.missing = if has_bit(flags, 6) { text } else { .Some("0") }
+    .Some(())
+}
+
+/// Reads what Excel 2007 adds: its style, and the form of its labels.
+fn RawPivot.read_more(mut p: RawPivot, record: Record) -> Option<()> {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    r.skip(4)?
+    if r.u8()? != 0 { return .Some(()) }
+    match r.u8()? {
+        0x19 => {
+            let flags = r.u32()?
+            let more = r.u32()?
+            p.own.compact = has_bit(flags, 0)
+            p.own.outline = has_bit(flags, 1)
+            p.own.indent = more >> 4 & 0x7F
+            p.own.show_headers = !has_bit(more, 11)
+        }
+        0x1E => {
+            r.skip(6)?
+            let flags = r.u16()?.to_u32()
+            let count = r.len16()?
+            p.own.style = sheet_model.PivotStyle {
+                name: r.wide(count), row_headers: has_bit(flags, 4), column_headers: has_bit(flags, 5), row_stripes: has_bit(flags, 2)
+                column_stripes: has_bit(flags, 3)
+            }
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// The lines of the rows or columns, with so many levels.
+fn read_pivot_lines(record: Record, levels: u64) -> Option<Vec<sheet_model.PivotLine>> {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    let out: Vec<sheet_model.PivotLine> = []
+    while r.left() >= 8 + 2 * levels {
+        // So many items are those of the line before.
+        let same = r.len16()?
+        let kind = (r.u16()? & 0x7FFF).to_u64()
+        let depth = std.num.min(r.len16()?, levels)
+        let flags = r.u16()?.to_u32()
+        let line = sheet_model.PivotLine { data: flags >> 1 & 0xFF }
+        for level in 0..levels {
+            let place = r.u16()?
+            if level >= depth || level != line.path.len() { continue }
+            if level < same && !out.is_empty() && level < out[out.len() - 1].path.len() {
+                let item = out[out.len() - 1].path[level]
+                line.path.push(item)
+            } else if place != 0x7FFF { line.path.push(place.to_u32()) }
+        }
+        line.kind = match kind {
+            0 => .Item
+            1 => .Subtotal(.None)
+            13 => .Grand
+            14 => .Blank
+            _ => if kind < 13 { .Subtotal(.Some(LINE_FUNCTIONS[kind - 2])) } else { return .None }
+        }
+        if line.kind is .Grand { line.path = [] }
+        // An empty line has no items of its own. It is below those of the line before.
+        if line.kind is .Blank {
+            line.path = if out.is_empty() { [] } else { out[out.len() - 1].path.clone() }
+            line.path.truncate(depth)
+            line.data = 0
+        }
+        out.push(line)
+    }
+    .Some(out)
+}
+
+/// Puts the parts together. None when the pivot table names something that it doesn't have.
+fn RawPivot.finish(mut p: RawPivot) -> Option<sheet_model.Pivot> {
+    if p.is_strange || p.own.fields.len() != p.size.fields || p.data.len() != p.size.values || p.pages.len() != p.size.pages { return .None }
+    for (field, item) in p.pages {
+        if field.to_u64() >= p.own.fields.len() { return .None }
+        let page = sheet_model.PivotPage { field: field.to_u32() }
+        if item != 0x7FFD { page.item = .Some(p.own.fields[field.to_u64()].items.get_view(item.to_u64())?.item) }
+        let hidden = false
+        for own in p.own.fields[field.to_u64()].items { hidden = hidden || own.hidden }
+        if hidden && page.item.is_none() { p.own.fields[field.to_u64()].several = true }
+        p.own.pages.push(page)
+    }
+    for data in p.data {
+        let own = data.own.clone()
+        if own.show_as.needs_item() {
+            own.base_item = match data.item {
+                0x7FFB => .Previous
+                0x7FFC => .Next
+                item => {
+                    if own.base_field.to_u64() >= p.own.fields.len() { return .None }
+                    .Item(p.own.fields[own.base_field.to_u64()].items.get_view(item.to_u64())?.item)
+                }
+            }
+        }
+        p.own.data.push(own)
+    }
+    // Of several grand totals, each is for the next of the values.
+    let count = p.own.data.len()
+    number_totals(mut p.own.row_lines, count)
+    number_totals(mut p.own.column_lines, count)
+    // The older layout has a row for the names of the values also when nothing is in the columns.
+    p.look.is_classic = p.own.columns.is_empty() && p.own.first_data_row == 2
+    if p.own.is_empty() {
+        p.own.first_header_row = 0
+        p.own.first_data_row = 0
+        p.own.first_data_col = 0
+        p.own.row_lines = []
+        p.own.column_lines = []
+    }
+    .Some(p.own.clone())
+}
+
+fn number_totals(mut lines: Vec<sheet_model.PivotLine>, count: u64) {
+    let totals: u32 = 0
+    for i in 0..lines.len() {
+        if !(lines[i].kind is .Grand) { continue }
+        if totals.to_u64() < count { lines[i].data = totals }
+        totals += 1
+    }
+}
+
+/// What is known about the data of a pivot table: whether it was read, and its number in the new workbook.
+@derive(Copy)
+enum PivotState { Unread, Unreadable, Added(u64) }
+
+/// Reads the data with this number once, for the first pivot table that shows it.
+fn Globals.pivot_data(mut g: Globals, at: u64, formats: [str], progress: office_files.Progress, mut book: sheet_older.Book) -> Option<u64> fails { office_files.Error } {
+    if at >= g.pivots.len() { return .None }
+    match g.pivots[at].state {
+        .Added(number) => return .Some(number)
+        .Unreadable => return .None
+        .Unread => {}
+    }
+    g.pivots[at].state = .Unreadable
+    let source = g.pivots[at].source(g.links.names)?
+    let date1904 = book.properties.attribute("date1904") == .Some("1")
+    let stream = g.pivot_streams.remove(g.pivots[at].stream)?
+    let data = (read_pivot_data(stream, source, formats, date1904, progress)?)?
+    let number = book.add_pivot_data(data)?
+    g.pivots[at].state = .Added(number)
+    .Some(number)
+}
+
+/// Adds the pivot tables to the sheet. The cells of those that can't be read stay as they are.
+fn PivotReader.write(mut p: PivotReader, name: str, mut g: Globals, progress: office_files.Progress, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book) fails { office_files.Error } {
+    let plain = p.more
+    for own in mut p.tables {
+        let is_added = false
+        if own.finish() is .Some(pivot) {
+            if g.pivot_data(own.size.data.to_u64(), own.formats, progress, mut book)? is .Some(number) {
+                pivot.date1904 = book.properties.attribute("date1904") == .Some("1")
+                is_added = book.add_pivot(mut sheet, number, pivot, own.look)
+            }
+        }
+        if !is_added { plain += 1 }
+    }
+    book.note_plain_pivots(name, plain)
+}

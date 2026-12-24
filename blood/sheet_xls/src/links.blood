@@ -20,6 +20,54 @@ struct Links {
     /// The books by their address, and their sheets by number and name. Only for files from before Excel 97.
     known_books: std.BTreeMap<str, u64> = std.BTreeMap.new()
     known_sheets: std.BTreeMap<str, i32> = std.BTreeMap.new()
+    /// The places that the formulas of each sheet name. Before Excel 97 every sheet has a list of its own.
+    by_sheet: Vec<Vec<sheet_older.LinkPlace>> = []
+    /// The place that was read last, and where this workbook and add-ins are in the list of books, for the same files.
+    last: sheet_older.LinkPlace = sheet_older.LinkPlace { book: NO_BOOK, first: -1, last: -1 }
+    own_book: Option<u64> = .None
+    add_in: Option<u64> = .None
+    /// The names of books and items that were added, so that each is there once.
+    outer_names: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+/// Whether a record is about links to other sheets and files.
+fn is_about_links(kind: u16) -> bool { kind == 0x17 || kind == 0x23 || kind == 0x59 || kind == 0x5A }
+
+/// Reads the lists of links that every sheet from before Excel 97 has for itself.
+fn Links.read_sheets(mut links: Links, stream: [u8], entries: [Entry], letters: Letters, progress: office_files.Progress) fails { office_files.Error } {
+    let shared = std.mem.take(mut links.names.places)
+    let left = stream.len
+    let count: u64 = 0
+    for i in 0..entries.len {
+        links.by_sheet.push([])
+        if !entries[i].is_kept() { continue }
+        let at = entries[i].place
+        let depth: u64 = 0
+        let _ = next_record(stream, mut at)
+        while next_record(stream, mut at) is .Some(record) {
+            if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+            count += 1
+            if record.size() > left { break }
+            left -= record.size()
+            if record.kind == EOF {
+                if depth == 0 { break }
+                depth -= 1
+            } else if record.kind == BEGIN {
+                depth += 1
+            } else if depth == 0 && is_about_links(record.kind) {
+                let _ = links.read(record, letters)
+            }
+        }
+        links.by_sheet[i] = std.mem.take(mut links.names.places)
+    }
+    links.names.places = shared
+}
+
+/// Swaps the shared list of links and the one of a sheet, if that has one.
+fn Links.swap_sheet(mut links: Links, sheet: u64) {
+    if sheet >= links.by_sheet.len() || (links.by_sheet[sheet].is_empty()) { return }
+    let own = std.mem.take(mut links.by_sheet[sheet])
+    links.by_sheet[sheet] = std.mem.replace(mut links.names.places, own)
 }
 
 /// Reads a record if it is about links and names.
@@ -29,12 +77,14 @@ fn Links.read(mut links: Links, record: Record, letters: Letters) -> Option<()> 
         0x18 => links.read_name(record, letters)
         0x23 => links.read_outer_name(record, letters)
         0x59 => {
+            // Before Excel 97 it only has a count.
+            if letters.is_old() { return .Some(()) }
             let r = record.reader()
             r.skip(2)?
             links.names.known_sheet = r.len16() ?? 0
             .Some(())
         }
-        0x5A => links.read_known_cells(record)
+        0x5A => links.read_known_cells(record, letters)
         0x1AE => links.read_book(record, letters)
         0x894 => links.read_comment(record)
         _ => .None
@@ -112,13 +162,25 @@ fn Links.read_old_place(mut links: Links, record: Record, letters: Letters) -> O
     let count = r.u8()?.to_u64()
     let mark: u8 = if r.is_empty() { 0 } else { r.data[r.at] }
     let place = sheet_older.LinkPlace { book: 0, first: -1, last: -1 }
-    if mark == 2 || mark == 3 {
+    if mark == 0 || (mark >= 2 && mark <= 4) {
         // A sheet of this workbook, whose number the formula has.
-        place.book = links.add(.Own)
+        place.book = links.own_book ?? links.add(.Own)
+        links.own_book = .Some(place.book)
     } else if mark == ':' {
-        place.book = links.add(.AddIn)
+        place.book = links.add_in ?? links.add(.AddIn)
+        links.add_in = .Some(place.book)
     } else {
         let path = letters.read(mut r, count)?
+        let split = std.bytes.find_byte(path, 0, path.len(), 3)
+        if mark != 1 && split < path.len() {
+            // A program and its topic.
+            if links.known_books.get_cloned(path) is .Some(known) { place.book = known } else {
+                place.book = links.add(.Outside(.Program(sheet_older.OutsideProgram { service: path[..split].clone(), topic: path[split + 1..].clone() })))
+                links.known_books.insert(path, place.book)
+            }
+            links.put_place(place)
+            return .Some(())
+        }
         let sheet = ""
         if last_of(path, ']') is .Some(at) {
             sheet = path[at + 1..].clone()
@@ -134,9 +196,16 @@ fn Links.read_old_place(mut links: Links, record: Record, letters: Letters) -> O
             place.last = at
         }
     }
-    links.names.places.push(place)
-    links.names.known_sheet = place.book
+    links.put_place(place)
     .Some(())
+}
+
+/// Adds a place that formulas can name by number, for a file from before Excel 97.
+fn Links.put_place(mut links: Links, place: sheet_older.LinkPlace) {
+    let own = place
+    if own.book < links.names.books.len() { own.names_from = links.names.books[own.book].names.len() }
+    links.names.places.push(own)
+    links.last = own
 }
 
 /// The number of a sheet of another workbook, which gets it when it is named first.
@@ -204,7 +273,7 @@ fn Links.read_outer_name(mut links: Links, record: Record, letters: Letters) -> 
     r.skip(2)?
     let count = r.u8()?.to_u64()
     let name = letters.read(mut r, count)?
-    let place = links.names.known_sheet
+    let place = links.last.book
     if !letters.is_old() {
         if links.names.books.is_empty() { return .None }
         place = links.names.books.len() - 1
@@ -214,36 +283,52 @@ fn Links.read_outer_name(mut links: Links, record: Record, letters: Letters) -> 
     if links.take_book(place) is .Some(book) {
         let formula: Option<str> = if letters.is_old() || r.skip(2).is_none() { .None } else { sheet_older.read_place(mut r, book.sheets) }
         let own: Option<u64> = if sheet > 0 { .Some(sheet - 1) } else { .None }
+        // Before Excel 97 the number is that of another record with the name of the sheet.
+        if letters.is_old() { own = if sheet > 0 { links.old_sheet_of(sheet - 1, place) } else { .None } }
         let changed = book
-        changed.names.push(sheet_older.OutsideName { name: name.clone(), formula, sheet: own })
+        if !letters.is_old() || links.outer_names.insert("$place ${own ?? NO_BOOK} ${std.text.lower(name)}") {
+            changed.names.push(sheet_older.OutsideName { name: name.clone(), formula, sheet: own })
+        }
         links.put_back(place, .Book(changed))
     } else if links.take_program(place) is .Some(program) {
         let item = sheet_older.Item { name: name.clone(), is_ole: flags & 8 != 0, updates: flags & 2 != 0, is_picture: flags & 4 != 0 }
-        read_item_values(mut r, mut item)
+        read_item_values(mut r, mut item, letters)
         let changed = program
-        changed.items.push(item)
+        if !letters.is_old() || links.outer_names.insert("$place $name") { changed.items.push(item) }
         links.put_back(place, .Program(changed))
     }
     links.names.books[place].names.push(name)
     .Some(())
 }
 
+/// The number of the sheet that another record names, if that is one of this book.
+fn Links.old_sheet_of(links: Links, number: u64, book: u64) -> Option<u64> {
+    if number >= links.names.places.len() { return .None }
+    let place = links.names.places[number]
+    if place.book == book && place.first >= 0 { .Some(place.first.to_u64()) } else { .None }
+}
+
 /// Reads the values that an item of another program had, all of them or none.
-fn read_item_values(mut r: sheet_older.ByteReader, mut item: sheet_older.Item) {
+fn read_item_values(mut r: sheet_older.ByteReader, mut item: sheet_older.Item, letters: Letters) {
     let .Some(cols) = r.u8() else { return }
     let .Some(rows) = r.u16() else { return }
-    item.cols = cols.to_u64() + 1
-    item.rows = rows.to_u64() + 1
+    if letters.is_old() {
+        item.cols = if cols == 0 { 256 } else { cols.to_u64() }
+        item.rows = rows.to_u64()
+    } else {
+        item.cols = cols.to_u64() + 1
+        item.rows = rows.to_u64() + 1
+    }
     let values: Vec<sheet_older.Known> = []
     for _ in 0..item.cols * item.rows {
-        let .Some(value) = read_known(mut r) else { return }
+        let .Some(value) = read_known(mut r, letters) else { return }
         values.push(value)
     }
     item.values = values
 }
 
 /// A row of values that another workbook had last.
-fn Links.read_known_cells(mut links: Links, record: Record) -> Option<()> {
+fn Links.read_known_cells(mut links: Links, record: Record, letters: Letters) -> Option<()> {
     let joined = record.joined()
     let r = sheet_older.ByteReader.new(joined)
     let last = r.u8()?.to_u32()
@@ -251,12 +336,17 @@ fn Links.read_known_cells(mut links: Links, record: Record) -> Option<()> {
     let row = r.u16()?.to_u32()
     if links.names.books.is_empty() { return .None }
     let sheet = links.names.known_sheet
+    let place = links.names.books.len() - 1
+    if letters.is_old() {
+        if links.last.first < 0 || links.last.book >= links.names.books.len() { return .None }
+        sheet = links.last.first.to_u64()
+        place = links.last.book
+    }
     let cells: Vec<sheet_older.OutsideCell> = []
     let is_whole = for col in first..last + 1 {
-        let .Some(value) = read_known(mut r) else { break false }
+        let .Some(value) = read_known(mut r, letters) else { break false }
         cells.push(sheet_older.OutsideCell { sheet, at: sheet_older.CellAt { row, col }, value })
     } else { true }
-    let place = links.names.books.len() - 1
     if links.take_book(place) is .Some(book) {
         let changed = book
         for i in 0..cells.len() { changed.cells.push(cells[i].clone()) }
@@ -306,9 +396,13 @@ fn Links.filter_area(links: Links, sheet: u64, version: sheet_older.Version) -> 
 }
 
 /// A value as lists of them have it, with its kind in front.
-fn read_known(mut r: sheet_older.ByteReader) -> Option<sheet_older.Known> {
+fn read_known(mut r: sheet_older.ByteReader, letters: Letters) -> Option<sheet_older.Known> {
     let kind = r.u8()?
-    if kind == 2 { return .Some(.Text(r.long_text()?)) }
+    if kind == 2 {
+        if !letters.is_old() { return .Some(.Text(r.long_text()?)) }
+        let count = r.u8()?.to_u64()
+        return .Some(.Text(letters.read(mut r, count)?))
+    }
     let own = sheet_older.ByteReader.new(r.take(8)?)
     .Some(match kind {
         1 => .Number(own.f64()?)

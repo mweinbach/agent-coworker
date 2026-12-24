@@ -2054,9 +2054,9 @@ fn shown_parts(new: &crate::sheets::older::Converted) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A checksum of a new workbook and its notes.
+/// A checksum of all parts of a new workbook, without its notes.
 fn sum_of(new: &crate::sheets::older::Converted) -> String {
-    let mut all = new.notes.join("\n");
+    let mut all = String::new();
     for (name, text) in shown_parts(new) {
         all.push_str(&name);
         all.push_str(&text);
@@ -2163,14 +2163,16 @@ fn place_of_records(file: &[u8]) -> (usize, usize) {
     (at, stream.len())
 }
 
-/// Checksums of what becomes of damaged workbooks, or the message when nothing does. There is
-/// nothing for those where Rust stops in tests, or where Blood differs on purpose.
+/// Checksums of what becomes of damaged workbooks with the numbers of their notes, or the message
+/// when nothing does. There is nothing for those where Rust stops in tests, or where Blood differs
+/// on purpose. All notes are at the end.
 #[test]
 fn damaged() {
     let mut files = [fixtures().to_vec(), built().to_vec()].concat();
     files.extend((0..MADE).map(made_workbook));
     let places: Vec<_> = files.iter().map(|f| place_of_records(f)).collect();
     let mut cases = vec![json!(places)];
+    let mut notes: Vec<String> = Vec::new();
     for seed in 0..DAMAGED {
         let noise = &mut Noise {
             state: seed as u64 * 48_271 + 11,
@@ -2182,11 +2184,21 @@ fn damaged() {
             damage_in_place(noise, &mut file[at..at + length]);
         }
         cases.push(match std::panic::catch_unwind(|| converted(&file, true)) {
-            Ok(Ok(new)) if !has_double_labels(&new) => json!(sum_of(&new)),
+            Ok(Ok(new)) if !has_double_labels(&new) => {
+                let own = new.notes.iter().map(|note| {
+                    notes.iter().position(|n| n == note).unwrap_or_else(|| {
+                        notes.push(note.clone());
+                        notes.len() - 1
+                    })
+                });
+                let own: Vec<usize> = own.collect();
+                json!([sum_of(&new), own])
+            }
             Ok(Err(e)) => json!(e),
             _ => Value::Null,
         });
     }
+    cases.push(json!(notes));
     lines("damaged.json", &cases);
 }
 

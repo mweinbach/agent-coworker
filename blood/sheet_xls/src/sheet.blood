@@ -26,11 +26,8 @@ fn Shared.spend(mut s: Shared, bytes: u64) fails { sheet_older.Error } {
 /// What the new workbook doesn't get, by the record that says it is there.
 fn left_out(kind: u16) -> Option<str> {
     match kind {
-        0xAF => .Some("The scenarios of sheets are left out. Their cells keep the values they have now.")
-        0xE9 => .Some("Pictures behind the cells of sheets are left out.")
         0x1AA => .Some("Views of sheets that people saved are left out.")
         0x1AD => .Some("Cells with data from outside keep their values, but cannot be refreshed.")
-        0x866 => .Some("Pictures in headers and footers are left out.")
         _ => .None
     }
 }
@@ -43,16 +40,56 @@ fn visibility_of(state: u8) -> sheet_older.Visibility {
     }
 }
 
+/// Reads a scenario, or what all of them have in common. None for one that can't be read. Excel 5 has other records for them, of which only their number is known.
+fn read_scenario(record: Record, letters: Letters, mut s: sheet_older.Scenarios) -> Option<()> {
+    if record.kind != 0xAE && record.kind != 0xAF { return .None }
+    if record.kind == 0xAF && letters.is_old() { return .None }
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    let count = r.len16()?
+    if record.kind == 0xAE {
+        let (current, shown) = (r.len16()?, r.len16()?)
+        s.current = if current > 0x7FFF { .None } else { .Some(current) }
+        s.shown = if shown > 0x7FFF { .None } else { .Some(shown) }
+        let results = r.len16()?
+        for _ in 0..std.num.min(results, 32) {
+            let (top, bottom, left, right) = (r.u16()?, r.u16()?, r.u8()?, r.u8()?)
+            if top <= bottom && left <= right { s.results.push(sheet_model.Area.new(top.to_u32(), left.to_u32(), bottom.to_u32(), right.to_u32())) }
+        }
+        return .Some(())
+    }
+    let (is_locked, is_hidden) = (r.u8()? != 0, r.u8()? != 0)
+    let (name_size, comment_size, user_size) = (r.u8()?, r.u8()?, r.u8()?)
+    let own = sheet_older.Scenario { name: r.text(name_size.to_u64())?, is_locked, is_hidden }
+    if user_size > 0 { own.user = r.long_text()? }
+    if comment_size > 0 { own.comment = r.long_text()? }
+    let cells: Vec<Option<sheet_older.CellAt>> = []
+    for _ in 0..std.num.min(count, 32) {
+        let (row, col) = (r.u16()?.to_u32(), r.u16()?)
+        // The cell can be deleted.
+        cells.push(if col & 0x4000 != 0 { .None } else { .Some(sheet_older.CellAt { row, col: (col & 0xFF).to_u32() }) })
+    }
+    for own_cell in cells {
+        let value = r.long_text()?
+        if own_cell is .Some(at) { own.cells.push((at, value)) }
+    }
+    s.list.push(own)
+    .Some(())
+}
+
 /// Reads a sheet and adds it to the workbook. `index` is its place in the list of sheets.
-fn read_sheet(
-    stream: [u8], entry: Entry, index: u64, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut book: sheet_older.Book,
+fn read_sheet<V: drawing_raster.VectorPictures>(
+    stream: [u8], entry: Entry, index: u64, vectors: V, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut book: sheet_older.Book,
 ) fails { sheet_older.Error, office_files.Error } {
     let sheet = sheet_older.Sheet.new(.Cells)
-    let settings = SheetReader {}
+    let settings = SheetReader { colors: globals.written_colors.clone() }
     let cells = SheetCells {}
     let rules = RuleReader {}
     let lists = ListReader {}
     let shapes = ShapeReader {}
+    let pivots = PivotReader {}
+    let scenarios = sheet_older.Scenarios {}
+    let headers = HeaderPictures {}
     let sizes = Sizes {}
     let depth: u64 = 0
     let in_view = false
@@ -86,36 +123,50 @@ fn read_sheet(
         if depth > 0 || in_view { continue }
         size += record.size()
         if size > MAX_SETTINGS { continue }
+        pivots.read(record, globals)
         let _ = settings.read(record, globals.letters)
         let _ = rules.read(record, globals)
         let _ = lists.read(record, globals)
         let _ = sizes.read(record)
         let _ = shapes.read(record, globals.letters)
+        if read_scenario(record, globals.letters, mut scenarios).is_none() && record.kind == 0xAF { scenarios.list.push(sheet_older.Scenario { name: "" }) }
+        if record.kind == HEADER_PICTURE { let _ = headers.read(record) }
     }
     shared.spend(at - std.num.min(start, at))?
     if cells.is_cut { book.note("Only the first cells were read, because the workbook has too many.") }
     if size > MAX_SETTINGS { book.note("Some settings of the sheet \"${entry.name}\" are left out, because it has too many.") }
     let own = std.mem.replace(mut settings.own, sheet_older.Settings {})
     if own.is_dialog { book.note("The dialog sheet \"${entry.name}\" is empty now. Newer workbooks do not have such sheets.") }
+    globals.links.names.fit_links(mut own.links)
     own.write(mut sheet, shared.looks, mut book)
-    let built = lists.build(globals.links.filter_area(index, shared.version), mut book.looks)
+    if globals.letters.is_old() && !scenarios.list.is_empty() {
+        book.note("The scenarios of sheets are left out. Their cells keep the values they have now.")
+    } else { sheet.add_scenarios(scenarios, mut book) }
+    let filter = globals.links.filter_area(index, shared.version)
+    globals.links.swap_sheet(index)
+    let built = lists.build(filter, mut book.looks)
     if std.mem.take(mut built.filter) is .Some(filter) { sheet.add(filter.clone()) }
     rules.write(mut sheet, mut book)
     book.add_tables(mut sheet, built.tables)
+    pivots.write(entry.name, mut globals, progress, mut sheet, mut book)?
     let source = CellSource { stream, looks: shared.looks, version: shared.version, most: std.num.min(shared.text, office_files.MAX_CELLS_PART) }
     cells.write(source, globals.links.names, progress, mut sheet.cells)?
     shared.text -= std.num.min(sheet.cells.size(), shared.text)
     book.unread += cells.common.unread
-    if !shapes.is_empty() { shapes.write(stream, sizes.grid(), mut globals, mut shared, progress, mut sheet, mut book)? }
+    if std.mem.take(mut shapes.old.background) is .Some(data) { add_background(data, vectors, mut globals.drawings, mut shared.pictures, mut sheet, mut book) }
+    headers.write(globals.headers.group, vectors, mut globals.drawings, mut shared.pictures, mut sheet, mut book)
+    if !shapes.is_empty() { shapes.write(stream, sizes.grid(), vectors, mut globals, mut shared, progress, mut sheet, mut book)? }
+    globals.links.swap_sheet(index)
     book.add_sheet(entry.name, visibility_of(entry.state), sheet)
 }
 
 /// Reads a sheet that is one large chart.
-fn read_chart_sheet(
-    stream: [u8], entry: Entry, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut book: sheet_older.Book,
+fn read_chart_sheet<V: drawing_raster.VectorPictures>(
+    stream: [u8], entry: Entry, vectors: V, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut book: sheet_older.Book,
 ) fails { sheet_older.Error, office_files.Error } {
     let sheet = sheet_older.Sheet.new(.Chart)
-    let settings = SheetReader {}
+    let settings = SheetReader { colors: globals.written_colors.clone() }
+    let headers = HeaderPictures {}
     let depth: u64 = 0
     let size: u64 = 0
     let count: u64 = 0
@@ -132,12 +183,15 @@ fn read_chart_sheet(
             depth -= 1
         } else if depth == 0 {
             size += record.size()
-            if size <= MAX_SETTINGS { let _ = settings.read(record, globals.letters) }
+            if size > MAX_SETTINGS { continue }
+            let _ = settings.read(record, globals.letters)
+            if record.kind == HEADER_PICTURE { let _ = headers.read(record) }
         }
     }
     shared.spend(at - std.num.min(start, at))?
     let own = std.mem.replace(mut settings.own, sheet_older.Settings {})
     own.write_chart(mut sheet, book)
+    headers.write(globals.headers.group, vectors, mut globals.drawings, mut shared.pictures, mut sheet, mut book)
     if add_chart(stream, entry.place, globals, mut book) is .Some(part) {
         let links = sheet_older.Connections.new()
         let id = links.add("chart", part)

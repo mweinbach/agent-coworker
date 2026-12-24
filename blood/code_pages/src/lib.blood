@@ -1,16 +1,19 @@
 /// `code_pages`: text in the encodings that came before UTF-8.
 ///
 /// [[decode]] and [[encode]] take an [[Encoding]], which [[Encoding.of_page]] gives for a number that a file has. They follow
-/// the WHATWG Encoding Standard, as `encoding_rs` does, also for bytes that are no text. [[decode_page]] is for the text of
-/// Office files, where any number can be in the file. A character is a `u32`.
+/// the WHATWG Encoding Standard, as `encoding_rs` does, also for bytes that are no text. [[Encoding.of_name]] is for the names in
+/// web pages and XML. [[decode_page]] is for the text of Office files, where any number can be in the file. A character is a
+/// `u32`.
 ///
-/// The table is in `tables.blood`, which a Rust test writes, and `index.blood` reads it. The program has no table for the way
+/// The table is in `tables.blood`, which a Rust test writes, and `index.blood` reads it. The pages that few files have today are in
+/// `later_pages.blood`. The program has no table for the way
 /// back. An [[Encoder]] makes that from the same table, which takes about 0.14 ms for Chinese, so keep one for many texts.
 ///
 /// Different from Rust on purpose:
 /// - Page 858 has the euro sign. Rust reads it as page 850, with `ı` in its place.
-/// - [[Encoding.of_page]] knows more pages: ISO 8859, EUC-JP, EUC-KR, GB18030 and UTF-16. Rust reads text in these as
-///   Windows-1252. [[decode_page]] still does so for UTF-16, as a file with that number has text in single bytes too.
+/// - [[Encoding.of_page]] knows more pages: ISO 8859, EUC-JP, EUC-KR, GB18030, UTF-16, and those of DOS and of older
+///   Macs. Rust reads text in these as Windows-1252. [[decode_page]] still does so for UTF-16, as a file with that number has
+///   text in single bytes too.
 /// - Characters that an encoding doesn't have are an error or `?`. `encoding_rs` writes them as `&#1234;`.
 /// - UTF-16 is written as UTF-16. `encoding_rs` writes UTF-8 for it, as web forms do.
 /// - Text for the page 936 is written in GBK, which is what that page is. Rust writes the names and code of macros on that page in
@@ -64,6 +67,40 @@ pub enum Encoding {
     /// With all of Korean, as on the page 949.
     EucKr
     Big5
+    /// DOS for Arabic.
+    Ibm720
+    /// DOS for Greek.
+    Ibm737
+    /// DOS for the Baltic languages.
+    Ibm775
+    /// DOS for Central Europe.
+    Ibm852
+    /// DOS for Cyrillic outside of Russia.
+    Ibm855
+    /// DOS for Turkish.
+    Ibm857
+    /// DOS for Portuguese.
+    Ibm860
+    /// DOS for Icelandic.
+    Ibm861
+    /// DOS for Hebrew.
+    Ibm862
+    /// DOS for French in Canada.
+    Ibm863
+    /// DOS for Arabic, with the letters as they look.
+    Ibm864
+    /// DOS for Danish and Norwegian.
+    Ibm865
+    /// DOS for modern Greek.
+    Ibm869
+    /// Older Macs, from here on.
+    MacArabic
+    MacGreek
+    MacRomanian
+    MacCentralEurope
+    MacIcelandic
+    MacTurkish
+    MacCroatian
 }
 
 /// The page for Western Europe, which text is in when a file doesn't say.
@@ -80,11 +117,12 @@ pub fn Encoding.of_page(page: u16) -> Option<Encoding> {
         850 => .Ibm850,
         858 => .Ibm858,
         866 => .Ibm866,
-        874 | 28601 => .Windows874,
-        932 => .ShiftJis,
-        936 | 51936 => .Gbk,
-        949 | 51949 => .EucKr,
-        950 => .Big5,
+        874 | 10021 | 28601 => .Windows874,
+        // Those of older Macs differ from the ones of Windows in a few signs only.
+        932 | 10001 => .ShiftJis,
+        936 | 10008 | 51936 => .Gbk,
+        949 | 10003 | 51949 => .EucKr,
+        950 | 10002 => .Big5,
         1200 => .Utf16Le,
         1201 => .Utf16Be,
         1250 => .Windows1250,
@@ -97,7 +135,7 @@ pub fn Encoding.of_page(page: u16) -> Option<Encoding> {
         1257 => .Windows1257,
         1258 => .Windows1258,
         10000 => .Macintosh,
-        10007 => .MacCyrillic,
+        10007 | 10017 => .MacCyrillic,
         20866 => .Koi8R,
         21866 => .Koi8U,
         20932 | 51932 => .EucJp,
@@ -114,6 +152,26 @@ pub fn Encoding.of_page(page: u16) -> Option<Encoding> {
         28605 => .Iso8859Part15,
         28606 => .Iso8859Part16,
         54936 => .Gb18030,
+        720 => .Ibm720,
+        737 => .Ibm737,
+        775 => .Ibm775,
+        852 => .Ibm852,
+        855 => .Ibm855,
+        857 => .Ibm857,
+        860 => .Ibm860,
+        861 => .Ibm861,
+        862 => .Ibm862,
+        863 => .Ibm863,
+        864 => .Ibm864,
+        865 => .Ibm865,
+        869 => .Ibm869,
+        10004 => .MacArabic,
+        10006 => .MacGreek,
+        10010 => .MacRomanian,
+        10029 => .MacCentralEurope,
+        10079 => .MacIcelandic,
+        10081 => .MacTurkish,
+        10082 => .MacCroatian,
         65001 => .Utf8,
         _ => return .None,
     })

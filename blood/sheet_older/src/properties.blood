@@ -1,0 +1,267 @@
+/// What a file says about itself: title, author, dates, and the properties that people add.
+namespace sheet_older
+
+const MAX_OWN_PROPERTIES: u64 = 1000
+/// Longer texts are cut off. No program shows more.
+const MAX_PROPERTY_TEXT: u64 = 32_000
+/// Days between the first one of the dates of files in Windows, in 1601, and that of 1970.
+const DAYS_FROM_1601: i64 = 134_774
+/// The last second of the year 9999, counted from 1601.
+const LAST_MOMENT: u64 = 265_046_774_399
+/// The number of the group with the properties that people add.
+const OWN_PROPERTIES: str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
+
+/// The value of a property that somebody added.
+@derive(Eq)
+pub enum PropertyValue {
+    Text(str)
+    Number(f64)
+    Flag(bool)
+    /// A moment as [[moment_text]] writes it.
+    Moment(str)
+}
+
+/// All of it. Texts that are empty are not written.
+pub struct Properties {
+    pub title: str = ""
+    pub subject: str = ""
+    pub author: str = ""
+    pub keywords: str = ""
+    pub description: str = ""
+    pub last_author: str = ""
+    pub category: str = ""
+    pub manager: str = ""
+    pub company: str = ""
+    /// Moments such as `2005-03-01T12:00:00Z`.
+    pub created: str = ""
+    pub changed: str = ""
+    pub own: Vec<(str, PropertyValue)> = []
+}
+
+/// Takes a date with a time as XML files have it, with or without a zone and parts of seconds. Others are no moments.
+pub fn moment_text(text: str) -> Option<str> {
+    let b = std.bytes.of_str(text)
+    if b.len() < 19 { return .None }
+    for i in 0..19 {
+        let c = b[i]
+        let is_right = if i == 4 || i == 7 { c == '-' } else if i == 10 { c == 'T' } else if i == 13 || i == 16 { c == ':' } else { c >= '0' && c <= '9' }
+        if !is_right { return .None }
+    }
+    let part = digits_at(b, 5, 7)
+    let day = digits_at(b, 8, 10)
+    if part == 0 || part > 12 || day == 0 || day > 31 || digits_at(b, 0, 4) == 0 || digits_at(b, 11, 13) > 23 || digits_at(b, 14, 16) > 59 || digits_at(b, 17, 19) > 59 { return .None }
+    let at: u64 = 19
+    if at < b.len() && b[at] == '.' {
+        at += 1
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+    }
+    let zone = text[at..].clone()
+    let is_zone = zone.len() == 6 && (zone.starts_with("+") || zone.starts_with("-")) && zone.byte(3) == ':'
+    .Some("${text[..19]}${if is_zone { zone } else { "Z" }}")
+}
+
+fn digits_at(b: [u8], from: u64, to: u64) -> u64 {
+    let out: u64 = 0
+    for i in from..to { out = out * 10 + (b[i] - '0').to_u64() }
+    out
+}
+
+/// A moment that Windows counts in ten millionths of a second from 1601. Zero stands for none.
+fn windows_moment(ticks: u64) -> Option<str> {
+    let seconds = ticks / 10_000_000
+    // Times of a few hours are how long somebody worked, not when.
+    if seconds < 86_400 || seconds > LAST_MOMENT { return .None }
+    let (year, part, day) = sheet_model.civil_from_days((seconds / 86_400).to_i64() - DAYS_FROM_1601)
+    let left = seconds % 86_400
+    .Some("${digits_of(year.to_u64(), 4)}-${digits_of(part.to_u64(), 2)}-${digits_of(day.to_u64(), 2)}T${digits_of(left / 3600, 2)}:${digits_of(left / 60 % 60, 2)}:${digits_of(left % 60, 2)}Z")
+}
+
+fn digits_of(number: u64, count: u64) -> str {
+    let out = "$number"
+    while out.len() < count { out = "0$out" }
+    out
+}
+
+fn cut_text(text: str) -> str { sheet_model.trim(text[..text.floor_char_boundary(std.num.min(text.len(), MAX_PROPERTY_TEXT))]).to_owned() }
+
+const CORE: str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+const EXTENDED: str = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+const CUSTOM: str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
+const VALUE_TYPES: str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
+
+/// Writes the parts for them, as far as the workbook has none yet.
+pub fn Book.add_properties(mut book: Book, move p: Properties) {
+    let core = Element.new("cp:coreProperties").with("xmlns:cp", CORE).with("xmlns:dc", "http://purl.org/dc/elements/1.1/").with("xmlns:dcterms", "http://purl.org/dc/terms/")
+        .with("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
+    for (name, text) in [
+        ("dc:title", p.title), ("dc:subject", p.subject), ("dc:creator", p.author), ("cp:keywords", p.keywords), ("dc:description", p.description)
+        ("cp:lastModifiedBy", p.last_author), ("cp:category", p.category)
+    ] {
+        if !text.is_empty() { core.push(Element.new(name).with_text(cut_text(text))) }
+    }
+    for (name, moment) in [("dcterms:created", p.created), ("dcterms:modified", p.changed)] {
+        if moment_text(moment) is .Some(own) { core.push(Element.new(name).with("xsi:type", "dcterms:W3CDTF").with_text(own)) }
+    }
+    book.add_about(core, "docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties")
+    let work = Element.new("Properties").with("xmlns", EXTENDED)
+    for (name, text) in [("Manager", p.manager), ("Company", p.company)] { if !text.is_empty() { work.push(Element.new(name).with_text(cut_text(text))) } }
+    book.add_about(work, "docProps/app.xml", "application/vnd.openxmlformats-officedocument.extended-properties+xml", EXTENDED.replace("2006/", "2006/relationships/"))
+    let list = Element.new("Properties").with("xmlns", CUSTOM).with("xmlns:vt", VALUE_TYPES)
+    let known: std.Set<str> = std.Set.new()
+    for (name, value) in p.own {
+        let own = cut_text(name)
+        // Excel refuses a file with two of one name.
+        if own.is_empty() || own.len() > 255 || known.len() >= MAX_OWN_PROPERTIES || !known.insert(std.text.lower(own)) { continue }
+        let kept = match value {
+            .Text(text) => Element.new("vt:lpwstr").with_text(cut_text(text))
+            .Number(number) => if !number.is_finite() {
+                continue
+            } else if number == number.floor() && number.abs() <= 2_000_000_000.0 { Element.new("vt:i4").with_text("${number.to_i64()}") } else { Element.new("vt:r8").with_text(decimal(number)) }
+            .Flag(flag) => Element.new("vt:bool").with_text(if flag { "true" } else { "false" })
+            .Moment(text) => {
+                let .Some(moment) = moment_text(text) else { continue }
+                Element.new("vt:filetime").with_text(moment)
+            }
+        }
+        list.push(Element.new("property").with("fmtid", OWN_PROPERTIES).with("pid", known.len() + 1).with("name", own).with_child(kept))
+    }
+    book.add_about(list, "docProps/custom.xml", "application/vnd.openxmlformats-officedocument.custom-properties+xml", CUSTOM.replace("2006/", "2006/relationships/"))
+}
+
+fn Book.add_about(mut book: Book, root: Element, part: str, kind: str, link: str) {
+    if root.children.is_empty() || book.package.has(part) { return }
+    book.add_part(part, kind, part_xml(root))
+    let _ = book.roots.add(link, part)
+}
+
+/// Reads the two streams of older files about the file itself, as far as they can be read.
+pub fn read_property_streams(about: [u8], document: [u8]) -> Properties {
+    let out = Properties {}
+    let _ = read_property_stream(about, mut out)
+    let _ = read_property_stream(document, mut out)
+    out
+}
+
+fn read_property_stream(data: [u8], mut out: Properties) -> Option<()> {
+    let r = ByteReader.new(data)
+    if r.u16()? != 0xFFFE { return .None }
+    r.skip(22)?
+    let count = r.len32()?
+    // Such a stream has one or two groups.
+    for _ in 0..std.num.min(count, 4) {
+        let first = r.u32()?
+        r.skip(12)?
+        let from = r.len32()?
+        if from >= data.len { continue }
+        let kind = if first == 0xF29F85E0 { PropertyGroup.About } else if first == 0xD5CDD502 { PropertyGroup.Document } else if first == 0xD5CDD505 { PropertyGroup.Own } else { continue }
+        let _ = read_property_group(data[from..], kind, mut out)
+    }
+    .Some(())
+}
+
+@derive(Copy, Eq)
+enum PropertyGroup { About, Document, Own }
+
+fn read_property_group(data: [u8], kind: PropertyGroup, mut out: Properties) -> Option<()> {
+    let r = ByteReader.new(data)
+    r.skip(4)?
+    let count = std.num.min(r.len32()?, MAX_OWN_PROPERTIES + 2)
+    let places: Vec<(u32, u64)> = []
+    for _ in 0..count {
+        let number = r.u32()?
+        places.push((number, r.len32()?))
+    }
+    let page: u16 = 1252
+    let names: std.BTreeMap<u32, str> = std.BTreeMap.new()
+    for (number, at) in places {
+        if number != 1 || at >= data.len { continue }
+        let own = ByteReader.new(data[at..])
+        if own.u32() == .Some(2) { page = own.u16() ?? 1252 }
+    }
+    for (number, at) in places { if number == 0 && kind == .Own && at < data.len { let _ = read_property_names(data[at..], page, mut names) } }
+    for (number, at) in places {
+        if number < 2 || at >= data.len { continue }
+        let .Some(value) = read_property(data[at..], page) else { continue }
+        if kind == .Own {
+            if names.get_cloned(number) is .Some(name) { out.own.push((name, value)) }
+            continue
+        }
+        match value {
+            .Text(text) => match number {
+                2 => if kind == .About { out.title = text } else { out.category = text }
+                3 => if kind == .About { out.subject = text }
+                4 => if kind == .About { out.author = text }
+                5 => if kind == .About { out.keywords = text }
+                6 => if kind == .About { out.description = text }
+                8 => if kind == .About { out.last_author = text }
+                14 => if kind == .Document { out.manager = text }
+                15 => if kind == .Document { out.company = text }
+                _ => {}
+            }
+            .Moment(moment) => if kind == .About && number == 12 { out.created = moment } else if kind == .About && number == 13 { out.changed = moment }
+            _ => {}
+        }
+    }
+    .Some(())
+}
+
+fn read_property_names(data: [u8], page: u16, mut names: std.BTreeMap<u32, str>) -> Option<()> {
+    let r = ByteReader.new(data)
+    let count = std.num.min(r.len32()?, MAX_OWN_PROPERTIES)
+    for _ in 0..count {
+        let number = r.u32()?
+        let length = r.len32()?
+        names.insert(number, read_letters(mut r, length, page)?)
+        if page == 1200 { r.skip(std.num.min((4 - r.at % 4) % 4, r.left()))? }
+    }
+    .Some(())
+}
+
+/// A text of `length` letters with the zero at its end.
+fn read_letters(mut r: ByteReader, length: u64, page: u16) -> Option<str> {
+    let text = if page == 1200 { r.wide(length)? } else { code_pages.decode_page(r.take(length)?, page) }
+    let end = text.find("\0") catch { std.NotFound { .. } => text.len() }
+    .Some(text[..end].clone())
+}
+
+fn read_property(data: [u8], page: u16) -> Option<PropertyValue> {
+    let r = ByteReader.new(data)
+    match r.u16()? {
+        2 => {
+            r.skip(2)?
+            .Some(.Number(r.i16()?.to_f64()))
+        }
+        3 | 22 => {
+            r.skip(2)?
+            .Some(.Number(r.i32()?.to_f64()))
+        }
+        19 | 23 => {
+            r.skip(2)?
+            .Some(.Number(r.u32()?.to_f64()))
+        }
+        5 => {
+            r.skip(2)?
+            .Some(.Number(r.f64()?))
+        }
+        11 => {
+            r.skip(2)?
+            .Some(.Flag(r.u16()? != 0))
+        }
+        30 => {
+            r.skip(2)?
+            let size = r.len32()?
+            .Some(.Text(read_letters(mut r, if page == 1200 { size / 2 } else { size }, page)?))
+        }
+        31 => {
+            r.skip(2)?
+            let size = r.len32()?
+            .Some(.Text(read_letters(mut r, size, 1200)?))
+        }
+        64 => {
+            r.skip(2)?
+            let low = r.len32()?
+            .Some(.Moment(windows_moment(r.len32()? << 32 | low)?))
+        }
+        _ => .None
+    }
+}

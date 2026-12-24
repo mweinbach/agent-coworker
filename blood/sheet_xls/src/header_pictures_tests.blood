@@ -1,0 +1,88 @@
+namespace sheet_xls
+
+/// Two points as a picture in the store of a drawing.
+fn header_store() -> Vec<u8> fails { drawing_raster.Error } {
+    let png = drawing_raster.encode_png(drawing.Picture { width: 2, height: 1, rgba: [255, 0, 0, 255, 0, 0, 255, 255] })?
+    let own = store_of(6, joined_bytes([[7u8; 16].to_vec(), [0xFF], png]))
+    own[4..].to_vec()
+}
+
+/// A picture with its place, its size in pixels, and what more it says about itself.
+fn header_shape(place: str, width: u32, height: u32, more: [(u16, u32)]) -> Vec<u8> {
+    let name = Data.new()
+    for unit in std.utf16.utf8_to_utf16("$place\0") { let _ = name.bytes.push_u16_le(unit) }
+    let options = Data.new().n16([0x4104]).n32([1]).n16([0xC380]).n32([name.bytes.len().to_u32()])
+    for (id, value) in more {
+        options.bytes.push_u16_le(id)
+        options.bytes.push_u32_le(value)
+    }
+    options.bytes.push_bytes(name.bytes)
+    piece_of(15, 0xF004, joined_bytes([
+        piece_of(PICTURE_SHAPE << 4 | 2, 0xF00A, Data.new().n32([1025, 0xA00]).bytes),
+        piece_of((more.len.to_u16() + 2) << 4 | 3, 0xF00B, options.bytes),
+        piece_of(0, 0xF010, Data.new().n32([width, height]).bytes),
+    ]))
+}
+
+/// The records with a drawing or a store, each with at most `most` bytes of it.
+fn header_records(flags: u8, data: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.num.min(at + most, data.len)
+        let own = if at == 0 { flags } else { flags | 4 }
+        out.push_bytes(Data.new().n16([0x866, 0]).n8([0, 0, 0, 0, 0, 0, 0, 0, own, 0]).n8(data[at..end]).record(0x866))
+        at = end
+    }
+    out
+}
+
+fn header_drawing(shapes: Vec<u8>) -> Vec<u8> { joined_bytes([drawing_start(shapes.len()), shapes.clone()]) }
+
+test "pictures in headers and footers stay there" {
+    let store = header_store()?
+    let shapes = joined_bytes([header_shape("LH", 264, 80, [(0x101, 6554), (0x13F, 0x40004)]), header_shape("CFEVEN", 10, 20, []), header_shape("Elsewhere", 10, 20, [])])
+    let texts = joined_bytes([Data.new().long_text("&L&G").record(0x14), made_record(0x15, [])])
+    // The store is with the sheet, or with the workbook for all of them.
+    for is_common in [false, true] {
+        let drawn = header_records(1, header_drawing(shapes), 50)
+        let own = header_records(2, store, 60)
+        let records = if is_common { drawn } else { joined_bytes([own.clone(), drawn]) }
+        let book = one_sheet([number_cell(0, 0, 1.0), texts.clone(), records.clone()])
+        book.sheets.push(TestSheet { name: "Next", records })
+        if is_common { book.after.push_bytes(own) }
+        let made = converted(book)?
+        assert what_is_wrong(made.bytes)? == "" && made.notes == [LOST_HEADER_PICTURES]
+        for number in 1..=2 {
+            let rels = part_of(made, "xl/worksheets/_rels/sheet$number.xml.rels")?
+            assert part_of(made, "xl/worksheets/sheet$number.xml")?.contains("<legacyDrawingHF r:id=\"rId1\"/>") && rels.contains("relationships/vmlDrawing\" Target=")
+            let drawing = part_of(made, "xl/drawings/vmlDrawing$number.vml")?
+            let left = between(drawing, "<v:shape id=\"LH\"", "</v:shape>")
+            assert left.contains("width:198pt;height:60pt") && left.contains("cropbottom=\"6554f\"") && left.contains("grayscale=\"t\"") && left.contains("o:relid=\"rId1\"")
+            assert between(drawing, "<v:shape id=\"CFEVEN\"", "</v:shape>").contains("width:7.5pt;height:15pt") && !drawing.contains("Elsewhere")
+            assert part_of(made, "xl/drawings/_rels/vmlDrawing$number.vml.rels")?.contains("media/image")
+        }
+        assert first_sheet(made)?.contains("<oddHeader>&amp;L&amp;G</oddHeader>")
+        let picture = drawing_raster.decode(office_files.Package.open(made.bytes.clone(), .Sheet)?.read("xl/media/image1.png")?)?
+        assert picture.width == 2 && picture.rgba[..3].to_vec() == [255, 0, 0]
+    }
+}
+
+test "damaged pictures in headers and footers" {
+    let store = header_store()?
+    let shapes = joined_bytes([header_shape("LH", 264, 80, [(0x101, 6554)]), header_shape("LH", 5, 5, []), header_shape("RF", 0xFFFFFFFF, 80, []), header_shape("CH", 0x7FFFFFFF, 1, [])])
+    let whole = joined_bytes([header_records(2, store, 100), header_records(1, header_drawing(shapes), 90)])
+    let noise = Noise { state: 77 }
+    for round in 0..60 {
+        let records = disturbed(whole, mut noise)
+        for _ in 0..round % 3 { records = disturbed(records, mut noise) }
+        let made = converted(one_sheet([number_cell(0, 0, 1.0), records]))?
+        assert what_is_wrong(made.bytes)? == ""
+    }
+    let made = converted(one_sheet([number_cell(0, 0, 1.0), whole]))?
+    let drawing = part_of(made, "xl/drawings/vmlDrawing1.vml")?
+    // Without the shapes nothing can be shown, and a note says so.
+    assert converted(one_sheet([number_cell(0, 0, 1.0), header_records(2, store, 100)]))?.notes == [LOST_HEADER_PICTURES]
+    // One picture for each place, and none that has no size or is larger than any page.
+    assert what_is_wrong(made.bytes)? == "" && count_of(drawing, "<v:shape ") == 2 && drawing.contains("width:10000pt;height:0.75pt")
+}

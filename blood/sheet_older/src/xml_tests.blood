@@ -1,0 +1,119 @@
+namespace sheet_older
+
+const XML_START: str = "<?xml version=\"1.0\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:html=\"http://www.w3.org/TR/REC-html40\">"
+
+fn converted_xml(body: str) -> Converted fails { Error } {
+    let text = "$XML_START$body</Workbook>"
+    assert is_xml_book(text)
+    convert_xml_book(text, office_files.Progress.new())?
+}
+
+fn shown_cell(book: sheet_model.Workbook, sheet: u64, name: str) -> str {
+    let area = sheet_model.Area.parse(name) ?? return "?"
+    let formats = sheet_model.FormatCache.new()
+    let .Some(row) = book.sheets[sheet].rows.get(area.top) else { return "" }
+    let .Some(cell) = row.cell(area.left) else { return "" }
+    book.shown(book.sheets[sheet], cell, mut formats).text
+}
+
+const XML_BODY: str = r##"
+<DocumentProperties xmlns="urn:schemas-microsoft-com:office:office"><Title>Sales &amp; more</Title><Author>Someone</Author></DocumentProperties>
+<ExcelWorkbook xmlns="urn:schemas-microsoft-com:office:excel"><ActiveSheet>1</ActiveSheet><ProtectStructure>True</ProtectStructure></ExcelWorkbook>
+<Styles><Style ss:ID="Default" ss:Name="Normal"><Alignment ss:Vertical="Bottom"/><Font ss:FontName="Verdana" ss:Size="9"/></Style>
+<Style ss:ID="s21"><Font ss:Bold="1" ss:Color="#FF0000"/><Interior ss:Color="#FFFF00" ss:Pattern="Solid"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="2"/></Borders></Style>
+<Style ss:ID="s22" ss:Parent="s21"><NumberFormat ss:Format="Standard"/></Style><Style ss:ID="s23"><NumberFormat ss:Format="Short Date"/></Style></Styles>
+<Names><NamedRange ss:Name="Tax2010" ss:RefersTo="=Data!R2C2"/><NamedRange ss:Name="Total" ss:RefersTo="='My/Sum'!R1C1"/></Names>
+<Worksheet ss:Name="Data"><Names><NamedRange ss:Name="Print_Titles" ss:RefersTo="=Data!R1"/></Names><Table ss:DefaultRowHeight="15"><Column ss:Width="100.5"/><Column ss:Index="3" ss:Hidden="1" ss:Span="1"/>
+<Row ss:Height="30" ss:AutoFitHeight="0"><Cell ss:StyleID="s21"><Data ss:Type="String">Name</Data></Cell><Cell ss:MergeAcross="1" ss:MergeDown="1" ss:StyleID="s21"><Data ss:Type="String">Joined</Data></Cell><Cell><Data ss:Type="Number">4</Data></Cell></Row>
+<Row ss:Index="4"><Cell ss:StyleID="s22"><Data ss:Type="Number">1234.5</Data><Comment ss:Author="Me"><ss:Data xmlns="http://www.w3.org/TR/REC-html40"><B>Me:</B> look</ss:Data></Comment></Cell><Cell ss:Formula="=RC[-1]*2+Tax2010"><Data ss:Type="Number">2469</Data></Cell></Row>
+<Row><Cell><Data ss:Type="DateTime">2005-03-01T12:00:00.000</Data></Cell><Cell ss:StyleID="s23"><Data ss:Type="DateTime">1900-01-01T00:00:00.000</Data></Cell><Cell ss:Index="6"><Data ss:Type="Boolean">1</Data></Cell><Cell><Data ss:Type="Error">#N/A</Data></Cell></Row>
+<Row><Cell ss:HRef="#'My/Sum'!A1"><ss:Data ss:Type="String" xmlns="http://www.w3.org/TR/REC-html40">one <Font html:Color="#FF0000">red</Font> word</ss:Data></Cell><Cell ss:HRef="http://example.com/a?b=1"><Data ss:Type="String">web</Data></Cell></Row>
+</Table><WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel"><FreezePanes/><FrozenNoSplit/><SplitHorizontal>1</SplitHorizontal><TopRowBottomPane>1</TopRowBottomPane><ActivePane>2</ActivePane><PageSetup><Layout x:Orientation="Landscape"/><Header x:Data="&amp;CPage"/></PageSetup><Panes><Pane><Number>3</Number></Pane><Pane><Number>2</Number><ActiveRow>3</ActiveRow></Pane></Panes></WorksheetOptions>
+<AutoFilter x:Range="R4C1:R6C2" xmlns="urn:schemas-microsoft-com:office:excel"><AutoFilterColumn x:Index="2" x:Type="Custom"><AutoFilterCondition x:Operator="GreaterThan" x:Value="5"/></AutoFilterColumn></AutoFilter>
+<DataValidation xmlns="urn:schemas-microsoft-com:office:excel"><Range>R1C5:R9C5</Range><Type>List</Type><Value>&quot;a,b&quot;</Value></DataValidation>
+<ConditionalFormatting xmlns="urn:schemas-microsoft-com:office:excel"><Range>R4C1</Range><Condition><Qualifier>Greater</Qualifier><Value1>100</Value1><Format Style='color:red;font-weight:700'/></Condition></ConditionalFormatting></Worksheet>
+<Worksheet ss:Name="My/Sum"><Table><Row><Cell ss:Formula="=SUM(Data!R4C1:R4C2)"><Data ss:Type="Number">3703.5</Data></Cell></Row></Table></Worksheet>"##
+
+test "an XML Spreadsheet opens with its values, looks and formulas" {
+    let made = converted_xml(XML_BODY)?
+    assert what_is_wrong(made.bytes)? == ""
+    let book = reopened(made.bytes)?
+    assert book.sheets.len() == 2 && book.sheets[1].name == "My_Sum"
+    assert shown_cell(book, 0, "A4") == "1,234.50"
+    assert shown_cell(book, 0, "A5") == "3/1/2005" && shown_cell(book, 0, "B5") == "1/1/1900"
+    assert shown_cell(book, 0, "F5") == "TRUE" && shown_cell(book, 0, "G5") == "#N/A"
+    assert shown_cell(book, 0, "A6") == "one red word"
+    assert shown_cell(book, 0, "D1") == "4"
+    let sheet = part_text(made.bytes, "xl/worksheets/sheet1.xml")?
+    for wanted in [
+        "<f>A4*2+_Tax2010</f>", "<mergeCell ref=\"B1:C2\"/>", "ht=\"30\" customHeight=\"1\"", "state=\"frozen\"", "orientation=\"landscape\""
+        "<autoFilter ref=\"A4:B6\">", "operator=\"greaterThan\" val=\"5\"", "type=\"list\"", "<formula1>&quot;a,b&quot;</formula1>", "type=\"cellIs\""
+        "location=\"My_Sum!A1\"", "<oddHeader>&amp;CPage</oddHeader>", "min=\"3\" max=\"4\""
+    ] {
+        assert sheet.contains(wanted)
+    }
+    let main = part_text(made.bytes, "xl/workbook.xml")?
+    assert main.contains("activeTab=\"1\"") && main.contains("lockStructure=\"1\"") && main.contains("_xlnm.Print_Titles") && main.contains(">My_Sum!$$A$$1<")
+    assert part_text(made.bytes, "xl/worksheets/sheet2.xml")?.contains("<f>SUM(Data!$$A$$4:$$B$$4)</f>")
+    assert made.notes.len() == 2
+}
+
+/// The text of a part of the new workbook.
+fn part_text(bytes: [u8], name: str) -> str fails { office_files.Error } { office_files.Package.open(bytes.to_vec(), .Sheet)?.text(name)? }
+
+test "rows, joined cells and arrays of an XML Spreadsheet are where they belong" {
+    let made = converted_xml(r##"<ExcelWorkbook xmlns="urn:schemas-microsoft-com:office:excel"><Date1904/></ExcelWorkbook><Styles><Style ss:ID="s1"><Interior ss:Color="#00FF00" ss:Pattern="Solid"/></Style></Styles>
+<Worksheet ss:Name="R1C1"><Table><Column ss:Index="2" ss:StyleID="s1" ss:Span="1"/><Row ss:Index="3" ss:Height="20" ss:Span="2"/><Row><Cell ss:Index="2" ss:MergeDown="2"/><Cell/></Row><Row ss:Index="10"><Cell ss:ArrayRange="RC:R[1]C" ss:Formula="=R[-3]C:R[-2]C*2"><Data ss:Type="Number">0</Data></Cell><Cell><Data ss:Type="DateTime">1904-01-02T06:00:00.000</Data></Cell></Row>
+<Row><Cell><Data ss:Type="Number">0</Data></Cell><Cell ss:Formula="='[Other Book.xls]S 1'!R1C1"><Data ss:Type="Number">7</Data></Cell><Cell ss:Formula="=RC[-1]+nonsense(("><Data ss:Type="Number">8</Data></Cell></Row></Table></Worksheet>"##)?
+    assert what_is_wrong(made.bytes)? == ""
+    let sheet = part_text(made.bytes, "xl/worksheets/sheet1.xml")?
+    for wanted in [
+        "<row r=\"3\" ht=\"20\"></row>", "<row r=\"5\" ht=\"20\"></row>", "<mergeCell ref=\"B6:B8\"/>", "<row r=\"8\"><c r=\"B8\" s=\"1\"/></row>", "<f t=\"array\" ref=\"A10:A11\">A7:A8*2</f>"
+        "<v>1.25</v>", "<f>'[1]S 1'!$$A$$1</f>", "<c r=\"C11\" s=\"1\"><v>8</v></c>"
+    ] {
+        assert sheet.contains(wanted)
+    }
+    assert part_text(made.bytes, "xl/workbook.xml")?.contains("date1904=\"1\"")
+}
+
+test "damaged XML Spreadsheets give a sound workbook or an error" {
+    let n = Noise { state: 77 }
+    let whole = "$XML_START$XML_BODY</Workbook>"
+    let words = ["ss:Index=\"3\"", "<Row>", "</Row>", "<Cell/>", "99999999999", "-1", "\"", ">", "&#1;", "R1C1", "<Cell ss:MergeAcross=\"70000\" ss:MergeDown=\"2000000\">", "0", "Worksheet", "ss:StyleID=\"s22\"", "=", "1E400", "é"]
+    let opened: u64 = 0
+    for _ in 0u64..150 {
+        let text = whole.clone()
+        for _ in 0..n.pick(4) + 1 {
+            let from = text.floor_char_boundary(n.pick(text.len()))
+            let to = text.floor_char_boundary(std.num.min(from + (if n.flag() { 0 } else { n.pick(40) }), text.len()))
+            text = "${text[..from]}${if n.some() { words[n.pick(words.len())] } else { "" }}${text[to..]}"
+        }
+        let made = convert_xml_book(text, office_files.Progress.new()) catch { Error { message } => {
+            assert !message.is_empty()
+            continue
+        } }
+        opened += 1
+        let wrong = what_is_wrong(made.bytes)?
+        if wrong != "" { fail error("$wrong in $text") }
+        let _ = reopened(made.bytes)?
+    }
+    assert opened > 20
+}
+
+test "what an XML Spreadsheet says about itself comes along" {
+    let made = converted_xml(r##"<DocumentProperties xmlns="urn:schemas-microsoft-com:office:office"><Title>Sales &amp; more</Title><Author>First</Author><LastAuthor>Last</LastAuthor><Created>2005-03-01T12:00:00Z</Created><Company>Us</Company></DocumentProperties>
+<CustomDocumentProperties xmlns="urn:schemas-microsoft-com:office:office"><Paid_x0020_by dt:dt="string">Someone</Paid_x0020_by><Rate dt:dt="float">2.5</Rate><Done dt:dt="boolean">1</Done></CustomDocumentProperties><Worksheet ss:Name="Data"><Table/></Worksheet>"##)?
+    assert what_is_wrong(made.bytes)? == ""
+    assert part_text(made.bytes, "docProps/core.xml")?.contains("<dc:creator>First</dc:creator><cp:lastModifiedBy>Last</cp:lastModifiedBy><dcterms:created xsi:type=\"dcterms:W3CDTF\">2005-03-01T12:00:00Z<")
+    assert part_text(made.bytes, "docProps/app.xml")?.contains("<Company>Us</Company>")
+    let own = part_text(made.bytes, "docProps/custom.xml")?
+    assert own.contains("name=\"Paid by\"><vt:lpwstr>Someone<") && own.contains("name=\"Rate\"><vt:r8>2.5<") && own.contains("name=\"Done\"><vt:bool>true<")
+}
+
+test "sheets and filters of an XML Spreadsheet can be empty tags" {
+    let made = converted_xml("<Worksheet ss:Name=\"First\"/><Worksheet ss:Name=\"Second\"><Table><Row><Cell><Data ss:Type=\"Number\">4</Data></Cell></Row></Table><AutoFilter x:Range=\"R1C1:R3C2\" xmlns=\"urn:schemas-microsoft-com:office:excel\"/></Worksheet><Worksheet ss:Name=\"Third\"><Table/></Worksheet>")?
+    assert what_is_wrong(made.bytes)? == ""
+    let book = reopened(made.bytes)?
+    assert book.sheets.len() == 3 && book.sheets[0].name == "First" && shown_cell(book, 0, "A1") == "" && shown_cell(book, 1, "A1") == "4"
+    assert part_text(made.bytes, "xl/worksheets/sheet2.xml")?.contains("<autoFilter ref=\"A1:B3\"/>")
+}

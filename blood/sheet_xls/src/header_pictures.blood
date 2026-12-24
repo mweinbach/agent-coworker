@@ -1,0 +1,84 @@
+/// The pictures in the headers and footers of an .xls, which have a drawing and a store of pictures of their own.
+namespace sheet_xls
+
+/// The record with pictures in headers and footers.
+const HEADER_PICTURE: u16 = 0x866
+const LOST_HEADER_PICTURES: str = "Some pictures in headers and footers are left out because they cannot be read."
+
+struct HeaderPictures {
+    /// The pictures with what they have in common, and the shapes that show them.
+    group: Vec<u8> = []
+    drawing: Vec<u8> = []
+    has_any: bool = false
+}
+
+/// Reads a record with a part of them.
+fn HeaderPictures.read(mut h: HeaderPictures, record: Record) -> Option<()> {
+    h.has_any = true
+    let joined = record.joined()
+    let r = after_header(joined)?
+    let flags = r.u8()?
+    r.skip(1)?
+    let rest = r.left()
+    let data = r.take(rest)?
+    let goes_on = flags & 4 != 0
+    // Of several drawings the last one counts, as only one can be shown.
+    if flags & 1 != 0 {
+        if !goes_on { h.drawing = [] }
+        h.drawing.push_bytes(data)
+    } else {
+        if !goes_on { h.group = [] }
+        h.group.push_bytes(data)
+    }
+    .Some(())
+}
+
+/// Adds the pictures of a sheet. `common` has the pictures when the sheet has only the shapes.
+fn HeaderPictures.write<V: drawing_raster.VectorPictures>(
+    h: HeaderPictures, common: [u8], vectors: V, mut drawings: Vec<u8>, mut store: Store, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book,
+) {
+    if h.drawing.is_empty() {
+        if h.has_any { book.note(LOST_HEADER_PICTURES) }
+        return
+    }
+    let from = drawings.len()
+    if h.group.is_empty() { drawings.push_bytes(common) } else { drawings.push_bytes(h.group) }
+    let base = drawings.len()
+    drawings.push_bytes(h.drawing)
+    let group = slide_older.record_at(drawings, from, base) ?? slide_older.Record.empty(0)
+    let shelf = Shelf { pictures: slide_older.pictures_of(drawings, group, slide_older.Record.empty(0)) }
+    store.redraw(drawings, shelf, vectors)
+    let root = slide_older.record_at(drawings, base, drawings.len()) ?? slide_older.Record.empty(0)
+    let budget = slide_older.Budget { left: 1000 }
+    let shapes = slide_older.Drawing.of(drawings, root, mut budget).shapes
+    let out: Vec<sheet_older.HeaderPicture> = []
+    let has_lost = shapes.is_empty()
+    for i in 0..shapes.len() {
+        if shapes[i].kind != PICTURE_SHAPE || shapes[i].is_deleted() { continue }
+        if header_picture(drawings, shapes[i], shelf, mut store, mut book) is .Some(picture) { out.push(picture.clone()) } else { has_lost = true }
+    }
+    if has_lost { book.note(LOST_HEADER_PICTURES) }
+    book.add_header_pictures(mut sheet, out)
+    drawings.truncate(from)
+    store.forget_from(from)
+}
+
+fn header_picture(file: [u8], shape: slide_older.Shape, shelf: Shelf, mut store: Store, mut book: sheet_older.Book) -> Option<sheet_older.HeaderPicture> {
+    let place = shape.props.text(file, slide_older.NAME)?
+    let anchor = shape.client_anchor?
+    // In pixels, 96 to an inch.
+    let (width, height) = (anchor.i32(file, 0)?, anchor.i32(file, 4)?)
+    if !sheet_older.is_header_place(place) || width <= 0 || height <= 0 { return .None }
+    let record = slide_older.picture_number(shelf.pictures, shape.props.get(slide_older.PICTURE)?)?
+    let part = store.part(file, record, mut book)?
+    let look = slide_older.Look { file, layers: [shape.props], palette: [] }
+    let crop = [look.int(slide_older.CROP_TOP) ?? 0, look.int(slide_older.CROP_BOTTOM) ?? 0, look.int(slide_older.CROP_LEFT) ?? 0, look.int(slide_older.CROP_RIGHT) ?? 0]
+    .Some(sheet_older.HeaderPicture {
+        place, part, title: shape.props.text(file, PICTURE_TITLE) ?? "", width: width.to_f64() * 0.75, height: height.to_f64() * 0.75, crop,
+        contrast: look.int(slide_older.CONTRAST), brightness: look.int(slide_older.BRIGHTNESS),
+        is_gray: look.flag(slide_older.PICTURE_FLAGS, 2) == .Some(true), is_black_and_white: look.flag(slide_older.PICTURE_FLAGS, 1) == .Some(true),
+    })
+}
+
+/// The name of the file that a picture is from.
+const PICTURE_TITLE: u16 = 0x105

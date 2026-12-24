@@ -12,6 +12,7 @@ fn AreaKey.of(area: sheet_model.Area) -> AreaKey { AreaKey { top: area.top, left
 
 struct SheetReader {
     own: sheet_older.Settings = sheet_older.Settings {}
+    colors: Vec<[u8; 3]> = []
     /// The last link of each area.
     links: std.BTreeMap<AreaKey, u64> = std.BTreeMap.new()
 }
@@ -50,7 +51,7 @@ fn SheetReader.read(mut s: SheetReader, record: Record, letters: Letters) -> Opt
             let scale = part / r.u16()?.to_f64() * 100.0
             if scale >= 10.0 && scale <= 400.0 { s.own.views[s.has_view()?].set("zoomScale", "${rounded_even(scale)}") }
         }
-        0x23E => s.read_view(mut r)?
+        0x23E => s.read_view(mut r, letters)?
         0x55 => { s.own.base_width = .Some(r.u16()?) }
         0x99 => { s.own.usual_width = .Some(r.u16()?.to_f64() / 256.0) }
         0x7D => s.read_columns(mut r)?
@@ -244,10 +245,11 @@ const VIEW_FLAGS: [Flag; 7] = [
     Flag { bit: 7, name: "showOutlineSymbols", usual: true },
 ]
 
-fn SheetReader.read_view(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+fn SheetReader.read_view(mut s: SheetReader, mut r: sheet_older.ByteReader, letters: Letters) -> Option<()> {
     let flags = r.u16()?.to_u32()
     let first = sheet_older.CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() }
-    let color = r.u16()?
+    // Before Excel 97 this was the color itself.
+    let color = if letters.is_old() { nearest_color(s.colors, [r.u8()?, r.u8()?, r.u8()?]) } else { r.u16()?.to_u64() }
     let e = sheet_older.Element.new("sheetView")
     set_unusual(mut e, flags, VIEW_FLAGS)
     // The next record says where, and takes this away again.
@@ -258,7 +260,7 @@ fn SheetReader.read_view(mut s: SheetReader, mut r: sheet_older.ByteReader) -> O
         e.set("defaultGridColor", "0")
         e.set("colorId", "$color")
     }
-    let _ = r.skip(2)
+    let _ = r.skip(if letters.is_old() { 1 } else { 2 })
     if r.u16() is .Some(preview) && r.u16() is .Some(normal) {
         if preview >= 10 && preview <= 400 { e.set("zoomScaleSheetLayoutView", "$preview") }
         if normal >= 10 && normal <= 400 { e.set("zoomScaleNormal", "$normal") }

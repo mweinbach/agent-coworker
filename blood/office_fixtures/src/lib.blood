@@ -15,6 +15,24 @@ pub fn json(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.Io
     std.json.Value.parse(text(path)?)?
 }
 
+/// Names of shapes in `.ods` files that Rust makes rectangles of, and Blood doesn't.
+pub const ODS_SHAPES: [str; 23] = [
+    "cloud", "ring", "mso-spt17", "mso-spt18", "mso-spt21", "mso-spt53", "mso-spt54", "mso-spt59", "mso-spt60", "mso-spt64", "mso-spt71", "mso-spt89"
+    "mso-spt90", "mso-spt91", "mso-spt101", "mso-spt102", "mso-spt103", "mso-spt104", "mso-spt105", "mso-spt107", "mso-spt108", "mso-spt182", "mso-spt188"
+]
+
+/// The `.ods` files with only the outlines that Rust knows. The others get a name that nobody has, of the same length, as the places
+/// of damage count bytes.
+pub fn ods_cases() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all = text("interop/sheet_ods/cases.txt")?
+    for kind in ODS_SHAPES {
+        let other = ""
+        for _ in 0..kind.len() { other.push("?") }
+        all = all.replace("draw:type=\"$kind\"", "draw:type=\"$other\"")
+    }
+    all
+}
+
 /// Empty if both texts are the same, or else where they first differ, with some of what comes before.
 pub fn difference(made: str, wanted: str) -> str {
     if made == wanted { return "" }

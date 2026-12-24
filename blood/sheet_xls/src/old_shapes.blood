@@ -1,0 +1,651 @@
+/// Shapes, pictures and charts from before Excel 97. Their records become a drawing of the newer versions, which [[Canvas]] draws.
+namespace sheet_xls
+
+const GROUP_OBJECT: u16 = 0
+const ARC_OBJECT: u16 = 4
+const TEXT_OBJECT: u16 = 6
+const POLYGON_OBJECT: u16 = 9
+const DROP_DOWN: u16 = 0x14
+/// The hidden picture that lies behind the cells.
+const BACKGROUND_NAME: str = "__BkgndObj"
+const LOST_PICTURES: str = "Some pictures are left out because they cannot be read."
+/// Groups inside of each other. Readers of drawings stop soon after.
+const MAX_OLD_DEPTH: u64 = 16
+/// The numbers of the usual colors for lines and fills.
+const LINE_TONE: u8 = 64
+const FILL_TONE: u8 = 65
+/// The smallest unit for places in a group, in English Metric Units, and how many of them a group may have.
+const GROUP_UNIT: f64 = 635.0
+const GROUP_REACH: f64 = 900000.0
+
+/// An object as an older version stores it.
+struct OldShape {
+    kind: u16
+    id: u16
+    flags: u16
+    /// Its two corners, as the newer versions have them too.
+    anchor: Vec<u8>
+    name: str = ""
+    /// The color behind a pattern, the one of the pattern, the pattern, and whether all of it is as usual.
+    fill: [u8; 4] = [FILL_TONE, FILL_TONE, 0, 0]
+    /// The color, the style and the width, and whether all of it is as usual.
+    line: [u8; 4] = [LINE_TONE, 0xFF, 0, 0]
+    has_shadow: bool = false
+    arrows: u16 = 0
+    /// Where a line starts, or which quarter of an oval an arc is.
+    corner: u8 = 0
+    /// The first object that isn't in the group anymore.
+    until: u16 = 0
+    is_closed: bool = false
+    /// The corners of a polygon, with four bytes each.
+    points: Vec<u8> = []
+    text: Option<ShapeText> = .None
+    is_embedded: bool = false
+    chart: Option<u64> = .None
+    /// The number of its picture, counted from one.
+    picture: Option<u32> = .None
+}
+
+/// What the text of an object has in front of it.
+@derive(Copy)
+struct OldTextHead { length: u64, runs: u64, font: u16 = 0, flags: u16 = 0, turn: u16 = 0 }
+
+struct OldShapes {
+    shapes: Vec<OldShape> = []
+    /// The pictures one after the other, each in a piece of a drawing.
+    pictures: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each of them starts.
+    starts: Vec<u64> = []
+    /// The numbers of the pictures that stand for patterns.
+    patterns: std.BTreeMap<u8, u32> = std.BTreeMap.new()
+    has_lost_shapes: bool = false
+    has_lost_pictures: bool = false
+    background: Option<Vec<u8>> = .None
+}
+
+fn four_bytes(mut r: sheet_older.ByteReader) -> Option<[u8; 4]> { .Some([r.u8()?, r.u8()?, r.u8()?, r.u8()?]) }
+
+/// Skips what fills a text up to an even length.
+fn to_even(mut r: sheet_older.ByteReader) { if r.at & 1 == 1 { let _ = r.skip(1) } }
+
+/// Reads the fill, the line and the shadow.
+fn OldShape.read_frame(mut s: OldShape, mut r: sheet_older.ByteReader) -> Option<()> {
+    s.fill = four_bytes(mut r)?
+    s.line = four_bytes(mut r)?
+    s.has_shadow = r.u16()? & 2 != 0
+    .Some(())
+}
+
+/// Skips a formula after its length.
+fn skip_formula(mut r: sheet_older.ByteReader) -> Option<()> {
+    let size = r.len16()?
+    r.skip(size)
+}
+
+/// Reads the text of an object and the fonts of its pieces, which count bytes. `link` is the length of a formula between them.
+fn read_old_text(mut r: sheet_older.ByteReader, head: OldTextHead, link: u64, letters: Letters, mut fonts_left: u64) -> Option<ShapeText> {
+    let bytes = r.take(std.num.min(head.length, r.left()))?.to_vec()
+    to_even(mut r)
+    let _ = r.skip(link)
+    let starts: Vec<FontStart> = [FontStart { at: 0, font: head.font }]
+    for _ in 0..head.runs {
+        let .Some(at) = r.len16() else { break }
+        let .Some(font) = r.u16() else { break }
+        let _ = r.skip(4)
+        if at < bytes.len() && at >= starts[starts.len() - 1].at { starts.push(FontStart { at, font }) }
+    }
+    let out = ShapeText { text: "", flags: head.flags, rotation: head.turn }
+    let count: u64 = 0
+    for i in 0..starts.len() {
+        let from = starts[i].at
+        let to = if i + 1 < starts.len() { starts[i + 1].at } else { bytes.len() }
+        if from == to { continue }
+        let own = sheet_older.ByteReader.new(bytes[from..to])
+        let piece = letters.read(mut own, to - from)?
+        if fonts_left > 0 {
+            fonts_left -= 1
+            out.fonts.push(FontStart { at: count, font: starts[i].font })
+        }
+        count += std.utf16.utf8_to_utf16(piece).len()
+        out.text.push(piece)
+    }
+    .Some(out)
+}
+
+/// Reads an object. None when it is damaged, or of a kind that no version has.
+fn read_old_shape(data: [u8], letters: Letters, mut fonts_left: u64) -> Option<OldShape> {
+    let r = sheet_older.ByteReader.new(data)
+    r.skip(4)?
+    let kind = r.u16()?
+    let s = OldShape { kind, id: r.u16()?, flags: r.u16()?, anchor: r.take(16)?.to_vec() }
+    let macro_size = r.len16()?
+    r.skip(2)?
+    let has_name = r.u16()? > 0
+    r.skip(2)?
+    let text: Option<OldTextHead> = .None
+    let link: u64 = 0
+    // What the text of a control stands behind: a formula with its macro, and for some one with a cell.
+    let formulas: u64 = 0
+    match kind {
+        GROUP_OBJECT => {
+            r.skip(4)?
+            s.until = r.u16()?
+            r.skip(16)?
+        }
+        1 => {
+            s.line = four_bytes(mut r)?
+            s.arrows = r.u16()?
+            s.corner = r.u8()?
+            r.skip(1)?
+        }
+        2 | 3 => s.read_frame(mut r)?
+        ARC_OBJECT => {
+            s.fill = four_bytes(mut r)?
+            s.line = four_bytes(mut r)?
+            s.corner = r.u8()?
+            r.skip(1)?
+        }
+        CHART => {
+            s.read_frame(mut r)?
+            r.skip(18)?
+        }
+        TEXT_OBJECT | BUTTON | 0x0E | 0x0F => {
+            s.read_frame(mut r)?
+            let length = r.len16()?
+            r.skip(2)?
+            let runs = r.len16()? / 8
+            let font = r.u16()?
+            r.skip(2)?
+            let flags = r.u16()?
+            text = .Some(OldTextHead { length, runs, font, flags, turn: r.u16()? })
+            r.skip(2)?
+            link = r.len16()?
+            r.skip(8)?
+        }
+        PICTURE_OBJECT => {
+            s.read_frame(mut r)?
+            r.skip(6)?
+            link = r.len16()?
+            r.skip(8)?
+        }
+        POLYGON_OBJECT => {
+            s.read_frame(mut r)?
+            s.is_closed = r.u16()? & 0x100 != 0
+            r.skip(20)?
+        }
+        0x0B | 0x0C | 0x0D | 0x13 => {
+            s.read_frame(mut r)?
+            r.skip(10)?
+            text = .Some(OldTextHead { length: 0, runs: 0, flags: r.u16()? })
+            r.skip(match kind { 0x0B => 20, 0x0C => 32, 0x0D => 14, _ => 26 })?
+            formulas = if kind <= 0x0C { 2 } else { 1 }
+        }
+        0x10 | 0x11 | 0x12 | DROP_DOWN => return .Some(s)
+        _ => return .None
+    }
+    // What is missing from here on is not worth the shape.
+    if has_name {
+        let count = (r.u8() ?? 0).to_u64()
+        s.name = letters.read(mut r, std.num.min(count, r.left())) ?? ""
+        to_even(mut r)
+    }
+    if formulas == 0 { let _ = r.skip(macro_size) }
+    if text is .Some(head) {
+        let own = head
+        for _ in 0..formulas { let _ = skip_formula(mut r) }
+        if formulas > 0 { own.length = r.len16() ?? 0 }
+        s.text = read_old_text(mut r, own, link, letters, mut fonts_left)
+        if s.text is .Some(found) && found.text.is_empty() { s.text = .None }
+    } else if kind == PICTURE_OBJECT && link >= 7 {
+        // The formula is one of a kind that only files of other programs have.
+        r.skip(6)?
+        s.is_embedded = r.u8()? == 2
+    }
+    .Some(s)
+}
+
+/// Whether a drop-down list is the arrow of a filter, which Excel makes itself.
+fn is_filter_arrow(data: [u8]) -> bool {
+    let r = sheet_older.ByteReader.new(data)
+    // Unknown ones are taken for arrows, which are much more common.
+    (drop_down_style(mut r) ?? 2) == 2
+}
+
+fn drop_down_style(mut r: sheet_older.ByteReader) -> Option<u16> {
+    r.skip(30)?
+    let has_name = r.u16()? > 0
+    r.skip(2 + 10 + 20 + 18 + 2 + 14 + 8 + 4)?
+    if has_name {
+        let count = r.u8()?.to_u64()
+        r.skip(count)?
+        to_even(mut r)
+    }
+    for _ in 0..3u64 { skip_formula(mut r)? }
+    r.skip(8)?
+    .Some(r.u16()? & 3)
+}
+
+fn OldShapes.is_empty(o: OldShapes) -> bool { o.shapes.is_empty() && !o.has_lost_shapes }
+
+/// Reads the record of an object.
+fn OldShapes.read(mut o: OldShapes, record: Record, letters: Letters, mut fonts_left: u64) {
+    let joined: Vec<u8> = if record.more.is_empty() { [] } else { record.joined() }
+    let data: [u8] = if record.more.is_empty() { record.data } else { joined }
+    if data.len >= 6 && std.bytes.load_u16_le(data, 4) == DROP_DOWN && is_filter_arrow(data) { return }
+    let shape = read_old_shape(data, letters, mut fonts_left)
+    if o.shapes.len() >= MAX_SHAPES || shape.is_none() {
+        o.has_lost_shapes = true
+        return
+    }
+    if std.mem.take(mut shape) is .Some(own) { o.shapes.push(own.clone()) }
+}
+
+/// The corners of the polygon before it.
+fn OldShapes.read_points(mut o: OldShapes, record: Record) {
+    if o.shapes.is_empty() { return }
+    let last = o.shapes.len() - 1
+    if o.shapes[last].kind == POLYGON_OBJECT && o.shapes[last].points.is_empty() { o.shapes[last].points = record.joined() }
+}
+
+fn OldShapes.add_chart(mut o: OldShapes, place: u64) {
+    if o.shapes.is_empty() { return }
+    let last = o.shapes.len() - 1
+    if o.shapes[last].kind == CHART && o.shapes[last].chart.is_none() { o.shapes[last].chart = .Some(place) }
+}
+
+/// Keeps a picture, and gives its number.
+fn OldShapes.keep(mut o: OldShapes, head: u16, kind: u16, content: [u8]) -> u32 {
+    o.starts.push(o.pictures.len())
+    let at = open_art(mut o.pictures, head, kind)
+    o.pictures.push_bytes(content)
+    close_art(mut o.pictures, at)
+    o.starts.len().to_u32()
+}
+
+/// The picture of the object before it.
+fn OldShapes.read_picture(mut o: OldShapes, record: Record) {
+    if o.shapes.is_empty() { return }
+    let last = o.shapes.len() - 1
+    if o.shapes[last].kind != PICTURE_OBJECT || o.shapes[last].picture.is_some() { return }
+    if o.shapes[last].name == BACKGROUND_NAME && o.shapes[last].flags & 0x100 != 0 {
+        o.background = .Some(record.joined())
+        let _ = o.shapes.try_pop()
+        return
+    }
+    let data = record.joined()
+    o.shapes[last].picture = o.blip_of(data)
+}
+
+/// Keeps a picture as the newer versions have it.
+fn OldShapes.blip_of(mut o: OldShapes, data: [u8]) -> Option<u32> {
+    let r = sheet_older.ByteReader.new(data)
+    let format = r.u16()?
+    let is_mac = r.u16()? == 2
+    let size = r.len32()?
+    let bytes = r.take(if size == 0 { r.left() } else { std.num.min(size, r.left()) })?
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 64)
+    // The checksum, which nothing reads.
+    for _ in 0..16u64 { out.push_byte(0) }
+    if format == 9 {
+        out.push_byte(0xFF)
+        // Excel 3 and 4 write points of four bytes under a header that has no such points, and three bytes too many between them.
+        let is_odd = bytes.len > 15 && std.bytes.load_u32_le(bytes, 0) == 12 && std.bytes.load_u16_le(bytes, 10) == 32
+        if is_odd {
+            for value in [40u32, std.bytes.load_u16_le(bytes, 4).to_u32(), std.bytes.load_u16_le(bytes, 6).to_u32(), 0x200001, 0, 0, 0, 0, 0, 0] { out.push_u32_le(value) }
+            out.push_bytes(bytes[15..])
+        } else {
+            out.push_bytes(bytes)
+        }
+        return .Some(o.keep(0x7A80, 0xF01F, out))
+    }
+    if format != 2 || bytes.len < 8 { return .None }
+    let picture = bytes[8..]
+    let size_of = sheet_older.ByteReader.new(bytes)
+    let mode = size_of.u16()?
+    let (across, down) = (size_of.i16()?.to_i32(), size_of.i16()?.to_i32())
+    // Hundredths of a millimeter, unless it says otherwise.
+    let is_sized = (mode == 7 || mode == 8) && across > 0 && down > 0
+    let bounds: Option<[i32; 4]> = if is_mac { .None } else { metafile_bounds(picture) }
+    let edges: [i32; 4] = bounds ?? [0, 0, std.num.max(across, 1), std.num.max(down, 1)]
+    out.push_u32_le(picture.len.to_u32())
+    for edge in edges { out.push_u32_le(edge.cast_unsigned()) }
+    let (wide, high) = if is_sized { (across, down) } else { (0i32, 0i32) }
+    out.push_u32_le((wide * 360).cast_unsigned())
+    out.push_u32_le((high * 360).cast_unsigned())
+    out.push_u32_le(picture.len.to_u32())
+    // Not packed, and no filter.
+    out.push_byte(0xFE)
+    out.push_byte(0xFE)
+    out.push_bytes(picture)
+    .Some(if is_mac { o.keep(0x5420, MAC_PICTURE, out) } else { o.keep(0x2160, 0xF01B, out) })
+}
+
+/// The part of the plane that a Windows metafile shows: left, top, right and bottom.
+fn metafile_bounds(file: [u8]) -> Option<[i32; 4]> {
+    let r = sheet_older.ByteReader.new(file)
+    r.skip(18)?
+    let (left, top) = (0i32, 0i32)
+    // What sets it stands at the start.
+    for _ in 0..64u64 {
+        let words = r.len32()?
+        let kind = r.u16()?
+        if words < 3 { return .None }
+        let own = sheet_older.ByteReader.new(r.take(words * 2 - 6)?)
+        if kind == 0x20B {
+            top = own.i16()?.to_i32()
+            left = own.i16()?.to_i32()
+        } else if kind == 0x20C {
+            let high = own.i16()?.to_i32()
+            let wide = own.i16()?.to_i32()
+            if wide <= 0 || high <= 0 { return .None }
+            return .Some([left, top, left + wide, top + high])
+        }
+    }
+    .None
+}
+
+/// Starts a piece of a drawing. `head` has its version in the low four bits.
+fn open_art(mut out: std.bytes.Bytes, head: u16, kind: u16) -> u64 {
+    out.push_u16_le(head)
+    out.push_u16_le(kind)
+    out.push_u32_le(0)
+    out.len()
+}
+
+/// Ends the piece whose content started at a place.
+fn close_art(mut out: std.bytes.Bytes, start: u64) {
+    let size = (out.len() - start).to_u32()
+    for i in 0..4u64 { out.set(start - 4 + i, (size >> (i * 8).to_u32() & 0xFF).to_u8()) }
+}
+
+/// The properties of a shape.
+struct ArtLook { list: std.bytes.Bytes = std.bytes.Bytes.new(), longer: std.bytes.Bytes = std.bytes.Bytes.new(), count: u16 = 0 }
+
+fn ArtLook.set(mut a: ArtLook, id: u16, value: u32) {
+    a.list.push_u16_le(id)
+    a.list.push_u32_le(value)
+    a.count += 1
+}
+
+fn ArtLook.set_long(mut a: ArtLook, id: u16, value: [u8]) {
+    a.set(id | 0x8000, value.len.to_u32())
+    a.longer.push_bytes(value)
+}
+
+/// Sets one of the switches that share a property.
+fn ArtLook.switch(mut a: ArtLook, id: u16, bit: u32, is_on: bool) { a.set(id, 1u32 << (bit + 16) | (if is_on { 1u32 << bit } else { 0 })) }
+
+/// A color of the workbook by its number.
+fn art_color(number: u8, usual: u8) -> u32 { 0x08000000 | (if number < 0x52 { number } else { usual }).to_u32() }
+
+fn OldShape.set_line(s: OldShape, mut a: ArtLook) {
+    let is_usual = s.line[3] & 1 != 0
+    let style: u8 = if is_usual { 0 } else { s.line[1] }
+    a.switch(slide_older.LINE_FLAGS, 3, style != 0xFF)
+    if style == 0xFF { return }
+    a.set(slide_older.LINE_COLOR, art_color(if is_usual { LINE_TONE } else { s.line[0] }, LINE_TONE))
+    a.set(slide_older.LINE_WIDTH, match if is_usual { 1u8 } else { s.line[2] } { 0 => 3175, 1 => 9525, 2 => 19050, _ => 28575 })
+    let dash: u32 = match style { 1 => 6, 2 => 2, 3 => 8, 4 => 4, _ => 0 }
+    if dash > 0 { a.set(slide_older.LINE_DASH, dash) }
+    // Gray lines were made of every second point.
+    let share: u32 = match style { 5 => 0x8000, 6 => 0xC000, 7 => 0x4000, _ => 0 }
+    if share > 0 { a.set(slide_older.LINE_OPACITY, share) }
+}
+
+fn OldShapes.set_fill(mut o: OldShapes, fill: [u8; 4], mut a: ArtLook) {
+    let is_usual = fill[3] & 1 != 0
+    a.switch(slide_older.FILL_FLAGS, 4, is_usual || fill[2] != 0)
+    if is_usual {
+        a.set(slide_older.FILL_COLOR, art_color(FILL_TONE, FILL_TONE))
+        return
+    }
+    if fill[2] == 0 { return }
+    a.set(slide_older.FILL_COLOR, art_color(fill[1], FILL_TONE))
+    if fill[2] == 1 || fill[0] == fill[1] { return }
+    let number = std.num.min(fill[2] - 2, 16)
+        let picture = o.patterns.get_cloned(number) ?? 0
+    if picture == 0 {
+        // Its name is enough, so that the picture has no points.
+        picture = o.keep(0x7A80, 0xF01F, b"")
+        o.patterns.insert(number, picture)
+    }
+    a.set(slide_older.FILL_KIND, 1)
+    a.set(slide_older.FILL_BACK, art_color(fill[0], FILL_TONE))
+    a.set(slide_older.FILL_PICTURE, picture)
+}
+
+/// Sets the arrows at the ends of a line.
+fn OldShape.set_arrows(s: OldShape, mut a: ArtLook) {
+    let kind = s.arrows & 15
+    if kind == 0 || kind > 4 { return }
+    let head: u32 = if kind <= 2 { 5 } else { 1 }
+    let size = [std.num.min(s.arrows >> 4 & 15, 2).to_u32(), std.num.min(s.arrows >> 8 & 15, 2).to_u32()]
+    for end in 0..2u16 {
+        if end == 0 && kind & 1 == 1 { continue }
+        a.set(slide_older.LINE_START + end, head)
+        a.set(slide_older.LINE_START + 2 + end * 2, size[0])
+        a.set(slide_older.LINE_START + 3 + end * 2, size[1])
+    }
+}
+
+/// A list as a property has it, with items of this size.
+fn art_list(count: u64, size: u16, items: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(items.len + 6)
+    for value in [count.to_u16(), count.to_u16(), size] { out.push_u16_le(value) }
+    out.push_bytes(items)
+    out
+}
+
+/// The outline of a polygon or an arc, in a square of its own.
+fn OldShape.set_outline(s: OldShape, mut a: ArtLook) {
+    let points = std.bytes.Bytes.new()
+    let edge: u16 = 16384
+    if s.kind == POLYGON_OBJECT {
+        let count = std.num.min(s.points.len() / 4, 0x1FFF)
+        for i in 0..count * 2 { points.push_u16_le(std.num.min(std.bytes.load_u16_le(s.points, i * 2), edge)) }
+        a.set_long(slide_older.VERTICES, art_list(count, 4, points))
+        a.set(slide_older.PATH_KIND, if s.is_closed { 1 } else { 0 })
+    } else {
+        // From one end of the arc to the other, and the middle of the oval. The circle's share of a control line is 0.5523.
+        let far: u16 = 9049
+        let near: u16 = 7335
+        let corners: [u16; 10] = match s.corner {
+            1 => [0, edge, 0, near, near, 0, edge, 0, edge, edge]
+            2 => [edge, edge, near, edge, 0, far, 0, 0, edge, 0]
+            3 => [edge, 0, edge, far, far, edge, 0, edge, 0, 0]
+            _ => [0, 0, far, 0, edge, near, edge, edge, 0, edge]
+        }
+        let is_filled = s.fill[3] & 1 != 0 || s.fill[2] != 0
+        // The area without a line, and then the arc without a fill.
+        let arc: [u16; 8] = [corners[0], corners[1], corners[2], corners[3], corners[4], corners[5], corners[6], corners[7]]
+        let segments = std.bytes.Bytes.new()
+        let steps: Vec<u16> = [0xAA00, 0x4000, 0x2001, 0x8000]
+        let count: u64 = 4
+        if is_filled {
+            for value in corners { points.push_u16_le(value) }
+            steps = [0xAB00, 0x4000, 0x2001, 0x0001, 0x6001, 0x8000, 0xAA00, 0x4000, 0x2001, 0x8000]
+            count = 9
+        }
+        for value in arc { points.push_u16_le(value) }
+        for step in steps { segments.push_u16_le(step) }
+        a.set_long(slide_older.VERTICES, art_list(count, 4, points))
+        a.set_long(slide_older.SEGMENTS, art_list(steps.len(), 2, segments))
+    }
+    a.set(slide_older.PATH_LEFT + 2, edge.to_u32())
+    a.set(slide_older.PATH_LEFT + 3, edge.to_u32())
+}
+
+/// Where the places in a group are measured from, and in what.
+@derive(Copy)
+struct GroupSpace { left: f64, top: f64, unit: f64 }
+
+@derive(Copy)
+struct OldGroup { until: u16, piece: u64 }
+
+fn push_area(mut out: std.bytes.Bytes, space: GroupSpace, from: Point, to: Point) {
+    for value in [(from.x - space.left) / space.unit, (from.y - space.top) / space.unit, (to.x - space.left) / space.unit, (to.y - space.top) / space.unit] {
+        out.push_u32_le(value.round().clamp(-1000000.0, 1000000.0).to_i32().cast_unsigned())
+    }
+}
+
+/// Writes one shape. `space` is that of its group.
+fn OldShapes.write_shape(mut o: OldShapes, i: u64, grid: Grid, space: Option<GroupSpace>, own_space: Option<GroupSpace>, mut out: std.bytes.Bytes) {
+    let s = o.shapes[i].clone()
+    let kind: u16 = match s.kind {
+        3 => 3
+        1 => 20
+        TEXT_OBJECT => 202
+        PICTURE_OBJECT => PICTURE_SHAPE
+        GROUP_OBJECT | ARC_OBJECT | POLYGON_OBJECT => 0
+        _ => 1
+    }
+    let shape = open_art(mut out, 15, 0xF004)
+    let anchor = s.client_anchor()
+    let corners = grid.corners(anchor)
+    let from = if corners is .Some(own) { grid.point(own.from) } else { Point { x: 0.0, y: 0.0 } }
+    let to = if corners is .Some(own) { grid.point(own.to) } else { Point { x: 0.0, y: 0.0 } }
+    if own_space is .Some(own) {
+        let piece = open_art(mut out, 1, 0xF009)
+        push_area(mut out, own, from, to)
+        close_art(mut out, piece)
+    }
+    let atom = open_art(mut out, kind << 4 | 2, 0xF00A)
+    out.push_u32_le((1025 + i).to_u32())
+    let flips: u32 = if s.kind != 1 { 0 } else { match s.corner { 1 => 0x40, 2 => 0xC0, 3 => 0x80, _ => 0 } }
+    out.push_u32_le(flips | (if s.kind == GROUP_OBJECT { 0x201 } else { 0xA00 }))
+    close_art(mut out, atom)
+    let look = ArtLook {}
+    if s.kind != GROUP_OBJECT {
+        s.set_line(mut look)
+        if s.kind == 1 { s.set_arrows(mut look) } else { o.set_fill(s.fill, mut look) }
+    }
+    if s.kind == ARC_OBJECT || s.kind == POLYGON_OBJECT { s.set_outline(mut look) }
+    if s.has_shadow {
+        look.switch(slide_older.SHADOW_FLAGS, 1, true)
+        look.set(slide_older.SHADOW_COLOR, art_color(LINE_TONE, LINE_TONE))
+    }
+    if s.picture is .Some(number) { look.set(slide_older.PICTURE | 0x4000, number) }
+    if !s.name.is_empty() {
+        let name = std.bytes.Bytes.new()
+        for unit in std.utf16.utf8_to_utf16(s.name) { name.push_u16_le(unit) }
+        name.push_u16_le(0)
+        look.set_long(slide_older.NAME, name)
+    }
+    if s.flags & 0x100 != 0 { look.switch(slide_older.SHAPE_FLAGS, 1, true) }
+    let list = open_art(mut out, look.count << 4 | 3, 0xF00B)
+    out.push_bytes(look.list)
+    out.push_bytes(look.longer)
+    close_art(mut out, list)
+    if space is .Some(own) {
+        let piece = open_art(mut out, 0, 0xF00F)
+        push_area(mut out, own, from, to)
+        close_art(mut out, piece)
+    } else {
+        let piece = open_art(mut out, 0, 0xF010)
+        out.push_bytes(anchor)
+        close_art(mut out, piece)
+    }
+    let client = open_art(mut out, 0, 0xF011)
+    close_art(mut out, client)
+    close_art(mut out, shape)
+}
+
+/// The place on the sheet, after how the shape moves with the cells.
+fn OldShape.client_anchor(s: OldShape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(if s.flags & 2 != 0 { 0 } else if s.flags & 4 != 0 { 2 } else { 3 })
+    out.push_bytes(s.anchor)
+    out
+}
+
+/// How the places in a group on the sheet are measured.
+fn OldShape.space(s: OldShape, grid: Grid) -> Option<GroupSpace> {
+    let corners = grid.corners(s.client_anchor())?
+    let from = grid.point(corners.from)
+    let to = grid.point(corners.to)
+    .Some(GroupSpace { left: from.x, top: from.y, unit: std.f64.max(GROUP_UNIT, std.f64.max(to.x - from.x, to.y - from.y) / GROUP_REACH) })
+}
+
+/// Ends the groups from a place in the list on.
+fn close_groups(mut groups: Vec<OldGroup>, from: u64, mut out: std.bytes.Bytes) {
+    while groups.len() > from { if groups.try_pop() is .Some(group) { close_art(mut out, group.piece) } }
+}
+
+/// The new drawing with all shapes, and what they are to Excel.
+fn OldShapes.write(mut o: OldShapes, grid: Grid, mut objects: Vec<Object>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let drawing = open_art(mut out, 15, 0xF002)
+    let head = open_art(mut out, 16, 0xF008)
+    out.push_u32_le((o.shapes.len() + 1).to_u32())
+    out.push_u32_le((1025 + o.shapes.len()).to_u32())
+    close_art(mut out, head)
+    let all = open_art(mut out, 15, 0xF003)
+    let base = open_art(mut out, 15, 0xF004)
+    let atom = open_art(mut out, 2, 0xF00A)
+    out.push_u32_le(1024)
+    out.push_u32_le(5)
+    close_art(mut out, atom)
+    close_art(mut out, base)
+    let groups: Vec<OldGroup> = []
+    let space: Option<GroupSpace> = .None
+    for i in 0..o.shapes.len() {
+        for k in 0..groups.len() {
+            if groups[k].until != o.shapes[i].id { continue }
+            close_groups(mut groups, k, mut out)
+            break
+        }
+        let outer: Option<GroupSpace> = if groups.is_empty() { .None } else { space }
+        if o.shapes[i].kind == GROUP_OBJECT {
+            if groups.len() >= MAX_OLD_DEPTH { continue }
+            if groups.is_empty() { space = o.shapes[i].space(grid) }
+            groups.push(OldGroup { until: o.shapes[i].until, piece: open_art(mut out, 15, 0xF003) })
+            o.write_shape(i, grid, outer, space, mut out)
+            continue
+        }
+        if o.shapes[i].kind == CHART && o.shapes[i].chart.is_none() { o.has_lost_shapes = true }
+        if o.shapes[i].kind == PICTURE_OBJECT && o.shapes[i].picture.is_none() { o.has_lost_pictures = true }
+        o.write_shape(i, grid, outer, .None, mut out)
+        // The flags of these versions mean something else.
+        let own = Object { place: out.len(), kind: o.shapes[i].kind, id: o.shapes[i].id, flags: 0, is_embedded: o.shapes[i].is_embedded, text: std.mem.take(mut o.shapes[i].text), chart: o.shapes[i].chart }
+        objects.push(own)
+    }
+    close_groups(mut groups, 0, mut out)
+    close_art(mut out, all)
+    close_art(mut out, drawing)
+    out.into_vec()
+}
+
+/// Puts the pictures behind all drawings, and the names of the patterns among those that are known.
+fn OldShapes.write_pictures(o: OldShapes, mut drawings: Vec<u8>, mut shelf: Shelf, mut store: Store) {
+    let from = drawings.len()
+    drawings.push_bytes(o.pictures)
+    shelf.pictures = []
+    for start in o.starts { shelf.pictures.push(slide_older.record_at(drawings, from + start, drawings.len())) }
+    for number in o.patterns.keys_cloned() {
+        let .Some(picture) = o.patterns.get_cloned(number) else { continue }
+        if slide_older.picture_number(shelf.pictures, picture) is .Some(record) { store.patterns.insert(record.start, .Some(FILL_PATTERNS[number.to_u64()].clone())) }
+    }
+}
+
+/// Puts a picture behind the cells of a sheet. `data` is what the record about it has, which is the same as for other old pictures.
+fn add_background<V: drawing_raster.VectorPictures>(data: [u8], vectors: V, mut drawings: Vec<u8>, mut store: Store, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book) {
+    let own = OldShapes {}
+    let shelf = Shelf {}
+    let part: Option<str> = .None
+    let from = drawings.len()
+    if own.blip_of(data).is_some() {
+        own.write_pictures(mut drawings, mut shelf, mut store)
+        store.redraw(drawings, shelf, vectors)
+        if shelf.pictures[0] is .Some(record) { part = store.part(drawings, record, mut book) }
+        drawings.truncate(from)
+        store.forget_from(from)
+    }
+    if part is .Some(name) {
+        sheet.add(sheet_older.Element.new("picture").with("r:id", sheet.links.add("image", name)))
+    } else { book.note(LOST_PICTURES) }
+}
+
+fn OldShapes.say_what_is_lost(o: OldShapes, mut book: sheet_older.Book) {
+    if o.has_lost_shapes { book.note("Some shapes and charts from before Excel 97 are left out because they cannot be read.") }
+    if o.has_lost_pictures { book.note(LOST_PICTURES) }
+}

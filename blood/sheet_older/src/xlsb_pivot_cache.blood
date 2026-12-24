@@ -1,0 +1,393 @@
+/// The data of pivot tables in an .xlsb: a part with its fields and where it comes from, and another one with the records.
+namespace sheet_older
+
+/// Ranges that are put together for one pivot table.
+const MAX_PIVOT_PARTS: u64 = 1000
+
+/// How the records hold the values of a field.
+@derive(Copy, Eq)
+enum StoredAs { Number, Date, Text }
+
+/// What a formula names: a field, or an item of one. None for something that isn't understood here.
+@derive(Copy)
+struct PivotWord { field: u32 = 0, item: Option<u32> = .None, is_known: bool = false }
+
+/// A formula of a field, or of an item when it has a place for one. It is written when all fields and items are known.
+struct PivotFormula {
+    field: u64
+    tokens: Vec<u8>
+    extra: Vec<u8>
+    words: Vec<PivotWord> = []
+    is_item: bool = false
+    /// The items that it is for, with their fields.
+    places: Vec<(u32, u32)> = []
+}
+
+/// The part about the fields, while its records are read.
+struct CacheReader {
+    out: PivotData
+    stored: Vec<StoredAs> = []
+    count: u64 = 0
+    records: Option<str> = .None
+    formulas: Vec<PivotFormula> = []
+    parts: Vec<sheet_model.SourcePart> = []
+    /// The names of the items of each page.
+    pages: Vec<Vec<str>> = []
+    in_rule: Option<u32> = .None
+    /// The group that is read, and the place in it of each item of the field below.
+    group: Option<sheet_model.PivotGroup> = .None
+    places: Vec<u32> = []
+    in_group: bool = false
+    is_several: bool = false
+    has_source: bool = false
+}
+
+/// A day and time in parts, as copies of the data have it.
+pub fn read_pivot_moment(mut r: ByteReader, date1904: bool) -> Option<f64> {
+    let (year, month) = (r.u16()?, r.u16()?)
+    let day = r.u8()?
+    let (hour, minute, second) = (r.u8()?, r.u8()?, r.u8()?)
+    if year < 1900 || year > 9999 || month < 1 || month > 12 || day > 31 || hour > 23 || minute > 59 || second > 59 { return .None }
+    let time = (hour.to_f64() * 3600.0 + minute.to_f64() * 60.0 + second.to_f64()) / 86_400.0
+    // A time without a day.
+    if day == 0 { return .Some(time) }
+    .Some(sheet_model.serial_from_date(year.to_i64(), month.to_u32(), day.to_u32(), date1904) + time)
+}
+
+fn number_item(value: f64) -> sheet_model.CacheItem { if std.f64.is_finite(value) { .Number(value) } else { .Error(.Num) } }
+
+fn error_item(code: u8) -> sheet_model.CacheItem { .Error(sheet_model.ErrorKind.parse(error_name(code)) ?? .Value) }
+
+/// One value of a field. Those with more about them, from 27 on, begin in the same way.
+fn read_pivot_item(kind: u16, mut r: ByteReader, date1904: bool) -> Option<sheet_model.CacheItem> {
+    match if kind >= 27 { kind - 7 } else { kind } {
+        20 => .Some(.Blank)
+        21 => .Some(number_item(r.f64()?))
+        22 => .Some(.Bool(r.u8()? != 0))
+        23 => .Some(error_item(r.u8()?))
+        24 => .Some(.Text(counted_text(mut r)?))
+        25 => .Some(.Date(read_pivot_moment(mut r, date1904)?))
+        _ => .None
+    }
+}
+
+/// Many values of one kind.
+fn read_pivot_run(mut r: ByteReader, mut items: Vec<sheet_model.CacheItem>, date1904: bool) -> Option<()> {
+    let kind = r.u16()?
+    for _ in 0..r.u32()? {
+        items.push(match kind {
+            1 => number_item(r.f64()?)
+            2 => .Text(counted_text(mut r)?)
+            0x10 => error_item(r.u8()?)
+            0x20 => .Date(read_pivot_moment(mut r, date1904)?)
+            _ => return .None
+        })
+    }
+    .Some(())
+}
+
+/// The connections of the part, and the new names of what it leads to.
+struct CacheAround { links: Vec<office_files.Relation>, formats: PivotFormats, date1904: bool }
+
+/// Cells or a name, which can be in another workbook.
+@derive(Copy)
+struct PlaceFlags { is_name: bool, is_built_in: bool, more: u8 }
+
+fn read_pivot_place(mut r: ByteReader, flags: PlaceFlags, around: CacheAround, names: NameLinks) -> Option<sheet_model.PivotSource> {
+    let sheet = if flags.more & 2 != 0 { counted_text(mut r)? } else { "" }
+    let link = if flags.more & 1 != 0 { counted_text(mut r)? } else { "" }
+    let file: Option<str> = .None
+    if link != "" { file = .Some(target_of(link_with_id(around.links, link)?)) }
+    let is_own = file.is_none()
+    let place: sheet_model.PivotSource = .Range { sheet: if is_own { names.sheet_now(sheet) } else { "$sheet" }, area: sheet_model.Area {} }
+    if flags.is_name {
+        let name = counted_text(mut r)?
+        if flags.is_built_in && !name.starts_with("_xlnm.") { name = "_xlnm.$name" }
+        if is_own { name = names.place_now(if sheet.is_empty() { "$name" } else { "${sheet_formulas.quote_sheet(sheet)}!$name" }) }
+        place = .Name(name)
+    } else {
+        let area = read_area(mut r)?
+        place = .Range { sheet: if is_own { names.sheet_now(sheet) } else { "$sheet" }, area }
+    }
+    .Some(if move file is .Some(path) { .File { file: path, place: .Some(std.Box.new(place)) } } else { place })
+}
+
+/// Reads the fields. None when the part is damaged, or when it is about a cube or a database.
+fn read_pivot_cache(part: [u8], around: CacheAround, names: NameLinks) -> Option<CacheReader> {
+    let c = CacheReader { out: PivotData { cache: sheet_model.PivotCache { source: .Other("") }, date1904: around.date1904 } }
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) { c.read(record, around, names)? }
+    if c.is_several {
+        if c.parts.is_empty() { return .None }
+        c.out.cache.source = .Ranges(std.mem.take(mut c.parts))
+        c.has_source = true
+    }
+    if !c.has_source { return .None }
+    for own in mut c.out.cache.fields {
+        own.lists_items = !own.items.is_empty()
+        if own.format == "General" && own.has_dates() { own.format = sheet_model.builtin_format(14) ?? "General" }
+    }
+    c.write_formulas()?
+    .Some(c)
+}
+
+fn CacheReader.read(mut c: CacheReader, record: Record, around: CacheAround, names: NameLinks) -> Option<()> {
+    let r = record.reader()
+    let last = c.out.cache.fields.len()
+    match record.kind {
+        179 => {
+            r.skip(3)?
+            let flags = r.u8()?.to_u32()
+            r.skip(4)?
+            c.out.refresh_on_load = has_bit(flags, 1) || has_bit(flags, 2)
+            let time = r.f64()?
+            if time > 0.0 { c.out.refreshed = .Some(time) }
+            let more = r.u8()?.to_u32()
+            // Records that are out of date mean nothing.
+            c.count = if has_bit(flags, 0) && !has_bit(flags, 1) { r.len32()? } else {
+                r.skip(4)?
+                0
+            }
+            if has_bit(more, 0) { c.out.refreshed_by = .Some(counted_text(mut r)?) }
+            if has_bit(more, 1) { c.records = .Some(counted_text(mut r)?) }
+        }
+        185 => {
+            // The cells of a workbook, or several ranges. Others are databases and scenarios.
+            match r.u32()? { 0 => {}, 2 => c.is_several = true, _ => return .None }
+        }
+        187 => {
+            let flags = PlaceFlags { is_name: r.u8()? & 1 != 0, is_built_in: r.u8()? & 1 != 0, more: r.u8()? }
+            c.out.cache.source = read_pivot_place(mut r, flags, around, names)?
+            c.has_source = true
+        }
+        211 => c.pages.push([])
+        213 => {
+            let name = counted_text(mut r)?
+            if c.pages.is_empty() { return .None }
+            c.pages[c.pages.len() - 1].push(name)
+        }
+        217 => c.read_range(mut r, around, names)?
+        183 => c.read_field(mut r, around)?
+        189 => {
+            let flags = r.u16()?.to_u32()
+            if last == 0 { return .None }
+            if r.u32()? == 0 { c.stored[last - 1] = if has_bit(flags, 6) { .Number } else if has_bit(flags, 2) && !has_bit(flags, 3) { .Date } else { .Text } }
+        }
+        20 | 21 | 22 | 23 | 24 | 25 | 27 | 28 | 29 | 30 | 31 | 32 => {
+            let item = read_pivot_item(record.kind, mut r, around.date1904)?
+            c.add_item(item)?
+        }
+        191 => {
+            let items: Vec<sheet_model.CacheItem> = []
+            read_pivot_run(mut r, mut items, around.date1904)?
+            if c.in_group || last == 0 { return .None }
+            if c.out.cache.fields[last - 1].items.is_empty() { c.out.cache.fields[last - 1].items = items } else {
+                for item in items { c.add_item(item.clone())? }
+            }
+        }
+        219 => {
+            r.skip(4)?
+            let base = r.i32()?
+            if last == 0 { return .None }
+            c.places = []
+            c.group = .Some(sheet_model.PivotGroup { base: if base < 0 { (last - 1).to_u32() } else { base.to_u32() }, kind: .Picked([]) })
+        }
+        220 => {
+            if last == 0 { return .None }
+            let group = std.mem.replace(mut c.group, .None) ?? return .None
+            if !(group.kind is .Steps(_)) { group.kind = .Picked(std.mem.take(mut c.places)) }
+            // A field that others group is said to be so, and has no groups itself.
+            if !group.items.is_empty() { c.out.cache.fields[last - 1].group = .Some(group) }
+        }
+        221 => c.in_group = true
+        222 => c.in_group = false
+        223 => {
+            let by = r.u8()?.to_u64()
+            let flags = r.u8()?.to_u32()
+            if by >= sheet_model.GROUP_STEPS.len() { return .None }
+            let steps = sheet_model.GroupSteps {
+                by: sheet_model.GROUP_STEPS[by], start: r.f64()?, end: r.f64()?, interval: r.f64()?, auto_start: has_bit(flags, 0), auto_end: has_bit(flags, 1)
+            }
+            let group = std.mem.replace(mut c.group, .None) ?? return .None
+            group.kind = .Steps(steps)
+            c.group = .Some(group)
+        }
+        26 => c.places.push(r.u32()?)
+        245 => {
+            r.skip(4)?
+            let place = read_formula(mut r)?
+            c.add_formula(place, record.data, last)
+            c.formulas[c.formulas.len() - 1].is_item = true
+        }
+        // The fields and items that a calculated item is for.
+        251 => c.in_rule = .Some(r.u32()?)
+        382 => {
+            let item = r.u32()?
+            if c.formulas.is_empty() { return .None }
+            if c.in_rule is .Some(field) { c.formulas[c.formulas.len() - 1].places.push((field, item)) }
+        }
+        255 => {
+            let field = r.i32()?
+            r.skip(1)?
+            let is_known = field >= 0 && r.u8()? & 1 == 0
+            if c.formulas.is_empty() { return .None }
+            c.formulas[c.formulas.len() - 1].words.push(PivotWord { field: if is_known { field.to_u32() } else { 0 }, is_known })
+        }
+        259 => {
+            let flags = r.u8()?
+            let field = r.u32()?
+            let item = r.i32()?
+            if c.formulas.is_empty() { return .None }
+            let count = c.formulas[c.formulas.len() - 1].words.len()
+            if count == 0 { return .None }
+            // One that is named by its place among those that are shown now isn't known here.
+            c.formulas[c.formulas.len() - 1].words[count - 1] = PivotWord { field, item: .Some(if item < 0 { 0 } else { item.to_u32() }), is_known: flags & 1 == 0 && item >= 0 }
+        }
+        // The hierarchies of a cube.
+        195 => return .None
+        _ => {}
+    }
+    .Some(())
+}
+
+/// Adds an item to the last field, or to its groups.
+fn CacheReader.add_item(mut c: CacheReader, move item: sheet_model.CacheItem) -> Option<()> {
+    if c.in_group {
+        let group = std.mem.replace(mut c.group, .None) ?? return .None
+        group.items.push(item)
+        c.group = .Some(group)
+        return .Some(())
+    }
+    let last = c.out.cache.fields.len()
+    if last == 0 { return .None }
+    c.out.cache.fields[last - 1].items.push(item)
+    .Some(())
+}
+
+/// The start of a field.
+fn CacheReader.read_field(mut c: CacheReader, mut r: ByteReader, around: CacheAround) -> Option<()> {
+    let flags = r.u16()?.to_u32()
+    let format = r.u32()?
+    r.skip(10)?
+    r.skip(4)?
+    let name = counted_text(mut r)?
+    if has_bit(flags, 3) { let _ = counted_text(mut r)? }
+    let last = c.out.cache.fields.len()
+    if last >= sheet_model.MAX_PIVOT_FIELDS || has_bit(flags, 4) { return .None }
+    if has_bit(flags, 8) { c.add_formula(read_formula(mut r)?, r.data, last) }
+    let code: str = if format == 0 || format == NO_NUMBER { "General" } else { sheet_pivots.Formats.code(around.formats, format) }
+    c.out.cache.fields.push(sheet_model.CacheField { name, format: code, is_stored: has_bit(flags, 2) })
+    c.stored.push(.Text)
+    .Some(())
+}
+
+fn CacheReader.add_formula(mut c: CacheReader, place: FormulaPlace, data: [u8], field: u64) {
+    let own = place.tokens(data)
+    c.formulas.push(PivotFormula { field, tokens: own.tokens.to_vec(), extra: own.extra.to_vec() })
+}
+
+/// One of several ranges, with its item of each page.
+fn CacheReader.read_range(mut c: CacheReader, mut r: ByteReader, around: CacheAround, names: NameLinks) -> Option<()> {
+    if c.parts.len() >= MAX_PIVOT_PARTS { return .None }
+    let pages: Vec<Option<str>> = []
+    for at in 0..4u64 {
+        let item = r.u32()?
+        if at >= c.pages.len() { continue }
+        pages.push(if item == NO_NUMBER { .None } else { c.pages[at].get_cloned(item.to_u64()) })
+    }
+    let flags = PlaceFlags { is_name: r.u8()? & 1 != 0, is_built_in: r.u8()? & 1 != 0, more: r.u8()? }
+    let place = read_pivot_place(mut r, flags, around, names)?
+    if place.is_outside() { return .None }
+    c.parts.push(sheet_model.SourcePart { place, pages })
+    .Some(())
+}
+
+/// Writes the formulas, as all fields and items are known now. None when one of them can't be read.
+fn CacheReader.write_formulas(mut c: CacheReader) -> Option<()> {
+    let formulas = std.mem.take(mut c.formulas)
+    for own in formulas {
+        let names = PivotNames { names: [] }
+        for word in own.words { names.names.push(if word.is_known { c.word(word) } else { .None }) }
+        let text = formula_text(names, .Xlsb, Tokens { tokens: own.tokens, extra: own.extra }, CellAt {}, .All)?
+        if !own.is_item {
+            if own.field >= c.out.cache.fields.len() { return .None }
+            c.out.cache.fields[own.field].formula = .Some(text)
+            continue
+        }
+        // One for several items, or for a part of the table, is not understood here.
+        if own.places.len() != 1 { return .None }
+        let (field, item) = own.places[0]
+        c.out.cache.calculated.push(sheet_model.CalculatedItem { field, item, formula: text })
+    }
+    .Some(())
+}
+
+/// A field or an item as formulas name it.
+fn CacheReader.word(c: CacheReader, word: PivotWord) -> Option<str> {
+    if word.field.to_u64() >= c.out.cache.fields.len() { return .None }
+    let own = c.out.cache.fields[word.field.to_u64()]
+    let .Some(item) = word.item else { return .Some(pivot_word(own.name)) }
+    let items = own.shown_items()
+    if item.to_u64() >= items.len() { return .None }
+    let text = items[item.to_u64()].text(sheet_model.LabelFormats.new(own.format), c.out.date1904)
+    .Some("${pivot_word(own.name)}[${pivot_word(text)}]")
+}
+
+/// Reads the copy of the records. Without a whole one, the pivot table can still be refreshed.
+fn CacheReader.read_records(mut c: CacheReader, part: [u8], progress: office_files.Progress) -> Option<sheet_pivots.Data> fails { office_files.Error } {
+    let fields = c.out.cache.fields.len()
+    let stored: u64 = 0
+    while stored < fields && c.out.cache.fields[stored].is_stored { stored += 1 }
+    if c.count == 0 || c.count > sheet_model.MAX_PIVOT_RECORDS || c.count * stored > sheet_model.MAX_PIVOT_VALUES { return .None }
+    let columns: Vec<Vec<u32>> = []
+    let values: Vec<PivotItems> = []
+    for _ in 0..fields {
+        columns.push([])
+        values.push(PivotItems.new())
+    }
+    let at: u64 = 0
+    let count: u64 = 0
+    // The field of a record whose values have records of their own.
+    let next = stored
+    while next_record(part, mut at) is .Some(record) {
+        let r = record.reader()
+        if next < stored {
+            let is_listed = c.out.cache.fields[next].lists_items
+            let place: u32 = 0
+            if record.kind == 26 {
+                place = r.u32() ?? return .None
+                if !is_listed { return .None }
+            } else {
+                let item = read_pivot_item(record.kind, mut r, c.out.date1904) ?? return .None
+                if is_listed { return .None }
+                place = values[next].add(item)
+            }
+            columns[next].push(place)
+            next += 1
+            continue
+        }
+        if record.kind != 33 && record.kind != 34 { continue }
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        if count == c.count { return .None }
+        count += 1
+        if record.kind == 34 {
+            next = 0
+            continue
+        }
+        for i in 0..stored {
+            if c.out.cache.fields[i].lists_items {
+                columns[i].push(r.u32() ?? return .None)
+                continue
+            }
+            let item: Option<sheet_model.CacheItem> = match c.stored[i] {
+                .Number => if r.f64() is .Some(v) { .Some(number_item(v)) } else { .None }
+                .Date => if read_pivot_moment(mut r, c.out.date1904) is .Some(v) { .Some(.Date(v)) } else { .None }
+                _ => if counted_text(mut r) is .Some(text) { .Some(.Text(text)) } else { .None }
+            }
+            columns[i].push(values[i].add(item ?? return .None))
+        }
+    }
+    if count != c.count || next < stored { return .None }
+    for i in 0..stored { if !c.out.cache.fields[i].lists_items { c.out.cache.fields[i].items = std.mem.take(mut values[i].items) } }
+    .Some(sheet_pivots.Data { columns, records: count })
+}

@@ -5,9 +5,12 @@ const MAX_BYTES: u64 = 512 << 20
 const MAX_SHEETS: u64 = 5000
 /// Records between two looks at whether the person has given up.
 const RECORDS_PER_LOOK: u64 = 1024
+/// The lock is one of the first records.
+const MAX_RECORDS_BEFORE_LOCK: u64 = 100
+const PIVOT_STREAMS: str = "_SX_DB_CUR"
 const DAMAGED: str = "The workbook is damaged and cannot be read."
 const NO_WORKBOOK: str = "The file has no workbook in it."
-const TOO_OLD: str = "This Excel file is older than Excel 5 or damaged, and cannot be read."
+const NO_START: str = "This Excel file is damaged and cannot be read."
 const TOO_LARGE: str = "The file would become too large to open again."
 
 fn error(message: str) -> sheet_older.Error { sheet_older.Error { message: message.clone() } }
@@ -20,7 +23,18 @@ pub fn convert_xls(move bytes: Vec<u8>, keeps_macros: bool, progress: office_fil
 
 /// Like [[convert_xls]]. `vectors` draws the pictures in the format of older Macs (PICT), which Office no longer shows.
 pub fn convert_xls_with<V: drawing_raster.VectorPictures>(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress, vectors: V) -> sheet_older.Converted fails { sheet_older.Error } {
-    convert_file(bytes, keeps_macros, progress, vectors) catch { office_files.Error { message } => fail error(message), sheet_older.Error { message } => fail error(message) }
+    convert_file(bytes, .None, keeps_macros, progress, vectors) catch { office_files.Error { message } => fail error(message), sheet_older.Error { message } => fail error(message) }
+}
+
+/// Like [[convert_xls_with]] for a file with a password. Fails with `sheet_older.WRONG_PASSWORD` when it is another one. The new
+/// file has none.
+pub fn convert_locked_xls<V: drawing_raster.VectorPictures>(
+    move bytes: Vec<u8>, password: str, keeps_macros: bool, progress: office_files.Progress, vectors: V,
+) -> sheet_older.Converted fails { sheet_older.Error } {
+    convert_file(bytes, .Some("$password"), keeps_macros, progress, vectors) catch {
+        office_files.Error { message } => fail error(message)
+        sheet_older.Error { message } => fail error(message)
+    }
 }
 
 /// The stream with the workbook in it. Files for Excel 95 and 97 at once have both.
@@ -34,14 +48,32 @@ fn main_stream(file: office_files.CompoundFile) -> Option<Vec<u8>> {
 }
 
 /// The workbook in the file, and its macros.
-struct Contents { stream: Vec<u8>, macros: sheet_older.Macros, use: sheet_older.MacroUse }
+struct Contents {
+    stream: Vec<u8>
+    macros: sheet_older.Macros
+    use: sheet_older.MacroUse
+    /// The copies of the data of pivot tables, by their numbers.
+    pivots: std.BTreeMap<u16, Vec<u8>> = std.BTreeMap.new()
+    /// What the file says about itself.
+    about: sheet_older.Properties = sheet_older.Properties {}
+}
 
 /// Only this looks into the container, so that nothing of it stays in memory after it.
-fn open_file(move bytes: Vec<u8>, keeps_macros: bool) -> Contents fails { sheet_older.Error } {
+fn open_file(move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool) -> Contents fails { sheet_older.Error } {
+    if is_bare(bytes) {
+        // Before Excel 5 there was no container, and some programs still write none.
+        if bytes.len() > MAX_BYTES { bytes.truncate(MAX_BYTES) }
+        let bare = Contents { stream: bytes, macros: .Missing, use: sheet_older.MacroUse { is_signed: false, is_kept: keeps_macros } }
+        bare.unlock(password)?
+        return bare
+    }
     let file = office_files.CompoundFile.open(bytes.clone()) catch { office_files.Error { .. } => fail error(DAMAGED) }
     if file.is_stream("EncryptedPackage") { fail error(sheet_older.PASSWORD_PROTECTED) }
     let .Some(stream) = main_stream(file) else { fail error(NO_WORKBOOK) }
     let contents = Contents { stream, macros: .Missing, use: sheet_older.MacroUse { is_signed: false, is_kept: keeps_macros } }
+    contents.pivots = pivot_streams(file)
+    contents.about = sheet_older.read_property_streams(small_stream(file, "\u{5}SummaryInformation"), small_stream(file, "\u{5}DocumentSummaryInformation"))
+    contents.unlock(password)?
     if file.is_stream("\u{5}DocumentSummaryInformation") { contents.use.is_signed = vba_projects.is_signed(bytes.clone()) }
     if has_macros(file) {
         let project = vba_projects.extract_project(bytes) catch {
@@ -55,6 +87,68 @@ fn open_file(move bytes: Vec<u8>, keeps_macros: bool) -> Contents fails { sheet_
     contents
 }
 
+/// A stream that can be missing.
+fn small_stream(file: office_files.CompoundFile, name: str) -> Vec<u8> { file.read(name) catch { office_files.Error { .. } => [] } }
+
+/// The record in front of everything that is locked.
+fn find_lock(stream: [u8]) -> Option<(u16, [u8], u64)> {
+    let at: u64 = 0
+    let first = next_piece(stream, mut at)?
+    if !is_begin(first.kind) { return .None }
+    for _ in 0..MAX_RECORDS_BEFORE_LOCK {
+        let own = next_piece(stream, mut at)?
+        if own.kind == FILE_PASS { return .Some((if first.kind != BEGIN || first.data.len < 2 { 0u16 } else { std.bytes.load_u16_le(first.data, 0) }, own.data, at)) }
+        if own.kind == EOF { return .None }
+    }
+    .None
+}
+
+/// Unlocks the workbook and the data of its pivot tables, if they have a password.
+fn Contents.unlock(mut c: Contents, password: Option<str>) fails { sheet_older.Error } {
+    let .Some(found) = find_lock(c.stream) else { return }
+    let lock = sheet_older.RecordLock.read(found.1, if found.0 < 0x0600 { .Old } else { .Xls }, password)?
+    let from = found.2
+    lock.unlock(mut c.stream, from) { kind, size => plain_bytes(kind, size) }
+    let streams = std.mem.take(mut c.pivots)
+    for number in streams.keys_cloned() {
+        let .Some(stream) = streams.remove(number) else { continue }
+        lock.unlock(mut stream, 0) { kind, size => plain_bytes(kind, size) }
+        c.pivots.insert(number, stream)
+    }
+}
+
+/// The start of a record that is never locked.
+fn plain_bytes(kind: u16, size: u64) -> u64 {
+    match kind {
+        // The place of a sheet in the file.
+        0x85 => 4
+        BEGIN | BEGIN_2 | BEGIN_3 | BEGIN_4 | FILE_PASS | 0xE1 | 0x194 | 0x195 | 0x196 | 0x138 => size
+        _ => 0
+    }
+}
+
+/// The streams with the data of pivot tables.
+fn pivot_streams(file: office_files.CompoundFile) -> std.BTreeMap<u16, Vec<u8>> {
+    let out: std.BTreeMap<u16, Vec<u8>> = std.BTreeMap.new()
+    let left = MAX_BYTES
+    for own in file.children(PIVOT_STREAMS) {
+        let digits = own.path[std.num.min(PIVOT_STREAMS.len() + 1, own.path.len())..].clone()
+        let number: u16 = 0
+        let is_number = digits.len() == 4
+        for i in 0..digits.len() {
+            let c = std.text.ascii_upper(digits.byte(i))
+            is_number = is_number && ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))
+            if is_number { number = number << 4 | (if c >= 'A' { c - 'A' + 10 } else { c - '0' }).to_u16() }
+        }
+        if !is_number || out.len() >= MAX_PIVOT_DATA { continue }
+        let stream = file.read(own.path) catch { office_files.Error { .. } => continue }
+        if stream.len() > left { break }
+        left -= stream.len()
+        out.insert(number, stream)
+    }
+    out
+}
+
 /// Whether there is a project with macros in the file or in one of its storages.
 fn has_macros(file: office_files.CompoundFile) -> bool {
     if file.is_stream("VBA/dir") { return true }
@@ -63,20 +157,27 @@ fn has_macros(file: office_files.CompoundFile) -> bool {
     false
 }
 
-fn convert_file<V: drawing_raster.VectorPictures>(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress, vectors: V) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
-    let contents = open_file(bytes, keeps_macros)?
+fn convert_file<V: drawing_raster.VectorPictures>(
+    move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool, progress: office_files.Progress, vectors: V,
+) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
+    let contents = open_file(bytes, password, keeps_macros)?
+    contents.stream = later_stream(std.mem.take(mut contents.stream), progress)?
     let book = sheet_older.Book.new()
     let globals = read_globals(contents.stream, progress, mut book)?
+    globals.pivot_streams = std.mem.take(mut contents.pivots)
     book.set_macros(std.mem.replace(mut contents.macros, .Missing), contents.use)
     let shelf = Shelf.read(globals.drawings)
     let store = Store {}
     store.redraw(globals.drawings, shelf, vectors)
-    build(contents.stream, mut globals, shelf, store, progress, mut book)?
+    build(contents.stream, vectors, mut globals, shelf, store, progress, mut book)?
+    book.add_properties(contents.about)
     book.finish()?
 }
 
 /// Reads all sheets.
-fn build(stream: [u8], mut globals: Globals, move shelf: Shelf, move store: Store, progress: office_files.Progress, mut book: sheet_older.Book) fails { sheet_older.Error, office_files.Error } {
+fn build<V: drawing_raster.VectorPictures>(
+    stream: [u8], vectors: V, mut globals: Globals, move shelf: Shelf, move store: Store, progress: office_files.Progress, mut book: sheet_older.Book,
+) fails { sheet_older.Error, office_files.Error } {
     if globals.sheets.len() > MAX_SHEETS { fail error("The workbook has more than $MAX_SHEETS sheets.") }
     let version: sheet_older.Version = if globals.letters.is_old() { .Old } else { .Xls }
     let shared = Shared { version, looks: globals.looks.build(mut book.looks), shelf, pictures: store, text: office_files.Family.Workbook.max_total(), bytes: stream.len }
@@ -88,7 +189,10 @@ fn build(stream: [u8], mut globals: Globals, move shelf: Shelf, move store: Stor
     let names = book.fit_names(old)
     for i in 0..entries.len() {
         let is_kept = entries[i].is_kept()
-        if is_kept { entries[i].name = names[count].clone() }
+        if is_kept {
+            globals.links.names.move_sheet(entries[i].name, names[count])
+            entries[i].name = names[count].clone()
+        }
         places.push(if is_kept { .Some(count) } else { .None })
         globals.links.names.sheets.push(if is_kept { .Some(entries[i].name.clone()) } else { .None })
         if is_kept { count += 1 }
@@ -98,17 +202,22 @@ fn build(stream: [u8], mut globals: Globals, move shelf: Shelf, move store: Stor
     book.set_windows(std.mem.take(mut globals.windows), places)
     if std.mem.take(mut globals.sharing) is .Some(own) { book.settings.push(own.clone()) }
     if std.mem.take(mut globals.protection) is .Some(own) { book.settings.push(own.clone()) }
+    if globals.letters.page is .Some(page) {
+        globals.links.names.page = page
+        globals.links.read_sheets(stream, entries, globals.letters, progress)?
+    }
     globals.links.names.fit_names(mut book)
     globals.links.names.write_outside(mut book)
     for i in 0..entries.len() {
         if !entries[i].is_kept() { continue }
         progress.add(0)?
         if entries[i].kind == .Chart {
-            read_chart_sheet(stream, entries[i], mut globals, mut shared, progress, mut book)?
+            globals.links.swap_sheet(i)
+            read_chart_sheet(stream, entries[i], vectors, mut globals, mut shared, progress, mut book)?
+            globals.links.swap_sheet(i)
         } else {
-            read_sheet(stream, entries[i], i, mut globals, mut shared, progress, mut book)?
+            read_sheet(stream, entries[i], i, vectors, mut globals, mut shared, progress, mut book)?
         }
     }
     globals.links.names.write_names(mut book, version, places)
-    if globals.has_pivots { book.note("Pivot tables are now ordinary cells with the values they had.") }
 }

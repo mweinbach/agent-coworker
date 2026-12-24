@@ -1,0 +1,495 @@
+/// Pivot tables of .xls files, which the tests write record by record.
+namespace sheet_xls
+
+fn pivot_string(text: str) -> Vec<u8> { Data.new().long_text(text).record(0xCD) }
+
+fn pivot_value(item: sheet_model.CacheItem) -> Vec<u8> {
+    match item {
+        .Number(v) => Data.new().real(v).record(0xC9)
+        .Bool(v) => Data.new().n16([if v { 1 } else { 0 }]).record(0xCA)
+        .Error(_) => Data.new().n16([0x2A]).record(0xCB)
+        .Text(text) => pivot_string(text)
+        // The first of March 2001 at six.
+        .Date(_) => Data.new().n16([2001, 3]).n8([1, 6, 0, 0]).record(0xCE)
+        .Blank => made_record(0xCF, [])
+    }
+}
+
+/// The start of a field: its flags, its base, and how many items it has of each kind.
+fn field_start(name: str, flags: u16, base: u16, counts: [u16; 4]) -> Vec<u8> {
+    joined_bytes([Data.new().n16([flags, 0, base, counts[3], counts[0], counts[1], counts[2]]).long_text(name).record(0xC7), Data.new().n16([0]).record(0x1BB)])
+}
+
+fn listed_field(name: str, items: [sheet_model.CacheItem]) -> Vec<u8> {
+    let count = items.len.to_u16()
+    let out = field_start(name, 1, 0, [0, 0, count, count])
+    for i in 0..items.len { out.push_bytes(pivot_value(items[i])) }
+    out
+}
+
+/// A formula of fields: `first * 2`, whose name is the first that follows.
+fn twice_formula(field: u16) -> Vec<u8> {
+    let tokens: Vec<u8> = [0x18, 0x1D, 0, 0, 0, 0, 0x1E, 2, 0, 0x05]
+    joined_bytes([Data.new().n16([tokens.len().to_u16(), 1]).n8(tokens).record(0xF9), Data.new().n16([0, field, 0, 0]).record(0xF6)])
+}
+
+/// Sales by region and year: twelve rows, a group of regions, and a calculated field.
+fn sales_stream() -> Vec<u8> {
+    let out = Data.new().n32([12]).n16([1, 0x21, 0x1FFF, 3, 5, 0, 1]).long_text("Ann").record(0xC6)
+    out.push_bytes(Data.new().real(38_000.5).n32([1]).record(0x122))
+    out.push_bytes(listed_field("Region", [.Text("East"), .Text("West"), .Text("North")]))
+    out.push_bytes(listed_field("Year", [.Number(2001.0), .Number(2002.0)]))
+    out.push_bytes(field_start("Sales", 0, 0, [0, 0, 0, 0]))
+    out.push_bytes(field_start("Side", 1, 0, [2, 3, 0, 0]))
+    out.push_bytes(pivot_string("Sides"))
+    out.push_bytes(pivot_string("Top"))
+    out.push_bytes(Data.new().n16([0, 0, 1]).record(0xD9))
+    out.push_bytes(field_start("Twice", 0x8000, 0, [0, 0, 0, 0]))
+    out.push_bytes(twice_formula(2))
+    for i in 0..12u32 {
+        out.push_bytes(Data.new().n8([(i % 3).to_u8(), (i % 2).to_u8()]).record(0xC8))
+        out.push_bytes(pivot_value(.Number(i.to_f64() * 1.5)))
+    }
+    out.push_bytes(made_record(EOF, []))
+    out
+}
+
+/// The records of the workbook about the data, whose stream has the number one.
+fn sales_entry() -> Vec<u8> {
+    joined_bytes([Data.new().n16([1]).record(0xD5), Data.new().n16([1]).record(0xE3), Data.new().n16([0, 12]).n8([0, 2]).long_text("\u{2}Data").record(0x51)])
+}
+
+fn plain_sales() -> sheet_older.PivotData {
+    let regions: Vec<u32> = []
+    let years: Vec<u32> = []
+    let sales: Vec<u32> = []
+    let amounts: Vec<sheet_model.CacheItem> = []
+    for i in 0..12u32 {
+        regions.push(i % 3)
+        years.push(i % 2)
+        sales.push(i)
+        amounts.push(.Number(i.to_f64() * 1.5))
+    }
+    let group = sheet_model.PivotGroup { base: 0, kind: .Picked([0, 0, 1]), items: [.Text("Sides"), .Text("Top")] }
+    let cache = sheet_model.PivotCache {
+        source: .Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 12, 2) }
+        fields: [
+            sheet_model.CacheField { name: "Region", items: [.Text("East"), .Text("West"), .Text("North")], is_stored: true, lists_items: true }
+            sheet_model.CacheField { name: "Year", items: [.Number(2001.0), .Number(2002.0)], is_stored: true, lists_items: true }
+            sheet_model.CacheField { name: "Sales", items: amounts, is_stored: true }, sheet_model.CacheField { name: "Side", group: .Some(group) }
+            sheet_model.CacheField { name: "Twice", formula: .Some("Sales *2") }
+        ]
+    }
+    sheet_older.PivotData { cache, data: .Some(sheet_pivots.Data { columns: [regions, years, sales, [], []], records: 12 }) }
+}
+
+fn listed_items(count: u32) -> Vec<sheet_model.PivotItem> {
+    let out: Vec<sheet_model.PivotItem> = []
+    for i in 0..count { out.push(sheet_model.PivotItem { item: i }) }
+    out
+}
+
+/// Sides and regions in the rows, years in the columns.
+fn plain_pivot() -> sheet_model.Pivot {
+    let plain = sheet_model.PivotField { compact: false, outline: false, subtotal_on_top: false }
+    let pivot = sheet_model.Pivot {
+        name: "Sales", fields: [plain.clone(), plain.clone(), plain.clone(), plain.clone(), plain], rows: [.Field(3), .Field(0)], columns: [.Field(1)]
+        data: [sheet_model.DataField { field: 2, name: "Sum of Sales" }], total_row: true, total_column: true, show_headers: true, indent: 1
+        style: sheet_model.PivotStyle { name: .None }
+    }
+    pivot.fields[0].items = listed_items(3)
+    pivot.fields[1].items = listed_items(2)
+    pivot.fields[3].items = listed_items(2)
+    pivot
+}
+
+/// Lays the pivot table out with its left upper corner in the third row and the sixth column.
+fn laid_out(mut pivot: sheet_model.Pivot) fails { office_files.Error } {
+    let own = plain_sales()
+    let layout = sheet_pivots.lay_out(mut pivot, own.cache, own.data ?? sheet_pivots.Data {}, sheet_formulas.Moment {}) catch { sheet_pivots.Error { message } => fail office_files.Error { message: message } }
+    pivot.area = sheet_model.Area.new(2, 5, 1 + layout.rows, 4 + layout.cols)
+}
+
+fn axis_bits(pivot: sheet_model.Pivot, field: u32) -> u16 {
+    let bits: u16 = 0
+    if pivot.rows.contains(.Field(field)) { bits |= 1 }
+    if pivot.columns.contains(.Field(field)) { bits |= 2 }
+    for page in pivot.pages { if page.field == field { bits |= 4 } }
+    for data in pivot.data { if data.field == field { bits |= 8 } }
+    bits
+}
+
+fn axis_record(axis: [sheet_model.PivotAxis]) -> Vec<u8> {
+    let d = Data.new()
+    for i in 0..axis.len {
+        let own: u16 = match axis[i] { .Field(field) => field.to_u16(), .Values => 0xFFFE }
+        d = d.n16([own])
+    }
+    d.record(0xB4)
+}
+
+/// The lines as Excel writes them: what repeats the line before is not said again.
+fn lines_record(lines: [sheet_model.PivotLine], levels: u64) -> Vec<u8> {
+    let d = Data.new()
+    for i in 0..lines.len {
+        let line = lines[i]
+        let kind: u16 = match line.kind {
+            .Item => 0
+            .Subtotal(own) => match own { .Some(.Average) => 5, .Some(_) => 2, .None => 1 }
+            .Grand => 13
+            .Blank => 14
+        }
+        let same: u64 = 0
+        if i > 0 && kind < 13 { while same + 1 < line.path.len() && same < lines[i - 1].path.len() && line.path[same] == lines[i - 1].path[same] { same += 1 } }
+        d = d.n16([same.to_u16(), kind, if kind == 13 { 1 } else { line.path.len().to_u16() }, line.data.to_u16() << 1])
+        for level in 0..levels { d = d.n16([if level >= line.path.len() { 0x7FFF } else if level < same { 0 } else { line.path[level].to_u16() }]) }
+    }
+    d.record(0xB5)
+}
+
+/// All records of a pivot table on the sheet.
+fn pivot_records(pivot: sheet_model.Pivot) -> Vec<u8> {
+    let area = pivot.area
+    let (top, left) = (area.top.to_u16(), area.left.to_u16())
+    let d = Data.new().n16([top, area.bottom.to_u16(), left, area.right.to_u16()])
+    d = d.n16([top + pivot.first_header_row.to_u16(), top + pivot.first_data_row.to_u16(), left + pivot.first_data_col.to_u16(), 0, 0])
+    d = d.n16([if pivot.rows.contains(.Values) { 1 } else { 2 }, 0xFFFF, pivot.fields.len().to_u16(), pivot.rows.len().to_u16(), pivot.columns.len().to_u16()])
+    d = d.n16([pivot.pages.len().to_u16(), pivot.data.len().to_u16(), pivot.row_lines.len().to_u16(), pivot.column_lines.len().to_u16()])
+    d = d.n16([(if pivot.total_column { 1u16 } else { 0 }) | (if pivot.total_row { 2u16 } else { 0 }) | 0x208, 1, pivot.name.len().to_u16(), 4])
+    let out = d.text(pivot.name).text("Data").record(0xB0)
+    for i in 0..pivot.fields.len() {
+        let field = pivot.fields[i]
+        let subtotals: u16 = if field.default_subtotal { 1 } else { 0 }
+        for own in field.subtotals { subtotals |= if own == .Average { 8 } else { 2 } }
+        out.push_bytes(Data.new().n16([axis_bits(pivot, i.to_u32()), 1, subtotals, field.items.len().to_u16() + 1, 0xFFFF]).record(0xB1))
+        for item in field.items {
+            let flags = (if item.hidden { 1u16 } else { 0 }) | (if item.collapsed { 2u16 } else { 0 })
+            let own = Data.new().n16([0, flags, item.item.to_u16()])
+            out.push_bytes(if item.caption is .Some(text) { own.long_text(text).record(0xB2) } else { own.n16([0xFFFF]).record(0xB2) })
+        }
+        out.push_bytes(Data.new().n16([1, 0, 0xFFFF, 0xFFFF]).record(0xB2))
+        let flags: u32 = 0x1E14 | (if field.outline { 1u32 << 21 } else { 0 }) | (if field.blank_line { 1u32 << 22 } else { 0 }) | (if field.subtotal_on_top { 1u32 << 23 } else { 0 })
+        let shown: u16 = 0xFFFF
+        flags = flags & 0xFFFF_E1FF
+        if field.order != .Manual { flags |= 0x200 | (if field.order == .Ascending { 0x400u32 } else { 0 }) }
+        for filter in pivot.filters {
+            if filter.field.to_u64() != i { continue }
+            if filter.kind is .Top { count, top } { flags |= 0x800 | (if top { 0x1000u32 } else { 0 }) | 3u32 << 24 }
+            shown = filter.measure.to_u16()
+        }
+        out.push_bytes(Data.new().n32([flags]).n16([if field.order_by is .Some(by) { by.to_u16() } else { 0xFFFF }, shown, 0, 0xFFFF]).n32([0, 0]).record(0x100))
+    }
+    if !pivot.rows.is_empty() { out.push_bytes(axis_record(pivot.rows)) }
+    if !pivot.columns.is_empty() { out.push_bytes(axis_record(pivot.columns)) }
+    if !pivot.pages.is_empty() {
+        let pages = Data.new()
+        for page in pivot.pages {
+            let place: u16 = 0x7FFD
+            if page.item is .Some(item) { place = item.to_u16() }
+            pages = pages.n16([page.field.to_u16(), place, 1])
+        }
+        out.push_bytes(pages.record(0xB6))
+    }
+    for data in pivot.data {
+        let base: u16 = match data.base_item { .Previous => 0x7FFB, .Next => 0x7FFC, .Item(item) => item.to_u16() }
+        let shown: u16 = match data.show_as { .Normal => 0, .Difference => 1, .PercentOfColumn => 6, _ => 7 }
+        let format: u16 = if data.format is .Some(_) { 164 } else { 0 }
+        let function: u16 = if data.function == .Average { 2 } else { 0 }
+        out.push_bytes(Data.new().n16([data.field.to_u16(), function, shown, data.base_field.to_u16(), base, format]).long_text(data.name).record(0xC5))
+    }
+    out.push_bytes(lines_record(pivot.row_lines, pivot.rows.len()))
+    out.push_bytes(lines_record(pivot.column_lines, pivot.columns.len()))
+    let missing: u16 = if pivot.captions.missing is .Some(text) { text.len().to_u16() } else { 0xFFFF }
+    let settings = Data.new().n16([0, 0xFFFF, missing, 0xFFFF, 0, 1, 1, (pivot.page_wrap.to_u16() << 1) | (if pivot.page_across { 1u16 } else { 0 }), 0x4F, 0xFFFF, 0xFFFF, 0xFFFF])
+    if pivot.captions.missing is .Some(text) { settings = settings.text(text) }
+    out.push_bytes(settings.record(0xF1))
+    if pivot.captions.grand is .Some(text) { out.push_bytes(Data.new().n16([0x810, 0]).n32([0]).n32([0]).n16([1]).long_text(text).record(0x810)) }
+    if pivot.style.name is .Some(name) {
+        let style = Data.new().n16([0x864, 0]).n8([0, 0x1E]).n32([0]).n16([0, 0x30, name.len().to_u16()])
+        for c in name.chars() { style = style.n16([c.to_u16()]) }
+        out.push_bytes(style.record(0x864))
+    }
+    out
+}
+
+struct PivotFile { sheet: Vec<u8>, entry: Vec<u8>, stream: Vec<u8> }
+
+fn sales_file(pivot: sheet_model.Pivot) -> PivotFile { PivotFile { sheet: pivot_records(pivot), entry: sales_entry(), stream: sales_stream() } }
+
+fn PivotFile.write(f: PivotFile) -> Vec<u8> fails { office_files.Error } {
+    let book = one_sheet([number_cell(3, 5, 7.0), f.sheet.clone()])
+    book.after = joined_bytes([own_links(), f.entry.clone()])
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("Workbook", book.stream())?
+    file.make_storage(PIVOT_STREAMS)?
+    file.put("$PIVOT_STREAMS/0001", f.stream)?
+    file.write()?
+}
+
+fn PivotFile.open(f: PivotFile) -> sheet_model.Workbook fails { sheet_older.Error, office_files.Error } {
+    reopened(convert_xls(f.write()?, true, office_files.Progress.new())?.bytes)?
+}
+
+fn PivotFile.notes(f: PivotFile) -> Vec<str> fails { sheet_older.Error, office_files.Error } {
+    let made = convert_xls(f.write()?, true, office_files.Progress.new())?
+    let _ = reopened(made.bytes)?
+    made.notes
+}
+
+test "pivot tables stay pivot tables, with their data" {
+    let table = plain_pivot()
+    laid_out(mut table)?
+    let file = sales_file(table)
+    assert file.notes()? == []
+    let book = file.open()?
+    let back = book.sheets[0].pivots[0]
+    assert back.name == "Sales"
+    assert back.area == table.area
+    assert back.rows == table.rows
+    assert back.columns == table.columns
+    assert back.row_lines == table.row_lines
+    assert back.column_lines == table.column_lines
+    assert back.fields == table.fields
+    let expected = plain_sales()
+    let cache = book.pivot_caches[0]
+    assert cache.source == expected.cache.source
+    assert cache.fields[0] == expected.cache.fields[0]
+    assert cache.fields[1] == expected.cache.fields[1]
+    assert cache.fields[3].group == expected.cache.fields[3].group
+    assert cache.fields[4].formula == .Some("Sales*2")
+    assert back.why_fixed(cache).is_none()
+    assert !cache.lacks_data()
+}
+
+test "pivot tables keep their settings" {
+    for kind in 0..9u32 {
+        let table = plain_pivot()
+        match kind {
+            0 => {
+                table.fields[1].items[0].hidden = true
+                table.fields[0].items[1].collapsed = true
+                table.fields[0].items[1].caption = .Some("The west")
+                table.fields[0].items = [table.fields[0].items[2].clone(), table.fields[0].items[1].clone(), table.fields[0].items[0].clone()]
+            }
+            1 => {
+                table.columns = []
+                table.pages = [sheet_model.PivotPage { field: 1, item: .Some(1) }]
+            }
+            2 => {
+                table.columns = [.Values]
+                table.data.push(sheet_model.DataField { field: 4, name: "Double", format: .Some("0.0 \"kg\"") })
+                table.data.push(sheet_model.DataField { field: 2, name: "Average", function: .Average, show_as: .PercentOfColumn })
+            }
+            3 => {
+                table.rows = [.Field(3), .Values, .Field(0)]
+                table.data.push(sheet_model.DataField { field: 2, name: "Average", function: .Average })
+            }
+            4 => {
+                table.fields[3].default_subtotal = false
+                table.fields[3].subtotals = [.Sum, .Average]
+                table.fields[3].blank_line = true
+            }
+            5 => {
+                table.fields[3].outline = true
+                table.fields[3].subtotal_on_top = true
+                table.fields[0].order = .Descending
+                table.fields[0].order_by = .Some(0)
+            }
+            6 => {
+                table.filters = [sheet_model.PivotFilter { field: 0, kind: .Top { count: 3.0, top: true } }]
+                table.total_row = false
+            }
+            7 => {
+                table.data[0].show_as = .Difference
+                table.data[0].base_field = 1
+                table.data[0].base_item = .Previous
+            }
+            _ => {
+                table.captions.missing = .Some("none")
+                table.captions.grand = .Some("All of it")
+                table.style.name = .Some("PivotStyleMedium4")
+                table.page_across = true
+                table.page_wrap = 3
+            }
+        }
+        laid_out(mut table)?
+        let file = sales_file(table)
+        assert file.notes()? == []
+        let book = file.open()?
+        let back = book.sheets[0].pivots[0]
+        assert back.fields == table.fields
+        assert back.data == table.data
+        assert back.pages == table.pages
+        assert back.filters == table.filters
+        assert back.row_lines == table.row_lines
+        assert back.column_lines == table.column_lines
+        assert back.style == table.style
+        assert back.captions.grand == table.captions.grand
+        assert back.total_row == table.total_row && back.total_column == table.total_column
+        assert back.page_wrap == table.page_wrap && back.page_across == table.page_across
+    }
+}
+
+test "pivot tables that can't be read stay cells, and a note says so" {
+    let table = plain_pivot()
+    laid_out(mut table)?
+    let whole = sales_file(table)
+    for kind in 0..6u32 {
+        let file = PivotFile { sheet: whole.sheet.clone(), entry: whole.entry.clone(), stream: whole.stream.clone() }
+        match kind {
+            // A database, a stream that is gone, one that ends early, and no data at all.
+            0 => file.entry = joined_bytes([Data.new().n16([1]).record(0xD5), Data.new().n16([2]).record(0xE3)])
+            1 => file.entry = joined_bytes([Data.new().n16([2]).record(0xD5), Data.new().n16([1]).record(0xE3), Data.new().n16([0, 12]).n8([0, 2]).long_text("\u{2}Data").record(0x51)])
+            2 => file.stream = whole.stream[..100].to_vec()
+            3 => file.entry = []
+            // A cube, and lines that are missing.
+            4 => file.sheet = joined_bytes([whole.sheet.clone(), Data.new().n16([0x80C, 0]).n32([0, 0]).record(0x80C)])
+            _ => file.sheet = whole.sheet[..whole.sheet.len() - 100].to_vec()
+        }
+        let notes = file.notes()?
+        assert notes.len() == 1 && notes[0].contains("ivot")
+        let sheet = file.open()?.sheets[0].clone()
+        assert sheet.pivots == []
+        assert part_of(convert_xls(file.write()?, true, office_files.Progress.new())?, "xl/worksheets/sheet1.xml")?.contains("<v>7</v>")
+    }
+}
+
+/// The data of a consolidation: months in days, an item that is calculated, and values without a list.
+fn mixed_stream() -> Vec<u8> {
+    let out = Data.new().n32([2]).n16([1, 0x21, 0x1FFF, 4, 5, 0, 1, 0xFFFF]).record(0xC6)
+    out.push_bytes(Data.new().real(38_000.0).n32([1]).record(0x122))
+    // The item is twice the first one: its formula, what it is for, and the names in it.
+    let tokens: Vec<u8> = [0x18, 0x1D, 0, 0, 0, 0, 0x1E, 2, 0, 0x05]
+    out.push_bytes(Data.new().n16([10, 1]).n8(tokens).record(0xF9))
+    out.push_bytes(Data.new().n16([0, 0, 0, 1]).record(0xF6))
+    out.push_bytes(Data.new().n16([0, 0, 0, 0]).record(0xF8))
+    out.push_bytes(Data.new().n16([0, 0, 0, 1]).record(0xF0))
+    out.push_bytes(Data.new().n16([0, 0, 0, 1]).record(0xF2))
+    out.push_bytes(Data.new().n16([2]).record(0xF5))
+    out.push_bytes(Data.new().n16([0, 0]).record(0x103))
+    out.push_bytes(listed_field("Kind", [.Text("Old one"), .Blank, .Text("Double")]))
+    out.push_bytes(field_start("Day", 0x11, 0, [3, 0, 1, 1]))
+    for word in ["<3/1/2001", "Mar", ">3/2/2001"] { out.push_bytes(pivot_string(word)) }
+    out.push_bytes(Data.new().n16([3 | 5 << 2]).record(0xD8))
+    out.push_bytes(joined_bytes([pivot_value(.Date(0.0)), pivot_value(.Date(0.0)), Data.new().n16([1]).record(0xCC)]))
+    out.push_bytes(pivot_value(.Date(0.0)))
+    out.push_bytes(field_start("Good", 0, 0, [0, 0, 0, 0]))
+    out.push_bytes(field_start("Page1", 1, 0, [0, 0, 2, 2]))
+    out.push_bytes(joined_bytes([pivot_string("One"), pivot_string("Two")]))
+    out.push_bytes(field_start("More", 0x8000, 0, [0, 0, 0, 0]))
+    out.push_bytes(twice_formula(2))
+    for i in 0..2u8 {
+        out.push_bytes(Data.new().n8([i, 0, i]).record(0xC8))
+        out.push_bytes(if i == 0 { pivot_value(.Bool(true)) } else { pivot_value(.Error(.Na)) })
+    }
+    out.push_bytes(made_record(EOF, []))
+    out
+}
+
+/// Two ranges with a page field, and the names of its items.
+fn mixed_entry() -> Vec<u8> {
+    let out = joined_bytes([Data.new().n16([1]).record(0xD5), Data.new().n16([4]).record(0xE3), Data.new().n16([2, 2, 0x8001, 2]).record(0xD0)])
+    out.push_bytes(Data.new().n16([0, 9]).n8([0, 2]).long_text("\u{2}Data").record(0x51))
+    out.push_bytes(Data.new().long_text("Other").long_text("\u{2}Data").record(0x52))
+    out.push_bytes(joined_bytes([Data.new().n16([0]).record(0xD2), Data.new().n16([1]).record(0xD2), Data.new().n16([2]).record(0xD1)]))
+    out.push_bytes(joined_bytes([pivot_string("One"), pivot_string("Two")]))
+    out
+}
+
+/// Kinds in the rows and months in the columns.
+fn mixed_pivot() -> sheet_model.Pivot {
+    let table = plain_pivot()
+    table.rows = [.Field(0)]
+    table.columns = [.Field(1)]
+    table.data = [sheet_model.DataField { field: 4, name: "Sum of More" }]
+    table.fields[0].items = listed_items(3)
+    table.fields[1].items = [sheet_model.PivotItem { item: 1 }]
+    table.fields[3].items = listed_items(2)
+    table.first_header_row = 1
+    table.first_data_row = 2
+    table.first_data_col = 1
+    table.row_lines = []
+    for i in 0..3u32 { table.row_lines.push(sheet_model.PivotLine { path: [i] }) }
+    table.row_lines.push(sheet_model.PivotLine { kind: .Grand })
+    table.column_lines = [sheet_model.PivotLine { path: [0] }, sheet_model.PivotLine { kind: .Grand }]
+    table.area = sheet_model.Area.new(2, 5, 7, 7)
+    table
+}
+
+test "groups of dates, calculated items and several ranges are kept in pivot tables" {
+    let file = PivotFile { sheet: pivot_records(mixed_pivot()), entry: mixed_entry(), stream: mixed_stream() }
+    assert file.notes()? == []
+    let book = file.open()?
+    let cache = book.pivot_caches[0]
+    let sheet = sheet_model.PivotSource.Range { sheet: "Data", area: sheet_model.Area.new(0, 0, 9, 2) }
+    assert cache.source == .Ranges([sheet_model.SourcePart { place: sheet, pages: [.Some("One")] }, sheet_model.SourcePart { place: .Name("Data!Other"), pages: [.Some("Two")] }])
+    assert cache.calculated == [sheet_model.CalculatedItem { field: 0, item: 2, formula: "Kind['Old one']*2" }]
+    let day = sheet_model.serial_from_date(2001, 3, 1, false) + 0.25
+    assert cache.fields[1].items == [.Date(day)]
+    // Excel takes only an end after the start.
+    let steps = sheet_model.GroupSteps { by: .Months, start: day, end: day + 1.0, interval: 1.0, auto_start: true, auto_end: true }
+    assert cache.fields[1].group == .Some(sheet_model.PivotGroup { base: 1, kind: .Steps(steps), items: [.Text("<3/1/2001"), .Text("Mar"), .Text(">3/2/2001")] })
+    let records = part_of(convert_xls(file.write()?, true, office_files.Progress.new())?, "xl/pivotCache/pivotCacheRecords1.xml")?
+    assert between(records, "<r>", "</r>") == "<x v=\"0\"/><x v=\"0\"/><b v=\"1\"/><x v=\"0\"/>"
+    assert records.contains("<e v=\"#N/A\"/>")
+    assert book.sheets[0].pivots[0].row_lines.len() == 4
+}
+
+test "pivot tables of other workbooks name them" {
+    let table = plain_pivot()
+    laid_out(mut table)?
+    let file = sales_file(table)
+    let path = "\u{1}\u{1}COld\u{3}[Costs.xls]Sales"
+    file.entry = joined_bytes([Data.new().n16([1]).record(0xD5), Data.new().n16([1]).record(0xE3), Data.new().n16([0, 12]).n8([0, 2]).long_text(path).record(0x51)])
+    let book = file.open()?
+    let place = sheet_model.PivotSource.Range { sheet: "Sales", area: sheet_model.Area.new(0, 0, 12, 2) }
+    assert book.pivot_caches[0].source == .File { file: "Costs.xls", place: .Some(std.Box.new(place)) }
+    let links = part_of(convert_xls(file.write()?, true, office_files.Progress.new())?, "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels")?
+    assert links.contains("Target=\"file:///C:\\Old\\Costs.xls\"")
+    assert !book.pivot_caches[0].lacks_data()
+}
+
+/// Changes a few bytes of the contents of records, or their order.
+fn disturbed(records: [u8], mut noise: Noise) -> Vec<u8> {
+    let places: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < records.len {
+        let from = at
+        if next_piece(records, mut at).is_none() { break }
+        places.push((from, at))
+    }
+    let out: Vec<u8> = []
+    let chosen = noise.pick(places.len())
+    let way = noise.pick(6)
+    for i in 0..places.len() {
+        let (from, end) = places[i]
+        if i == chosen && way == 0 { continue }
+        let own = records[from..end].to_vec()
+        if i == chosen && way > 1 && own.len() > 4 {
+            let place = 4 + noise.pick(own.len() - 4)
+            own[place] = [0u8, 1, 2, 0x7F, 0x80, 0xFF, own[place] ^ 1, own[place] ^ 0x10][noise.pick(8)]
+        }
+        out.push_bytes(own)
+        if i == chosen && way == 1 { out.push_bytes(own) }
+    }
+    out
+}
+
+test "damaged pivot tables give a sound workbook or a message" {
+    let table = plain_pivot()
+    laid_out(mut table)?
+    let noise = Noise { state: 77 }
+    let kept: u64 = 0
+    for round in 0..600u64 {
+        let file = if round % 3 == 0 { PivotFile { sheet: pivot_records(mixed_pivot()), entry: mixed_entry(), stream: mixed_stream() } } else { sales_file(table) }
+        match noise.pick(3) {
+            0 => file.sheet = disturbed(file.sheet, mut noise)
+            1 => file.entry = disturbed(file.entry, mut noise)
+            _ => file.stream = disturbed(file.stream, mut noise)
+        }
+        let book = file.open()?
+        assert book.sheets[0].pivots.len() <= 1
+        kept += book.sheets[0].pivots.len()
+    }
+    assert kept > 100 && kept < 600
+}

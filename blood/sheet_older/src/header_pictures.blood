@@ -1,0 +1,69 @@
+/// Pictures in headers and footers, which workbooks keep in the older language for drawings.
+namespace sheet_older
+
+/// The places that a picture can have: left, center and right of the header and the footer, for all pages, the first one and even ones.
+const HEADER_PLACES: [str; 18] = [
+    "LH", "CH", "RH", "LF", "CF", "RF", "LHFIRST", "CHFIRST", "RHFIRST", "LFFIRST", "CFFIRST", "RFFIRST", "LHEVEN", "CHEVEN", "RHEVEN", "LFEVEN", "CFEVEN", "RFEVEN",
+]
+
+/// More points than any page has.
+const MAX_HEADER_SIDE: f64 = 10000.0
+
+const PICTURES_START: str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\n<v:shapetype id=\"_x0000_t75\" coordsize=\"21600,21600\" o:spt=\"75\" o:preferrelative=\"t\" path=\"m@4@5l@4@11@9@11@9@5xe\" filled=\"f\" stroked=\"f\"><v:stroke joinstyle=\"miter\"/><v:formulas><v:f eqn=\"if lineDrawn pixelLineWidth 0\"/><v:f eqn=\"sum @0 1 0\"/><v:f eqn=\"sum 0 0 @1\"/><v:f eqn=\"prod @2 1 2\"/><v:f eqn=\"prod @3 21600 pixelWidth\"/><v:f eqn=\"prod @3 21600 pixelHeight\"/><v:f eqn=\"sum @0 0 1\"/><v:f eqn=\"prod @6 1 2\"/><v:f eqn=\"prod @7 21600 pixelWidth\"/><v:f eqn=\"sum @8 21600 0\"/><v:f eqn=\"prod @7 21600 pixelHeight\"/><v:f eqn=\"sum @10 21600 0\"/></v:formulas><v:path o:extrusionok=\"f\" gradientshapeok=\"t\" o:connecttype=\"rect\"/><o:lock v:ext=\"edit\" aspectratio=\"t\"/></v:shapetype>"
+
+pub struct HeaderPicture {
+    /// Such as `LH` for the left part of the header, and `CFFIRST` for the center of the footer of the first page.
+    pub place: str
+    /// The part with the picture.
+    pub part: str
+    pub title: str = ""
+    /// In points.
+    pub width: f64
+    pub height: f64
+    /// What is cut off at the top, the bottom, the left and the right, in parts of 65536.
+    pub crop: [i32; 4] = [0, 0, 0, 0]
+    /// The contrast and the brightness, in parts of 65536 too.
+    pub contrast: Option<i32> = .None
+    pub brightness: Option<i32> = .None
+    pub is_gray: bool = false
+    pub is_black_and_white: bool = false
+}
+
+/// Whether a picture can be there.
+pub fn is_header_place(name: str) -> bool {
+    for place in HEADER_PLACES { if place == name { return true } }
+    false
+}
+
+/// Adds the pictures in the header and the footer of a sheet. The first one counts when a place has several.
+pub fn Book.add_header_pictures(mut book: Book, mut sheet: Sheet, pictures: [HeaderPicture]) {
+    let places: std.Set<str> = std.Set.new()
+    let links = Connections.new()
+    let block = book.note_blocks + 1
+    let shapes = ""
+    for i in 0..pictures.len {
+        let size = std.num.min(pictures[i].width, pictures[i].height)
+        if !is_header_place(pictures[i].place) || !(size > 0.0) || !places.insert(pictures[i].place.clone()) { continue }
+        shapes.push(pictures[i].to_xml(block * 1024 + places.len(), places.len(), links.add("image", pictures[i].part)))
+    }
+    if shapes.is_empty() { return }
+    book.note_blocks = block
+    let part = book.part_name("xl/drawings/vmlDrawing", "vml")
+    let layout = "<o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"$block\"/></o:shapelayout>"
+    book.add_part(part, "application/vnd.openxmlformats-officedocument.vmlDrawing", "$PICTURES_START$layout$shapes</xml>")
+    book.connect(part, links)
+    sheet.add(Element.new("legacyDrawingHF").with("r:id", sheet.links.add("vmlDrawing", part)))
+}
+
+fn HeaderPicture.to_xml(p: HeaderPicture, id: u64, order: u64, link: str) -> str {
+    let width = decimal(std.f64.min(p.width, MAX_HEADER_SIDE))
+    let height = decimal(std.f64.min(p.height, MAX_HEADER_SIDE))
+    let image = Element.new("v:imagedata").with("o:relid", link).with("o:title", p.title)
+    let names = ["croptop", "cropbottom", "cropleft", "cropright"]
+    for i in 0..4u64 { if p.crop[i] != 0 { image.set(names[i], "${p.crop[i]}f") } }
+    if p.contrast is .Some(gain) { image.set("gain", "${gain}f") }
+    if p.brightness is .Some(level) { image.set("blacklevel", "${level}f") }
+    if p.is_gray { image.set("grayscale", "t") }
+    if p.is_black_and_white { image.set("bilevel", "t") }
+    "<v:shape id=\"${p.place}\" o:spid=\"_x0000_s$id\" type=\"#_x0000_t75\" style=\"position:absolute;margin-left:0;margin-top:0;width:${width}pt;height:${height}pt;z-index:$order\">${image.to_xml()}<o:lock v:ext=\"edit\" rotation=\"t\"/></v:shape>"
+}

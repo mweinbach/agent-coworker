@@ -1,0 +1,134 @@
+/// The looks of cells and their texts, for formats that say all about a look in one place and name no parts by number.
+namespace sheet_older
+
+/// The number of the first format that a workbook defines itself.
+const OWN_NUMBERS: u32 = 164
+/// Texts that are looked up, so that each is in the file once. Any after them are written where they are.
+const MAX_SHARED: u64 = 4_000_000
+
+/// A color and how much of it covers the cell, or a font: everything that a cell can look like.
+struct PlainLook {
+    /// The code of the number format. Empty for the usual one.
+    code: str = ""
+    font: Font
+    fill: Fill = Fill { pattern: .Some(0) }
+    border: Border = Border {}
+    align: Align = Align {}
+    is_locked: bool = true
+    is_hidden: bool = false
+}
+
+fn PlainLook.new() -> PlainLook { PlainLook { font: Font { name: "Arial", size: 10.0 } } }
+
+/// The looks that the new workbook has so far.
+struct PlainLooks {
+    fonts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    codes: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    /// The numbers of the cell styles by their names in small letters, and their formats.
+    names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    bases: Vec<Format> = []
+    /// The size of the letters in cells that have no look.
+    usual_size: f64 = 10.0
+    texts: sheet_model.Texts = sheet_model.Texts {}
+    /// Whether there were more looks than Excel can hold.
+    is_cut: bool = false
+}
+
+/// Starts with the look of cells that have none.
+fn PlainLooks.new(usual: PlainLook, mut book: Book) -> PlainLooks {
+    let looks = PlainLooks { usual_size: usual.font.size }
+    looks.add_style("Normal", usual, mut book)
+    let _ = looks.add(usual, 0, mut book)
+    looks
+}
+
+fn PlainLooks.format(mut looks: PlainLooks, look: PlainLook, mut book: Book) -> Format {
+    let e = look.font.element(.Styles)
+    let xml = e.to_xml()
+    let font = looks.fonts.get_cloned(xml) ?? book.looks.fonts.len()
+    if font == book.looks.fonts.len() {
+        book.looks.fonts.push(e)
+        looks.fonts.insert(xml, font)
+    }
+    Format {
+        number: looks.code(look.code, mut book), font, fill: book.looks.add_fill(look.fill), border: book.looks.add_border(look.border)
+        align: look.align, is_locked: look.is_locked, is_hidden: look.is_hidden
+    }
+}
+
+/// The number of a format code. A code that Excel would not take is the usual one.
+fn PlainLooks.code(mut looks: PlainLooks, code: str, mut book: Book) -> u32 {
+    if code.is_empty() || sheet_model.is_format_too_long(code) { return 0 }
+    if sheet_model.builtin_id(code) is .Some(id) { return id }
+    if looks.codes.get_cloned(code) is .Some(id) { return id }
+    let id = OWN_NUMBERS + looks.codes.len().to_u32()
+    book.looks.numbers.insert(id, code.clone())
+    looks.codes.insert(code.clone(), id)
+    id
+}
+
+/// Adds a cell style that people see, unless there is one with its name.
+fn PlainLooks.add_style(mut looks: PlainLooks, name: str, look: PlainLook, mut book: Book) {
+    let own = std.text.lower(name)
+    if name.is_empty() || looks.names.contains(own) || looks.bases.len() >= MAX_FORMATS { return }
+    let format = looks.format(look, mut book)
+    let number = looks.bases.len()
+    book.looks.bases.push(format.element())
+    let style = NamedStyle { name: name.clone(), base: number }
+    for builtin in 0u8..STYLE_NAMES.len().to_u8() {
+        if style_name(builtin, 0) is .Some(usual) && usual == name {
+            style.builtin = .Some(Builtin { number: builtin })
+            style.is_custom = builtin != 0
+            break
+        }
+    }
+    book.looks.styles.push(style.element())
+    looks.bases.push(format)
+    looks.names.insert(own, number)
+}
+
+/// The number of the look, on top of the cell style with this number.
+fn PlainLooks.add(mut looks: PlainLooks, look: PlainLook, style: u64, mut book: Book) -> u32 {
+    if book.looks.cells.len() >= MAX_FORMATS {
+        looks.is_cut = true
+        return 0
+    }
+    let format = looks.format(look, mut book)
+    if style < looks.bases.len() {
+        format.parent = .Some(style)
+        format.used = format.differences(looks.bases[style])
+    }
+    let e = format.element()
+    let xml = e.to_xml()
+    if looks.known.get_cloned(xml) is .Some(number) { return number }
+    let number = book.looks.cells.len().to_u32()
+    book.looks.cells.push(e)
+    looks.known.insert(xml, number)
+    number
+}
+
+fn align_text(align: Align) -> str { if align.element() is .Some(e) { e.to_xml() } else { "" } }
+
+/// One bit for each part of a format that differs from its cell style.
+fn Format.differences(format: Format, base: Format) -> u8 {
+    let differs = [
+        format.number != base.number, format.font != base.font, align_text(format.align) != align_text(base.align)
+        format.border != base.border, format.fill != base.fill, format.is_locked != base.is_locked || format.is_hidden != base.is_hidden
+    ]
+    let used: u8 = 0
+    for bit in 0u8..6 { if differs[bit.to_u64()] { used = used | 1 << bit } }
+    used
+}
+
+/// A text for a cell, which is on the list that cells share.
+fn PlainLooks.text(mut looks: PlainLooks, text: str, mut book: Book) -> Content {
+    // The list has nothing else on it, so that its numbers are those of the texts that are known, which start with an empty one.
+    if text.is_empty() || looks.texts.len() > MAX_SHARED {
+        let .Some(id) = looks.texts.find(text) else { return .Text(text.clone()) }
+        return if id == 0 { .Text("") } else { .Shared(id - 1) }
+    }
+    let id = looks.texts.add(text)
+    if id.to_u64() > book.strings.count() { book.strings.add(text) }
+    .Shared(id - 1)
+}

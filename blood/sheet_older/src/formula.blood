@@ -45,6 +45,9 @@ pub trait Names {
     /// A defined name, counted from one.
     fn name(names: Self, number: u32) -> Option<str> from {}
 
+    /// The code page of the texts in formulas from before Excel 97.
+    fn page(names: Self) -> u16 from {}
+
     /// A name of another workbook or an add-in, with what stands before it.
     fn outer_name(names: Self, link: u16, number: u32) -> Option<str> from {}
 
@@ -52,6 +55,37 @@ pub trait Names {
 
     /// The column of a table, counted from zero.
     fn table_column(names: Self, number: u32, column: u64) -> Option<str> from {}
+
+    /// A field or an item of a pivot table, counted from zero, for the formulas of its calculations.
+    fn pivot_name(names: Self, number: u32) -> Option<str> from {}
+}
+
+/// What the formulas of pivot tables can name: fields and items, as they are written in a formula.
+pub struct PivotNames { pub names: Vec<Option<str>> }
+
+impl Names for PivotNames {
+    fn page(names: PivotNames) -> u16 { code_pages.WESTERN }
+
+    fn sheet(names: PivotNames, link: u16) -> Option<str> { .None }
+
+    fn old_sheet(names: PivotNames, link: i16, first: u16, last: u16) -> Option<str> { .None }
+
+    fn name(names: PivotNames, number: u32) -> Option<str> { .None }
+
+    fn outer_name(names: PivotNames, link: u16, number: u32) -> Option<str> { .None }
+
+    fn table(names: PivotNames, number: u32) -> Option<str> { .None }
+
+    fn table_column(names: PivotNames, number: u32, column: u64) -> Option<str> { .None }
+
+    fn pivot_name(names: PivotNames, number: u32) -> Option<str> { if number.to_u64() < names.names.len() { names.names[number.to_u64()].clone() } else { .None } }
+}
+
+/// The name of a field or an item as the formulas of pivot tables have it.
+pub fn pivot_word(name: str) -> str {
+    let is_plain = !name.is_empty() && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for c in name.chars() { is_plain = is_plain && (c == '_' || std.text.is_alphanumeric(std.text.Char(c))) }
+    if is_plain { name.clone() } else { "'${name.replace("'", "''")}'" }
 }
 
 /// A formula as a record has it.
@@ -200,7 +234,7 @@ fn read_token<N: Names>(names: N, o: Origin, mut r: ByteReader, mut extra: ByteR
             let text = match o.version {
                 .Old => {
                     let count = r.u8()?
-                    r.narrow(count.to_u64())?
+                    code_pages.decode_page(r.take(count.to_u64())?, N.page(names))
                 }
                 .Xls => {
                     let count = r.u8()?
@@ -214,8 +248,11 @@ fn read_token<N: Names>(names: N, o: Origin, mut r: ByteReader, mut extra: ByteR
             s.push(quoted(text))
         }
         0x18 => {
-            if !is_xlsb || r.u8()? != 0x19 { return .None }
-            s.push(table_text(names, mut r)?)
+            match r.u8()? {
+                0x19 if is_xlsb => s.push(table_text(names, mut r)?)
+                0x1D => s.push(N.pivot_name(names, r.u32()?)?)
+                _ => .None
+            }
         }
         0x19 => attribute(mut r, mut s)
         0x1C => s.push(error_name(r.u8()?))
@@ -224,7 +261,7 @@ fn read_token<N: Names>(names: N, o: Origin, mut r: ByteReader, mut extra: ByteR
         0x1F => s.push(number_text(r.f64()?))
         0x20 => {
             r.skip(if is_xlsb { 14 } else { 7 })?
-            s.push(array_text(o.version, mut extra)?)
+            s.push(array_text(names, o.version, mut extra)?)
         }
         0x21 => {
             let own = function_of(r.u16()?)?
@@ -286,6 +323,9 @@ fn read_token<N: Names>(names: N, o: Origin, mut r: ByteReader, mut extra: ByteR
                 r.skip(8)?
                 number = r.u16()?.to_u32()
                 r.skip(12)?
+                // Counted from one, and below zero for names of this workbook.
+                if link == 0 { return .None }
+                link = (if link >= 0x8000 { 0x10000 - link.to_u32() } else { link.to_u32() }).to_u16() - 1
             } else {
                 number = r.u32()?
             }
@@ -391,7 +431,7 @@ fn read_end(o: Origin, mut r: ByteReader, row: u32, is_offset: bool) -> Option<E
     .Some(End.new(o, row, col & 0x3FFF, col & 0xC000, is_offset))
 }
 
-fn array_text(version: Version, mut extra: ByteReader) -> Option<str> {
+fn array_text<N: Names>(names: N, version: Version, mut extra: ByteReader) -> Option<str> {
     let rows: u64 = 0
     let cols: u64 = 0
     match version {
@@ -415,7 +455,7 @@ fn array_text(version: Version, mut extra: ByteReader) -> Option<str> {
     for row in 0..rows {
         for col in 0..cols {
             if col > 0 { out.push(",") } else if row > 0 { out.push(";") }
-            out.push(array_value(version, mut extra)?)
+            out.push(array_value(names, version, mut extra)?)
             if out.len() > MAX_FORMULA { return .None }
         }
     }
@@ -423,7 +463,7 @@ fn array_text(version: Version, mut extra: ByteReader) -> Option<str> {
     .Some(out)
 }
 
-fn array_value(version: Version, mut extra: ByteReader) -> Option<str> {
+fn array_value<N: Names>(names: N, version: Version, mut extra: ByteReader) -> Option<str> {
     let kind = extra.u8()?
     if version == .Xlsb {
         return match kind {
@@ -444,7 +484,7 @@ fn array_value(version: Version, mut extra: ByteReader) -> Option<str> {
     if kind == 2 {
         if version != .Old { return .Some(quoted(extra.long_text()?)) }
         let count = extra.u8()?
-        return .Some(quoted(extra.narrow(count.to_u64())?))
+        return .Some(quoted(code_pages.decode_page(extra.take(count.to_u64())?, N.page(names))))
     }
     let value = ByteReader.new(extra.take(8)?)
     match kind {

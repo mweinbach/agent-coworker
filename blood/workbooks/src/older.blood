@@ -11,7 +11,7 @@ const MAX_DRAWN_POINTS: u64 = 150_000_000
 /// Turns a workbook of an older format into an .xlsx, or an .xlsm when it has macros and keeps them. None for a file that isn't
 /// old, and a failure for one that is no workbook. [[open]] does this by itself.
 pub fn convert(move bytes: Vec<u8>, file_name: str, macros: Macros, progress: office_files.Progress) -> Option<sheet_older.Converted> fails { Error } {
-    let found = look_at(bytes, file_name)?
+    let found = look_at(bytes, file_name, progress)?
     found.converted(macros, progress)?
 }
 
@@ -19,7 +19,7 @@ pub fn convert(move bytes: Vec<u8>, file_name: str, macros: Macros, progress: of
 pub fn convert_with_fonts(
     move bytes: Vec<u8>, file_name: str, macros: Macros, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> Option<sheet_older.Converted> needs { drawing_fonts.FontFiles } fails { Error } {
-    let found = look_at(bytes, file_name)?
+    let found = look_at(bytes, file_name, progress)?
     found.converted_with_fonts(macros, progress, mut fonts)?
 }
 
@@ -27,15 +27,19 @@ fn Found.converted(mut f: Found, macros: Macros, progress: office_files.Progress
     match f.kind {
         .Xls => {
             let bytes = std.mem.take(mut f.bytes)
-            .Some(convert_xls(bytes, macros, progress, drawing_raster.NoVectors {})?)
+            .Some(f.convert_xls(bytes, macros, progress, drawing_raster.NoVectors {})?)
         }
+        // One with a password is locked as a whole, and was opened before.
         .Xlsb => {
             let package = f.take_package()?
             .Some(sheet_older.convert_xlsb_package(package, macros == .Keep, progress) catch { sheet_older.Error { message } => fail plain(message) })
         }
         .Ods => {
             let package = f.take_package()?
-            .Some(sheet_ods.convert_ods_package(package, progress) catch { sheet_older.Error { message } => fail plain(message) })
+            let made = try {
+                if f.password is .Some(own) { sheet_ods.convert_locked_ods_package(package, own, progress)? } else { sheet_ods.convert_ods_package(package, progress)? }
+            }
+            match made { .Ok(own) => .Some(own), .Err(why) => fail plain(why.message) }
         }
         .Xlsx | .Csv => .None
     }
@@ -47,20 +51,25 @@ fn Found.converted_with_fonts(
 ) -> Option<sheet_older.Converted> needs { drawing_fonts.FontFiles } fails { Error } {
     if f.kind != .Xls { return f.converted(macros, progress)? }
     let bytes = std.mem.take(mut f.bytes)
-    let made = convert_xls(bytes, macros, progress, drawing_raster.NoVectors {})?
+    let made = f.convert_xls(bytes, macros, progress, drawing_raster.NoVectors {})?
     // Drawing needs the files of fonts, which nobody has while a file is converted. So the pictures are drawn after the first
     // time, and it is converted once more with them. Nearly no file has any.
     let drawn = drawn_pictures(made.bytes, mut fonts)
     if drawn.files.is_empty() { return .Some(made) }
-    .Some(convert_xls(bytes, macros, progress, drawn)?)
+    .Some(f.convert_xls(bytes, macros, progress, drawn)?)
 }
 
-fn convert_xls<V: drawing_raster.VectorPictures>(
-    bytes: [u8], macros: Macros, progress: office_files.Progress, vectors: V,
+fn Found.convert_xls<V: drawing_raster.VectorPictures>(
+    f: Found, bytes: [u8], macros: Macros, progress: office_files.Progress, vectors: V,
 ) -> sheet_older.Converted fails { Error } {
-    sheet_xls.convert_xls_with(bytes.to_vec(), macros == .Keep, progress, vectors) catch {
-        sheet_older.Error { message } => fail xls_error(message, bytes)
+    let made = try {
+        if !office_files.is_compound(bytes) && !is_bare_sheet(bytes) {
+            sheet_older.convert_text_book(bytes, f.name, progress)?
+        } else if f.password is .Some(own) {
+            sheet_xls.convert_locked_xls(bytes.to_vec(), own, macros == .Keep, progress, vectors)?
+        } else { sheet_xls.convert_xls_with(bytes.to_vec(), macros == .Keep, progress, vectors)? }
     }
+    match made { .Ok(own) => own, .Err(why) => fail xls_error(why.message, bytes) }
 }
 
 /// Pictures that were drawn before, as PNG files by the hash of what they were made of.

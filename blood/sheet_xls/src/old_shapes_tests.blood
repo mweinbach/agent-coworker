@@ -1,0 +1,270 @@
+/// Shapes, pictures and charts of Excel 5 and older.
+namespace sheet_xls
+
+/// The usual fill and line, which newer versions have to spell out.
+const USUAL_FRAME: [u8; 10] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0]
+/// Red dots on yellow in a thick green line of dashes, with a shadow.
+const LOUD_FRAME: [u8; 10] = [13, 10, 4, 0, 17, 1, 3, 0, 2, 0]
+
+/// An object of Excel 5 from cell B2 to a corner in cell D6. `last` stands behind its name.
+fn old_object(kind: u16, id: u16, flags: u16, body: [u8], name: str, last: [u8]) -> Vec<u8> { object_at([1, 512, 1, 0, 3, 512, 5, 128], kind, id, flags, body, name, last) }
+
+fn object_at(anchor: [u16; 8], kind: u16, id: u16, flags: u16, body: [u8], name: str, last: [u8]) -> Vec<u8> {
+    let named: Vec<u8> = if name.is_empty() { [] } else { old_text(name) }
+    if named.len() & 1 == 1 { named.push(0) }
+    // All parts have an even length, so that the name is even in the whole as well.
+    let own = Data.new().n32([1]).n16([kind, id, flags]).n16(anchor).n16([0, 0, named.len().to_u16(), 0])
+    own.n8(body).n8(named).n8(last).record(0x5D)
+}
+
+/// What stands in front of the text of an object, with the usual frame.
+fn old_text_head(frame: [u8], text: str, runs: u16, font: u16, flags: u16) -> Vec<u8> {
+    Data.new().n8(frame).n16([text.len().to_u16(), 0, runs * 8, font, 0, flags, 0, 0, 0, 0, 0, 0, 0]).bytes.into_vec()
+}
+
+fn even_text(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    if out.len() & 1 == 1 { out.push(0) }
+    out
+}
+
+fn old_shapes_book(records: [Vec<u8>]) -> TestBook {
+    let fonts: Vec<Vec<u8>> = []
+    for (size, color, name) in [(200u16, 0x7FFFu16, "Arial"), (200, 0x7FFF, "Arial"), (200, 0x7FFF, "Arial"), (200, 0x7FFF, "Arial"), (280, 10, "Times New Roman")] {
+        fonts.push(Data.new().n16([size, 0, color, 400, 0]).n8([0, 0, 0, 0]).n8(old_text(name)).record(0x31))
+    }
+    TestBook { version: 0x500, before: joined_bytes(fonts), sheets: [TestSheet { records: joined_bytes(records) }] }
+}
+
+fn drawing_of(made: sheet_older.Converted) -> str fails { sheet_older.Error, office_files.Error } {
+    let problems = what_is_wrong(made.bytes)?
+    if problems != "" { return problems }
+    part_of(made, "xl/drawings/drawing1.xml")?
+}
+
+test "shapes of Excel 5 keep their place, name, fill and line" {
+    let line = Data.new().n8([10, 3, 2, 0]).n16([0x0123]).n8([2, 0]).bytes
+    let made = converted(old_shapes_book([
+        old_object(2, 1, 0x612, LOUD_FRAME, "Box 1", []),
+        old_object(3, 2, 0x614, USUAL_FRAME, "Kreis", []),
+        old_object(1, 3, 0x610, line, "", []),
+        old_object(2, 4, 0x712, [0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0], "Hidden", []),
+    ]))?
+    assert made.notes == []
+    let drawing = drawing_of(made)?
+    let parts = drawing.split("<xdr:twoCellAnchor ")
+    assert parts.len() == 5
+    assert parts[1].starts_with("editAs=\"twoCell\"><xdr:from><xdr:col>1</xdr:col>") && parts[1].contains("name=\"Box 1\"") && parts[1].contains("<a:prstGeom prst=\"rect\">")
+    assert parts[1].contains("<a:pattFill prst=\"pct25\">") && parts[1].contains("<a:fgClr><a:srgbClr val=\"FF0000\"/></a:fgClr><a:bgClr><a:srgbClr val=\"FFFF00\"/></a:bgClr></a:pattFill>")
+    assert parts[1].contains("<a:ln w=\"28575\"") && parts[1].contains("<a:srgbClr val=\"008000\"/></a:solidFill><a:prstDash val=\"dash\"/>") && parts[1].contains("<a:outerShdw ")
+    assert parts[2].starts_with("editAs=\"oneCell\">") && parts[2].contains("name=\"Kreis\"") && parts[2].contains("<a:prstGeom prst=\"ellipse\">")
+    assert parts[2].contains("<a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill><a:ln w=\"9525\"") && !parts[2].contains("outerShdw")
+    assert parts[3].starts_with("editAs=\"absolute\">") && parts[3].contains("<xdr:cxnSp ") && parts[3].contains(" flipH=\"1\" flipV=\"1\">")
+    assert parts[3].contains("<a:prstDash val=\"dashDot\"/>") && parts[3].contains("<a:tailEnd type=\"triangle\" w=\"lg\" len=\"med\"/>") && !parts[3].contains("headEnd")
+    assert parts[4].contains(" hidden=\"1\"") && parts[4].contains("<a:noFill/><a:ln><a:noFill/></a:ln>")
+}
+
+test "text boxes, buttons and controls of Excel 5 keep their text with its fonts" {
+    let words = "Red and plain"
+    let rich = joined_bytes([even_text(words), Data.new().n16([0, 5, 0, 0, 3, 0, 0, 0, 13, 0, 0, 0]).bytes.into_vec()])
+    let check = joined_bytes([USUAL_FRAME[..].to_vec(), Data.new().n16([0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).bytes.into_vec()])
+    let made = converted(old_shapes_book([
+        old_object(6, 1, 0x612, old_text_head(USUAL_FRAME, words, 3, 0, 0x24), "Text 1", rich),
+        old_object(7, 2, 0x612, old_text_head(USUAL_FRAME, "Go", 0, 5, 0x24), "Button 2", even_text("Go")),
+        old_object(0x0B, 3, 0x612, check, "Check 3", Data.new().n16([2, 0xFFFF, 0, 3]).n8(even_text("Tax")).bytes),
+        // A list, and the arrow of a filter, which stays out silently.
+        old_object(0x12, 4, 0x612, USUAL_FRAME, "List 4", []),
+        old_object(0x14, 5, 0x612, USUAL_FRAME, "", []),
+    ]))?
+    assert made.notes == ["Form controls are now plain shapes, or left out when they had no text."]
+    let drawing = drawing_of(made)?
+    let parts = drawing.split("<xdr:twoCellAnchor ")
+    assert parts.len() == 4
+    assert parts[1].contains("<xdr:cNvSpPr txBox=\"1\"/>") && parts[1].contains(" anchor=\"ctr\"/>") && parts[1].contains("<a:pPr algn=\"ctr\"/>")
+    assert parts[1].contains("sz=\"1400\"") && parts[1].contains("<a:t>Red</a:t>") && parts[1].contains("<a:t> and plain</a:t>")
+    assert parts[2].contains("name=\"Button 2\"") && parts[2].contains("<a:t>Go</a:t>") && parts[2].contains("Times New Roman")
+    assert parts[3].contains("name=\"Check 3\"") && parts[3].contains("<a:t>Tax</a:t>")
+}
+
+test "arcs and polygons of Excel 5 are drawn as outlines" {
+    let points = Data.new().n16([0, 0, 16384, 8192, 0, 16384]).record(0xA9)
+    let closed = Data.new().n8([0, 10, 1, 0, 0, 0, 1, 0, 0, 0]).n16([0x100, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]).bytes
+    let made = converted(old_shapes_book([
+        old_object(9, 1, 0x612, closed, "", []), points,
+        old_object(4, 2, 0x612, [0, 0, 0, 0, 0, 0, 1, 0, 1, 0], "", []),
+        old_object(4, 3, 0x612, [0, 10, 1, 0, 0, 0, 1, 0, 3, 0], "", []),
+    ]))?
+    assert made.notes == []
+    let parts = drawing_of(made)?.split("<xdr:twoCellAnchor ")
+    assert parts.len() == 4
+    assert parts[1].contains("<a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"16384\" y=\"8192\"/></a:lnTo><a:lnTo><a:pt x=\"0\" y=\"16384\"/></a:lnTo><a:close/>")
+    assert parts[2].contains("<a:path w=\"16384\" h=\"16384\" fill=\"none\"><a:moveTo><a:pt x=\"0\" y=\"16384\"/></a:moveTo><a:cubicBezTo>") && count_of(parts[2], "<a:path ") == 1
+    assert parts[3].contains(" stroke=\"0\"><a:moveTo><a:pt x=\"16384\" y=\"0\"/>") && parts[3].contains("<a:lnTo><a:pt x=\"0\" y=\"0\"/></a:lnTo><a:close/>") && count_of(parts[3], "<a:path ") == 2
+}
+
+/// A group whose members end in front of the object with the number `until`.
+fn old_group(id: u16, until: u16) -> Vec<u8> { old_object(0, id, 0x612, Data.new().n32([0]).n16([until, 0, 0, 0, 0, 0, 0, 0, 0]).bytes, "Group $id", []) }
+
+test "groups of Excel 5 stay groups, also in each other" {
+    let made = converted(old_shapes_book([
+        old_group(1, 6), old_object(2, 2, 0x612, USUAL_FRAME, "a", []), old_group(3, 5), object_at([2, 0, 2, 0, 3, 0, 4, 0], 3, 4, 0x612, USUAL_FRAME, "b", []),
+        old_object(2, 5, 0x612, USUAL_FRAME, "c", []), old_object(2, 6, 0x612, USUAL_FRAME, "d", []),
+    ]))?
+    let drawing = drawing_of(made)?
+    assert count_of(drawing, "<xdr:twoCellAnchor ") == 2 && count_of(drawing, "<xdr:grpSp>") == 2
+    let outer = between(drawing, "name=\"Group 1\"", "</xdr:twoCellAnchor>")
+    assert outer.contains("name=\"a\"") && outer.contains("name=\"c\"") && !outer.contains("name=\"d\"")
+    assert between(outer, "name=\"Group 3\"", "</xdr:grpSp>").contains("name=\"b\"") && !between(outer, "name=\"Group 3\"", "</xdr:grpSp>").contains("name=\"c\"")
+    // The first member is as large as the group, and the oval starts further right and below.
+    assert outer.contains("<a:chOff x=\"0\" y=\"0\"/>") && between(outer, "name=\"a\"", "</a:xfrm>").contains("<a:off x=\"0\" y=\"0\"/>")
+    assert !between(outer, "name=\"b\"", "</a:xfrm>").contains("x=\"0\"") && !between(outer, "name=\"b\"", "</a:xfrm>").contains("y=\"0\"")
+}
+
+const PICTURE_BODY: [u8; 26] = [0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn picture_data(format: u16, system: u16, bytes: [u8]) -> Vec<u8> { Data.new().n16([format, system]).n32([bytes.len.to_u32()]).n8(bytes).record(0x7F) }
+
+/// Two points next to each other, red and blue, as Windows keeps them.
+fn small_bitmap() -> Vec<u8> { Data.new().n32([12]).n16([2, 1, 1, 24]).n8([0, 0, 255, 255, 0, 0, 0, 0]).bytes.into_vec() }
+
+test "pictures of Excel 5 stay pictures" {
+    // A metafile of 200 by 100 units, 20 by 10 millimeters large.
+    let drawn = Data.new().n16([1, 9, 0x300]).n32([24]).n16([0]).n32([5]).n16([0]).n32([5]).n16([0x20B, 0, 0]).n32([5]).n16([0x20C, 100, 200]).n32([3]).n16([0])
+    let meta = Data.new().n16([8, 2000, 1000, 0]).n8(drawn.bytes).bytes
+    let embedded = joined_bytes([PICTURE_BODY[..16].to_vec(), Data.new().n16([12, 0, 1, 0, 0]).bytes.into_vec()])
+    let made = converted(old_shapes_book([
+        old_object(8, 1, 0x612, PICTURE_BODY, "Photo", []), picture_data(9, 1, small_bitmap()),
+        old_object(8, 2, 0x612, embedded, "", [5, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]), picture_data(2, 1, meta),
+        old_object(8, 3, 0x612, PICTURE_BODY, "", []), picture_data(14, 1, [1, 2, 3]),
+        old_object(8, 4, 0x712, PICTURE_BODY, "__BkgndObj", []), picture_data(9, 1, small_bitmap()),
+    ]))?
+    assert made.notes == ["Some pictures are left out because they cannot be read.", "Files that were embedded in sheets are pictures now, and cannot be opened."]
+    let drawing = drawing_of(made)?
+    assert count_of(drawing, "<xdr:pic ") == 2 && drawing.contains("name=\"Photo\"")
+    let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+    assert first_sheet(made)?.contains("<picture r:id=\"rId1\"/>") && part_of(made, "xl/worksheets/_rels/sheet1.xml.rels")?.contains("Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\"")
+    let photo = drawing_raster.decode(package.read("xl/media/image2.png")?)?
+    assert photo.width == 2 && photo.height == 1 && photo.rgba[..8].to_vec() == [255, 0, 0, 255, 0, 0, 255, 255]
+    let meta_file = package.read("xl/media/image3.wmf")?
+    // The header with the size, in 254 units for each inch.
+    assert std.bytes.load_u16_le(meta_file, 10) == 200 && std.bytes.load_u16_le(meta_file, 12) == 100 && std.bytes.load_u16_le(meta_file, 14) == 254
+}
+
+test "a picture behind the cells stays there" {
+    let data = picture_data(9, 1, small_bitmap())
+    let own = made_record(0xE9, data[4..])
+    let book = one_sheet([number_cell(0, 0, 1.0), own.clone()])
+    book.sheets.push(TestSheet { name: "Other", records: joined_bytes([own]) })
+    book.sheets.push(TestSheet { name: "Bad", records: made_record(0xE9, [9, 0, 1, 0, 1, 0, 0, 0, 7]) })
+    let made = converted(book)?
+    assert what_is_wrong(made.bytes)? == "" && made.notes == [LOST_PICTURES]
+    assert first_sheet(made)?.contains("<picture r:id=") && part_of(made, "xl/worksheets/sheet2.xml")?.contains("<picture r:id=") && !part_of(made, "xl/worksheets/sheet3.xml")?.contains("<picture")
+    let shown = drawing_raster.decode(office_files.Package.open(made.bytes.clone(), .Sheet)?.read("xl/media/image1.png")?)?
+    assert shown.width == 2 && shown.rgba[..3].to_vec() == [255, 0, 0]
+}
+
+test "pictures of Excel 5 for the Mac are drawn again by who can" {
+    // The size of the picture, its version, and the end.
+    let own = Data.new().n8([0, 0, 0, 0, 0, 0, 0, 90, 0, 90, 0x11, 1, 0xFF]).bytes
+    let book = old_shapes_book([old_object(8, 1, 0x612, PICTURE_BODY, "Photo", []), picture_data(2, 2, own)])
+    let plain = converted(book)?
+    assert drawing_of(plain)?.contains("name=\"Photo\"") && office_files.Package.open(plain.bytes.clone(), .Sheet)?.has("xl/media/image1.pict")
+    let made = convert_xls_with(book.file()?, true, office_files.Progress.new(), DarkPoints {})?
+    assert drawing_of(made)?.contains("name=\"Photo\"") && office_files.Package.open(made.bytes.clone(), .Sheet)?.has("xl/media/image1.png")
+}
+
+test "charts in sheets of Excel 5 stay charts" {
+    let axis = Data.new().n32([0, 0, 0, 0])
+    let series = chart_part(Data.new().n16([1, 1, 2, 2, 1, 0]).record(SERIES), [made_source(0), made_source(1), made_source(2), Data.new().n16([0]).record(SERIES_GROUP)])
+    let axes = chart_part(Data.new().n16([0]).n32([0, 0, 0, 0]).record(AXES), [
+        Data.new().n16([0]).n8(axis.bytes).record(AXIS), Data.new().n16([1]).n8(axis.bytes).record(AXIS), chart_part(Data.new().n32([0, 0, 0, 0]).n16([0, 0]).record(GROUP_OF_SERIES), [usual_bars()]),
+    ])
+    let frame = joined_bytes([USUAL_FRAME[..].to_vec(), Data.new().n16([0, 0, 0, 0, 0, 0, 0, 0, 0]).bytes.into_vec()])
+    let made = converted(old_shapes_book([
+        number_cell(0, 0, 1.0), old_object(5, 1, 0x612, frame, "Sales", []), made_start(0x500, 0x20), chart_part(Data.new().n32([0, 0, 0, 0]).record(CHART_ITSELF), [series, axes]), made_record(EOF, []),
+        old_object(5, 2, 0x612, frame, "Lost", []),
+    ]))?
+    assert made.notes == ["Some shapes and charts from before Excel 97 are left out because they cannot be read."]
+    let drawing = drawing_of(made)?
+    assert count_of(drawing, "<xdr:graphicFrame ") == 1 && drawing.contains("name=\"Sales\"") && part_of(made, "xl/charts/chart1.xml")?.contains("<c:barChart>")
+}
+
+test "shapes of Excel 3 and 4 come along with their texts" {
+    for level in [3u8, 4] {
+        // A macro of three bytes, which only Excel 3 fills up.
+        let macro_bytes: Vec<u8> = if level == 3 { [1, 2, 3, 0] } else { [1, 2, 3] }
+        let head = Data.new().n32([1]).n16([6, 1, 0x612, 1, 0, 1, 0, 3, 0, 5, 0, 3, 0]).n8(USUAL_FRAME).n16([4, 0, 16, 1, 0, 0x24, 0, 0, 0, 0, 0])
+        let text = head.n8(macro_bytes).n8(std.bytes.of_str("Note")).n16([0, 1, 0, 0, 4, 0, 0, 0]).record(0x5D)
+        let photo = Data.new().n32([1]).n16([8, 2, 0x612, 1, 0, 1, 0, 3, 0, 5, 0, 0, 0]).n8(PICTURE_BODY[..22]).record(0x5D)
+        // Such pictures have three bytes in front of the points that nobody knows.
+        let points = Data.new().n32([12]).n16([1, 1, 1, 32]).n8([9, 9, 9, 0, 255, 0, 0]).bytes
+        let made = ancient_made(ancient_file(level, [ancient_looks(level), text, photo, picture_data(9, 1, points)]))?
+        let drawing = drawing_of(made)?
+        assert made.notes == [] && drawing.contains("<a:t>Note</a:t>") && count_of(drawing, "<xdr:pic ") == 1
+        let picture = drawing_raster.decode(office_files.Package.open(made.bytes.clone(), .Sheet)?.read("xl/media/image1.png")?)?
+        assert picture.rgba[..3].to_vec() == [0, 255, 0]
+    }
+}
+
+/// One object of each kind, with groups, a chart, pictures and texts.
+fn mixed_old_shapes() -> Vec<u8> {
+    let words = "Red and plain"
+    let rich = joined_bytes([even_text(words), Data.new().n16([0, 5, 0, 0, 3, 0, 0, 0, 13, 0, 0, 0]).bytes.into_vec()])
+    let check = joined_bytes([USUAL_FRAME[..].to_vec(), Data.new().n16([0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).bytes.into_vec()])
+    let frame = joined_bytes([USUAL_FRAME[..].to_vec(), Data.new().n16([0, 0, 0, 0, 0, 0, 0, 0, 0]).bytes.into_vec()])
+    let closed = Data.new().n8([0, 10, 1, 0, 0, 0, 1, 0, 0, 0]).n16([0x100, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]).bytes
+    joined_bytes([
+        old_group(1, 5), old_object(2, 2, 0x612, LOUD_FRAME, "a", []), old_group(3, 5), object_at([2, 0, 2, 0, 3, 0, 4, 0], 3, 4, 0x612, USUAL_FRAME, "b", []),
+        old_object(1, 5, 0x610, Data.new().n8([10, 3, 2, 0]).n16([0x0123]).n8([2, 0]).bytes, "Line", []),
+        old_object(6, 6, 0x612, old_text_head(USUAL_FRAME, words, 3, 0, 0x24), "Text", rich), old_object(0x0B, 7, 0x612, check, "Check", Data.new().n16([2, 0xFFFF, 0, 3]).n8(even_text("Tax")).bytes),
+        old_object(9, 8, 0x612, closed, "", []), Data.new().n16([0, 0, 16384, 8192, 0, 16384]).record(0xA9),
+        old_object(4, 9, 0x612, [0, 10, 1, 0, 0, 0, 1, 0, 3, 0], "", []), old_object(8, 10, 0x612, PICTURE_BODY, "Photo", []), picture_data(9, 1, small_bitmap()),
+        old_object(5, 11, 0x612, frame, "Chart", []), made_start(0x500, 0x20), chart_part(Data.new().n32([0, 0, 0, 0]).record(CHART_ITSELF), []), made_record(EOF, []),
+    ])
+}
+
+test "damaged shapes of Excel 5 give a sound workbook or a message" {
+    let whole = mixed_old_shapes()
+    assert drawing_of(converted(old_shapes_book([whole.clone()]))?)?.contains("name=\"Photo\"")
+    let noise = Noise { state: 95 }
+    for round in 0..500u64 {
+        let records = disturbed(whole, mut noise)
+        for _ in 0..round % 4 { records = disturbed(records, mut noise) }
+        let file = old_shapes_book([records]).file()?
+        let made = convert_xls(file, true, office_files.Progress.new()) catch { sheet_older.Error { message } => {
+            assert is_known_end(message)
+            continue
+        } }
+        let problems = what_is_wrong(made.bytes)?
+        if problems != "" { assert "$round: $problems" == "" }
+    }
+}
+
+test "shapes of Excel 5 that end anywhere" {
+    let whole = mixed_old_shapes()
+    let at: u64 = 0
+    let kept: Vec<u8> = []
+    // Each record is cut in front of the others, so that the ones behind it still have to be read.
+    while at < whole.len() {
+        let from = at
+        let kind = std.bytes.load_u16_le(whole, from)
+        if next_piece(whole, mut at).is_none() { break }
+        let step = std.num.max(1, (at - from) / 24)
+        for size in 0..at - from - 4 {
+            if size % step != 0 { continue }
+            let made = converted(old_shapes_book([kept.clone(), made_record(kind, whole[from + 4..from + 4 + size]), whole[at..].to_vec()]))?
+            let problems = what_is_wrong(made.bytes)?
+            if problems != "" { assert "$from, $size: $problems" == "" }
+        }
+        kept = whole[..at].to_vec()
+    }
+    assert at == whole.len()
+}
+
+test "groups of Excel 5 in groups without an end" {
+    let records: Vec<Vec<u8>> = []
+    for id in 0..3000u16 { records.push(old_group(id + 1, if id % 2 == 0 { id } else { 0xFFFF })) }
+    records.push(old_object(2, 4000, 0x612, USUAL_FRAME, "last", []))
+    let made = converted(old_shapes_book(records))?
+    assert what_is_wrong(made.bytes)? == ""
+}

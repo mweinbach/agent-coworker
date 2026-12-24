@@ -273,6 +273,7 @@ test "looks are the same as in Rust" {
 struct FixtureNames { table: TableName }
 
 impl Names for FixtureNames {
+    fn page(names: FixtureNames) -> u16 { code_pages.WESTERN }
     fn sheet(names: FixtureNames, link: u16) -> Option<str> { if link == 0 { .Some("Data") } else if link == 1 { .Some("'My sheet'") } else { .None } }
     fn old_sheet(names: FixtureNames, link: i16, first: u16, last: u16) -> Option<str> { if link < 0 && first < 5 { .Some("'$first:$last'") } else { .None } }
     fn name(names: FixtureNames, number: u32) -> Option<str> { if number < 5 { .Some("Name$number") } else { .None } }
@@ -286,6 +287,7 @@ impl Names for FixtureNames {
     }
     fn table(names: FixtureNames, number: u32) -> Option<str> { if number == 1 { .Some(names.table.name.clone()) } else { .None } }
     fn table_column(names: FixtureNames, number: u32, column: u64) -> Option<str> { text_at(names.table.columns, column) }
+    fn pivot_name(names: FixtureNames, number: u32) -> Option<str> { .None }
 }
 
 fn from_hex(text: str) -> Vec<u8> {

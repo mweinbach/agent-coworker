@@ -1,0 +1,253 @@
+/// The ciphers of files with a password that the standard library does not have. They are here to read what others locked, and
+/// not to keep anything secret: most of them are weak by now.
+namespace sheet_older
+
+const AES_BLOCK: u64 = 16
+/// Rounds of a password between two looks at whether the person has given up.
+const ROUNDS_PER_LOOK: u64 = 65_536
+
+/// The stream of RC4.
+pub struct Rc4 {
+    priv state: [u8; 256]
+    priv i: u8
+    priv j: u8
+}
+
+/// Starts the stream of a key, which may not be empty.
+pub fn Rc4.new(key: [u8]) -> Rc4 requires key.len > 0 {
+    let state: [u8; 256] = [0; 256]
+    for i in 0..256u64 { state[i] = i.to_u8() }
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + state[i].to_u64() + key[i % key.len].to_u64()) & 255
+        let kept = state[i]
+        state[i] = state[j]
+        state[j] = kept
+    }
+    Rc4 { state, i: 0, j: 0 }
+}
+
+/// The next byte of the stream.
+@overflow(wrap)
+fn Rc4.next(mut c: Rc4) -> u8 {
+    c.i = c.i + 1
+    let a = c.state[c.i.to_u64()]
+    c.j = c.j + a
+    let b = c.state[c.j.to_u64()]
+    c.state[c.i.to_u64()] = b
+    c.state[c.j.to_u64()] = a
+    c.state[(a + b).to_u64()]
+}
+
+/// Locks or unlocks bytes where they are.
+pub fn Rc4.apply(mut c: Rc4, mut bytes: [u8]) { for byte in mut bytes { byte = byte ^ c.next() } }
+
+/// Leaves out bytes of the stream.
+pub fn Rc4.skip(mut c: Rc4, count: u64) { for _ in 0..count { let _ = c.next() } }
+
+/// AES in the direction that unlocks, with a key of 16, 24 or 32 bytes.
+pub struct AesReader {
+    /// Four words for each round, in the order in which they are needed.
+    priv keys: [u32; 60]
+    priv rounds: u64
+    priv back: [u8; 256]
+    /// What a byte does to a whole column. The other three places are the same turned by bytes.
+    priv mixed: [u32; 256]
+}
+
+fn rolled(word: u32, bits: u32) -> u32 { word >> bits | word << (32u32 - bits) }
+
+@overflow(wrap)
+fn doubled(byte: u8) -> u8 { (byte << 1u8) ^ (if byte & 0x80 != 0 { 0x1Bu8 } else { 0u8 }) }
+
+fn boxed(word: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [0u32, 8u32, 16u32, 24u32] { out |= AES_BOX[(word >> shift & 0xFF).to_u64()].to_u32() << shift }
+    out
+}
+
+/// None for a key of another length.
+pub fn AesReader.new(key: [u8]) -> Option<AesReader> {
+    if key.len != 16 && key.len != 24 && key.len != 32 { return .None }
+    let words = key.len / 4
+    let rounds = words + 6
+    let made: [u32; 60] = [0; 60]
+    for i in 0..words { made[i] = std.bytes.load_u32_be(key, i * 4) }
+    let step: u8 = 1
+    for i in words..(rounds + 1) * 4 {
+        let last = made[i - 1]
+        if i % words == 0 {
+            last = boxed(rolled(last, 24)) ^ step.to_u32() << 24
+            step = doubled(step)
+        } else if words == 8 && i % 8 == 4 {
+            last = boxed(last)
+        }
+        made[i] = made[i - words] ^ last
+    }
+    let back: [u8; 256] = [0; 256]
+    for i in 0..256u64 { back[AES_BOX[i].to_u64()] = i.to_u8() }
+    let mixed: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let one = back[i]
+        let two = doubled(one)
+        let four = doubled(two)
+        let eight = doubled(four)
+        let column = [eight ^ four ^ two, eight ^ one, eight ^ four ^ one, eight ^ two ^ one]
+        mixed[i] = std.bytes.load_u32_be(column[..], 0)
+    }
+    let r = AesReader { keys: [0; 60], rounds, back, mixed }
+    for round in 0..=rounds {
+        for i in 0..4u64 {
+            let word = made[(rounds - round) * 4 + i]
+            r.keys[round * 4 + i] = if round == 0 || round == rounds { word } else { r.unmixed(word) }
+        }
+    }
+    .Some(r)
+}
+
+/// The column of a key as the rounds need it.
+fn AesReader.unmixed(r: AesReader, word: u32) -> u32 {
+    let out: u32 = 0
+    for place in 0..4u32 {
+        let byte = (word >> (24u32 - place * 8) & 0xFF).to_u64()
+        out = out ^ r.placed(AES_BOX[byte].to_u64(), place)
+    }
+    out
+}
+
+fn AesReader.placed(r: AesReader, byte: u64, place: u32) -> u32 {
+    let word = r.mixed[byte]
+    if place == 0 { word } else { rolled(word, place * 8) }
+}
+
+/// Unlocks one block where it is.
+fn AesReader.block(r: AesReader, mut bytes: [u8], at: u64) {
+    let s: [u32; 4] = [0; 4]
+    for i in 0..4u64 { s[i] = std.bytes.load_u32_be(bytes, at + i * 4) ^ r.keys[i] }
+    for round in 1..r.rounds {
+        let t: [u32; 4] = [0; 4]
+        for i in 0..4u64 {
+            t[i] = r.mixed[(s[i] >> 24).to_u64()] ^ rolled(r.mixed[(s[(i + 3) & 3] >> 16 & 0xFF).to_u64()], 8)
+                ^ rolled(r.mixed[(s[(i + 2) & 3] >> 8 & 0xFF).to_u64()], 16) ^ rolled(r.mixed[(s[(i + 1) & 3] & 0xFF).to_u64()], 24)
+                ^ r.keys[round * 4 + i]
+        }
+        s = t
+    }
+    for i in 0..4u64 {
+        let word = r.back[(s[i] >> 24).to_u64()].to_u32() << 24 | r.back[(s[(i + 3) & 3] >> 16 & 0xFF).to_u64()].to_u32() << 16
+            | r.back[(s[(i + 2) & 3] >> 8 & 0xFF).to_u64()].to_u32() << 8 | r.back[(s[(i + 1) & 3] & 0xFF).to_u64()].to_u32()
+        put_word(mut bytes, at + i * 4, word ^ r.keys[r.rounds * 4 + i])
+    }
+}
+
+fn put_word(mut bytes: [u8], at: u64, word: u32) {
+    bytes[at] = (word >> 24).to_u8()
+    bytes[at + 1] = (word >> 16 & 0xFF).to_u8()
+    bytes[at + 2] = (word >> 8 & 0xFF).to_u8()
+    bytes[at + 3] = (word & 0xFF).to_u8()
+}
+
+/// Unlocks whole blocks that do not depend on each other. Bytes behind the last whole one stay.
+pub fn AesReader.unlock_blocks(r: AesReader, mut bytes: [u8]) {
+    let at: u64 = 0
+    while bytes.len - at >= AES_BLOCK {
+        r.block(mut bytes, at)
+        at += AES_BLOCK
+    }
+}
+
+/// Unlocks whole blocks that are chained (CBC). `start` has 16 bytes.
+pub fn AesReader.unlock_chain(r: AesReader, start: [u8], mut bytes: [u8]) requires start.len >= 16 {
+    let before: [u8; 16] = [0; 16]
+    for i in 0..AES_BLOCK { before[i] = start[i] }
+    let at: u64 = 0
+    while bytes.len - at >= AES_BLOCK {
+        let next: [u8; 16] = [0; 16]
+        for i in 0..AES_BLOCK { next[i] = bytes[at + i] }
+        r.block(mut bytes, at)
+        for i in 0..AES_BLOCK { bytes[at + i] = bytes[at + i] ^ before[i] }
+        before = next
+        at += AES_BLOCK
+    }
+}
+
+/// Blowfish, which only older OpenDocument files use.
+pub struct Blowfish {
+    /// The numbers for the rounds, and then four boxes.
+    priv words: Vec<u32>
+}
+
+/// Makes the boxes of a key, which may not be empty.
+pub fn Blowfish.new(key: [u8]) -> Blowfish requires key.len > 0 {
+    let b = Blowfish { words: PI_WORDS[..].to_vec() }
+    let at: u64 = 0
+    for i in 0..18u64 {
+        let word: u32 = 0
+        for _ in 0..4 {
+            word = word << 8 | key[at % key.len].to_u32()
+            at += 1
+        }
+        b.words[i] = b.words[i] ^ word
+    }
+    let pair: [u32; 2] = [0, 0]
+    for i in 0..PI_WORDS.len() / 2 {
+        pair = b.locked(pair)
+        b.words[i * 2] = pair[0]
+        b.words[i * 2 + 1] = pair[1]
+    }
+    b
+}
+
+@overflow(wrap)
+fn Blowfish.locked(b: Blowfish, pair: [u32; 2]) -> [u32; 2] {
+    let left = pair[0]
+    let right = pair[1]
+    for i in 0..16u64 {
+        left = left ^ b.words[i]
+        let mixed = ((b.words[18 + (left >> 24).to_u64()] + b.words[274 + (left >> 16 & 0xFF).to_u64()]) ^ b.words[530 + (left >> 8 & 0xFF).to_u64()])
+            + b.words[786 + (left & 0xFF).to_u64()]
+        let next = right ^ mixed
+        right = left
+        left = next
+    }
+    [right ^ b.words[17], left ^ b.words[16]]
+}
+
+/// Unlocks a stream in which each block of eight bytes depends on the one before it (CFB). `start` has eight bytes.
+pub fn Blowfish.unlock_stream(b: Blowfish, start: [u8], mut bytes: [u8]) requires start.len >= 8 {
+    let pair = [std.bytes.load_u32_be(start, 0), std.bytes.load_u32_be(start, 4)]
+    let at: u64 = 0
+    while at < bytes.len {
+        let mask = b.locked(pair)
+        let next: [u32; 2] = [0, 0]
+        for i in 0..8u64 {
+            if at == bytes.len { return }
+            let byte = bytes[at]
+            next[i / 4] = next[i / 4] << 8 | byte.to_u32()
+            bytes[at] = byte ^ (mask[i / 4] >> (24u32 - (i % 4).to_u32() * 8) & 0xFF).to_u8()
+            at += 1
+        }
+        pair = next
+    }
+}
+
+/// A key out of a password in many rounds, so that guessing takes long (PBKDF2 with HMAC and SHA-1). `progress` can stop it.
+pub fn stretched_key(password: [u8], salt: [u8], rounds: u64, len: u64, progress: office_files.Progress) -> Vec<u8> fails { office_files.Error } {
+    let out: Vec<u8> = []
+    let number: u32 = 1
+    while out.len() < len {
+        let first = salt.to_vec()
+        for shift in [24u32, 16u32, 8u32, 0u32] { first.push((number >> shift & 0xFF).to_u8()) }
+        let last = std.crypto.hmac_sha1(password, first)
+        let sum = last
+        for round in 1..rounds {
+            if round % ROUNDS_PER_LOOK == 0 { progress.add(0)? }
+            last = std.crypto.hmac_sha1(password, last[..])
+            for i in 0..20u64 { sum[i] = sum[i] ^ last[i] }
+        }
+        out.push_bytes(sum[..])
+        number += 1
+    }
+    out.truncate(len)
+    out
+}

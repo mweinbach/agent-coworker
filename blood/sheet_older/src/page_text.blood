@@ -1,0 +1,225 @@
+/// The tags and the text of web pages. Nothing in a page is an error: what isn't a tag is text.
+namespace sheet_older
+
+/// Attributes that are kept for one tag. The rest are read past.
+const MAX_TAG_ATTRIBUTES: u64 = 60
+
+enum PageToken {
+    Open(PageTag)
+    Close(str)
+    Text(str)
+    Comment(str)
+    /// The condition of `<![if ...]>`, or empty for its end.
+    When(str)
+}
+
+/// A tag with its names in small letters, and the text of an element that has no tags inside.
+struct PageTag { name: str, attributes: Vec<(str, str)> = [], body: str = "" }
+
+fn PageTag.attr(tag: PageTag, name: str) -> Option<str> {
+    for i in 0..tag.attributes.len() { if tag.attributes[i].0 == name { return .Some(tag.attributes[i].1.clone()) } }
+    .None
+}
+
+fn PageTag.has(tag: PageTag, name: str) -> bool {
+    for i in 0..tag.attributes.len() { if tag.attributes[i].0 == name { return true } }
+    false
+}
+
+/// A value in the `style` of the tag.
+fn PageTag.style(tag: PageTag, name: str) -> Option<str> {
+    let text = tag.attr("style")?
+    let at: u64 = 0
+    while next_declaration(text, mut at) is .Some(own) { if own.name == name { return .Some(own.value) } }
+    .None
+}
+
+/// A length from the style, or else from the attribute, in points.
+fn PageTag.length(tag: PageTag, name: str) -> Option<f64> { css_length(tag.style(name) ?? tag.attr(name)?) }
+
+fn PageTag.count(tag: PageTag, name: str) -> u32 {
+    let count = sheet_model.parse_count(sheet_model.trim(tag.attr(name) ?? "").to_owned()) ?? 1
+    std.num.clamp(count, 1, 1_048_576).to_u32()
+}
+
+/// What HTML takes as white space.
+fn is_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The place after the next `end`, or the end of the text.
+fn after(text: str, from: u64, end: str) -> u64 { std.num.min(std.bytes.find(text, std.num.min(from, text.len()), text.len(), end) + end.len(), text.len()) }
+
+/// The next tag or text from `at` on, which moves past it.
+fn next_token(page: str, mut at: u64) -> Option<PageToken> {
+    let b: [u8] = page
+    while at < b.len {
+        let end = tag_start(b, at)
+        if end > at {
+            let text = page_text_of(page[at..end], false)
+            at = end
+            return .Some(.Text(text))
+        }
+        let next = b[at + 1]
+        let from = at + 2
+        if next == '!' || next == '?' {
+            if page[at..].starts_with("<!--") {
+                let start = at + 4
+                let stop = std.bytes.find(b, start, b.len, "-->")
+                at = std.num.min(stop + 3, b.len)
+                return .Some(.Comment(page[start..std.num.max(stop, start)].clone()))
+            }
+            let stop = std.bytes.find_byte(b, from, b.len, '>')
+            at = std.num.min(stop + 1, b.len)
+            let text = page[from..stop].clone()
+            if text.starts_with("[if") { return .Some(.When(text)) }
+            if text.starts_with("[endif") { return .Some(.When("")) }
+            continue
+        }
+        if next == '/' {
+            let stop = std.bytes.find_byte(b, from, b.len, '>')
+            at = std.num.min(stop + 1, b.len)
+            let to = from
+            while to < stop && !is_blank(b[to]) && b[to] != '/' { to += 1 }
+            return .Some(.Close(std.text.ascii_lower_str(page[from..to].clone())))
+        }
+        at += 1
+        let tag = read_tag(page, mut at)
+        match tag.name {
+            "style" | "script" | "title" | "textarea" | "noscript" | "template" | "xml" | "svg" | "math" | "object" | "iframe" | "select" => {
+                tag.body = page_body(page, mut at, tag.name)
+            }
+            _ => {}
+        }
+        return .Some(.Open(tag))
+    }
+    .None
+}
+
+/// Where the next tag starts.
+fn tag_start(b: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(b, at, b.len, '<')
+        if at + 1 >= b.len { return b.len }
+        let next = b[at + 1]
+        if next == '/' || next == '!' || next == '?' || (next | 0x20 >= 'a' && next | 0x20 <= 'z') { return at }
+        at += 1
+    }
+}
+
+/// What is before the end tag of an element that holds no tags for us.
+fn page_body(page: str, mut at: u64, name: str) -> str {
+    let from = at
+    let b: [u8] = page
+    let end = b.len
+    let next = std.bytes.find(b, from, b.len, "</")
+    while next < b.len {
+        let to = page.floor_char_boundary(std.num.min(next + 2 + name.len(), b.len))
+        if std.text.eq_ignore_ascii_case(page[next + 2..to].clone(), name) {
+            end = next
+            break
+        }
+        next = std.bytes.find(b, next + 2, b.len, "</")
+    }
+    at = after(page, end, ">")
+    page[from..end].clone()
+}
+
+/// A tag from its name on.
+fn read_tag(page: str, mut at: u64) -> PageTag {
+    let b: [u8] = page
+    let from = at
+    while at < b.len && !is_blank(b[at]) && b[at] != '/' && b[at] != '>' { at += 1 }
+    let tag = PageTag { name: std.text.ascii_lower_str(page[from..at].clone()) }
+    loop {
+        while at < b.len && (is_blank(b[at]) || b[at] == '/') { at += 1 }
+        if at >= b.len { return tag }
+        if b[at] == '>' {
+            at += 1
+            return tag
+        }
+        // A stray equals sign starts a name.
+        let start = at
+        at += 1
+        while at < b.len && !is_blank(b[at]) && b[at] != '/' && b[at] != '>' && b[at] != '=' { at += 1 }
+        let name = std.text.ascii_lower_str(page[start..at].clone())
+        while at < b.len && is_blank(b[at]) { at += 1 }
+        let value_from = at
+        let value_to = at
+        if at < b.len && b[at] == '=' {
+            at += 1
+            while at < b.len && is_blank(b[at]) { at += 1 }
+            value_from = at
+            if at < b.len && (b[at] == '"' || b[at] == '\'') {
+                value_from += 1
+                value_to = std.bytes.find_byte(b, value_from, b.len, b[at])
+                at = std.num.min(value_to + 1, b.len)
+            } else {
+                while at < b.len && !is_blank(b[at]) && b[at] != '>' { at += 1 }
+                value_to = at
+            }
+        }
+        if tag.attributes.len() < MAX_TAG_ATTRIBUTES {
+            let value = page_text_of(page[value_from..value_to], true)
+            tag.attributes.push((name, value))
+        }
+    }
+}
+
+/// Text with the characters that its references stand for. In an attribute, those need their semicolon: `?a=1&copy=2` is an address.
+fn page_text_of(text: str, is_attribute: bool) -> str {
+    let b: [u8] = text
+    let next = std.bytes.find_byte(b, 0, b.len, '&')
+    if next == b.len { return "$text" }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let at: u64 = 0
+    while next < b.len {
+        out.push_bytes(b[at..next])
+        let (code, length) = character(text, next)
+        if is_attribute && b[next + length - 1] != ';' {
+            code = '&'
+            length = 1
+        }
+        let _ = out.push_scalar(code)
+        at = next + length
+        next = std.bytes.find_byte(b, at, b.len, '&')
+    }
+    out.push_bytes(b[at..])
+    out.into_str_lossy()
+}
+
+/// The character that a reference stands for, and its length. For what is no reference, that is the `&`.
+fn character(text: str, at: u64) -> (u32, u64) {
+    let b: [u8] = text
+    let from = at + 1
+    let end = from
+    let code: u32 = 0
+    if from < b.len && b[from] == '#' {
+        from += 1
+        let is_hex = from < b.len && b[from] | 0x20 == 'x'
+        if is_hex { from += 1 }
+        end = from
+        while end < b.len {
+            let digit = hex_digit(b[end]) ?? break
+            if !is_hex && digit > 9 { break }
+            // Once it is too large for a character it stays so.
+            if code < 0x110000 { code = code * (if is_hex { 16 } else { 10 }) + digit }
+            end += 1
+        }
+        if end == from { return ('&', 1) }
+        // Old programs write bytes of Windows for quotation marks and dashes.
+        if code >= 0x80 && code <= 0x9f { code = code_pages.from_windows(code.to_u8()) }
+        if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { code = 0xfffd }
+    } else {
+        while end < b.len && end - from < 12 && ((b[end] >= '0' && b[end] <= '9') || (b[end] | 0x20 >= 'a' && b[end] | 0x20 <= 'z')) { end += 1 }
+        let name = text[from..end].clone()
+        let (low, high) = (0u64, CHARACTER_NAMES.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if CHARACTER_NAMES[middle].0 < name { low = middle + 1 } else { high = middle }
+        }
+        if low == CHARACTER_NAMES.len() || CHARACTER_NAMES[low].0 != name { return ('&', 1) }
+        code = CHARACTER_NAMES[low].1
+    }
+    if end < b.len && b[end] == ';' { end += 1 }
+    (code, end - at)
+}

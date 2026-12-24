@@ -1,0 +1,491 @@
+/// The pivot tables of an .xlsb, each of which has a part of its own.
+namespace sheet_older
+
+/// Pivot tables that one sheet may have, and sets of data in a workbook.
+const MAX_SHEET_PIVOTS: u64 = 2000
+const MAX_PIVOT_DATA: u64 = 1000
+
+/// Functions by the numbers that values have, and by those of lines from 2 on.
+const PIVOT_FUNCTIONS: [sheet_model.PivotFunction; 11] = [.Sum, .Count, .Average, .Max, .Min, .Product, .CountNumbers, .StdDev, .StdDevP, .Var, .VarP]
+const SHOWN_AS: [sheet_model.ShowAs; 15] = [
+    .Normal, .Difference, .PercentOf, .PercentDifference, .RunningTotal, .PercentOfRow, .PercentOfColumn, .PercentOfTotal, .Index
+    .PercentOfParentRow, .PercentOfParentColumn, .PercentOfParent, .PercentRunningTotal, .RankAscending, .RankDescending
+]
+/// How filters compare, by the numbers of their kinds: names from 4 on, values from 18 on.
+const NAME_FILTERS: [sheet_model.FilterCompare; 14] = [
+    .Equal, .NotEqual, .BeginsWith, .NotBeginsWith, .EndsWith, .NotEndsWith, .Contains, .NotContains, .Greater, .GreaterOrEqual, .Less, .LessOrEqual, .Between
+    .NotBetween
+]
+const VALUE_FILTERS: [sheet_model.FilterCompare; 8] = [.Equal, .NotEqual, .Greater, .GreaterOrEqual, .Less, .LessOrEqual, .Between, .NotBetween]
+/// Those of dates from 30 on. Quarters and months follow.
+const DAY_FILTERS: [sheet_model.Period; 16] = [
+    .Tomorrow, .Today, .Yesterday, .NextWeek, .ThisWeek, .LastWeek, .NextMonth, .ThisMonth, .LastMonth, .NextQuarter, .ThisQuarter, .LastQuarter, .NextYear
+    .ThisYear, .LastYear, .YearToDate
+]
+
+/// Places that stand for all items, the one before and the next one.
+const ALL_ITEMS: u32 = 0x1000FE
+const ITEM_BEFORE: u32 = 0x1000FC
+const ITEM_AFTER: u32 = 0x1000FD
+
+/// Lines have no more parts together, as copying what they share can make a lot of a few bytes.
+const MAX_LINE_PARTS: u64 = 4_000_000
+
+/// A filter by name, value or date, while its records are read.
+struct RawFilter { field: u32, kind: u32, measure: u32, first: str = "", second: str = "", numbers: Vec<f64> = [], is_top: bool = true, by_day: bool = false }
+
+/// A pivot table while its records are read. Items are places in the lists of their fields until all of these are known.
+struct PivotPart {
+    own: sheet_model.Pivot
+    data: u32
+    look: PivotLook = PivotLook {}
+    formats: PivotFormats
+    pages: Vec<(u32, u32)> = []
+    /// For each value the item that it is compared with.
+    bases: Vec<u32> = []
+    filters: Vec<RawFilter> = []
+    /// The first or last items by a value, as Excel 2003 has it.
+    tops: Vec<sheet_model.PivotFilter> = []
+    /// The columns whose values give the order of a field.
+    order: Vec<(u64, sheet_model.FieldItem)> = []
+    in_order: bool = false
+    in_columns: bool = false
+    hides_values: bool = false
+    line_parts: u64 = 0
+}
+
+/// Texts of which each is there when its bit is set.
+fn text_if(is_there: bool, mut r: ByteReader) -> Option<Option<str>> {
+    let none: Option<str> = .None
+    .Some(if is_there { .Some(counted_text(mut r)?) } else { none })
+}
+
+fn read_pivot_start(record: Record, move formats: PivotFormats) -> Option<PivotPart> {
+    let r = record.reader()
+    r.skip(1)?
+    let more = r.u8()?.to_u32()
+    more |= r.u16()?.to_u32() << 8
+    let flags = r.u32()?
+    let texts = r.u32()?
+    r.skip(1)?
+    let wrap = r.u8()?.to_u32()
+    r.skip(14)?
+    let data = r.u32()?
+    let own = sheet_model.Pivot {
+        name: counted_text(mut r)?, show_headers: !has_bit(more, 23), indent: more >> 16 & 0x7F, fits_columns: has_bit(flags, 8)
+        page_across: has_bit(flags, 11), page_wrap: wrap, total_column: has_bit(flags, 13), total_row: has_bit(flags, 14), merge_labels: has_bit(flags, 18)
+        compact: has_bit(texts, 0), outline: has_bit(texts, 1), style: sheet_model.PivotStyle { name: .None }
+    }
+    own.captions.values = text_if(has_bit(flags, 19), mut r)? ?? "Values"
+    own.captions.grand = text_if(has_bit(flags, 20), mut r)?
+    let error = text_if(!has_bit(texts, 6), mut r)?
+    let missing = text_if(!has_bit(texts, 7), mut r)?
+    if has_bit(flags, 9) { own.captions.error = .Some(error ?? "") }
+    own.captions.missing = if has_bit(flags, 10) { missing } else { .Some("0") }
+    // Styles of cells, and a text for programs.
+    for bit in [21u32, 22, 23, 30] { let _ = text_if(has_bit(flags, bit), mut r)? }
+    own.captions.columns = text_if(has_bit(texts, 11), mut r)?
+    own.captions.rows = text_if(has_bit(texts, 10), mut r)?
+    .Some(PivotPart { own, data, look: PivotLook { is_classic: !has_bit(texts, 4) }, formats })
+}
+
+/// Reads the part. None when it is damaged, or has something that isn't understood here.
+fn read_pivot_part(part: [u8], move formats: PivotFormats) -> Option<PivotPart> {
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) {
+        if record.kind != 280 { continue }
+        let p = read_pivot_start(record, formats)?
+        while next_record(part, mut at) is .Some(next) { p.read(next)? }
+        return .Some(p)
+    }
+    .None
+}
+
+fn PivotPart.read(mut p: PivotPart, record: Record) -> Option<()> {
+    let r = record.reader()
+    let last = p.own.fields.len()
+    match record.kind {
+        314 => {
+            let area = read_area(mut r)?
+            p.own.area = area
+            p.own.first_header_row = r.u32()?.saturating_sub(area.top)
+            p.own.first_data_row = r.u32()?.saturating_sub(area.top)
+            p.own.first_data_col = r.u32()?.saturating_sub(area.left)
+        }
+        285 => p.read_field(mut r)?
+        282 => {
+            // Subtotals are items too.
+            if r.u8()? != 0 { return .Some(()) }
+            let flags = r.u16()?.to_u32()
+            let item = r.i32()?
+            if item < 0 || last == 0 { return .None }
+            p.own.fields[last - 1].items.push(sheet_model.PivotItem {
+                item: item.to_u32(), hidden: has_bit(flags, 0), collapsed: has_bit(flags, 1), gone: has_bit(flags, 3), caption: text_if(has_bit(flags, 4), mut r)?
+            })
+        }
+        459 => p.in_order = true
+        460 => p.in_order = false
+        251 if p.in_order => {
+            let field = r.i32()?
+            // The order follows one item of each field.
+            if r.u32()? != 1 || last == 0 || field == -1 { return .None }
+            p.order.push((last - 1, sheet_model.FieldItem { field: if field < 0 { NO_NUMBER } else { field.to_u32() }, item: 0 }))
+        }
+        382 if p.in_order => {
+            let item = r.u32()?
+            let count = p.order.len()
+            if count == 0 { return .None }
+            p.order[count - 1].1.item = item
+        }
+        1061 => {
+            r.skip(4)?
+            if last > 0 { p.own.fields[last - 1].repeat_labels = r.u32()? != 0 }
+        }
+        309 | 311 => {
+            let axis: Vec<sheet_model.PivotAxis> = []
+            for _ in 0..r.u32()? {
+                let field = r.i32()?
+                axis.push(if field == -2 { .Values } else if field >= 0 { .Field(field.to_u32()) } else { return .None })
+            }
+            if record.kind == 309 { p.own.rows = axis } else { p.own.columns = axis }
+        }
+        299 => p.in_columns = false
+        301 => p.in_columns = true
+        297 => p.read_line(mut r)?
+        388 => {
+            // The rest of the line's items, after those of the line before.
+            let is_column = p.in_columns
+            let levels = if is_column { p.own.columns.len() } else { p.own.rows.len() }
+            let count = if is_column { p.own.column_lines.len() } else { p.own.row_lines.len() }
+            if count == 0 { return .None }
+            let line = if is_column { p.own.column_lines[count - 1].clone() } else { p.own.row_lines[count - 1].clone() }
+            if line.kind is .Grand { return .Some(()) }
+            while line.path.len() < levels && !r.is_empty() {
+                line.path.push(r.u32()?)
+                p.line_parts += 1
+            }
+            if is_column { p.own.column_lines[count - 1] = line } else { p.own.row_lines[count - 1] = line }
+        }
+        289 => p.pages.push((r.u32()?, r.u32()?))
+        293 => {
+            let field = r.u32()?
+            let function = r.u32()?.to_u64()
+            let shown = r.u32()?.to_u64()
+            let base = r.u32()?
+            let item = r.u32()?
+            let format = r.u32()?
+            if function >= PIVOT_FUNCTIONS.len() || shown >= SHOWN_AS.len() { return .None }
+            let name = text_if(r.u8()? != 0, mut r)? ?? ""
+            p.bases.push(item)
+            p.own.data.push(sheet_model.DataField {
+                field, name, function: PIVOT_FUNCTIONS[function], show_as: SHOWN_AS[shown], base_field: base
+                format: if format == 0 || format == NO_NUMBER { .None } else { .Some(sheet_pivots.Formats.code(p.formats, format)) }
+            })
+        }
+        1044 => {
+            // Newer ways to show a value.
+            r.skip(4)?
+            let shown = r.u32()?.to_u64()
+            let count = p.own.data.len()
+            if shown >= SHOWN_AS.len() || count == 0 { return .None }
+            if shown >= 9 { p.own.data[count - 1].show_as = SHOWN_AS[shown] }
+        }
+        513 => {
+            let flags = r.u16()?.to_u32()
+            p.own.style = sheet_model.PivotStyle {
+                name: some_text(mut r)?, row_headers: has_bit(flags, 4), column_headers: has_bit(flags, 5), row_stripes: has_bit(flags, 2)
+                column_stripes: has_bit(flags, 3)
+            }
+        }
+        601 | 174 | 170 | 167 | 2079 => p.read_filter(record.kind, mut r)?
+        1062 => {
+            r.skip(4)?
+            p.hides_values = r.u8()? & 0x10 == 0
+        }
+        // The hierarchies of a cube.
+        316 => return .None
+        _ => {}
+    }
+    .Some(())
+}
+
+fn PivotPart.read_field(mut p: PivotPart, mut r: ByteReader) -> Option<()> {
+    let at = p.own.fields.len()
+    if at >= sheet_model.MAX_PIVOT_FIELDS { return .None }
+    r.skip(1)?
+    let looks = r.u16()?.to_u32()
+    looks |= r.u8()?.to_u32() << 16
+    r.skip(4)?
+    let flags = r.u32()?
+    let (count, by) = (r.i32()?, r.i32()?)
+    let field = sheet_model.PivotField {
+        caption: text_if(has_bit(looks, 21), mut r)?, compact: has_bit(looks, 20), outline: has_bit(flags, 6), subtotal_on_top: has_bit(flags, 8)
+        default_subtotal: has_bit(looks, 0), show_empty: has_bit(flags, 5), blank_line: has_bit(flags, 7), include_new: !has_bit(flags, 18)
+        several: has_bit(flags, 19)
+    }
+    for i in 0..PIVOT_FUNCTIONS.len() { if has_bit(looks, i.to_u32() + 1) { field.subtotals.push(PIVOT_FUNCTIONS[i]) } }
+    if has_bit(flags, 12) { field.order = if has_bit(flags, 13) { .Ascending } else { .Descending } }
+    if has_bit(flags, 14) && count > 0 && by >= 0 {
+        p.tops.push(sheet_model.PivotFilter { field: at.to_u32(), kind: .Top { count: count.to_f64(), top: has_bit(flags, 15) }, measure: by.to_u32() })
+    }
+    p.own.fields.push(field)
+    .Some(())
+}
+
+/// The start of a line, which begins like the line before.
+fn PivotPart.read_line(mut p: PivotPart, mut r: ByteReader) -> Option<()> {
+    let same = r.len16()?
+    let kind = r.u8()?.to_u64()
+    r.skip(5)?
+    let data = r.i32()?
+    let line = sheet_model.PivotLine { data: if data < 0 { 0 } else { data.to_u32() } }
+    line.kind = match kind {
+        0 => .Item
+        1 => .Subtotal(.None)
+        13 => .Grand
+        14 => .Blank
+        _ => if kind < 13 { .Subtotal(.Some(PIVOT_FUNCTIONS[kind - 2])) } else { return .None }
+    }
+    let lines = if p.in_columns { p.own.column_lines.view_of() } else { p.own.row_lines.view_of() }
+    if lines.len >= sheet_model.MAX_ROWS.to_u64() { return .None }
+    if !(line.kind is .Grand) && lines.len > 0 {
+        let before = lines[lines.len - 1].path.view_of()
+        for i in 0..std.num.min(same, before.len) { line.path.push(before[i]) }
+    }
+    p.line_parts += line.path.len()
+    if p.line_parts > MAX_LINE_PARTS { return .None }
+    if p.in_columns { p.own.column_lines.push(line) } else { p.own.row_lines.push(line) }
+    .Some(())
+}
+
+fn PivotPart.read_filter(mut p: PivotPart, kind: u16, mut r: ByteReader) -> Option<()> {
+    if kind == 601 {
+        let field = r.u32()?
+        r.skip(4)?
+        let own = r.u32()?
+        r.skip(8)?
+        let measure = r.i32()?
+        r.skip(4)?
+        let flags = r.u16()?.to_u32()
+        for bit in 0..2u32 { let _ = text_if(has_bit(flags, bit), mut r)? }
+        let first = text_if(has_bit(flags, 2), mut r)? ?? ""
+        p.filters.push(RawFilter { field, kind: own, measure: if measure < 0 { 0 } else { measure.to_u32() }, first, second: text_if(has_bit(flags, 3), mut r)? ?? "" })
+        return .Some(())
+    }
+    let count = p.filters.len()
+    if count == 0 { return .Some(()) }
+    match kind {
+        174 => {
+            if r.u8()? == 4 {
+                r.skip(1)?
+                p.filters[count - 1].numbers.push(r.f64()?)
+            }
+        }
+        170 => {
+            p.filters[count - 1].is_top = r.u8()? & 1 != 0
+            p.filters[count - 1].numbers.push(r.f64()?)
+        }
+        // A list with the one number that a value has to be.
+        167 => if (try std.num.parse_f64(counted_text(mut r)?)).ok() is .Some(number) { p.filters[count - 1].numbers.push(number) }
+        _ => {
+            if r.left() >= 8 { r.skip(4)? }
+            p.filters[count - 1].by_day = r.u8()? & 1 != 0
+        }
+    }
+    .Some(())
+}
+
+/// None for a filter that lacks something, or that isn't understood here.
+fn RawFilter.finish(f: RawFilter) -> Option<sheet_model.PivotFilter> {
+    let at = f.kind.to_u64()
+    let kind: sheet_model.PivotFilterKind = if at >= 4 && at < 18 {
+        .Name { compare: NAME_FILTERS[at - 4], first: f.first.clone(), second: f.second.clone() }
+    } else if at >= 30 && at < 46 {
+        .Period(DAY_FILTERS[at - 30])
+    } else if at >= 46 && at < 50 {
+        .Period(.Quarter((at - 45).to_u8()))
+    } else if at >= 50 && at < 62 {
+        .Period(.Month((at - 49).to_u8()))
+    } else {
+        let first = f.numbers.get_cloned(0)?
+        let second = f.numbers.get_cloned(1) ?? first
+        if !std.f64.is_finite(first) || !std.f64.is_finite(second) { return .None }
+        match at {
+            1 => .Top { count: first, top: f.is_top }
+            2 => .TopPercent { percent: first, top: f.is_top }
+            3 => .TopSum { sum: first, top: f.is_top }
+            _ => if at >= 18 && at < 26 { .Value { compare: VALUE_FILTERS[at - 18], first, second } } else {
+                let compare: sheet_model.FilterCompare = match at {
+                    26 => .Equal
+                    27 => .Less
+                    28 => .Greater
+                    29 => .Between
+                    62 => .NotEqual
+                    63 => .LessOrEqual
+                    64 => .GreaterOrEqual
+                    65 => .NotBetween
+                    _ => return .None
+                }
+                .Date { compare, first, second, whole_days: f.by_day }
+            }
+        }
+    }
+    .Some(sheet_model.PivotFilter { field: f.field, kind, measure: if kind.needs_value() { f.measure } else { 0 } })
+}
+
+/// The item at a place in the list of a field.
+fn PivotPart.item_at(p: PivotPart, field: u32, place: u32) -> Option<u32> {
+    if field.to_u64() >= p.own.fields.len() { return .None }
+    .Some(p.own.fields[field.to_u64()].items.get_view(place.to_u64())?.item)
+}
+
+/// Puts the parts together. None when the pivot table names something that it doesn't have.
+fn PivotPart.finish(mut p: PivotPart) -> Option<sheet_model.Pivot> {
+    for (field, place) in p.pages {
+        let item: Option<u32> = .None
+        if place < 0x100000 { item = .Some(p.item_at(field, place)?) } else if place != ALL_ITEMS { return .None }
+        p.own.pages.push(sheet_model.PivotPage { field, item })
+    }
+    for at in 0..p.own.data.len() {
+        if !p.own.data[at].show_as.needs_field() { p.own.data[at].base_field = 0 }
+        if !p.own.data[at].show_as.needs_item() { continue }
+        p.own.data[at].base_item = match p.bases[at] {
+            ITEM_BEFORE => .Previous
+            ITEM_AFTER => .Next
+            place => .Item(p.item_at(p.own.data[at].base_field, place)?)
+        }
+    }
+    let sorted = std.mem.take(mut p.order)
+    for (field, own) in sorted {
+        if own.field == NO_NUMBER {
+            p.own.fields[field].order_by = .Some(own.item)
+        } else {
+            let item = p.item_at(own.field, own.item)?
+            p.own.fields[field].order_in.push(sheet_model.FieldItem { field: own.field, item })
+            // With one value only, the file doesn't name it.
+            if p.own.fields[field].order_by.is_none() { p.own.fields[field].order_by = .Some(0) }
+        }
+    }
+    for own in p.filters { p.own.filters.push(own.finish()?) }
+    for top in p.tops {
+        let is_known = false
+        for own in p.own.filters { is_known = is_known || (own.field == top.field && own.kind.needs_value()) }
+        if !is_known { p.own.filters.push(top.clone()) }
+    }
+    p.own.hides_values_row = p.hides_values && p.own.columns.contains(.Values)
+    if p.own.is_empty() {
+        p.own.first_header_row = 0
+        p.own.first_data_row = 0
+        p.own.first_data_col = 0
+        p.own.row_lines = []
+        p.own.column_lines = []
+    }
+    .Some(p.own.clone())
+}
+
+/// The pivot tables of the workbook that were found so far.
+struct PivotStore {
+    /// The parts with data by their numbers, and the numbers that those have in the new workbook that were read.
+    parts: std.BTreeMap<u32, str> = std.BTreeMap.new()
+    added: std.BTreeMap<u32, Option<u64>> = std.BTreeMap.new()
+    /// The pivot tables that are there, by their sheet and name.
+    names: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The charts that show one.
+    charts: Vec<str> = []
+}
+
+/// Finds the parts with the data of pivot tables. Each of them has a number and a connection.
+fn PivotStore.find_data(mut s: PivotStore, list: [(u32, str)], links: [office_files.Relation]) {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..list.len {
+        let (number, id) = list[i].clone()
+        let link = link_with_id(links, id) ?? continue
+        if link.is_external || !link.is("pivotCacheDefinition") || s.parts.contains(number) || !used.insert(link.path.clone()) { continue }
+        s.parts.insert(number, link.path.clone())
+    }
+}
+
+fn pivot_key(sheet: str, name: str) -> str { std.text.lower("$sheet!$name") }
+
+/// The sheet and the name of a pivot table that a chart names, such as `[Sales.xlsb]Year!PivotTable1`.
+fn charted_pivot(text: str) -> Option<(str, str)> {
+    let from: u64 = 0
+    if text.starts_with("[") { from = std.bytes.find_byte(std.bytes.of_str(text), 0, text.len(), ']') + 1 }
+    let end = place_end(text)?
+    if from > end { return .None }
+    .Some((text[from..end].clone(), text[end + 1..].clone()))
+}
+
+/// Connects the charts that show a pivot table with the one in the new workbook. A chart whose pivot table is only cells now
+/// becomes an ordinary one that shows these.
+fn Copier.finish_charts(mut c: Copier, names: NameLinks, mut book: Book) fails { office_files.Error } {
+    let parts = std.mem.take(mut c.pivots.charts)
+    let plain: u64 = 0
+    for part in parts {
+        let tree = c.package.read_xml(part)?
+        let is_kept = false
+        if tree.child(tree.root(), "pivotSource") is .Some(source) {
+            if tree.child(source, "name") is .Some(e) {
+                if charted_pivot(tree.text(e)) is .Some((sheet, name)) {
+                    let own = names.sheet_now(sheet)
+                    is_kept = c.pivots.names.contains(pivot_key(own, name))
+                    if is_kept { tree.set_text(e, "[Workbook.xlsx]$own!$name") }
+                }
+            }
+        }
+        if !is_kept {
+            let _ = leave_pivot(mut tree)
+            plain += 1
+        }
+        book.package.set(part, std.bytes.of_str(tree.write()?))
+    }
+    if plain == 1 { book.note("A chart of a pivot table is now an ordinary chart with the values it had.") }
+    if plain > 1 { book.note("$plain charts of pivot tables are now ordinary charts with the values they had.") }
+}
+
+/// Reads the data with this number once, for the first pivot table that shows it.
+fn PivotStore.data(mut s: PivotStore, number: u32, names: NameLinks, package: office_files.Package, progress: office_files.Progress, mut book: Book) -> Option<u64> fails { office_files.Error } {
+    if s.added.get_cloned(number) is .Some(known) { return known }
+    s.added.insert(number, .None)
+    let part = s.parts.get_cloned(number) ?? return .None
+    if !package.has(part) { return .None }
+    let around = CacheAround { links: package.relations(part)?, formats: PivotFormats.of(book.looks), date1904: book.properties.attribute("date1904") == .Some("1") }
+    let cache = read_pivot_cache(package.read(part)?, around, names) ?? return .None
+    if cache.records is .Some(id) {
+        if link_with_id(around.links, id) is .Some(link) {
+            if !link.is_external && package.has(link.path) { cache.out.data = cache.read_records(package.read(link.path)?, progress)? }
+        }
+    }
+    let added = book.add_pivot_data(std.mem.replace(mut cache.out, PivotData { cache: sheet_model.PivotCache { source: .Other("") } }))
+    s.added.insert(number, added)
+    added
+}
+
+/// Adds the pivot tables of a sheet. The cells of those that can't be read stay as they are.
+fn Copier.add_pivots(mut c: Copier, links: [office_files.Relation], name: str, globals: Globals, progress: office_files.Progress, mut sheet: Sheet, mut book: Book) fails { office_files.Error } {
+    let plain: u64 = 0
+    let count: u64 = 0
+    for i in 0..links.len {
+        if links[i].word() != "pivotTable" || links[i].is_external { continue }
+        progress.add(0)?
+        count += 1
+        // A pivot table stands on one sheet, and a damaged file could name one thousands of times.
+        if count > MAX_SHEET_PIVOTS || !c.package.has(links[i].path) || !c.tables.insert(c.package.spelled(links[i].path)) {
+            plain += 1
+            continue
+        }
+        let is_added = false
+        if read_pivot_part(c.package.read(links[i].path)?, PivotFormats.of(book.looks)) is .Some(part) {
+            if part.finish() is .Some(pivot) {
+                pivot.date1904 = book.properties.attribute("date1904") == .Some("1")
+                if c.pivots.data(part.data, globals.links, c.package, progress, mut book)? is .Some(number) {
+                    let key = pivot_key(name, pivot.name)
+                    is_added = book.add_pivot(mut sheet, number, pivot, part.look)
+                    if is_added { let _ = c.pivots.names.insert(key) }
+                }
+            }
+        }
+        if !is_added { plain += 1 }
+    }
+    book.note_plain_pivots(name, plain)
+}

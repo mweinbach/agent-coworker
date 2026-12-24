@@ -1,0 +1,52 @@
+/// Spreadsheets with a password. Python and OpenSSL locked them, as the formats and LibreOffice say.
+namespace sheet_ods
+
+const LOCKED_FILES: [str; 3] = ["blowfish", "aes", "argon2"]
+
+fn locked_ods(name: str) -> office_files.Package needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    office_files.Package.open(office_fixtures.bytes("interop/sheet_ods/locked_$name.ods")?, .Sheet)?
+}
+
+/// The first sheet, or the message.
+fn opened_with(move package: office_files.Package, password: str) -> str fails { office_files.Error } {
+    let made = convert_locked_ods_package(package, password, office_files.Progress.new()) catch { sheet_older.Error { message } => return message }
+    "${part_of(made, "xl/worksheets/sheet1.xml")?}${part_of(made, "docProps/core.xml")?}"
+}
+
+test "spreadsheets with a password open with it" {
+    provide { std.sys.Host } {
+        for name in LOCKED_FILES {
+            let sheet = opened_with(locked_ods(name)?, "Grüße 1")?
+            assert sheet.contains("<v>178.5</v>") && sheet.contains("Secret title")
+            assert opened_with(locked_ods(name)?, "Grüße 2")? == sheet_older.WRONG_PASSWORD
+            assert opened_with(locked_ods(name)?, "")? == sheet_older.WRONG_PASSWORD
+            assert file_outcome(office_fixtures.bytes("interop/sheet_ods/locked_$name.ods")?) == sheet_older.PASSWORD_PROTECTED
+        }
+    }
+}
+
+test "damaged locks of spreadsheets end with a message" {
+    provide { std.sys.Host } {
+        for own in [
+            ("aes", "aes256-cbc", "aes256-ecb"), ("aes", "iteration-count=\"20000\"", "iteration-count=\"4000000000\""),
+            ("argon2", "argon2-memory=\"1024\"", "argon2-memory=\"4000000000\""), ("argon2", "argon2id\"", "scrypt\""),
+            ("blowfish", "initialisation-vector=\"", "initialisation-vector=\"AAAA"), ("blowfish", "PBKDF2", "PBKDF9"),
+        ] {
+            let package = locked_ods(own.0)?
+            let text = package.text(MANIFEST)?
+            assert text.contains(own.1)
+            package.set(MANIFEST, std.bytes.of_str(text.replace(own.1, own.2)))
+            assert opened_with(package, "Grüße 1")? == sheet_older.UNKNOWN_LOCK
+        }
+        for name in LOCKED_FILES {
+            let package = locked_ods(name)?
+            let part = if name == "argon2" { WHOLE_PACKAGE } else { "content.xml" }
+            let whole = package.read(part)?
+            for len in [0u64, 1, 5, 12, 16, 100, whole.len() - 1] {
+                package.set(part, whole[..len])
+                let end = opened_with(package.clone(), "Grüße 1")?
+                assert end == sheet_older.WRONG_PASSWORD || end == "A part of the file is damaged and cannot be read."
+            }
+        }
+    }
+}

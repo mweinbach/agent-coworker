@@ -1,0 +1,500 @@
+/// XML Spreadsheet 2003: a workbook as one XML file. Many programs write it, and call it .xls so that Excel opens it.
+namespace sheet_older
+
+const MAX_TEXT_SHEETS: u64 = 5_000
+/// Cells under others in joined ones that get a look, so that lines around the whole are drawn.
+const MAX_COVERED: u64 = 50_000
+/// Formulas that are known to be fine, so that a million of the same are checked once.
+const MAX_CHECKED: u64 = 20_000
+const MAX_TEXT_NAMES: u64 = 60_000
+
+fn failed(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
+
+/// A style of the file, with its look once that is known.
+struct XmlStyle { id: office_files.NodeId, parent: Option<str>, name: Option<str>, look: Option<PlainLook> = .None, number: Option<u32> = .None, dated: Option<u32> = .None }
+
+/// What is known while the file is read.
+struct XmlBook {
+    book: Book
+    looks: PlainLooks
+    names: TextNames = TextNames {}
+    /// The part of the file with the styles, and their places in the list by their names.
+    source: Option<office_files.Xml> = .None
+    styles: Vec<XmlStyle> = []
+    known: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The new names of the sheets.
+    sheets: Vec<str> = []
+    is_1904: bool = false
+    active: u64 = 0
+    /// Cells that are left, and bytes that all sheets may still take.
+    left: u64 = MAX_CELLS
+    room: u64
+    /// Whether references count rows and columns, as in `R1C1`.
+    is_counted: bool = true
+    /// Whether formulas that are known are fine.
+    checked: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    is_cut: bool = false
+    view: Element
+    /// What the file says about itself.
+    about: Properties = Properties {}
+}
+
+/// Whether the text is a workbook in this format.
+fn is_xml_book(text: str) -> bool {
+    let start = text[..text.floor_char_boundary(std.num.min(text.len(), 4_000))].clone()
+    start.contains("urn:schemas-microsoft-com:office:spreadsheet") && !find_tags(start, "Workbook").is_empty()
+}
+
+/// Where the start tags with this name are, whatever prefix it has.
+fn find_tags(text: str, name: str) -> Vec<u64> {
+    let b: [u8] = text
+    let out: Vec<u64> = []
+    let at = std.bytes.find(b, 0, b.len, name)
+    while at < b.len {
+        let end = at + name.len()
+        let from = at
+        while from > 0 && at - from < 100 && (is_word_byte(b[from - 1]) || b[from - 1] == ':' || b[from - 1] == '-') { from -= 1 }
+        let is_whole = from == at || b[at - 1] == ':'
+        if is_whole && from > 0 && b[from - 1] == '<' && end < b.len && (b[end] == '>' || b[end] == '/' || b[end] == ' ' || (b[end] >= 9 && b[end] <= 13)) {
+            out.push(from - 1)
+        }
+        at = std.bytes.find(b, end, b.len, name)
+    }
+    out
+}
+
+/// An attribute of the tag that the reader is at, by its name after any prefix.
+fn tag_text(r: office_files.XmlReader, name: str) -> Option<str> { if r.rel_id(name) is .Some(own) { .Some(own) } else { r.attr(name) } }
+
+fn tag_count(r: office_files.XmlReader, name: str) -> Option<u64> { sheet_model.parse_count(tag_text(r, name)?) }
+
+/// Converts the text of such a file.
+fn convert_xml_book(text: str, progress: office_files.Progress) -> Converted fails { Error } {
+    let own = read_xml_book(text, progress) catch { office_files.Error { message } => fail error(message) }
+    own.finish()?
+}
+
+fn read_xml_book(text: str, progress: office_files.Progress) -> Book fails { office_files.Error } {
+    progress.expect(text.len())
+    let book = Book.new()
+    let looks = PlainLooks {}
+    let r = XmlBook { book, looks, room: office_files.Family.Workbook.max_total(), view: Element.new("workbookView") }
+    r.read_names(text)?
+    let x = office_files.XmlReader.new(text)
+    let count: u64 = 0
+    loop {
+        let event = x.next()?
+        if event == .Done { break }
+        let is_part = (event == .Start && x.depth() >= 2) || (event == .Empty && x.depth() >= 1)
+        if !is_part { continue }
+        match x.local().to_owned() {
+            "Styles" => r.read_styles(whole_part(mut x)?)
+            "DocumentProperties" => r.read_properties(whole_part(mut x)?)
+            "CustomDocumentProperties" => r.read_own_properties(whole_part(mut x)?)
+            "ExcelWorkbook" => {
+                let own = whole_part(mut x)?
+                r.read_settings(own, own.root())
+            }
+            "Names" => {
+                r.get_ready()
+                r.add_names(whole_part(mut x)?, .None)
+            }
+            "Worksheet" => {
+                r.get_ready()
+                if count < r.sheets.len() { r.read_sheet(mut x, event == .Start, count, progress)? } else { x.skip()? }
+                count += 1
+            }
+            _ => x.skip()?
+        }
+    }
+    r.finish(count)
+    let about = std.mem.replace(mut r.about, Properties {})
+    r.book.add_properties(about)
+    r.book
+}
+
+/// The element that the reader is at, up to its end.
+fn whole_part(mut x: office_files.XmlReader) -> office_files.Xml fails { office_files.Error } {
+    let from = x.from
+    x.skip()?
+    office_files.Xml.parse(x.slice(from, x.to).to_owned(), .Sheet)?
+}
+
+/// The names of Excel itself, which have a sign before them in newer files.
+fn built_in_name(name: str) -> Option<str> {
+    match name {
+        "Print_Area" | "Print_Titles" => .Some("_xlnm.$name")
+        _ => .None
+    }
+}
+
+fn is_left_out_name(name: str) -> bool { name.is_empty() || name.starts_with("_FilterDatabase") || name.starts_with("_xl") }
+
+/// Finds the names of sheets and of what formulas can use, as formulas can come before them.
+fn XmlBook.read_names(mut r: XmlBook, text: str) fails { office_files.Error } {
+    let old: Vec<str> = []
+    for at in find_tags(text, "Worksheet") {
+        let tag = office_files.XmlReader.from_place(text, at)
+        let _ = tag.next() catch { office_files.Error { .. } => continue }
+        old.push(tag_text(tag, "Name") ?? "Sheet${old.len() + 1}")
+        if old.len() > MAX_TEXT_SHEETS { fail failed("The workbook has more than $MAX_TEXT_SHEETS sheets.") }
+    }
+    r.sheets = r.book.fit_names(old)
+    for i in 0..old.len() {
+        let key = std.text.lower(old[i])
+        if old[i] != r.sheets[i] && !r.names.sheets.contains(key) { r.names.sheets.insert(key, r.sheets[i].clone()) }
+    }
+    let names: Vec<str> = []
+    for at in find_tags(text, "NamedRange") {
+        if names.len() >= MAX_TEXT_NAMES { break }
+        let tag = office_files.XmlReader.from_place(text, at)
+        let _ = tag.next() catch { office_files.Error { .. } => continue }
+        if tag_text(tag, "Name") is .Some(name) && built_in_name(name).is_none() && !is_left_out_name(name) { names.push(name) }
+    }
+    r.names.names = moved_names(names, mut r.book)
+}
+
+fn XmlBook.read_properties(mut r: XmlBook, x: office_files.Xml) {
+    let root = x.root()
+    r.about.title = child_text(x, root, "Title") ?? ""
+    r.about.subject = child_text(x, root, "Subject") ?? ""
+    r.about.author = child_text(x, root, "Author") ?? ""
+    r.about.keywords = child_text(x, root, "Keywords") ?? ""
+    r.about.description = child_text(x, root, "Description") ?? ""
+    r.about.last_author = child_text(x, root, "LastAuthor") ?? ""
+    r.about.category = child_text(x, root, "Category") ?? ""
+    r.about.manager = child_text(x, root, "Manager") ?? ""
+    r.about.company = child_text(x, root, "Company") ?? ""
+    r.about.created = child_text(x, root, "Created") ?? ""
+    r.about.changed = child_text(x, root, "LastSaved") ?? ""
+}
+
+/// Properties that somebody added. Their names are those of elements, with signs such as `_x0020_` for a space.
+fn XmlBook.read_own_properties(mut r: XmlBook, x: office_files.Xml) {
+    let next = x.first_element(x.root())
+    while next is .Some(own) && r.about.own.len() < MAX_OWN_PROPERTIES {
+        next = x.next_element(own)
+        let text = x.all_text(own)
+        let kind = x.attr(own, "dt:dt") ?? "string"
+        let value = PropertyValue.Text(text.clone())
+        if kind == "float" || kind.starts_with("i") || kind.starts_with("r") {
+            if sheet_model.parse_float(text) is .Some(number) { value = .Number(number) }
+        } else if kind == "boolean" { value = .Flag(text == "1" || text == "true") } else if kind.starts_with("dateTime") && moment_text(text) is .Some(moment) { value = .Moment(moment) }
+        r.about.own.push((sheet_parts.unescape_text(x.local(own)), value))
+    }
+}
+
+fn XmlBook.read_settings(mut r: XmlBook, x: office_files.Xml, root: office_files.NodeId) {
+    if child_flag(x, root, "Date1904") {
+        r.is_1904 = true
+        r.book.properties.set("date1904", "1")
+    }
+    r.active = child_count(x, root, "ActiveSheet") ?? 0
+    if child_count(x, root, "FirstVisibleSheet") is .Some(first) && first > 0 && first < r.sheets.len() { r.view.set("firstSheet", "$first") }
+    if child_flag(x, root, "HideHorizontalScrollBar") { r.view.set("showHorizontalScroll", "0") }
+    if child_flag(x, root, "HideVerticalScrollBar") { r.view.set("showVerticalScroll", "0") }
+    if child_flag(x, root, "HideWorkbookTabs") { r.view.set("showSheetTabs", "0") }
+    let protection = Element.new("workbookProtection")
+    if child_flag(x, root, "ProtectStructure") { protection.set("lockStructure", "1") }
+    if child_flag(x, root, "ProtectWindows") { protection.set("lockWindows", "1") }
+    if !protection.attributes.is_empty() { r.book.settings.push(protection) }
+    let calculation = Element.new("calcPr")
+    match child_text(x, root, "Calculation") ?? "" {
+        "ManualCalculation" => calculation.set("calcMode", "manual")
+        "SemiAutomaticCalculation" => calculation.set("calcMode", "autoNoTable")
+        _ => {}
+    }
+    if child_flag(x, root, "RefModeR1C1") { calculation.set("refMode", "R1C1") }
+    if child_flag(x, root, "Iteration") { calculation.set("iterate", "1") }
+    if child_count(x, root, "MaxIterations") is .Some(count) && count > 0 { calculation.set("iterateCount", "${std.num.min(count, 32_767)}") }
+    if sheet_model.parse_float(child_text(x, root, "MaxChange") ?? "") is .Some(step) && step >= 0.0 { calculation.set("iterateDelta", decimal(step)) }
+    if child_flag(x, root, "PrecisionAsDisplayed") { r.book.precision = .Some("0") }
+    r.book.calculation = .Some(calculation)
+}
+
+fn XmlBook.read_styles(mut r: XmlBook, move x: office_files.Xml) {
+    if r.source.is_some() { return }
+    for id in x.elements(x.root()) {
+        let .Some(name) = named_attr(x, id, "ID") else { continue }
+        if x.local(id) != "Style" || r.styles.len() >= MAX_FORMATS || r.known.contains(name) { continue }
+        r.known.insert(name, r.styles.len())
+        r.styles.push(XmlStyle { id, parent: named_attr(x, id, "Parent"), name: named_attr(x, id, "Name") })
+    }
+    r.source = .Some(x)
+}
+
+/// Adds the cell styles that people see, before anything uses them.
+fn XmlBook.get_ready(mut r: XmlBook) {
+    if !r.looks.bases.is_empty() { return }
+    let usual = if r.known.get_cloned("Default") is .Some(at) { r.look_of(at, 0) } else { PlainLook.new() }
+    r.looks = PlainLooks.new(usual, mut r.book)
+    for i in 0..r.styles.len() {
+        let .Some(name) = r.styles[i].name.clone() else { continue }
+        let look = r.look_of(i, 0)
+        r.looks.add_style(name, look, mut r.book)
+    }
+}
+
+/// The look of a style on top of the one that it builds on.
+fn XmlBook.look_of(mut r: XmlBook, at: u64, depth: u64) -> PlainLook {
+    if r.styles[at].look is .Some(known) { return known.clone() }
+    let look = PlainLook.new()
+    let parent = r.known.get_cloned(r.styles[at].parent ?? "Default") ?? at
+    // A style that builds on itself ends somewhere.
+    if parent != at && depth < 32 { look = r.look_of(parent, depth + 1) }
+    if r.source is .Some(x) { look.read_xml(x, r.styles[at].id) }
+    r.styles[at].look = .Some(look.clone())
+    look
+}
+
+fn is_one(text: Option<str>) -> bool { text is .Some(own) && (own == "1" || std.text.eq_ignore_ascii_case(own, "true")) }
+
+fn xml_color(text: Option<str>) -> Option<Color> {
+    let rgb = css_color(text?)?
+    .Some(Color.new(.Rgb(rgb?)))
+}
+
+const XML_PATTERNS: [str; 19] = [
+    "None", "Solid", "Gray50", "Gray75", "Gray25", "HorzStripe", "VertStripe", "ReverseDiagStripe", "DiagStripe", "DiagCross",
+    "ThickDiagCross", "ThinHorzStripe", "ThinVertStripe", "ThinReverseDiagStripe", "ThinDiagStripe", "ThinHorzCross", "ThinDiagCross",
+    "Gray125", "Gray0625",
+]
+
+fn PlainLook.read_xml(mut look: PlainLook, x: office_files.Xml, id: office_files.NodeId) {
+    for own in x.elements(id) {
+        match x.local(own) {
+            "Font" => look.font.read_xml(x, own)
+            "Alignment" => look.align.read_xml(x, own)
+            "NumberFormat" => { look.code = format_code(named_attr(x, own, "Format") ?? "") }
+            "Protection" => {
+                look.is_locked = !(named_attr(x, own, "Protected") == .Some("0"))
+                look.is_hidden = is_one(named_attr(x, own, "HideFormula"))
+            }
+            "Interior" => {
+                let back = xml_color(named_attr(x, own, "Color"))
+                let name = named_attr(x, own, "Pattern") ?? (if back.is_some() { "Solid" } else { "None" })
+                let pattern: u32 = 0
+                for i in 0..XML_PATTERNS.len() { if XML_PATTERNS[i] == name { pattern = i.to_u32() } }
+                look.fill = Fill { pattern: .Some(pattern) }
+                if pattern == 1 { look.fill.front = back } else if pattern > 1 {
+                    look.fill.front = xml_color(named_attr(x, own, "PatternColor"))
+                    look.fill.back = back
+                }
+            }
+            "Borders" => {
+                look.border = Border {}
+                for line in x.elements(own) { look.border.read_xml(x, line) }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Font.read_xml(mut font: Font, x: office_files.Xml, id: office_files.NodeId) {
+    if named_attr(x, id, "FontName") is .Some(name) && !name.is_empty() { font.name = name }
+    if sheet_model.parse_float(named_attr(x, id, "Size") ?? "") is .Some(size) { font.size = size }
+    font.bold = is_one(named_attr(x, id, "Bold"))
+    font.italic = is_one(named_attr(x, id, "Italic"))
+    font.strike = is_one(named_attr(x, id, "StrikeThrough"))
+    font.outline = is_one(named_attr(x, id, "Outline"))
+    font.shadow = is_one(named_attr(x, id, "Shadow"))
+    font.color = xml_color(named_attr(x, id, "Color"))
+    font.underline = match named_attr(x, id, "Underline") ?? "" {
+        "Single" => 1
+        "Double" => 2
+        "SingleAccounting" => 0x21
+        "DoubleAccounting" => 0x22
+        _ => 0
+    }
+    font.script = match named_attr(x, id, "VerticalAlign") ?? "" {
+        "Superscript" => 1
+        "Subscript" => 2
+        _ => 0
+    }
+    font.charset = std.num.min(sheet_model.parse_count(named_attr(x, id, "CharSet") ?? "") ?? 0, 255).to_u8()
+    font.family = match named_attr(x, id, "Family") ?? "" {
+        "Roman" => 1
+        "Swiss" => 2
+        "Modern" => 3
+        "Script" => 4
+        "Decorative" => 5
+        _ => 0
+    }
+}
+
+fn Align.read_xml(mut align: Align, x: office_files.Xml, id: office_files.NodeId) {
+    align = Align {}
+    align.horizontal = match named_attr(x, id, "Horizontal") ?? "" {
+        "Left" => .Some(1)
+        "Center" => .Some(2)
+        "Right" => .Some(3)
+        "Fill" => .Some(4)
+        "Justify" => .Some(5)
+        "CenterAcrossSelection" => .Some(6)
+        "Distributed" | "JustifyDistributed" => .Some(7)
+        _ => .None
+    }
+    align.vertical = match named_attr(x, id, "Vertical") ?? "" {
+        "Top" => .Some(0)
+        "Center" => .Some(1)
+        "Justify" => .Some(3)
+        "Distributed" | "JustifyDistributed" => .Some(4)
+        _ => .None
+    }
+    if named_attr(x, id, "Horizontal") == .Some("JustifyDistributed") { align.justifies_last = .Some(true) }
+    if is_one(named_attr(x, id, "WrapText")) { align.is_wrapped = .Some(true) }
+    if is_one(named_attr(x, id, "ShrinkToFit")) { align.shrinks = .Some(true) }
+    if sheet_model.parse_count(named_attr(x, id, "Indent") ?? "") is .Some(indent) { align.indent = .Some(std.num.min(indent, 250).to_u16()) }
+    if sheet_model.parse_float(named_attr(x, id, "Rotate") ?? "") is .Some(turn) { align.rotation = .Some(turned(turn)) }
+    if is_one(named_attr(x, id, "VerticalText")) { align.rotation = .Some(255) }
+    align.reading_order = match named_attr(x, id, "ReadingOrder") ?? "" {
+        "LeftToRight" => .Some(1)
+        "RightToLeft" => .Some(2)
+        _ => .None
+    }
+}
+
+fn Border.read_xml(mut border: Border, x: office_files.Xml, id: office_files.NodeId) {
+    let weight = std.num.min(sheet_model.parse_count(named_attr(x, id, "Weight") ?? "") ?? 0, 3)
+    let is_wide = weight >= 2
+    let line: u32 = match named_attr(x, id, "LineStyle") ?? "" {
+        "Continuous" => [7u32, 1, 2, 5][weight]
+        "Dash" => if is_wide { 8 } else { 3 }
+        "Dot" => 4
+        "DashDot" => if is_wide { 10 } else { 9 }
+        "DashDotDot" => if is_wide { 12 } else { 11 }
+        "SlantDashDot" => 13
+        "Double" => 6
+        _ => return
+    }
+    let edge: Option<Edge> = .Some(Edge { line, color: xml_color(named_attr(x, id, "Color")) })
+    match named_attr(x, id, "Position") ?? "" {
+        "Left" => { border.left = edge }
+        "Right" => { border.right = edge }
+        "Top" => { border.top = edge }
+        "Bottom" => { border.bottom = edge }
+        // From the upper left corner, and from the upper right one.
+        "DiagonalLeft" => {
+            border.diagonal = edge
+            border.is_down = true
+        }
+        "DiagonalRight" => {
+            border.diagonal = edge
+            border.is_up = true
+        }
+        _ => {}
+    }
+}
+
+/// The number of the look for a style. Dates in cells that say nothing about how numbers look are shown as dates.
+fn XmlBook.look_number(mut r: XmlBook, style: str, is_date: bool) -> u32 {
+    let .Some(at) = r.known.get_cloned(if style.is_empty() { "Default" } else { style }) else {
+        if !is_date { return 0 }
+        let look = PlainLook.new()
+        look.code = "m/d/yyyy"
+        return r.looks.add(look, 0, mut r.book)
+    }
+    if is_date { if r.styles[at].dated is .Some(number) { return number } } else if r.styles[at].number is .Some(number) { return number }
+    let look = r.look_of(at, 0)
+    if is_date && look.code.is_empty() { look.code = "m/d/yyyy" }
+    let named = at
+    for _ in 0u64..32 {
+        if r.styles[named].name.is_some() { break }
+        let .Some(parent) = r.known.get_cloned(r.styles[named].parent ?? "Default") else { break }
+        named = parent
+    }
+    let base = r.looks.names.get_cloned(std.text.lower(r.styles[named].name ?? "")) ?? 0
+    let number = r.looks.add(look, base, mut r.book)
+    if is_date { r.styles[at].dated = .Some(number) } else { r.styles[at].number = .Some(number) }
+    number
+}
+
+fn is_readable(formula: str) -> bool {
+    sheet_formulas.check(sheet_formulas.from_file(formula)) catch { sheet_formulas.Error { .. } => return false }
+    true
+}
+
+/// The areas of a list that a rule is for.
+fn XmlBook.areas(r: XmlBook, text: str) -> Vec<sheet_model.Area> {
+    if r.is_counted { return counted_areas(text, CellAt {}) }
+    let out: Vec<sheet_model.Area> = []
+    for piece in text.replace(" ", ",").split(",") {
+        if out.len() >= MAX_LISTED_AREAS { break }
+        if area_of(piece) is .Some(area) { out.push(area) }
+    }
+    out
+}
+
+/// The cells of a reference such as `='Sheet 1'!$A$1:$C$3`.
+fn area_of(text: str) -> Option<sheet_model.Area> {
+    let mark = text.rfind("!") catch { NotFound { .. } => return sheet_model.Area.parse(if text.starts_with("=") { text[1..] } else { text }) }
+    sheet_model.Area.parse(text[mark + 1..])
+}
+
+/// The formula as files have it, without its equals sign. None when it can't be read.
+fn XmlBook.formula(mut r: XmlBook, text: str, cell: CellAt) -> Option<str> {
+    let own = sheet_model.trim(text).to_owned()
+    if own.starts_with("=") { own = own[1..].clone() }
+    if own.is_empty() || own.len() > 32_000 { return .None }
+    let new = r.names.formula(own, cell, r.is_counted)
+    // Cells with the same formula differ only in where they are.
+    let is_known = r.checked.get_cloned(own)
+    let is_fine = is_known ?? is_readable(new)
+    if is_known.is_none() && r.checked.len() < MAX_CHECKED { r.checked.insert(own, is_fine) }
+    if !is_fine { return .None }
+    .Some(sheet_formulas.to_file(sheet_formulas.from_file(new), .None))
+}
+
+/// Adds the names of the workbook, or those of one sheet.
+fn XmlBook.add_names(mut r: XmlBook, x: office_files.Xml, sheet: Option<u64>) {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in x.elements(x.root()) {
+        let .Some(name) = named_attr(x, id, "Name") else { continue }
+        if x.local(id) != "NamedRange" { continue }
+        r.add_name(name, named_attr(x, id, "RefersTo") ?? "", sheet, is_one(named_attr(x, id, "Hidden")), mut taken)
+    }
+}
+
+/// Adds a name of the workbook, or one of a sheet, unless `taken` has it.
+fn XmlBook.add_name(mut r: XmlBook, move name: str, refers: str, sheet: Option<u64>, is_hidden: bool, mut taken: std.BTreeSet<str>) {
+    if is_left_out_name(name) || r.book.names.len() >= MAX_TEXT_NAMES { return }
+    if built_in_name(name) is .Some(own) {
+        if sheet.is_none() { return }
+        name = own
+    } else {
+        name = r.names.names.get_cloned(std.text.lower(name)) ?? name
+        if !is_name(name) {
+            r.book.note("The name \"$name\" is left out, because Excel does not allow it.")
+            return
+        }
+    }
+    if !taken.insert(std.text.lower(name)) { return }
+    let .Some(formula) = r.formula(refers, CellAt {}) else {
+        r.book.note("The name \"$name\" is left out, because what it stands for could not be read.")
+        return
+    }
+    let e = Element.new("definedName").with("name", name)
+    if sheet is .Some(own) { e.set("localSheetId", "$own") }
+    if is_hidden { e.set("hidden", "1") }
+    r.book.names.push(e.with_text(formula))
+}
+
+fn XmlBook.finish(mut r: XmlBook, count: u64) {
+    if count > 0 {
+        if r.active > 0 && r.active < count { r.view.set("activeTab", "${r.active}") }
+        r.book.settings.push(Element.new("bookViews").with_child(r.view.clone()))
+    }
+    for book in std.mem.take(mut r.names.books) {
+        let links = Connections.new()
+        let link = Outside.Book(OutsideBook { address: outside_address(book), sheets: [] }).element(mut links)
+        r.book.add_outside(link, links)
+    }
+    if r.looks.is_cut { r.book.note("The workbook has more looks of cells than Excel can hold, so some cells look plain now.") }
+    if r.is_cut { r.book.note("Some cells are past the last row or column of a sheet, or have too much text, and are cut.") }
+}
+
+/// The address of another workbook, which formulas have as a path.
+fn outside_address(path: str) -> str {
+    let own = path.replace(" ", "%20")
+    if own.starts_with("\\\\") || (own.len() > 1 && own.byte(1) == ':') { "file:///$own" } else { own.replace("\\", "/") }
+}

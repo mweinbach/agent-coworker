@@ -1015,6 +1015,46 @@ fn calculated(mut book: Workbook) -> Json {
 }
 
 /// Everything about one file: what is read, its text, its values after they were calculated.
+/// Whether a note is about something that Blood keeps in files of older formats, so that only one
+/// side has it. The packages that read these formats compare all of them.
+fn is_own_note(note: &str) -> bool {
+    [
+        "ivot table",
+        "before Excel 97",
+        "Pictures behind the cells",
+        "Pictures in headers and footers",
+        "scenarios of sheets",
+        "left out because they cannot be read",
+        "as a cell or a value.",
+        "as cells or values.",
+    ]
+    .iter()
+    .any(|own| note.contains(own))
+}
+
+/// The lines without those about pivot tables, and without what a file says about itself.
+fn common_lines(book: &Workbook) -> String {
+    let mut all = book_lines(book);
+    all.retain(|l| {
+        let own = l.strip_prefix("note ").is_some_and(is_own_note);
+        !own && !["pivot ", "texts ", "property "]
+            .iter()
+            .any(|start| l.starts_with(start))
+    });
+    all.join("\n")
+}
+
+fn common_text(text: &str) -> String {
+    let own = |l: &&str| !l.strip_prefix("Note: ").is_some_and(is_own_note);
+    text.split('\n').filter(own).collect::<Vec<_>>().join("\n")
+}
+
+fn common_notes(notes: &[String]) -> String {
+    let all: Vec<&str> = notes.iter().map(String::as_str).collect();
+    let all: Vec<&str> = all.into_iter().filter(|n| !is_own_note(n)).collect();
+    all.join("\n")
+}
+
 fn facts(bytes: &[u8], name: &str) -> Result<Vec<Json>, String> {
     let book = crate::sheets::read(bytes, name)?;
     let rows = book.sheets.iter().flat_map(|s| s.rows.iter());
@@ -1023,8 +1063,8 @@ fn facts(bytes: &[u8], name: &str) -> Result<Vec<Json>, String> {
     if cells > MAX_CELLS {
         return Ok(vec![json!(cells)]);
     }
-    let read = hash(&book_lines(&book).join("\n"));
-    let text = hash(&crate::sheets::to_text(bytes, name)?);
+    let read = hash(&common_lines(&book));
+    let text = hash(&common_text(&crate::sheets::to_text(bytes, name)?));
     Ok(vec![json!(read), json!(text), calculated(book)])
 }
 
@@ -1053,7 +1093,7 @@ fn old_workbooks_are_read() {
         }
         if let Ok(saved) = edit_file(&old.bytes, &old.name, "out.csv", &[], None) {
             out.push(json!(hash(&String::from_utf8(saved.bytes).unwrap())));
-            out.push(json!(hash(&saved.notes.join("\n"))));
+            out.push(json!(hash(&common_notes(&saved.notes))));
         }
         Json::Array(out)
     });

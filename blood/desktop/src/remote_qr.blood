@@ -1,0 +1,153 @@
+namespace desktop
+
+/// The server's single-host v1 invitation is about 660 ASCII bytes. A fixed QR
+/// Model 2 version 18-L in byte mode fits 718 bytes. Encoding and rasterization
+/// happen entirely in memory, without a URL service, helper process or clipboard.
+const QR_SIZE: u64 = 291
+priv const QR_WIDTH: u64 = 89
+priv const QR_DATA: u64 = 721
+priv const QR_UNSET: u8 = 2
+
+fn pairing_pixels(code: str) -> Option<Vec<u8>> {
+    if !code.starts_with("cowork-pair://") || code.len() <= 14 || code.len() > QR_DATA - 3 { return .None }
+    let modules = qr_matrix(code)
+    let rgba = Vec.filled(QR_SIZE * QR_SIZE * 4,255u8)
+    // A four-module white border and three physical pixels per module.
+    for y in 0..QR_WIDTH {
+        for x in 0..QR_WIDTH {
+            if modules[y*QR_WIDTH+x] == 0 { continue }
+            for dy in 0..3u64 {
+                let i = (((y+4)*3+dy)*QR_SIZE + (x+4)*3)*4
+                for dx in 0..3u64 {
+                    let at = i + dx * 4
+                    rgba[at] = 0
+                    rgba[at+1] = 0
+                    rgba[at+2] = 0
+                }
+            }
+        }
+    }
+    .Some(move rgba)
+}
+
+/// Reed–Solomon over GF(256), with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1.
+priv fn qr_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u16()
+    let result: u16 = 0
+    for i in 0..8u64 {
+        if (b >> i.to_u8()) & 1 != 0 { result ^= x }
+        x <<= 1
+        if x & 256 != 0 { x ^= 0x11d }
+    }
+    result.to_u8()
+}
+
+priv fn qr_words(input: str) -> Vec<u8> {
+    // Byte mode (0100), sixteen-bit length, payload and four zero terminator bits.
+    let data: Vec<u8> = [0x40,(input.len() >> 4).to_u8()]
+    let high = ((input.len() & 15) << 4).to_u8()
+    for b in std.bytes.of_str(input) {
+        data.push(high | (b >> 4))
+        high = (b & 15) << 4
+    }
+    data.push(high)
+    for i in 0..QR_DATA-data.len() { data.push(if i % 2 == 0 { 0xec } else { 0x11 }) }
+
+    // Six data blocks, five of length 120 and one of length 121, with 30
+    // error-correction symbols each. Interleave data, then the remainders.
+    let generator: Vec<u8> = [1]
+    let root: u8 = 1
+    for degree in 1..=30u64 {
+        generator.push(0)
+        for k in 0..degree {
+            let j = degree - k
+            generator[j] ^= qr_mul(generator[j-1],root)
+        }
+        root = qr_mul(root,2)
+    }
+    let ecc = Vec.filled(180,0u8)
+    for block in 0..6u64 {
+        let at = block * 30
+        let end = if block == 5 { QR_DATA } else { (block + 1)*120 }
+        for i in block*120..end {
+            let lead = data[i] ^ ecc[at]
+            for j in 0..29u64 { ecc[at+j] = ecc[at+j+1] ^ qr_mul(lead,generator[j+1]) }
+            ecc[at+29] = qr_mul(lead,generator[30])
+        }
+    }
+    let out: Vec<u8> = []
+    for column in 0..120u64 { for b in 0..6u64 { out.push(data[b*120+column]) } }
+    out.push(data[720])
+    for column in 0..30u64 { for b in 0..6u64 { out.push(ecc[b*30+column]) } }
+    out
+}
+
+priv fn qr_patterns(mut cells: Vec<u8>) {
+    let n = QR_WIDTH
+    for i in 0..n {
+        let timing: u8 = if i%2 == 0 { 1 } else { 0 }
+        cells[6*n+i] = timing
+        cells[i*n+6] = timing
+    }
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let center = x >= 2 && x <= 4 && y >= 2 && y <= 4
+            let on = x < 7 && y < 7 && (x == 0 || x == 6 || y == 0 || y == 6 || center)
+            let bit: u8 = if on { 1 } else { 0 }
+            cells[y*n+x] = bit
+            cells[(n-1-y)*n+x] = bit
+            cells[y*n+n-1-x] = bit
+        }
+    }
+    for cy in [6u64,30,56,82] {
+        for cx in [6u64,30,56,82] {
+            if (cy == 6 && (cx == 6 || cx == 82)) || (cy == 82 && cx == 6) { continue }
+            for dy in 0..5u64 {
+                for dx in 0..5u64 {
+                    let dark = dy == 0 || dy == 4 || dx == 0 || dx == 4 || (dy == 2 && dx == 2)
+                    cells[(cy+dy-2)*n+cx+dx-2] = if dark { 1 } else { 0 }
+                }
+            }
+        }
+    }
+    // Version 18 BCH word, followed by the two copies of format L, mask 0.
+    for i in 0..18u64 {
+        let x = n-11+i%3
+        let y = i/3
+        let bit = ((0x12a17u32 >> i.to_u8()) & 1).to_u8()
+        cells[y*n+x] = bit
+        cells[x*n+y] = bit
+    }
+    for i in 0..15u64 {
+        let bit = ((0x77c4u16 >> i.to_u8()) & 1).to_u8()
+        if i < 8 { cells[(if i < 6 { i } else { i+1 })*n+8] = bit }
+        else { cells[8*n+(if i == 8 { 7 } else { 14-i })] = bit }
+        if i < 8 { cells[8*n+n-1-i] = bit }
+        else { cells[(n-15+i)*n+8] = bit }
+    }
+    cells[(n-8)*n+8] = 1
+}
+
+priv fn qr_matrix(input: str) -> Vec<u8> {
+    let words = qr_words(input)
+    let n = QR_WIDTH
+    let cells = Vec.filled(n*n,QR_UNSET)
+    qr_patterns(mut cells)
+    let bit: u64 = 0
+    for stripe in 0..n/2 {
+        let right = n-1-2*stripe
+        if right <= 6 { right -= 1 }
+        for row in 0..n {
+            let y = if stripe % 2 == 0 { n-1-row } else { row }
+            for side in 0..2u64 {
+                let x = right-side
+                let index = y*n+x
+                if cells[index] != QR_UNSET { continue }
+                let value = if bit < words.len()*8 { (words[bit/8] >> (7-bit%8).to_u8()) & 1 } else { 0 }
+                cells[index] = if (x+y)%2 == 0 { value ^ 1 } else { value }
+                bit += 1
+            }
+        }
+    }
+    cells
+}

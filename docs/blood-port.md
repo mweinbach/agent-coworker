@@ -35,8 +35,8 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
 | 8 | `cowork-harness`, `cowork-server`. 8e adds pairing, device grants and the mobile transport | 183,400 |
-| 9 | `cowork-cli`, `cowork-release`. Standalone binaries and offline update reader | 7,500 |
-| 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
+| 9 | `cowork-cli`, `cowork-release`. CLI, release tools and [offline delivery rehearsal](../blood/delivery/README.md) | 7,500 |
+| 10 | `cowork-desktop`. [Native preview](../blood/desktop/README.md) runs as a separate app | 257,100 |
 
 ### 1. Set up CI
 
@@ -393,13 +393,19 @@ Build [the terminal and release commands](../blood/README.md#try-the-blood-cli).
 - `client` launches a sibling server or attaches to an explicit loopback address. It owns the handshake, messages, local HTTP access and shutdown. A project cannot pick a program by putting one on the working path. Queues are bounded by count and total bytes.
 - `cli` maintains the current chat and editable terminal input, prints streaming output and replies to questions and decisions. It escapes model output and keeps secret replies out of command history. The CLI uses the WebSocket protocol even when it starts the server.
 - `release` assembles archives, platform fragments and signed update metadata. `updater` verifies that metadata and the selected target before processing an update. Verification uses a caller-supplied public key. The development build has no signing material. Test fixtures used disposable keys and Rust and Blood checked each other's files. No builds were uploaded or published.
-- These executables run alongside the shipping distribution. A delivery test still has to cover packaging, rollback and distribution on the target operating system before cutover.
+- `delivery` builds a new local app directory and tests installation and rollback against a temporary development feed. On macOS, the GUI and server share `Contents/MacOS`. The CLI lives in `Contents/Helpers` to keep its name distinct on a case-insensitive volume. This has run on Apple silicon. Linux and Windows still need real builds and installs. This flow never replaces a shipping program.
 
 ### 10. Desktop
 
 This is as big as `cowork-office`, and each is more than a quarter of the codebase. It only talks to the server through the protocol, so it doesn't have to wait for the server. Start it once step 2 gives us the protocol types, and run it against the Rust server until step 8.
 
-Build it in this order:
+**10a. Native development preview.** Launch the Blood desktop from the [build instructions](../blood/desktop/README.md#build-and-launch). It uses `client` to start a private workspace server. Desktop and terminal grants come from launch arguments. The desktop can request mobile access for one connection. It drops the invitation on disconnect, timeout or navigation.
+
+- The offscreen runner shares the active event handlers and views. Run its window check, scene suite and performance cases inside an empty home. [Run the desktop check](../blood/interop/clients/README.md) against each sidecar. The reverse test links the Rust desktop client and loads the phone app's stores against the Blood binary.
+- Headless runs check layout and renderer budgets. Direct comparison with Rune also needs the same history, text and timing boundaries. The Rust `streaming_ui` reference stopped in its visualization assertion on this Mac. Blood keeps completed report sections and a labeled chart on screen as the same response streams. The Rust benchmark is unchanged.
+- A shipping test still has to cover window management, accessible input, actual provider sessions, a signed update and rollback, and a release with the preview available to users. Continue shipping Rust during that trial.
+
+The desktop work is organized in this order:
 
 1. A window, the protocol client and starting the server.
 2. The sidebar and a chat you can read, with streaming Markdown in a virtual list.

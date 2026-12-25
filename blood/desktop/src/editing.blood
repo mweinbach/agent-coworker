@@ -1,0 +1,416 @@
+/// Inspector and editors. Changing rows doesn't touch the archive, and changing
+/// a file on the server never overwrites a dirty local session.
+namespace desktop
+
+fn State.next_page(mut s: State, delta: i32) {
+    if s.preview.pages == 0 { return }
+    let next = s.preview.page.to_i64() + delta.to_i64()
+    s.show_sheet(std.num.clamp(next,0,s.preview.pages.to_i64()-1).to_u64())
+}
+
+fn State.show_sheet(mut s: State, i: u64) {
+    if i >= s.preview.pages || !s.flush_editor() { return }
+    s.preview.page = i
+    s.preview.top_row = 0
+    s.preview.left_column = 0
+    s.preview.picked = .None
+    s.edit.set("")
+}
+
+fn State.begin_edit(mut s: State, i: u64) {
+    if i >= s.preview.fields.len() || !s.flush_editor() { return }
+    let cell = s.preview.fields[i]
+    let raw = s.preview.edit_text(i)
+    if !cell.input_complete || raw.len() > 4096 || ui.field_single_line(raw) != raw {
+        s.error = "Choose a single paragraph or cell under 4 KiB."
+        return
+    }
+    s.preview.picked = .Some(i)
+    s.edit.set(raw)
+}
+
+fn State.flush_editor(mut s: State) -> bool {
+    let .Some(i) = s.preview.picked else { return true }
+    if i >= s.preview.fields.len() { return false }
+    let current = s.preview.edit_text(i)
+    if s.edit.value == current { return true }
+    if s.edit.value.len() > 4096 { s.error = "This edit exceeds 4 KiB."; return false }
+    if !s.preview.replace_cell(i,s.edit.value) { s.error = "Save these 256 changes before editing another block."; return false }
+    if s.preview.undo.len() == 100 { let _old = s.preview.undo.remove(0) ?? return false }
+    s.preview.undo.push(Revision { at: i, before: current, after: s.edit.value.clone() })
+    s.preview.redo.clear()
+    true
+}
+
+fn Document.replace_cell(mut d: Document, i: u64, value: str) -> bool {
+    let .Some(field) = d.fields.get_view(i) else { return false }
+    if !field.input_complete || value.len() > 4096 { return false }
+    if value == field.input() { let _ = d.edits.remove(i) }
+    else {
+        if d.edits.len() >= 256 && !d.edits.contains(i) { return false }
+        d.edits.insert(i,value.clone())
+    }
+    d.dirty = !d.edits.is_empty()
+    d.revision += 1
+    true
+}
+
+fn State.undo_edit(mut s: State, forward: bool) {
+    if !s.flush_editor() { return }
+    let item = if forward { s.preview.redo.pop() ?? return } else { s.preview.undo.pop() ?? return }
+    let at = item.at
+    if at >= s.preview.fields.len() { return }
+    let value = if forward { item.after.clone() } else { item.before.clone() }
+    if !s.preview.replace_cell(at,value) { return }
+    s.preview.picked = .Some(at)
+    s.preview.page = s.preview.fields[at].page
+    s.edit.set(value)
+    if forward { s.preview.undo.push(move item) }
+    else { s.preview.redo.push(move item) }
+}
+
+fn State.commit_edit(mut s: State) {
+    if s.flush_editor() { s.preview.picked = .None; s.edit.set("") }
+}
+
+fn State.save_as(mut s: State) needs { ui.desktop.Host } {
+    if s.saving.is_some() || !s.flush_editor() || !s.preview.can_save() { return }
+    let original = s.preview.path
+    let name = std.path.file_name(original) ?? "Document"
+    let ext = std.path.extension(name) ?? ""
+    let opts = ui.desktop.SaveFileOptions {
+        title: .Some("Save a new copy"), directory: .Some(s.root.clone()),
+        default_name: .Some("Edited $name"), allowed_extensions: [ext.clone()],
+    }
+    let .Ok(chosen) = try ui.desktop.save_file(opts) else { s.error = "Save needs a native file dialog on this platform."; return }
+    let .Some(target) = move chosen else { return }
+    if !std.path.is_abs(target) || target == original || target.len() > 4096 ||
+        (std.path.extension(target) ?? "").lower() != ext.lower() {
+        s.error = "Choose a new .$ext file."
+        return
+    }
+    s.prepare_export(target)
+}
+
+/// Send no paths to the untrusted parser worker. Only the UI owns the new
+/// destination selected in the save panel and only this guarded effect opens it.
+fn State.prepare_export(mut s: State, target: str) {
+    if !s.flush_editor() || !s.preview.can_save() || s.saving.is_some() { return }
+    if s.work.len() >= 2 { s.error = "The document worker is busy."; return }
+    s.serial += 1
+    s.saving = .Some(SaveRequest { stamp: s.serial, revision: s.preview.revision,
+        original: s.preview.path.clone(), destination: target.clone() })
+    s.work.push(.Export { stamp: s.serial, doc: s.preview.clone() })
+    s.info = "Preparing a copy…"
+}
+
+fn State.write_copy(mut s: State, stamp: u64, move ready: Document) needs { std.sys.Fs } {
+    let .Some(copy) = s.saving else { return }
+    if copy.stamp != stamp { return }
+    let target = copy.destination.clone()
+    let original = copy.original.clone()
+    let revision = copy.revision
+    s.saving = .None
+    s.info = ""
+    if original != s.preview.path { return }
+    if target == original || !std.path.is_abs(target) || target.contains("\u{0}") || target.len() > 4096
+        || (std.path.extension(target) ?? "").lower() != (std.path.extension(original) ?? "").lower() {
+        s.error = "Choose a new file with the same extension."
+        return
+    }
+    let fd = std.sys.Fs.open(target,.CreateNew) catch { std.sys.IoError { .. } => { s.error = "Choose a new file. Existing files are never overwritten."; return } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let output = try {
+        std.sys.Fs.write_all(fd,ready.original.view_of())?
+        std.sys.Fs.sync(fd,.Stable)?
+    }
+    if output.is_err() {
+        s.error = "The copy did not finish. Your changes are still here. Remove the incomplete file before retrying."
+        return
+    }
+    // Reload the clean editor from the bytes that were actually exported.
+    // An edit made while the worker ran must not disappear into an older copy.
+    if s.preview.revision != revision || (s.preview.picked is .Some(ix) && s.edit.value != s.preview.edit_text(ix)) {
+        s.info = "The copy is saved. Newer edits are still in this preview."
+        return
+    }
+    ready.page = std.num.min(s.preview.page,ready.pages-1)
+    ready.zoom = s.preview.zoom
+    ready.top_row = s.preview.top_row
+    ready.left_column = s.preview.left_column
+    s.preview = move ready
+    s.edit.set("")
+    s.info = "Saved a copy as ${shorten(target,200)}"
+}
+
+fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d = s.preview
+    let compact = v.vp().w < 880.0
+    v.col("preview",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(18.0,10.0) }) { mut v =>
+        v.row("toolbar",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action(mut v,p,"files","‹  Files",.Muted,.CloseFile)
+            let name = std.path.file_name(d.path) ?? d.path.clone()
+            let style = label_style(mut v,p.text,16.0,1)
+            v.text_box("name",shorten(name,120),.Fill,.Hug,style)
+            if d.kind is .Word | .Deck | .Grid {
+                if s.pending_file_changes() { action(mut v,p,"discard","Discard",.Danger,.ResetFile) }
+                if s.saving.is_some() { line(mut v,"Saving…",p.dim) }
+                else if d.can_save() || d.picked.is_some() { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
+            }
+            if !compact { action(mut v,p,"attach","Attach",.Soft,.Attached(d.path.clone())) }
+        }
+        v.row("actions",ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            if !d.undo.is_empty() { action(mut v,p,"undo","Undo",.Soft,.UndoFile) }
+            if !d.redo.is_empty() { action(mut v,p,"redo","Redo",.Soft,.RedoFile) }
+            if d.pages > 1 {
+                glyph(mut v,p,"prior","‹",false,.FilePage(-1))
+                line(mut v,"${d.page+1} of ${d.pages}",p.dim,13.0)
+                glyph(mut v,p,"next","›",false,.FilePage(1))
+            }
+            if d.kind is .Word | .Deck | .Grid {
+                line(mut v,if compact { "Edit text" } else { "Select a block or cell to edit" },p.dim,12.0)
+            } else if d.kind is .Plain | .Markdown {
+                field(mut v,p,"filter","Find in preview",s.query,.Find)
+            }
+            v.space()
+            if compact { action(mut v,p,"attach","Attach",.Soft,.Attached(d.path.clone())) }
+            glyph(mut v,p,"less","−",false,.Zoom(-10))
+            line(mut v,"${d.zoom}%",p.dim,13.0)
+            glyph(mut v,p,"more","＋",false,.Zoom(10))
+        }
+        if d.note != "" { paragraph(mut v,"note",d.note,p.accent,13.0) }
+        if d.picked is .Some(i) && i < d.fields.len() {
+            v.row("edit",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let cell = d.fields[i]
+                line(mut v,if d.kind == .Grid { "ƒx  ${cell.label}" } else { cell.label.clone() },p.accent,13.0,1)
+                field(mut v,p,"body","Text or cell value",s.edit,.Preview)
+                if d.kind == .Grid {
+                    v.on_key(.Enter,ui.Mods {},.WalkCells(1,0))
+                    v.on_key(.Enter,ui.Mods { shift: true },.WalkCells(-1,0))
+                    v.on_key(.Right,ui.Mods { opt: true },.WalkCells(0,1))
+                    v.on_key(.Left,ui.Mods { opt: true },.WalkCells(0,-1))
+                } else { v.on_key(.Enter,ui.Mods {},.CommitEdit) }
+                action(mut v,p,"apply","Apply",.Primary,.CommitEdit)
+            }
+        }
+        let bg = fill(mut v,p.well)
+        let scale = d.zoom.to_f32() / 100.0
+        v.scroll("doc",ui.Box { h: .Fill, gap: 8.0, style: bg, pad: ui.Insets.all(18.0) }) { mut v =>
+            match d.kind {
+                .Picture => {
+                    if d.image_id.is_none() { line(mut v,"Preparing image…",p.dim) }
+                    else {
+                        let w = std.num.max(1.0,std.num.min(d.width.to_f32()*scale, v.vp().w - 155.0))
+                        let h = d.height.to_f32() * w / std.num.max(1.0,d.width.to_f32())
+                        v.image("picture",ui.Size { w, h },d.image_id)
+                    }
+                }
+                .Word | .Deck => pages(d,mut v,p,scale)
+                .Grid => cells(d,mut v,p,scale)
+                .Markdown => {
+                    for i in 0..std.num.min(192,d.blocks.len()) {
+                        v.col_ix(i,ui.Box { gap: 8.0, max_w: 900.0 }) { mut v => render_block(d.blocks[i],mut v,p) }
+                    }
+                }
+                .Plain => {
+                    let q = s.query.value.lower()
+                    let lines = d.body.splitn("\n",1601)
+                    if q != "" { line(mut v,"Filtering the preview…",p.dim,12.0) }
+                    for i in 0..std.num.min(1600, lines.len()) {
+                        if q != "" && !lines[i].lower().contains(q) { continue }
+                        v.row_ix(i,ui.Box { gap: 8.0 }) { mut v =>
+                            line(mut v,"${i+1}",p.faint,12.0,2)
+                            paragraph(mut v,"line",shorten(lines[i],2048),p.text,14.0*scale,2)
+                        }
+                    }
+                }
+                .Unknown => line(mut v,"No native preview for this file",p.dim,16.0)
+            }
+        }
+    }
+}
+
+fn pages(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
+    let style = surface(mut v,p,p.panel,5.0)
+    let sheet = d.kind is .Deck
+    v.col("paper",ui.Box { style, gap: 9.0, max_w: if sheet { 1040.0 } else { 795.0 },
+        min_h: if sheet { 400.0 } else { 680.0 }, pad: ui.Insets.all(38.0) }) { mut v =>
+        line(mut v,if sheet { "Slide ${d.page+1}" } else { "Page ${d.page+1}" },p.dim,12.0)
+        let used: u64 = 0
+        for i in 0..d.fields.len() {
+            let b = d.fields[i]
+            if b.page != d.page || used >= 180 { continue }
+            used += 1
+            let text = d.value(i)
+            let style = v.style(ui.Style {
+                hover_bg: .Some(p.hover), text_align: .Some(.Left), pad: ui.Insets.xy(6.0,3.0),
+                font: ui.Font.sized((if b.large { 24.0 } else { 15.0 })*scale,if b.bold || b.large { 1 } else { 0 }),
+                color: .Some(if d.edits.contains(i) { p.accent } else { p.text }),
+            })
+            v.button_box("block-$i",if text == "" { "Blank paragraph" } else { shorten(text,3072) },.Fill,.Hug,style,.ChangeBlock(i))
+        }
+        if used == 0 { line(mut v,"No editable text on this page.",p.dim) }
+        if used == 180 { line(mut v,"This page has more than 180 blocks.",p.accent,13.0) }
+    }
+}
+
+/// A page examines at most 16,384 used addresses. Blank positions are represented
+/// by the visible cells themselves, so an XFD1048576 reference never expands
+/// into a huge sparse grid. Each button edits the original sheet and address.
+fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
+    let .Some(tab) = d.tabs.get_cloned(d.page) else { line(mut v,"This workbook has no visible sheets.",p.dim); return }
+    let columns: u64 = if v.vp().w < 620.0 { 2 } else if v.vp().w < 920.0 { 3 } else if v.vp().w < 1400.0 { 5 } else { 8 }
+    let start = d.left_column
+    let top = d.top_row
+    let last = std.num.min(16384,start + columns)
+    let end = std.num.min(1048576,top + 32)
+    let positions: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    for i in 0..d.fields.len() {
+        let c = d.fields[i]
+        if c.page == d.page { positions.insert(c.key.clone(),i) }
+    }
+    v.row("tab", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        line(mut v,shorten(tab,64),p.text,16.0,1)
+        v.space()
+        if start > 0 { glyph(mut v,p,"previous-columns","←",false,.GridMove(0,-columns.to_i32())) }
+        if last < 16384 { glyph(mut v,p,"more-columns","→",false,.GridMove(0,columns.to_i32())) }
+        if top > 0 { glyph(mut v,p,"previous-rows","↑",false,.GridMove(-32,0)) }
+        if end < 1048576 { glyph(mut v,p,"more-rows","↓",false,.GridMove(32,0)) }
+    }
+    let height = std.num.max(29.0,32.0 * scale)
+    let header = v.style(ui.Style {
+        bg: .Some(p.panel), color: .Some(p.dim), font: ui.Font.sized(12.0,1), text_align: .Some(.Center),
+        pad: ui.Insets.xy(5.0,7.0),
+    })
+    v.row("columns",ui.Box { gap: 1.0 }) { mut v =>
+        v.text_box("corner","",.Fixed { pt: 46.0 },.Fixed { pt: 30.0 },header)
+        for x in start..last {
+            let name = sheet_model.cell_name(0,x.to_u32())
+            let col = name.strip_suffix("1") ?? name.clone()
+            v.text_box("col-$x",col,.Fill,.Fixed { pt: 30.0 },header)
+        }
+    }
+    v.col("cells",ui.Box { gap: 1.0 }) { mut v =>
+        for y in top..end {
+            v.row_ix(y,ui.Box { gap: 1.0, align: .Center }) { mut v =>
+                v.text_box("row","${y+1}",.Fixed { pt: 46.0 },.Fixed { pt: height },header)
+                for x in start..last {
+                    let key = sheet_model.cell_name(y.to_u32(),x.to_u32())
+                    let cell = positions.get_cloned(key)
+                    let text = if cell is .Some(i) { d.value(i) } else { "" }
+                    let changed = if cell is .Some(i) { d.edits.contains(i) } else { false }
+                    let formula = if cell is .Some(i) { !changed && d.fields[i].formula != "" } else { false }
+                    let style = v.style(ui.Style {
+                        bg: .Some(if cell == d.picked && cell.is_some() { p.select } else { p.panel }),
+                        hover_bg: .Some(p.hover), color: .Some(if changed || formula { p.accent } else { p.text }),
+                        font: ui.Font.sized(13.0*scale,if y == 0 { 1 } else { 0 }),
+                        text_align: .Some(.Left), pad: ui.Insets.xy(9.0,5.0),
+                    })
+                    let intent: Msg = if cell is .Some(i) { .ChangeBlock(i) } else { .EditEmpty(y,x) }
+                    v.button_box(key,if text == "" { " " } else { shorten(text,80) },.Fill,.Fixed { pt: height },style,move intent)
+                }
+            }
+        }
+    }
+}
+
+/// Arrow movement commits the current input first. The cached cell address
+/// never comes from the visible row number or a client-side sheet guess.
+fn State.walk_cells(mut s: State, y: i32, x: i32) {
+    if s.preview.kind != .Grid { return }
+    let .Some(i) = s.preview.picked else { return }
+    if i >= s.preview.fields.len() || !s.flush_editor() { return }
+    let .Some(at) = office_previews.parse_cell(s.preview.fields[i].key) else { return }
+    let row = std.num.clamp(at.row.to_i64()+y.to_i64(),0,1048575).to_u64()
+    let column = std.num.clamp(at.col.to_i64()+x.to_i64(),0,16383).to_u64()
+    s.select_blank(row,column)
+    if s.preview.picked is .Some(n) && n != i {
+        // Two columns fit even at the compact breakpoint.
+        if column < s.preview.left_column { s.preview.left_column = column }
+        else if column >= s.preview.left_column+2 { s.preview.left_column = column-1 }
+        if row < s.preview.top_row { s.preview.top_row = row }
+        else if row >= s.preview.top_row+9 { s.preview.top_row = row-8 }
+    }
+}
+
+fn State.shift_grid(mut s: State, y: i32, x: i32) {
+    if s.preview.kind != .Grid || !s.flush_editor() { return }
+    s.preview.top_row = std.num.clamp(s.preview.top_row.to_i64()+y.to_i64(),0,1048575).to_u64()
+    s.preview.left_column = std.num.clamp(s.preview.left_column.to_i64()+x.to_i64(),0,16383).to_u64()
+}
+
+fn State.select_blank(mut s: State, y: u64, x: u64) {
+    if y >= 1048576 || x >= 16384 || s.preview.kind != .Grid || !s.flush_editor() { return }
+    let page = s.preview.page
+    let .Some(tab) = s.preview.tabs.get_cloned(page) else { return }
+    let key = sheet_model.cell_name(y.to_u32(),x.to_u32())
+    for i in 0..s.preview.fields.len() {
+        if s.preview.fields[i].page == page && s.preview.fields[i].key == key {
+            s.begin_edit(i)
+            return
+        }
+    }
+    if s.preview.fields.len() >= 16640 { s.error = "No room for more cells in this preview."; return }
+    let i = s.preview.fields.len()
+    s.preview.fields.push(Part { key: key.clone(), label: key, value: "", sheet: tab.clone(), page })
+    s.begin_edit(i)
+}
+
+struct SaveRequest { stamp: u64, revision: u64, original: str, destination: str }
+
+fn prepare_export_file(d: Document) -> Document fails { FileError } {
+    let bytes = d.edited()?
+    if bytes.len() > MAX_FILE { fail FileError { message: "The edited copy exceeds the document budget." } }
+    document(d.path,move bytes)?
+}
+
+test "undo, redo and re-export are specific to the selected office block" {
+    let s = fixture("word-editor")
+    let index = s.preview.picked ?? 0
+    let before = s.preview.value(index)
+    s.edit.set("New paragraph")
+    s.commit_edit()
+    assert s.preview.dirty && s.preview.value(index) != before
+    s.act(.UndoFile)
+    assert !s.preview.dirty && s.preview.value(index) == before
+    s.act(.RedoFile)
+    assert s.preview.dirty && s.preview.value(index) == "New paragraph"
+    let copy = prepare_export_file(s.preview)?
+    assert copy.value(index) == "New paragraph" && !copy.dirty
+    s.act(.UndoFile)
+    s.edit.set("An alternate edit")
+    s.commit_edit()
+    assert s.preview.redo.is_empty()
+}
+test "the grid editor shows the formula source and can return to the original computed cell" {
+    let s = fixture("formula-bar")
+    assert s.preview.kind == .Grid && s.preview.picked == .Some(7)
+    let expression = s.edit.value.clone()
+    assert expression == "=SUM(B2:B3)" && !s.pending_file_changes()
+    assert s.preview.value(7) != expression
+    s.edit.set("=SUM(B2:B3)+250")
+    assert s.pending_file_changes()
+    s.act(.WalkCells(1,0))
+    let .Some(next) = s.preview.picked else { assert false; return }
+    assert s.preview.fields[next].key == "B5"
+    assert s.preview.edit_text(7) == "=SUM(B2:B3)+250"
+    let bytes = s.preview.edited()?
+    let saved = document("Revised.xlsx",move bytes)?
+    assert saved.fields[7].formula.contains("+250")
+    s.act(.UndoFile)
+    assert !s.preview.dirty && s.edit.value == expression && !s.pending_file_changes()
+    s.act(.RedoFile)
+    assert s.preview.dirty && s.edit.value == "=SUM(B2:B3)+250"
+    s.edit.set(expression)
+    s.act(.CommitEdit)
+    assert !s.preview.dirty && !s.pending_file_changes()
+}
+
+test "a cached, truncated workbook cell cannot be silently committed as its displayed prefix" {
+    let s = fixture("sheet-editor")
+    s.preview.fields[4].input_complete = false
+    let prior = s.preview.picked
+    s.begin_edit(4)
+    assert s.error != "" && s.preview.picked == prior
+    assert !s.preview.replace_cell(4,"truncated chunk") && !s.preview.dirty
+}

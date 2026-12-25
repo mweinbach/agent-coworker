@@ -1,0 +1,224 @@
+/// Opt-in, bounded GenUI. No script executes on an ordinary chat render. The
+/// worker has no effects beyond clock access. A click re-evaluates its original
+/// source with the last validated hook snapshot. Only handlers registered on
+/// that exact revision are callable. No generated message can invoke an RPC.
+namespace desktop
+
+struct Widget {
+    source: str = "",
+    stamp: u64 = 0,
+    snapshot: protocol.genui.UiStateSnapshot = protocol.genui.UiStateSnapshot.new(),
+    controls: Vec<Control> = [],
+    bitmap: Option<visualization.RenderedSvg> = .None,
+    image_id: ui.ImageId = ui.ImageId.none(),
+    width: u32 = 0, height: u32 = 0,
+    busy: bool = false,
+    error: str = "",
+}
+
+@derive(Copy,Eq)
+enum Tag { Text, Title, Code, Paragraph, Button, Toggle, Increment, Decrement, Metric, Rule, Badge, Step, Bitmap }
+
+struct Control {
+    kind: Tag, text: str = "", depth: u64 = 0, handler: str = "", ratio: f32 = 0.0,
+    payload: std.json.Value = .Null, checked: bool = false,
+}
+
+/// The public Blood SVG module is CPU only, has no fonts, resources, network
+/// or file capabilities. Restrict to its geometric subset. Unsupported content
+/// is always visible as text with an error. Never use a system WebView.
+layer SafeSvg: visualization.SvgRasterizer {
+    fn rasterize_validated(doc: visualization.ValidatedSvg) -> visualization.RenderedSvg fails { visualization.SvgError } {
+        if doc.source.len() > 65536 || doc.style_sheet.is_some() || doc.width == 0 || doc.height == 0
+            || doc.width > 2048 || doc.height > 2048 || doc.width.to_u64()*doc.height.to_u64() > 1000000 {
+            fail visualization.SvgError { message: "This graphic exceeds the static preview limits." }
+        }
+        let data = std.text.ascii_lower_str(doc.source)
+        for tag in ["<!","<image","<filter","<style","<text","<use","href","url(","<foreignobject","<script"] {
+            if data.contains(tag) { fail visualization.SvgError { message: "This graphic needs an unsupported SVG feature." } }
+        }
+        let picture = svg.render(std.bytes.of_str(doc.source).view_of(),doc.width.to_u64(),doc.height.to_u64()) catch {
+            _ => fail visualization.SvgError { message: "Unable to render this SVG." }
+        }
+        if picture.width != doc.width.to_u64() || picture.height != doc.height.to_u64() || picture.pixels.len() != picture.width*picture.height*4 {
+            fail visualization.SvgError { message: "The preview did not match its declared size." }
+        }
+        visualization.RenderedSvg { width: doc.width, height: doc.height, rgba: move picture.pixels }
+    }
+
+    fn rasterize_with_fonts(_source: str, _faces: [visualization.EmbeddedFontFace]) -> Option<visualization.RenderedSvg> { .None }
+}
+
+fn State.open_widget(mut s: State, row: u64, part: u64) {
+    if s.widget.busy || s.work.len() >= 2 { return }
+    let .Some(message) = s.feed.rows.get_view(row) else { return }
+    if !message.finalized { return }
+    let .Some(b) = message.blocks.get_view(part) else { return }
+    if b.kind != .Gen && b.tag != "svg" { return }
+    if b.body.len() > 49152 { s.error = "This generated preview is over 48 KiB."; return }
+    let src = b.body.clone()
+    s.serial += 1
+    s.widget = Widget { stamp: s.serial, source: src.clone(), busy: true }
+    s.work.push(.Generate { stamp: s.serial, dark: s.dark, source: move src, state: protocol.genui.UiStateSnapshot.new(), event: .None })
+}
+
+fn State.widget_event(mut s: State, stamp: u64, key: u64) {
+    if stamp != s.widget.stamp || s.widget.busy || s.work.len() >= 2 { return }
+    let .Some(c) = s.widget.controls.get_view(key) else { return }
+    if c.handler == "" { return }
+    let event = protocol.genui.UiEvent { handler: c.handler.clone(), payload: c.payload.clone() }
+    s.serial += 1
+    s.widget.busy = true
+    s.widget.stamp = s.serial
+    s.work.push(.Generate { stamp: s.serial, source: s.widget.source.clone(), dark: s.dark,
+        state: s.widget.snapshot.clone(), event: .Some(event) })
+}
+
+fn evaluate_ui(source: str, dark: bool, state: protocol.genui.UiStateSnapshot,
+    event: Option<protocol.genui.UiEvent>, mut guard: visualization.RunawayGuard,
+) -> Widget needs { std.sys.Clock, visualization.SvgRasterizer } fails { FileError } {
+    if source.len() > 49152 { fail FileError { message: "Generated content too large." } }
+    let widget = Widget { source: source.clone() }
+    if source.trim_view().starts_with("<svg") {
+        let img = visualization.rasterize_rgba(source) catch { e => fail FileError { message: shorten(e.message,192) } }
+        widget.bitmap = .Some(move img)
+        widget.controls.push(Control { kind: .Bitmap, text: "Graphic" })
+        return widget
+    }
+    let program = js_compile.compile_ui(source,true) catch { e => fail FileError { message: shorten(e.message,192) } }
+    let theme = if dark { protocol.genui.UiTheme.dark_default() } else { protocol.genui.UiTheme.light_default() }
+    let cache: Map<str, visualization.RenderedSvg> = Map.new()
+    let view = visualization.evaluate_with_guard(program,state,theme,640.0,event,mut cache,mut guard) catch { e => fail FileError { message: shorten(e.message,192) } }
+    widget.snapshot = move view.state
+    project_node(view.tree,0,mut widget.controls)
+    for hash in view.svgs.keys_view() {
+        let .Some(result) = view.svgs.get_view(hash) else { continue }
+        if result is .Ok(img) { widget.bitmap = .Some(img.clone()); break }
+    }
+    if widget.bitmap.is_some() {
+        widget.controls.push(Control { kind: .Bitmap, text: "Generated graphic" })
+    }
+    if widget.controls.is_empty() { fail FileError { message: "No visible native content." } }
+    widget
+}
+
+/// Leave the VM tree on the worker. Flat controls avoid walking an untrusted
+/// document in draw and keep interactive messages small.
+priv fn project_node(node: protocol.genui.UiNode, level: u64, mut rows: Vec<Control>) {
+    if rows.len() >= 384 || level > 24 { return }
+    match node {
+        .Text { text } => if !text.trim_view().is_empty() {
+            rows.push(Control { kind: .Text, text: shorten(text,4096), depth: level })
+        }
+        .Fragment { children } => for child in children { project_node(child,level,mut rows) }
+        .Element { tag, props, handlers, children, .. } => {
+            let t = std.text.ascii_lower_str(tag)
+            if t is "svg" | "image" | "img" { return }
+            let handler = handlers.get_cloned("onClick") ?? handlers.get_cloned("onPress") ?? ""
+            let change = shorten(handlers.get_cloned("onChange") ?? "",256)
+            let checked = if props.get_view("checked") is .Some(v) { v.as_bool() ?? false } else { false }
+            let disabled = if props.get_view("disabled") is .Some(v) { v.as_bool() ?? false } else { false }
+            if disabled { handler = "" }
+            let title = ""
+            for name in ["label","title","text","name","caption"] {
+                if props.get_view(name) is .Some(v) && v.as_str() is .Some(label) { title = shorten(label,300); break }
+            }
+            let value = props.get_cloned("value") ?? .Null
+            let is_toggle = t is "checkbox" | "switch" | "toggle"
+            if !disabled && is_toggle && change != "" { handler = change.clone() }
+            let kind: Tag = if t is "header" | "heading" | "headline" | "title" | "h1" | "h2" | "h3" { Tag.Title }
+                else if is_toggle { .Toggle }
+                else if t is "progress" | "meter" | "bar" { .Metric }
+                else if handler != "" { .Button }
+                else if t is "code" | "pre" { .Code }
+                else if t is "badge" | "tag" | "chip" | "stat" { .Badge }
+                else if t is "divider" | "hr" { .Rule }
+                else { .Text }
+            if children.is_empty() && !value.is_null() { title.push("  "); title.push(shorten(value.encode(),180)) }
+            let hide_text = false
+            if children.len() == 1 && children[0] is .Text { text } {
+                title = shorten(text,4096)
+                hide_text = true
+            }
+            if kind is .Metric && title.trim_view() == "" { title = "Progress" }
+            if kind is .Button && title.trim_view() == "" { title = "Apply" }
+            if kind is .Toggle && title.trim_view() == "" { title = "Option" }
+            if kind is .Metric | .Rule || title != "" {
+                let maximum = if props.get_view("max") is .Some(lim) { lim.as_f64() ?? 100.0 } else { 100.0 }
+                let ratio = if maximum > 0.0 { std.num.clamp((value.as_f64() ?? 0.0)/maximum,0.0,1.0) } else { 0.0 }
+                rows.push(Control { kind, text: title, depth: level, handler, ratio: ratio.to_f32(), checked,
+                    payload: if kind is .Toggle { loose.flag(!checked) } else { .Null } })
+                if !disabled && change != "" && (t is "slider" | "range" | "stepper") && rows.len() < 382 {
+                    let minimum = if props.get_view("min") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+                    let step = if props.get_view("step") is .Some(n) { n.as_f64() ?? 1.0 } else { 1.0 }
+                    let n = value.as_f64() ?? minimum
+                    if minimum.is_finite() && maximum.is_finite() && step.is_finite() && n.is_finite()
+                        && step > 0.0 && maximum >= minimum && maximum <= 1000000.0 && minimum >= -1000000.0 {
+                        for up in [false,true] {
+                            let next = std.num.clamp(n + if up { step } else { -step },minimum,maximum)
+                            if next == n { continue }
+                            rows.push(Control { kind: if up { .Increment } else { .Decrement },
+                                text: if up { "Increase to $next" } else { "Decrease to $next" },
+                                depth: level, handler: change.clone(), payload: std.json.Value.from_f64(next) })
+                        }
+                    }
+                }
+            }
+            if hide_text { return }
+            for child in children { project_node(child,level+1,mut rows) }
+        }
+    }
+}
+
+fn Widget.images(mut widget: Widget, mut win: ui.Window) needs { ui.WindowHost } {
+    let .Some(img) = std.mem.take(mut widget.bitmap) else { return }
+    widget.image_id = win.replace_image(widget.image_id,img.rgba.view_of(),img.width.to_u64(),img.height.to_u64())
+    widget.width = img.width
+    widget.height = img.height
+}
+
+fn widget_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let card = surface(mut v,p,p.panel,13.0)
+    let w = s.widget
+    v.scroll("widget",ui.Box { h: .Fill, gap: 10.0, max_w: 820.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.row("header",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            line(mut v,"Interactive preview",p.text,21.0,1)
+            v.space()
+            action(mut v,p,"close","Back to chat",.Soft,.EndWidget)
+        }
+        line(mut v,"Generated locally   ·   No network or file access",p.dim,13.0)
+        if w.busy { line(mut v,"Rendering…",p.accent) }
+        if w.error != "" { paragraph(mut v,"error",w.error,p.danger) }
+        v.col("result",ui.Box { style: card, gap: 10.0, pad: ui.Insets.all(22.0) }) { mut v =>
+            for i in 0..w.controls.len() {
+                let ctl = w.controls[i]
+                v.col_ix(i,ui.Box { pad: ui.Insets { left: std.num.min(ctl.depth,5).to_f32()*3.0 }, gap: 3.0 }) { mut v =>
+                    match ctl.kind {
+                        .Toggle => {
+                            let name = if ctl.checked { "✓  ${ctl.text}" } else { "○  ${ctl.text}" }
+                            if ctl.handler == "" { line(mut v,name,p.dim,14.0) }
+                            else { action(mut v,p,"toggle",shorten(name,210),.Soft,.WidgetEvent { stamp: w.stamp, key: i }) }
+                        }
+                        .Increment | .Decrement => action(mut v,p,"step",ctl.text,.Soft,.WidgetEvent { stamp: w.stamp, key: i })
+                        .Title => paragraph(mut v,"title",ctl.text,p.text,22.0,1)
+                        .Button => action(mut v,p,"run",shorten(ctl.text,200),.Primary,.WidgetEvent { stamp: w.stamp, key: i })
+                        .Badge => paragraph(mut v,"badge",ctl.text,p.accent,15.0,1)
+                        .Metric => {
+                            line(mut v,ctl.text,p.dim,13.0)
+                            let style = fill(mut v,p.accent)
+                            let width = std.num.min(620.0,std.num.max(16.0,v.vp().w-460.0))*ctl.ratio
+                            v.spacer_styled("level",.Fixed { pt: width },.Fixed { pt: 9.0 },style)
+                        }
+                        .Code => paragraph(mut v,"code",ctl.text,p.text,13.0,2)
+                        .Rule => rule(mut v,"divider",p)
+                        .Bitmap => if !w.image_id.is_none() && w.width > 0 {
+                            let width = std.num.min(w.width.to_f32(),std.num.max(24.0,v.vp().w-380.0))
+                            v.image("svg",ui.Size { w: width, h: width*w.height.to_f32()/w.width.to_f32() },w.image_id)
+                        }
+                        _ => paragraph(mut v,"text",ctl.text,p.text)
+                    }
+                }
+            }
+        }
+    }
+}

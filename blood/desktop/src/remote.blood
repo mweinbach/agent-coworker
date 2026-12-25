@@ -1,0 +1,325 @@
+/// Remote Access belongs to one desktop-owned connection. Neither a project nor the
+/// preferences file can supply a launch request, and an ordinary reconnect turns it off.
+namespace desktop
+
+@derive(Copy)
+enum RemoteAction {
+    Enable, Stop, Renew, Reveal, Hide, Refresh, Select(u64), Toggle(u64), Forget, ForgetAll, Cancel, Confirm,
+}
+
+struct RemoteReview { question: str, action: RemoteChange }
+enum RemoteChange { Restart(str), Manage(client.DeviceAction) }
+
+struct RemoteAccess {
+    address: ui.TextField = ui.TextField {},
+    host: str = "",
+    port: u64 = 0,
+    devices: Vec<TrustedPhone> = [],
+    selected: u64 = 0,
+    review: Option<RemoteReview> = .None,
+    request: Option<client.DeviceAction> = .None,
+    busy: bool = false,
+    notice: str = "",
+    showing: bool = false,
+    expires_ms: u64 = 0,
+    pixels: Option<std.Redacted<Vec<u8>>> = .None,
+    image: ui.ImageId = ui.ImageId.none(),
+}
+
+struct TrustedPhone {
+    id: str, name: str, fingerprint: str, paired: str, connected: str, permissions: Vec<bool>,
+}
+
+/// Match the listener's permission keys in client.device_permissions. New phones
+/// receive no changes here. A single confirmed switch sends a one-key patch.
+fn permission_names() -> Vec<str> {
+    ["Run turns and edit chats","Respond to approvals","Manage provider sign-in","Authorize MCP servers",
+        "Change workspace settings","Manage backups","Read conversations"]
+}
+
+fn phone_list(value: std.json.Value) -> Option<Vec<TrustedPhone>> {
+    let .List { items } = value else { return .None }
+    if items.len() > 128 { return .None }
+    let phones: Vec<TrustedPhone> = []
+    let keys = client.device_permissions()
+    for i in 0..items.len() {
+        let d = items[i]
+        let id = string(d,"deviceId")
+        let fingerprint = string(d,"fingerprint")
+        if id == "" || id.len() > 1024 || fingerprint == "" || phones.any({ other => other.id == id }) { return .None }
+        let flags = get(d,"permissions")
+        let permissions: Vec<bool> = []
+        for j in 0..keys.len() { permissions.push(get(flags,keys[j]).as_bool() ?? return .None) }
+        let name = loose.text_at(d,"displayName") ?? "Paired phone"
+        phones.push(TrustedPhone {
+            id, name: shorten(name.replace("\n"," ").replace("\r"," "),50),
+            fingerprint: shorten(fingerprint,24), paired: shorten(string(d,"lastPairedAt"),32),
+            connected: shorten(string(d,"lastConnectedAt"),32), permissions,
+        })
+    }
+    .Some(phones)
+}
+
+fn State.on_remote_page(s: State) -> bool { s.screen == .Settings && s.settings == .Access }
+
+/// Consume consent exactly once. A general reconnect, crash recovery, switching
+/// projects or restoring presentation preferences can never restart a listener.
+fn State.take_mobile_host(mut s: State) -> str {
+    let requested = std.mem.take(mut s.next_mobile_host)
+    s.remote.disconnect()
+    if s.on_remote_page() && client.mobile_address(requested) { s.remote.host = requested.clone() }
+    s.remote.host.clone()
+}
+
+fn RemoteAccess.disconnect(mut a: RemoteAccess) {
+    // Keep only a handle for the shell to release after this frame.
+    a = RemoteAccess { image: a.image }
+}
+
+fn RemoteAccess.hide(mut a: RemoteAccess) {
+    a.showing = false
+    a.expires_ms = 0
+    a.pixels = .None
+}
+
+fn RemoteAccess.opened(mut a: RemoteAccess) {
+    if a.host != "" { a.request = .Some(.List) }
+}
+
+fn State.remote_action(mut s: State, move action: RemoteAction) {
+    if !s.on_remote_page() || s.reconnect { return }
+    if action is .Cancel { s.remote.review = .None; return }
+    if action is .Hide { s.remote.hide(); return }
+    if s.link != .Open { return }
+    // A slow refresh must never lock the owner out of shutting down a listener.
+    if !(action is .Stop | .Confirm) && (s.remote.busy || s.remote.request.is_some()) { return }
+    s.error = ""
+    if action is .Confirm {
+        let .Some(review) = std.mem.take(mut s.remote.review) else { return }
+        match move review.action {
+            .Restart(host) => {
+                if host != "" && (!client.mobile_address(host) || s.running != "" || s.waiting || s.starting
+                    || s.prompt.is_some() || s.pending_auth || s.saving.is_some() || s.pending_file_changes()) {
+                    s.error = "Finish the current turn, account action or file edit before enabling access."
+                    return
+                }
+                s.next_mobile_host = move host
+                s.remote.hide()
+                s.reconnect = true
+            }
+            .Manage(change) => if s.remote.host != "" && !s.remote.busy && s.remote.request.is_none() { s.remote.request = .Some(move change) }
+        }
+        return
+    }
+    if s.remote.review.is_some() { return }
+    if action is .Enable {
+        if s.remote.host != "" { return }
+        let host = if s.remote.address.value.is_empty() { "127.0.0.1" } else { s.remote.address.value.clone() }
+        if !client.mobile_address(host) {
+            s.error = "Enter 127.0.0.1 or this computer’s private IPv4 address."
+            return
+        }
+        let reach = if host == "127.0.0.1" { "Only apps on this computer can reach it." }
+            else { "Other devices on that network can reach it. Use a network you trust." }
+        let question = "Restart the project server and listen on $host? $reach Previously trusted devices can reconnect with their saved permissions."
+        s.remote.review = .Some(RemoteReview { question, action: .Restart(host) })
+        return
+    }
+    if s.remote.host == "" { return }
+    s.remote.hide()
+    let a = s.remote
+    match action {
+        .Stop => s.remote.review = .Some(RemoteReview {
+            question: "Stop Remote Access and restart the local project server? Active turns may be interrupted. Trusted devices keep their saved permissions.",
+            action: .Restart(""),
+        })
+        .Renew => s.remote.review = .Some(RemoteReview {
+            question: "Restart the project server to issue a new single-use code? The previous code will stop working and paired phones will reconnect.",
+            action: .Restart(a.host.clone()),
+        })
+        .Refresh => s.remote.request = .Some(.List)
+        .Reveal => if a.port != 0 { s.remote.showing = true; s.remote.request = .Some(.PairingCode) }
+        .Select(i) => if i < a.devices.len() { s.remote.selected = i }
+        .ForgetAll => if !a.devices.is_empty() {
+            s.remote.review = .Some(RemoteReview {
+                question: "Disconnect and forget every trusted device? Each phone must pair again. Stop access to invalidate an unused code.",
+                action: .Manage(.ForgetAll),
+            })
+        }
+        .Toggle(_) | .Forget => {
+            let .Some(phone) = a.devices.get_view(a.selected) else { return }
+            let target = "${phone.name}  ·  ${phone.fingerprint}"
+            let id = phone.id.clone()
+            let (question,change) = if action is .Toggle(i) {
+                let labels = permission_names()
+                if i >= labels.len() || i >= phone.permissions.len() { return }
+                let enabled = !phone.permissions[i]
+                let verb = if enabled { "Allow" } else { "Remove" }
+                ("${verb} “${labels[i]}” for $target?",client.DeviceAction.Set { id, permission: i, enabled })
+            } else { ("Disconnect and forget $target?",client.DeviceAction.Forget(id)) }
+            s.remote.review = .Some(RemoteReview { question, action: .Manage(move change) })
+        }
+        _ => {}
+    }
+}
+
+fn RemoteAccess.failure(mut a: RemoteAccess) {
+    a.hide()
+    a.busy = false
+    a.devices.clear()
+    a.notice = "Could not verify device access. Refresh to check the current permissions."
+}
+
+fn RemoteAccess.accept(mut a: RemoteAccess, move reply: client.DeviceReply, now_ms: u64) {
+    a.busy = false
+    a.notice = ""
+    match move reply {
+        .Failed => a.failure()
+        .Pairing { code, expires_ms } => {
+            if !a.showing { return }
+            if now_ms >= expires_ms {
+                a.hide()
+                a.notice = "The invitation expired. Choose New code to restart pairing."
+                return
+            }
+            let .Some(raw) = pairing_pixels(code.expose()) else { a.hide(); a.notice = "Could not draw the pairing code."; return }
+            a.expires_ms = expires_ms
+            a.pixels = .Some(std.Redacted.new(move raw))
+        }
+        .Devices { port, devices } => {
+            let .Some(list) = phone_list(devices) else { a.failure(); return }
+            let id = if a.selected < a.devices.len() { a.devices[a.selected].id.clone() } else { "" }
+            a.selected = 0
+            for i in 0..list.len() { if list[i].id == id { a.selected = i } }
+            a.devices = move list
+            a.port = port
+        }
+    }
+}
+
+fn State.pump_remote(mut s: State, w: client.Worker) -> bool needs { std.sys.Clock } {
+    if !s.on_remote_page() { s.remote.hide(); s.remote.review = .None }
+    if s.remote.host == "" { return false }
+    if s.link is .Offline { s.remote.disconnect(); return true }
+    let now = if s.remote.showing { std.num.max(0i64,std.sys.Clock.wall().ns).to_u64() / 1_000_000 } else { 0 }
+    if w.device_reply() is .Some(reply) {
+        s.remote.accept(move reply,now)
+        return true
+    }
+    if s.remote.expires_ms != 0 && now >= s.remote.expires_ms {
+        s.remote.hide()
+        s.remote.notice = "The invitation expired. Choose New code to restart pairing."
+        return true
+    }
+    if std.mem.take(mut s.remote.request) is .Some(work) {
+        s.remote.busy = w.manage(move work)
+        if !s.remote.busy { s.remote.failure() }
+        return true
+    }
+    false
+}
+
+fn RemoteAccess.needs_image(a: RemoteAccess) -> bool { a.pixels.is_some() || (!a.showing && !a.image.is_none()) }
+
+fn RemoteAccess.update_image(mut a: RemoteAccess, mut win: ui.Window) needs { ui.WindowHost } {
+    if !a.showing && !a.image.is_none() { win.release_image(a.image); a.image = ui.ImageId.none() }
+    if std.mem.take(mut a.pixels) is .Some(pixels) {
+        a.image = win.replace_image(a.image,pixels.expose().view_of(),QR_SIZE,QR_SIZE)
+        if a.image.is_none() { a.hide(); a.notice = "The pairing image is unavailable." }
+    }
+}
+
+fn remote_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let a = s.remote
+    let panel = surface(mut v,p,p.panel)
+    line(mut v,"Remote Access",p.text,28.0,1)
+    if a.review is .Some(review) {
+        v.col("review-access",ui.Box { style: panel, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
+            line(mut v,"Confirm change",p.text,17.0,1)
+            paragraph(mut v,"summary",review.question,p.text)
+            v.row("actions",ui.Box { gap: 8.0 }) { mut v =>
+                action(mut v,p,"cancel","Cancel",.Soft,.Remote(.Cancel))
+                action(mut v,p,"confirm","Confirm",.Primary,.Remote(.Confirm))
+            }
+        }
+        return
+    }
+    if s.link != .Open {
+        paragraph(mut v,"offline",if s.link == .Starting { "Connecting to the project server…" } else { "Connect to a project to manage devices." },p.dim)
+        if s.link == .Offline { action(mut v,p,"recover","Reconnect with access off",.Soft,.Reconnect) }
+        return
+    }
+    if a.host == "" {
+        v.col("remote-start",ui.Box { style: panel, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+            line(mut v,"Off",p.dim,18.0,1)
+            paragraph(mut v,"project","Pair a phone with this project for this session. Switching projects, reconnecting or closing Cowork stops access.",p.text)
+            paragraph(mut v,"scope","Leave the address blank to test on this computer only. For a phone, enter this computer’s private IPv4 address on a trusted Wi-Fi network.",p.dim)
+            field(mut v,p,"local-address","127.0.0.1",a.address,.MobileAddress)
+            action(mut v,p,"review","Enable Remote Access…",.Primary,.Remote(.Enable))
+        }
+        return
+    }
+    let local = a.host == "127.0.0.1"
+    let address = if a.port == 0 { a.host.clone() } else { "${a.host}:${a.port}" }
+    v.col("listener",ui.Box { style: panel, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
+        line(mut v,if local { "On  ·  This computer only" } else { "On  ·  Private network" },p.green,17.0,1)
+        paragraph(mut v,"endpoint","$address  ·  ${s.root}",p.dim)
+        action(mut v,p,"stop","Stop Remote Access…",.Danger,.Remote(.Stop))
+    }
+    if a.notice != "" { paragraph(mut v,"devices-notice",a.notice,p.danger) }
+    if a.busy || a.request.is_some() { line(mut v,"Checking device access…",p.dim); return }
+    v.col("invitation",ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+        line(mut v,"Pair a device",p.text,16.0,1)
+        if local { paragraph(mut v,"local","A phone on Wi-Fi needs the private address of this computer. Stop access to change the address.",p.dim) }
+        else { paragraph(mut v,"scan","Scan with Cowork on a phone on the same network. New devices start with all seven permissions off.",p.dim) }
+        if a.showing && !a.image.is_none() {
+            let size = if v.vp().w < 390.0 { 194.0 } else { QR_SIZE.to_f32() }
+            v.image("pairing-image",ui.Size { w: size, h: size },a.image)
+            paragraph(mut v,"code-note","Single use. Expires ten minutes after startup. Keep the image private. Stop access or issue a new code to invalidate it.",p.dim,13.0)
+        }
+        v.row("pairing-options",ui.Box { gap: 8.0 }) { mut v =>
+            if a.showing { action(mut v,p,"hide","Hide code",.Soft,.Remote(.Hide)) }
+            else if a.port != 0 { action(mut v,p,"reveal","Show QR code",.Primary,.Remote(.Reveal)) }
+            action(mut v,p,"renew","New code…",.Border,.Remote(.Renew))
+        }
+    }
+    v.row("phones-title",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        line(mut v,"Trusted devices  ·  ${a.devices.len()}",p.text,17.0,1)
+        v.space()
+        action(mut v,p,"refresh-phones","Refresh",.Soft,.Remote(.Refresh))
+    }
+    if a.devices.is_empty() {
+        if a.notice == "" { paragraph(mut v,"none","No paired devices. After scanning, refresh to review the phone’s fingerprint and grant access.",p.dim) }
+        return
+    }
+    let first = a.selected / 6 * 6
+    for i in first..std.num.min(first + 6,a.devices.len()) {
+        let phone = a.devices[i]
+        nav(mut v,p,"phone-$i","${phone.name}   ·   ${phone.fingerprint}",i == a.selected,.Remote(.Select(i)))
+    }
+    if a.devices.len() > 6 {
+        v.row("device-pages",ui.Box { gap: 8.0 }) { mut v =>
+            if first > 0 { action(mut v,p,"prior","Previous",.Soft,.Remote(.Select(first-6))) }
+            if first + 6 < a.devices.len() { action(mut v,p,"next","Next",.Soft,.Remote(.Select(first+6))) }
+        }
+    }
+    let .Some(d) = a.devices.get_view(a.selected) else { return }
+    v.col("access-rights",ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 9.0 }) { mut v =>
+        paragraph(mut v,"name",d.name,p.text,17.0,1)
+        paragraph(mut v,"fingerprint","Fingerprint   ${d.fingerprint}",p.dim,13.0)
+        if d.paired != "" { paragraph(mut v,"paired","Paired   ${d.paired}",p.dim,13.0) }
+        if d.connected != "" { paragraph(mut v,"connected","Last connected   ${d.connected}",p.dim,13.0) }
+        rule(mut v,"start-grants",p)
+        let labels = permission_names()
+        for i in 0..labels.len() {
+            v.row_ix(i,ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                paragraph(mut v,"grant",labels[i],p.text,13.0)
+                if d.permissions[i] { action(mut v,p,"remove","Remove…",.Danger,.Remote(.Toggle(i))) }
+                else { action(mut v,p,"allow","Allow…",.Soft,.Remote(.Toggle(i))) }
+            }
+        }
+        rule(mut v,"end-grants",p)
+        action(mut v,p,"forget-phone","Forget this device…",.Danger,.Remote(.Forget))
+    }
+    action(mut v,p,"forget-all","Forget all devices…",.Danger,.Remote(.ForgetAll))
+}

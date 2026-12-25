@@ -1,0 +1,325 @@
+/// Keep the existing rows in place when a stream arrives. thread/read, live
+/// notifications and replay all use these same rows. Markdown is read once on
+/// completion, never in the typing or scrolling path.
+namespace desktop
+
+const MAX_FEED_ROWS: u64 = 4096
+const MAX_ROW: u64 = 262144
+const MAX_TEXT: u64 = 8 * 1024 * 1024
+
+
+@derive(Copy, Eq)
+enum Role { User, Agent, Reason, Tool, Note, Failure, Checklist }
+
+struct Feed {
+    rows: Vec<Row> = [],
+    follow: bool = true,
+    list: ui.VList = ui.VList.from(MAX_FEED_ROWS,0,[],[],500.0,128.0),
+    measured_h: f32 = 500.0,
+    measured_w: f32 = 0.0,
+    by_item: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    total: u64 = 0,
+    skipped: bool = false,
+    expanded: bool = false,
+    version: u64 = 0,
+}
+
+struct Row {
+    role: Role,
+    turn: str,
+    item: str,
+    label: str = "",
+    text: str = "",
+    details: str = "",
+    blocks: Vec<Block> = [],
+    // A report can finish before the same response stops receiving Markdown.
+    preview_end: u64 = 0,
+    open: bool = false,
+    finalized: bool = false,
+    version: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum Kind { Text, Heading, Bullet, Code, Quote, Rule, Check, Cells, Link, Gen, Diff, Image }
+
+struct Block {
+    kind: Kind,
+    body: str,
+    tag: str = "",
+    report: Option<Report> = .None,
+}
+
+fn Feed.more(mut feed: Feed) { feed.pan(-feed.measured_h) }
+
+fn Feed.index(mut f: Feed, turn: str, item: str, role: Role) -> Option<u64> {
+    if turn == "" || item == "" || turn.len() > 1024 || item.len() > 1024 { return .None }
+    let key = "${turn.len()}:$turn$item"
+    if f.by_item.get_cloned(key) is .Some(ix) { return .Some(ix) }
+    if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return .None }
+    let n = f.rows.len()
+    f.by_item.insert(key,n)
+    f.rows.push(Row { turn: turn.clone(), item: item.clone(), role })
+    let _ = f.list.push(80.0,false)
+    .Some(n)
+}
+
+fn Feed.stream(mut f: Feed, turn: str, item: str, role: Role, delta: str) {
+    if delta.is_empty() { return }
+    let .Some(i) = f.index(turn,item,role) else { return }
+    if f.rows[i].finalized || f.rows[i].role != role { return }
+    let left = std.num.min(MAX_TEXT - f.total,MAX_ROW - f.rows[i].text.len())
+    let n = delta.floor_char_boundary(std.num.min(left,delta.len()))
+    if n != delta.len() { f.skipped = true }
+    if n == 0 { return }
+    let before = f.rows[i].text.len()
+    f.rows[i].text.push(delta[..n])
+    if role is .Agent { f.rows[i].commit_reports(before) }
+    f.total += n
+    f.version += 1
+    f.rows[i].version = f.version
+}
+
+fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: str, details: str, done: bool) {
+    let .Some(i) = f.index(turn,item,role) else { return }
+    let row = f.rows[i]
+    if row.finalized && !done { return }
+    let space = std.num.min(MAX_ROW, MAX_TEXT - f.total + row.text.len() + row.details.len())
+    let body = if text == "" && row.role == role { row.text.clone() } else { text.clone() }
+    let n = body.floor_char_boundary(std.num.min(space,body.len()))
+    let m = details.floor_char_boundary(std.num.min(space - n, details.len()))
+    if n != body.len() || m != details.len() { f.skipped = true }
+    let next = Row {
+        turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
+        text: body[..n].clone(), details: details[..m].clone(), finalized: done,
+        version: f.version + 1, open: row.open,
+    }
+    if role is .Agent {
+        if done { next.blocks = rich_text(next.text) }
+        else { next.commit_reports() }
+    }
+    f.total = f.total - row.text.len() - row.details.len() + n + m
+    f.version += 1
+    let _ = f.list.resize(i,estimate_height(next))
+    f.rows[i] = move next
+}
+
+/// A fresh snapshot cannot be allowed to duplicate speculative deltas. Closing
+/// frames replace their earlier text. The live suffix attaches after this snapshot.
+/// Older journals omitted prompts from the turn ledger. Their stable snapshot
+/// can fill those holes without duplicating a prompt in newer records.
+fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Null) -> str {
+    let inputs: Vec<(str,str)> = []
+    if get(snapshot,"feed") is .List { items: history } {
+        let start = history.len() - std.num.min(MAX_FEED_ROWS,history.len())
+        let bytes: u64 = 0
+        for i in start..history.len() {
+            if string(history[i],"kind") != "message" || string(history[i],"role") != "user" { continue }
+            let id = string(history[i],"id")
+            if id.len() > 1024 || id == "" { continue }
+            let text = shorten(string(history[i],"text"),MAX_ROW)
+            if bytes + text.len() > MAX_TEXT { f.skipped = true; break }
+            bytes += text.len()
+            inputs.push((id,text))
+        }
+    }
+    let active = ""
+    let .List { items: turns } = get(thread,"turns") else { return active }
+    let n = turns.len()
+    let first = n - std.num.min(n, MAX_FEED_ROWS)
+    f.skipped = first > 0
+    for i in first..n {
+        let t = turns[i]
+        let tid = string(t,"id")
+        if tid == "" || tid.len() > 1024 { continue }
+        let status = string(t,"status")
+        if status == "inProgress" { active = tid.clone() }
+        let .List { items } = get(t,"items") else { continue }
+        let present = for j in 0..std.num.min(items.len(), MAX_FEED_ROWS) {
+            if string(items[j],"type") == "userMessage" { break true }
+        } else { false }
+        if !present && i >= first && inputs.len() == n - first && status == "completed" {
+            let (uid,body) = inputs[i-first]
+            f.record(tid,uid,.User,"You",body,"",true)
+        }
+        for j in 0..std.num.min(items.len(), MAX_FEED_ROWS) {
+            if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return active }
+            f.item(tid,items[j],true)
+        }
+    }
+    active
+}
+
+fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
+    let id = string(data,"id")
+    let kind = string(data,"type")
+    match kind {
+        "userMessage" => {
+            let lines: Vec<str> = []
+            let .List { items } = get(data,"content") else { return }
+            for i in 0..std.num.min(64, items.len()) {
+                let body = string(items[i],"text")
+                if body != "" { lines.push(body) }
+            }
+            f.record(turn,id,.User,"You",std.text.join(lines,"\n"),"",done)
+        }
+        "agentMessage" => f.record(turn,id,.Agent,"Cowork",string(data,"text"),"",done)
+        "reasoning" => f.record(turn,id,.Reason,"Thinking",string(data,"text"),"",done)
+        "toolCall" => {
+            let name = string(data,"toolName")
+            let status = string(data,"state")
+            let label = if status == "" { name.clone() } else { "$name  ·  $status" }
+            let params = json_summary(data,"args")
+            let output = json_summary(data,"result")
+            f.record(turn,id,.Tool,label,params,output,done)
+        }
+        "todos" => {
+            let .List { items } = get(data,"todos") else { return }
+            let body = ""
+            for j in 0..std.num.min(100,items.len()) {
+                let status = string(items[j],"status")
+                body.push(if status == "completed" { "✓  " } else if status == "in_progress" { "›  " } else { "○  " })
+                body.push(shorten(string(items[j],"content"),256))
+                body.push("\n")
+            }
+            f.record(turn,id,.Checklist,"Plan",body,"",done)
+        }
+        "error" => f.record(turn,id,.Failure,"Error",string(data,"message"),"",done)
+        "system" | "log" => f.record(turn,id,.Note,"Activity",string(data,"line"),"",done)
+        _ => {}
+    }
+}
+
+fn json_summary(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    if x.is_null() { return "" }
+    if x.as_str() is .Some(text) { return shorten(text, 16384) }
+    shorten(x.encode(),16384)
+}
+
+/// No executable HTML or externally loaded images are admitted into a message.
+/// Text that looks like HTML is inert and a user must explicitly follow a link.
+fn rich_text(text: str) -> Vec<Block> {
+    if text.len() > 65536 { return [Block { kind: .Text, body: shorten(text,MAX_ROW) }] }
+    let doc = markdown.read(text)
+    let blocks: Vec<Block> = []
+    let kind = Kind.Text
+    let body = ""
+    let lexer = ""
+    let label = ""
+    let code = false
+    let cells: u64 = 0
+    for ev in doc.events {
+        if blocks.len() >= 255 { return [Block { kind: .Text, body: text.clone() }] }
+        match ev {
+            .Start(tag) => match tag {
+                .Heading(_) => kind = .Heading
+                .Item => kind = .Bullet
+                .BlockQuote => kind = .Quote
+                .TableHead | .TableRow => { kind = .Cells; cells = 0 }
+                .TableCell => { if cells > 0 { body.push("  │  ") }; cells += 1 }
+                .FencedCode(span) => {
+                    lexer = doc.text_of(span).to_owned().trim()
+                    kind = if lexer is "ui" | "genui" { .Gen } else if lexer == "diff" { .Diff } else { .Code }
+                    code = true
+                }
+                .IndentedCode => { code = true; kind = .Code }
+                .Link(t) => {
+                    let url = doc.text_of(t.address).to_owned()
+                    if url.len() < 2048 { label = move url }
+                }
+                _ => {}
+            }
+            .Text(span) | .Code(span) | .Html(span) | .InlineHtml(span) => body.push(doc.text_of(span))
+            .SoftBreak => body.push(" ")
+            .HardBreak => body.push("\n")
+            .Rule => blocks.push(Block { kind: .Rule, body: "" })
+            .TaskListMarker(checked) => body.push(if checked { "✓  " } else { "○  " })
+            .End(end) => match end {
+                .Paragraph | .Heading(_) | .CodeBlock | .TableRow | .TableHead | .Item => {
+                    if !body.trim_view().is_empty() {
+                        blocks.push(Block { kind, body: body.trim_end(), tag: move lexer })
+                        lexer = ""
+                    }
+                    body = ""
+                    kind = .Text
+                    code = false
+                }
+                .Link => {
+                    if !code && project_attachment(label) {
+                        blocks.push(Block { kind: .Link, body: move body, tag: move label })
+                        body = ""
+                    } else if label.starts_with("https://") && label.len() <= 2048 && !code {
+                        blocks.push(Block { kind: .Link, body: move body, tag: move label })
+                        body = ""
+                    }
+                    label = ""
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    if body != "" { blocks.push(Block { kind, body, tag: lexer }) }
+    for block in mut blocks {
+        if block.kind == .Gen && block.tag == "ui" { block.report = report_in(block.body) }
+    }
+    if blocks.is_empty() && !text.is_empty() { blocks.push(Block { kind: .Text, body: text.clone() }) }
+    blocks
+}
+fn Feed.pan(mut f: Feed, amount: f32) {
+    if !amount.is_finite() { return }
+    f.settle()
+    let _ = f.list.scroll_by(amount)
+    f.follow = f.list.offset() + ui.engine.units(f.measured_h) + 64 >= f.list.rows.total()
+}
+
+/// The two Fenwick trees in ui.VList use 1/64 point units. Maintain one
+/// estimate per row, update only visible measured heights. A growing last
+/// response cannot pull the reader away from a previous message.
+fn estimate_height(row: Row) -> f32 {
+    let lines = std.num.min(96,row.text.len()/72 + row.blocks.len())
+    if row.role is .Tool | .Reason && !row.open { return 56.0 }
+    60.0 + 21.0 * lines.to_f32()
+}
+
+fn Feed.settle(mut f: Feed) {
+    if f.follow { let _ = f.list.scroll_to(f.list.rows.total()) }
+    else { let _ = f.list.scroll_to(f.list.offset()) }
+}
+
+fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>) -> bool {
+    if f.rows.is_empty() || f.rows.len() != f.list.len() { return false }
+    let key = ui.key("shell").child("main").child("chat").child("transcript")
+    let .Some(box) = scene.rect_of(key) else { return false }
+    if !box.h.is_finite() || !box.w.is_finite() || box.h <= 0.0 || box.w <= 0.0 { return false }
+    let at = f.list.shown()
+    let changed = false
+    if std.f32.abs(f.measured_h-box.h) >= 1.0 || std.f32.abs(f.measured_w-box.w) >= 1.0 {
+        let old = f.list.offset()
+        f.measured_h = std.num.clamp(box.h,1.0,4096.0)
+        f.measured_w = box.w
+        let sizes: Vec<i64> = []
+        let heads: Vec<bool> = []
+        for i in 0..f.list.len() {
+            sizes.push(f.list.rows.height(i))
+            heads.push(false)
+        }
+        f.list = ui.VList.from(MAX_FEED_ROWS,0,sizes,heads,f.measured_h,128.0)
+        let _ = f.list.scroll_to(old)
+        changed = true
+    }
+    for i in at.first..std.num.min(at.end,f.list.len()) {
+        let .Some(rect) = scene.rect_of(key.index(i)) else { continue }
+        if rect.h <= 0.0 || !rect.h.is_finite() || rect.h > 16777216.0 { continue }
+        if f.list.resize(i,std.num.max(rect.h,44.0)) { changed = true }
+    }
+    let offset = f.list.offset()
+    f.settle()
+    changed || offset != f.list.offset()
+}
+
+fn safe_link(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 2048 || url.contains("@") || url.contains("\\") { return false }
+    for b in std.bytes.of_str(url) { if b < 33 || b == 127 { return false } }
+    url.len() > 8
+}

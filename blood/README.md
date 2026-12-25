@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh` and `drawing_fonts/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh` and `drawing_fonts/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -136,13 +136,15 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
 | `memory_tools/` | `memory_tools` | `crates/cowork-tools/` | Persistent memory, daily files and conversation recall |
 | `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
-| `harness/` | `harness` | `crates/cowork-harness/` | Started. Local Responses turns, durable claims, crash recovery, settings and journal projections |
+| `harness/` | `harness` | `crates/cowork-harness/` | Local Responses turns, durable claims, crash recovery, settings and journal projections |
 | `mobile_pair/` | `mobile_pair` | `crates/cowork-server/src/mobile_h3/` | Single-use tickets, device trust, desktop grants and request policy |
 | `mobile_tls/` | `mobile_tls` | Mobile transport and listener identity | Pinned TLS on a separate opt-in port, request framing and event streams |
-| `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP, workspace files, WebSocket replay, subscriptions, tool approvals and offline provider reads |
+| `server/` | `server` | `crates/cowork-server/` | Harness, approved tool and provider programs, browser RPC, workspaces and paired-device events |
 | `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
+| `desktop/` | `desktop` | `crates/cowork-desktop/` | [Native Blood desktop preview and scene runner](desktop/README.md) |
 | `cli/` | `cli` | `crates/cowork-cli` | Native interactive and one-shot CLI |
 | `release/` | `release` | `crates/cowork-release` | Offline release packaging, signing and verification |
+| `delivery/` | `delivery` | Desktop release packaging | [Stage a preview bundle and check local update and rollback](delivery/README.md) |
 | `updater/` | `updater` | Desktop updater | Verify manifests, version policy and archives in isolation |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -284,6 +286,12 @@ COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" bun run test ./test/rust-serv
 Use `thread/hydrate` with `includeTurns: true` to read a snapshot, turns and `journalTailSeq` without changing subscriptions. The cursor is per thread. Send it as `afterSeq` in `thread/resume` on the new WebSocket. A positive cursor replays the events strictly after it, then follows new events. An absent or zero cursor attaches at the current head. Check `replayHealth` before using a suffix. If `snapshotRequired` is true, replace your view with a fresh hydration. Use `thread/unsubscribe` to stop following that thread on one connection.
 
 The journal replays the resolution of a decision. A second client can answer only after it has subscribed to that thread and received the still-open request. The first answer settles it. An owner disconnect still interrupts the turn. The workspace and provider reads use only the development profile and bundled catalog. No login or credential probe runs. Use `cowork/session/harnessContext/set` before the next turn, `cowork/session/model/set` for the local model and `cowork/session/config/set` for `maxSteps` (1 to 16). These changes persist in the separate home.
+
+## Try the Blood desktop
+
+Build [the native application](desktop/README.md#build-and-launch) and its sibling server. A Blood CLI or desktop which starts its own server can pass the same `--enable-provider`, `--provider-program` and `--allow-provider-settings` options. `--enable-tools` opts into the full tool catalog. `--enable-mcp` permits the configured MCP servers. Each launch starts without those grants. A CLI attached to somebody else's process has no launch flags. Device access has its own control on the desktop settings page.
+
+The [packaging check](delivery/README.md#try-a-macos-build) includes the CLI in the same local installation and tries an update and rollback in a fresh directory. This preview does not change the shipping launcher.
 
 ## Try the Blood CLI
 

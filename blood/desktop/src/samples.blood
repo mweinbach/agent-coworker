@@ -1,0 +1,87 @@
+/// Local packages exercise the same readers, field identifiers and edit
+/// operations as files fetched from the session's workspace.
+namespace desktop
+
+fn office_sample(name: str) -> (str,Vec<u8>) fails { office_files.Error } {
+    if name == "comparison-csv" {
+        let csv = "Project,Owner,Progress\nCreative studio,Mira,Ready\nBriefing,Dev,Review\nRelease notes,Avery,Pending\n"
+        return ("Planning.csv",std.bytes.of_str(csv))
+    }
+    if name == "sheet-editor" {
+        let bytes = office_files.build_package([
+            ("xl/workbook.xml",r#"<workbook xmlns:r="r"><sheets><sheet name="Forecast" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels",r#"<Relationships><Relationship Id="rId1" Type="rel/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml",r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Program</t></is></c><c r="B1" t="inlineStr"><is><t>Budget</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Creative</t></is></c><c r="B2"><v>8500</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Marketing</t></is></c><c r="B3"><v>5200</v></c></row><row r="4"><c r="A4" t="inlineStr"><is><t>Total</t></is></c><c r="B4"><f>SUM(B2:B3)</f><v>13700</v></c></row></sheetData></worksheet>"#),
+        ])?
+        return ("Budget.xlsx",move bytes)
+    }
+    if name == "slides-editor" {
+        let bytes = office_files.build_package([
+            ("ppt/presentation.xml",r#"<p:presentation xmlns:p="ppt" xmlns:r="rel"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels",r#"<Relationships><Relationship Id="rId1" Type="rel/slide" Target="slides/slide1.xml"/></Relationships>"#),
+            ("ppt/slides/slide1.xml",r#"<p:sld xmlns:p="ppt" xmlns:a="drawing"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr name="Launch"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Autumn collection</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr name="Overview"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Studio launch and community preview</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#),
+        ])?
+        return ("Presentation.pptx",move bytes)
+    }
+    let bytes = office_files.build_package([
+        ("word/document.xml", r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Launch brief</w:t></w:r></w:p><w:p><w:r><w:t>Our autumn collection opens on Friday.</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Next steps</w:t></w:r></w:p><w:p><w:r><w:t>Confirm the final assets with design and send the studio invitations.</w:t></w:r></w:p></w:body></w:document>"#),
+    ])?
+    ("Launch brief.docx",move bytes)
+}
+
+fn State.load_office_scene(mut s: State, name: str) {
+    let (file,bytes) = office_sample(name) catch { e => { s.error = shorten(e.message,200); return } }
+    let stamp = s.browser.stamp
+    s.accept_job(.Document { stamp, result: try document(std.path.join(s.root,file),move bytes) })
+    if name != "word" && !s.preview.fields.is_empty() { s.begin_edit(if s.preview.fields.len() > 1 { 1 } else { 0 }) }
+}
+
+test "edited office files reopen with marks and formulas intact" {
+    for name in ["word-editor","slides-editor","sheet-editor","comparison-csv"] {
+        let s = fixture(name)
+        assert s.screen is .Preview
+        assert s.preview.fields.len() > 1
+        assert s.preview.fields[0].page == 0
+        let first = s.preview.fields[0].value.clone()
+        s.edit.set("Edited")
+        assert s.flush_editor()
+        assert s.preview.can_save()
+        let out = s.preview.edited()?
+        let again = document(s.preview.path,move out)?
+        assert again.fields.len() > 1
+        assert again.fields[0].value == first
+        assert again.fields[1].value == "Edited"
+        if name == "sheet-editor" {
+            assert again.fields.len() == 8
+            assert again.fields[7].formula.contains("SUM")
+        }
+    }
+}
+
+/// A single-page, text-bearing PDF with a real cross-reference table.
+fn sample_pdf() -> str {
+    let body = "BT /F1 15 Tf 50 120 Td (Quarterly launch notes) Tj 0 -23 Td (Final design review on Friday.) Tj ET"
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 800 800] /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${body.len()} >>\nstream\n$body\nendstream",
+    ]
+    let file = "%PDF-1.4\n"
+    let xref = "xref\n0 6\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        let offset = "${file.len()}"
+        for _ in offset.len()..10 { xref.push("0") }
+        xref.push("$offset 00000 n \n")
+        file.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    "${file}${xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${file.len()}\n%%EOF\n"
+}
+
+test "PDF previews extract a bounded text layer without opening links" {
+    let data = std.bytes.of_str(sample_pdf())
+    let d = document("Notes.pdf",move data)?
+    assert d.kind == .Plain && d.body.contains("Quarterly launch notes") && d.note.contains("PDF")
+    assert (try document("broken.pdf",std.bytes.of_str("%PDF-1.4"))).is_err()
+}

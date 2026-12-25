@@ -1,0 +1,130 @@
+/// A bounded second worker owns Office parsing, image decoding and GenUI evaluation.
+/// Neither the sidecar socket nor the native run loop waits on these operations.
+/// The worker has the monotonic clock service only. Its inputs are untrusted bytes.
+namespace desktop
+
+enum Work {
+    Export { stamp: u64, doc: Document },
+    Inspect { stamp: u64, path: str, bytes: Vec<u8> },
+    Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
+}
+
+enum Completion {
+    Exported { stamp: u64, result: Result<Document,FileError> },
+    Document { stamp: u64, result: Result<Document,FileError> },
+    Generated { stamp: u64, result: Result<Widget,FileError> },
+}
+
+fn background(work: std.sync.Channel<Work>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
+    provide { SafeSvg } {
+        let guard = visualization.RunawayGuard.new()
+        while true {
+            let .Ok(w) = try work.recv() else { return }
+            let task = match move w {
+                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
+                .Inspect { stamp, path, bytes } => {
+                    let result = try inspect_asset(path,move bytes)
+                    Completion.Document { stamp, result }
+                }
+                .Generate { stamp, source, dark, state, event } => {
+                    let result = try evaluate_ui(source,dark,state,event,mut guard)
+                    Completion.Generated { stamp, result }
+                }
+            }
+            if results.send(move task).is_err() { return }
+        }
+    }
+}
+
+fn State.accept_job(mut s: State, move job: Completion) {
+    match move job {
+        .Document { stamp, result } => {
+            if stamp != s.browser.stamp { return }
+            s.browser.busy = false
+            match move result {
+                .Ok(file) => {
+                    if !s.flush_editor() { return }
+                    if s.preview.dirty { s.error = "Save a copy or discard edits before changing files."; return }
+                    s.preview = move file
+                    s.screen = .Preview
+                    s.answer.set("")
+                    s.query.set("")
+                    s.edit.set("")
+                }
+                .Err(e) => s.error = shorten(e.message,384)
+            }
+        }
+        .Exported { stamp, result } => {
+            if !(s.saving is .Some(copy) && copy.stamp == stamp) { return }
+            match move result {
+                .Ok(file) => s.effects.push(.WriteCopy { stamp, prepared: move file })
+                .Err(e) => { s.saving = .None; s.info = ""; s.error = shorten(e.message,320) }
+            }
+        }
+        .Generated { stamp, result } => {
+            if stamp != s.widget.stamp { return }
+            s.widget.busy = false
+            match move result {
+                .Ok(ui) => { ui.stamp = stamp; s.widget = move ui }
+                .Err(e) => s.widget.error = shorten(e.message,320)
+            }
+        }
+    }
+}
+
+fn State.start_jobs(mut s: State, requests: std.sync.Channel<Work>) {
+    let queued = std.mem.take(mut s.work)
+    // Work entries can own MiB of untrusted document bytes. Move the bounded
+    // queue to the worker instead of cloning each file on the event thread.
+    for task in move queued {
+        let .Err(e) = requests.try_send(move task) else { continue }
+        let task = match move e { .Full { item } | .Closed { item } => move item }
+        match move task {
+            .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
+            .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
+            .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
+        }
+    }
+}
+
+fn State.finish_jobs(mut s: State, replies: std.sync.Channel<Completion>) -> bool {
+    let dirty = false
+    for _ in 0..4 {
+        let .Ok(result) = replies.try_recv() else { break }
+        s.accept_job(move result)
+        dirty = true
+    }
+    dirty
+}
+
+/// CPU images live on the worker. Only the host thread may upload or drop a
+/// texture. The headless and interactive paths call this same function.
+fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    if s.preview.vector is .Some(pic) {
+        let image = win.replace_image(s.texture,pic.rgba.view_of(),pic.width.to_u64(),pic.height.to_u64())
+        if image.is_none() { s.error = "Could not upload the vector preview." }
+        else { s.preview.image_id = image; s.texture = image }
+        s.preview.vector = .None
+    }
+    if s.preview.image is .Some(pic) {
+        let image = win.replace_image(s.texture,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
+        if image.is_none() { s.error = "Could not upload the image." }
+        else { s.preview.image_id = image; s.texture = image }
+        s.preview.image = .None
+    }
+    if s.preview.image_id.is_none() && !s.texture.is_none() {
+        win.release_image(s.texture)
+        s.texture = ui.ImageId.none()
+    }
+    if s.widget.image_id.is_none() && !s.generated_texture.is_none() {
+        win.release_image(s.generated_texture)
+        s.generated_texture = ui.ImageId.none()
+    }
+    s.widget.images(mut win)
+    s.generated_texture = s.widget.image_id
+}
+
+fn State.has_images(s: State) -> bool {
+    s.preview.vector.is_some() || s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
+        || (s.widget.image_id.is_none() && !s.generated_texture.is_none())
+}

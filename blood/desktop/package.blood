@@ -1,0 +1,30 @@
+/// Cowork's native Blood desktop and its headless scene runner.
+Package {
+    name: "desktop"
+    entry: "desktop.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "updater", caps: [.Fs] }
+        Dep { name: "svg" }
+        Dep { name: "office_previews" }
+        Dep { name: "sheet_edit" }
+        Dep { name: "sheet_formulas" }
+        Dep { name: "office_files" }
+        Dep { name: "image" }
+        Dep { name: "visualization" }
+        Dep { name: "js_compile" }
+        Dep { name: "client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "markdown" }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+        Dep { name: "loose" }
+    ]
+}

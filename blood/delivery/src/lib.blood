@@ -1,0 +1,90 @@
+/// Build a local development bundle and exercise delivery without running any of its programs.
+///
+/// Intentional differences from the shipping Rust / Rune packaging jobs:
+/// - Explicit, previously absent scratch root only. No system install, source launcher switch,
+///   subprocess, account lookup, OS signing, notarization, network transport or publication.
+/// - Separate bundle identity and display name. The Mac update archive still uses Cowork.app and
+///   MacOS/Cowork. Helpers keeps the CLI 'cowork' distinct on case-insensitive filesystems.
+/// - Only the three Blood programs and native metadata/resources. No Rust resource tree or runtime
+///   downloads. Windows packages the install tree without NSIS. Linux stages an AppDir and never
+///   passes its development tarball off as a Debian package or AppImage.
+/// - The release fragment is unsigned. A local rehearsal creates and destroys its own throwaway
+///   signing identity, feed and updater.Session. It never starts, replaces or registers an app.
+namespace delivery
+
+pub struct Request {
+    pub platform: str,
+    pub version: str,
+    pub binaries: str,
+    pub destination: str,
+    pub icon: str = "",
+}
+
+pub struct Programs { pub desktop: str, pub server: str, pub cli: str }
+
+pub struct Installation {
+    pub root: str,
+    pub programs: Programs,
+    pub archive: str,
+    pub targets: Vec<str>,
+}
+
+@derive(Copy, Eq)
+enum System { Mac, Windows, Linux }
+
+struct Platform { system: System, cpu: str }
+
+fn platform(key: str) -> Platform fails { updater.Error } {
+    let parts = key.split("-")
+    if parts.len() != 2 || !(parts[1] is "aarch64" | "x86_64") { fail updater.refused("Expected OS-aarch64 or OS-x86_64") }
+    let system: System = match parts[0] {
+        "macos" => .Mac
+        "windows" => .Windows
+        "linux" => .Linux
+        _ => fail updater.refused("Expected macos, windows or linux")
+    }
+    Platform { system, cpu: parts[1].clone() }
+}
+
+/// A version goes into file names and the plist as well as the update offer.
+fn check_version(version: str) fails { updater.Error } {
+    let invalid = updater.refused("Expected major.minor.patch")
+    if version.len() > 64 { fail invalid }
+    let parts = version.split(".")
+    if parts.len() != 3 { fail invalid }
+    for part in parts {
+        let value = std.num.parse_u64(part) catch { _ => fail invalid }
+        if "${value}" != part { fail invalid }
+    }
+}
+
+/// The caller owns the trusted parent. Create the leaf exclusively, including when it is empty.
+/// Cleanup is armed only after successful creation, never on an existing target.
+pub fn install(request: Request) -> Installation needs { std.sys.Fs, std.sys.Random } fails { updater.Error, std.sys.IoError } {
+    let dest = request.destination
+    if !std.path.is_abs(dest) { fail updater.refused("Provide an absolute path to a NEW scratch directory") }
+    let p = platform(request.platform)?
+    check_version(request.version)?
+    if !(std.sys.Fs.lstat(request.binaries)?.kind is .Dir) { fail updater.refused("Expected a real binary directory") }
+    std.sys.Fs.create_dir_mode(dest, 0o700)?
+    errdefer { std.sys.Fs.remove_tree(dest) ?? () }
+    let root = updater.join(dest, match p.system {
+        .Mac => "Cowork Blood.app"
+        .Windows => "Cowork Blood"
+        .Linux => "Cowork.AppDir"
+    })
+    let assets = updater.join(dest,"assets")
+    std.sys.Fs.create_dir(assets)?
+    stage(request, p.system, root)?
+    let programs = discover(root, request.platform)?
+    let archive = p.archive_name(request.version)
+    let path = updater.join(assets,archive)
+    let stats = release.pack(root,path,p.prefix(),19)?
+    let targets = collect(request,p,assets,archive,stats)?
+    if !targets.is_empty() {
+        let fragment = updater.join(assets,"updater-fragment-${request.platform}.json")
+        std.sys.write_text(fragment, describe(request,targets))?
+        rehearse(request,p,assets,targets)?
+    }
+    Installation { root, programs, archive: path, targets: [a.key.clone() for a in targets] }
+}

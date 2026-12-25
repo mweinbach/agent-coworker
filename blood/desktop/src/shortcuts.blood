@@ -1,0 +1,99 @@
+/// Window shortcuts share the reducer used by pointer and accessibility actions.
+namespace desktop
+
+fn State.search_results(s: State) -> Vec<u64> {
+    let q = s.query.value.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0..s.chats.len() {
+        let chat = s.chats[i]
+        if q == "" || chat.title.lower().contains(q) || chat.preview.lower().contains(q) { out.push(i) }
+    }
+    move out
+}
+
+fn State.move_result(mut s: State, forward: bool) {
+    if !(s.screen is .Search | .Palette) { return }
+    let count = s.search_results().len()
+    if count == 0 { s.highlighted = 0; return }
+    if forward { s.highlighted = (s.highlighted+1) % count }
+    else { s.highlighted = if s.highlighted == 0 { count-1 } else { (s.highlighted-1) % count } }
+}
+
+fn State.jump_result(mut s: State, index: u64) {
+    if !(s.screen is .Search | .Palette) { return }
+    let items = s.search_results()
+    if index < items.len() { s.select(s.chats[items[index]].id.clone()) }
+}
+
+fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
+    let collapsed = v.vp().w < 840.0
+    let cmd = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'n' },cmd,.New)
+    v.key(.Char { ch: 'k' },cmd,.Navigate(.Palette))
+    v.key(.Char { ch: 'f' },shifted,.Navigate(.Search))
+    v.key(.Char { ch: 'k' },shifted,.Settings(.Tools))
+    v.key(.Char { ch: ',' },cmd,.Settings(.General))
+    v.key(.Char { ch: 'o' },cmd,.ChooseFolder)
+    v.key(.Char { ch: 'r' },cmd,.Refresh)
+    v.key(.Char { ch: 'w' },cmd,.Quit)
+    v.key(.Char { ch: 'q' },cmd,.Quit)
+    if s.mode == .Main && !(s.screen is .Settings | .Models | .Onboarding) {
+        v.key(.Char { ch: 'b' },cmd,if collapsed { .Drawer } else { .Sidebar })
+    }
+    if show && collapsed { v.key(.Escape,ui.Mods {},.Drawer); return }
+    if s.running != "" { v.key(.Char { ch: '.' },cmd,.Interrupt) }
+    if s.screen is .Search | .Palette {
+        for i in 0..std.num.min(s.chats.len(),9) {
+            v.key(.Char { ch: '1'+i.to_u32() },cmd,.ChooseResult(i))
+        }
+        v.key(.Down,ui.Mods {},.StepResult(true))
+        v.key(.Up,ui.Mods {},.StepResult(false))
+        v.key(.Enter,ui.Mods {},.ChooseResult(s.highlighted))
+    }
+    if s.screen is .Chat && s.widget.source == "" {
+        v.key(.Char { ch: 'i' },ui.Mods { cmd: true, opt: true },.Inspector)
+        v.key(.Char { ch: 'b' },shifted,.Inspector)
+        v.key(.Char { ch: 'o' },shifted,.Attach)
+    }
+    if s.screen == .Preview {
+        v.key(.Char { ch: 's' },cmd,.SaveCopy)
+        v.key(.Char { ch: 's' },shifted,.SaveCopy)
+        v.key(.Char { ch: 'z' },cmd,.UndoFile)
+        v.key(.Char { ch: 'z' },shifted,.RedoFile)
+        v.key(.Char { ch: 'y' },cmd,.RedoFile)
+        v.key(.Char { ch: '=' },cmd,.Zoom(20))
+        v.key(.Char { ch: '-' },cmd,.Zoom(-20))
+        v.key(.Char { ch: '0' },cmd,.Zoom(100-s.preview.zoom))
+    }
+    if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
+    else if s.screen == .Preview { v.key(.Escape,ui.Mods {},.CloseFile) }
+    else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
+    else if s.widget.source != "" { v.key(.Escape,ui.Mods {},.EndWidget) }
+}
+
+test "palette jumps use only matches and preserve the selected thread for an empty search" {
+    let s = fixture("chat-demo")
+    s.act(.Navigate(.Palette))
+    s.act(.StepResult(false))
+    assert s.highlighted == s.chats.len()-1
+    s.act(.Text { input: .Search, value: "unknown title 994" })
+    assert s.highlighted == 0 && s.search_results().is_empty()
+    s.act(.ChooseResult(0))
+    assert s.active == "thread"
+    s.act(.Text { input: .Search, value: "CUSTOMER" })
+    assert s.search_results().len() == 1
+    s.act(.ChooseResult(0))
+    assert s.active == "research"
+}
+
+test "compact drawer closes when a result, project or screen is opened" {
+    let s = fixture("chat-demo")
+    s.act(.Drawer)
+    assert s.drawer && s.side
+    s.act(.Navigate(.Search))
+    assert !s.drawer && s.side && s.screen == .Search
+    s.act(.Drawer)
+    s.act(.Select(s.active.clone()))
+    assert !s.drawer && s.screen == .Chat
+}

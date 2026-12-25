@@ -34,6 +34,7 @@ test "native app null query options behave like omitted fields and required valu
         ("cowork/memory/list", r#"{"cwd":"/work","scope":null}"#),
         ("cowork/session/defaults/apply", r#"{"cwd":"/work","model":null,"threadId":null,"provider":null,"enableMcp":null,"config":{"backupsEnabled":true,"toolOutputOverflowChars":null}}"#),
         ("turn/start", r#"{"threadId":"t","input":"hello","tools":null,"retry":null,"references":null}"#),
+        ("turn/steer", r#"{"threadId":"t","turnId":"u","clientMessageId":"k","input":[{"type":"text","text":"later"}],"references":null}"#),
     ]
     for (method,raw) in cases {
         let body = std.json.Value.parse(raw)?

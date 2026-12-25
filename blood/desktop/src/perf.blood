@@ -1,0 +1,183 @@
+/// Headless scene CPU benchmarks at fixed dimensions. Excludes a window
+/// server, shader compilation, upload to the GPU and sidecar latency. Names
+/// follow the Rust UI bench. Keep timing gates opt-in to avoid flaky unit tests.
+namespace desktop
+
+const PERF_CASES: str = "open_thread\nswitch_thread\nstreaming\ntyping\nscroll\nsettings\nresize\nidle\nstreaming_burst\nsidebar_toggle\ninspector_toggle\nresize_breakpoints\ntyping_while_streaming\nscroll_full_history\noverlays\ncanvas_and_previews\nidle_with_bg_activity\nstreaming_ui"
+
+@derive(Copy)
+struct SampleStats {
+    med: u64, p95: u64, p99: u64, maximum: u64,
+    commits: u64, nodes: u64, steps: u64,
+}
+
+fn ui_perf(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let which = "all"
+    let size: u64 = 400
+    let steps: u64 = 150
+    let gate = false
+    let i: u64 = 1
+    while i < args.len {
+        let flag = args[i]
+        i += 1
+        if flag == "--check" { gate = true; continue }
+        if i >= args.len { std.sys.Stdio.eprintln("Missing a performance option value."); return 2 }
+        match flag {
+            "--case" => which = args[i].clone()
+            "--items" => size = std.num.parse_u64(args[i]) ?? return 2
+            "--steps" => steps = std.num.parse_u64(args[i]) ?? return 2
+            _ => return 2
+        }
+        i += 1
+    }
+    let cases = PERF_CASES.split("\n")
+    if which != "all" && !cases.contains(which) { std.sys.Stdio.eprintln("Unknown performance scenario."); return 2 }
+    if steps < 20 || steps > 256 || size < 100 || size > 3990 { return 2 }
+    std.sys.Stdio.eprintln("Cowork desktop • $size rows • $steps samples • Blood ui scene CPU with outline text • 1280x820")
+    let failures: u64 = 0
+    for name in cases {
+        if which != "all" && which != name { continue }
+        let .Some(stats) = measure_case(name,size,steps) else { std.sys.Stdio.eprintln("Invalid performance case: $name"); return 1 }
+        let row = loose.object([
+            ("case",loose.text(name)), ("steps",number(stats.steps)), ("sourceItems",number(size)),
+            ("medianUs",number(stats.med/1000)), ("p95Us",number(stats.p95/1000)), ("p99Us",number(stats.p99/1000)),
+            ("maxUs",number(stats.maximum/1000)), ("commits",number(stats.commits)), ("nodes",number(stats.nodes)),
+            ("renderer",loose.text("scene-cpu-outline")),
+        ]).encode()
+        std.sys.Stdio.write_out(std.bytes.of_str("$row\n")) catch {
+            _ => { std.sys.Stdio.eprintln("Could not write performance measurements."); return 2 }
+        }
+        if gate && !passes_case(name,stats) { failures += 1; std.sys.Stdio.eprintln("$name missed a UI budget.") }
+    }
+    if failures > 0 { 1 } else { 0 }
+}
+
+priv fn passes_case(name: str, stats: SampleStats) -> bool {
+    if stats.nodes < 5 || stats.nodes >= 8192 || stats.commits > stats.steps { return false }
+    match name {
+        "idle" | "idle_with_bg_activity" => stats.commits == 0 && stats.p95 <= 2000000
+        "open_thread" | "switch_thread" | "settings" => stats.med <= 8333333 && stats.p95 <= 16666666
+        _ => stats.p95 <= 8333333 && stats.maximum <= 16666666
+    }
+}
+
+priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats> needs { std.sys.Clock } {
+    if samples < 20 || samples > 256 || count > 3990 { return .None }
+    let long = fixture("chat-demo")
+    for i in 0..count {
+        let user = i % 3 == 0
+        let body = if user { "Can you check item $i?" } else { "## Review $i\n\nThree owners confirmed the current plan.\n\n- Prepare the report\n- Avoid duplicate notifications" }
+        long.feed.record("history","row-$i",if user { .User } else { .Agent },"",body,"",true)
+    }
+    long.feed.settle()
+    let state = move long
+    let other = Feed {}
+    for i in 0..count { other.record("second","choice-$i",.Agent,"Cowork","A second thread, row $i","",true) }
+    other.settle()
+    if name == "idle_with_bg_activity" {
+        for i in 0..std.num.min(state.chats.len(),4) { state.chats[i].attention = true }
+    }
+    let scene = ui.Scene.open<Msg>(8192,1280.0,820.0)
+    let streaming = name is "streaming" | "streaming_ui"
+    let document = ""
+    if streaming {
+        state.active = "perf"
+        state.running = "run"
+        state.screen = .Chat
+        document = streaming_doc(name == "streaming_ui")
+    }
+    let cursor: u64 = 0
+    let host = ui.FakeShell {}
+    let font = ui.OutlineText {}
+    for _ in 0..12 {
+        let _ = scene.step_with(state,mut host,font,draw)
+        if !state.feed.measured(scene) { break }
+        scene.invalidate()
+    }
+    let idle = host.presented
+    let times: Vec<u64> = []
+    let idle_case = name is "idle" | "idle_with_bg_activity"
+    let highest: u64 = 0
+    for i in 0..samples {
+        let before = std.sys.Clock.now()
+        match name {
+            "open_thread" | "switch_thread" => {
+                let swapped = std.mem.replace(mut state.feed,move other)
+                state.active = if i % 2 == 0 { "thread-a" } else { "thread-b" }
+                state.title = if i % 2 == 0 { "Readiness" } else { "Planning" }
+                other = move swapped
+            }
+            "streaming" | "streaming_ui" => {
+                let end = document.floor_char_boundary(document.len()*(i+1)/samples)
+                state.feed_delta(document[cursor..end])
+                cursor = end
+            }
+            "streaming_burst" => for _ in 0..12 { state.feed.stream("run","last",.Agent," more") }
+            "typing" => state.draft.set("Working through the updated project plan, part $i")
+            "typing_while_streaming" => {
+                state.draft.set("Check the second milestone $i")
+                state.feed.stream("run","last",.Agent," and the timing")
+            }
+            "scroll" | "scroll_full_history" => {
+                let distance = if name == "scroll" { 48.0 } else { ui.engine.points(state.feed.list.rows.total()) * 2.0 / samples.to_f32() }
+                state.act(.Scroll(if i*2 < samples { -distance } else { distance }))
+            }
+            "settings" => {
+                state.screen = .Settings
+                state.settings = match i % 4 { 0 => .General, 1 => .Models, 2 => .Desktop, _ => .Tools }
+            }
+            "sidebar_toggle" => state.act(.Sidebar)
+            "inspector_toggle" => state.screen = if state.screen == .Chat { .Files } else { .Chat }
+            "resize" | "resize_breakpoints" => {
+                let width: f32 = if name == "resize" { 1030.0 + (i%45).to_f32()*3.0 } else {
+                    match i % 4 { 0 => 839.0, 1 => 841.0, 2 => 1080.0, _ => 519.0 }
+                }
+                scene.input_with(mut state,.Resize { width, height: 820.0 },draw,on_scene)
+            }
+            "overlays" => state.screen = if i % 2 == 0 { .Palette } else { .Chat }
+            "canvas_and_previews" => {
+                let sample = ["word-editor","comparison-csv","sheet-editor","slides-editor"][i%4]
+                state.load_office_scene(sample)
+                if state.preview.fields.is_empty() { return .None }
+            }
+            "idle" | "idle_with_bg_activity" => {}
+            _ => return .None
+        }
+        state.feed.settle()
+        if !idle_case { scene.invalidate() }
+        let _ = scene.step_with(state,mut host,font,draw)
+        let _ = state.feed.measured(scene)
+        times.push(std.sys.Clock.now() - before)
+        highest = std.num.max(highest,scene.node_count())
+    }
+    if streaming {
+        let .Some(reply) = state.feed.rows.get_view(state.feed.rows.len()-1) else { return .None }
+        if state.error != "" || reply.text != document || reply.item != "last" { return .None }
+        if name == "streaming_ui" && !state.feed.has_report() { return .None }
+    }
+    times.sort()
+    let .Some(peak) = times.get_cloned(samples-1) else { return .None }
+    .Some(SampleStats { med: times[samples/2], p95: times[(samples*95-1)/100], p99: times[(samples*99-1)/100],
+        maximum: peak, commits: host.presented-idle, nodes: highest, steps: samples })
+}
+
+/// A mix of headings, paragraphs, links, fenced code, lists and a table.
+/// Use the actual client decoder and event reducer for each streamed update.
+priv fn State.feed_delta(mut s: State, text: str) {
+    let data = loose.object([("threadId",loose.text("perf")),("turnId",loose.text("run")),
+        ("itemId",loose.text("last")),("delta",loose.text(text))])
+    s.receive(loose.object([("method",loose.text("item/agentMessage/delta")),("params",data)]).encode())
+}
+
+priv fn streaming_doc(report: bool) -> str {
+    let body = if report { REVIEW_FENCES.clone() } else { "" }
+    let i: u64 = 0
+    while body.len() < 6150 {
+        body.push("## Frame $i\n\nThe visible transcript accounts for most of the update. Keep the older rows stable once measured.\n\n")
+        body.push("- Preserve the selected conversation\n- Limit offscreen layout\n- Keep the last paragraph in view\n\n")
+        body.push("```text\nrow $i    measure 1.03 ms   paint 0.72 ms\n```\n\n")
+        body.push("| Component | Time |\n| --- | ---: |\n| Feed | 1.03 ms |\n| Sidebar | 0.20 ms |\n\n")
+        i += 1
+    }
+    body
+}

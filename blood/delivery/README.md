@@ -1,0 +1,50 @@
+# Offline Blood desktop delivery
+
+`delivery.main` packages three already built Blood programs into a **new scratch directory**. It never starts them. The directory name is mandatory, must be absolute, and must have a trusted existing parent. An empty directory, an existing app or a link at that path is an error. Supply only your own inputs. The binaries are copied as opaque files, so the caller selects the target architecture.
+
+## Try a macOS build
+
+Run this from the repository root on Apple silicon after preparing the Blood workspace and adding the desktop package. The commands use a fresh home, build each executable and leave the opt-in bundle in the printed scratch tree. For Intel layout fixtures the target key is `macos-x86_64`.
+
+```sh
+(
+  set -eu
+  cd blood
+  scratch="$(mktemp -d /tmp/cowork-blood-delivery.XXXXXXXX)"
+  printf 'Scratch directory %s\n' "$scratch"
+  mkdir -p "$scratch/bin" "$scratch/home/.blood/bin" "$scratch/tmp"
+  ln -s "$HOME/.blood/default/blood" "$scratch/home/.blood/bin/blood"
+  env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" SCRATCH="$scratch" \
+    PATH="$scratch/home/.blood/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local /bin/sh -eu -c '
+      blood build desktop.main -o "$SCRATCH/bin/cowork-desktop" --all-errors
+      blood build server.main -o "$SCRATCH/bin/cowork-server" --all-errors
+      blood build cli.main -o "$SCRATCH/bin/cowork" --all-errors
+      blood build delivery.main -o "$SCRATCH/cowork-delivery" --all-errors
+      "$SCRATCH/cowork-delivery" macos-aarch64 1.4.0 "$SCRATCH/bin" "$SCRATCH/trial" \
+        ../crates/cowork-desktop/packaging/icons/icon.icns
+    '
+)
+```
+
+For a workspace without `desktop.main`, run `blood test delivery/` in the prepared workspace. Tests supply nonempty, inert files for all three programs. They require no GUI, real installation, private signing key or account.
+
+## Inputs and layouts
+
+The command takes the platform, a numeric `major.minor.patch` version, an input directory, a new output directory and an optional icon path. Use `aarch64` or `x86_64` for the CPU. The input names are `cowork-desktop`, `cowork-server` and `cowork`, with `.exe` on Windows. The packager checks for a local `icon.icns`, `icon.png` or `icon.ico` in the input directory when no icon argument was given. The three programs should be ordinary, nonempty files of at most 1 GiB each. Icons have a 16 MiB limit. Reads use no-follow descriptors and bounded chunks.
+
+| Platform | Development tree under the scratch root | Archive and update target |
+| --- | --- | --- |
+| `macos-aarch64`, `macos-x86_64` | `Cowork Blood.app` with its own identifier, Info.plist and Contents/Resources | `.app.tar.zst` rooted at `Cowork.app`, with `darwin-<cpu>` |
+| `windows-aarch64`, `windows-x86_64` | `Cowork Blood` with all three .exe files at its root | `.tar.zst` at the install-directory root, with `windows-<cpu>` |
+| `linux-aarch64`, `linux-x86_64` | `Cowork.AppDir` with `AppRun`, a desktop entry and the three programs in `usr/bin` | A development `.AppDir.tar.zst` checked by private extraction. Only prebuilt `Cowork.AppImage` and `Cowork.deb` inputs generate native `linux-<cpu>-appimage` and `linux-<cpu>-deb` targets |
+
+The Mac launch program is `Contents/MacOS/Cowork`. Its sibling is `cowork-server`. The CLI is `Contents/Helpers/cowork` with relative links to the same desktop and server named `cowork-desktop` and `cowork-server`. `Cowork` and `cowork` cannot share a directory on a case-insensitive volume. `delivery.discover` checks the programs, resolves bundled aliases and verifies both sibling lookups. It never executes code or consults PATH. The Linux AppRun link points into `usr/bin`. Build Mac and Linux layouts on a host with executable modes and symbolic links.
+
+## What the check proves
+
+The `assets` directory holds the development archive and, for supported updater payloads, a local `updater-fragment-*.json` with the platform, version, file names, sizes and SHA-256 digests. The CLI reads that fragment back with `release`, assembles a signed fixture manifest using a disposable in-memory key, and asks `updater` to verify it against the independent public key. Each target goes through check, stage, mock install and rollback in a new temporary session. Windows and Mac layouts are rediscovered after installation. Linux installers stay inert. Only their signed bytes and the format checks in `updater` are verified. The AppDir archive is never labeled as an installer.
+
+The key and fixture feed are discarded. The unsigned fragment stays local. No publishing, service, OS signing, production installer or replacement of a running app is involved. Remove the private scratch tree when finished. The full GUI and native OS release validation are separate checks.
+
+Focused checks from `blood/` are `blood test delivery/`, `blood check delivery/`, `blood lint delivery/` and `blood build delivery.main -o "$scratch/cowork-delivery"`. Run tests sequentially in a private fixture home.

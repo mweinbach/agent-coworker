@@ -1,0 +1,197 @@
+/// Workspace paths returned by the server are labels, not local filesystem
+/// capabilities. List, read and preview only through the authenticated sidecar.
+/// Save a copy uses a destination selected separately in an OS panel.
+namespace desktop
+
+const MAX_FILE: u64 = 12 * 1024 * 1024
+const BATCH: u64 = 80
+
+struct Entry { path: str, name: str, folder: bool, bytes: u64 }
+
+struct Browser {
+    self_refresh: bool = false,
+    folder: str = "",
+    items: Vec<Entry> = [],
+    stamp: u64 = 0,
+    busy: bool = false,
+    first: u64 = 0,
+    below_root: bool = false,
+    filter: ui.TextField = ui.TextField {},
+}
+
+fn allowed(root: str, path: str) -> bool {
+    if root == "" || !std.path.is_abs(root) || !std.path.is_abs(path) ||
+        path.len() > 4096 || path.contains("\u{0}") { return false }
+    let host = std.path.host_flavor()
+    let clean = std.path.normalize_in(host,path)
+    let dir = std.path.normalize_in(host,root)
+    clean == path && (clean == dir || std.path.is_under_in(host,clean,dir))
+}
+
+fn State.browse(mut s: State, path: str) {
+    let folder = if path == "" { s.root.clone() } else { path.clone() }
+    s.read_path(folder,true)
+}
+
+fn State.open_file(mut s: State, path: str) { s.read_path(path,false) }
+
+priv fn State.read_path(mut s: State, path: str, dir: bool) {
+    if s.link != .Open { s.error = "Connect to a workspace before reading its files."; return }
+    let full = if std.path.is_abs(path) { path.clone() } else { std.path.join(s.root,path) }
+    if !allowed(s.root,full) || s.pending.len() >= 64 || s.browser.busy {
+        s.error = "Choose a project entry after the previous preview has loaded."
+        return
+    }
+    if !dir && !s.flush_editor() { return }
+    if !dir && full == s.preview.path && s.preview.dirty { s.screen = .Preview; return }
+    if !dir && s.preview.dirty { s.error = "Save a copy or discard your edits before opening another file."; return }
+    let encoded = ""
+    std.url.encode_component(mut encoded,full)
+    let method = if dir { "fs/list" } else { "fs/preview" }
+    s.serial += 1
+    let stamp = s.serial
+    let id = "desktop-file-$stamp"
+    let uri = if dir { "/cowork/fs/list?path=$encoded" } else { "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_FILE+1}" }
+    s.pending.insert(id.clone(),Pending { method, value: full, stamp })
+    s.effects.push(.File { id, path: uri })
+    s.browser.self_refresh = false
+    s.browser.stamp = stamp
+    s.browser.busy = true
+    s.error = ""
+    s.info = ""
+}
+
+fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
+    let .Some(q) = s.pending.remove(id) else { return }
+    if !(q.method is "fs/list" | "fs/preview") || q.stamp != s.browser.stamp { return }
+    s.browser.busy = false
+    let quietly = s.browser.self_refresh
+    s.browser.self_refresh = false
+    if status != 200 && quietly { return }
+    if status != 200 {
+        s.error = match status {
+            403 => "The workspace denied access to this file."
+            404 => "That file is no longer available."
+            409 => "The file changed. Refresh the folder and try again."
+            _ => "Could not open the project file (HTTP $status)."
+        }
+        return
+    }
+    if q.method == "fs/list" {
+        if body.len() > 2097152 { s.error = "Folder listing exceeds 2 MiB."; return }
+        let .Ok(data) = try std.json.Value.parse_bytes(body.view_of()) else { s.error = "Malformed folder listing."; return }
+        let .List { items } = data else { s.error = "Invalid folder listing."; return }
+        let entries: Vec<Entry> = []
+        for i in 0..std.num.min(4096,items.len()) {
+            let name = string(items[i],"name")
+            if name == "" || name == "." || name == ".." || name.len() > 512 { continue }
+            let path = string(items[i],"path")
+            if path != std.path.join(q.value,name) || !allowed(s.root,path) { continue }
+            entries.push(Entry { path, name, folder: get(items[i],"isDirectory").as_bool() ?? false,
+                bytes: loose.count_at(items[i],"sizeBytes") ?? 0 })
+        }
+        s.browser.folder = q.value.clone()
+        s.browser.below_root = s.browser.folder != s.root
+        s.browser.items = move entries
+        s.browser.first = 0
+        s.browser.filter.set("")
+        if !quietly { s.screen = .Files }
+        return
+    }
+    if body.len() > MAX_FILE { s.error = "This preview exceeds 12 MiB. Attach the file to ask about it."; return }
+    s.browser.busy = true
+    s.work.push(.Inspect { stamp: q.stamp, path: q.value.clone(), bytes: move body })
+}
+
+fn files(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.screen is .Preview && !s.preview.path.is_empty() { document_view(s,mut v,p); return }
+    let b = s.browser
+    let folder = if b.folder == "" { s.root.clone() } else { b.folder.clone() }
+    v.col("files",ui.Box { h: .Fill, pad: ui.Insets.xy(20.0,13.0), gap: 12.0 }) { mut v =>
+        v.row("toolbar",ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            if b.below_root {
+                let up = std.path.parent(folder) ?? s.root.clone()
+                action(mut v,p,"parent","Up",.Soft,.Browse(up))
+            }
+            let style = label_style(mut v,p.text,16.0,1)
+            v.text_box("name",shorten(folder,360),.Fill,.Hug,style)
+            if !b.busy { action(mut v,p,"refresh","Refresh",.Soft,.Browse(folder.clone())) }
+        }
+        v.row("path",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            field(mut v,p,"path","Project path",s.path,.Path)
+            v.on_key(.Enter,ui.Mods {},.ViewFile(s.path.value.clone()))
+            action(mut v,p,"jump","Go to folder",.Soft,.Browse(s.path.value.clone()))
+            action(mut v,p,"view","Open",.Soft,.ViewFile(s.path.value.clone()))
+        }
+        if b.busy { line(mut v,"Reading the workspace…",p.dim) }
+        if !s.preview.path.is_empty() {
+            let file = std.path.file_name(s.preview.path) ?? s.preview.path.clone()
+            nav(mut v,p,"recent","Resume editing   ·   $file",false,.Navigate(.Preview))
+        }
+        v.scroll("entries",ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            if b.items.is_empty() && !b.busy { line(mut v,"No visible entries",p.dim) }
+            let left = std.num.min(b.first,b.items.len())
+            let end = std.num.min(left+BATCH,b.items.len())
+            if left > 0 { action(mut v,p,"older","Previous entries",.Soft,.FileRange(left - std.num.min(left,BATCH))) }
+            for i in left..end {
+                let entry = b.items[i]
+                v.row_ix(i,ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                    icon(mut v,p,"icon",if entry.folder { "folder" } else { "doc.text" })
+                    nav(mut v,p,"open",shorten(entry.name,95),false,
+                        if entry.folder { .Browse(entry.path.clone()) } else { .ViewFile(entry.path.clone()) })
+                    if !entry.folder {
+                        line(mut v,"${entry.bytes/1024} KiB",p.faint,12.0)
+                        action(mut v,p,"attach","Attach",.Soft,.Attached(entry.path.clone()))
+                    }
+                }
+            }
+            if end < b.items.len() { action(mut v,p,"next","Next entries",.Soft,.FileRange(end)) }
+        }
+    }
+}
+
+/// Only expose document actions for a path the sidecar can resolve under the
+/// workspace. External URI schemes, dot components and query strings cannot
+/// turn into native file-panel or operating-system requests.
+fn project_attachment(path: str) -> bool {
+    if path == "" || path.len() > 1024 || path.starts_with("/") || path.contains("\\")
+        || path.contains(":") || path.contains("?") || path.contains("#") || path.contains("%") { return false }
+    let parts = path.splitn("/",34)
+    if parts.len() > 32 { return false }
+    for segment in parts {
+        if segment is "" | "." | ".." || segment.len() > 255 || segment.contains("\u{0}") || segment.contains("\n") || segment.contains("\r") { return false }
+    }
+    !(format(path) is .Unknown)
+}
+
+fn State.scan_starters(mut s: State) {
+    if s.root == "" || s.link != .Open || s.browser.busy || s.pending.len() > 16 { return }
+    s.browse(s.root)
+    s.browser.self_refresh = s.browser.busy
+}
+
+fn starters_from_project(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let shown: u64 = 0
+    for i in 0..std.num.min(128,s.browser.items.len()) {
+        let e = s.browser.items[i]
+        if e.folder || e.bytes > MAX_FILE || !project_attachment(e.name) { continue }
+        if shown == 0 { line(mut v,"From this project",p.dim,13.0,1) }
+        v.row_ix(i,ui.Box { gap: 8.0, align: .Center, max_w: 692.0 }) { mut v =>
+            nav(mut v,p,"file",shorten(e.name,52),false,.ViewFile(e.path.clone()))
+            action(mut v,p,"add","Attach",.Soft,.Attached(e.path.clone()))
+        }
+        shown += 1
+        if shown == 3 { break }
+    }
+}
+
+test "workspace documents in Markdown stay inside the sidecar" {
+    assert project_attachment("plan/Outline.docx")
+    assert project_attachment("Q4.xlsx")
+    for bad in ["", "../Private.txt", "content/../Secret.md","https://invalid/data.csv","file:///tmp/part.pdf",
+        "/dev/null", "C:/Windows/private.txt", "//server/share.md", "Notes.md?download", "%2E%2E/other.tsv"] {
+        assert !project_attachment(bad)
+    }
+    let blocks = rich_text("[Preview](docs/report.docx)")
+    assert blocks.any(|part| part.kind == .Link && part.tag == "docs/report.docx")
+}

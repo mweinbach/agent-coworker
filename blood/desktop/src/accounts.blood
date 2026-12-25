@@ -1,0 +1,247 @@
+/// Sign-in uses the server's provider routes. Never open a challenge URL or
+/// inspect a selected file in response to an unsolicited notification.
+namespace desktop
+
+struct FormItem { id: str, required: bool }
+
+struct SignIn { method: str, label: str, api: bool, fields: Vec<FormItem> = [] }
+
+struct Challenge { provider: str, method: str, instructions: str, url: str }
+
+fn State.signin_methods(mut s: State, event: std.json.Value) {
+    s.methods.clear()
+    let .Object { keys,values } = get(event,"methods") else { return }
+    for i in 0..std.num.min(64,std.num.min(keys.len(),values.len())) {
+        let id = keys[i]
+        if id == "" || id.len() > 128 { continue }
+        let .List { items } = values[i] else { continue }
+        let methods: Vec<SignIn> = []
+        for k in 0..std.num.min(8,items.len()) {
+            let method = string(items[k],"id")
+            let api = string(items[k],"type") == "api"
+            let label = shorten(string(items[k],"label"),70)
+            if method == "" || method.len() > 128 || label == "" { continue }
+            if !api && string(items[k],"type") != "oauth" { continue }
+            let form: Vec<FormItem> = []
+            if get(items[k],"fields") is .List { items: fields } {
+                if fields.len() > 12 || (!api && fields.len() > 0) { continue }
+                let valid = for pos in 0..fields.len() {
+                    let x = fields[pos]
+                    let name = string(x,"id")
+                    if name.is_empty() || name.len() > 64 || form.any(|it| it.id == name) || invalid_credential(name) {
+                        break false
+                    }
+                    form.push(FormItem { id: name, required: get(x,"required").as_bool() ?? true })
+                } else { true }
+                if !valid { continue }
+            }
+            methods.push(SignIn { method, label, api, fields: move form })
+        }
+        s.methods.insert(id.clone(),move methods)
+    }
+}
+
+fn State.auth_method(s: State, provider: str, method: str) -> Option<SignIn> {
+    let .Some(choices) = s.methods.get_view(provider) else { return .None }
+    for i in 0..choices.len() {
+        if choices[i].method == method { return .Some(choices[i].clone()) }
+    }
+    .None
+}
+
+fn State.connect_provider(mut s: State, provider: str, method: str) {
+    if s.pending_auth || s.link != .Open || s.challenge.is_some() { return }
+    let .Some(entry) = s.auth_method(provider,method) else { return }
+    if entry.api {
+        if !entry.fields.is_empty() {
+            let keys: Vec<str> = []
+            for f in entry.fields { keys.push(f.id.clone()) }
+            let labels = std.text.join(keys,", ")
+            s.challenge = .Some(Challenge { provider: provider.clone(), method: method.clone(),
+                instructions: "Select a JSON file for $provider. Include one text value per requested field. Fields: $labels",
+                url: "",
+            })
+            return
+        }
+        // Explicit two step consent before the native dialog is opened.
+        s.challenge = .Some(Challenge { provider: provider.clone(), method: method.clone(),
+            instructions: "Choose a plain text file containing just the API key. Only the selected provider receives the key through this workspace server.",
+            url: "",
+        })
+        return
+    }
+    s.pending_auth = s.issue("cowork/provider/auth/authorize",loose.object([
+        ("provider",loose.text(provider)),("methodId",loose.text(method)),
+    ]),"",provider)
+}
+
+fn State.disconnect_provider(mut s: State, provider: str) {
+    if s.pending_auth || s.link != .Open || s.active != "" && s.running != "" { return }
+    for row in s.providers {
+        if row.id != provider || !row.ready { continue }
+        if s.disconnect_for != provider {
+            s.disconnect_for = provider.clone()
+            return
+        }
+        s.disconnect_for = ""
+        s.pending_auth = s.issue("cowork/provider/auth/logout",loose.object([("provider",loose.text(provider))]),"",provider)
+        return
+    }
+}
+
+fn State.continue_challenge(mut s: State) {
+    let .Some(c) = s.challenge else { return }
+    if s.pending_auth || s.link != .Open { return }
+    let .Some(entry) = s.auth_method(c.provider,c.method) else { return }
+    if entry.api || c.url == "" {
+        s.effects.push(.Credential { provider: c.provider.clone(), method: c.method.clone(), callback: !entry.api })
+    } else {
+        s.pending_auth = s.issue("cowork/provider/auth/callback",loose.object([
+            ("provider",loose.text(c.provider)),("methodId",loose.text(c.method)),
+        ]),"",c.provider)
+    }
+}
+
+fn State.pick_credential(mut s: State, provider: str, method: str, callback: bool) needs { ui.desktop.Host, std.sys.Fs } {
+    if s.pending_auth || s.link != .Open { return }
+    let .Some(c) = s.challenge else { return }
+    if c.provider != provider || c.method != method { return }
+    let .Some(current) = s.auth_method(provider,method) else { return }
+    if current.api == callback { return }
+    let config = !current.fields.is_empty()
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some(if callback { "Choose a one-time authorization code" } else if config { "Select the provider JSON file for $provider" } else { "Choose an API key file for $provider" }),
+        can_choose_directories: false, can_choose_files: true, allows_multiple: false,
+    }
+    let .Ok(found) = try ui.desktop.open_files(opts) else { s.error = "Could not open the credentials picker."; return }
+    let .Some(paths) = move found else { return }
+    if paths.len() != 1 || !std.path.is_abs(paths[0]) { return }
+    let key: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(paths[0],if config { 16384 } else { 4096 })?
+        std.text.from_utf8_slice(bytes.view_of())?.trim()
+    }
+    let .Some(value) = move key else { s.error = "Choose a small, regular UTF-8 file."; return }
+    if config {
+        let .Some(configured) = config_values(current,value) else { s.error = "The file does not match the requested provider fields."; return }
+        s.pending_auth = s.issue("cowork/provider/auth/setConfig",loose.object([("provider",loose.text(provider)),
+            ("methodId",loose.text(method)),("values",configured)]),"",provider)
+        return
+    }
+    if invalid_credential(value) {
+        s.error = "Choose a file containing exactly one line."
+        return
+    }
+    // Pending receives a provider id only. No secret can wind up in
+    // preferences, drafts, diagnostics, accessibility labels or the feed.
+    s.pending_auth = s.issue(if callback { "cowork/provider/auth/callback" } else { "cowork/provider/auth/setApiKey" },
+        loose.object([("provider",loose.text(provider)),("methodId",loose.text(method)),
+            (if callback { "code" } else { "apiKey" },loose.text(value))]),"",provider)
+}
+
+fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
+    s.pending_auth = false
+    if string(v,"provider") != provider || provider == "" { s.error = "Unexpected provider reply."; return }
+    let method = string(v,"methodId")
+    if string(v,"type") == "provider_auth_challenge" {
+        if s.auth_method(provider,method).is_none() { s.error = "The provider changed its sign-in options."; return }
+        let challenge = get(v,"challenge")
+        let url = string(challenge,"url")
+        if url != "" && (url.len() > 2048 || !url.starts_with("https://") || !safe_link(url)) {
+            s.error = "The provider returned an invalid sign-in link."
+            return
+        }
+        s.challenge = .Some(Challenge { provider: provider.clone(), method,
+            instructions: shorten(string(challenge,"instructions"),1024), url })
+        return
+    }
+    if get(v,"ok").as_bool() == .Some(true) {
+        s.challenge = .None
+        s.info = "Account settings updated."
+        s.study_models()
+    } else { s.error = "Sign-in could not be completed. Review the provider setup and try again." }
+}
+
+fn sign_in_panel(s: State, provider: Provider, mut v: ui.View<Msg>, p: Paint) {
+    if s.challenge is .Some(c) && c.provider == provider.id {
+        paragraph(mut v,"instructions",c.instructions,p.text,14.0)
+        if c.url != "" {
+            action(mut v,p,"url","Open sign-in page",.Primary,.OpenUrl(c.url.clone()))
+        }
+        let method = s.auth_method(c.provider,c.method)
+        let title = if method is .Some(entry) && !entry.fields.is_empty() { "Choose configuration file…" } else if method is .Some(m) && m.api { "Choose key file…" } else if c.url == "" { "Choose code file…" } else { "I’ve signed in" }
+        v.row("continue",ui.Box { gap: 8.0 }) { mut v =>
+            action(mut v,p,"next",title,.Soft,.ContinueAuth)
+            action(mut v,p,"cancel","Cancel",.Soft,.CancelAuth)
+        }
+    } else if s.pending_auth {
+        line(mut v,"Waiting for the server…",p.dim,13.0)
+    } else if provider.ready && s.methods.contains(provider.id) {
+        if s.disconnect_for == provider.id {
+            paragraph(mut v,"confirm","Disconnect this account from the project server?",p.text)
+            v.row("revoke",ui.Box { gap: 8.0 }) { mut v =>
+                action(mut v,p,"logout","Disconnect this account",.Danger,.SignOut(provider.id.clone()))
+                action(mut v,p,"cancel","Cancel",.Soft,.CancelAuth)
+            }
+        } else {
+            action(mut v,p,"logout","Disconnect",.Soft,.SignOut(provider.id.clone()))
+        }
+    } else if s.methods.get_view(provider.id) is .Some(methods) {
+        for i in 0..methods.len() {
+            let entry = methods[i]
+            action(mut v,p,"signin-$i",entry.label,.Soft,.Grant(provider.id.clone(),entry.method.clone()))
+        }
+    }
+}
+
+test "provider prompts stay on the selected workspace and need an explicit action" {
+    let s = State { link: .Open }
+    let event = std.json.Value.parse(r#"{"methods":{"openai":[{"id":"browser","label":"Browser","type":"oauth"},{"id":"api","label":"Use key","type":"api"}]}}"#)?
+    s.signin_methods(event)
+    s.connect_provider("unknown","browser")
+    assert s.effects.is_empty()
+    s.connect_provider("openai","api")
+    assert s.challenge.is_some() && s.effects.is_empty()
+    s.act(.CancelAuth)
+    s.connect_provider("openai","browser")
+    assert s.pending_auth && s.effects.len() == 1
+    let bad = std.json.Value.parse(r#"{"type":"provider_auth_challenge","provider":"openai","methodId":"browser","challenge":{"url":"file:///home/example","instructions":"Open this file"}} "#)?
+    s.auth_result(bad,"openai")
+    assert s.challenge.is_none()
+    assert s.effects.len() == 1
+}
+
+priv fn invalid_credential(value: str) -> bool {
+    if value.is_empty() || value.len() > 4096 { return true }
+    for c in std.bytes.of_str(value) { if c < 32 || c == 127 { return true } }
+    false
+}
+
+priv fn config_values(method: SignIn, input: str) -> Option<std.json.Value> {
+    if method.fields.is_empty() || input.len() > 16384 { return .None }
+    let .Ok(parsed) = try std.json.Value.parse(input) else { return .None }
+    let .Object { keys,values } = parsed else { return .None }
+    if keys.len() != values.len() || keys.len() > method.fields.len() { return .None }
+    let params = std.json.object()
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let .Some(v) = values[i].as_str() else { return .None }
+        if !method.fields.any(|field| field.id == name) || invalid_credential(v) || !used.insert(name.clone()) { return .None }
+        params.push(name,loose.text(v))
+    }
+    for field in method.fields {
+        if field.required && !used.contains(field.id) { return .None }
+    }
+    .Some(params.finish())
+}
+
+test "provider config requires exactly the advertised fields and never enters preferences" {
+    let entry = SignIn { method: "local", label: "Local settings", api: true, fields: [
+        FormItem { id: "endpoint", required: true }, FormItem { id: "region", required: false }
+    ] }
+    assert config_values(entry,r#"{"endpoint":"localhost"}"#).is_some()
+    assert config_values(entry,r#"{"skip_verification":"true","endpoint":"localhost"}"#).is_none()
+    assert config_values(entry,r#"{"region":"us-east"}"#).is_none()
+    assert config_values(entry,r#"{"endpoint":"foo\nbar"}"#).is_none()
+    assert config_values(entry,r#"{"endpoint":false}"#).is_none()
+}

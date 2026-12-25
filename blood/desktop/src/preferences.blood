@@ -1,0 +1,124 @@
+/// Local presentation preferences only. The sidecar owns authentication,
+/// provider-specific configuration, permission policy and the transcript.
+namespace desktop
+
+const PREFS_BASENAME: str = "desktop-preferences.json"
+
+fn State.track_project(mut s: State, path: str) {
+    if !s.persist_projects || path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return }
+    let updated: Vec<str> = [path.clone()]
+    for recent in s.projects {
+        if updated.len() >= 8 { break }
+        if recent != path { updated.push(recent.clone()) }
+    }
+    s.projects = move updated
+}
+
+priv fn State.read_preferences(mut s: State, body: str) -> bool {
+    if body.len() > 65536 { return false }
+    let .Ok(data) = try std.json.Value.parse(body) else { return false }
+    if string(data,"format") != "desktop-1" { return false }
+    s.persist_projects = get(data,"projectsEnabled").as_bool() ?? true
+    s.auto_start = get(data,"autoStart").as_bool() ?? true
+    s.dark = get(data,"dark").as_bool() ?? true
+    s.notify = get(data,"notify").as_bool() ?? false
+    s.tools = get(data,"tools").as_bool() ?? true
+    s.trace = get(data,"trace").as_bool() ?? false
+    let provider = string(data,"provider")
+    let model = string(data,"model")
+    if provider.len() <= 128 && model.len() <= 256 && !provider.contains("\u{0}") && !model.contains("\u{0}") {
+        s.provider = provider
+        s.model = model
+        s.model_input.set(s.model)
+    }
+    s.projects.clear()
+    let history = strings(data,"projects",8)
+    for i in 0..history.len() { s.track_project(history[history.len()-1-i]) }
+    s.profile_loaded = true
+    true
+}
+
+priv fn State.preference_body(s: State) -> str {
+    let paths: Vec<std.json.Value> = []
+    if s.persist_projects {
+        for i in 0..std.num.min(8,s.projects.len()) { paths.push(loose.text(s.projects[i])) }
+    }
+    loose.object([
+        ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
+        ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("tools",loose.flag(s.tools)),
+        ("trace",loose.flag(s.trace)), ("model",loose.text(s.model)), ("provider",loose.text(s.provider)),
+        ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
+    ]).encode()
+}
+
+fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" { return }
+    let file = std.path.join(s.home,PREFS_BASENAME)
+    let loaded: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,65536)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    }
+    if loaded is .Some(body) {
+        if !s.read_preferences(body) { s.info = "Some local settings could not be read. Using defaults." }
+    }
+    s.track_project(s.root)
+    if !s.auto_start { s.screen = .Workspace }
+}
+
+fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
+    if s.home == "" { s.info = "Choose a desktop home to keep these settings."; return }
+    let .Ok(stat) = try std.sys.Fs.lstat(s.home) else { s.error = "Your desktop home is not available."; return }
+    if stat.kind != .Dir { s.error = "Choose a local directory for desktop settings."; return }
+    let file = std.path.join(s.home,PREFS_BASENAME)
+    let body = s.preference_body()
+    std.sys.Fs.write_atomic(file,std.bytes.of_str(body).view_of()) catch {
+        std.sys.IoError { .. } => { s.error = "Could not save your desktop preferences."; return }
+    }
+    s.profile_loaded = true
+}
+
+/// Unsigned developer builds have neither an install target nor trusted keys.
+/// Packagers provide these values at build time. A selected manifest can
+/// supply neither the channel nor its own root of trust.
+fn developer_build() -> updater.Config { updater.Config { packaged: false, current_version: "development", target: "" } }
+
+fn State.review_release(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+    let initial = updater.initial(s.release)
+    if initial.status == "disabled" { s.release_result = .Some(move initial); return }
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Choose a signed update manifest"), can_choose_directories: false,
+        can_choose_files: true, allows_multiple: false,
+    }
+    let .Ok(chosen) = try ui.desktop.open_files(opts) else { s.error = "Could not open the update picker."; return }
+    let .Some(files) = move chosen else { return }
+    if files.len() != 1 { return }
+    let found: Option<updater.State> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(files[0],1048576)?
+        let body = std.text.from_utf8_slice(bytes.view_of())?
+        updater.check(s.release,body)?.state
+    }
+    s.release_result = .Some(match move found {
+        .Some(value) => move value
+        .None => updater.problem(s.release)
+    })
+}
+
+test "settings stay scoped, small and free of conversation or authentication data" {
+    let s = State { dark: false, tools: false, provider: "mock", model: "test", trace: true }
+    s.draft.set("Do not persist this private draft")
+    s.answer.set("or this response")
+    s.track_project("/home/example/Projects")
+    s.track_project("/home/example/Design")
+    s.track_project("/home/example/Design")
+    s.track_project("relative")
+    let data = s.preference_body()
+    assert !data.contains("private draft") && !data.contains("response")
+    let restored = State {}
+    assert restored.read_preferences(data)
+    assert restored.projects == ["/home/example/Design","/home/example/Projects"]
+    assert !restored.dark && !restored.tools && restored.trace && restored.model == "test"
+    assert !restored.read_preferences("[1]")
+    assert !restored.read_preferences(r#"{"format":"unknown"}"#)
+    let disabled = updater.initial(restored.release)
+    assert disabled.status == "disabled" && disabled.available_version.is_none()
+}

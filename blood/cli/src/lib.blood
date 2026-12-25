@@ -18,7 +18,7 @@ fn fatal(message: str) -> Error { Error { message: message.clone(), fatal: true 
 
 const MAX_INPUT: u64 = 1024 * 1024
 
-const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Isolated home, also settable via COWORK_HOME_OVERRIDE\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
+const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Isolated home, also settable via COWORK_HOME_OVERRIDE\n      --allow-provider-settings  Allow local provider setup\n      --enable-provider NAME    Allow this provider for the session\n      --provider-program NAME=FILE  Use an installed CLI by absolute path\n      --enable-tools            Enable the full local tool catalog\n      --enable-mcp              Allow explicitly configured MCP servers\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
 
 const MIGRATE_HELP: str = "Migrate legacy .agent configuration directories into .cowork\n\nUsage: cowork migrate-agent-config\n"
 
@@ -41,6 +41,8 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
         let arg = args[i]
         i += 1
         if !literals {
+            let next = parsed.options.startup.read(args,i-1) catch { client.Error { message } => fail error(message) }
+            if next >= i { i = next; continue }
             if arg == "--" { literals = true; continue }
             if arg == "--help" || arg == "-h" { parsed.help = HELP.clone(); return parsed }
             if arg == "--version" || arg == "-V" { parsed.help = "cowork 0.1.0\n"; return parsed }
@@ -112,9 +114,10 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
         if arg.len() > MAX_INPUT { fail error("This prompt exceeds 1 MiB.") }
         parsed.prompt = .Some(arg.clone())
     }
+    if !parsed.options.startup.valid() { fail error("Each provider program needs --enable-provider for the same provider.") }
     if parsed.ready_file != "" && parsed.options.url != "" { fail error("Use --attach or --url, never both.") }
-    if (parsed.options.url != "" || parsed.ready_file != "") && (parsed.options.server != "" || used.contains("--port") || parsed.options.yolo) {
-        fail error("Attaching uses an existing server. Leave out --server, --port and --yolo.")
+    if (parsed.options.url != "" || parsed.ready_file != "") && (parsed.options.server != "" || used.contains("--port") || parsed.options.yolo || !parsed.options.startup.empty()) {
+        fail error("Attaching uses an existing server. Leave out sidecar launch flags.")
     }
     parsed
 }

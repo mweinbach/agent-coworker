@@ -1,5 +1,15 @@
 namespace cli
 
+test "terminal permissions stop at -- and cannot modify another sidecar" {
+    let local = parse_args(["--enable-mcp","--enable-provider=openai","--allow-provider-settings","--","--enable-tools"])?
+    assert !local.options.startup.empty() && local.prompt == .Some("--enable-tools")
+    assert parse_args(["--","--enable-tools"])?.options.startup.empty()
+    for flag in ["--enable-provider=openai","--enable-tools","--enable-mcp","--allow-provider-settings"] {
+        assert (try parse_args(["--attach","listener.json",flag.clone()])).is_err()
+    }
+    assert (try parse_args(["--provider-program=codex-cli=relative"])).is_err()
+}
+
 test "flags can be combined and -- protects all later prompts" {
     let a = parse_args(["-cyp8765","--dir=/docs","--","--provider"] )?
     assert a.options.yolo && a.options.port == 8765 && a.options.dir == "/docs"

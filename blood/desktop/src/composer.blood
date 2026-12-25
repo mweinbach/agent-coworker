@@ -1,0 +1,161 @@
+/// Blood's native field is a one-line IME client. Keep surrounding lines in
+/// the draft so changing a line never flattens a pasted block or a retry.
+namespace desktop
+
+const MAX_DRAFT_BYTES: u64 = 262144
+
+fn State.has_draft_lines(s: State) -> bool { s.previous_lines != "" || s.following_lines != "" }
+
+fn State.has_draft_content(s: State) -> bool {
+    !s.draft.value.trim_view().is_empty() || !s.previous_lines.trim_view().is_empty()
+        || !s.following_lines.trim_view().is_empty()
+}
+
+fn State.message_length(s: State) -> u64 {
+    s.previous_lines.len()+s.draft.value.len()+s.following_lines.len()
+}
+
+fn State.draft_text(s: State) -> str {
+    if !s.has_draft_lines() { return s.draft.value.clone() }
+    let body = s.previous_lines.clone()
+    body.push(s.draft.value)
+    body.push(s.following_lines)
+    move body
+}
+
+/// Store a complete UTF-8 message with the active line in the native field.
+/// Prefix and suffix include their terminating and starting newline respectively.
+priv fn State.position_line(mut s: State, body: str, caret: u64) {
+    if caret > body.len() || body.len() > MAX_DRAFT_BYTES { return }
+    let start = if (try std.text.rfind(body[..caret],"\n")) is .Ok(k) { k+1 } else { 0 }
+    let end = std.text.find_from(body,"\n",caret) ?? body.len()
+    s.previous_lines = body[..start].clone()
+    s.following_lines = body[end..].clone()
+    s.draft.set(body[start..end])
+    s.draft.select(caret-start,caret-start)
+}
+
+priv fn normalized_message(raw: str) -> str {
+    std.text.replace(std.text.replace(raw,"\r\n","\n"),"\r","\n")
+}
+
+fn State.set_draft(mut s: State, body: str) {
+    if body.len() > MAX_DRAFT_BYTES { s.error = "Drafts can contain up to 256 KiB."; return }
+    let clean = normalized_message(body)
+    s.position_line(clean,clean.len())
+}
+
+fn State.insert_lines(mut s: State, clipboard: str) {
+    if s.screen != .Chat || s.prompt.is_some() || s.widget.source != "" || clipboard == "" { return }
+    if clipboard.len() > MAX_DRAFT_BYTES { s.error = "Clipboard text exceeds the draft limit."; return }
+    let before = s.draft.selection.start()
+    let after = s.draft.selection.end()
+    let text = normalized_message(clipboard)
+    if after > s.draft.value.len() || s.message_length() - (after-before) + text.len() > MAX_DRAFT_BYTES {
+        s.error = "This would exceed the 256 KiB draft limit."
+        return
+    }
+    let out = s.previous_lines.clone()
+    out.push(s.draft.value[..before])
+    out.push(text)
+    let cursor = out.len()
+    out.push(s.draft.value[after..])
+    out.push(s.following_lines)
+    s.position_line(out,cursor)
+}
+
+fn State.step_line(mut s: State, down: bool) {
+    if down && s.following_lines != "" {
+        let cursor = s.previous_lines.len()+s.draft.value.len()+1
+        let message = s.draft_text()
+        s.position_line(message,cursor)
+    } else if !down && s.previous_lines != "" {
+        let cursor = s.previous_lines.len()-1
+        let message = s.draft_text()
+        s.position_line(message,cursor)
+    }
+}
+
+fn State.join_line(mut s: State) {
+    if s.previous_lines == "" { return }
+    let at = s.previous_lines.len()-1
+    let full = s.previous_lines[..at].clone()
+    full.push(s.draft.value)
+    full.push(s.following_lines)
+    s.position_line(full,at)
+}
+
+fn draft_navigation(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let index = std.text.count(s.previous_lines,"\n")+1
+    let total = index + std.text.count(s.following_lines,"\n")
+    v.row("draft-lines",ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+        action(mut v,p,"review","Read all",.Soft,.ReadDraft)
+        v.space()
+        if s.previous_lines != "" { action(mut v,p,"up","↑",.Muted,.JumpLine(false)) }
+        line(mut v,"$index / $total",p.dim,12.0,1)
+        if s.following_lines != "" { action(mut v,p,"down","↓",.Muted,.JumpLine(true)) }
+        if s.previous_lines != "" { action(mut v,p,"join","Join",.Muted,.JoinLine) }
+    }
+}
+
+test "multiline drafts retain UTF-8, line breaks, blank lines and the active edit" {
+    let s = State { active: "alpha" }
+    s.set_draft("AΩB")
+    s.draft.select(1,3)
+    s.insert_lines("Review\r\n\r\nRésumé 🗒")
+    assert s.draft_text() == "AReview\n\nRésumé 🗒B"
+    assert s.draft.value == "Résumé 🗒B"
+    s.act(.JumpLine(false))
+    assert s.draft.value == ""
+    s.insert_lines("summary")
+    s.act(.JumpLine(true))
+    s.act(.JoinLine)
+    assert s.draft_text() == "AReview\nsummaryRésumé 🗒B"
+    assert s.remember_draft()
+    s.set_draft("")
+    s.restore_draft()
+    assert s.draft_text() == "AReview\nsummaryRésumé 🗒B"
+    assert s.has_draft_content()
+    let snapshot = s.draft_text()
+    s.insert_lines("!".repeat(MAX_DRAFT_BYTES))
+    assert s.draft_text() == snapshot
+    s.act(.ReadDraft)
+    assert s.reading is .Some(book) && book.text == snapshot
+}
+
+test "line breaks become outgoing text while a later edit survives turn acceptance" {
+    let s = fixture("chat-demo")
+    s.act(.Compose("Please summarize"))
+    s.act(.InsertLine)
+    s.insert_lines("the timeline.")
+    assert s.message_length() == s.draft_text().len()
+    s.act(.Send)
+    assert s.sending_text == "Please summarize\nthe timeline."
+    assert s.sending_text == s.draft_text()
+    s.act(.InsertLine)
+    assert s.sending_text != s.draft_text()
+    let edited = s.draft_text()
+    let pending = Pending { method: "turn/start", thread: s.active.clone(), stamp: s.generation }
+    s.result(pending,loose.object([("turn",loose.object([("id",loose.text("turn-id")),("status",loose.text("inProgress"))]))]))
+    assert !s.waiting && s.running == "turn-id" && s.draft_text() == edited
+    assert !s.feed.rows.is_empty()
+    let last = s.feed.rows[s.feed.rows.len()-1]
+    assert last.role is .User && last.text == "Please summarize\nthe timeline."
+}
+
+test "per-thread drafts and close checks include inactive lines and replies" {
+    let s = fixture("chat-demo")
+    s.set_draft("Project A\nLine two\n")
+    assert s.draft.value == "" && s.has_draft_content() && s.unsaved_work()
+    let other = s.chats[1].id.clone()
+    let original = s.active.clone()
+    s.act(.Select(other))
+    assert s.draft_text() == ""
+    s.act(.Compose("Independent draft"))
+    s.act(.Select(original))
+    assert s.draft_text() == "Project A\nLine two\n"
+    s.act(.JumpLine(false))
+    assert s.draft.value == "Line two"
+    s.act(.Quit)
+    assert s.verifying_exit && !s.quit
+}

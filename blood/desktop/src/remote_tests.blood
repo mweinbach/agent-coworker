@@ -1,0 +1,253 @@
+namespace desktop
+
+test "Remote Access requires fresh confirmation for every launch and never persists the listener" {
+    let s = State { link: .Open }
+    assert s.take_mobile_host() == ""
+    s.act(.Remote(.Enable))
+    assert s.remote.review.is_none()
+    s.act(.Settings(.Access))
+    assert s.remote.host == "" && s.next_mobile_host == "" && !s.reconnect
+    s.act(.Text { input: .MobileAddress, value: "8.8.8.8" })
+    s.act(.Remote(.Enable))
+    assert !s.reconnect && s.remote.review.is_none()
+    s.act(.Text { input: .MobileAddress, value: "" })
+    s.act(.Remote(.Enable))
+    assert !s.reconnect && s.remote.review.is_some()
+    s.act(.Remote(.Cancel))
+    s.act(.Remote(.Confirm))
+    assert !s.reconnect
+    s.act(.Remote(.Enable))
+    s.running = "active"
+    s.act(.Remote(.Confirm))
+    assert !s.reconnect
+    s.running = ""
+    s.act(.Remote(.Enable))
+    s.act(.Remote(.Confirm))
+    assert s.reconnect && s.take_mobile_host() == "127.0.0.1"
+    assert s.take_mobile_host().is_empty()
+}
+
+test "Remote Access accepts only canonical loopback and explicitly chosen private IPv4" {
+    let options = client.Options { dir: "/empty" }
+    assert options.mobile_host == ""
+    for host in ["127.0.0.1","192.168.0.8","172.16.0.1","172.31.8.42","10.5.5.7"] {
+        assert client.mobile_address(host)
+    }
+    for host in ["","0.0.0.0","127.1","127.000.0.1","localhost","172.15.0.1","172.32.0.1",
+        "192.169.2.1","224.0.0.1","8.8.8.8","::","0","10.0.0.1:443","10.1.2.3\n--yolo"] {
+        assert !client.mobile_address(host)
+    }
+}
+
+priv fn mobile_sample() -> std.json.Value {
+    let grants = [(key.clone(),loose.flag(false)) for key in client.device_permissions()]
+    loose.list([loose.object([
+        ("deviceId",loose.text("test-phone")),("displayName",loose.text("Test phone")),
+        ("fingerprint",loose.text("test-only-pin")),("permissions",loose.object(grants.view_of())),
+        ("lastPairedAt",loose.text("2026-12-25T00:00:00Z")),
+    ])])
+}
+
+test "Remote Access draws a bounded offline QR that a native decoder reads as the original invitation" {
+    // Checked with an independent native QR scanner. Keep this synthetic ticket
+    // separate from the live fixture, which must never be written or printed.
+    let code = "cowork-pair://${"a".repeat(644)}"
+    let .Some(rgba) = pairing_pixels(code) else { assert false; return }
+    assert rgba.len() == QR_SIZE * QR_SIZE * 4
+    assert std.enc.hex_str(std.crypto.sha256(rgba)) == "2f53efc20d4242805c4ce57738509873cb9b770e306c6a6a43adebf034f48144"
+    assert pairing_pixels("http://example.invalid").is_none()
+    assert pairing_pixels("cowork-pair://${"b".repeat(705)}").is_none()
+    assert pairing_pixels("cowork-pair://${"b".repeat(704)}").is_some()
+}
+
+test "Remote Access drops an unused or hidden invitation on navigation, timeout and disconnect" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = client.Worker.new()
+        defer w.release()
+        let s = State { link: .Open, screen: .Settings, settings: .Access }
+        s.remote.host = "127.0.0.1"
+        s.remote.showing = true
+        s.remote.accept(.Pairing { code: std.Redacted.new("cowork-pair://abc"), expires_ms: 20 },0)
+        assert s.remote.needs_image()
+        assert s.pump(w)
+        assert !s.remote.showing && !s.remote.needs_image()
+        s.remote.showing = true
+        s.act(.Settings(.General))
+        let _ = s.pump_remote(w)
+        s.remote.accept(.Pairing { code: std.Redacted.new("cowork-pair://ignored"), expires_ms: 60 },0)
+        assert !s.remote.needs_image()
+        s.remote.disconnect()
+        assert s.remote.host == "" && !s.remote.showing
+    }
+}
+
+test "Remote Access inactive control cannot redirect an old invitation or authorize a stale change" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = client.Worker.new()
+        defer w.release()
+        assert !w.manage(.Forget(""))
+        assert !w.manage(.Forget(".."))
+        assert !w.manage(.Forget("x".repeat(1025)))
+        let s = State { link: .Open, screen: .Settings, settings: .Access }
+        s.act(.Remote(.Enable))
+        s.act(.Settings(.General))
+        let _ = s.pump_remote(w)
+        s.act(.Settings(.Access))
+        s.act(.Remote(.Confirm))
+        assert !s.reconnect && s.next_mobile_host == ""
+        s.remote.host = "127.0.0.1"
+        s.remote.busy = true
+        s.act(.Remote(.Stop))
+        s.act(.Remote(.Confirm))
+        assert s.reconnect && s.take_mobile_host().is_empty()
+    }
+}
+
+test "Remote Access device controls require confirmation and accept only server readback" {
+    let s = State { link: .Open, screen: .Settings, settings: .Access }
+    s.remote.host = "127.0.0.1"
+    s.remote.accept(.Devices { port: 6400, devices: mobile_sample() },0)
+    assert s.remote.devices.len() == 1 && s.remote.port == 6400
+    for key in 0..7u64 {
+        s.act(.Remote(.Toggle(key)))
+        assert s.remote.review.is_some() && s.remote.request.is_none()
+        s.act(.Remote(.Confirm))
+        assert s.remote.request is .Some(.Set { id: "test-phone", permission, enabled: true }) && permission == key
+        assert !s.remote.devices[0].permissions[key]
+        s.remote.request = .None
+    }
+    s.act(.Remote(.Toggle(7)))
+    assert s.remote.review.is_none()
+    s.act(.Remote(.Forget))
+    s.act(.Remote(.Cancel))
+    assert s.remote.request.is_none()
+    s.act(.Remote(.Forget))
+    s.act(.Remote(.Confirm))
+    assert s.remote.request is .Some(.Forget("test-phone"))
+    s.act(.Remote(.Toggle(0)))
+    assert s.remote.review.is_none()
+    s.remote.request = .None
+    s.act(.Remote(.ForgetAll))
+    s.act(.Remote(.Confirm))
+    assert s.remote.request is .Some(.ForgetAll)
+    s.remote.accept(.Failed,0)
+    assert s.remote.devices.is_empty() && !s.remote.notice.is_empty()
+}
+
+test "Remote Access draws native settings without exposing pairing text or persisting device data" {
+    provide { std.sys.Host } {
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let home = scratch.join("prefs")?
+        std.sys.Fs.make_dir_all(home)?
+        let s = State { link: .Open, screen: .Settings, settings: .Access, root: "/example", home: home.clone() }
+        let sample = "cowork-pair://${"a".repeat(644)}"
+        for width in [520.0f32,1200.0f32] {
+            let w = ui.Scene.open<Msg>(4096,width,760.0)
+            let host = ui.FakeShell {}
+            let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+            assert semantic_ids_ok(w)
+            assert accessibility_tree(w).contains("Remote Access")
+            s.remote.host = "127.0.0.1"
+            s.remote.accept(.Devices { port: 6400, devices: mobile_sample() },0)
+            s.remote.showing = true
+            s.remote.accept(.Pairing { code: std.Redacted.new(sample.clone()), expires_ms: 300 },0)
+            assert s.remote.needs_image()
+            w.invalidate()
+            let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+            let tree = accessibility_tree(w)
+            assert semantic_ids_ok(w) && !tree.contains("cowork-pair://")
+            s.store_preferences()
+            let body = std.sys.Fs.read_text(scratch.join("prefs/desktop-preferences.json")?)?
+            let private = "${body} ${s.diagnostic_json()}"
+            assert !private.contains("test-only-pin") && !private.contains("cowork-pair://") && !private.contains("127.0.0.1")
+            s.act(.Remote(.Toggle(1)))
+            assert !s.remote.showing && !s.remote.needs_image()
+            w.invalidate()
+            let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+            assert semantic_ids_ok(w)
+            s.remote.disconnect()
+        }
+    }
+}
+
+priv fn receive_device(w: client.Worker, move action: client.DeviceAction) -> Option<client.DeviceReply> needs { std.sys.Clock } {
+    if !w.manage(move action) { return .None }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 5_000_000_000 {
+        if w.device_reply() is .Some(reply) { return .Some(reply) }
+        if w.wait(20) is .Some(.Closed(_)) { return .None }
+    }
+    .None
+}
+
+test "Remote Access uses the real desktop worker and authenticated loopback listener only on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exe = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")
+        // The working directory and workspace never supply a program for the optional check.
+        assert exe.is_none() || (exe is .Some(path) && std.path.is_abs(path))
+        let .Some(server) = exe else { return }
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let dir = scratch.join("work")?
+        let home = scratch.join("profile")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(home)?
+        for host in ["","127.0.0.1",""] {
+            let worker = client.Worker.new()
+            defer worker.release()
+            let opts = client.Options { dir: dir.clone(), name: "cowork-desktop", home: home.clone(), server: server.clone(), mobile_host: host.clone() }
+            scope {
+                let task = fork { worker.run(opts) }
+                defer task.join_ok()
+                defer worker.stop()
+                assert worker.wait(20_000) is .Some(.Ready)
+                if host == "" {
+                    assert receive_device(worker,.List) is .Some(.Failed)
+                    assert receive_device(worker,.PairingCode) is .Some(.Failed)
+                    continue
+                }
+                let .Some(.Devices { port, devices }) = receive_device(worker,.List) else { assert false; return }
+                assert port > 0 && devices.len() == 0
+                let .Some(.Pairing { code, expires_ms }) = receive_device(worker,.PairingCode) else { assert false; return }
+                assert code.expose().starts_with("cowork-pair://") && expires_ms > 0
+                // Seed one isolated device after the listener has created its private home.
+                // There are no actual session credentials or public keys in this fixture.
+                let file = std.path.join(home,".cowork/mobile-pairing/devices.json")
+                let fake = r#"{"version":1,"trustedDevices":[{"deviceId":"phone/a+b","identityPub":"fixture","fingerprint":"fixture-id","sessionTokenHash":"unusable","displayName":"Test phone","lastPairedAt":"2026-01-01T00:00:00Z","permissions":{"conversations":false,"turns":false}}]}"#
+                std.sys.Fs.write_atomic(file,std.bytes.of_str(fake).view_of())?
+                let .Some(.Devices { devices: listed, .. }) = receive_device(worker,.List) else { assert false; return }
+                assert listed.len() == 1
+                let .Some(phones) = phone_list(listed) else { assert false; return }
+                assert phones.len() == 1 && phones[0].name == "Test phone" && !phones[0].permissions.any({ flag => flag })
+                let .Some(.Devices { devices: changed, .. }) = receive_device(worker,.Set { id: "phone/a+b", permission: 0, enabled: true }) else { assert false; return }
+                let permissions = get(changed.at(0)?,"permissions")
+                assert get(permissions,"turns").as_bool() == .Some(true)
+                assert get(permissions,"conversations").as_bool() == .Some(false)
+                assert !changed.encode().contains("sessionToken")
+                let .Some(.Devices { devices: reduced, .. }) = receive_device(worker,.Set { id: "phone/a+b", permission: 0, enabled: false }) else { assert false; return }
+                assert get(get(reduced.at(0)?,"permissions"),"turns").as_bool() == .Some(false)
+                let .Some(.Devices { devices: empty, .. }) = receive_device(worker,.Forget("phone/a+b")) else { assert false; return }
+                assert empty.len() == 0
+                std.sys.Fs.write_atomic(file,std.bytes.of_str(fake).view_of())?
+                let .Some(.Devices { devices: none, .. }) = receive_device(worker,.ForgetAll) else { assert false; return }
+                assert none.len() == 0
+            }
+        }
+    }
+}
+
+test "Remote Access uploads the synthetic invitation and releases the transient texture offline" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let w = ui.Window.open(820.0,700.0,"Test",.Dark,.Headless { scale: .Scale1x })
+        defer w.close()
+        assert w.is_open()
+        let a = RemoteAccess { showing: true }
+        a.accept(.Pairing { code: std.Redacted.new("cowork-pair://synthetic"), expires_ms: 900 },0)
+        a.update_image(mut w)
+        assert !a.image.is_none() && a.pixels.is_none()
+        a.hide()
+        a.update_image(mut w)
+        assert a.image.is_none()
+    }
+}

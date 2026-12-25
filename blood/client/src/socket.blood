@@ -73,6 +73,10 @@ priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) need
             let _ = w.queued_out.fetch_sub(cmd.size(),.AcqRel)
             match move cmd {
                 .Frame(text) => write_frame(mut socket,text)?
+                .Devices(action) => {
+                    let result = peer.manage(action) ?? DeviceReply.Failed
+                    if !w.devices.try_send(move result).is_ok() { fail stalled() }
+                }
                 .File { id, path } => {
                     let (status,body) = get_workspace(peer,path)
                     if !w.deliver(.File { id, status, body }) { fail stalled() }
@@ -82,6 +86,61 @@ priv fn Worker.exchange(w: Worker, mut socket: http.WsConn, peer: Endpoint) need
         if read_frame(mut socket)? is .Some(text) {
             if !w.deliver(.Frame(text)) { fail stalled() }
         }
+    }
+}
+
+/// The positions are shared with the desktop's seven permission controls. The caller
+/// can change one boolean per operation, never send a whole stale permissions snapshot.
+pub fn device_permissions() -> Vec<str> {
+    ["turns","serverRequests","providerAuth","mcpAuth","workspaceSettings","backups","conversations"]
+}
+
+priv fn Endpoint.manage(peer: Endpoint, action: DeviceAction) -> Option<DeviceReply>
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.HostLookup } {
+    let .Some(mobile) = peer.mobile else { return .None }
+    if action is .PairingCode {
+        return .Some(.Pairing { code: mobile.ticket.clone(), expires_ms: mobile.expires_ms })
+    }
+    // Always use the validated numeric desktop origin. Never send the administrator
+    // token to the phone URL, the browser RPC endpoint, or a redirect.
+    let root = "${peer.origin}/mobile-h3/trusted"
+    if !(action is .List) {
+        let change = match action {
+            .ForgetAll => http.ClientRequest.delete(root)
+            .Forget(id) => http.ClientRequest.delete("${root}/${device_segment(id)}")
+            .Set { id, permission, enabled } => {
+                let keys = device_permissions()
+                if permission >= keys.len() { return .None }
+                let patch = loose.object([("permissions",loose.object([(keys[permission].clone(),loose.flag(enabled))]))])
+                http.ClientRequest.patch("${root}/${device_segment(id)}/permissions").with_json_body(patch.encode())
+            }
+            _ => return .None
+        }
+        let _ = mobile.request(move change) ?? return .None
+    }
+    let result = mobile.request(http.ClientRequest.get(root)) ?? return .None
+    let devices = loose.member(result,"trustedDevices") ?? return .None
+    if !(devices is .List { .. }) { return .None }
+    .Some(.Devices { port: mobile.port, devices })
+}
+
+priv fn device_segment(id: str) -> str {
+    let segment = ""
+    std.enc.push_percent(mut segment,id,.Component)
+    segment
+}
+
+priv fn Mobile.request(m: Mobile, move raw: http.ClientRequest) -> Option<std.json.Value>
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.HostLookup } {
+    let request = raw.with_timeout(http.ClientTimeout { total_ms: 2_000 }).with_bearer(m.admin.expose()) ?? return .None
+    provide { http.TlsNone } {
+        let response = http.HttpStream.open(request,http.StreamConfig {
+            allow_http: true, allow_private_ips: true, max_body_bytes: .Some(512 * 1024),
+        }) ?? return .None
+        defer response.close()
+        if response.status() != 200 { return .None }
+        let bytes = response.read_all_bytes() ?? return .None
+        (try std.json.Value.parse_bytes(bytes)).ok()
     }
 }
 

@@ -1,0 +1,88 @@
+/// An advisory marker detects an abnormal exit, including a forced termination
+/// or loss of power. Concurrent windows never claim each other's marker. Neither
+/// marker records narrative content, system environment or crash memory.
+namespace desktop
+
+@derive(Copy,Eq)
+enum Marker { Disabled, Owner, Secondary }
+
+struct RunMarker { handle: std.os.Fd }
+
+fn start_marker(home: str, mut s: State) -> Option<RunMarker> needs { std.sys.Fs } {
+    if home == "" { return .None }
+    let .Ok(stat) = try std.sys.Fs.lstat(home) else { return .None }
+    if stat.kind != .Dir { return .None }
+    let path = std.path.join(home,".desktop-running-v1")
+    let .Ok(fd) = try std.sys.Fs.open(path,.ReadWriteCreateNoFollow) else { return .None }
+    let .Ok(_) = try std.sys.Fs.lock(fd,.ExclusiveNonBlocking) else {
+        s.collector = .Secondary
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let .Ok(file) = try std.sys.Fs.lstat(path) else { std.sys.Fs.close_quiet(move fd); return .None }
+    if file.kind != .File || file.nlink > 1 || file.len > 1 { std.sys.Fs.close_quiet(move fd); return .None }
+    let was_running = file.len == 1
+    if !was_running && (try std.sys.Fs.write_all(fd,[1])).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    s.collector = .Owner
+    s.previous_exit_unclean = was_running
+    if was_running { s.info = "The previous window closed unexpectedly. Check your most recent conversation before retrying." }
+    .Some(RunMarker { handle: move fd })
+}
+
+fn finish_marker(move run: Option<RunMarker>) needs { std.sys.Fs } {
+    match move run {
+        .None => {}
+        .Some(marker) => {
+            let RunMarker { handle } = move marker
+            let _cleared = (try std.sys.Fs.truncate(handle,0)).is_ok()
+            std.sys.Fs.close_quiet(move handle)
+        }
+    }
+}
+
+/// Built from an allowlist. In particular do not include a provider's raw
+/// message or any general-purpose diagnostic operation on the reducer.
+fn State.diagnostic_json(s: State) -> str {
+    loose.object([
+        ("format",loose.text("desktop-diagnostics-1")),
+        ("version",loose.text(s.release.current_version)), ("packaged",loose.flag(s.release.packaged)),
+        ("sessionGuard",loose.text(match s.collector { .Disabled => "disabled", .Owner => "active", .Secondary => "busy" })),
+        ("previousExitUnclean",loose.flag(s.previous_exit_unclean)), ("online",loose.flag(s.link == .Open)),
+        ("turnRunning",loose.flag(s.running != "")), ("questions",number(if s.prompt.is_some() { 1 } else { 0 })),
+        ("pending",number(s.pending.len())), ("threads",number(s.chats.len())),
+        ("feedRows",number(s.feed.rows.len())), ("historyClipped",loose.flag(s.feed.skipped)),
+        ("visibleFeedRows",number(s.feed.list.shown().end - s.feed.list.shown().first)),
+        ("jobs",number(s.work.len())), ("tools",loose.flag(s.tools)), ("dark",loose.flag(s.dark)),
+        ("reconnects",number(s.generation)),
+    ]).encode()
+}
+
+fn State.export_diagnostics(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
+    let opts = ui.desktop.SaveFileOptions { title: .Some("Save local diagnostics"), default_name: .Some("cowork-diagnostics.json"), allowed_extensions: ["json"] }
+    let .Ok(choice) = try ui.desktop.save_file(opts) else { s.error = "A native save dialog is unavailable."; return }
+    let .Some(file) = move choice else { return }
+    if !file.ends_with(".json") || !std.path.is_abs(file) { s.error = "Choose a JSON file."; return }
+    let .Ok(fd) = try std.sys.Fs.open(file,.CreateNew) else { s.error = "Choose a new file name. Existing reports are never overwritten."; return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let report = s.diagnostic_json()
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(report).view_of())).is_err() { s.error = "Could not finish writing the report."; return }
+    s.info = "Saved a local diagnostics report."
+}
+
+test "abnormal-exit reports contain operational counters and no project or transcript text" {
+    let s = fixture("chat-demo")
+    s.previous_exit_unclean = true
+    s.error = "private_error"
+    s.draft.set("private_draft")
+    let text = s.diagnostic_json()
+    let parsed = std.json.Value.parse(text)?
+    assert get(parsed,"previousExitUnclean").as_bool() == .Some(true)
+    assert get(parsed,"online").as_bool() == .Some(true)
+    assert loose.count_at(parsed,"feedRows") == .Some(s.feed.rows.len())
+    for secret in ["private_error","private_draft",s.root.clone(),s.title.clone(),s.feed.rows[0].text.clone()] {
+        assert !text.contains(secret)
+    }
+}

@@ -1,0 +1,506 @@
+/// The view records intents here. The main thread drains effects outside draw, including
+/// server requests, project changes and all native panels.
+namespace desktop
+
+@derive(Copy, Eq)
+enum Page { Chat, Search, Settings, Files, Preview, Models, Workspace, Activity, Palette, Onboarding, Progress, Projects }
+
+@derive(Copy, Eq)
+enum Section { Connectors, ProtocolServers, General, Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
+
+@derive(Copy, Eq)
+enum Link { Offline, Starting, Open }
+
+@derive(Copy, Eq)
+enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress }
+
+@derive(Copy,Eq)
+enum Mode { Main, Quick, Utility, Thread }
+
+struct State {
+    mode: Mode = .Main,
+    root: str = "",
+    release: updater.Config = developer_build(),
+    release_result: Option<updater.State> = .None,
+    profile_loaded: bool = false,
+    previous_exit_unclean: bool = false,
+    collector: Marker = .Disabled,
+    persist_projects: bool = true,
+    auto_start: bool = true,
+    home: str = "",
+    server: str = "",
+    endpoint: str = "",
+    link: Link = .Offline,
+    screen: Page = .Chat,
+    settings: Section = .General,
+    remote: RemoteAccess = RemoteAccess {},
+    next_mobile_host: str = "",
+    show_topics: bool = false,
+    side: bool = true,
+    drawer: bool = false,
+    highlighted: u64 = 0,
+    dark: bool = true,
+    files_open: bool = false,
+    show_archived: bool = false,
+    error: str = "",
+    info: str = "",
+    quit: bool = false,
+    verifying_exit: bool = false,
+    discard_requested: bool = false,
+    reconnect: bool = false,
+    ready_once: bool = false,
+    trace: bool = false,
+    tools: bool = true,
+    active: str = "",
+    title: str = "New chat",
+    chats: Vec<Chat> = [],
+    resources: Catalog = Catalog {},
+    memory_draft: ui.TextField = ui.TextField {},
+    extensions: Registry = Registry {},
+    notify: bool = false,
+    projects: Vec<str> = [],
+    recent: Vec<str> = [],
+    feed: Feed = Feed {},
+    browser: Browser = Browser {},
+    preview: Document = Document {},
+    reading: Option<ReadMessage> = .None,
+    copy_request: Option<str> = .None,
+    saving: Option<SaveRequest> = .None,
+    texture: ui.ImageId = ui.ImageId.none(),
+    generated_texture: ui.ImageId = ui.ImageId.none(),
+    work: Vec<Work> = [],
+    widget: Widget = Widget {},
+    drafts: std.BTreeMap<str,Draft> = std.BTreeMap.new(),
+    draft: ui.TextField = ui.TextField {},
+    previous_lines: str = "",
+    following_lines: str = "",
+    paste_requested: bool = false,
+    references: Vec<Mention> = [],
+    attachments: Vec<str> = [],
+    answer: ui.TextField = ui.TextField {},
+    query: ui.TextField = ui.TextField {},
+    path: ui.TextField = ui.TextField {},
+    rename: ui.TextField = ui.TextField {},
+    edit: ui.TextField = ui.TextField {},
+    model_input: ui.TextField = ui.TextField {},
+    model: str = "",
+    provider: str = "",
+    choices: Vec<Model> = [],
+    providers: Vec<Provider> = [],
+    methods: std.BTreeMap<str,Vec<SignIn>> = std.BTreeMap.new(),
+    provider_state: std.BTreeMap<str,(bool,str)> = std.BTreeMap.new(),
+    disconnect_for: str = "",
+    pending_auth: bool = false,
+    challenge: Option<Challenge> = .None,
+
+    waiting: bool = false,
+    starting: bool = false,
+    running: str = "",
+    elapsed: str = "",
+    prompt: Option<Decision> = .None,
+    questions: Vec<Decision> = [],
+    pending: std.BTreeMap<str,Pending> = std.BTreeMap.new(),
+    serial: u64 = 0,
+    launch: str = "",
+    effects: Vec<Effect> = [],
+    list_generation: u64 = 0,
+    generation: u64 = 0,
+    retry_id: str = "",
+    retry_payload: str = "",
+    sending_text: str = "",
+    sent_refs: Vec<Mention> = [],
+    sending_files: Vec<str> = [],
+    start_token: str = "",
+    loading: bool = false,
+    new_thread: bool = false,
+    watch: u64 = 0,
+}
+
+struct Chat {
+    id: str,
+    title: str,
+    preview: str = "",
+    model: str = "",
+    provider: str = "",
+    pinned: bool = false,
+    archived: bool = false,
+    unread: bool = false,
+    attention: bool = false,
+}
+
+struct Draft { text: str, files: Vec<str>, mentions: Vec<Mention> = [] }
+
+struct Provider { id: str, name: str, model: str, status: str, ready: bool }
+
+struct Model { id: str, label: str, provider: str }
+
+struct Decision {
+    id: protocol.FrameId,
+    request: str,
+    ticket: u64,
+    thread: str,
+    command: str = "",
+    reason: str = "",
+    question: str = "",
+    options: Vec<str> = [],
+    dangerous: bool = false,
+    sent: bool = false,
+    turn: str = "",
+    heading: str = "",
+    detail: str = "",
+    folder: str = "",
+    kind: str = "",
+}
+
+struct Pending { method: str, thread: str = "", value: str = "", stamp: u64 = 0 }
+
+enum Effect {
+    WriteCopy { stamp: u64, prepared: Document },
+    Send(str),
+    File { id: str, path: str },
+    Folder,
+    Attach,
+    Credential { provider: str, method: str, callback: bool },
+    Notify,
+    SaveDiagnostics,
+    Remember,
+    CheckRelease,
+    OpenUrl(str),
+    SaveCopy,
+}
+
+enum Msg {
+    Remote(RemoteAction),
+    InspectText(RowKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
+    UndoFile, RedoFile,
+    Topics,
+    ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
+    Command(str), Mention(str,str,u64), Unmention(u64),
+    InsertLine, JumpLine(bool), JoinLine, PasteLines, ReadDraft,
+    ReloadResources, RequestChange(u64,u64), ApplyChange(u64,u64), CancelChange, CreateMemory,
+    Grant(str,str), SignOut(str), ContinueAuth, CancelAuth, RefreshModels,
+    ExportDiagnostics, ExtensionCatalog, ToggleExtension(ExtensionEdit), Notifications, TestNotification,
+    ClearProjects, KeepProjects, Startup,
+    Draft(ui.FieldChange), Text { input: Input, value: str }, Error(str), New, Sidebar, Inspector,
+    Drawer, StepResult(bool), ChooseResult(u64),
+    Navigate(Page), Settings(Section), Select(str), Refresh, Compose(str), Send, Interrupt,
+    Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
+    UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
+    Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Reply(u64,str), PickAnswer(u64,u64),
+    Theme(bool), CheckRelease, More, Quit, Dismiss,
+    Expand(u64), Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
+    Browse(str), ViewFile(str), FilePage(i32), Sheet(u64), ChangeBlock(u64), GridMove(i32,i32), WalkCells(i32,i32), EditEmpty(u64,u64), CommitEdit, SaveCopy, Zoom(i32), CloseFile,
+    FileRange(u64), ResetFile, SearchText, EndWidget,
+    Generate { row: u64, part: u64 }, WidgetEvent { stamp: u64, key: u64 },
+}
+
+fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    s.act(move msg)
+}
+
+fn State.act(mut s: State, move msg: Msg) {
+    if s.drawer && msg is .Navigate(_) | .Select(_) | .Workspace(_) | .Settings(_) | .New | .ChooseFolder {
+        s.drawer = false
+    }
+    match move msg {
+        .Remote(action) => s.remote_action(move action)
+        .Error(error) => s.error = move error
+        .Dismiss => { s.error = ""; s.info = "" }
+        .InspectText(key) => s.inspect_reply(key)
+        .CopyText(key) => s.copy_reply(key,.None)
+        .CopyCode { key, block } => s.copy_reply(key,.Some(block))
+        .CopyCurrent => if s.reading is .Some(page) { s.copy_request = .Some(page.text.clone()) }
+        .ExitReader => s.reading = .None
+        .Quit => {
+            if s.unsaved_work() {
+                if !s.verifying_exit { s.error = ""; s.info = "" }
+                s.verifying_exit = true
+            }
+            else { s.quit = true }
+        }
+        .ConfirmClose => if s.verifying_exit { s.quit = true }
+        .KeepOpen => { s.verifying_exit = false; s.discard_requested = false }
+        .DiscardPreview => if s.discard_requested { s.discard_requested = false; s.forget_preview() }
+        .KeepPreview => s.discard_requested = false
+        .ResolveTurn => { s.verifying_exit = false; s.screen = .Chat }
+        .Expand(i) => if i < s.feed.rows.len() { s.feed.rows[i].open = !s.feed.rows[i].open; s.feed.version += 1 }
+        .Scroll(delta) => s.feed.pan(delta)
+        .Latest => { s.feed.follow = true; s.feed.settle() }
+        .ToggleDetails => s.feed.expanded = !s.feed.expanded
+        .OpenUrl(url) => if safe_link(url) { s.effects.push(.OpenUrl(url)) }
+        .Sidebar => s.side = !s.side
+        .Drawer => s.drawer = !s.drawer
+        .StepResult(forward) => s.move_result(forward)
+        .ChooseResult(position) => s.jump_result(position)
+        .Inspector => { s.files_open = !s.files_open; if s.files_open { s.browse("") } }
+        .Browse(path) => s.browse(path)
+        .ViewFile(path) => s.open_file(path)
+        .FileRange(n) => s.browser.first = n
+        .Sheet(i) => s.show_sheet(i)
+        .FilePage(delta) => s.next_page(delta)
+        .Zoom(delta) => s.preview.zoom = std.num.clamp(s.preview.zoom + std.num.clamp(delta,-100,100),40,220)
+        .ChangeBlock(i) => s.begin_edit(i)
+        .GridMove(y,x) => s.shift_grid(y,x)
+        .WalkCells(y,x) => s.walk_cells(y,x)
+        .EditEmpty(y,x) => s.select_blank(y,x)
+        .CommitEdit => s.commit_edit()
+        .UndoFile => s.undo_edit(false)
+        .RedoFile => s.undo_edit(true)
+        .SaveCopy => if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
+        .CloseFile => if s.flush_editor() { s.screen = .Files }
+        .ResetFile => {
+            if s.pending_file_changes() { s.discard_requested = true }
+            else { s.forget_preview() }
+        }
+        .SearchText => {}
+        .EndWidget => { s.screen = .Chat; s.widget = Widget {} }
+        .Generate { row, part } => s.open_widget(row,part)
+        .WidgetEvent { stamp, key } => s.widget_event(stamp,key)
+
+        .Navigate(page) => {
+            s.show_topics = false
+            if page != .Preview && s.screen == .Preview && !s.flush_editor() { return }
+            if page == .Files && s.browser.items.is_empty() && !s.browser.busy { s.browse("") }
+            if page is .Chat && s.screen is .Onboarding { s.effects.push(.Remember) }
+            s.screen = page
+            s.query.set("")
+            s.highlighted = 0
+            if page is .Settings | .Models | .Onboarding { s.study_models() }
+        }
+        .Topics => s.show_topics = !s.show_topics
+        .Settings(tab) => {
+            s.show_topics = false
+            s.disconnect_for = ""
+            s.screen = .Settings
+            s.settings = tab
+            if tab is .Agents | .Connectors | .ProtocolServers | .Memory { s.read_resources() }
+            if tab == .Tools { s.read_extensions() }
+            if tab is .Models { s.study_models() }
+        }
+        .New => { s.mode = if s.mode is .Thread { .Main } else { s.mode }; s.select("") }
+        .Refresh => s.refresh()
+        .Select(id) => s.select(id)
+        .Command(name) => s.run_command(name)
+        .Mention(kind,id,rev) => s.pin_mention(kind,id,rev)
+        .Unmention(i) => if i < s.references.len() { let .Ok(_) = try s.references.remove(i) else { return } }
+        .InsertLine => s.insert_lines("\n")
+        .PasteLines => s.paste_requested = s.screen == .Chat && s.prompt.is_none() && s.widget.source == ""
+        .ReadDraft => s.open_reader("Message draft",s.draft_text())
+        .JumpLine(down) => s.step_line(down)
+        .JoinLine => s.join_line()
+        .Draft(change) => {
+            if change.text.len() > 262144 { s.error = "Keep your message under 256 KiB."; return }
+            let _ = s.draft.apply_change(change)
+            if s.message_length() > MAX_DRAFT_BYTES {
+                s.error = "Drafts can contain up to 256 KiB."
+                s.draft.set(shorten(s.draft.value,MAX_DRAFT_BYTES - s.previous_lines.len() - s.following_lines.len()))
+            }
+            if !s.has_draft_lines() && s.draft.value == "@" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
+        }
+        .Text { input, value } => {
+            let value = shorten(value, 4096)
+            match input {
+                .Search | .Find => { s.query.set(value); s.highlighted = 0 }
+                .NewMemory => s.memory_draft.set(value)
+                .Answer => s.answer.set(value)
+                .Path => s.path.set(value)
+                .Title | .Name => s.rename.set(value)
+                .Preview | .Formula => s.edit.set(value)
+                .Model => s.model_input.set(value)
+                .MobileAddress => { s.remote.review = .None; s.remote.address.set(shorten(value,32)) }
+                .Compose => s.set_draft(value)
+                .Secret => {}
+            }
+        }
+        .Compose(value) => s.set_draft(value)
+        .Send => s.send()
+        .Interrupt => s.interrupt()
+        .PickAnswer(ticket,index) => if s.prompt is .Some(q) && q.ticket == ticket && !q.sent && index < q.options.len() {
+            s.answer.set(q.options[index])
+        }
+        .Reply(ticket,answer) => s.decide(ticket,.None,answer)
+        .Approve(ticket,on) => s.decide(ticket,.Some(on),"")
+        .Retry => s.retry()
+        .Pin(pin) => s.set_flag("thread/pinned/set","pinned",pin)
+        .Archive(on) => s.set_flag("thread/archived/set","archived",on)
+        .Rename => s.rename_chat()
+        .Fork => s.fork_chat()
+        .ToggleArchived => s.show_archived = !s.show_archived
+        .ChooseFolder => s.effects.push(.Folder)
+        .Workspace(path) => {
+            if s.pending_auth { s.error = "Complete the account action before switching folders."; return }
+            if s.saving.is_some() { s.error = "Finish saving the copy before changing projects."; return }
+            if !s.flush_editor() { return }
+            if s.preview.dirty { s.error = "Save a copy or discard your local file edits first."; return }
+            if !std.path.is_abs(path) || path.len() > 4096 || path.contains("\u{0}") {
+                s.error = "Choose an absolute project path."
+                return
+            }
+            if s.running != "" || s.waiting || s.prompt.is_some() {
+                s.error = "Finish this turn before changing projects."
+                return
+            }
+            if path == s.root && s.link is .Open { s.screen = .Chat; return }
+            if !s.remember_draft() { return }
+            s.root = path
+            s.track_project(s.root)
+            s.screen = .Chat
+            s.active = ""
+            s.chats.clear()
+            s.browser = Browser {}
+            s.extensions = Registry {}
+            s.resources = Catalog {}
+            s.memory_draft.set("")
+            s.reading = .None
+            s.copy_request = .None
+            s.preview = Document {}
+            s.widget = Widget {}
+            s.challenge = .None
+            s.disconnect_for = ""
+            s.pending_auth = false
+            s.methods.clear()
+            s.work.clear()
+            s.path.set(s.root)
+            s.feed = Feed {}
+            s.restore_draft()
+            s.reconnect = true
+            s.effects.push(.Remember)
+        }
+        .Reconnect => {
+            if s.running != "" || s.waiting || s.prompt.is_some() {
+                s.error = "Finish this turn before reconnecting."
+            } else { s.reconnect = true }
+        }
+        .UseModel(i) => {
+            let .Some(model) = s.choices.get_view(i) else { return }
+            s.provider = model.provider.clone()
+            s.model_input.set(model.id)
+            s.set_model()
+        }
+        .SetModel => s.set_model()
+        .ToggleTools => { s.tools = !s.tools; s.effects.push(.Remember) }
+        .Trace => {
+            s.trace = !s.trace
+            for row in mut s.feed.rows { if row.role is .Tool | .Reason { row.open = false } }
+            s.effects.push(.Remember)
+        }
+        .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
+        .ExtensionCatalog => s.read_extensions()
+        .ToggleExtension(edit) => s.toggle_extension(edit)
+        .Notifications => { s.notify = !s.notify; s.effects.push(.Remember) }
+        .TestNotification => if s.notify { s.effects.push(.Notify) }
+        .ClearProjects => { s.projects.clear(); s.effects.push(.Remember) }
+        .KeepProjects => {
+            s.persist_projects = !s.persist_projects
+            if !s.persist_projects { s.projects.clear() }
+            s.effects.push(.Remember)
+        }
+        .Startup => { s.auto_start = !s.auto_start; s.effects.push(.Remember) }
+        .Grant(provider,method) => s.connect_provider(provider,method)
+        .SignOut(provider) => s.disconnect_provider(provider)
+        .ContinueAuth => s.continue_challenge()
+        .CancelAuth => { if !s.pending_auth { s.challenge = .None; s.disconnect_for = "" } }
+        .ReloadResources => s.read_resources()
+        .RequestChange(stamp,at) => s.ask_change(stamp,at)
+        .ApplyChange(stamp,at) => s.apply_change(stamp,at)
+        .CancelChange => s.resources.confirmation = .None
+        .CreateMemory => s.create_memory()
+        .RefreshModels => s.study_models()
+        .Theme(dark) => { s.dark = dark; s.effects.push(.Remember) }
+        .SettingsSave => s.effects.push(.Remember)
+        .CheckRelease => s.effects.push(.CheckRelease)
+        .Attach => s.effects.push(.Attach)
+        .Attached(path) => {
+            if !allowed(s.root,path) { s.error = "Attach a file from the current project."; return }
+            if s.attachments.len() >= 8 || path.len() > 4096 || path.is_empty() || path.contains("\u{0}") {
+                s.error = "Attach at most eight workspace files."
+                return
+            }
+            if !s.attachments.contains(path) { s.attachments.push(move path) }
+        }
+        .Detach(i) => if i < s.attachments.len() { let _ = s.attachments.remove(i) ?? "" }
+        .More => s.feed.more()
+    }
+}
+
+/// Dynamic keys are tree ordered. Drafts never move between workspaces or threads.
+/// Protect the composer from failed sends. Only a successful turn/start can clear it.
+fn State.draft_key(s: State) -> str { "${s.root.len()}:${s.root}${s.active}" }
+
+fn State.remember_draft(mut s: State) -> bool {
+    let key = s.draft_key()
+    if s.message_length() == 0 && s.attachments.is_empty() && s.references.is_empty() { let _ = s.drafts.remove(key); return true }
+    if s.drafts.len() >= 48 && !s.drafts.contains(key) {
+        s.error = "Too many drafts. Send or clear an older draft."
+        return false
+    }
+    s.drafts.insert(key,Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() })
+    true
+}
+
+fn State.restore_draft(mut s: State) {
+    let key = s.draft_key()
+    let draft = s.drafts.remove(key) ?? Draft { text: "", files: [] }
+    s.set_draft(draft.text)
+    s.attachments = move draft.files
+    s.references = move draft.mentions
+}
+
+fn State.select(mut s: State, id: str) {
+    if !s.flush_editor() { return }
+    if s.screen is .Chat && s.active == id && id != "" { return }
+    if s.waiting || s.starting || s.prompt.is_some() || s.running != "" {
+        s.error = "Finish, answer or stop this turn before switching chats."
+        return
+    }
+    if id != "" && !s.chats.any({ row => row.id == id }) { return }
+    if s.active != id {
+        if !s.remember_draft() { return }
+        if s.active != "" && s.link is .Open {
+            let old = s.active.clone()
+            s.ask("thread/unsubscribe",thread_params(old),old)
+        }
+        s.active = id.clone()
+        s.restore_draft()
+        s.feed = Feed {}
+        s.widget = Widget {}
+    }
+    s.generation += 1
+    s.running = ""
+    s.title = "New chat"
+    for chat in s.chats {
+        if chat.id == id {
+            s.title = chat.title.clone()
+            s.provider = chat.provider.clone()
+            s.model = chat.model.clone()
+        }
+    }
+    s.rename.set(s.title)
+    s.screen = .Chat
+    s.error = ""
+    s.query.set("")
+    if id != "" && s.link is .Open { s.load(id) }
+}
+
+fn shorten(s: str, limit: u64) -> str from {} {
+    if s.len() <= limit { return s.clone() }
+    let end = s.floor_char_boundary(limit)
+    let short = s[..end].clone()
+    short.push("…")
+    short
+}
+
+fn string(v: std.json.Value, key: str) -> str { loose.string_at(v,key) ?? "" }
+
+fn get(v: std.json.Value, key: str) -> std.json.Value { loose.member(v,key) ?? .Null }
+
+fn strings(v: std.json.Value, key: str, cap: u64) -> Vec<str> {
+    let result: Vec<str> = []
+    let .List { items } = get(v,key) else { return [] }
+    for i in 0..std.num.min(items.len(),cap) {
+        if items[i].as_str() is .Some(s) { result.push(shorten(s,400)) }
+    }
+    result
+}
+
+fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }

@@ -1,0 +1,120 @@
+namespace delivery
+
+/// Stream from one regular, no-follow descriptor. The private scratch tree never contains caller
+/// supplied directories, modes or links. Source files (including the desktop) can be quite large.
+fn copy(source: str, path: str, mode: u32, limit: u64) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let input = updater.open_regular(source)?
+    defer std.sys.Fs.close_quiet(move input)
+    let before = std.sys.Fs.stat_fd(input)?
+    if before.len == 0 || before.len > limit { fail updater.refused("Empty or oversized input: ${source}") }
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew,mode)?
+    defer std.sys.Fs.close_quiet(move output)
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < before.len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(input,at,std.num.min(256*1024,before.len-at),mut buf)?
+        if n == 0 { fail updater.refused("Short read of ${source}") }
+        std.sys.Fs.write_all(output,buf)?
+        at += n
+    }
+    if before != std.sys.Fs.stat_fd(input)? { fail updater.refused("Input changed while staging") }
+}
+
+fn stage(r: Request, system: System, root: str) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let bin = program_dir(root,system)
+    std.sys.Fs.make_dir_all(bin)?
+    let ext = if system is .Windows { ".exe" } else { "" }
+    let gui = if system is .Mac { "Cowork" } else { "cowork-desktop${ext}" }
+    copy(updater.join(r.binaries,"cowork-desktop${ext}"),updater.join(bin,gui),0o755,updater.MAX_FILE)?
+    copy(updater.join(r.binaries,"cowork-server${ext}"),updater.join(bin,"cowork-server${ext}"),0o755,updater.MAX_FILE)?
+    let tools = if system is .Mac { updater.join(root,"Contents/Helpers") } else { bin.clone() }
+    if system is .Mac {
+        std.sys.Fs.create_dir(tools)?
+        std.sys.Fs.symlink("../MacOS/Cowork",updater.join(tools,"cowork-desktop"))?
+        std.sys.Fs.symlink("../MacOS/cowork-server",updater.join(tools,"cowork-server"))?
+    }
+    copy(updater.join(r.binaries,"cowork${ext}"),updater.join(tools,"cowork${ext}"),0o755,updater.MAX_FILE)?
+    let (icon_name,resource) = match system {
+        .Mac => ("icon.icns","Contents/Resources/icon.icns")
+        .Linux => ("icon.png","cowork-desktop.png")
+        .Windows => ("icon.ico","icon.ico")
+    }
+    let icon = if r.icon.is_empty() { updater.join(r.binaries,icon_name) } else { r.icon.clone() }
+    let include_icon = !r.icon.is_empty() || std.sys.Fs.exists(icon)?
+    if system is .Mac { std.sys.Fs.create_dir(updater.join(root,"Contents/Resources"))? }
+    if include_icon { copy(icon,updater.join(root,resource),0o644,16*1024*1024)? }
+    match system {
+        .Mac => std.sys.write_text(updater.join(root,"Contents/Info.plist"),plist(r.version,include_icon))?
+        .Linux => {
+            let image = if include_icon { "cowork-desktop" } else { "application-x-executable" }
+            std.sys.write_text(updater.join(root,"cowork-desktop.desktop"),
+                "[Desktop Entry]\nType=Application\nName=Cowork Blood\nExec=cowork-desktop\nIcon=${image}\nCategories=Office;\n")?
+            std.sys.Fs.symlink("usr/bin/cowork-desktop",updater.join(root,"AppRun"))?
+        }
+        .Windows => ()
+    }
+}
+
+priv fn plist(version: str, icon: bool) -> str {
+    let image = if icon { "<key>CFBundleIconFile</key><string>icon.icns</string>" } else { "" }
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIdentifier</key><string>com.cowork.desktop.blood</string>
+  <key>CFBundleName</key><string>Cowork Blood</string>
+  <key>CFBundleDisplayName</key><string>Cowork Blood</string>
+  <key>CFBundleExecutable</key><string>Cowork</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+  <key>CFBundleVersion</key><string>${version}</string>
+  <key>NSHighResolutionCapable</key><true/>
+  ${image}
+</dict>
+</plist>
+"""
+}
+
+priv fn program_dir(root: str, system: System) -> str {
+    match system {
+        .Mac => updater.join(root,"Contents/MacOS")
+        .Windows => root.clone()
+        .Linux => updater.join(root,"usr/bin")
+    }
+}
+
+priv fn check_program(path: str, windows: bool) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let item = std.sys.Fs.lstat(path)?
+    if !(item.kind is .File) || item.len == 0 || item.len > updater.MAX_FILE { fail updater.refused("Missing or invalid program: ${path}") }
+    if !windows && !(std.os.target() is .Windows) && item.mode & 0o111 == 0 { fail updater.refused("Not executable: ${path}") }
+}
+
+/// Inspect the exact desktop, sidecar and CLI for this tree, never PATH, the workspace or an override.
+/// The installed server must be visible beside both calling programs, including after archive extraction.
+pub fn discover(root: str, key: str) -> Programs needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let system = platform(key)?.system
+    let bin = program_dir(root,system)
+    let ext = if system is .Windows { ".exe" } else { "" }
+    let desktop = updater.join(bin,if system is .Mac { "Cowork" } else { "cowork-desktop${ext}" })
+    let server = updater.join(bin,"cowork-server${ext}")
+    let cli = if system is .Mac { updater.join(root,"Contents/Helpers/cowork") } else { updater.join(bin,"cowork${ext}") }
+    for file in [desktop.clone(),server.clone(),cli.clone()] { check_program(file,system is .Windows)? }
+    // Follow each installed entry as client.discover does for an absolute argv[0]. A GUI alias
+    // and CLI can start in different folders, but must converge on the same bundled sidecar.
+    let gui = match system {
+        .Mac => updater.join(root,"Contents/Helpers/cowork-desktop")
+        .Linux => updater.join(root,"AppRun")
+        .Windows => desktop.clone()
+    }
+    if std.sys.Fs.resolve(gui)? != std.sys.Fs.resolve(desktop)? { fail updater.refused("Invalid bundled desktop alias") }
+    let real_server = std.sys.Fs.resolve(server)?
+    for program in [gui,cli.clone()] {
+        let executable = std.sys.Fs.resolve(program)?
+        let dir = std.path.parent(executable) ?? fail updater.refused("Missing installed program directory")
+        if std.sys.Fs.resolve(updater.join(dir,"cowork-server${ext}"))? != real_server {
+            fail updater.refused("No bundled server beside ${program}")
+        }
+    }
+    Programs { desktop, server, cli }
+}

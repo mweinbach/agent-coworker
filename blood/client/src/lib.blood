@@ -7,7 +7,7 @@
 /// - Send and receive have a byte budget as well as a count. Disconnect a stalled reader
 ///   instead of losing decisions or allowing an unbounded notifications backlog.
 /// - Keep the child token inside the worker. Caller-visible errors never include a URL,
-///   response body, startup line or HTTP header. Only the fixed filesystem routes get HTTP.
+///   response body, startup line or HTTP header. Only fixed file and device routes get HTTP.
 namespace client
 
 pub struct Options {
@@ -23,6 +23,9 @@ pub struct Options {
     pub home: str = "",
     pub port: u16 = 0,
     pub yolo: bool = false,
+    pub startup: Startup = Startup {},
+    /// Per-launch desktop consent only. Empty leaves the phone listener off.
+    pub mobile_host: str = "",
 }
 
 pub enum Event {
@@ -36,7 +39,19 @@ pub enum Event {
     Closed(str),
 }
 
-enum Command { Frame(str), File { id: str, path: str } }
+enum Command { Frame(str), File { id: str, path: str }, Devices(DeviceAction) }
+
+/// A closed set of native desktop operations. No caller supplies a URL, method or header.
+pub enum DeviceAction {
+    List, PairingCode, Forget(str), ForgetAll,
+    Set { id: str, permission: u64, enabled: bool },
+}
+
+pub enum DeviceReply {
+    Devices { port: u64, devices: std.json.Value },
+    Pairing { code: std.Redacted<str>, expires_ms: u64 },
+    Failed,
+}
 
 /// One owner and one run per connection. Start run in a fork, call stop before joining it,
 /// and release once the join returns. A worker doesn't block its UI on socket I/O.
@@ -44,6 +59,7 @@ pub struct Worker {
     priv runtime: std.sync.Channel<Runtime>,
     priv commands: std.sync.Channel<Command>,
     priv events: std.sync.Channel<Event>,
+    priv devices: std.sync.Channel<DeviceReply>,
     priv finished: std.sync.Channel<str>,
     priv queued_in: std.sync.Atomic<u64>,
     priv queued_out: std.sync.Atomic<u64>,
@@ -63,13 +79,15 @@ fn Worker.with_runtime(info: Runtime) -> Worker {
     let _ = runtime.try_send(info.clone())
     Worker {
         runtime,
+        devices: std.sync.Channel.new(1),
         commands: std.sync.Channel.new(128), events: std.sync.Channel.new(512), finished: std.sync.Channel.new(1),
         queued_in: std.sync.Atomic.new(0), queued_out: std.sync.Atomic.new(0),
     }
 }
 
 pub fn Worker.release(move worker: Worker) {
-    let Worker { runtime, commands, events, finished, queued_in, queued_out } = move worker
+    let Worker { runtime, commands, events, devices, finished, queued_in, queued_out } = move worker
+    std.sync.Channel.release(move devices)
     std.sync.Channel.release(move runtime)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move events)
@@ -82,6 +100,8 @@ fn Command.size(c: Command) -> u64 {
     match c {
         .Frame(text) => text.len()
         .File { id, path } => id.len() + path.len()
+        .Devices(.Set { id, .. }) | .Devices(.Forget(id)) => id.len()
+        .Devices(_) => 0
     }
 }
 
@@ -118,6 +138,18 @@ pub fn Worker.fetch(w: Worker, id: str, path: str) -> bool {
     if id == "" || id.len() > 256 || !file_path(path) { return false }
     w.queue(.File { id: id.clone(), path: path.clone() })
 }
+
+/// Keep private control replies separate from the RPC feed, attachments and workspace files.
+/// The desktop allows one outstanding request, and reads the result before submitting another.
+pub fn Worker.manage(w: Worker, move action: DeviceAction) -> bool {
+    match action {
+        .Set { id, .. } | .Forget(id) => if id == "" || id == "." || id == ".." || id.len() > 1024 || id.trim() != id { return false }
+        _ => {}
+    }
+    w.queue(.Devices(move action))
+}
+
+pub fn Worker.device_reply(w: Worker) -> Option<DeviceReply> { w.devices.try_recv().ok() }
 
 fn Worker.deliver(w: Worker, move event: Event) -> bool {
     let n = event.size()
@@ -172,6 +204,9 @@ fn problem(message: str) -> Error { Error { message: message.clone() } }
 
 priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     if w.stopped() { return }
+    if o.mobile_host != "" && (o.name != "cowork-desktop" || o.url != "" || !mobile_address(o.mobile_host)) {
+        fail problem("Remote Access requires a desktop-owned server and a private IPv4 address.")
+    }
     if o.url != "" {
         let peer = endpoint(o.url, o.token)?
         w.communicate(o, peer)?
@@ -180,6 +215,6 @@ priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     let .Ok(runtime) = w.runtime.try_recv() else { fail problem("A connection is already running.") }
     let child = launch(o,runtime)?
     defer child.close()
-    let peer = w.wait_for_server(mut child)?
+    let peer = w.wait_for_server(mut child,o.mobile_host)?
     if !w.stopped() { w.communicate(o, peer)? }
 }

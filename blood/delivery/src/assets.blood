@@ -1,0 +1,82 @@
+/// Same names and update keys as scripts/desktop_rune_package.ts.
+namespace delivery
+
+fn Platform.prefix(p: Platform) -> str {
+    match p.system { .Mac => "Cowork.app", .Windows => "", .Linux => "Cowork.AppDir" }
+}
+
+fn Platform.archive_name(p: Platform, version: str) -> str {
+    let cpu = if p.cpu == "x86_64" { "x64" } else if p.system is .Windows { "arm64" } else { "aarch64" }
+    match p.system {
+        .Mac => "Cowork_${version}_${cpu}.app.tar.zst"
+        .Windows => "Cowork_${version}_${cpu}.tar.zst"
+        .Linux => "Cowork_${version}_${p.cpu}.AppDir.tar.zst"
+    }
+}
+
+struct Asset { key: str, name: str, size: u64, hash: str }
+
+priv fn asset(dir: str, key: str, name: str) -> Asset needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let fd = updater.open_regular(updater.join(dir,name))?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size == 0 || size > updater.MAX_PAYLOAD { fail updater.refused("Invalid payload size") }
+    let hash = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        buffer.clear()
+        let n = std.sys.Fs.read_at(fd,at,std.num.min(256*1024,size-at),mut buffer)?
+        if n == 0 { fail updater.refused("Truncated payload") }
+        hash.update(buffer)
+        at += n
+    }
+    Asset { key: key.clone(), name: name.clone(), size, hash: std.enc.hex_str(hash.finish()) }
+}
+
+fn collect(r: Request, p: Platform, dir: str, archive: str, expected: updater.Stats) -> Vec<Asset>
+    needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    if !(p.system is .Linux) {
+        let key = if p.system is .Mac { "darwin-${p.cpu}" } else { r.platform.clone() }
+        return [asset(dir,key,archive)?]
+    }
+    // The updater understands Linux package formats, not the portable AppDir archive.
+    let temp = std.test.TempDir.new_in(r.destination,"appdir-check")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let preview = temp.join("preview")?
+    if updater.unpack(updater.join(dir,archive),preview,p.prefix())? != expected { fail updater.refused("Changed Linux archive") }
+    let _ = discover(updater.join(preview,p.prefix()),r.platform)?
+    let result: Vec<Asset> = []
+    for (file,kind,arch,mode) in [
+        ("Cowork.AppImage","appimage",p.cpu.clone(),0o755u32),
+        ("Cowork.deb","deb",if p.cpu == "aarch64" { "arm64" } else { "amd64" },0o644u32),
+    ] {
+        let src = updater.join(r.binaries,file)
+        if !std.sys.Fs.exists(src)? { continue }
+        let ext = if kind == "deb" { "deb" } else { "AppImage" }
+        let name = "Cowork_${r.version}_${arch}.${ext}"
+        copy(src,updater.join(dir,name),mode,updater.MAX_PAYLOAD)?
+        result.push(asset(dir,"${r.platform}-${kind}",name)?)
+    }
+    result
+}
+
+fn describe(r: Request, targets: [Asset]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("platformKey",r.platform)
+    w.field_str("version",r.version)
+    w.key("targets")
+    w.begin_array()
+    for t in targets {
+        w.begin_object()
+        w.field_str("targetKey",t.key)
+        w.field_str("fileName",t.name)
+        w.field_str("sha256",t.hash)
+        w.field_u64("size",t.size)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

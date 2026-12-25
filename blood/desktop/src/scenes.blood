@@ -1,0 +1,544 @@
+/// All scene traffic is synthetic and local, including server requests. The
+/// ordinary reducer, native renderer and accessibility projection are used.
+namespace desktop
+
+priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit"
+
+priv struct Selection {
+    scene: str = "default",
+    dark: bool = true,
+    width: u64 = 1200,
+    height: u64 = 800,
+    snap: str = "",
+    tree: str = "",
+    frames: u64 = 4,
+    time: bool = false,
+}
+
+priv fn scene_args(args: [str]) -> Option<Selection> {
+    if args.is_empty() { return .None }
+    let select = Selection { time: args[0] == "--bench" }
+    let i: u64 = 0
+    while i < args.len {
+        let key = args[i]
+        i += 1
+        if key is "--chrome" | "--headless" | "--settle" { continue }
+        if i >= args.len { return .None }
+        let value = args[i]
+        match key {
+            "--scene" | "--bench" | "--scene-test" => {
+                if !(SCENES.split("\n").contains(value)) { return .None }
+                select.scene = value.clone()
+            }
+            "--size" => {
+                let .Ok(pair) = try value.split_once("x") else { return .None }
+                let w = std.num.parse_u64(pair.before) ?? return .None
+                let h = std.num.parse_u64(pair.after) ?? return .None
+                if w < 360 || w > 2880 || h < 400 || h > 2400 || w*h > 5000000 { return .None }
+                select.width = w
+                select.height = h
+            }
+            "--snap" | "--image" => select.snap = value.clone()
+            "--tree" | "--a11y" => select.tree = value.clone()
+            "--theme" => if value is "dark" | "light" { select.dark = value == "dark" } else { return .None }
+            "--frames" => {
+                let n = std.num.parse_u64(value) ?? return .None
+                if n == 0 || n > 512 { return .None }
+                select.frames = n
+            }
+            _ => {
+                if key == "--scene" || i < 2 || value.starts_with("--") { return .None }
+                return .None
+            }
+        }
+        i += 1
+    }
+    .Some(select)
+}
+
+fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    if args.len == 1 && args[0] == "--list-scenes" {
+        if (try std.sys.Stdio.write_out(std.bytes.of_str("$SCENES\n"))).is_err() { return 2 }
+        return 0
+    }
+    if args.len == 1 && args[0] == "--scene-test" { return exercise_scenes() }
+    let .Some(sel) = scene_args(args) else { std.sys.Stdio.eprintln("Use --list-scenes or --scene NAME --tree PATH --snap PATH."); return 2 }
+    let s = fixture(sel.scene)
+    if sel.scene != "light" { s.dark = sel.dark }
+    s.resolve_fixture_jobs()
+    s.feed.settle()
+    if sel.time { return benchmark(mut s,sel) }
+    let width = sel.width.to_f32()
+    let height = sel.height.to_f32()
+    let w = ui.Scene.open<Msg>(4096,width,height)
+    if sel.snap != "" {
+        let sh = ui.Window.open(width,height,"Cowork",if s.dark { .Dark } else { .Light },.Headless { scale: .Scale1x })
+        if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
+        defer sh.close()
+        s.images(mut sh)
+        for _ in 0..sel.frames {
+            let kind = w.step_host_with(s,mut sh,draw)
+            if s.feed.measured(w) { w.invalidate() }
+            let _ = sh.present_offscreen(mut w, kind, true)
+        }
+        if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
+    } else {
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+        if s.feed.measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
+    }
+    if sel.tree != "" {
+        let text = accessibility_tree(w)
+        std.sys.Fs.write_atomic(sel.tree,std.bytes.of_str(text).view_of()) catch { _ => { std.sys.Stdio.eprintln("Could not write the accessibility tree."); return 3 } }
+    }
+    std.sys.Stdio.eprintln("${sel.scene}  ${w.node_count()} nodes  ${w.a11y_count()} semantic nodes")
+    0
+}
+
+fn fixture(name: str) -> State {
+    let s = State { root: "/Example/Launch notes", active: "", link: .Open, launch: "fixture", model: "gpt-5.4", provider: "openai", ready_once: true }
+    s.path.set(s.root)
+    s.dark = name != "light"
+    s.projects = [s.root.clone(),"/Example/Material library"]
+    s.models(loose.object([
+        ("all",loose.list([
+            loose.object([("id",loose.text("openai")),("name",loose.text("OpenAI")),("models",loose.list([
+                loose.object([("id",loose.text("gpt-5.4")),("displayName",loose.text("GPT-5.4"))]),
+                loose.object([("id",loose.text("gpt-5.4-mini")),("displayName",loose.text("GPT-5.4 mini"))])]))]),
+            loose.object([("id",loose.text("anthropic")),("name",loose.text("Anthropic")),
+                ("models",loose.list([loose.object([("id",loose.text("claude-sonnet-4")),("displayName",loose.text("Claude Sonnet"))])]))]),
+        ])),
+        ("connected",loose.list([loose.text("openai")]))
+    ]))
+    if name is "default" | "light" | "dark" | "onboarding" | "quick-chat" | "utility" | "file-starters" {
+        if name is "quick-chat" | "utility" { s.side = false; s.mode = if name == "quick-chat" { .Quick } else { .Utility } }
+        if name == "utility" { s.screen = .Activity; s.ready_once = true }
+        if name == "file-starters" {
+            s.browser.folder = s.root.clone()
+            for file in ["Budget.xlsx","Planning.csv","Launch brief.docx"] {
+                s.browser.items.push(Entry { path: std.path.join(s.root,file), name: file.clone(), bytes: 1218, folder: false })
+            }
+        }
+        if name == "onboarding" { s.screen = .Onboarding }
+        return s
+    }
+    s.chats = [
+        Chat { id: "thread", title: "Review project milestones", provider: "openai", model: "gpt-5.4", preview: "The review covers four milestones and two dependencies.", pinned: true },
+        Chat { id: "brief", title: "Quarterly project brief", preview: "Prepare the outline for Friday", unread: true },
+        Chat { id: "slides", title: "Slides for design review" },
+        Chat { id: "draft", title: "Outline our next conversation" },
+        Chat { id: "research", title: "Customer notes" },
+        Chat { id: "older", title: "Original launch plan", archived: true },
+    ]
+    s.active = "thread"
+    s.title = s.chats[0].title.clone()
+    s.rename.set(s.title)
+    s.feed.record("turn","owner",.User,"You","Can you review our launch plan and flag anything we should check before Friday?","",true)
+    s.feed.record("turn","search",.Tool,"Read 3 files and compared the timeline","Launch.md\nRoadmap.csv\nNotes.md","Checked 18 milestones.",true)
+    s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
+    let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
+    s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
+    match name {
+        "commands" => s.draft.set("/")
+        "mentions" => {
+            s.draft.set("@")
+            s.extensions.skills.push(Extension { id: "summary", title: "summarize", description: "Summarize an attached report.", enabled: true, scope: "workspace" })
+            s.extensions.plugins.push(Extension { id: "writer", title: "editorial", description: "Review a draft.", enabled: true, scope: "user" })
+        }
+        "settings" | "settings-general" => s.screen = .Settings
+        "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
+        "editor-undo" | "sheet-dirty" => {
+            s.load_office_scene(if name == "sheet-dirty" { "sheet-editor" } else { "word-editor" })
+            s.edit.set("Studio schedule")
+            s.commit_edit()
+            if name == "editor-undo" { s.act(.UndoFile) }
+        }
+        "credential-error" | "account-switch" => {
+            s.screen = .Settings
+            s.settings = .Models
+            if name == "account-switch" { s.disconnect_for = "openai" }
+            else { s.error = "Sign-in could not be completed. Review the provider setup and try again." }
+        }
+        "queued-decisions" | "awaiting-receipt" | "file-approval" | "long-question" => {
+            s.running = "turn"
+            s.receive(r#"{"id":"gate","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"one","category":"filesystem","title":"Create a revised copy","detail":"A new document will be saved alongside the original.","reason":"Create a copy for the review team.","command":"save ./Budget-v2.xlsx","dangerous":false}}"#)
+            if name != "file-approval" {
+                s.receive(r#"{"id":"pick","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","requestId":"two","question":"Which version should go in Friday’s meeting packet? Changes to the draft will stay in this folder until the owner reviews them.","options":["The new working copy, with both alternatives and a brief explanation of the trade-off.","The previous baseline only","I’ll send the final version later"]}}"#)
+            }
+            if name == "awaiting-receipt" && s.prompt is .Some(q) { s.decide(q.ticket,.Some(false),"") }
+            if name == "long-question" { s.resolve_decision("one") }
+        }
+        "formula-bar" | "formula-edit" => {
+            s.load_office_scene("sheet-editor")
+            s.select_blank(3,1)
+            if name == "formula-edit" { s.edit.set("=SUM(B2:B3)+250") }
+        }
+        "multiline-composer" | "draft-reader" => {
+            s.set_draft("Summarize the launch notes.\n\n• What changed?\n• Who owns each item?\n\nUse one brief paragraph per team.")
+            if name == "draft-reader" { s.act(.ReadDraft) }
+        }
+        "command-palette" => s.screen = .Palette
+        "compact-drawer" => s.drawer = true
+        "message-reader" => {
+            let row = s.feed.rows[3]
+            s.inspect_reply(RowKey { index: 3, turn: row.turn.clone(), item: row.item.clone(), gen: s.generation })
+        }
+        "composer-attachments" => {
+            s.draft.set("Summarize the new budget.")
+            s.attachments = [std.path.join(s.root,"Budget.xlsx"),std.path.join(s.root,"Summary.docx")]
+        }
+        "smoke-compact" => { s.side = false; s.mode = .Thread }
+        "settings-project" => s.screen = .Workspace
+        "settings-account" => { s.screen = .Settings; s.settings = .Models }
+        "quick-compose" => { s.active = ""; s.feed = Feed {}; s.mode = .Quick; s.draft.set("Summarize this project in one paragraph") }
+        "thread-compact" => s.mode = .Thread
+        "unsaved-before-close" | "discard-edits" => {
+            s.load_office_scene("word-editor")
+            s.edit.set("An unfinished paragraph")
+            if name == "discard-edits" { s.act(.ResetFile) } else { s.act(.Quit) }
+        }
+        "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
+        "settings-desktop" => { s.screen = .Settings; s.settings = .Desktop }
+        "settings-tools" => { s.screen = .Settings; s.settings = .Tools }
+        "settings-models" => { s.screen = .Settings; s.settings = .Models }
+        "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
+        "reconnecting" => { s.link = .Offline; s.error = "The workspace server disconnected." }
+        "handoff" | "comparison" => {
+            s.title = "Compare vendor offers"
+            s.feed = Feed {}
+            s.feed.record("turn","request",.User,"You","Can you compare the three proposals for the studio and put the results in a table?","",true)
+            s.feed.record("turn","compile",.Tool,"Read the three proposals · completed","Offers/Studio.md","Compared the fees, scope and target dates.",true)
+            let response = "## Studio proposals\n\nThe studio with the lowest fee would deliver a week later. The best match for Friday is Mira.\n\n[Planning.csv](Planning.csv)"
+            s.feed.record("turn","analysis",.Agent,"Cowork",response,"",true)
+            if name == "comparison" { s.load_office_scene("comparison-csv") }
+        }
+        "vector-preview" => {
+            let data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"540\" height=\"245\"><rect fill=\"#332e2d\" width=\"540\" height=\"245\" rx=\"18\"/><rect x=\"54\" y=\"32\" width=\"438\" height=\"40\" rx=\"12\" fill=\"#f99054\"/><rect x=\"54\" y=\"100\" width=\"189\" height=\"40\" rx=\"12\" fill=\"#9ec3e6\"/><rect x=\"54\" y=\"168\" width=\"261\" height=\"40\" rx=\"12\" fill=\"#5fbc92\"/></svg>"
+            s.work.push(.Inspect { stamp: s.browser.stamp, path: std.path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })
+        }
+        "pdf-preview" => s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.pdf"),std.bytes.of_str(sample_pdf())) })
+        "markdown" | "workspace-markdown" => {
+            let content = "# Launch notes\n\nConfirm handoff dates with the design team.\n\n- Review checklist\n- Schedule the walk-through"
+            s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
+        }
+        "updates" => { s.screen = .Settings; s.settings = .Updates }
+        "extensions" => {
+            s.screen = .Settings
+            s.settings = .Tools
+            s.extensions.plugins.push(Extension { id: "readme", title: "Project notes", enabled: true,
+                scope: "workspace", description: "Read and search project notes." })
+        }
+        "mcp-servers" | "settings-mcp" | "memory" | "settings-memory" | "connectors" | "settings-connectors" | "agent-profiles" | "settings-agents" => {
+            s.screen = .Settings
+            s.settings = match name {
+                "memory" | "settings-memory" => .Memory
+                "agent-profiles" | "settings-agents" => .Agents
+                "connectors" | "settings-connectors" => .Connectors
+                _ => .ProtocolServers
+            }
+            s.resources = Catalog { stamp: 2, tab: s.settings, loaded: true }
+            let data = match s.settings {
+                .Memory => r#"{"event":{"memories":[{"id":"date","content":"Include release dates in the Friday handoff.","scope":"workspace","updatedAt":"Nov 8, 2026"}]}}"#
+                .Connectors => r#"{"event":{"connectors":[{"id":"notes","name":"Team documents","isEnabled":true,"isAccessible":true,"description":"Search shared working notes."}]}}"#
+                .Agents => r#"{"event":{"catalog":{"profiles":[{"scope":"workspace","profile":{"id":"review","displayName":"Editorial review","description":"Check clarity and consistency in the draft."}}]}}}"#
+                _ => r#"{"event":{"servers":[{"name":"Design library","source":"workspace","enabled":true,"transport":{"type":"stdio"}},{"name":"Research notes","source":"user","enabled":false}]}}"#
+            }
+            s.resource_result(Pending { method: "cowork/mcp/servers/read", value: "2" },std.json.Value.parse(data) ?? .Null)
+        }
+        "settings-privacy" => { s.screen = .Settings; s.settings = .Desktop }
+        "plugins" => { s.screen = .Settings; s.settings = .Tools }
+        "models" => s.screen = .Models
+        "search" => { s.screen = .Search; s.query.set("project") }
+        "history" => s.screen = .Palette
+        "archived" => s.show_archived = true
+        "files" => {
+            s.screen = .Files
+            for path in ["Launch brief.docx","Budget.xlsx","Presentation.pptx","Planning.csv","Notes.md"] {
+                s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
+            }
+        }
+        "comparison-csv" | "sheet-editor" | "slides-editor" | "word" | "word-editor" => s.load_office_scene(name)
+        "activity" => { s.running = "turn"; s.screen = .Activity }
+        "thread-window" => { s.side = false; s.mode = .Thread }
+        "approval" => {
+            s.running = "turn"
+            s.receive(r#"{"id":"review","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"review","itemId":"check","title":"Run command","command":"cargo test --workspace","reason":"Check the revised project before Friday.","dangerous":false}}"#)
+        }
+        "needs-input" => {
+            s.running = "turn"
+            s.receive(r#"{"id":"questions","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","requestId":"questions","itemId":"confirm","question":"Which version should I prepare?","options":["Detailed report","One-page summary"]}}"#)
+        }
+        "insights" => {
+            s.title = "Release review"
+            s.feed = Feed {}
+            s.feed.record("turn","question",.User,"You","How did the API perform this week? Are we ready to roll out?","",true)
+            let report = "## Response times improved\n\nThe median fell by 22 ms. The smallest change was in the slowest requests.\n\n| Metric | Monday | Friday |\n|---|---|---|\n| Median | 92 ms | 70 ms |\n| 95th percentile | 243 ms | 225 ms |\n| Failed | 0.3% | 0.2% |\n\n- [x] Review latency\n- [ ] Verify the final canary before rollout"
+            s.feed.record("turn","answer",.Agent,"Cowork",report,"",true)
+        }
+        "genui-toggle" | "genui-svg" => {
+            let src = if name == "genui-svg" { SVG_EXAMPLE.clone() } else { TOGGLE_EXAMPLE.clone() }
+            s.feed.record("turn","widget",.Agent,"Cowork",src,"",true)
+            s.open_widget(s.feed.rows.len()-1,0)
+        }
+        "preview-error" => {
+            s.screen = .Files
+            s.open_file("../../Private.md")
+            s.error = ""
+            s.info = "Choose a file in this project."
+        }
+        "editor-dirty" => {
+            s.load_office_scene("word-editor")
+            s.edit.set("The revised date is Friday.")
+            s.commit_edit()
+        }
+        "sign-in" | "provider-status" => {
+            s.screen = .Settings
+            s.settings = .Models
+            s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"browser","label":"Sign in with browser","type":"oauth"},{"id":"key","label":"Connect with a key file","type":"api"}]}}"#) ?? .Null)
+            if name == "sign-in" { s.connect_provider("anthropic","key") }
+        }
+        "release-check" => {
+            s.feed = Feed {}
+            s.active = "review"
+            s.title = "Release checks"
+            s.feed.record("question","initial",.User,"You","Can we start the release?","",true)
+            s.feed.stream("review","check",.Agent,REVIEW_FENCES)
+        }
+        "genui-card" | "genui" => { s.feed.record("turn","chart",.Agent,"Cowork",GEN_EXAMPLE,"",true); s.open_widget(s.feed.rows.len()-1,0) }
+        "streaming" => {
+            s.running = "turn"
+            s.feed.stream("turn","live",.Agent,"Checking the other two milestones now…")
+        }
+        _ => {}
+    }
+    s
+}
+
+const SVG_EXAMPLE: str = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"510\" height=\"154\" viewBox=\"0 0 510 154\"><rect x=\"20\" y=\"25\" width=\"430\" height=\"34\" rx=\"12\" fill=\"#67cfa0\"/><rect x=\"20\" y=\"83\" width=\"306\" height=\"34\" rx=\"12\" fill=\"#f58b56\"/></svg>\n```"
+const TOGGLE_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Review checklist</Heading><Checkbox checked={ready} onChange={setReady} label=\"Check the project dates\" /><Text>{ready ? 'Reviewed' : 'Not reviewed'}</Text></Card>\n```"
+
+const GEN_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Launch readiness</Heading><Text>{ready ? 'Review complete' : 'Review before Friday'}</Text><Progress value={ready ? 100 : 82} max={100} /><Button onClick={() => setReady(!ready)}>{ready ? 'Reopen' : 'Mark reviewed'}</Button></Card>\n```"
+
+/// The same semantic nodes handed to the native screen reader, not an
+/// independent description of intended layout. Only explicit scene data is used.
+fn accessibility_tree(w: ui.Scene<Msg>) -> str {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    let out = std.json.Writer.new()
+    out.begin_array()
+    for n in nodes {
+        let start = n.label_at.to_u64()
+        let end = start + n.label_len.to_u64()
+        if end > bytes.len() { continue }
+        let label = std.text.from_utf8_slice(bytes.view_of()[start..end]) ?? ""
+        out.begin_object()
+        out.key("id"); out.str("${n.id}")
+        out.key("parent"); out.str("${n.parent}")
+        out.key("role"); out.u64(n.role.to_u64())
+        out.key("label"); out.str(label)
+        out.key("x"); out.f32(n.x)
+        out.key("y"); out.f32(n.y)
+        out.key("width"); out.f32(n.w)
+        out.key("height"); out.f32(n.h)
+        out.end_object()
+    }
+    out.end_array()
+    out.finish()
+}
+
+fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let w = ui.Scene.open<Msg>(4096,opts.width.to_f32(),opts.height.to_f32())
+    let shell = ui.FakeShell {}
+    let t = ui.OutlineText {}
+    for i in 0..400 { s.feed.record("history","row-$i",if i % 3 == 0 { .User } else { .Agent },"","## Planning\n\nFollow-up $i","",true) }
+    s.feed.settle()
+    for _ in 0..10 {
+        let _ = w.step_with(s,mut shell,t,draw)
+        if !s.feed.measured(w) { break }
+        w.invalidate()
+    }
+    let idle = shell.presented
+    for _ in 0..40 { let _ = w.step_with(s,mut shell,t,draw) }
+    if idle != shell.presented { std.sys.Stdio.eprintln("Idle work detected."); return 1 }
+    let elapsed: Vec<u64> = []
+    for i in 0..120 {
+        let at = std.sys.Clock.now()
+        if i % 3 == 0 { s.feed.stream("run","delta",.Agent," another chunk") }
+        else if i % 3 == 1 { s.draft.set("Typing $i") }
+        else { s.act(.Scroll(if i < 60 { -32.0 } else { 32.0 })) }
+        s.feed.settle()
+        w.invalidate()
+        let _ = w.step_with(s,mut shell,t,draw)
+        let _ = s.feed.measured(w)
+        elapsed.push(std.sys.Clock.now()-at)
+    }
+    elapsed.sort()
+    std.sys.Stdio.eprintln("400 messages · 120 frames · 0 idle commits  p50 ${elapsed[60] / 1000} µs  p95 ${elapsed[114] / 1000} µs  p99 ${elapsed[118] / 1000} µs  nodes ${w.node_count()}")
+    0
+}
+priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
+    provide { SafeSvg } {
+        let jobs = std.mem.take(mut s.work)
+        let guard = visualization.RunawayGuard.new()
+        for job in jobs {
+            let value = match job {
+                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
+                .Inspect { stamp, path, bytes } => {
+                    let result = try inspect_asset(path,bytes.clone())
+                    Completion.Document { stamp, result }
+                }
+                .Generate { stamp, source, dark, state, event } => {
+                    let result = try evaluate_ui(source,dark,state,event,mut guard)
+                    Completion.Generated { stamp, result }
+                }
+            }
+            s.accept_job(move value)
+        }
+    }
+}
+
+test "real list scroll keeps a stable anchor as text streams and jumps to the tail" {
+    let s = fixture("chat-demo")
+    for i in 0..1000 { s.feed.record("history","line-$i",.Agent,"Cowork","Update $i","",true) }
+    assert s.feed.list.len() == s.feed.rows.len()
+    s.feed.settle()
+    let w = ui.Scene.open<Msg>(4096,1160.0,780.0)
+    let host = ui.FakeShell {}
+    let font = ui.OutlineText {}
+    let settled = false
+    for _ in 0..10 {
+        let _ = w.step_with(s,mut host,font,draw)
+        if !s.feed.measured(w) { settled = true; break }
+        w.invalidate()
+    }
+    assert settled
+    assert w.node_count() < 512
+    assert s.feed.list.shown().first > 900
+    assert s.feed.list.shown().end == s.feed.rows.len()
+    let key = ui.key("shell").child("main").child("chat").child("transcript")
+    let .Some(rect) = w.rect_of(key) else { assert false; return }
+    assert rect.w > 0.0 && rect.h > 0.0
+    let start = s.feed.list.offset()
+    w.input_with(mut s,.Wheel { x: rect.x + 60.0, y: rect.y + 70.0, dy: -280.0 },draw,on_scene)
+    assert !s.feed.follow && s.feed.list.offset() < start
+    let anchor = s.feed.list.shown().anchor
+    s.feed.stream("history","new",.Agent,"Another delta")
+    s.feed.settle()
+    assert s.feed.list.shown().anchor == anchor
+    s.act(.Latest)
+    assert s.feed.follow && s.feed.list.shown().end == s.feed.rows.len()
+}
+
+/// Sample both responsive breakpoints offline. Each stage goes through the
+/// production renderer, native semantic projection and ordinary draw function.
+priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let count: u64 = 0
+    for name in SCENES.split("\n") {
+        for narrow in [false,true] {
+            let state = fixture(name)
+            state.resolve_fixture_jobs()
+            state.feed.settle()
+            let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
+            let host = ui.FakeShell {}
+            let settled = for _ in 0..15 {
+                let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
+                if !state.feed.measured(w) { break true }
+                w.invalidate()
+            } else { false }
+            let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)
+            if !settled || !valid || !state.work.is_empty() {
+                std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}.")
+                return 1
+            }
+            let idle = host.presented
+            for _ in 0..4 { let _ = w.step_with(state,mut host,ui.OutlineText {},draw) }
+            if host.presented != idle { std.sys.Stdio.eprintln("Unexpected idle redraw in $name."); return 1 }
+            if !state.error.is_empty() && !(name is "reconnecting" | "credential-error") {
+                std.sys.Stdio.eprintln("Could not load $name. ${state.error}")
+                return 1
+            }
+            if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
+            if name is "word" | "sheet-editor" | "slides-editor" | "comparison" | "comparison-csv" | "word-editor" {
+                if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
+            }
+            if name is "genui-card" | "genui" | "genui-toggle" | "genui-svg" {
+                if name == "genui-toggle" {
+                    let stamp = state.widget.stamp
+                    for i in 0..state.widget.controls.len() {
+                        if state.widget.controls[i].kind == .Toggle { state.widget_event(stamp,i); break }
+                    }
+                    state.resolve_fixture_jobs()
+                    if !state.widget.controls.any(|c| c.kind == .Toggle && c.checked) {
+                        std.sys.Stdio.eprintln("Generated toggle did not update its state.")
+                        return 1
+                    }
+                }
+                if state.widget.controls.is_empty() || state.widget.error != "" { std.sys.Stdio.eprintln("Widget failed to render in $name."); return 1 }
+            }
+            count += 1
+        }
+    }
+    std.sys.Stdio.eprintln("$count headless scenes. Wide and compact layouts settled with no idle commits.")
+    0
+}
+
+/// Verify the native runner's shell reconciliation path without creating a
+/// normal window or a file picker. Use the same window spec, ids, keyboard
+/// router and UI handlers as run(). No server or desktop account is loaded.
+fn verify_window() -> u8 needs { MainThread } {
+    let state = fixture("chat-demo")
+    state.feed.settle()
+    let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    if !r.next(mut state, shell, window, update) || !r.is_open(0) || r.open_error_count() != 0 {
+        std.sys.Stdio.eprintln("The native runner could not open its offscreen host.")
+        return 1
+    }
+    let .Some(i) = r.find_slot(0) else { return 1 }
+    let .Some(slot) = r.take_slot(i) else { return 1 }
+    let names = accessibility_tree(slot.session.scene)
+    let nodes = slot.session.scene.node_count()
+    let command = ui.Mods { cmd: true }
+    slot.session.scene.input_with(mut state,.Key { key: .Char { ch: 'k' }, mods: command },draw,on_scene)
+    slot.session.scene.invalidate()
+    r.restore_slot(i,move slot)
+    if !r.next(mut state,shell,window,update) || state.screen != .Palette { return 1 }
+    let .Some(slot) = r.take_slot(i) else { return 1 }
+    slot.session.scene.input_with(mut state,.Key { key: .Down, mods: ui.Mods {} },draw,on_scene)
+    if state.highlighted != 1 { std.sys.Stdio.eprintln("Quick jump did not advance exactly once."); return 1 }
+    slot.session.scene.input_with(mut state,.Key { key: .Escape, mods: ui.Mods {} },draw,on_scene)
+    if state.screen != .Chat { std.sys.Stdio.eprintln("Escape did not leave chat search."); return 1 }
+    slot.session.scene.invalidate()
+    r.restore_slot(i,move slot)
+    if !r.next(mut state,shell,window,update) { return 1 }
+    let .Some(slot) = r.take_slot(i) else { return 1 }
+    slot.session.scene.input_with(mut state,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+    slot.session.scene.invalidate()
+    r.restore_slot(i,move slot)
+    if !r.next(mut state,shell,window,update) { return 1 }
+    if nodes <= 10 || names == "" || state.active != "" || r.open_count() != 1 || !state.feed.rows.is_empty() {
+        std.sys.Stdio.eprintln("The native app did not transition from an existing chat to the composer.")
+        return 1
+    }
+    r.request_quit()
+    std.sys.Stdio.eprintln("Desktop window, semantic tree, quick jump, keyboard navigation and New Chat passed offscreen.")
+    0
+}
+
+/// Sibling labels and controls must get distinct ids for keyboard routing,
+/// screen readers and the semantic snapshots used in regression reports.
+fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let text: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes,mut removed,mut text)
+    let keys: std.BTreeSet<u64> = std.BTreeSet.new()
+    for n in nodes {
+        if !keys.insert(n.id) || n.label_at.to_u64() + n.label_len.to_u64() > text.len() { return false }
+        if n.w < 0.0 || n.h < 0.0 || !n.x.is_finite() || !n.y.is_finite() || !n.w.is_finite() || !n.h.is_finite() { return false }
+    }
+    true
+}

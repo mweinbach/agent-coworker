@@ -1,0 +1,114 @@
+/// The warm surfaces, muted outline and burnt orange accent from the Rune theme.
+/// Styles are interned once per view. No style handle crosses a frame boundary.
+namespace desktop
+
+struct Paint {
+    bg: ui.Color, well: ui.Color, panel: ui.Color, rim: ui.Color,
+    text: ui.Color, dim: ui.Color, faint: ui.Color, accent: ui.Color,
+    on_accent: ui.Color, hover: ui.Color, select: ui.Color, green: ui.Color, danger: ui.Color,
+}
+
+fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb,1.0) }
+
+fn palette(dark: bool) -> Paint {
+    if dark {
+        Paint {
+            bg: color(0x262523), well: color(0x201f1e), panel: color(0x302f2d), rim: color(0x454340),
+            text: color(0xf5f4f1), dim: color(0xb7b4ae), faint: color(0xa7a39c), accent: color(0xf08c5e),
+            on_accent: color(0x291911), hover: color(0x373633), select: color(0x32312f),
+            green: color(0x78d9a5), danger: color(0xff9f98),
+        }
+    } else {
+        Paint {
+            bg: color(0xfffefa), well: color(0xf4f3ef), panel: color(0xffffff), rim: color(0xdddcd7),
+            text: color(0x282723), dim: color(0x64625b), faint: color(0x716e67), accent: color(0xad471e),
+            on_accent: color(0xffffff), hover: color(0xebeae6), select: color(0xe6e4df),
+            green: color(0x14744c), danger: color(0xa42e25),
+        }
+    }
+}
+
+fn label_style(mut v: ui.View<Msg>, ink: ui.Color, size: f32, face: u8 = 0) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size,face) })
+}
+
+fn line(mut v: ui.View<Msg>, label: str, ink: ui.Color, size: f32 = 14.0, face: u8 = 0) {
+    let style = label_style(mut v,ink,size,face)
+    v.label_styled(label,style)
+}
+
+fn paragraph(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32 = 14.0, face: u8 = 0) {
+    let style = label_style(mut v,ink,size,face)
+    v.text_box(key,body,.Fill,.Hug,style)
+}
+
+fn fill(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg) }) }
+
+fn surface(mut v: ui.View<Msg>, p: Paint, bg: ui.Color, radius: f32 = 12.0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), radius, border: .Some(p.rim), border_w: 0.8 })
+}
+
+fn spacer(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key,.Fill,.Fixed { pt: h }) }
+
+fn rule(mut v: ui.View<Msg>, key: str, p: Paint) {
+    let style = fill(mut v,p.rim)
+    v.spacer_styled(key,.Fill,.Fixed { pt: 0.75 },style)
+}
+
+fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
+        hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), color: .Some(p.text),
+        font: ui.Font.sized(14.0,0), text_align: .Some(.Left), radius: 8.0,
+        pad: ui.Insets.xy(10.0, 0.0), text_trim: .Cap,
+    })
+    v.button_box(key,label,.Fill,.Fixed { pt: 33.0 },style,move msg)
+}
+
+@derive(Copy,Eq)
+enum Tone { Quiet, Soft, Primary, Danger, Border, Accent, Muted }
+
+fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move msg: Msg) {
+    let (bg,fg) = match tone {
+        .Primary => (p.accent,p.on_accent)
+        .Danger => (p.select,p.danger)
+        .Accent => (ui.Color.clear(),p.accent)
+        .Quiet => (ui.Color.clear(),p.text)
+        .Muted => (ui.Color.clear(),p.dim)
+        .Border => (p.bg,p.text)
+        .Soft => (p.hover,p.text)
+    }
+    let style = v.style(ui.Style {
+        bg: .Some(bg), color: .Some(fg), font: ui.Font.sized(13.0,1),
+        hover_bg: .Some(if tone == .Primary { ui.Color.mix_srgb(bg,p.text,0.12) } else { p.hover }),
+        border: .Some(p.rim), border_w: if tone == .Border { 1.0 } else { 0.0 },
+        radius: 8.0, pad: ui.Insets.xy(10.0,0.0),
+    })
+    v.button_box(key,label,.Hug,.Fixed { pt: 30.0 },style,move msg)
+}
+
+fn glyph(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if on { p.select } else { ui.Color.clear() }),
+        color: .Some(p.dim), hover_color: .Some(p.text), hover_bg: .Some(p.hover),
+        radius: 8.0, font: ui.Font.sized(17.0,0), pad: ui.Insets.zero(),
+    })
+    v.button_box(key,label,.Fixed { pt: 31.0 },.Fixed { pt: 31.0 },style,move msg)
+}
+
+fn field_style(mut v: ui.View<Msg>, p: Paint) -> ui.FieldSpec {
+    let style = v.style(ui.Style {
+        bg: .Some(p.well), radius: 8.0, color: .Some(p.text), border: .Some(p.rim),
+        border_w: 1.0, pad: ui.Insets.xy(9.0,4.0), font: ui.Font.sized(14.0,0),
+    })
+    ui.FieldSpec { style }
+}
+
+fn field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, f: ui.TextField, input: Input) {
+    let spec = field_style(mut v,p)
+    v.field(key,label,f.value,spec) { move value => .Text { input, value: move value } }
+}
+
+fn icon(mut v: ui.View<Msg>, p: Paint, key: str, symbol: str) {
+    v.system_symbol(key,symbol,18.0,15.0,0,.Color { color: p.dim })
+}

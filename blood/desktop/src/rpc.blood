@@ -1,0 +1,427 @@
+/// RPC ids come from the connection. Every answer is scoped to its original
+/// thread so a late read cannot land on a different conversation.
+namespace desktop
+
+fn thread_params(id: str) -> std.json.Value { loose.object([("threadId",loose.text(id))]) }
+
+fn State.issue(mut s: State, method: str, data: std.json.Value, thread: str, value: str) -> bool {
+    if s.link != .Open { s.error = "Reconnect to the workspace first."; return false }
+    if s.pending.len() >= 64 || s.effects.len() >= 128 { s.error = "Too many requests. Try again in a moment."; return false }
+    s.serial += 1
+    let id = "desktop-${s.serial}"
+    let frame = client.request(.Text(id.clone()),method,data)
+    if frame.len() > 2097152 { s.error = "This request is too large."; return false }
+    s.pending.insert(id,Pending { method: method.clone(), thread: thread.clone(), value: value.clone(), stamp: s.generation })
+    s.effects.push(.Send(frame))
+    true
+}
+
+fn State.ask(mut s: State, method: str, data: std.json.Value, thread: str) {
+    let _ = s.issue(method,data,thread,"")
+}
+
+fn State.ready(mut s: State) {
+    s.link = .Open
+    s.ready_once = true
+    s.error = ""
+    s.refresh()
+    s.study_models()
+    s.scan_starters()
+    if s.active != "" { let id = s.active.clone(); s.load(id) }
+}
+
+fn State.closed(mut s: State, reason: str) {
+    s.link = .Offline
+    s.challenge = .None
+    s.pending_auth = false
+    s.disconnect_for = ""
+    s.extensions = Registry {}
+    s.resources = Catalog {}
+    s.methods.clear()
+    s.providers.clear()
+    s.provider_state.clear()
+    s.choices.clear()
+    s.pending.clear()
+    s.effects.clear()
+    s.starting = false
+    s.clear_decisions()
+    s.running = ""
+    s.waiting = false
+    s.loading = false
+    s.answer.set("")
+    s.error = if reason != "" { shorten(reason,320) } else { "Workspace disconnected." }
+    if s.retry_id != "" { s.info = "Send status unknown. Reconnect to check your chat before retrying." }
+}
+
+fn State.refresh(mut s: State) {
+    if s.link != .Open { return }
+    s.list_generation += 1
+    let _ = s.issue("thread/list",loose.object([("limit",number(200))]),"","${s.list_generation}")
+}
+
+fn State.study_models(mut s: State) {
+    if s.link != .Open { return }
+    s.ask("cowork/provider/catalog/read",loose.object([]),"")
+    s.ask("cowork/provider/authMethods/read",loose.object([]),"")
+    s.ask("cowork/provider/status/refresh",loose.object([]),"")
+}
+
+fn State.load(mut s: State, id: str) {
+    s.loading = true
+    let params = loose.object([("threadId",loose.text(id)),("includeTurns",loose.flag(true))])
+    if !s.issue("thread/read",params,id,"") { s.loading = false }
+}
+
+fn State.send(mut s: State) {
+    if !s.has_draft_content() && s.attachments.is_empty() { return }
+    if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
+    if s.link != .Open || s.waiting || s.starting || s.loading || s.prompt.is_some() || s.running != "" { return }
+    if s.message_length() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
+    s.error = ""
+    s.info = ""
+    s.screen = .Chat
+    s.sending_text = s.draft_text()
+    s.sending_files = s.attachments.clone()
+    s.sent_refs = if s.tools { s.references.clone() } else { [] }
+    if s.active == "" {
+        let o = std.json.object()
+        if s.root != "" { o.push("cwd",loose.text(s.root)) }
+        if s.provider != "" { o.push("provider",loose.text(s.provider)) }
+        if s.model != "" { o.push("model",loose.text(s.model)) }
+        if s.start_token == "" && s.launch != "" { s.start_token = "desktop-${s.launch}-${s.serial + 1}" }
+        if s.start_token != "" { o.push("creationKey",loose.text(s.start_token)) }
+        s.starting = s.issue("thread/start",o.finish(),"","")
+    } else { s.start_turn() }
+}
+
+fn State.start_turn(mut s: State) {
+    if s.active == "" || s.waiting || s.running != "" { return }
+    let o = std.json.object()
+    o.push("threadId",loose.text(s.active))
+    // Retry the same logical message after a transport error without repeating
+    // a tool call. A changed draft or set of files is a different message.
+    let parts: Vec<std.json.Value> = [loose.object([("type",loose.text("text")),("text",loose.text(s.sending_text))])]
+    for file in s.sending_files {
+        parts.push(loose.object([("type",loose.text("file")),("path",loose.text(file))]))
+    }
+    o.push("input",loose.list(parts))
+    if !s.sent_refs.is_empty() {
+        let refs: Vec<std.json.Value> = []
+        for m in s.sent_refs {
+            refs.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))]))
+        }
+        o.push("references",loose.list(refs))
+    }
+    if !s.tools { o.push("tools",loose.text("none")) }
+    let args = o.finish()
+    let fingerprint = args.encode()
+    if s.retry_payload != fingerprint {
+        s.retry_id = "desktop-${s.launch}-${s.serial + 1}"
+        s.retry_payload = fingerprint
+    }
+    let body = std.json.object()
+    body.push("threadId",loose.text(s.active))
+    body.push("clientMessageId",loose.text(s.retry_id))
+    body.push("input",get(args,"input"))
+    if !s.sent_refs.is_empty() { body.push("references",get(args,"references")) }
+    if !s.tools { body.push("tools",loose.text("none")) }
+    let thread = s.active.clone()
+    s.waiting = s.issue("turn/start",body.finish(),thread,"")
+}
+
+fn State.retry(mut s: State) {
+    if !s.has_draft_content() {
+        if s.sending_text != "" { s.set_draft(s.sending_text) } else {
+            let n = s.feed.rows.len()
+            for i in 0..n {
+                let row = s.feed.rows[n-i-1]
+                if row.role is .User { s.set_draft(row.text); break }
+            }
+        }
+    }
+    s.send()
+}
+
+fn State.interrupt(mut s: State) {
+    if s.running == "" || s.active == "" { return }
+    let p = loose.object([("threadId",loose.text(s.active)),("turnId",loose.text(s.running))])
+    let id = s.active.clone()
+    s.ask("turn/interrupt",p,id)
+}
+
+fn State.rename_chat(mut s: State) {
+    let title = s.rename.value.trim()
+    if title == "" || title.len() > 512 || s.active == "" { s.error = "Enter a title under 512 bytes."; return }
+    let data = loose.object([("threadId",loose.text(s.active)),("title",loose.text(title))])
+    let id = s.active.clone()
+    let _ = s.issue("cowork/session/title/set",data,id,title)
+}
+
+fn State.set_flag(mut s: State, method: str, key: str, value: bool) {
+    if s.active == "" || s.waiting || s.running != "" { return }
+    let data = loose.object([("threadId",loose.text(s.active)),(key.clone(),loose.flag(value))])
+    let id = s.active.clone()
+    s.ask(method,data,id)
+}
+
+fn State.fork_chat(mut s: State) {
+    if s.active == "" || s.waiting || s.running != "" { return }
+    let id = s.active.clone()
+    s.ask("thread/fork",thread_params(id),id)
+}
+
+fn State.set_model(mut s: State) {
+    let model = s.model_input.value.trim()
+    if model == "" || model.len() > 256 || s.running != "" || s.waiting { return }
+    if s.active == "" { s.model = model; s.effects.push(.Remember); s.screen = .Chat; return }
+    let o = std.json.object()
+    o.push("threadId",loose.text(s.active))
+    o.push("model",loose.text(model))
+    if s.provider != "" { o.push("provider",loose.text(s.provider)) }
+    let id = s.active.clone()
+    let _ = s.issue("cowork/session/model/set",o.finish(),id,model)
+}
+
+fn State.receive(mut s: State, raw: str) {
+    if raw.len() > 16 * 1024 * 1024 {
+        s.error = "The server response is larger than 16 MiB. Reconnect to load a smaller session."
+        s.reconnect = true
+        return
+    }
+    let frame = client.decode(raw) catch { client.Error { .. } => { s.error = "Could not read a server message."; return } }
+    match move frame {
+        .Answer { id: .Text(id), answer } => {
+            let .Some(request) = s.pending.remove(id) else {
+                if answer is .Err(e) { s.decision_error(.Text(id.clone()),e) }
+                return
+            }
+            match move answer {
+                .Ok(data) => s.result(request, data)
+                .Err(e) => s.failed(request, e.message)
+            }
+        }
+        .Answer { id, answer } => if answer is .Err(e) { s.decision_error(id,e) }
+        .Notification { method, params } => if params is .Some(p) { s.event(method,p) }
+        .Request { id, method, params } => s.question(id,method,params ?? .Null)
+    }
+}
+
+fn State.failed(mut s: State, p: Pending, message: str) {
+    if p.method == "thread/unsubscribe" { return }
+    if p.thread != "" && p.thread != s.active { return }
+    if p.method == "thread/read" && p.stamp == s.generation { s.loading = false }
+    if p.method == "thread/start" { s.starting = false }
+    if p.method == "turn/start" {
+        s.waiting = false
+        s.running = ""
+        s.retry_id = ""
+        s.retry_payload = ""
+    }
+    if resource_method(p.method) { s.resource_failed(p); return }
+    if extension_method(p.method) {
+        s.extension_failed(p,message)
+        return
+    }
+    if p.method.starts_with("cowork/provider/auth/") {
+        s.pending_auth = false
+        s.error = "The provider could not complete that sign-in request. Check the server’s authentication settings."
+        return
+    }
+    if p.method.starts_with("cowork/provider/") && !(s.screen is .Models | .Settings | .Onboarding) { return }
+    s.error = shorten(message,500)
+}
+
+fn State.result(mut s: State, p: Pending, v: std.json.Value) {
+    if resource_method(p.method) { s.resource_result(p,v); return }
+    if extension_method(p.method) { s.extension_result(p,v); return }
+    if p.thread != "" && p.thread != s.active { return }
+    if p.thread != "" && p.stamp != s.generation { return }
+    match p.method {
+        "thread/list" => {
+            if p.value != "${s.list_generation}" { return }
+            let .List { items } = get(v,"threads") else { s.error = "Chat list unavailable."; return }
+            let rows: Vec<Chat> = []
+            for i in 0..std.num.min(200,items.len()) {
+                if parse_chat(items[i]) is .Some(row) { rows.push(row) }
+            }
+            s.chats = move rows
+        }
+        "thread/start" | "thread/fork" => {
+            s.starting = false
+            let .Some(row) = parse_chat(get(v,"thread")) else { s.error = "Missing chat identifier."; return }
+            s.store_chat(row)
+            s.active = row.id.clone()
+            s.title = row.title.clone()
+            s.model = row.model.clone()
+            s.provider = row.provider.clone()
+            s.rename.set(row.title)
+            s.feed = Feed {}
+            s.start_token = ""
+            s.screen = .Chat
+            if p.method == "thread/start" { s.start_turn() } else { s.load(row.id) }
+        }
+        "thread/read" => {
+            s.loading = false
+            let t = get(v,"thread")
+            if string(t,"id") != p.thread || !(get(t,"turns") is .List { .. }) {
+                s.error = "The saved conversation is unavailable."
+                return
+            }
+            let next = Feed {}
+            s.running = next.load(t,get(v,"coworkSnapshot"))
+            s.feed = move next
+            let seq = loose.count_at(v,"journalTailSeq") ?? loose.count_at(t,"lastEventSeq") ?? 0
+            let data = loose.object([("threadId",loose.text(p.thread)),("afterSeq",number(seq))])
+            s.ask("thread/resume",data,p.thread)
+        }
+        "thread/resume" => {
+            let health = get(v,"replayHealth")
+            if get(health,"snapshotRequired").as_bool() == .Some(true) {
+                if s.watch > 0 { s.error = "Chat changed during replay. Refresh to retry."; return }
+                s.watch = 1
+                s.load(p.thread)
+            } else { s.watch = 0 }
+        }
+        "turn/start" => {
+            s.waiting = false
+            if s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
+                s.set_draft("")
+                s.attachments.clear()
+                s.references.clear()
+            }
+            let turn = get(v,"turn")
+            let token = s.retry_id.clone()
+            s.retry_id = ""
+            s.retry_payload = ""
+            let id = string(turn,"id")
+            if get(v,"replayed").as_bool() == .Some(true) && string(turn,"status") != "inProgress" {
+                s.running = ""
+                s.load(p.thread)
+            } else {
+                s.running = id.clone()
+                let links = std.text.join(s.sending_files,"\n")
+                let body = if links == "" { s.sending_text.clone() } else { "${s.sending_text}\n$links" }
+                s.feed.record(id,token,.User,"You",body,"",true)
+                s.feed.follow = true
+                s.feed.settle()
+            }
+        }
+        "turn/interrupt" => if get(v,"interrupted").as_bool() == .Some(false) { s.info = "That turn has already ended." }
+        "cowork/session/title/set" => { s.title = p.value.clone(); s.screen = .Chat; s.refresh() }
+        "thread/pinned/set" | "thread/archived/set" => { s.screen = .Chat; s.refresh() }
+        "cowork/provider/catalog/read" => s.models(get(v,"event"))
+        "cowork/provider/authMethods/read" => s.signin_methods(get(v,"event"))
+        "cowork/provider/auth/authorize" | "cowork/provider/auth/logout" | "cowork/provider/auth/callback"
+        | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig" => s.auth_result(get(v,"event"),p.value)
+        "cowork/provider/status/refresh" => s.statuses(get(v,"event"))
+        "cowork/session/model/set" => { s.model = p.value.clone(); s.screen = .Chat; s.refresh() }
+        "cowork/session/config/set" => s.info = "Updated the session."
+        _ => {}
+    }
+}
+
+fn parse_chat(v: std.json.Value) -> Option<Chat> {
+    let id = string(v,"id")
+    if id.is_empty() || id.len() > 1024 { return .None }
+    .Some(Chat {
+        id, title: shorten(loose.text_at(v,"title") ?? "Untitled", 320), preview: shorten(string(v,"preview"), 512),
+        model: shorten(string(v,"model"),200), provider: shorten(string(v,"modelProvider"),128),
+        pinned: get(v,"pinned").as_bool() ?? false, archived: get(v,"archived").as_bool() ?? false,
+        unread: get(v,"unread").as_bool() ?? false,
+        attention: (get(v,"hasPendingAsk").as_bool() ?? false) || (get(v,"hasPendingApproval").as_bool() ?? false),
+    })
+}
+
+fn State.store_chat(mut s: State, chat: Chat) {
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == chat.id { s.chats[i] = chat.clone(); return }
+    }
+    if s.chats.len() < 200 { s.chats.push(chat.clone()) }
+}
+
+fn State.event(mut s: State, method: str, p: std.json.Value) {
+    if method == "thread/started" {
+        if parse_chat(get(p,"thread")) is .Some(row) { s.store_chat(row) }
+        return
+    }
+    if string(p,"threadId") != s.active || s.active == "" { return }
+    let turn = string(p,"turnId")
+    let item = string(p,"itemId")
+    match method {
+        "turn/started" => s.running = shorten(string(get(p,"turn"),"id"),1024)
+        "turn/completed" => {
+            let result = get(p,"turn")
+            let id = string(result,"id")
+            if id == "" || (s.running != "" && id != s.running) { return }
+            s.running = ""
+            if s.notify && s.screen != .Chat { s.effects.push(.Notify) }
+            s.waiting = false
+            s.clear_decisions()
+            let status = string(result,"status")
+            if status == "failed" { s.error = "Turn failed. You can edit and try again." }
+            if status == "interrupted" { s.info = "Stopped." }
+            s.refresh()
+        }
+        "item/started" | "item/completed" => {
+            let data = get(p,"item")
+            let tag = string(data,"clientMessageId")
+            if tag != "" && string(data,"type") == "userMessage"
+                && s.feed.rows.any({ row => row.turn == turn && row.item == tag && row.role is .User }) { return }
+            s.feed.item(turn,data,method == "item/completed")
+        }
+        "item/agentMessage/delta" => s.feed.stream(turn,item,.Agent,string(p,"delta"))
+        "item/reasoning/delta" => s.feed.stream(turn,item,.Reason,string(p,"delta"))
+        "serverRequest/resolved" => s.resolve_decision(string(p,"requestId"))
+        "cowork/session/usage" | "cowork/session/turnUsage" => {
+            let usage = get(p,"usage")
+            if loose.count_at(usage,"totalTokens") is .Some(n) { s.elapsed = "$n tokens" }
+        }
+        _ => {}
+    }
+}
+
+fn State.models(mut s: State, event: std.json.Value) {
+    let .List { items } = get(event,"all") else { return }
+    let connected = strings(event,"connected",64)
+    s.providers.clear()
+    s.choices.clear()
+    for i in 0..std.num.min(64,items.len()) {
+        let value = items[i]
+        let id = string(value,"id")
+        if id == "" || id.len() > 256 { continue }
+        let provider = Provider {
+            id: id.clone(), name: shorten(string(value,"name"),100), model: shorten(string(value,"defaultModel"),160),
+            status: shorten(string(value,"message"),200), ready: connected.contains(id),
+        }
+        if s.provider_state.get_cloned(id) is .Some((ready,status)) {
+            provider.ready = ready
+            if status != "" { provider.status = status }
+        }
+        s.providers.push(move provider)
+        let .List { items: models } = get(value,"models") else { continue }
+        for j in 0..std.num.min(96,models.len()) {
+            let entry = models[j]
+            if get(entry,"enabled").as_bool() == .Some(false) { continue }
+            let model = string(entry,"id")
+            if model == "" || model.len() > 200 || s.choices.len() >= 512 { continue }
+            s.choices.push(Model { id: model.clone(), label: shorten(loose.text_at(entry,"displayName") ?? model.clone(),100), provider: id.clone() })
+        }
+    }
+}
+
+fn State.statuses(mut s: State, event: std.json.Value) {
+    let .List { items } = get(event,"providers") else { return }
+    for i in 0..std.num.min(64,items.len()) {
+        let v = items[i]
+        let id = string(v,"provider")
+        if id == "" || id.len() > 128 { continue }
+        if s.provider_state.len() < 64 || s.provider_state.contains(id) {
+            if get(v,"authorized").as_bool() is .Some(on) { s.provider_state.insert(id.clone(),(on,shorten(string(v,"message"),200))) }
+        }
+        for provider in mut s.providers {
+            if provider.id != id { continue }
+            provider.ready = get(v,"authorized").as_bool() ?? provider.ready
+            if string(v,"message") != "" { provider.status = shorten(string(v,"message"),200) }
+        }
+    }
+}

@@ -1,0 +1,242 @@
+/// Native Cowork using Blood's ui and the same WebSocket protocol as Rune.
+/// This window has one workspace connection. Changing folders starts another server.
+/// Scenes share the live draw and event handlers and never start or attach to a server.
+/// Durable Task mode is intentionally absent.
+namespace desktop
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        run_desktop(args.view_of())
+    }
+}
+
+pub fn run_desktop(args: [str]) -> u8 needs { MainThread } {
+    if args.len() == 1 && args[0] == "--verify-window" { return verify_window() }
+    if !args.is_empty() && args[0] == "--ui-perf" { return ui_perf(args) }
+    if args.len() == 1 && args[0] == "--verify-loopback" {
+        return verify_loopback()
+    }
+    if !args.is_empty() && args[0] is "--scene" | "--list-scenes" | "--bench" | "--scene-test" {
+        return scenes(args)
+    }
+    run(args)
+}
+
+bundle MainThread = { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random,
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+
+/// A single event loop owns the window and the state. The socket task only owns
+/// bytes. Reconnect drops the old task and its questions before creating a new one.
+priv fn run(args: [str]) -> u8 needs { MainThread } {
+    let s = State {}
+    let startup = client.Startup {}
+    let i: u64 = 0
+    while i < args.len {
+        let key = args[i]
+        i += 1
+        if key is "--help" | "-h" {
+            std.sys.Stdio.eprintln("Usage  cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH]\n       [--allow-provider-settings] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_PATH] [--enable-tools] [--enable-mcp]\n       cowork-desktop --scene NAME [--theme light|dark] [--size WxH] [--snap out.png] [--tree out.json]")
+            return 0
+        }
+        let next = startup.read(args,i-1) catch { client.Error { message } => { std.sys.Stdio.eprintln(message); return 2 } }
+        if next >= i { i = next; continue }
+        if key is "--quick-chat" | "--utility" {
+            s.mode = if key == "--quick-chat" { .Quick } else { .Utility }
+            s.side = false
+            continue
+        }
+        if i >= args.len { std.sys.Stdio.eprintln("Missing value for $key"); return 2 }
+        match key {
+            "--thread" => {
+                if args[i].is_empty() || args[i].len() > 1024 { std.sys.Stdio.eprintln("A thread identifier is required."); return 2 }
+                s.mode = .Thread
+                s.active = args[i].clone()
+                s.side = false
+            }
+            "--dir" => s.root = args[i].clone()
+            "--home" => s.home = args[i].clone()
+            "--server" => s.server = args[i].clone()
+            _ => { std.sys.Stdio.eprintln("Unknown option. Try cowork-desktop --help."); return 2 }
+        }
+        i += 1
+    }
+    if !startup.valid() { std.sys.Stdio.eprintln("A provider program needs an explicit --enable-provider."); return 2 }
+    if s.home == "" { s.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
+    if s.home == "" {
+        // The Blood preview gets a dedicated development profile. It never
+        // migrates, opens or adopts a shipping client's default home.
+        let user = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+        if !std.path.is_abs(user) {
+            std.sys.Stdio.eprintln("Supply a dedicated development directory with --home.")
+            return 2
+        }
+        s.home = std.path.join(user,".cowork-blood-desktop")
+        if !(std.sys.Fs.exists(s.home) ?? false) {
+            std.sys.Fs.create_dir_mode(s.home,448) catch {
+                _ => { std.sys.Stdio.eprintln("Could not create an isolated home. Set --home explicitly."); return 2 }
+            }
+        }
+    }
+    s.root = std.path.resolve(if s.root == "" { "." } else { s.root.clone() }) ?? ""
+    if !std.path.is_abs(s.root) || (s.home != "" && !std.path.is_abs(s.home)) {
+        std.sys.Stdio.eprintln("Use absolute workspace and home paths.")
+        return 2
+    }
+    let nonce = std.sys.Random.bytes(16) catch {
+        _ => { std.sys.Stdio.eprintln("Could not initialize the runtime identity."); return 2 }
+    }
+    s.launch = std.enc.hex_str(nonce.view_of())
+    s.restore_preferences()
+    let run_marker = start_marker(s.home,mut s)
+    defer finish_marker(move run_marker)
+    if s.mode != .Main { s.screen = .Chat }
+    else if !s.profile_loaded && s.screen is .Chat { s.screen = .Onboarding }
+    s.path.set(s.root)
+    let r = ui.app.Runner.open<u8,Msg>()
+    defer r.close()
+    r.set_quit_policy(.Ask)
+    s.reconnect = true
+    while !s.quit && s.reconnect {
+        s.reconnect = false
+        s.link = .Starting
+        let worker = client.Worker.new()
+        defer worker.release()
+        let options = client.Options {
+            dir: s.root.clone(), name: "cowork-desktop", home: s.home.clone(),
+            server: s.server.clone(), mobile_host: s.take_mobile_host(), startup: startup.clone(),
+        }
+        let inputs = std.sync.Channel.new<Work>(2)
+        let results = std.sync.Channel.new<Completion>(2)
+        defer inputs.release()
+        defer results.release()
+        scope {
+            let processor = fork { background(inputs,results) }
+            let io = fork { worker.run(options) }
+            while !s.quit && !s.reconnect {
+                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                if !r.next(mut s, shell, window, update) { s.quit = true; break }
+                let dirty = s.pump(worker)
+                if !s.work.is_empty() { s.start_jobs(inputs) }
+                let complete = s.finish_jobs(results)
+                let reflow = false
+                s.feed.settle()
+                if (s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+                    if s.paste_requested {
+                        s.paste_requested = false
+                        if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
+                            if slot.sh.clipboard_read() is .Some(body) { s.insert_lines(body) }
+                            else { s.error = "The clipboard has no text." }
+                            dirty = true
+                        }
+                    }
+                    if std.mem.take(mut s.copy_request) is .Some(text) {
+                        if slot.sh.clipboard_write(text) { s.info = "Copied to clipboard." }
+                        else { s.error = "The system clipboard is unavailable." }
+                        dirty = true
+                    }
+                    s.images(mut slot.sh)
+                    s.remote.update_image(mut slot.sh)
+                    reflow = s.feed.measured(slot.session.scene)
+                    r.restore_slot(i,move slot)
+                }
+                if dirty || complete || reflow { r.invalidate(0) }
+            }
+            worker.stop()
+            inputs.close()
+            results.close()
+            io.join_ok()
+            processor.join_ok()
+        }
+        if s.reconnect { s.closed(""); s.error = ""; r.invalidate_all() }
+    }
+    if r.open_error_count() == 0 { 0 } else { 2 }
+}
+
+fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs } {
+    let dirty = false
+    let began = std.sys.Clock.now()
+    for _ in 0..48 {
+        let .Some(e) = worker.poll() else { break }
+        dirty = true
+        match move e {
+            .Ready => { s.ready(); s.remote.opened() }
+            .Frame(frame) => s.receive(frame)
+            .Closed(reason) => { s.remote.disconnect(); s.closed(reason) }
+            .File { id, status, body } => s.got_file(id,status,move body)
+        }
+        if std.sys.Clock.now() - began > 4_000_000 { break }
+    }
+    if s.pump_remote(worker) { dirty = true }
+    if s.effects.is_empty() { return dirty }
+    let actions = std.mem.take(mut s.effects)
+    for e in move actions {
+        let ok = true
+        match move e {
+            .Send(raw) => ok = worker.send(raw)
+            .File { id, path } => ok = worker.fetch(id,path)
+            .Folder => { s.choose(true); dirty = true }
+            .Attach => { s.choose(false); dirty = true }
+            .SaveCopy => { s.save_as(); dirty = true }
+            .WriteCopy { stamp, prepared } => { s.write_copy(stamp,move prepared); dirty = true }
+            .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
+            .Notify => {
+                if s.notify {
+                    if (try ui.desktop.notify(ui.desktop.Notification { title: "Cowork", body: "A conversation needs your attention." })).is_err() { s.error = "Notifications are unavailable. Check desktop permissions."; dirty = true }
+                }
+            }
+            .SaveDiagnostics => { s.export_diagnostics(); dirty = true }
+            .Remember => { s.store_preferences(); dirty = true }
+            .OpenUrl(url) => { if safe_link(url) { if (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." } }; dirty = true }
+            .CheckRelease => { s.review_release(); dirty = true }
+        }
+        if !ok {
+            worker.stop()
+            s.closed("Server queue full. Reconnect to recover this conversation.")
+            return true
+        }
+    }
+    dirty
+}
+
+fn State.choose(mut s: State, project: bool) needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some(if project { "Choose a project" } else { "Attach workspace files" })
+        can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
+        directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
+    }
+    let .Ok(chosen) = try ui.desktop.open_files(opts) else {
+            s.screen = if project { .Workspace } else { .Files }
+            s.info = "File dialogs are unavailable here. Enter the path instead."
+            return
+    }
+    let .Some(paths) = move chosen else { return }
+    for i in 0..std.num.min(8,paths.len()) {
+        if project { s.act(.Workspace(paths[i].clone())); return }
+        s.act(.Attached(paths[i].clone()))
+    }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<u8,Msg>) {
+    let name = match s.mode {
+        .Quick => "Cowork   ·   Quick chat"
+        .Thread => "Cowork   ·   Conversation"
+        .Utility => "Cowork   ·   Activity"
+        .Main => "Cowork"
+    }
+    let size = match s.mode {
+        .Quick => ui.app.Size { w: 740.0, h: 490.0 }
+        .Thread => ui.app.Size { w: 896.0, h: 708.0 }
+        .Utility => ui.app.Size { w: 514.0, h: 578.0 }
+        .Main => ui.app.Size { w: 1200.0, h: 800.0 }
+    }
+    if s.remote.host != "" && s.link is .Open { name.push("   ·   Remote Access on") }
+    sh.window_with(0, name, ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, close: .Ask }
+        capacity: 8192
+    })
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+}
+
+priv fn window(_id: u8, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }

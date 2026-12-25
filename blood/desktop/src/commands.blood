@@ -1,0 +1,118 @@
+/// Local slash actions do not become model prompts. A user-picked skill or
+/// plugin travels as a typed turn reference, separate from the text.
+namespace desktop
+
+@derive(Eq)
+struct Mention { kind: str, name: str }
+
+priv fn shortcuts() -> Vec<(str,str)> {
+    [("/new","New chat"),("/files","Project files"),("/attach","Attach a file"),("/models","Change model"),
+     ("/tools","Review tools"),("/settings","Open settings"),("/search","Find a chat"),("/activity","Pending actions")]
+}
+
+fn is_command(raw: str) -> bool { shortcuts().any(|entry| entry.0 == raw) }
+
+fn State.run_command(mut s: State, name: str) {
+    if s.has_draft_lines() { return }
+    if name != s.draft.value && !(name.starts_with(s.draft.value) && s.draft.value.starts_with("/")) { return }
+    if !is_command(name) { return }
+    if name == "/new" && (s.waiting || s.starting || s.prompt.is_some() || s.running != "") { return }
+    s.draft.set("")
+    match name {
+        "/new" => s.act(.New)
+        "/files" => s.act(.Navigate(.Files))
+        "/attach" => s.act(.Attach)
+        "/models" => s.act(.Navigate(.Models))
+        "/tools" => s.act(.Settings(.Tools))
+        "/settings" => s.act(.Settings(.General))
+        "/search" => s.act(.Navigate(.Search))
+        "/activity" => s.act(.Navigate(.Activity))
+        _ => {}
+    }
+}
+
+fn State.pin_mention(mut s: State, kind: str, id: str, revision: u64) {
+    if s.has_draft_lines() || revision != s.extensions.revision || s.extensions.changing || s.extensions.loading || !s.tools
+        || !s.draft.value.starts_with("@") || s.references.len() >= 8 { return }
+    let entries = match kind {
+        "plugin" => s.extensions.plugins.clone()
+        "skill" => s.extensions.skills.clone()
+        _ => return
+    }
+    let .Some(row) = entries.find(|entry| entry.id == id && entry.enabled) else { return }
+    if row.title == "" || row.title.len() > 96 || row.title.contains("\u{0}") { return }
+    let reference = Mention { kind: kind.clone(), name: row.title.clone() }
+    if !s.references.contains(reference) { s.references.push(move reference) }
+    s.draft.set("")
+}
+
+fn composer_options(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if !s.references.is_empty() {
+        v.scroll("included",ui.Box { max_h: 74.0, gap: 3.0 }) { mut v =>
+            for i in 0..s.references.len() {
+                let r = s.references[i]
+                nav(mut v,p,"reference-$i","×    ${r.kind}   ·   ${shorten(r.name,68)}",false,.Unmention(i))
+            }
+        }
+    }
+    let d = s.draft.value
+    if d.len() > 100 || !(d.starts_with("@") || d.starts_with("/")) { return }
+    let query = std.text.ascii_lower_str(d)
+    let mention = d.starts_with("@")
+    if !mention && d.contains(" ") { return }
+    v.scroll("suggestions",ui.Box { max_h: 142.0, gap: 3.0 }) { mut v =>
+        let count: u64 = 0
+        if !mention {
+            for (cmd,help) in shortcuts() {
+                if cmd.starts_with(query) {
+                    nav(mut v,p,cmd,"$cmd    ·    $help",false,.Command(cmd.clone()))
+                    count += 1
+                }
+            }
+        } else if s.tools {
+            let a = s.extensions.skills
+            let b = s.extensions.plugins
+            for i in 0..a.len()+b.len() {
+                if count >= 10 { break }
+                let row = if i < a.len() { a[i].clone() } else { b[i-a.len()].clone() }
+                if !row.enabled || !std.text.ascii_lower_str("@${row.title}").starts_with(query) { continue }
+                let kind = if i < a.len() { "skill" } else { "plugin" }
+                nav(mut v,p,"mention-$i","@${shorten(row.title,48)}    ·    $kind",false,
+                    .Mention(kind,row.id.clone(),s.extensions.revision))
+                count += 1
+            }
+        }
+        if count == 0 {
+            if mention && s.extensions.loading { line(mut v,"Looking up installed skills…",p.dim,13.0) }
+            else if mention { action(mut v,p,"access","Manage plugins and skills",.Soft,.Settings(.Tools)) }
+            else { line(mut v,"No matching commands. Use the arrow button to send as text.",p.dim,13.0) }
+        }
+    }
+}
+
+test "composer references are chosen from the live catalog and stay scoped to a draft" {
+    let s = State { screen: .Chat, root: "/Example", active: "one", link: .Open, tools: true, launch: "scratch" }
+    s.extensions.revision = 4
+    s.extensions.skills.push(Extension { id: "review", title: "review", scope: "workspace", description: "", enabled: true })
+    s.draft.set("@review")
+    s.pin_mention("skill","review",3)
+    assert s.references.is_empty()
+    s.pin_mention("skill","review",4)
+    s.draft.set("Check the launch notes")
+    assert s.remember_draft()
+    s.active = "two"
+    s.restore_draft()
+    assert s.references.is_empty()
+    s.active = "one"
+    s.restore_draft()
+    assert s.references.len() == 1 && s.draft.value == "Check the launch notes"
+    s.send()
+    let .Some(.Send(text)) = s.effects.get_cloned(0) else { assert false; return }
+    let data = get(std.json.Value.parse(text)?,"params")
+    let .List { items } = get(data,"references") else { assert false; return }
+    assert items.len() == 1 && string(items[0],"kind") == "skill" && string(items[0],"name") == "review"
+    let u = State { root: "/Example", link: .Open }
+    u.draft.set("/search")
+    u.act(.Command("/search"))
+    assert u.screen == .Search && u.effects.is_empty()
+}

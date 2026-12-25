@@ -1,0 +1,226 @@
+/// Headless opt-in transport check. The only accepted provider endpoint is
+/// loopback. Both directories must be explicitly set to *new scratch folders*.
+/// No user environment is read by the reducer and no decisions are granted here.
+namespace desktop
+
+priv fn fixture_endpoint(endpoint: str) -> bool {
+    let prefix = "http://127.0.0.1:"
+    if !endpoint.starts_with(prefix) || endpoint.len() > prefix.len()+9 { return false }
+    let target = endpoint[prefix.len()..]
+    let .Ok(pair) = try target.split_once("/") else { return false }
+    if pair.after != "v1" || pair.before.len() == 0 || pair.before.len() > 5 { return false }
+    for byte in std.bytes.of_str(pair.before) { if byte < 48 || byte > 57 { return false } }
+    let port = std.num.parse_u64(pair.before) ?? return false
+    port > 0 && port <= 65535
+}
+
+test "the opt-in desktop fixture accepts only a literal loopback origin and API root" {
+    assert fixture_endpoint("http://127.0.0.1:41852/v1")
+    for invalid in ["http://127.0.0.1:777@invalid.test/v1","http://127.0.0.1:004:9/v1","http://127.0.0.1:1/a/b",
+        "http://127.0.0.1:65536/v1","https://127.0.0.1:10/v1","http://127.0.0.1:12/v1?u=x","http://localhost:10/v1"] {
+        assert !fixture_endpoint(invalid)
+    }
+}
+
+fn verify_loopback() -> u8 needs { MainThread } {
+    let dir = std.sys.Env.var("COWORK_DESKTOP_TEST_FOLDER") ?? ""
+    let home = std.sys.Env.var("COWORK_DESKTOP_TEST_HOME") ?? ""
+    let server = std.sys.Env.var("COWORK_SERVER_BINARY") ?? ""
+    let endpoint = std.sys.Env.var("OPENAI_BASE_URL") ?? ""
+    if !std.path.is_abs(dir) || !std.path.is_abs(home) || !std.path.is_abs(server)
+        || !fixture_endpoint(endpoint) || home == dir {
+        std.sys.Stdio.eprintln("Use a loopback fixture and explicit scratch folders.")
+        return 2
+    }
+    for path in [dir.clone(),home.clone()] {
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 2 }
+        if entries.len() != 0 { std.sys.Stdio.eprintln("Use empty directories for the loopback test."); return 2 }
+    }
+    if !verify_editor_save(dir) { std.sys.Stdio.eprintln("The desktop copy round-trip check failed."); return 1 }
+    if !verify_profile(home) { std.sys.Stdio.eprintln("The isolated preference or abnormal-exit check failed."); return 1 }
+    let s = State { root: dir.clone(), home: home.clone(), server: server.clone(), launch: "offline", tools: false }
+    let file = std.path.join(s.root,"Desktop fixture.md")
+    let sample = "# Local workspace\n\nNative preview through the same authenticated server as the chat."
+    std.sys.Fs.write_atomic(file,std.bytes.of_str(sample).view_of()) catch { std.sys.IoError { .. } => return 2 }
+    defer { let _ = try std.sys.Fs.remove(file) }
+    let w = client.Worker.new()
+    defer w.release()
+    let o = client.Options { dir, name: "cowork-desktop", home, server }
+    let complete = scope {
+        let io = fork { w.run(o) }
+        let ok = verify_turn(mut s,w)
+        w.stop()
+        io.join_ok()
+        ok
+    }
+    if complete { std.sys.Stdio.eprintln("Desktop loopback passed."); return 0 }
+    std.sys.Stdio.eprintln("Desktop loopback failed. ${s.error}")
+    1
+}
+
+priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Clock } {
+    let scene = ui.Scene.open<Msg>(1536,1100.0,740.0)
+    let host = ui.FakeShell {}
+    let previewing = false
+    let previewed = false
+    let sent = false
+    let ended = false
+    let streamed = false
+    let read_back = false
+    let began = std.sys.Clock.now()
+    for _ in 0..384 {
+        if std.sys.Clock.now() - began > 15_000_000_000 { break }
+        let .Some(event) = w.wait(500) else { continue }
+        match move event {
+            .Ready => s.ready()
+            .Frame(raw) => {
+                if raw.contains("/delta") { streamed = true }
+                if raw.contains("turn/completed") { ended = true }
+
+                s.receive(raw)
+            }
+            .Closed(reason) => { s.closed(reason); return false }
+            .File { id, status, body } => s.got_file(id,status,move body)
+        }
+        if s.error != "" || s.prompt.is_some() { return false }
+        if !sent && s.pending.is_empty() && s.link is .Open {
+            if !previewed && !previewing {
+                if !s.browser.items.any(|entry| entry.name == "Desktop fixture.md") {
+                    s.error = "The workspace listing did not include the test file."
+                    return false
+                }
+                s.open_file("Desktop fixture.md")
+                previewing = true
+            } else if previewing && !previewed {
+                let .Ok(job) = try s.work.pop() else { s.error = "The preview was not scheduled."; return false }
+                let .Inspect { stamp, path, bytes } = move job else { return false }
+                s.accept_job(.Document { stamp, result: try document(path,move bytes) })
+                if s.preview.blocks.is_empty() || !s.preview.body.contains("Native preview") {
+                    s.error = "The preview did not render the local document."
+                    return false
+                }
+                scene.invalidate()
+                let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+                s.screen = .Chat
+                previewed = true
+            }
+            if previewed {
+                let _ = scene.step_with(s, mut host, ui.OutlineText {},draw)
+                let empty = ui.Cmds.new<Msg>()
+                update(mut s,.Compose("Say hello"),mut empty)
+                s.act(.InsertLine)
+                s.insert_lines("to the offline desktop")
+                if s.draft_text() != "Say hello\nto the offline desktop" { return false }
+                scene.invalidate()
+                let _ = scene.step_with(s, mut host, ui.OutlineText {},draw)
+                // Drive the actual keyboard binding through the window router.
+                scene.input_with(mut s,.Key { key: .Enter, mods: ui.Mods { cmd: true } },draw,on_scene)
+                if !s.starting { s.error = "Composer did not dispatch thread/start."; return false }
+                sent = true
+            }
+        }
+        if s.loading || s.waiting || s.starting || s.running != "" { scene.invalidate() }
+        let _ = scene.step_with(s, mut host, ui.OutlineText {},draw)
+        if ended && s.pending.is_empty() && s.running == "" && !s.waiting {
+            if !streamed || !s.feed.rows.any({ row => row.role is .Agent && row.text.contains("Hello") }) {
+                s.error = "The stream did not finish in an agent message."
+                return false
+            }
+            if s.feed.rows.len() != 2 || !(s.feed.rows[0].role is .User)
+                || s.feed.rows[0].text != "Say hello\nto the offline desktop" || s.message_length() != 0 {
+                s.error = "Message order or composer reset is incorrect."
+                return false
+            }
+            if read_back { return true }
+            s.load(s.active.clone())
+            read_back = true
+        }
+        let effects = std.mem.take(mut s.effects)
+        for effect in effects {
+            match effect {
+                .File { id, path } => if !w.fetch(id,path) { return false }
+                .Send(line) => {
+                    if !w.send(line) { return false }
+                }
+                _ => { s.error = "Unexpected desktop effect in the loopback test."; return false }
+            }
+        }
+    }
+    s.error = "Timed out waiting for the server."
+    false
+}
+
+/// Use scratch paths only. No file panel appears. Exercise the actual preview
+/// completion, off-thread packer and create-new save path for each document.
+priv fn verify_editor_save(dir: str) -> bool needs { std.sys.Fs } {
+    for key in ["word-editor","sheet-editor","slides-editor","comparison-csv"] {
+        let s = fixture(key)
+        if s.preview.fields.len() < 2 { return false }
+        let ext = std.path.extension(s.preview.path) ?? return false
+        let dest = std.path.join(dir,"copy-$key.$ext")
+        s.edit.set("Round trip")
+        s.commit_edit()
+        if key == "sheet-editor" {
+            s.select_blank(3,1)
+            if !s.edit.value.starts_with("=SUM(") || !s.pending_file_changes() { return false }
+            s.edit.set("=SUM(B2:B3)+250")
+            s.commit_edit()
+        }
+        s.prepare_export(dest)
+        if !s.export_copy_fixture() || s.preview.dirty || s.preview.value(1) != "Round trip" { return false }
+        s.begin_edit(1)
+        s.edit.set("Do not overwrite")
+        s.prepare_export(dest)
+        if !s.export_copy_fixture() || !s.preview.dirty || s.error == "" { return false }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(dest,MAX_FILE) else { return false }
+        let .Ok(reopened) = try document(dest,bytes.into_vec()) else { return false }
+        if reopened.fields.len() < 2 || reopened.value(1) != "Round trip" { return false }
+        if key == "sheet-editor" && !reopened.fields.any({ row => row.key == "B4" && row.formula.contains("+250") }) {
+            return false
+        }
+        if (try std.sys.Fs.remove(dest)).is_err() { return false }
+    }
+    true
+}
+
+priv fn State.export_copy_fixture(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Ok(job) = try s.work.pop() else { return false }
+    let .Export { stamp, doc } = move job else { return false }
+    let packed = try prepare_export_file(doc)
+    s.accept_job(.Exported { stamp, result: move packed })
+    let .Ok(action) = try s.effects.pop() else { return false }
+    let .WriteCopy { stamp: done, prepared } = move action else { return false }
+    s.write_copy(done,move prepared)
+    true
+}
+
+/// Called only after the caller's profile directory was checked to be empty.
+/// Exercise the same advisory lock, atomic preference writes and re-open path
+/// as the interactive entry. Leave no generated documents or settings here.
+priv fn verify_profile(home: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(home,".desktop-running-v1")
+    let prefs = std.path.join(home,PREFS_BASENAME)
+    defer {
+        let _removed = (try std.sys.Fs.remove(path)).is_ok()
+        let _prefs = (try std.sys.Fs.remove(prefs)).is_ok()
+    }
+    let s = State { home: home.clone(), dark: false, tools: false, auto_start: false }
+    let first = start_marker(home,mut s)
+    if s.collector != .Owner || s.previous_exit_unclean { finish_marker(move first); return false }
+    let secondary = State { home: home.clone() }
+    let other = start_marker(home,mut secondary)
+    finish_marker(move other)
+    finish_marker(move first)
+    if secondary.collector == .Owner { return false }
+    s.store_preferences()
+    if s.error != "" || !s.profile_loaded { return false }
+    let reread = State { home: home.clone() }
+    reread.restore_preferences()
+    if !reread.profile_loaded || reread.dark || reread.tools || reread.auto_start { return false }
+    // Simulate an interrupted release while holding a stale marker.
+    if (try std.sys.Fs.write_atomic(path,[1])).is_err() { return false }
+    let recovery = start_marker(home,mut reread)
+    finish_marker(move recovery)
+    let .Ok(stat) = try std.sys.Fs.lstat(path) else { return false }
+    reread.previous_exit_unclean && stat.len == 0
+}

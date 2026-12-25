@@ -1,0 +1,191 @@
+namespace desktop
+
+fn chat(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let small = v.vp().w < 740.0
+    let gap: f32 = if small { 12.0 } else { 24.0 }
+    v.col("chat",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(gap,14.0) }) { mut v =>
+        let landing = s.feed.rows.is_empty() && s.active == "" && s.prompt.is_none() && !s.loading
+        if landing {
+            v.space()
+            if s.mode == .Quick {
+                line(mut v,"Quick chat",p.text,22.0,1)
+                line(mut v,shorten(std.path.file_name(s.root) ?? s.root.clone(),64),p.dim,14.0)
+            } else { greeting(s,mut v,p,small) }
+        } else {
+            conversation(s,mut v,p)
+        }
+        if s.prompt is .Some(q) { approval(s,q,mut v,p) }
+        else { composer(s,mut v,p,landing) }
+        if landing {
+            if s.mode != .Quick && s.message_length() == 0 && v.vp().h > 570.0 {
+                starters(mut v,p,small)
+                if v.vp().h > 705.0 { starters_from_project(s,mut v,p) }
+            }
+            else if v.vp().h > 640.0 && s.mode != .Quick { spacer(mut v,"suggestions-gap",106.0) }
+            v.space()
+        }
+    }
+}
+
+priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
+    v.col("hello",ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0,14.0) }) { mut v =>
+        v.row("intro",ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.system_symbol("spark","folder.badge.plus",32.0,26.0,1,.Color { color: p.accent })
+            line(mut v,"What should we work on?",p.text,if compact { 22.0 } else { 31.0 },1)
+        }
+        let name = std.path.file_name(s.root) ?? "Quick chat"
+        action(mut v,p,"workspace","${shorten(name,44)}  ⌄",.Muted,.Navigate(.Workspace))
+    }
+}
+
+priv fn starters(mut v: ui.View<Msg>, p: Paint, compact: bool) {
+    v.col("prompts",ui.Box { gap: 10.0, max_w: 696.0, pad: ui.Insets { top: 9.0 } }) { mut v =>
+        v.row("first",ui.Box { gap: 10.0 }) { mut v =>
+            starter(mut v,p,"plan",PromptCard {
+                    symbol: "checklist", label: "Draft a plan", note: "Turn an idea into next steps",
+                    task: "Help me make a plan. Start by asking about the goal and deadline."
+                })
+            if !compact { starter(mut v,p,"options",PromptCard {
+                    symbol: "lightbulb", label: "Brainstorm options", note: "Explore approaches and trade-offs",
+                    task: "Let's brainstorm ways to approach this. Compare the trade-offs and pick a starting point."
+                }) }
+        }
+        v.row("second",ui.Box { gap: 10.0 }) { mut v =>
+            starter(mut v,p,"polish",PromptCard {
+                    symbol: "pencil", label: "Polish writing", note: "Make your message clear",
+                    task: "Edit the following for clarity. Keep my voice and explain the changes: "
+                })
+            if !compact { starter(mut v,p,"topic",PromptCard {
+                    symbol: "book", label: "Break down a topic", note: "Get a step-by-step explanation",
+                    task: "Walk me through the following topic using a small worked example: "
+                }) }
+        }
+    }
+}
+
+struct PromptCard { symbol: str, label: str, note: str, task: str }
+
+priv fn starter(mut v: ui.View<Msg>, p: Paint, key: str, prompt: PromptCard) {
+    let card = v.style(ui.Style {
+        border_w: 0.8, border: .Some(p.rim), hover_border: .Some(p.faint), hover_bg: .Some(p.hover), radius: 12.0
+    })
+    v.col(key,ui.Box { gap: 4.0, pad: ui.Insets.xy(14.0,9.0), style: card }) { mut v =>
+        v.on_click(.Compose(prompt.task.clone()))
+        v.row("label",ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            v.system_symbol("symbol",prompt.symbol,16.0,13.0,1,.Color { color: p.accent })
+            line(mut v,prompt.label,p.text,14.0,1)
+        }
+        line(mut v,prompt.note,p.dim,13.0)
+    }
+}
+
+priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool) {
+    let compact = v.vp().w < 770.0
+    let panel = v.style(ui.Style {
+        bg: .Some(p.panel), radius: 15.0, border_w: 1.0, border: .Some(p.rim),
+        shadow_alpha: 0.14, shadow_blur: 10.0, shadow_dy: 3.0,
+    })
+    let field_ink = v.style(ui.Style {
+        bg: .Some(p.panel), color: .Some(p.text), border_w: 0.0,
+        caret_ink: .Some(p.accent), font: ui.Font.sized(15.0,0), pad: ui.Insets.xy(6.0,3.0),
+    })
+    v.col("composer",ui.Box { gap: 5.0, max_w: if landing { 696.0 } else { 768.0 },
+        pad: ui.Insets.xy(11.0,10.0), style: panel }) { mut v =>
+        if s.has_draft_lines() { draft_navigation(s,mut v,p) }
+        else { composer_options(s,mut v,p) }
+        if !s.attachments.is_empty() {
+            v.scroll("files",ui.Box { max_h: 84.0, gap: 4.0 }) { mut v =>
+                for i in 0..s.attachments.len() {
+                    let name = std.path.file_name(s.attachments[i]) ?? s.attachments[i].clone()
+                    nav(mut v,p,"detach-$i","×   Remove ${shorten(name,65)}",false,.Detach(i))
+                }
+            }
+        }
+        v.text_field("draft",if v.vp().w < 530.0 { "Ask anything" } else { "Ask anything, @ for skills or / for commands" },s.draft,ui.FieldSpec {
+            h: .Fixed { pt: if landing { 50.0 } else { 37.0 } }, style: field_ink, font: .Some(ui.Font.sized(15.0,0))
+        }, Msg.Draft)
+        v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
+        v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true, shift: true },.PasteLines)
+        v.on_key(.Up,ui.Mods { opt: true },.JumpLine(false))
+        v.on_key(.Down,ui.Mods { opt: true },.JumpLine(true))
+        v.on_key(.Enter,ui.Mods {},if !s.has_draft_lines() && s.draft.value.starts_with("/") && is_command(s.draft.value) {
+            .Command(s.draft.value.clone())
+        } else { .Send })
+        v.row("actions",ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            action(mut v,p,"attach",if compact { "+" } else { "+ Attach" },.Muted,.Attach)
+            if v.vp().w >= 380.0 { action(mut v,p,"paste-lines","Paste",.Muted,.PasteLines) }
+            if !compact {
+                action(mut v,p,"tools",if s.tools { "Tools on" } else { "Tools off" },.Muted,.ToggleTools)
+            }
+            v.space()
+            let name = if s.model == "" { "Select model" } else { shorten(s.model,if v.vp().w < 530.0 { 12 } else if compact { 20 } else { 28 }) }
+            action(mut v,p,"model","$name  ⌄",.Muted,.Navigate(.Models))
+            if s.running != "" {
+                action(mut v,p,"stop","Stop",.Danger,.Interrupt)
+            } else if s.waiting || s.starting || s.loading {
+                line(mut v,"Waiting…",p.faint,13.0)
+            } else if s.link is .Offline {
+                action(mut v,p,"reconnect","Connect",.Primary,.Reconnect)
+            } else {
+                let send = s.has_draft_content() || !s.attachments.is_empty()
+                action(mut v,p,"submit","Send ↑",if send { .Primary } else { .Soft },.Send)
+            }
+        }
+    }
+    v.key(.Enter,ui.Mods { cmd: true },.Send)
+    if s.running != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
+}
+
+priv fn answer_field(move text: str) -> Msg { .Text { input: .Answer, value: move text } }
+
+priv fn approval(s: State, q: Decision, mut v: ui.View<Msg>, p: Paint) {
+    let frame = surface(mut v,p,p.panel,12.0)
+    v.col("decision",ui.Box { pad: ui.Insets.all(14.0), max_w: 768.0, align: .Start, gap: 8.0, style: frame }) { mut v =>
+        if q.sent {
+            line(mut v,"Response sent",p.accent,16.0,1)
+            line(mut v,"Waiting for the server to confirm…",p.dim)
+            if s.running != "" { action(mut v,p,"cancel","Stop turn",.Soft,.Interrupt) }
+            return
+        }
+        if !s.questions.is_empty() { line(mut v,"Request 1 of ${s.questions.len()+1}",p.dim,12.0) }
+        if q.command != "" {
+            line(mut v,if q.dangerous { "Review a potentially dangerous action" } else { "Review this action" },
+                if q.dangerous { p.danger } else { p.accent },15.0,1)
+            let code = fill(mut v,p.well)
+            v.scroll("command",ui.Box { max_h: 186.0, gap: 5.0, style: code, pad: ui.Insets.all(12.0) }) { mut v =>
+                if q.heading != "" { paragraph(mut v,"title",q.heading,p.text,15.0,1) }
+                if q.kind != "" { paragraph(mut v,"type",q.kind,p.dim,13.0) }
+                if q.reason != "" { paragraph(mut v,"why",q.reason,p.dim) }
+                if q.detail != "" { paragraph(mut v,"details",q.detail,p.text,14.0) }
+                if q.folder != "" { paragraph(mut v,"cwd","Working directory  ${q.folder}",p.text,13.0,2) }
+                paragraph(mut v,"exact",q.command,p.text,13.0,2)
+            }
+            v.row("actions",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                line(mut v,"Only for this request",p.faint,12.0)
+                v.space()
+                action(mut v,p,"deny","Deny",.Soft,.Approve(q.ticket,false))
+                action(mut v,p,"allow","Approve",.Primary,.Approve(q.ticket,true))
+            }
+        } else {
+            v.scroll("prompt",ui.Box { max_h: 100.0 }) { mut v => paragraph(mut v,"question",q.question,p.text,16.0,1) }
+            if !q.options.is_empty() {
+                v.scroll("choices",ui.Box { gap: 3.0, max_h: 142.0 }) { mut v =>
+                    for i in 0..q.options.len() {
+                        v.col_ix(i,ui.Box { gap: 3.0, pad: ui.Insets.xy(2.0,5.0) }) { mut v =>
+                            paragraph(mut v,"text",q.options[i],p.text,14.0)
+                            action(mut v,p,"choose",if s.answer.value == q.options[i] { "Selected" } else { "Choose option ${i+1}" },
+                                .Soft,.PickAnswer(q.ticket,i))
+                        }
+                    }
+                }
+            }
+            v.row("input",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let spec = field_style(mut v,p)
+                v.field("answer","Your answer",s.answer.value,spec,answer_field)
+                v.on_key(.Enter,ui.Mods {},.Reply(q.ticket,s.answer.value.clone()))
+                action(mut v,p,"reply","Reply",.Primary,.Reply(q.ticket,s.answer.value.clone()))
+                if s.running != "" { action(mut v,p,"stop","Stop turn",.Soft,.Interrupt) }
+            }
+        }
+    }
+}

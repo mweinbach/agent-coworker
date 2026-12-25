@@ -1,0 +1,11 @@
+/// Development bundles and offline delivery checks. No transport, installer or process capability.
+Package {
+    name: "delivery"
+    entry: "delivery.main"
+    src: "src"
+    caps: [.Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "updater", caps: [.Fs] }
+    ]
+}

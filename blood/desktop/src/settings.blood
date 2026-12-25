@@ -1,0 +1,159 @@
+namespace desktop
+
+fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let slim = v.vp().w < 770.0
+    v.row("settings",ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        if !slim {
+            let bg = fill(mut v,p.well)
+            v.scroll("tabs",ui.Box { w: .Fixed { pt: 222.0 }, h: .Fill, style: bg, gap: 3.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                nav(mut v,p,"close","‹  Back to chat",false,.Navigate(.Chat))
+                spacer(mut v,"split",8.0)
+                for (section,name) in topics() {
+                    nav(mut v,p,name,name,if s.screen is .Models | .Onboarding { section == .Models } else { s.settings == section },.Settings(section))
+                }
+            }
+        }
+        v.scroll("content",ui.Box { h: .Fill, gap: 12.0, max_w: 820.0, pad: ui.Insets.all(24.0) }) { mut v =>
+            if slim {
+                v.row("settings-bar",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    action(mut v,p,"back","‹ Chat",.Soft,.Navigate(.Chat))
+                    v.space()
+                    action(mut v,p,"menu",if s.show_topics { "Done" } else { "All settings  ⌄" },.Soft,.Topics)
+                }
+            }
+            if slim && s.show_topics {
+                for (section,name) in topics() {
+                    nav(mut v,p,name,name,if s.screen is .Onboarding | .Models { section == .Models } else { s.settings == section },.Settings(section))
+                }
+            }
+            if s.error != "" { paragraph(mut v,"notice",s.error,p.danger) }
+            if s.screen is .Models | .Onboarding || s.settings == .Models {
+                model_page(s,mut v,p)
+            } else if s.settings == .Access {
+                remote_page(s,mut v,p)
+            } else {
+                preferences(s,mut v,p)
+            }
+        }
+    }
+}
+
+fn topics() -> Vec<(Section,str)> {
+    [(.General,"General"),(.Models,"Models"),(.Tools,"Tool access"),(.Connectors,"Connectors"),(.ProtocolServers,"MCP servers"),(.Agents,"Agent profiles"),(.Memory,"Memory"),(.Desktop,"Desktop"),(.Access,"Remote Access"),(.Diagnostics,"Connection"),(.Updates,"Updates")]
+}
+
+fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    line(mut v,if s.screen is .Onboarding { "Welcome to Cowork" } else { "Models" },p.text,28.0,1)
+    if s.screen is .Onboarding { paragraph(mut v,"intro","Choose a provider to get started. A project keeps its own conversations and tool permissions.",p.dim,15.0) }
+    if s.screen is .Onboarding {
+        let project = std.path.file_name(s.root) ?? s.root.clone()
+        v.row("onboard-project",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action(mut v,p,"folder","Project    ·    ${shorten(project,30)}",.Soft,.ChooseFolder)
+            v.space()
+            action(mut v,p,"begin","Continue to chat",.Primary,.Navigate(.Chat))
+        }
+    }
+    v.row("manual",ui.Box { gap: 8.0 }) { mut v =>
+        field(mut v,p,"name","Model identifier",s.model_input,.Model)
+        action(mut v,p,"apply","Use model",.Primary,.SetModel)
+    }
+    field(mut v,p,"filter","Filter models",s.query,.Search)
+    let q = s.query.value.lower()
+    if s.link is .Open { action(mut v,p,"refresh-catalog","Refresh providers",.Soft,.RefreshModels) }
+    if s.providers.is_empty() {
+        line(mut v,if s.link is .Open { "The catalog is empty." } else { "Connect to a project to load its catalog." },p.dim)
+    }
+    let shown: u64 = 0
+    for k in 0..s.providers.len() {
+        let provider = s.providers[k]
+        let panel = surface(mut v,p,p.panel)
+        v.col_ix(k,ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 6.0 }) { mut v =>
+            v.row("provider",ui.Box { align: .Center }) { mut v =>
+                line(mut v,provider.name,p.text,16.0,1)
+                v.space()
+                line(mut v,if provider.ready { "Connected" } else { "Not connected" },if provider.ready { p.green } else { p.dim },13.0)
+            }
+            if provider.status != "" { paragraph(mut v,"status",provider.status,p.dim,13.0) }
+            sign_in_panel(s,provider,mut v,p)
+            for i in 0..s.choices.len() {
+                let m = s.choices[i]
+                if shown >= 96 { break }
+                if m.provider != provider.id { continue }
+                if q != "" && !m.label.lower().contains(q) && !m.id.lower().contains(q) { continue }
+                shown += 1
+                let picked = m.id == s.model && m.provider == s.provider
+                nav(mut v,p,"model-$i",if picked { "✓  ${m.label}" } else { m.label.clone() },picked,.UseModel(i))
+            }
+        }
+    }
+}
+
+fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let bg = surface(mut v,p,p.panel)
+    if s.settings is .Connectors | .Agents | .Memory | .ProtocolServers {
+        resource_panel(s,mut v,p)
+    } else if s.settings is .General | .Desktop {
+        line(mut v,if s.settings is .General { "General" } else { "Desktop" },p.text,27.0,1)
+        v.col("appearance",ui.Box { pad: ui.Insets.all(18.0), gap: 12.0, style: bg }) { mut v =>
+            line(mut v,"Appearance",p.text,17.0,1)
+            v.row("colors",ui.Box { gap: 10.0 }) { mut v =>
+                action(mut v,p,"dark","Dark",if s.dark { .Primary } else { .Soft },.Theme(true))
+                action(mut v,p,"light","Light",if !s.dark { .Primary } else { .Soft },.Theme(false))
+            }
+            paragraph(mut v,"shortcut","Show or hide the sidebar with ⌘ B. Start a new conversation with ⌘ N.",p.dim)
+            action(mut v,p,"sidebar",if s.side { "Hide sidebar" } else { "Show sidebar" },.Soft,.Sidebar)
+        }
+        v.col("project",ui.Box { pad: ui.Insets.all(18.0), gap: 12.0, style: bg }) { mut v =>
+            line(mut v,"Project",p.text,17.0,1)
+            paragraph(mut v,"directory",s.root,p.dim)
+            action(mut v,p,"change","Choose another folder…",.Soft,.ChooseFolder)
+            action(mut v,p,"startup",if s.auto_start { "Startup   ·   Current folder" } else { "Startup   ·   Show project picker" },.Soft,.Startup)
+            if s.settings == .Desktop {
+                line(mut v,"Recent projects",p.text,15.0,1)
+                paragraph(mut v,"privacy","Remember at most eight folder paths in your local desktop settings. Message drafts stay in memory.",p.dim)
+                action(mut v,p,"persistence",if s.persist_projects { "Stop remembering projects" } else { "Remember recent projects" },.Soft,.KeepProjects)
+                if !s.projects.is_empty() { action(mut v,p,"forget","Clear recent projects",.Soft,.ClearProjects) }
+            }
+        }
+        if s.settings == .Desktop {
+            line(mut v,"Notifications",p.text,17.0,1)
+            paragraph(mut v,"alerts","Get a system alert when a turn finishes while another screen is open. Notifications omit the message, project and title.",p.dim)
+            action(mut v,p,"notify",if s.notify { "Disable notifications" } else { "Enable notifications" },.Soft,.Notifications)
+            if s.notify { action(mut v,p,"test-alert","Send a test notification",.Soft,.TestNotification) }
+        }
+        if s.settings == .General {
+            line(mut v,"Default model",p.text,16.0,1)
+            action(mut v,p,"select",if s.model == "" { "Choose a model" } else { shorten(s.model,80) },.Soft,.Settings(.Models))
+        }
+    } else if s.settings == .Tools {
+        line(mut v,"Tool access",p.text,27.0,1)
+        v.col("approval",ui.Box { style: bg, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            line(mut v,if s.tools { "Tools enabled" } else { "Tools off" },p.text,17.0,1)
+            paragraph(mut v,"explain","This choice applies to new requests. Review the exact action and its target in chat when the server asks for permission.",p.dim)
+            action(mut v,p,"tools",if s.tools { "Turn tools off" } else { "Enable tools" },.Soft,.ToggleTools)
+        }
+        v.col("details",ui.Box { style: bg, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            line(mut v,"Activity",p.text,17.0,1)
+            paragraph(mut v,"explain","Show additional reasoning and progress events supplied by the session.",p.dim)
+            action(mut v,p,"trace",if s.trace { "Hide activity details" } else { "Show activity details" },.Soft,.Trace)
+            if s.running != "" { action(mut v,p,"activity","View turn activity",.Primary,.Navigate(.Activity)) }
+        }
+        extension_panel(s,mut v,p)
+    } else if s.settings == .Diagnostics {
+        diagnostics(s,mut v,p)
+    } else if s.settings == .Updates {
+        line(mut v,"Updates",p.text,27.0,1)
+        let state = s.release_result ?? updater.initial(s.release)
+        v.col("updates",ui.Box { pad: ui.Insets.all(18.0), style: bg, gap: 12.0 }) { mut v =>
+            line(mut v,updater.version_banner(state.current_version),p.text,17.0,1)
+            if state.available_version is .Some(version) { line(mut v,"Version $version available",p.accent,15.0,1) }
+            if state.notes is .Some(notes) { paragraph(mut v,"notes",shorten(notes,2048),p.dim) }
+            if state.error is .Some(problem) { paragraph(mut v,"problem",shorten(problem,260),p.danger) }
+            if state.status != "disabled" {
+                action(mut v,p,"check","Verify signed release file…",.Primary,.CheckRelease)
+                paragraph(mut v,"limits","Checking a manifest never downloads or installs an app.",p.dim,13.0)
+            }
+        }
+        action(mut v,p,"notes","View release notes",.Soft,.OpenUrl(updater.RELEASE_NOTES_URL))
+    }
+}

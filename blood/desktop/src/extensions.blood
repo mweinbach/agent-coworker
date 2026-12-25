@@ -1,0 +1,161 @@
+/// The project server owns discovery and enablement. Bind an action to a
+/// catalog generation and enforce the scope returned with the installation.
+/// Available listings are not treated as installed and cannot run here.
+namespace desktop
+
+struct Registry {
+    revision: u64 = 0,
+    loading: bool = false,
+    changing: bool = false,
+    pending: bool = false,
+    warning: str = "",
+    plugins: Vec<Extension> = [],
+    skills: Vec<Extension> = [],
+}
+
+struct Extension {
+    id: str, title: str, scope: str, description: str, enabled: bool,
+}
+
+priv fn extension_method(method: str) -> bool {
+    method.starts_with("cowork/plugins/") || method.starts_with("cowork/skills/")
+}
+
+fn State.read_extensions(mut s: State) {
+    if s.link != .Open || s.extensions.loading || s.extensions.changing { return }
+    s.serial += 1
+    s.extensions.revision = s.serial
+    let stamp = "${s.serial}"
+    let scope = loose.object([("cwd",loose.text(s.root))])
+    s.extensions.warning = ""
+    let a = s.issue("cowork/plugins/catalog/read",scope,"",stamp)
+    let b = s.issue("cowork/skills/catalog/read",scope,"",stamp)
+    s.extensions.loading = a || b
+    s.extensions.pending = a && b
+}
+
+@derive(Copy)
+struct ExtensionEdit { plugin: bool, at: u64, enabled: bool, stamp: u64 }
+
+fn State.toggle_extension(mut s: State, edit: ExtensionEdit) {
+    let plugin = edit.plugin
+    let index = edit.at
+    let enabled = edit.enabled
+    let stamp = edit.stamp
+    if stamp != s.extensions.revision || s.extensions.loading || s.extensions.changing || s.link != .Open { return }
+    let .Some(entry) = (if plugin { s.extensions.plugins.get_cloned(index) } else { s.extensions.skills.get_cloned(index) }) else { return }
+    if entry.enabled == enabled { return }
+    let verb = if enabled { "enable" } else { "disable" }
+    let endpoint = if plugin { "cowork/plugins/$verb" } else { "cowork/skills/installation/$verb" }
+    let o = std.json.object()
+    o.push("cwd",loose.text(s.root))
+    if plugin {
+        if !(entry.scope is "workspace" | "user") { return }
+        o.push("pluginId",loose.text(entry.id))
+        o.push("scope",loose.text(entry.scope))
+    } else { o.push("installationId",loose.text(entry.id)) }
+    s.extensions.changing = s.issue(endpoint,o.finish(),"","$stamp")
+}
+
+fn State.extension_failed(mut s: State, p: Pending, reason: str) {
+    if p.value != "${s.extensions.revision}" { return }
+    if p.method.ends_with("/catalog/read") { s.finish_catalog() }
+    else { s.extensions.changing = false }
+    s.extensions.warning = shorten(reason,256)
+}
+
+priv fn State.finish_catalog(mut s: State) {
+    if !s.extensions.pending { s.extensions.loading = false }
+    s.extensions.pending = false
+}
+
+fn State.extension_result(mut s: State, p: Pending, data: std.json.Value) {
+    if p.value != "${s.extensions.revision}" { return }
+    if !p.method.ends_with("/catalog/read") {
+        s.extensions.changing = false
+        s.read_extensions()
+        return
+    }
+    s.finish_catalog()
+    let cat = get(get(data,"event"),"catalog")
+    let skill = p.method.starts_with("cowork/skills/")
+    let .List { items } = get(cat,if skill { "installations" } else { "plugins" }) else {
+        s.extensions.warning = "The project server returned an invalid catalog."
+        return
+    }
+    let rows: Vec<Extension> = []
+    for i in 0..std.num.min(items.len(),96) {
+        let item = items[i]
+        let id = string(item,if skill { "installationId" } else { "id" })
+        if id == "" || id.len() > 512 { continue }
+        let .Some(enabled) = get(item,"enabled").as_bool() else { continue }
+        rows.push(Extension {
+            id, title: shorten(string(item,"name"),96), description: shorten(string(item,"description"),360),
+            scope: shorten(string(item,"scope"),24), enabled,
+        })
+    }
+    if skill { s.extensions.skills = move rows } else { s.extensions.plugins = move rows }
+}
+
+fn extension_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
+    line(mut v,"Plugins and skills",p.text,20.0,1)
+    if s.link != .Open { line(mut v,"Connect to a workspace to view its tools.",p.dim); return }
+    let x = s.extensions
+    if x.loading || x.changing { line(mut v,"Updating tool access…",p.dim,14.0) }
+    else { action(mut v,p,"sync","Refresh installed tools",.Soft,.ExtensionCatalog) }
+    if x.warning != "" { paragraph(mut v,"problem",x.warning,p.danger,14.0) }
+    if x.plugins.is_empty() && x.skills.is_empty() && x.warning == "" && !x.loading && x.revision != 0 {
+        paragraph(mut v,"empty","No plugins or skills are installed in this workspace.",p.dim)
+    }
+    let total = std.num.min(96,x.plugins.len() + x.skills.len())
+    for k in 0..total {
+        let plugin = k < x.plugins.len()
+        let at = if plugin { k } else { k - x.plugins.len() }
+        let item = if plugin { x.plugins[at].clone() } else { x.skills[at].clone() }
+        let bg = surface(mut v,p,p.panel)
+        v.col_ix(k,ui.Box { pad: ui.Insets.all(14.0), style: bg, gap: 7.0 }) { mut v =>
+            line(mut v,item.title,p.text,16.0,1)
+            line(mut v,if plugin { "Plugin  ·  ${item.scope}" } else { "Skill  ·  ${item.scope}" },p.dim,13.0)
+            if item.description != "" { paragraph(mut v,"desc",item.description,p.dim,14.0) }
+            if !x.changing && !x.loading {
+                action(mut v,p,"toggle",if item.enabled { "Disable" } else { "Enable" },.Soft,
+                    .ToggleExtension(ExtensionEdit { plugin, at, enabled: !item.enabled, stamp: x.revision }))
+            }
+        }
+    }
+}
+
+fn diagnostics(s: State, mut v: ui.View<Msg>, p: Paint) {
+    line(mut v,"Connection",p.text,27.0,1)
+    line(mut v,match s.link { .Open => "Connected", .Starting => "Connecting…", .Offline => "Disconnected" },p.dim,16.0,1)
+    if s.error != "" { paragraph(mut v,"error",s.error,p.danger) }
+    paragraph(mut v,"description","Cowork runs a local project server. Reconnecting reloads the current chat from the server. Drafts stay in this window.",p.dim)
+    line(mut v,"Pending requests    ${s.pending.len()}",p.text,14.0)
+    line(mut v,"Loaded chats    ${s.chats.len()}",p.text,14.0)
+    line(mut v,"Transcript rows    ${s.feed.rows.len()}",p.text,14.0)
+    if s.running == "" && s.prompt.is_none() && !s.waiting {
+        action(mut v,p,"retry","Reconnect to workspace",.Soft,.Reconnect)
+    }
+    if s.profile_loaded { paragraph(mut v,"saved","Using local desktop preferences.",p.dim,13.0) }
+    if s.previous_exit_unclean {
+        paragraph(mut v,"recovery","The desktop did not close cleanly. Check the latest message in your chat before sending a draft again.",p.danger)
+    }
+    line(mut v,"Diagnostic information",p.text,17.0,1)
+    paragraph(mut v,"export-details","Export counts, application version and connection state. Project names, messages, error text and account details are excluded. No report is sent automatically.",p.dim)
+    action(mut v,p,"export","Save report…",.Soft,.ExportDiagnostics)
+}
+
+test "extensions turn on or off only for an explicitly selected installed identifier" {
+    let s = State { root: "/Example", link: .Open }
+    let data = std.json.Value.parse(r#"{"event":{"catalog":{"plugins":[{"id":"dev","scope":"workspace","name":"Design","description":"Design notes","enabled":true}],"availablePlugins":[{"id":"other"}]}}}"#)?
+    s.extensions.revision = 12
+    s.extension_result(Pending { method: "cowork/plugins/catalog/read", value: "12" },data)
+    assert s.extensions.plugins.len() == 1
+    s.toggle_extension(ExtensionEdit { plugin: true, at: 0, enabled: false, stamp: 11 })
+    assert s.effects.is_empty()
+    s.toggle_extension(ExtensionEdit { plugin: true, at: 0, enabled: false, stamp: 12 })
+    assert s.effects.len() == 1
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("cowork/plugins/disable")
+    assert !frame.contains("other")
+}

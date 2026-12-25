@@ -1,0 +1,101 @@
+namespace desktop
+
+fn conversation(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let at = s.feed.list.shown()
+    if s.loading { line(mut v,"Loading messages…",p.dim) }
+    if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
+    v.list("transcript",ui.Box { h: .Fill, max_w: 768.0 },at) { mut v =>
+        for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
+            v.col_ix(i,ui.Box { gap: 5.0, min_h: 44.0, pad: ui.Insets.xy(4.0,10.0) }) { mut v =>
+                message(s.feed.rows[i],i,mut v,p,s.trace,s.generation)
+            }
+        }
+    }
+    v.on_input(transcript_event)
+    if s.running != "" { line(mut v,"Working…",p.accent,13.0) }
+    if !s.feed.follow {
+        v.row("follow",ui.Box { max_w: 768.0 }) { mut v =>
+            if at.first != 0 { action(mut v,p,"earlier","Earlier messages",.Soft,.More) }
+            v.space()
+            action(mut v,p,"latest","Jump to latest",.Soft,.Latest)
+        }
+    }
+}
+
+priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        _ => .Pass
+    }
+}
+
+fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, generation: u64) {
+    let key = RowKey { index: ix, gen: generation, turn: row.turn.clone(), item: row.item.clone() }
+    if row.role is .User {
+        let bg = fill(mut v,p.panel)
+        v.col("person",ui.Box { style: bg, gap: 7.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            paragraph(mut v,"message",shorten(row.text,8192),p.text,15.0)
+            view_actions(row,key,mut v,p)
+        }
+        return
+    }
+    if row.role is .Tool | .Reason {
+        action(mut v,p,"details",if row.open != trace { "⌄   ${row.label}" } else { "›   ${row.label}" },.Muted,.Expand(ix))
+        if row.open == trace { return }
+        if row.details != "" { paragraph(mut v,"details",row.details,p.dim,13.0,2) }
+    } else if row.role is .Checklist | .Failure { line(mut v,row.label,p.accent,14.0,1) }
+    if row.blocks.is_empty() {
+        paragraph(mut v,"body",shorten(row.text,8192),if row.role is .Failure { p.danger } else { p.text },15.0)
+        view_actions(row,key,mut v,p)
+        return
+    }
+    for j in 0..std.num.min(row.blocks.len(),32) {
+        let b = row.blocks[j]
+        v.col_ix(j,ui.Box { gap: 6.0 }) { mut v =>
+            if report_drawn(b,mut v,p) { return }
+            if b.kind == .Gen || b.tag == "svg" {
+                action(mut v,p,"show","Open interactive preview",.Accent,.Generate { row: ix, part: j })
+            }
+            render_block(b,mut v,p)
+            if b.kind is .Code | .Diff {
+                action(mut v,p,"copy-excerpt","Copy code",.Muted,.CopyCode { key: key.clone(), block: j })
+            }
+        }
+    }
+    if row.preview_end > 0 && row.preview_end < row.text.len() {
+        paragraph(mut v,"stream",shorten(row.text[row.preview_end..].trim_start(),8192),p.text,15.0)
+    }
+    view_actions(row,key,mut v,p)
+}
+
+priv fn report_drawn(b: Block, mut v: ui.View<Msg>, p: Paint) -> bool {
+    let .Some(g) = b.report else { return false }
+    report_panel(g,mut v,p)
+    true
+}
+
+fn render_block(b: Block, mut v: ui.View<Msg>, p: Paint) {
+    match b.kind {
+        .Heading => paragraph(mut v,"h",shorten(b.body,2048),p.text,19.0,1)
+        .Bullet => paragraph(mut v,"li","•  ${shorten(b.body,2048)}",p.text,15.0)
+        .Quote | .Check => paragraph(mut v,"note",shorten(b.body,4096),p.dim)
+        .Code | .Gen | .Cells | .Diff => {
+            let style = surface(mut v,p,p.well,9.0)
+            v.col("code",ui.Box { gap: 7.0, pad: ui.Insets.all(13.0), style }) { mut v =>
+                if b.tag != "" { line(mut v,b.tag,p.dim,12.0,2) }
+                paragraph(mut v,"code",shorten(b.body,8192),p.text,13.0,2)
+            }
+        }
+        .Link => if project_attachment(b.tag) {
+            let title = std.path.file_name(b.tag) ?? b.tag.clone()
+            v.row("file",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                action(mut v,p,"open","▧   ${shorten(title,65)}",.Soft,.ViewFile(b.tag.clone()))
+                line(mut v,"Project file",p.dim,12.0)
+            }
+        } else if safe_link(b.tag) {
+            action(mut v,p,"link","${shorten(b.body,65)}  ↗",.Accent,.OpenUrl(b.tag.clone()))
+        }
+        .Rule => rule(mut v,"divider",p)
+        _ => paragraph(mut v,"body",shorten(b.body,8192),p.text,15.0)
+    }
+}

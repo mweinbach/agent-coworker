@@ -1,0 +1,178 @@
+/// Content is deliberately inert. No GUI, shell, sidecar, package manager, network or OS signing.
+namespace delivery
+
+priv fn fixture(scratch: str, key: str) -> Request needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = updater.join(scratch,"fixture programs")
+    std.sys.Fs.create_dir(bin)?
+    let suffix = if key.starts_with("windows-") { ".exe" } else { "" }
+    for name in ["cowork-desktop","cowork-server","cowork"] {
+        std.sys.write_text(updater.join(bin,"${name}${suffix}"),"inert ${name}")?
+    }
+    Request { platform: key.clone(), version: "1.4.0", binaries: bin, destination: updater.join(scratch,"new scratch") }
+}
+
+priv fn assert_programs(paths: Programs) needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    assert updater.metadata(paths.desktop)? == "inert cowork-desktop"
+    assert updater.metadata(paths.server)? == "inert cowork-server"
+    assert updater.metadata(paths.cli)? == "inert cowork"
+}
+
+priv fn rejected(request: Request) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let result: Option<Installation> = try install(request)
+    result.is_none()
+}
+
+test "macOS developer identity, icon, updater archive prefix and sibling launch discovery after extraction" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let r = fixture(tmp.path(),"macos-aarch64")?
+        r.icon = tmp.join("fixture.icns")?
+        std.sys.write_text(r.icon,"icns test only")?
+        let built = install(r)?
+        assert built.targets == ["darwin-aarch64"]
+        assert built.root.ends_with("Cowork Blood.app")
+        assert built.archive.ends_with("Cowork_1.4.0_aarch64.app.tar.zst")
+        assert_programs(built.programs)?
+        let stage = tmp.join("preview")?
+        let result = updater.unpack(built.archive,stage,"Cowork.app")?
+        assert result.files == 5 && result.symlinks == 2
+        let app = updater.join(stage,"Cowork.app")
+        let paths = discover(app,r.platform)?
+        assert_programs(paths)?
+        assert paths.desktop == updater.join(app,"Contents/MacOS/Cowork")
+        assert paths.server == updater.join(app,"Contents/MacOS/cowork-server")
+        assert paths.cli == updater.join(app,"Contents/Helpers/cowork")
+        let contents = updater.join(app,"Contents")
+        let info = updater.metadata(updater.join(contents,"Info.plist"))?
+        assert info.contains("<key>CFBundleExecutable</key><string>Cowork</string>")
+        assert info.contains("<string>com.cowork.desktop.blood</string>") && info.contains("<string>1.4.0</string>")
+        assert info.contains("<string>icon.icns</string>")
+        assert updater.metadata(updater.join(contents,"Resources/icon.icns"))? == "icns test only"
+        for name in ["cowork-desktop","cowork-server","cowork"] {
+            let file = std.sys.Fs.resolve(updater.join(contents,"Helpers/${name}"))?
+            assert updater.metadata(file)? == "inert ${name}"
+        }
+        // Executable bits alone do not make a different sidecar the desktop's server.
+        let alias = updater.join(contents,"Helpers/cowork-server")
+        std.sys.Fs.remove(alias)?
+        std.sys.Fs.symlink("../MacOS/Cowork",alias)?
+        let wrong: Option<Programs> = try discover(app,r.platform)
+        assert wrong.is_none()
+        // A second server outside the selected bundle cannot satisfy discovery.
+        std.sys.Fs.remove(paths.server)?
+        std.sys.write_text(tmp.join("cowork-server")?,"outside")?
+        let missing: Option<Programs> = try discover(app,r.platform)
+        assert missing.is_none()
+        assert_programs(built.programs)?
+    }
+}
+
+test "Windows install tree has the three exe siblings at archive root, with an authenticated target per architecture" {
+    provide { std.sys.Host } {
+        for (cpu,arch) in [("x86_64","x64"),("aarch64","arm64")] {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let r = fixture(tmp.path(),"windows-${cpu}")?
+            let built = install(r)?
+            assert built.targets == [r.platform.clone()]
+            assert built.archive.ends_with("Cowork_1.4.0_${arch}.tar.zst")
+            let stage = tmp.join("preview")?
+            let stats = updater.unpack(built.archive,stage,"")?
+            assert stats.files == 3 && stats.symlinks == 0 && stats.dirs == 0
+            let paths = discover(stage,r.platform)?
+            assert_programs(paths)?
+            assert paths.desktop == updater.join(stage,"cowork-desktop.exe")
+            assert paths.server == updater.join(stage,"cowork-server.exe")
+            assert paths.cli == updater.join(stage,"cowork.exe")
+            let dir = updater.join(r.destination,"assets")
+            let fragments = release.fragments_in(dir)?
+            assert fragments.len() == 1 && fragments[0].contains("${r.platform}")
+            assert !std.sys.Fs.exists(updater.join(dir,"latest.json"))?
+        }
+    }
+}
+
+test "Linux AppDir has a discoverable AppRun and sibling programs but is never offered as an installer" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let r = fixture(tmp.path(),"linux-x86_64")?
+        std.sys.write_text(updater.join(r.binaries,"icon.png"),"icon fixture")?
+        let built = install(r)?
+        assert built.targets.is_empty() && built.archive.ends_with(".AppDir.tar.zst")
+        let stage = tmp.join("linux-preview")?
+        let _ = updater.unpack(built.archive,stage,"Cowork.AppDir")?
+        let app = updater.join(stage,"Cowork.AppDir")
+        assert updater.metadata(updater.join(app,"cowork-desktop.png"))? == "icon fixture"
+        let paths = discover(app,r.platform)?
+        assert_programs(paths)?
+        assert paths.desktop == updater.join(app,"usr/bin/cowork-desktop")
+        assert std.sys.Fs.resolve(updater.join(app,"AppRun"))? == std.sys.Fs.resolve(paths.desktop)?
+        assert updater.metadata(updater.join(app,"cowork-desktop.desktop"))?.contains("Exec=cowork-desktop")
+        let fragments: Option<Vec<str>> = try release.fragments_in(updater.join(r.destination,"assets"))
+        assert fragments.is_none()
+    }
+}
+
+test "Linux prebuilt AppImage and deb use the Rune keys, names and updater's inert staging checks" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        for (cpu,deb) in [("x86_64","amd64"),("aarch64","arm64")] {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let r = fixture(tmp.path(),"linux-${cpu}")?
+            std.sys.Fs.write(updater.join(r.binaries,"Cowork.AppImage"),b"\x7FELF\x02\x01\x01\0AI\x02Inert test only".to_vec())?
+            let debian = updater.join(r.binaries,"Cowork.deb")
+            std.sys.write_text(debian,"not a deb")?
+            assert rejected(r)
+            assert !std.sys.Fs.exists(r.destination)?
+            std.sys.write_text(debian,"!<arch>\nInert test only")?
+            let built = install(r)?
+            assert built.targets == ["linux-${cpu}-appimage","linux-${cpu}-deb"]
+            let fragments = release.fragments_in(updater.join(r.destination,"assets"))?
+            assert fragments.len() == 1 && fragments[0].contains("Cowork_1.4.0_${cpu}.AppImage")
+            assert fragments[0].contains("Cowork_1.4.0_${deb}.deb") && !fragments[0].contains("AppDir.tar")
+        }
+    }
+}
+
+test "explicit creation never adopts existing directories or links and leaves no failed partial installation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let r = fixture(tmp.path(),"windows-x86_64")?
+        assert rejected(Request { destination: "relative", ..r.clone() })
+        assert rejected(Request { platform: "windows-../../bin", ..r.clone() })
+        for text in ["1.4.0</string>","../1.2.3","1.2","1.2.03","","1.4.5/../../outside"] {
+            assert rejected(Request { version: text.clone(), ..r.clone() })
+        }
+        assert !std.sys.Fs.exists(r.destination)?
+        std.sys.Fs.create_dir(r.destination)?
+        assert rejected(r)
+        let marker = updater.join(r.destination,"mine")
+        std.sys.write_text(marker,"untouched")?
+        assert rejected(r)
+        assert updater.metadata(marker)? == "untouched"
+        let fresh = tmp.join("opt in")?
+        let input = updater.join(r.binaries,"cowork-server.exe")
+        let too_large: Option<()> = try copy(input,tmp.join("oversize")?,0o755,2)
+        assert too_large.is_none() && !std.sys.Fs.exists(tmp.join("oversize")?)?
+        std.sys.write_text(input,"")?
+        assert rejected(Request { destination: fresh.clone(), ..r.clone() })
+        assert !std.sys.Fs.exists(fresh)?
+        std.sys.Fs.remove(input)?
+        assert rejected(Request { destination: fresh.clone(), ..r.clone() })
+        assert !std.sys.Fs.exists(fresh)?
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(marker,input)?
+            assert rejected(Request { destination: fresh.clone(), ..r.clone() })
+            assert !std.sys.Fs.exists(fresh)?
+            std.sys.Fs.symlink(r.destination,fresh)?
+            assert rejected(Request { destination: fresh.clone(), ..r.clone() })
+            assert updater.metadata(marker)? == "untouched"
+        }
+    }
+}

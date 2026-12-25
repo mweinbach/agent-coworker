@@ -1,0 +1,198 @@
+/// Declarative report blocks in saved conversations. No events, execution,
+/// resource fetch or source transformation. Unknown formats keep their source.
+namespace desktop
+
+struct Datum { label: str, display: str, value: f64 = 0.0, hint: str = "" }
+
+enum Report {
+    Card { title: str, subtitle: str, text: str, warning: bool },
+    Stats(Vec<Datum>),
+    Chart { title: str, name: str, values: Vec<Datum>, scale: f64, target: str },
+}
+
+priv fn report_label(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = loose.text_at(v,key) else { return .None }
+    if s.trim_view().is_empty() || s.len() > 300 { return .None }
+    .Some(s.clone())
+}
+
+/// Large groups and charts with several axes remain available in source form.
+/// Build the view model only when a fence closes. Drawing never parses JSON.
+fn report_in(source: str) -> Option<Report> {
+    if source.len() > 49152 || !source.trim_view().starts_with("{") { return .None }
+    let .Ok(doc) = try std.json.Value.parse(source) else { return .None }
+    let .Some(kind) = loose.text_at(doc,"type") else { return .None }
+    if kind is "card" | "callout" {
+        let title = report_label(doc,"title") ?? return .None
+        let text = loose.text_at(doc,"body") ?? return .None
+        let subtitle = loose.string_at(doc,"subtitle") ?? ""
+        if text.len() > 4096 || subtitle.len() > 300 { return .None }
+        let warning = loose.text_at(doc,"kind") is .Some("warning")
+        return .Some(.Card { title, subtitle, text, warning })
+    }
+    if kind == "stats" {
+        let .Some(.List { items }) = doc.get_view("items") else { return .None }
+        if items.len() == 0 || items.len() > 12 { return .None }
+        let stats: Vec<Datum> = []
+        for j in 0..items.len() {
+            let item = items[j]
+            let label = report_label(item,"label") ?? return .None
+            let display = report_label(item,"value") ?? return .None
+            let hint = loose.string_at(item,"hint") ?? ""
+            if hint.len() > 300 { return .None }
+            stats.push(Datum { label, display, hint })
+        }
+        return .Some(.Stats(move stats))
+    }
+    if kind != "chart" || !(loose.text_at(doc,"kind") is .Some("line" | "bar")) { return .None }
+    let title = report_label(doc,"title") ?? return .None
+    let unit = loose.string_at(doc,"unit") ?? ""
+    if unit.len() > 24 { return .None }
+    let .Some(.List { items: labels }) = doc.get_view("labels") else { return .None }
+    let .Some(.List { items: groups }) = doc.get_view("series") else { return .None }
+    if groups.len() != 1 || labels.len() == 0 || labels.len() > 32 { return .None }
+    let name = report_label(groups[0],"name") ?? return .None
+    let .Some(.List { items: data }) = groups[0].get_view("values") else { return .None }
+    if data.len() != labels.len() { return .None }
+    let scale: f64 = 0.0
+    let target = ""
+    if doc.get_view("target") is .Some(goal) {
+        scale = goal.as_f64() ?? return .None
+        if scale < 0.0 || !scale.is_finite() { return .None }
+        target = "Target  ${goal.encode()} $unit".trim_end()
+    }
+    let values: Vec<Datum> = []
+    for i in 0..data.len() {
+        let .Some(label) = labels[i].as_str() else { return .None }
+        let .Some(x) = data[i].as_f64() else { return .None }
+        if x < 0.0 || !x.is_finite() || label.len() > 160 || label.trim_view().is_empty() { return .None }
+        if x > scale { scale = x }
+        values.push(Datum { label: label.clone(), display: "${data[i].encode()} $unit".trim_end(), value: x })
+    }
+    .Some(.Chart { title,name,values,scale,target })
+}
+
+fn report_panel(panel: Report, mut v: ui.View<Msg>, p: Paint) {
+    let style = surface(mut v,p,p.panel,12.0)
+    v.col("report",ui.Box { pad: ui.Insets.all(15.0), gap: 8.0, style }) { mut v =>
+        match panel {
+            .Card { title, subtitle, text, warning } => {
+                paragraph(mut v,"title",title,if warning { p.accent } else { p.text },17.0,1)
+                if subtitle != "" { paragraph(mut v,"subtitle",subtitle,p.dim,13.0) }
+                let blocks = rich_text(text)
+                for part in 0..std.num.min(blocks.len(),16) {
+                    let b = blocks[part]
+                    paragraph(mut v,"note-$part",if b.kind is .Bullet { "•  ${b.body}" } else { b.body.clone() },p.text,15.0)
+                }
+            }
+            .Stats(items) => {
+                let across: u64 = if v.vp().w >= 920.0 { 3 } else { 1 }
+                for group in 0..(items.len()+across-1)/across {
+                    v.row_ix(group,ui.Box { gap: 12.0 }) { mut v =>
+                        for j in group*across..std.num.min(items.len(),(group+1)*across) {
+                            let entry=items[j]
+                            v.col_ix(j,ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                paragraph(mut v,"metric",entry.label,p.dim,13.0)
+                                paragraph(mut v,"number",entry.display,p.text,20.0,1)
+                                if entry.hint != "" { paragraph(mut v,"hint",entry.hint,p.dim,13.0) }
+                            }
+                        }
+                    }
+                }
+            }
+            .Chart { title,name,values,scale,target } => {
+                paragraph(mut v,"title",title,p.text,17.0,1)
+                paragraph(mut v,"series",name,p.dim,13.0)
+                let nav: f32 = if v.vp().w < 740.0 { 0.0 } else { 264.0 }
+                let room = std.num.clamp(v.vp().w-nav-232.0,48.0,484.0)
+                let tint = v.style(ui.Style { bg: .Some(p.accent), radius: 4.0 })
+                let rail = v.style(ui.Style { bg: .Some(p.rim), radius: 4.0 })
+                for j in 0..values.len() {
+                    let entry = values[j]
+                    v.row_ix(j,ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.col("day",ui.Box { w: .Fixed { pt: 49.0 } }) { mut v =>
+                            paragraph(mut v,"label",entry.label,p.dim,13.0)
+                        }
+                        let length = if scale > 0.0 { room*(entry.value/scale).to_f32() } else { 0.0 }
+                        v.row("scale",ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 8.0 }, style: rail }) { mut v =>
+                            if length > 0.0 {
+                                v.col("bar",ui.Box { w: .Fixed { pt: length }, h: .Fill, style: tint }) { mut v => v.space() }
+                            }
+                        }
+                        paragraph(mut v,"data",entry.display,p.text,13.0,1)
+                    }
+                }
+                if target != "" { paragraph(mut v,"target",target,p.dim,13.0,1) }
+            }
+        }
+    }
+}
+
+/// Flush only complete, leading report fences while the rest of the reply is
+/// streaming. Split UTF-8 and delimiters may arrive in different socket frames.
+/// Final item replay goes through the full Markdown parser and replaces this prefix.
+fn Row.commit_reports(mut row: Row, old: u64 = 0) {
+    if row.finalized || old > 65536 { return }
+    let cursor = if old > 5 { old-5 } else { 0 }
+    let bound = std.num.min(row.text.len(),65536)
+    let cursor_at = row.text.floor_char_boundary(cursor)
+    let end_at = row.text.floor_char_boundary(bound)
+    if !row.text[cursor_at..end_at].contains("\n```") { return }
+    while row.preview_end < end_at && row.blocks.len() < 32 {
+        let rest = row.text[row.preview_end..end_at].trim_start()
+        if !rest.starts_with("```ui\n") { return }
+        let .Ok(fence) = try rest[6..].split_once("\n```\n") else { return }
+        let .Some(panel) = report_in(fence.before) else { return }
+        let next = end_at - fence.after.len()
+        row.blocks.push(Block { kind: .Gen, tag: "ui", body: fence.before.clone(), report: .Some(move panel) })
+        row.preview_end = next
+    }
+}
+
+
+/// Same card, metrics, chart and warning that the Rust release-check example
+/// streams. The three-tick fence is made outside the JSON.
+const REVIEW_FENCES: str = "```ui\n{\"type\":\"card\",\"title\":\"Release checks passed\",\"subtitle\":\"Production API · Monday through Sunday\",\"accent\":\"success\",\"body\":\"The 95th percentile stayed below **250 ms** every day. Error rates stayed within budget and the team verified rollback.\"}\n```\n\n```ui\n{\"type\":\"stats\",\"items\":[{\"label\":\"P95 latency\",\"value\":\"182 ms\",\"hint\":\"40 ms faster than Monday\"},{\"label\":\"Error rate\",\"value\":\"0.04%\",\"hint\":\"0.1% budget\"},{\"label\":\"Test coverage\",\"value\":\"87%\",\"hint\":\"Two points higher this week\"}]}\n```\n\n```ui\n{\"type\":\"chart\",\"title\":\"API response time (P95)\",\"kind\":\"line\",\"unit\":\"ms\",\"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"series\":[{\"name\":\"P95 latency\",\"values\":[222,214,226,201,198,174,182]}],\"target\":250}\n```\n\n```ui\n{\"type\":\"callout\",\"kind\":\"warning\",\"title\":\"One remaining check\",\"body\":\"Test how quickly the cache warms up after **failover** before rolling out to all regions.\"}\n```\n\n"
+
+fn Feed.has_report(f: Feed) -> bool {
+    let .Some(row) = f.rows.get_view(if !f.rows.is_empty() { f.rows.len()-1 } else { return false }) else { return false }
+    row.blocks.len() >= 4 && row.blocks[0].report is .Some(.Card { .. })
+        && row.blocks[1].report is .Some(.Stats(stats)) && stats.len() == 3
+        && row.blocks[2].report is .Some(.Chart { values,.. }) && values.len() == 7
+        && row.blocks[3].report is .Some(.Card { warning: true,.. })
+}
+
+test "a streaming report retains its chart while Markdown continues and converges with replay" {
+    let f = Feed {}
+    let offset: u64 = 0
+    for end in 1..REVIEW_FENCES.len()+1 {
+        if !REVIEW_FENCES.is_char_boundary(end) { continue }
+        f.stream("turn","message",.Agent,REVIEW_FENCES[offset..end])
+        offset = end
+    }
+    assert f.has_report()
+    assert f.rows[0].preview_end + 1 == REVIEW_FENCES.len()
+    f.stream("turn","message",.Agent,"## Follow-up\n\nThe last check covers Montréal.")
+    assert f.has_report() && f.rows[0].preview_end < f.rows[0].text.len()
+    f.record("turn","message",.Agent,"Cowork","","",true)
+    assert f.has_report()
+    assert f.rows[0].preview_end == 0 && f.rows[0].blocks.len() > 4
+    f.record("turn","message",.Agent,"Cowork","A replacement.","",true)
+    assert f.rows[0].blocks.len() == 1 && f.rows[0].blocks[0].report.is_none()
+}
+
+test "incomplete reports, unmatched axes, non-numeric points and action programs stay inert" {
+    for invalid in [
+        r#"{"type":"stats","items":[{"label":"x","value":{}}]}"#,
+        r#"{"type":"chart","kind":"line","title":"X","labels":[],"series":[]}"#,
+        r#"{"type":"chart","kind":"line","title":"X","labels":["a"],"series":[{"name":"s","values":[1,2]}]}"#,
+        r#"{"type":"chart","kind":"line","title":"X","labels":["a"],"series":[{"name":"s","values":["bad"]}]}"#,
+        r#"{"type":"chart","kind":"bar","title":"X","labels":["a"],"series":[{"name":"s","values":[-1]}]}"#,
+        r#"{"type":"action","text":"send"}"#, "{}", "null", "[]",
+    ] { assert report_in(invalid).is_none() }
+    let f = Feed {}
+    f.stream("turn","m",.Agent,"```ui\n{\"type\":\"card\",\"title\":\"Test\",\"body\":\"Read this\"}\n``")
+    assert f.rows[0].blocks.is_empty()
+    f.stream("turn","m",.Agent,"` actually raw text\n")
+    assert f.rows[0].blocks.is_empty()
+}

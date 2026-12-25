@@ -1,0 +1,60 @@
+namespace delivery
+
+/// This feed and well-known test seed never leave the fixture. The two versions carry different
+/// program bytes so restoring just a version string cannot satisfy the rollback test.
+priv fn offer(job: Request, sequence: u64) -> str needs { std.sys.Fs } fails { updater.Error, std.sys.IoError } {
+    let settings = release.Settings { version: job.version.clone(), tag: "v${job.version}", sequence }
+    let fragments = release.fragments_in(updater.join(job.destination,"assets"))?
+    let seed: [u8;32] = [9;32]
+    let feed = release.assemble(settings,fragments) { msg => .Some(std.enc.base64_str(std.crypto.ed25519_sign_bytes(seed,msg),.Standard)) }?
+    feed.body
+}
+
+test "reject a changed update, approve the next tree and roll back to all three previous programs" {
+    provide { std.sys.Host } {
+        let work = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move work)
+        let a = fixture(work.path(),"windows-x86_64")?
+        let one = install(a)?
+        let first = offer(a,20)?
+        let old = updater.join(a.destination,"assets")
+        let b = Request { destination: work.join("tree B")?, version: "1.4.1", ..a.clone() }
+        let content = "inert next sidecar ".repeat(31_000)
+        std.sys.write_text(updater.join(b.binaries,"cowork-server.exe"),content)?
+        let two = install(b)?
+        let second = offer(b,21)?
+        let dir = updater.join(b.destination,"assets")
+        let seed: [u8;32] = [9;32]
+        let key = std.enc.base64_str(std.crypto.ed25519_public(seed),.Standard)
+        let cfg = updater.Config { packaged: true, current_version: "1.3.5", target: b.platform.clone(), public_key: key }
+        let s = updater.Session.new_in(work.path(),cfg)?
+        defer s.close()
+        let current = updater.join(s.root(),"current")
+        s.check_for_updates(first)?
+        assert s.stage(old)?.files == 3
+        assert s.install(.Approve)?
+        assert_programs(discover(current,a.platform)?)?
+        let .Some(plan) = updater.check(cfg,second)?.plan else { assert false; return }
+        assert plan.dry_run(dir)?.files == 3
+        s.check_for_updates(second)?
+        std.sys.write_text(two.archive,"truncated in transit")?
+        let bad: Option<updater.Stats> = try s.stage(dir)
+        assert bad.is_none()
+        assert_programs(discover(current,a.platform)?)?
+        let _ = release.pack(two.root,two.archive,"",19)?
+        let _ = s.stage(dir)?
+        assert !s.install(.Cancel)?
+        assert_programs(discover(current,a.platform)?)?
+        assert s.install(.Approve)?
+        let updated = discover(current,b.platform)?
+        let server = std.sys.Fs.read_regular_bounded_nofollow(updated.server,1024*1024)?
+        assert server.view_of() == std.bytes.of_str(content)
+        assert !s.rollback(.Cancel)?
+        assert s.view().current_version == b.version
+        assert s.rollback(.Approve)?
+        assert s.view().current_version == a.version && s.high_water() == .Some(plan.checkpoint())
+        assert_programs(discover(current,a.platform)?)?
+        assert_programs(one.programs)?
+        assert (try s.check_for_updates(first)).is_err()
+    }
+}

@@ -1,0 +1,164 @@
+/// Exercise the public JSON-RPC boundary. No fixtures bypass the native reducer.
+namespace desktop
+
+test "a decision stays on its original item, thread and request frame" {
+    let s = fixture("approval")
+    let .Some(approval) = s.prompt.clone() else { assert false; return }
+    assert approval.command.contains("test")
+    s.act(.Approve(approval.ticket+1,true))
+    assert s.prompt.is_some() && s.effects.is_empty()
+    s.act(.Reply(approval.ticket,"answer"))
+    assert s.prompt.is_some() && s.effects.is_empty()
+    s.act(.Approve(approval.ticket,false))
+    assert s.prompt is .Some(pending) && pending.sent && s.effects.len() == 1
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    let result = std.json.Value.parse(frame)?
+    assert get(get(result,"result"),"approved").as_bool() == .Some(false)
+    s.act(.Approve(approval.ticket,true))
+    assert s.effects.len() == 1
+    s.prompt = .Some(approval.clone())
+    s.active = "another-project"
+    s.act(.Approve(approval.ticket,true))
+    assert s.prompt.is_some() && s.effects.len() == 1
+}
+
+test "interactive questions, stale resolution events and interrupted prompts" {
+    let s = fixture("needs-input")
+    let .Some(q) = s.prompt.clone() else { assert false; return }
+    assert q.options.len() == 2
+    s.act(.PickAnswer(q.ticket+1,0))
+    assert s.answer.value == ""
+    s.act(.PickAnswer(q.ticket,1))
+    assert s.answer.value == q.options[1] && s.effects.is_empty()
+    s.act(.Reply(q.ticket,""))
+    s.act(.Approve(q.ticket,true))
+    assert s.prompt.is_some()
+    s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":"old"}}"#)
+    assert s.prompt.is_some()
+    s.act(.Reply(q.ticket,"A one-page summary"))
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    assert frame.contains("A one-page summary")
+    assert s.prompt is .Some(awaiting) && awaiting.sent
+    s.resolve_decision(q.request)
+    assert s.prompt.is_none()
+    s.prompt = .Some(q.clone())
+    s.closed("Server stopped.")
+    assert s.prompt.is_none() && s.pending.is_empty()
+    s.act(.Reply(q.ticket,"stale"))
+    assert s.effects.is_empty()
+}
+
+test "invalid, cross-thread and oversized command requests cannot display an approval" {
+    let s = State { active: "thread", link: .Open }
+    for command in ["", "   ", "echo\u{0}suffix", "x".repeat(16385)] {
+        s.question(.Text("request"),"item/commandExecution/requestApproval",loose.object([
+            ("requestId",loose.text("ticket")), ("threadId",loose.text("thread")), ("command",loose.text(command)),
+        ]))
+        assert s.prompt.is_none()
+    }
+    s.receive(r#"{"id":100,"method":"item/commandExecution/requestApproval","params":{"threadId":"a-different-thread","turnId":"turn","requestId":"q","command":"echo ok"}}"#)
+    assert s.prompt.is_none()
+    assert s.effects.len() == 5
+    for e in s.effects { if e is .Send(frame) { assert !frame.contains(r#""approved":true"#) } }
+}
+
+test "streaming, retries and completed hydration use a single keyed row" {
+    let s = State { active: "T", link: .Open, running: "run" }
+    s.receive(r#"{"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"run","itemId":"message","delta":"incorrect"}}"#)
+    assert s.feed.rows.is_empty()
+    for _ in 0..100 { s.receive(r#"{"method":"item/agentMessage/delta","params":{"threadId":"T","turnId":"run","itemId":"reply","delta":"好"}}"#) }
+    assert s.feed.rows.len() == 1 && s.feed.rows[0].text.len() == 300
+    let final = r#"{"method":"item/completed","params":{"threadId":"T","turnId":"run","item":{"id":"reply","type":"agentMessage","text":"Summary\n\nReady."}}}"#
+    s.receive(final)
+    s.receive(final)
+    s.receive(r#"{"method":"item/agentMessage/delta","params":{"threadId":"T","turnId":"run","itemId":"reply","delta":"late delta"}}"#)
+    s.receive(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"stale","status":"failed"}}}"#)
+    assert s.running == "run"
+    assert s.feed.rows.len() == 1 && s.feed.rows[0].text == "Summary\n\nReady."
+    assert !s.feed.rows[0].blocks.is_empty()
+    s.receive(r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"run","status":"completed"}}}"#)
+    assert s.running == ""
+    assert s.feed.by_item.len() == 1
+}
+
+test "a stale preview and damaged office data cannot replace an edited workspace document" {
+    let s = fixture("word-editor")
+    s.edit.set("A change that still needs saving")
+    assert s.flush_editor()
+    let name = s.preview.path.clone()
+    s.open_file("Launch brief.docx")
+    assert s.preview.path == name
+    s.browser.stamp = 2
+    s.pending.insert("old",Pending { method: "fs/preview", value: "/Old.csv", stamp: 1 })
+    s.got_file("old",200,std.bytes.of_str("a,b"))
+    assert s.work.is_empty()
+    assert s.preview.path == name
+    let truncated: Vec<u8> = [0x50,0x4b,0x03]
+    for ext in ["xlsx","docx","pptx","png"] { assert (try document("bad.$ext",truncated.clone())).is_err() }
+    assert !allowed(s.root,"/etc/passwd")
+}
+
+test "feeding malformed or oversized input cannot invent an action or exceed the row budget" {
+    let s = State { active: "thread", link: .Open }
+    for raw in ["", "[", "{}", "null", "[$]", r#"{"id":false,"result":{"ok":true}}"#] { s.receive(raw) }
+    assert s.effects.is_empty() && s.active == "thread"
+    let text = "🟡".repeat(65540)
+    s.feed.stream("turn","item",.Agent,text)
+    assert s.feed.rows.len() == 1 && s.feed.skipped
+    assert s.feed.rows[0].text.len() <= MAX_ROW
+    s.feed.stream("turn","item",.Agent,"more")
+    assert s.feed.rows[0].text.len() <= MAX_ROW
+    assert !safe_link("http://example.com")
+    assert !safe_link("https://name@example.com/path")
+    assert !safe_link("file:///private/token")
+}
+
+test "declarative previews are inert until requested and discard stale results" {
+    let a = State { active: "thread", link: .Open }
+    a.feed.record("t","g",.Agent,"Cowork",GEN_EXAMPLE,"",true)
+    assert a.widget.source == "" && a.work.is_empty()
+    a.open_widget(1111,0)
+    assert a.work.is_empty()
+    a.open_widget(0,0)
+    assert a.widget.busy && a.work.len() == 1
+    let current = a.widget.stamp
+    a.accept_job(.Generated { stamp: current+1, result: .Err(FileError { message: "stale" }) })
+    assert a.widget.busy && a.widget.error == ""
+    a.widget_event(current+1,0)
+    assert a.work.len() == 1
+}
+
+test "provider catalog merges status in any order and bounds the offer list" {
+    let s = State { link: .Open }
+    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"openai","authorized":true,"message":"Account is connected"}]}"#)?)
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"openai","name":"OpenAI","models":[{"id":"test","displayName":"Test"},{"id":"disabled","enabled":false}]}]}"#)?)
+    assert s.providers.len() == 1
+    assert s.providers[0].ready
+    assert s.choices.len() == 1 && s.choices[0].id == "test"
+    s.act(.UseModel(1000))
+    assert s.model == ""
+    s.act(.UseModel(0))
+    assert s.provider == "openai" && s.model == "test"
+}
+
+test "the active draft survives a full per-project cache when navigating away" {
+    let s = State { root: "/Launch", active: "current", screen: .Chat }
+    for i in 0..48 {
+        s.drafts.insert("draft-$i",Draft { text: "from $i", files: [], mentions: [] })
+    }
+    s.draft.set("A local note")
+    s.select("")
+    assert s.active == "current" && s.draft.value == "A local note" && s.error != ""
+    s.error = ""
+    s.act(.Workspace("/Other"))
+    assert s.root == "/Launch" && s.draft.value == "A local note"
+}
+
+test "editing an open document before a background read arrives preserves the unsaved revision" {
+    let s = fixture("word-editor")
+    s.edit.set("Typed after the picker was opened")
+    let (path,body) = office_sample("sheet-editor")?
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,move body) })
+    assert s.preview.dirty && s.error != ""
+    assert s.preview.kind is .Word
+}

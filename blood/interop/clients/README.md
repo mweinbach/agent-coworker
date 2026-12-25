@@ -55,3 +55,11 @@ The sidecar gets no inherited provider, account, proxy or tunnel configuration.
 Its temporary pairing data stays inside the fixture. Only the two named text
 files in the temporary workspace are approved. Both listeners and the child
 process close before the temporary directory is removed.
+
+## Run the native Blood desktop against both servers
+
+```sh
+python3 interop/clients/loopback.py /absolute/path/to/cowork-desktop /absolute/path/to/cowork-server ../target/debug/cowork-server
+```
+
+The last argument is optional. This exercise uses the offscreen desktop and a one-turn Responses fixture listening only on the loopback interface. Each run starts a new workspace, project, profile and preferences store. It checks the sidecar lifecycle, workspace read, local editor and save-copy behavior, profile recovery, multiline composer, streaming and history after reloading. The disposable Unix launcher supplies a synthetic fixture value to Rust after checking the loopback endpoint. The desktop does not inherit provider secrets or an existing session. No credential is needed for Blood.

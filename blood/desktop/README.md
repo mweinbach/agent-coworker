@@ -1,0 +1,203 @@
+# Cowork desktop for Blood
+
+This is the native desktop preview. The window and offscreen runner use the
+same view, reducer and protocol adapter. The interactive path opens a Blood
+`ui.app` window, starts a separate authenticated server for the chosen folder
+and sends real requests through the shared client. Only explicit verification
+and benchmark flags enter the deterministic fixtures. The interface uses native views and the sidecar protocol. Provider sign-in
+flows open the system browser only when selected.
+
+## Build and launch
+
+From the Blood workspace, after updating the toolchain and packages, run
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+out=$(mktemp -d)
+blood build desktop.main --release -o "$out/cowork-desktop"
+blood test desktop/
+blood lint desktop/
+```
+
+The workspace registers `desktop` alongside `client` and `updater`. Public
+platform dependencies include `pdf`, `ui`, `ui.app`, `ui.desktop`, `ui.tokens`. The generated graphics renderer also
+uses the upstream `svg` package, which depends on `color` and `xml`. They
+come from the same package checkout and require no runtime plugin. Keep the UI
+host and callback permissions local to the direct dependencies in the manifest.
+
+For interactive use supply a trusted server executable and a dedicated writable
+home directory. The server defaults to the `cowork-server` executable beside the desktop
+binary, with an `.exe` suffix on Windows. The server flag takes priority over
+`COWORK_SERVER_BINARY`. The owned desktop process receives
+`COWORK_DESKTOP_PARENT_MANAGED=1` and shares the window's lifetime.
+
+```text
+cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH]
+```
+
+Launch permissions are off unless selected in this process. Both native clients accept `--allow-provider-settings` for local sign-in controls, `--enable-provider NAME` for each allowed model source, `--enable-tools` for the full catalog and `--enable-mcp` for configured servers. `--provider-program NAME=/absolute/path` additionally binds a CLI executable to an already enabled provider. The server rechecks every selected path. Selecting an executable does not sign you in. The Claude Code CLI owns its own sign-in. Remote access is a separate, per-connection confirmation on the settings page. It starts on loopback and requires a new grant to bind a chosen LAN address.
+
+The default project is the current directory. An unspecified home uses
+`COWORK_HOME_OVERRIDE`, then `~/.cowork-blood-desktop`. The preview does not adopt or migrate the
+shipping profile. Project history, theme and a small preference allowlist live in
+`desktop-preferences.json` inside that directory. The server owns transcripts, provider
+state and models. One process opens one window. Switching projects
+restarts its worker. A quick chat, utility or thread window can be launched
+separately. Keep each profile isolated while comparing different builds.
+
+## Interaction
+
+* The sidebar lists projects, pinned and archived chats, search and settings.
+  Narrow windows open the sidebar as a drawer. The search screen supports
+  keyboard selection and shortcuts to the first nine matching conversations.
+* The transcript uses a virtual list with bounded history, streaming deltas,
+  tool and reasoning details, Markdown, copy actions, and a reader for longer
+  messages. The UI indicates when the retained feed hits its display budget.
+* Drafts belong to a thread. Press Enter to send or use the send button. Use `/` to browse commands and `@` for catalog
+  references. Select attachments from the project or add them from the file browser.
+* Approval and question controls bind to one thread, request and live ticket.
+  Up to 16 outstanding decisions are held in arrival order. A submitted item
+  waits for `serverRequest/resolved` and cannot send twice. Terminal turn events
+  invalidate unanswered tickets. Unsafe or oversized approvals fail closed.
+  Selecting an answer fills the reply field so the full text can be checked.
+* Settings and onboarding use the current server's provider catalog, sign-in
+  options, model choices and workspace capabilities. Unsupported server operations
+  surface the server's error. Opening a provider page or reading a credential
+  file takes a user action. Neither action runs in a scene or projection test.
+* The file browser reads workspace entries and bytes over authenticated requests.
+  The document worker handles bounded previews and packaging work. A changed
+  document stays in memory until explicitly exported. Save Copy requests a new
+  destination, preserving the source and refusing an existing path. Dirty edits,
+  open requests and pending turns participate in the close and project guards.
+* A generated component is evaluated only after an explicit open. Its limited
+  controls, retained state and supported SVG content render in Blood. Its event
+  handlers cannot invoke arbitrary desktop actions or sidecar methods.
+
+The primary modifier here is Command on macOS. Platform support for native
+shortcut translation, clipboard, chooser and notification services depends on
+the installed Blood host.
+
+| Keys | Action |
+| --- | --- |
+| Command N, O, R | New chat, choose folder, refresh |
+| Command K, Shift Command F | Open the palette or search chats |
+| Arrow keys, Enter, Command 1–9 | Navigate and open filtered results |
+| Command B, Shift Command B | Sidebar or file inspector |
+| Command comma, Shift Command K | Settings or tools |
+| Shift Command O | Attach a project file |
+| Command Enter, Command period | Send or stop the current turn |
+| Command S, Shift Command S | Save an edited copy |
+| Command Z, Shift Command Z, Command Y | Undo or redo document edits |
+| Command equals, minus, zero | Zoom in, zoom out or reset a preview |
+| Escape | Exit a reader, dismiss a message or leave a secondary screen |
+| Command W, Command Q | Request close through the unsaved-work guard |
+
+## Verification without showing a window
+
+The following checks use generated example data, offscreen native scenes and
+the same controls as the desktop. They neither open a project nor contact a
+model. Each snapshot and semantic tree describes the same frame. Semantic trees
+include labels, roles, bounds and stable node identifiers.
+
+```sh
+app="$out/cowork-desktop"
+"$app" --list-scenes
+"$app" --scene-test
+"$app" --verify-window
+"$app" --scene chat-demo --theme dark --size 1260x820 --snap "$out/chat.png" --tree "$out/chat.json"
+"$app" --scene queued-decisions --theme light --size 490x680 --snap "$out/choices.png" --tree "$out/choices.json"
+"$app" --bench streaming --frames 120
+"$app" --ui-perf --check > "$out/ui-perf.jsonl"
+"$app" --ui-perf --case open_thread --items 1000 --steps 120
+```
+
+`--verify-window` opens a native headless host, interrogates semantic nodes
+and routes palette, arrow, Escape and new-chat keyboard input through the
+window session. `--scene-test` runs all named scenes at wide and compact sizes,
+checks stable semantic IDs and requires the idle frame to settle. A named
+scene can be captured at another size for an independent visual review.
+
+Use `--list-scenes` for the current registry. The list includes every active Rust snapshot name.
+The deprecated durable Tasks view is excluded.
+
+```text
+default light dark chat chat-demo settings models onboarding
+search history needs-input approval activity streaming insights genui
+quick-chat thread-window utility files comparison-csv word word-editor sheet-editor
+slides-editor updates plugins archived handoff comparison file-starters diagnostics
+settings-general settings-models settings-tools settings-desktop settings-updates markdown genui-card reconnecting
+genui-toggle genui-svg release-check preview-error editor-dirty sign-in provider-status extensions mcp-servers
+connectors memory agent-profiles settings-privacy settings-memory settings-mcp settings-connectors settings-agents
+vector-preview pdf-preview workspace-markdown commands mentions settings-project unsaved-before-close quit-draft
+discard-edits thread-compact quick-compose settings-account credential-error editor-undo sheet-dirty account-switch
+composer-attachments smoke-compact message-reader command-palette compact-drawer queued-decisions awaiting-receipt file-approval
+long-question
+```
+
+`--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline
+text. The default is 1,000 source items and 120 samples. The output is one JSON
+record per case with times in microseconds and counts for render commits and
+scene nodes. The optional timing gate checks idle work, tail latency, maximum
+frame time and node growth. It measures the local scene work and omits server,
+native compositor and graphics-driver latency. A performance comparison still
+requires matched compiler profiles, fixtures, hosts and renderers.
+
+```text
+open_thread switch_thread streaming typing
+scroll settings resize idle
+streaming_burst sidebar_toggle inspector_toggle resize_breakpoints
+typing_while_streaming scroll_full_history overlays canvas_and_previews
+idle_with_bg_activity streaming_ui
+```
+
+### What streaming UI measures
+
+A release report uses four complete `ui` fences at the start of an agent message. Cards, metric summaries and a single numeric series become native controls as each fence closes. Later text remains live. Finalization replaces the temporary prefix with Markdown and keeps the same labels and values. An unrecognized block retains its source. A report never executes code in the transcript. Other supported interactive programs still require a preview click.
+
+The `streaming` and `streaming_ui` cases feed 150 separate JSON-RPC deltas through the client decoder. Both verify the entire text at the end of the run. The report case also checks the summary, three metrics, seven chart points and a warning. The offscreen budgets measure CPU work. The Rust runner requires an enlarged chart control which its current fixture did not produce on this Mac, so we cannot claim the Rust comparison gate has passed.
+
+## Opt-in transport integration
+
+`--verify-loopback` requires two new, empty, distinct, absolute scratch
+directories, an absolute server path and an isolated loopback Responses API
+fixture. Use an empty environment with a dedicated temporary OS home, no provider
+credentials, no real projects and no shell runtime. The fixture must emit
+streaming text deltas and an assistant message containing `Hello`. The check
+starts its own sidecar. It lists and previews a local file, dispatches the send
+shortcut, verifies ordered streaming and the reloaded thread, and fails on any
+approval request. It also exercises profile persistence, abnormal-exit recovery
+and edited document copy round trips without a file picker.
+
+```sh
+scratch=$(mktemp -d)
+mkdir "$scratch/os-home" "$scratch/project" "$scratch/data"
+env -i PATH="$PATH" HOME="$scratch/os-home" TMPDIR="$scratch" \
+  COWORK_DESKTOP_TEST_FOLDER="$scratch/project" \
+  COWORK_DESKTOP_TEST_HOME="$scratch/data" \
+  COWORK_SERVER_BINARY="$out/cowork-server" \
+  COWORK_DISABLE_RUNTIME=1 COWORK_RUNTIME_ALLOW_NETWORK=0 \
+  OPENAI_BASE_URL="http://127.0.0.1:45878/v1" "$app" --verify-loopback
+```
+
+Start the fixture separately and use its own port in that command. The test
+will create files in the scratch directories. Keep the same binary, fixture,
+OS, workload and keyboard path when checking a second server. Allocate a fresh
+pair of directories for each run.
+
+## Scope of the preview
+
+* The native scene runner delivers synthetic input to the real event handler.
+  It does not exercise a visible window manager, an assistive-technology client,
+  the system clipboard, a live login, desktop notifications or signed installations.
+* Word, sheet and slide previews support focused edits to supported text and
+  cells, undo and redo, and save-as-copy. Complex layouts, drawings, typography,
+  formulas and embedded content can differ from a full Office suite. Generated
+  controls and graphics use a bounded subset of the available formats.
+* The local diagnostics export contains operational counters. An advisory
+  marker detects a prior unclean exit. There is no automatic crash upload or
+  native stack unwinder. Developer builds use `packaged: false` in the updater config.
+  Packaged configuration, a trusted release key and OS integration belong to
+  the release build. A local manifest alone cannot enable unsigned updates.
+* Completion of the headless checks does not establish cross-platform window
+  behavior, screen-by-screen visual parity with the shipping client, a matched
+  Rust timing comparison or an opt-in public release.

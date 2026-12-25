@@ -1,0 +1,37 @@
+namespace client
+
+test "startup forwards structured arguments without shell splitting and defaults to no flags" {
+    let g = Startup {}
+    let values: Vec<str> = []
+    assert g.empty() && g.read(["--server","/somewhere"],0)? == 0
+    g.append_to(mut values)?
+    assert values.is_empty()
+    let path = if std.os.target() is .Windows { "C:\\Programs\\my client.exe" } else { "/Applications/My CLI/tool=fixture" }
+    let flags = ["--provider-program","codex-cli=$path","--enable-provider=codex-cli","--enable-provider","openai",
+        "--enable-provider","openai","--allow-provider-settings","--enable-tools","--enable-mcp"]
+    let i = g.read(flags,0)?
+    assert i == 2 && !g.valid() && (try g.append_to(mut values)).is_err() && values.is_empty()
+    while i < flags.len() {
+        let next = g.read(flags,i)?
+        assert next > i
+        i = next
+    }
+    assert g.valid()
+    g.append_to(mut values)?
+    assert values == ["--enable-provider","codex-cli","--enable-provider","openai","--provider-program",
+        "codex-cli=$path","--allow-provider-settings","--enable-tools","--enable-mcp"]
+}
+
+test "provider launch rejects empty names, option injection and duplicate executable selections" {
+    for arg in ["--enable-provider=","--provider-program=codex-cli=./local","--enable-provider=unknown-model",
+        "--enable-tools=no","--provider-program=codex-cli="] {
+        let g = Startup {}
+        assert (try g.read([arg.clone()],0)).is_err()
+        assert g.empty()
+    }
+    let g = Startup {}
+    assert (try g.read(["--enable-provider","--enable-tools"],0)).is_err() && g.empty()
+    let exe = if std.os.target() is .Windows { "C:\\Codex\\app.exe" } else { "/opt/dev-tools/codex" }
+    assert g.read(["--provider-program=codex-cli=$exe"],0)? == 1
+    assert (try g.read(["--provider-program=codex-cli=$exe"],0)).is_err()
+}

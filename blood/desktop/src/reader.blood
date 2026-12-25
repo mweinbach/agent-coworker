@@ -1,0 +1,118 @@
+/// An item identity binds each action to its message. Expanded text uses an
+/// immutable local snapshot while the underlying conversation keeps streaming.
+namespace desktop
+
+struct RowKey { index: u64, gen: u64, turn: str, item: str }
+
+struct ReadMessage { title: str, text: str, lines: Vec<str> }
+
+priv fn State.same_row(s: State, key: RowKey) -> bool {
+    if key.gen != s.generation || key.index >= s.feed.rows.len() { return false }
+    let row = s.feed.rows[key.index]
+    row.turn == key.turn && row.item == key.item
+}
+
+fn State.inspect_reply(mut s: State, k: RowKey) {
+    if !s.same_row(k) { return }
+    let row = s.feed.rows[k.index]
+    let body = row.text.clone()
+    if row.details != "" { body.push("\n\n"); body.push(row.details) }
+    let title = if row.label == "" { "Message" } else { shorten(row.label,80) }
+    s.open_reader(title,body)
+}
+
+fn State.open_reader(mut s: State, title: str, raw: str) {
+    let body = raw.clone()
+    let chunks: Vec<str> = []
+    let i: u64 = 0
+    while i < body.len() {
+        let end = body.floor_char_boundary(std.num.min(body.len(),i+4096))
+        if end <= i { break }
+        chunks.push(body[i..end].clone())
+        i = end
+    }
+    s.reading = .Some(ReadMessage {
+        title: title.clone(),
+        text: move body, lines: move chunks,
+    })
+}
+
+fn State.copy_reply(mut s: State, k: RowKey, part: Option<u64>) {
+    if !s.same_row(k) { s.error = "This message changed. Select it again."; return }
+    let row = s.feed.rows[k.index]
+    if part is .Some(i) {
+        if i < row.blocks.len() && row.blocks[i].kind is .Code | .Diff {
+            s.copy_request = .Some(row.blocks[i].body.clone())
+        }
+    } else if row.text != "" { s.copy_request = .Some(row.text.clone()) }
+}
+
+fn view_actions(m: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint) {
+    if !m.finalized || m.text == "" { return }
+    v.row("message-actions",ui.Box { gap: 4.0 }) { mut v =>
+        action(mut v,p,"copy","Copy",.Muted,.CopyText(key.clone()))
+        if m.text.len() > 2048 || m.blocks.len() > 32 || m.details != "" {
+            action(mut v,p,"all","Read in full",.Muted,.InspectText(key.clone()))
+        }
+    }
+}
+
+fn full_reply(r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
+    let bg = fill(mut v,p.bg)
+    v.col("raw-message",ui.Box { h: .Fill, pad: ui.Insets.all(20.0), style: bg, gap: 12.0 }) { mut v =>
+        v.row("toolbar",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            action(mut v,p,"back","‹  Back",.Soft,.ExitReader)
+            v.space()
+            action(mut v,p,"copy","Copy text",.Primary,.CopyCurrent)
+        }
+        line(mut v,r.title,p.text,20.0,1)
+        v.scroll("text",ui.Box { h: .Fill, gap: 2.0, max_w: 900.0 }) { mut v =>
+            for i in 0..r.lines.len() {
+                v.col_ix(i,ui.Box {}) { mut v => paragraph(mut v,"part",r.lines[i],p.text,15.0) }
+            }
+        }
+    }
+    v.key(.Escape,ui.Mods {},.ExitReader)
+    v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent)
+}
+
+/// Reject invisible command modifiers, terminal escapes and misleading line
+/// reordering. A confirmation cannot meaningfully apply to undisplayed bytes.
+fn reviewable_command(raw: str) -> bool {
+    if raw.len() > 16384 || raw.trim_view().is_empty() { return false }
+    let lines: u64 = 1
+    for b in std.bytes.of_str(raw) {
+        if b == 10 { lines += 1 }
+        else if b < 32 || b == 127 { return false }
+    }
+    if lines > 128 { return false }
+    for key in ["\u{061c}","\u{200b}","\u{200c}","\u{200d}","\u{200e}","\u{200f}","\u{2028}","\u{2029}",
+        "\u{202a}","\u{202b}","\u{202c}","\u{202d}","\u{202e}","\u{2066}","\u{2067}","\u{2068}","\u{2069}","\u{feff}"] {
+        if raw.contains(key) { return false }
+    }
+    true
+}
+
+test "approval review rejects control sequences, hidden bidi, oversized and blank commands" {
+    assert reviewable_command("echo 'release'\ncheck_status")
+    for blocked in ["a\u{1b}b","echo x\r\necho y","echo \u{202e}test","a\u{200b}b"," ","\n".repeat(130)] {
+        assert !reviewable_command(blocked)
+    }
+}
+
+test "a delayed transcript copy cannot select the same position in another thread" {
+    let s = fixture("chat-demo")
+    let row = s.feed.rows[0]
+    let key = RowKey { index: 0, item: row.item.clone(), turn: row.turn.clone(), gen: s.generation }
+    let expected = row.text.clone()
+    s.inspect_reply(key)
+    assert s.reading.is_some()
+    s.act(.ExitReader)
+    assert s.reading.is_none()
+    s.copy_reply(key,.None)
+    assert s.copy_request == .Some(expected)
+    s.copy_request = .None
+    s.generation += 1
+    s.act(.CopyText(move key))
+    assert s.copy_request.is_none()
+}

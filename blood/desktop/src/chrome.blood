@@ -94,7 +94,7 @@ fn Chrome.restore(mut c: Chrome, v: std.json.Value) {
     c.rail_width = std.num.clamp((loose.count_at(v,"rail") ?? 340).to_f32(),RAIL_MIN,RAIL_MAX)
     c.file_width = std.num.min(4000.0,(loose.count_at(v,"file") ?? 0).to_f32())
     c.scale = std.num.clamp(std.num.min(loose.count_at(v,"scale") ?? 1000,4000).to_i32(),MIN_SCALE,MAX_SCALE)
-    if get(v,"folded") is .List { items } {
+    if v.get_view("folded") is .Some(.List { items }) {
         for i in 0..std.num.min(items.len(),512) { if items[i].as_str() is .Some(name) { c.folded.insert(name.clone(),true) } }
     }
 }

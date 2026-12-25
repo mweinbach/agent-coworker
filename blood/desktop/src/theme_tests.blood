@@ -53,13 +53,14 @@ test "shared buttons keep their labels centred and expose one named control" {
 test "every icon in the generated list draws inside its square and an unknown name draws nothing" {
     let ink = State {}.paint().text
     for name in ICON_NAMES.split(" ") {
-        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,24.0,24.0),0)
-        trace_icon(name,mut c,24.0,ink)
-        assert c.len() > 0 && c.dropped() == 0
+        let d = ui.engine.Decl.new(1)
+        trace_icon(name,mut d,24.0,ink)
+        assert !d.strokes.is_empty() && d.strokes.len() == d.drift.len() && d.strokes.len() == d.canvas_clip.len()
+        for one in d.strokes { for at in std.simd.f32x4.to_array(one.ctrl) { assert at >= 0.0 && at <= 24.0 } }
     }
-    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,24.0,24.0),0)
-    trace_icon("not-an-icon",mut c,24.0,ink)
-    assert c.len() == 0
+    let d = ui.engine.Decl.new(1)
+    trace_icon("not-an-icon",mut d,24.0,ink)
+    assert d.strokes.is_empty()
 }
 
 test "icon names used by the screens are in the generated list" {

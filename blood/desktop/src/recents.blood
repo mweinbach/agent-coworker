@@ -33,7 +33,7 @@ fn State.browse_chats(mut s: State, older: bool) {
 fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
     if p.value != "${s.list_generation}" { return }
     let .Some(offset) = std.mem.take(mut s.chat_range.seeking) else { return }
-    let .List { items } = get(answer,"threads") else { s.error = "Chat list unavailable."; return }
+    let .Some(.List { items }) = answer.get_view("threads") else { s.error = "Chat list unavailable."; return }
     if items.len() > HISTORY_PAGE || items.len() > std.u64.MAX - offset { s.error = "The server returned too many chats in one page."; return }
     let limit = offset + items.len()
     let total = loose.count_at(answer,"total") ?? limit
@@ -66,7 +66,7 @@ fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
 
 priv fn State.read_sections(mut s: State, answer: std.json.Value) {
     if string(answer,"projectId") != "" { s.chrome.space = string(answer,"projectId") }
-    let .List { items } = get(answer,"sections") else { return }
+    let .Some(.List { items }) = answer.get_view("sections") else { return }
     s.chrome.sections.clear()
     for i in 0..std.num.min(items.len(),256) {
         let id = string(items[i],"id")

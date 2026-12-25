@@ -16,7 +16,6 @@ struct Feed {
     follow: bool = true,
     list: ui.VList = ui.VList.from(MAX_FEED_ROWS,0,[],[],500.0,128.0),
     measured_h: f32 = 500.0,
-    measured_w: f32 = 0.0,
     by_item: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     total: u64 = 0,
     skipped: bool = false,
@@ -181,7 +180,7 @@ fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Nu
 
 priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value) -> str {
     let inputs: Vec<(str,str)> = []
-    if get(snapshot,"feed") is .List { items: history } {
+    if snapshot.get_view("feed") is .Some(.List { items: history }) {
         let start = history.len() - std.num.min(MAX_FEED_ROWS,history.len())
         let bytes: u64 = 0
         for i in start..history.len() {
@@ -196,19 +195,20 @@ priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.V
         }
     }
     let active = ""
-    let .List { items: turns } = get(thread,"turns") else { return active }
+    // Views, because a pattern would copy the whole chat.
+    let .Some(turns) = thread.get_view("turns") else { return active }
     let n = turns.len()
     let first = n - std.num.min(n, MAX_FEED_ROWS)
     f.skipped = first > 0
     for i in first..n {
-        let t = turns[i]
+        let .Some(t) = turns.at_view(i) else { break }
         let tid = string(t,"id")
         if tid == "" || tid.len() > 1024 { continue }
         let status = string(t,"status")
         if status == "inProgress" { active = tid.clone() }
-        let .List { items } = get(t,"items") else { continue }
+        let .Some(items) = t.get_view("items") else { continue }
         let present = for j in 0..std.num.min(items.len(), MAX_FEED_ROWS) {
-            if string(items[j],"type") == "userMessage" { break true }
+            if items.at_view(j) is .Some(x) && string(x,"type") == "userMessage" { break true }
         } else { false }
         if !present && i >= first && inputs.len() == n - first && status == "completed" {
             let (uid,body) = inputs[i-first]
@@ -216,7 +216,7 @@ priv fn Feed.load_rows(mut f: Feed, thread: std.json.Value, snapshot: std.json.V
         }
         for j in 0..std.num.min(items.len(), MAX_FEED_ROWS) {
             if f.rows.len() >= MAX_FEED_ROWS || f.total >= MAX_TEXT { f.skipped = true; return active }
-            f.item(tid,items[j],true)
+            if items.at_view(j) is .Some(x) { f.item(tid,x,true) }
         }
     }
     active
@@ -229,7 +229,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
         "userMessage" => {
             if client.retry_prompt(data) { return }
             let lines: Vec<str> = []
-            let .List { items } = get(data,"content") else { return }
+            let .Some(.List { items }) = data.get_view("content") else { return }
             for i in 0..std.num.min(64, items.len()) {
                 let body = string(items[i],"text")
                 if body != "" { lines.push(body) }
@@ -248,7 +248,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
         "todos" => {
-            let .List { items } = get(data,"todos") else { return }
+            let .Some(.List { items }) = data.get_view("todos") else { return }
             let body = ""
             for j in 0..std.num.min(100,items.len()) {
                 let status = string(items[j],"status")
@@ -406,9 +406,10 @@ fn Feed.settle(mut f: Feed) {
 /// Takes over the heights of what was drawn. Says whether another drawing is needed.
 fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let changed = s.feed.measured(scene,in_window("shell").child("main").child("chat"))
+    let docked = in_window("shell").child("rail")
+    let rail = if scene.rect_of(docked).is_some() { docked } else { in_window("drawers").child("over").child("place").child("rail") }
+    if s.browser.measured(scene,rail) { changed = true }
     for h in mut s.helper {
-        let docked = in_window("shell").child("rail")
-        let rail = if scene.rect_of(docked).is_some() { docked } else { in_window("drawers").child("over").child("place").child("rail") }
         if h.feed.measured(scene,rail.child("body").child("helper")) { changed = true }
     }
     changed
@@ -445,10 +446,9 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
     if !box.h.is_finite() || !box.w.is_finite() || box.h <= 0.0 || box.w <= 0.0 { return false }
     let at = f.list.shown()
     let changed = false
-    if std.f32.abs(f.measured_h-box.h) >= 1.0 || std.f32.abs(f.measured_w-box.w) >= 1.0 {
+    if std.f32.abs(f.measured_h-box.h) >= 1.0 {
         let old = f.list.offset()
         f.measured_h = std.num.clamp(box.h,1.0,4096.0)
-        f.measured_w = box.w
         let sizes: Vec<i64> = []
         let heads: Vec<bool> = []
         for i in 0..f.list.len() {

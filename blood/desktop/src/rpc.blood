@@ -357,6 +357,11 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     s.error = shorten(message,500)
 }
 
+priv fn State.chat_unreadable(mut s: State) {
+    s.usage.unavailable()
+    s.error = "The saved conversation is unavailable."
+}
+
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if is_slides_rpc(p) { s.slides_result(p,v); return }
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
@@ -407,15 +412,17 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         }
         "thread/read" => {
             s.loading = false
-            let t = get(v,"thread")
-            if string(t,"id") != p.thread || !(get(t,"turns") is .List { .. }) {
-                s.usage.unavailable()
-                s.error = "The saved conversation is unavailable."
+            let t = v.get_view("thread") ?? {
+                s.chat_unreadable()
+                return
+            }
+            if string(t,"id") != p.thread || !(t.get_view("turns") is .Some(turns) && turns.is_array()) {
+                s.chat_unreadable()
                 return
             }
             s.usage_snapshot(v,p.value)
             let next = s.new_feed()
-            s.running = next.load(t,get(v,"coworkSnapshot"))
+            s.running = if v.get_view("coworkSnapshot") is .Some(snapshot) { next.load(t,snapshot) } else { next.load(t) }
             s.feed = move next
             s.learn_plans(t)
             if s.chrome.tab == .Context { s.ask_agents() }

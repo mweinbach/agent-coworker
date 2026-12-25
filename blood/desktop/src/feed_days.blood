@@ -5,7 +5,7 @@ const DAY: i64 = 86400
 
 /// Takes over when the saved rows were written. The snapshot knows it, the turns don't.
 fn Feed.stamp(mut f: Feed, snapshot: std.json.Value) {
-    let .List { items } = get(snapshot,"feed") else { return }
+    let .Some(.List { items }) = snapshot.get_view("feed") else { return }
     let times: std.BTreeMap<str,u64> = std.BTreeMap.new()
     for i in items.len().saturating_sub(MAX_FEED_ROWS)..items.len() {
         let id = string(items[i],"id")

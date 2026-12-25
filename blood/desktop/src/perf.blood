@@ -15,7 +15,7 @@ const PERF_NOW: u64 = 1_700_030_000
 /// The turns that one step may take to come to rest, 2 seconds.
 const PERF_REST: u64 = 240
 
-struct PerfOptions { which: Vec<str> = [], items: u64 = 400, gpu: bool = false, gate: bool = false, pictures: str = "" }
+struct PerfOptions { which: Vec<str> = [], items: u64 = 400, times: u64 = 1, gpu: bool = false, gate: bool = false, pictures: str = "" }
 
 /// The offscreen app.
 struct Rig {
@@ -65,6 +65,7 @@ fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, st
                 o.which.push(args[i].clone())
             }
             "--items" => o.items = std.num.parse_u64(args[i]) ?? return 2
+            "--times" => o.times = std.num.parse_u64(args[i]) ?? return 2
             "--snap" => o.pictures = args[i].clone()
             _ => return 2
         }
@@ -74,8 +75,10 @@ fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, st
     let failures: u64 = 0
     for name in cases {
         if !o.which.is_empty() && !o.which.contains(name) { continue }
-        let ok = provide { system_fonts.Files } { run_case(name,o) }
-        if !ok { failures += 1 }
+        for _ in 0..o.times {
+            let ok = provide { system_fonts.Files } { run_case(name,o) }
+            if !ok { failures += 1 }
+        }
     }
     if failures > 0 { 1 } else { 0 }
 }

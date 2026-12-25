@@ -134,7 +134,7 @@ test "composer references are chosen from the live catalog and stay scoped to a 
     s.send()
     let .Some(.Send(text)) = s.effects.get_cloned(0) else { assert false; return }
     let data = get(std.json.Value.parse(text)?,"params")
-    let .List { items } = get(data,"references") else { assert false; return }
+    let .Some(.List { items }) = data.get_view("references") else { assert false; return }
     assert items.len() == 1 && string(items[0],"kind") == "skill" && string(items[0],"name") == "review"
     let u = State { root: "/Example", link: .Open }
     u.draft.set("/search")

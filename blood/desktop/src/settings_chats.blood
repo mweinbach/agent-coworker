@@ -84,7 +84,7 @@ fn State.archive_reply(mut s: State, p: Pending, v: std.json.Value, error: str) 
 priv fn State.archive_page(mut s: State, name: str, v: std.json.Value, error: str) {
     let .Ok(part) = try name.split_once(" ") else { return }
     if part.before != "${s.pages.archive.round}" { return }
-    let .List { items } = get(v,"threads") else {
+    let .Some(.List { items }) = v.get_view("threads") else {
         s.pages.archive.reading = false
         s.pages.archive.problem = if error == "" { "Could not read the archived chats." } else { shorten(error,300) }
         return

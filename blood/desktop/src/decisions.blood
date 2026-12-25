@@ -64,7 +64,7 @@ priv fn ask_in(v: std.json.Value, at: u64) -> Option<Ask> {
 /// The questions of a request. One that has a list of them wants an answer for each.
 priv fn asks_in(p: std.json.Value) -> Option<Vec<Ask>> {
     let out: Vec<Ask> = []
-    let .List { items } = get(p,"questions") else { out.push(ask_in(p,0)?); return .Some(move out) }
+    let .Some(.List { items }) = p.get_view("questions") else { out.push(ask_in(p,0)?); return .Some(move out) }
     if items.len() == 0 || items.len() > MAX_CHOICES { return .None }
     for i in 0..items.len() {
         let ask = ask_in(items[i],i)?

@@ -275,7 +275,7 @@ app="$out/cowork-desktop"
 "$app" --scene queued-decisions --theme light --size 490x680 --snap "$out/choices.png" --tree "$out/choices.json"
 "$app" --bench streaming --frames 120
 "$app" --ui-perf --check > "$out/ui-perf.jsonl"
-"$app" --ui-perf --case open_thread --items 1000 --steps 120
+"$app" --ui-perf --gpu --case open_thread --items 1000
 ```
 
 `--verify-window` opens a native headless host, interrogates semantic nodes
@@ -320,13 +320,19 @@ gallery image-preview math orbs days scrolled-up sources source-card sent-files 
 helper helper-transcript helper-window composer-offline composer-steer composer-commands composer-long
 ```
 
-`--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline
-text. The default is 400 source items and 150 samples. The output is one JSON
-record per case with times in microseconds and counts for render commits and
-scene nodes. The optional timing gate checks idle work, tail latency, maximum
-frame time and node growth. It measures the local scene work and omits server,
-native compositor and graphics-driver latency. A performance comparison still
-requires matched compiler profiles, fixtures, hosts and renderers.
+`--ui-perf` plays the 18 cases of Rust's `ui_perf` benchmark: the same chats, sizes, clock and number of
+steps, in a 1280 × 820 offscreen window at 2× with the real fonts. Each case prints one JSON record. `median_us`,
+`p95_us`, `p99_us` and `max_us` are the time of one step on the CPU: the event, the drawing and its layout.
+`settle_us` is how long it takes until nothing moves any more.
+
+| Option | Use |
+| --- | --- |
+| `--case NAME` | Only this case. Repeat it for more. |
+| `--items N` | Messages in the long chats, 10 to 2,000. Rust uses 400. |
+| `--times N` | Play each case N times, for a profiler. |
+| `--gpu` | Draw each frame on the GPU too, and add `gpu_` and `total_` times. |
+| `--check` | Exit with 1 when a case misses the limits of the reference. |
+| `--snap DIR` | Save a picture of the last frame of each case. |
 
 ```text
 open_thread switch_thread streaming typing

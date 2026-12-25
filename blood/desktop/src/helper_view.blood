@@ -338,6 +338,6 @@ priv fn report_words(raw: str) -> str {
     let out = "**Report to main agent** · $state\n\n${std.text.join(quoted,"\n")}"
     let changed: Vec<str> = ["`$path`" for path in strings(v,"filesChanged",200)]
     if !changed.is_empty() { out.push("\n\n**Files changed:** ${std.text.join(changed,", ")}") }
-    if get(v,"filesRead") is .List { items } && items.len() > 0 { out.push("\n\n**Files read:** ${items.len()} ${if items.len() == 1 { "file" } else { "files" }}") }
+    if v.get_view("filesRead") is .Some(.List { items }) && items.len() > 0 { out.push("\n\n**Files read:** ${items.len()} ${if items.len() == 1 { "file" } else { "files" }}") }
     out
 }

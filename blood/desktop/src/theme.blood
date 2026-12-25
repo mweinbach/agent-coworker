@@ -171,21 +171,35 @@ fn controls_gap(edge: f32) -> f32 {
 }
 
 /// Stroke one generated outline, scaled from its 24-unit grid.
-fn trace_outline(mut c: ui.canvas.Ctx, points: [f32], size: f32, ink: ui.Color, weight: f32 = 1.9) {
+fn trace_outline(mut d: ui.engine.Decl, points: [f32], size: f32, ink: ui.Color, weight: f32 = 1.9) {
     let k = size/24.0
-    let stroke = ui.canvas.StrokeStyle { ink, width: std.num.max(if weight < 1.9 { 1.0 } else { 1.25 },weight*k), caps: ui.CAP_ROUND }
-    for i in 0..points.len()/6 {
-        let at = i*6
+    let half = 0.5*std.num.max(if weight < 1.9 { 1.0 } else { 1.25 },weight*k)
+    for i in 0..points.len()/7 {
+        let at = i*7
         let from = ui.canvas.Pt.new(points[at]*k,points[at+1]*k)
+        let bend = ui.canvas.Pt.new(points[at+2]*k,points[at+3]*k)
         let to = ui.canvas.Pt.new(points[at+4]*k,points[at+5]*k)
-        if points[at] == points[at+2] && points[at+1] == points[at+3] { c.line(from,to,stroke) }
-        else { c.quad_bezier(from,ui.canvas.Pt.new(points[at+2]*k,points[at+3]*k),to,stroke) }
+        let straight = points[at] == points[at+2] && points[at+1] == points[at+3]
+        let mid = if straight { ui.canvas.Pt.mid(from,to) } else { bend }
+        d.strokes.push(ui.engine.stroke_inst(from.x,from.y,mid.x,mid.y,to.x,to.y,half,points[at+6]*k,0.0,1.0,0.0,0.0,0,
+            if straight { ui.engine.STROKE_LINE } else { ui.engine.STROKE_BEZIER },ui.CAP_ROUND,ink,1.0,ui.engine.NO_CLIP))
+        d.canvas_clip.push(ui.Rect.zero())
+        d.drift.push(.Still)
     }
+}
+
+/// A square drawing of outlines. A canvas of `ui` first clears room for 256 strokes, about 36 KB, and a screen has
+/// hundreds of icons. This one writes its few strokes where the frame keeps them.
+fn outlines(mut v: ui.View<Msg>, key: str, size: f32, body: |mut ui.engine.Decl| -> ()) {
+    let (node,from) = ui.canvas_begin(mut v,key,ui.Size { w: size, h: size })
+    if !v.is_probe { body(mut v.decl) }
+    let to = v.decl.strokes.len().to_u32()
+    v.decl.canvases.push(ui.canvas.Rec { node, from, to, live: true, pure: true })
 }
 
 /// A decorative icon. The control around it owns the name and the hit area.
 fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, ink: ui.Color) {
-    v.canvas_static(key,ui.Size { w: size, h: size }) { mut c => trace_icon(name,mut c,size,ink) }
+    outlines(mut v,key,size) { mut d => trace_icon(name,mut d,size,ink) }
     v.decorative()
 }
 

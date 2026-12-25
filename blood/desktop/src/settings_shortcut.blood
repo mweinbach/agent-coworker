@@ -18,7 +18,7 @@ struct Recorder {
     refused: str = "",
 }
 
-enum ShortcutAction { Toggle, Record(bool), Take(Chord), Usual, Clear, Pressed }
+enum ShortcutAction { Toggle, Record(bool), Take(Chord), Usual, Clear }
 
 /// The code of a key on a Mac keyboard, which is also what the window library expects elsewhere.
 priv fn key_code(key: ui.KeyIn) -> Option<u32> {
@@ -115,7 +115,6 @@ fn State.shortcut_action(mut s: State, a: ShortcutAction) {
         }
         .Usual => s.pages.options.shortcut = USUAL_CHORD
         .Clear => s.pages.options.shortcut = ""
-        .Pressed => { s.effects.push(.ShowWindow); s.act(.QuickSpace); return }
     }
     s.pages.shortcut = move r
     s.effects.push(.Remember)
@@ -126,7 +125,7 @@ priv fn State.wanted_chord(s: State) -> str { if s.pages.options.shortcut_on { s
 
 fn State.shortcut_stale(s: State) -> bool {
     let wanted = s.wanted_chord()
-    s.mode == .Main && wanted != s.pages.shortcut.active && wanted != s.pages.shortcut.refused
+    s.chrome.window == 0 && wanted != s.pages.shortcut.active && wanted != s.pages.shortcut.refused
 }
 
 /// Tells the system about a new shortcut.
@@ -145,7 +144,7 @@ fn State.register_shortcut(mut s: State, mut win: ui.Window) needs { ui.WindowHo
 fn shortcut_box(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let on = s.pages.shortcut.on
     let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
-        border: .Some(if on { p.focus } else { p.edge }), border_w: if on { 1.5 } else { 1.0 }, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+        border: .Some(if on { p.focus } else { p.edge }), border_w: if on { 1.5 } else { 1.0 }, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     v.stack("shortcut",ui.Box.fixed(width,32.0)) { mut v =>
         v.button_box("action","Quick chat shortcut",.Fill,.Fill,style,.Set(.Shortcut(.Record(!on))))
         v.on_input() { move e =>

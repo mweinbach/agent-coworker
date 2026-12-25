@@ -76,7 +76,7 @@ fn tick(mut v: ui.View<Msg>, p: Paint, on: bool) {
 
 /// The parts of a page. They become a select in a narrow window.
 fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, open: |u64| -> Msg) {
-    if v.vp().w >= COMPACT { segments(mut v,p,key,labels,at) { i => open(i) }; return }
+    if v.vp().w >= SETTINGS_WIDE { segments(mut v,p,key,labels,at) { i => open(i) }; return }
     choice_box(mut v,p,s,key,"Page section",labels[at],224.0) {
         let items: Vec<MenuItem> = []
         for i in 0..labels.len() { items.push(MenuItem { label: labels[i].clone(), msg: open(i), checked: i == at }) }
@@ -149,10 +149,10 @@ fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Ve
 /// A name and its marks, in more rows when they do not fit.
 fn name_flow(mut v: ui.View<Msg>, p: Paint, name: str, marks: Vec<(str,Hue)>, width: f32) {
     let rows: Vec<Vec<u64>> = [[]]
-    let full = v.measure_text(name,ui.Font.sized(14.0,0))+1.0
+    let full = v.measure_text(name,font(14.0,0))+1.0
     let x = std.num.min(width,full)
     for i in 0..marks.len() {
-        let w = std.num.min(width,v.measure_text(marks[i].0,ui.Font.sized(12.0,1))+22.0)
+        let w = std.num.min(width,v.measure_text(marks[i].0,font(12.0,1))+22.0)
         if x+w > width { rows.push([]); x = 0.0 }
         x += w
         let last = rows.len()-1

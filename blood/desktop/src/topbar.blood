@@ -1,0 +1,192 @@
+/// The title bar over the page, the card with the details of a chat, and the notices about the connection.
+namespace desktop
+
+/// Below this the title stands without the project.
+const COMPACT: f32 = 1120.0
+/// The width of the columns that lie over a narrow window.
+const OVERLAY_SIDE: f32 = 280.0
+const OVERLAY_RAIL: f32 = 300.0
+
+fn State.busy(s: State) -> bool { s.running != "" || s.waiting || s.starting }
+
+/// The name of the page. A chat has its title.
+fn State.page_title(s: State) -> str {
+    match s.screen {
+        .Projects | .Workspace => "Projects"
+        .Models => "Select a model"
+        .Settings => "Settings"
+        _ => if s.active == "" { "New chat" } else if s.title.trim_view().is_empty() { "Untitled chat" } else { s.title.clone() }
+    }
+}
+
+fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
+    let w = v.vp().w
+    let docked = f.side > 0.0
+    let small = w < 420.0
+    let chat = !(s.screen is .Projects | .Workspace)
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if docked { 6.0 } else { controls_gap(0.0) + 4.0 }, right: 12.0 } }) { mut v =>
+        if !docked {
+            glyph(mut v,p,"sidebar","side-left",if f.narrow { "Toggle navigation drawer" } else { "Show sidebar" },f.narrow && s.drawer,if f.narrow { .Drawer } else { .Sidebar })
+            if !small { sidebar_history(s,mut v,p) }
+        }
+        if chat && !small { title_button(s,mut v,p,f,w) } else if !chat { v.spacer("before",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 }); caption(mut v,"title",s.page_title(),p.text,14.0,1,false) }
+        if s.busy() && w >= NARROW {
+            let style = v.style(ui.Style { bg: .Some(p.tint(p.accent,0.12)), radius: 6.0 })
+            v.row("busy",ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
+                ui.kit.spinner(mut v,"spinner",12.0,p.accent)
+                caption(mut v,"word","Busy",p.accent,12.0,1,false)
+            }
+        }
+        if s.running != "" && (f.narrow || s.screen == .Preview || f.file_fills) { glyph(mut v,p,"stop","circle-stop","Stop current turn",false,.Interrupt) }
+        v.space()
+        if !chat { action(mut v,p,"back",if s.active == "" { "Back" } else { "Back to chat" },.Soft,.Navigate(.Chat)) }
+        if chat && small { menu_button(mut v,p,s,"chat-actions","ellipsis","Chat actions") { small_menu(s,f) } }
+        else if chat && s.has_rail() {
+            let open = if f.narrow { s.chrome.rail_over || f.file_fills } else { f.rail > 0.0 || f.file_fills }
+            if f.rail == 0.0 { glyph(mut v,p,"files","side-right",if open { "Hide sidebar" } else { "Show sidebar" },open,s.rail_toggle(f)) }
+        }
+    }
+}
+
+/// What the button and the shortcut of the right column do.
+fn State.rail_toggle(s: State, f: Frame) -> Msg {
+    if f.narrow && !f.file_fills { return .Rail(.Over(!s.chrome.rail_over)) }
+    .Inspector
+}
+
+priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, w: f32) {
+    let title = s.page_title()
+    let open = s.popup.card == .Details
+    let project = s.project_folder() && w >= COMPACT
+    let name = shorten(folder_title(s.root),24)
+    let room = f.page-if f.side > 0.0 { 150.0 } else { 270.0 }-if project { 7.0*name.len().to_f32()+20.0 } else { 0.0 }
+    let letters = std.num.clamp(room/7.6,6.0,120.0).to_u64()
+    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    v.row("title",ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+        v.on_click(.Popup(.Close))
+        if project {
+            caption(mut v,"project",name,p.dim,14.0,0,false)
+            caption(mut v,"slash","/",p.faint,14.0,0,false)
+        }
+        caption(mut v,"name",shorten(title,letters),if s.usage.stopped() { p.danger } else { p.text },14.0,1,false)
+        symbol(mut v,"arrow","chevron-down",12.0,p.faint)
+    }
+    v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+    opens_popup(mut v) { at => Popup { key: "details", at, card: .Details, width: 320.0 } }
+}
+
+priv fn small_menu(s: State, f: Frame) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = [MenuItem { label: "Back", icon: "arrow-left", msg: .Project(.Back), disabled: s.project_nav.back.is_empty() },
+        MenuItem { label: "Forward", icon: "arrow-right", msg: .Project(.Forward), disabled: s.project_nav.forward.is_empty() }]
+    if s.has_rail() { items.push(MenuItem { label: "Show sidebar", icon: "panel-right", msg: s.rail_toggle(f), group: .Some("") }) }
+    items
+}
+
+const DETAILS_ROW: f32 = 20.0
+
+fn details_height(s: State) -> f32 {
+    let h: f32 = 24.0+20.0+17.0
+    if s.project_folder() { h += 19.0 }
+    if s.active != "" && s.model != "" { h += 19.0 }
+    if s.active == "" || s.usage.current.is_none() { return h+22.0 }
+    h += 3.0*(DETAILS_ROW+8.0)
+    if s.usage.last.is_some() { h += DETAILS_ROW+17.0 }
+    let models = s.chat_models().len()
+    if models > 0 { h += 38.0; if s.chrome.breakdown { h += models.to_f32()*(DETAILS_ROW+4.0) } }
+    if s.usage.stopped() { h += 38.0 }
+    h
+}
+
+/// The tokens of the open chat by model, the dearest first.
+priv fn State.chat_models(s: State) -> Vec<UsageModel> {
+    let .Some(chat) = s.usage.recent.find({ c => c.id == s.active }) else { return [] }
+    let models = chat.models.clone()
+    models.sort_by({ a, b => if (a.count.cost ?? -1.0) > (b.count.cost ?? -1.0) { .Less } else if (a.count.cost ?? -1.0) < (b.count.cost ?? -1.0) { .Greater } else { a.model.cmp(b.model) } })
+    models
+}
+
+priv fn detail(mut v: ui.View<Msg>, p: Paint, key: str, name: str, value: str) {
+    v.row(key,ui.Box { h: .Fixed { pt: DETAILS_ROW }, align: .Center, gap: 8.0 }) { mut v =>
+        caption(mut v,"name",name,p.dim,13.0,0,true)
+        caption(mut v,"value",value,p.text,13.0,0,false)
+    }
+}
+
+/// What the title bar tells about a chat: its place, model, tokens and cost.
+fn details_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.scroll("details",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("chat",ui.Box { gap: 2.0 }) { mut v =>
+            caption(mut v,"title",s.page_title(),p.text,14.0,1,true)
+            if s.project_folder() { caption(mut v,"project",folder_title(s.root),p.dim,12.0,0,true) }
+            if s.active != "" && s.model != "" { caption(mut v,"model",if s.provider == "" { s.model.clone() } else { "${s.provider} · ${s.model}" },p.faint,12.0,0,true) }
+        }
+        hairline(mut v,"line",p)
+        let known: Option<UsageCount> = if s.active == "" { .None } else { s.usage.current.clone() }
+        let .Some(c) = known else { caption(mut v,"none","No token usage recorded yet.",p.dim,12.0,0,true); return }
+        detail(mut v,p,"tokens","Session tokens","${usage_tokens(c.input)} in · ${usage_tokens(c.output)} out")
+        detail(mut v,p,"cached","Cached tokens",usage_tokens(c.cache))
+        detail(mut v,p,"cost","Estimated cost",money(c.cost))
+        if s.usage.last is .Some(t) {
+            hairline(mut v,"above-last",p)
+            let tokens = "${usage_tokens(t.input)} in / ${usage_tokens(t.output)} out"
+            detail(mut v,p,"last","Last turn",if t.cost.is_some() { "$tokens · ${money(t.cost)}" } else { tokens })
+        }
+        let models = s.chat_models()
+        if !models.is_empty() {
+            action(mut v,p,"breakdown",if s.chrome.breakdown { "Hide model breakdown" } else { "Model breakdown" },.Quiet,.Rail(.Breakdown))
+            if s.chrome.breakdown {
+                v.col("models",ui.Box { gap: 4.0 }) { mut v =>
+                    for i in 0..models.len() {
+                        let m = models[i]
+                        let n = std.num.max(1,m.count.turns ?? 1)
+                        let turns = if n == 1 { "1 turn" } else { "$n turns" }
+                        v.row_ix(i,ui.Box { h: .Fixed { pt: DETAILS_ROW }, align: .Center, gap: 8.0 }) { mut v =>
+                            caption(mut v,"name",if m.provider == "" { m.model.clone() } else { "${m.provider} · ${m.model}" },p.text,12.0,0,true)
+                            caption(mut v,"cost",if m.count.cost.is_some() { "$turns · ${money(m.count.cost)}" } else { turns },p.dim,12.0,0,false)
+                        }
+                    }
+                }
+            }
+        }
+        if s.usage.stopped() && s.can_edit_budget() { action(mut v,p,"clear","Clear usage hard cap",.Danger,.Usage(.DropStop(s.generation))) }
+    }
+}
+
+/// A line over the chat while the connection to the server is not there.
+fn connection_banner(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.root == "" || s.link == .Open || s.server_failed() { return }
+    let waits = s.link == .Starting
+    let (title,about) = if waits { ("Connecting to workspace server...","Establishing WebSocket JSON-RPC session.") }
+        else { ("Workspace connection lost","Restart the workspace server to restore live updates.") }
+    let bg = v.style(ui.Style { bg: .Some(p.tint(if waits { p.info } else { p.danger },0.10)) })
+    v.row("connection",ui.Box { style: bg, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
+        if waits { ui.kit.spinner(mut v,"spinner",14.0,p.info) } else { symbol(mut v,"icon","circle-alert",16.0,p.danger) }
+        v.col("words",ui.Box { gap: 1.0 }) { mut v =>
+            caption(mut v,"title",title,p.text,14.0,1,true)
+            if v.vp().w >= 560.0 { caption(mut v,"about",about,p.dim,13.0,0,true) }
+        }
+        if !waits { action(mut v,p,"restart","Restart server",.Soft,.Reconnect) }
+    }
+}
+
+/// The server of this folder never answered.
+fn State.server_failed(s: State) -> bool { s.root != "" && s.link == .Offline && !s.ready_once && !s.reconnect && s.error != "" }
+
+/// Stands in for the chat when the server never started.
+fn server_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.col("unavailable",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        let frame = v.style(ui.Style { bg: .Some(p.tint(p.danger,0.08)), border: .Some(p.tint(p.danger,0.3)), border_w: 1.0, radius: 12.0 })
+        v.col("card",ui.Box { max_w: 520.0, style: frame, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.row("head",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                symbol(mut v,"icon","circle-alert",18.0,p.danger)
+                caption(mut v,"title",if s.one_off { "Workspace server unavailable" } else { "${folder_title(s.root)} server unavailable" },p.text,15.0,1,true)
+            }
+            paragraph(mut v,"why",if s.error == "" { "Workspace server is not responding." } else { s.error.clone() },p.dim,14.0)
+            v.row("answers",ui.Box { gap: 8.0 }) { mut v =>
+                action(mut v,p,"retry","Retry server start",.Primary,.Reconnect)
+                if v.vp().w >= 560.0 { action(mut v,p,"export","Export diagnostics",.Soft,.ExportDiagnostics) }
+                action(mut v,p,"settings","Open Settings",.Quiet,.Navigate(.Settings))
+            }
+        }
+    }
+}

@@ -137,7 +137,7 @@ priv fn skill_boxes(s: State, mut v: ui.View<Msg>, p: Paint, c: SkillCare) {
     let rows: Vec<Vec<u64>> = [[]]
     let x: f32 = 0.0
     for i in 0..c.names.len() {
-        let w = std.num.min(width,v.measure_text(c.names[i],ui.Font.sized(13.0,0))+38.0)
+        let w = std.num.min(width,v.measure_text(c.names[i],font(13.0,0))+38.0)
         if x > 0.0 && x+w > width { rows.push([]); x = 0.0 }
         x += w+10.0
         let last = rows.len()-1
@@ -148,7 +148,7 @@ priv fn skill_boxes(s: State, mut v: ui.View<Msg>, p: Paint, c: SkillCare) {
             v.row_ix(r,ui.Box { gap: 10.0 }) { mut v =>
                 for i in rows[r] {
                     let name = c.names[i]
-                    v.col(name,ui.Box { w: .Fixed { pt: std.num.min(width,v.measure_text(name,ui.Font.sized(13.0,0))+38.0) } }) { mut v =>
+                    v.col(name,ui.Box { w: .Fixed { pt: std.num.min(width,v.measure_text(name,font(13.0,0))+38.0) } }) { mut v =>
                         check_box(mut v,inner,"box",name,!skipped.contains(name),s.link == .Open,.Set(.Memory(.Skill(name.clone()))))
                     }
                 }
@@ -167,7 +167,7 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str,
         v.row("name",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
             let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 7.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) })
             let most = if narrow { width-110.0 } else { 0.5*width }
-            let w = std.num.min(most,v.measure_text(name,ui.Font.sized(13.0,1))+42.0)
+            let w = std.num.min(most,v.measure_text(name,font(13.0,1))+42.0)
             v.row("open",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, style, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
                 v.on_click(.Set(.Memory(.Open(key.clone()))))
                 v.describe(if open { ui.EXPANDED } else { 0u8 },"")
@@ -178,7 +178,7 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str,
         }
         if about != "" {
             if narrow { v.row("about",ui.Box { pad: ui.Insets { left: 10.0 } }) { mut v => prose(mut v,"words",about,p.dim) } }
-            else { v.row("about",ui.Box { w: .Fixed { pt: std.num.min(0.45*width,v.measure_text(about,ui.Font.sized(14.0,0))+2.0) } }) { mut v => prose(mut v,"words",about,p.dim) } }
+            else { v.row("about",ui.Box { w: .Fixed { pt: std.num.min(0.45*width,v.measure_text(about,font(14.0,0))+2.0) } }) { mut v => prose(mut v,"words",about,p.dim) } }
         }
         v.end(move head)
         if !open { return }

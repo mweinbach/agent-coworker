@@ -166,12 +166,56 @@ function shape([tag, a]) {
   throw new Error(`Unsupported element ${tag}`);
 }
 
+/** The Rust desktop's own drawings for its sidebar, title bar and file types, as SVG bodies on a 16-unit grid. */
+const page = `<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z"/><path d="M9.5 2V5.5H13"/>`;
+const folder = `<path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.4L7.7 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z"/>`;
+const OWN = {
+  "side-search": `<circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2L13.5 13.5"/>`,
+  "side-folder": folder,
+  "side-folder-plus": `${folder}<path d="M8 7.25V10.75M6.25 9H9.75"/>`,
+  "side-folder-open": `<path d="M1.5 13.5V3.5H6L7.5 5H13.5V7.5"/><path d="M1.5 13.5L3.5 7.5H15L13 13.5H1.5Z"/>`,
+  "side-chat": `<path d="M3 4.2C3 3.54 3.54 3 4.2 3H11.8C12.46 3 13 3.54 13 4.2V9.8C13 10.46 12.46 11 11.8 11H6.2L3.5 13.2V11H4.2C3.54 11 3 10.46 3 9.8V4.2Z"/>`,
+  "side-settings": `<circle cx="8" cy="8" r="2.2"/><path d="M8 2.2V3.6M8 12.4V13.8M2.2 8H3.6M12.4 8H13.8M3.9 3.9L4.9 4.9M11.1 11.1L12.1 12.1M12.1 3.9L11.1 4.9M4.9 11.1L3.9 12.1"/>`,
+  "side-plugins": `<path d="M6 2.5V5.5M10 2.5V5.5M4.5 5.5H11.5V8.2C11.5 10.1 9.9 11.5 8 11.5C6.1 11.5 4.5 10.1 4.5 8.2V5.5ZM8 11.5V13.75"/>`,
+  "side-back": `<path d="M9.75 4L5.75 8L9.75 12"/>`,
+  "side-forward": `<path d="M6.25 4L10.25 8L6.25 12"/>`,
+  "side-refresh": `<path d="M12.8 6.4A5 5 0 1 0 12.3 10.7M12.8 3.2V6.4H9.6"/>`,
+  "side-alert": `<path d="M8 2.6L13.7 12.8H2.3L8 2.6Z"/><path d="M8 6.3V9.1M8 11.1H8.01"/>`,
+  "side-sparkles": `<path d="M8 2.2L9.2 6L13 7.2L9.2 8.4L8 12.2L6.8 8.4L3 7.2L6.8 6L8 2.2ZM12.5 11L13 12.4L14.4 12.9L13 13.4L12.5 14.8L12 13.4L10.6 12.9L12 12.4L12.5 11Z"/>`,
+  "side-popout": `<rect x="2.5" y="4.5" width="9" height="9" rx="1.6"/><path d="M7.5 8.5L13.2 2.8M10 2.5H13.5V6"/>`,
+  "side-left": `<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3.5V12.5"/>`,
+  "side-right": `<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3.5V12.5"/>`,
+  "type-file": page,
+  "type-text": `<path d="M4 2.5H9.5L12.5 5.5V13.5H4V2.5Z"/><path d="M9.5 2.5V5.5H12.5M6 8.2H10.5M6 10.6H9.2"/>`,
+  "type-image": `<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.8"/><circle cx="5.75" cy="6.1" r="1.05"/><path d="M2.6 11.4L5.9 8.2L8.4 10.6L10.3 8.9L13.4 11.8"/>`,
+  "type-drawing": `<path d="M4.2 11.8C4.2 7.2 7.2 4.2 11.8 4.2"/><rect x="2.5" y="10.5" width="2.8" height="2.8" rx="0.6"/><rect x="10.7" y="2.7" width="2.8" height="2.8" rx="0.6"/><circle cx="4.2" cy="4.2" r="1.1"/><path d="M11.6 10.1L13.2 13.2L10.1 11.6L11.6 10.1Z"/>`,
+  "type-pdf": `${page}<path d="M5.6 10.4V8.4H6.5C6.95 8.4 7.2 8.65 7.2 9.05C7.2 9.45 6.95 9.7 6.5 9.7H5.6M8.3 10.4V8.4H9.0C9.55 8.4 9.95 8.8 9.95 9.4C9.95 10.0 9.55 10.4 9.0 10.4H8.3"/>`,
+  "type-doc": `${page}<path d="M5.3 7.7L6.35 11.4L7.95 8.4L9.55 11.4L10.6 7.7"/>`,
+  "type-sheet": `${page}<rect x="5.1" y="7.5" width="5.8" height="4.2" rx="0.5"/><path d="M5.2 9.6H10.8M8 7.6V11.6"/>`,
+  "type-slides": `<rect x="2.25" y="3" width="11.5" height="7.5" rx="1.4"/><path d="M8 10.5V13.25M5.5 13.25H10.5"/><path d="M5.2 7.8V6.4M8 7.8V5.2M10.8 7.8V6.9"/>`,
+  "type-code": `${page}<path d="M6.8 8.0L5.1 9.6L6.8 11.2M9.2 8.0L10.9 9.6L9.2 11.2"/>`,
+  "type-json": `${page}<path d="M6.6 7.7C5.9 7.7 5.8 8.2 5.8 8.6C5.8 9.0 5.5 9.4 5.1 9.5C5.5 9.6 5.8 10.0 5.8 10.4C5.8 10.8 5.9 11.3 6.6 11.3M9.4 7.7C10.1 7.7 10.2 8.2 10.2 8.6C10.2 9.0 10.5 9.4 10.9 9.5C10.5 9.6 10.2 10.0 10.2 10.4C10.2 10.8 10.1 11.3 9.4 11.3"/>`,
+  "type-markdown": `${page}<path d="M5.4 11.1V7.9L7.0 9.8L8.6 7.9V11.1M10.4 7.9V10.9M9.6 10.1L10.4 10.9L11.2 10.1"/>`,
+  "type-archive": `${page}<path d="M6.8 5.2H7.9M6.1 6.9H7.2M6.8 8.6H7.9"/><rect x="5.9" y="10.0" width="2.2" height="2.2" rx="0.5"/>`,
+  "type-audio": `${page}<path d="M7.6 10.6V7.5L10.3 6.9V9.9"/><circle cx="6.7" cy="10.8" r="0.95"/><circle cx="9.4" cy="10.1" r="0.95"/>`,
+  "type-video": `${page}<path d="M6.6 7.5L10.2 9.6L6.6 11.7V7.5Z"/>`,
+  "type-database": `<ellipse cx="8" cy="4.25" rx="4.75" ry="1.75"/><path d="M3.25 4.25V11.75C3.25 12.72 5.38 13.5 8 13.5C10.62 13.5 12.75 12.72 12.75 11.75V4.25"/><path d="M3.25 8C3.25 8.97 5.38 9.75 8 9.75C10.62 9.75 12.75 8.97 12.75 8"/>`,
+};
+
+/** The elements of an SVG body in the form Lucide lists them. */
+const elements = (body) =>
+  [...body.matchAll(/<(\w+) ([^>]*)\/>/g)].map(([, tag, rest]) => [
+    tag,
+    Object.fromEntries([...rest.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v])),
+  ]);
+
 const fixed = (v) => {
   const s = (Math.round(v * 100) / 100 + 0).toFixed(2).replace(/0$/, "");
   return s.endsWith(".") ? `${s}0` : s;
 };
 
-let source = `/// Outlines of the interface icons on a 24-unit grid, from Lucide ${version} (ISC licence).
+let source = `/// Outlines of the interface icons on a 24-unit grid, from Lucide ${version} (ISC licence)
+/// and, for "side-" and "type-", from the Rust desktop.
 /// Generated by \`bun blood/desktop/make-icons.mjs\`. Change the list there.
 /// Every six numbers are a start, a control point and an end. A straight line
 /// repeats its start as the control point.
@@ -179,12 +223,9 @@ namespace desktop
 
 `;
 const cases = [];
-for (const name of NAMES) {
-  const file = join(lucide, "dist/esm/icons", `${name}.mjs`);
-  // A renamed icon keeps its old name as a file that only re-exports the new one.
-  const moved = readFileSync(file, "utf8").match(/^export \{ default \} from '(.+)';/m);
-  const { __iconNode } = await import(moved ? join(dirname(file), moved[1]) : file);
-  const parts = __iconNode.flatMap(shape);
+/** Rust strokes these three thinner. */
+const THIN = ["side-folder-open", "side-left", "side-right"];
+function add(name, parts) {
   if (parts.length > 80) throw new Error(`${name} has too many segments`);
   const id = name.replaceAll("-", "_").toUpperCase();
   const values = parts.flat().map(fixed);
@@ -192,8 +233,25 @@ for (const name of NAMES) {
   for (let i = 0; i < values.length; i += 18)
     source += `    ${values.slice(i, i + 18).join(", ")},\n`;
   source += "]\n";
-  cases.push(`        "${name}" => trace_outline(mut c,ICON_${id},size,ink)`);
+  cases.push(
+    `        "${name}" => trace_outline(mut c,ICON_${id},size,ink${THIN.includes(name) ? ",1.5" : ""})`,
+  );
 }
+for (const name of NAMES) {
+  const file = join(lucide, "dist/esm/icons", `${name}.mjs`);
+  // A renamed icon keeps its old name as a file that only re-exports the new one.
+  const moved = readFileSync(file, "utf8").match(/^export \{ default \} from '(.+)';/m);
+  const { __iconNode } = await import(moved ? join(dirname(file), moved[1]) : file);
+  add(name, __iconNode.flatMap(shape));
+}
+for (const [name, body] of Object.entries(OWN))
+  add(
+    name,
+    elements(body)
+      .flatMap(shape)
+      .map((part) => part.map((v) => v * 1.5)),
+  );
+const ALL = [...NAMES, ...Object.keys(OWN)];
 source += `
 /// Draw \`name\` in a square canvas. A name outside the list draws nothing.
 fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
@@ -203,7 +261,7 @@ ${cases.join("\n")}
     }
 }
 
-const ICON_NAMES: str = "${NAMES.join(" ")}"
+const ICON_NAMES: str = "${ALL.join(" ")}"
 `;
 writeFileSync(join(here, "src/icon_paths.blood"), source);
-console.log(`${NAMES.length} icons`);
+console.log(`${ALL.length} icons`);

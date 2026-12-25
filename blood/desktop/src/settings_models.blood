@@ -128,7 +128,7 @@ priv fn provider_row(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
 }
 
 /// Small text of a form.
-fn note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { paragraph(mut v,key,words,ink,12.0) }
+fn page_note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { paragraph(mut v,key,words,ink,12.0) }
 
 /// Controls beside each other, or below in a narrow window.
 fn beside(mut v: ui.View<Msg>, key: str, needs: f32, body: |mut ui.View<Msg>| -> ()) {
@@ -141,7 +141,7 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     let can = s.link == .Open && !s.pending_auth
     if !s.connected(x) && s.needs_provider_permission(x.id) && s.mode == .Main && s.server == "" {
         v.row("grant",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            note(mut v,"about","Cowork may not use ${x.title()} in this window yet. Review what it would do and allow it first.",p.dim)
+            page_note(mut v,"about","Cowork may not use ${x.title()} in this window yet. Review what it would do and allow it first.",p.dim)
             press(mut v,p,"review","","Review access",.Primary,true,.Setup(.Providers))
         }
     }
@@ -149,7 +149,7 @@ priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     let managed = x.client_login()
     if app != "" && !managed && !s.connected(x) {
         v.row("client",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            note(mut v,"about","Sign in to $app, then check again.",p.dim)
+            page_note(mut v,"about","Sign in to $app, then check again.",p.dim)
             press(mut v,p,"again","","Check again",.Soft,can,.RefreshModels)
         }
     }
@@ -208,7 +208,7 @@ priv fn key_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<
         beside(mut v,"search-keys",560.0) { mut v =>
             v.col("text",ui.Box { gap: 1.0 }) { mut v =>
                 caption(mut v,"title","Web search tool keys",p.dim,13.0,0,true)
-                note(mut v,"about","Configure optional Exa, Parallel, and Perplexity keys in Tool Access → Search.",p.dim)
+                page_note(mut v,"about","Configure optional Exa, Parallel, and Perplexity keys in Tool Access → Search.",p.dim)
             }
             v.row("right",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 if saved > 0 { badge(mut v,p,"saved","$saved saved",.Good) }
@@ -287,7 +287,7 @@ priv fn runtime_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, manag
                 badge(mut v,p,"source",word)
                 if r.version != "" { caption(mut v,"version",r.version,p.dim,13.0,ui.FACE_MONO,true) }
             }
-            note(mut v,"about",about,p.dim)
+            page_note(mut v,"about",about,p.dim)
         }
         v.row("right",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
             press(mut v,p,"check","refresh-ccw",if r.busy { "Checking…" } else if managed { "Check again" } else { "Check" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.CheckRuntime(x.id.clone()))))
@@ -309,7 +309,7 @@ priv fn enabled_models(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
             }
             press(mut v,p,"manage","sliders-horizontal","Manage models",.Soft,true,.Set(.Models(.Manage(x.id.clone()))))
         }
-        if on == 0 { note(mut v,"none","No models enabled. Choose Manage models to enable models for chat.",p.dim); return }
+        if on == 0 { page_note(mut v,"none","No models enabled. Choose Manage models to enable models for chat.",p.dim); return }
         let words: Vec<str> = []
         for m in x.offers { if m.on && words.len() < 8 { words.push(m.name.clone()) } }
         if on > words.len() { words.push("+${on-words.len()} more") }
@@ -322,7 +322,7 @@ fn pill_flow(mut v: ui.View<Msg>, p: Paint, key: str, words: [str], width: f32) 
     let rows: Vec<Vec<u64>> = [[]]
     let x: f32 = 0.0
     for i in 0..words.len {
-        let w = v.measure_text(words[i],ui.Font.sized(12.0,1))+14.0
+        let w = v.measure_text(words[i],font(12.0,1))+14.0
         if x > 0.0 && x+w > width { rows.push([]); x = 0.0 }
         x += w+6.0
         let last = rows.len()-1
@@ -387,7 +387,7 @@ priv fn studio_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
 }
 
 /// Two controls next to each other, or below each other in a narrow window.
-priv fn pair(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+priv fn side_by_side(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
     let pad = ui.Insets.xy(0.0,14.0)
     let whole = if page_width(v) < 520.0 { v.open_col(key,ui.Box { gap: 12.0, pad }) } else { v.open_row(key,ui.Box { gap: 24.0, pad }) }
     body(mut v)
@@ -406,7 +406,7 @@ priv fn model_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
     if ready.is_empty() {
         setting(mut v,p,"none",Setting { title: "No configured providers", about: "Set up a provider first. Only verified or authorized providers appear in this list.", first: true }) { mut v => nothing(mut v) }
     } else {
-        pair(mut v,"model") { mut v =>
+        side_by_side(mut v,"model") { mut v =>
             named(mut v,p,"Provider") { mut v => pick(s,mut v,p,"default-provider","Provider",ready,provider,240.0) { id => .Set(.Models(.UseProvider(id.clone()))) } }
             named(mut v,p,"Default model") { mut v => pick(s,mut v,p,"default-model","Default model",s.model_options(provider),model,240.0) { id => .Set(.Models(.UseModel(id.clone()))) } }
         }
@@ -423,7 +423,7 @@ priv fn model_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     let across = s.defaults.text("childModelRoutingMode") == "cross-provider-allowlist"
     let preferred = s.defaults.text("preferredChildModel")
-    pair(mut v,"helper-model") { mut v =>
+    side_by_side(mut v,"helper-model") { mut v =>
         named(mut v,p,"Model source") { mut v =>
             pick(s,mut v,p,"routing","Model source",[("same-provider","Same provider as chat"),("cross-provider-allowlist","Any connected provider")],if across { "cross-provider-allowlist" } else { "same-provider" },240.0) { id => .Set(.Models(.Routing(id.clone()))) }
         }
@@ -540,7 +540,7 @@ priv fn offer_row(mut v: ui.View<Msg>, p: Paint, x: Provider, m: Offer, i: u64, 
                 if m.id != m.name { caption(mut v,"id",m.id,p.dim,12.0,ui.FACE_MONO,true) }
             }
             if m.compacts { badge(mut v,p,"compact","Compaction: Auto",.Info) }
-            if m.thinks && v.vp().w >= COMPACT { badge(mut v,p,"thinks","Reasoning") }
+            if m.thinks && v.vp().w >= SETTINGS_WIDE { badge(mut v,p,"thinks","Reasoning") }
             if m.custom { badge(mut v,p,"custom","Custom",.Good) }
         }
         if m.custom { glyph(mut v,p,"remove","trash-2","Remove custom model ${m.id}",false,ask_first("Remove custom model?","Removes “${m.id}” from ${x.title()}. You can add it again with its model ID.","Remove model",true,.Set(.Models(.Remove(x.id.clone(),m.id.clone()))))) }

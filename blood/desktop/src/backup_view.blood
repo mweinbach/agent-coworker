@@ -36,7 +36,7 @@ fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     spacer(mut v,"above-card",28.0)
     let frame = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.edge), border_w: 1.0, radius: 12.0 })
     let inner = p.on(p.panel)
-    if v.vp().w < COMPACT {
+    if v.vp().w < SETTINGS_WIDE {
         v.col("card",ui.Box { style: frame }) { mut v =>
             snapshots(s,mut v,inner,0.0)
             hairline(mut v,"between",inner)

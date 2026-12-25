@@ -70,7 +70,7 @@ test "Remote Access drops an unused or hidden invitation on navigation, timeout 
         s.remote.showing = true
         s.remote.accept(.Pairing { code: std.Redacted.new("cowork-pair://abc"), expires_ms: 20 },0)
         assert s.remote.needs_image()
-        assert s.pump(w)
+        assert s.pump_remote(w)
         assert !s.remote.showing && !s.remote.needs_image()
         s.remote.showing = true
         s.act(.Settings(.Desktop))

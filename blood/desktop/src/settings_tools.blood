@@ -61,7 +61,7 @@ fn more_rows(s: State, mut v: ui.View<Msg>, p: Paint, name: str, total: u64) {
 /// The width of buttons with these names beside each other.
 fn buttons_width(mut v: ui.View<Msg>, names: Vec<str>) -> f32 {
     let w: f32 = 0.0
-    for n in names { w += v.measure_text(n,ui.Font.sized(13.0,1))+30.0 }
+    for n in names { w += v.measure_text(n,font(13.0,1))+30.0 }
     w
 }
 
@@ -301,7 +301,7 @@ priv fn skill_text(mut v: ui.View<Msg>, p: Paint, d: Detail) {
     if words.trim_view().is_empty() { if d.problem == "" { prose(mut v,"no-text","This installation has no readable skill documentation.",p.dim) }; return }
     let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, clip_children: true })
     v.scroll("text",ui.Box { h: .Fixed { pt: 198.0 }, style, pad: ui.Insets.all(10.0) }) { mut v =>
-        v.text_box("words",words,.Fill,.Hug,v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.0,ui.FACE_MONO), pad: ui.Insets.zero() }))
+        v.text_box("words",words,.Fill,.Hug,v.style(ui.Style { color: .Some(p.text), font: font(12.0,ui.FACE_MONO), pad: ui.Insets.zero() }))
     }
 }
 

@@ -67,14 +67,10 @@ fn State.save_report(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.pages.report.note = "Created just now"
 }
 
-fn State.show_in_folder(mut s: State, path: str) needs { ui.desktop.Host } {
-    if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not open the folder." }
-}
-
 fn State.open_logs(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
     let folder = std.path.join(s.home,"logs")
     if s.home == "" || (try std.sys.Fs.make_dir_all(folder)).is_err() { s.error = "Unable to prepare the logs folder."; return }
-    s.show_in_folder(folder)
+    s.reveal(folder)
 }
 
 /// Whether the window itself has something to do.

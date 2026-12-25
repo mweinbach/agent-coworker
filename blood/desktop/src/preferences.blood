@@ -2,14 +2,17 @@
 /// provider-specific configuration, permission policy and the transcript.
 namespace desktop
 
+/// The sidebar keeps this many folders, in the order the user gave them.
+const MAX_PROJECTS: u64 = 64
 const PREFS_BASENAME: str = "desktop-preferences.json"
 
 fn State.track_project(mut s: State, path: str) {
     if !s.persist_projects || path.len() > 4096 || !std.path.is_abs(path) || path.contains("\u{0}") { return }
+    if s.projects.contains(path) { return }
     let updated: Vec<str> = [path.clone()]
     for recent in s.projects {
-        if updated.len() >= 8 { break }
-        if recent != path { updated.push(recent.clone()) }
+        if updated.len() >= MAX_PROJECTS { break }
+        updated.push(recent.clone())
     }
     s.projects = move updated
 }
@@ -36,11 +39,12 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     }
     s.projects.clear()
     s.chat_space_id = ""
-    let history = strings(data,"projects",8)
+    let history = strings(data,"projects",MAX_PROJECTS)
     for i in 0..history.len() { s.track_project(history[history.len()-1-i]) }
     let quick = string(data,"quickSpace")
     if chat_space_id_ok(quick) { s.chat_space_id = quick }
     s.setup.restore(data)
+    s.chrome.restore(get(data,"frame"))
     s.profile_loaded = true
     true
 }
@@ -48,10 +52,10 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
 priv fn State.preference_body(s: State) -> str {
     let paths: Vec<std.json.Value> = []
     if s.persist_projects {
-        for i in 0..std.num.min(8,s.projects.len()) { paths.push(loose.text(s.projects[i])) }
+        for i in 0..std.num.min(MAX_PROJECTS,s.projects.len()) { paths.push(loose.text(s.projects[i])) }
     }
     loose.object([
-        ("setup",s.setup.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
+        ("setup",s.setup.saved()),("frame",s.chrome.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)),

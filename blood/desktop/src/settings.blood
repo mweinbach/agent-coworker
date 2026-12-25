@@ -3,7 +3,7 @@
 namespace desktop
 
 fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let compact = v.vp().w < COMPACT
+    let compact = v.vp().w < SETTINGS_WIDE
     v.stack("settings-window",ui.Box { h: .Fill }) { mut v =>
         v.row("settings",ui.Box { h: .Fill }) { mut v =>
             if !compact {
@@ -41,7 +41,7 @@ priv fn settings_body(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
 
 /// What a page is for, and its buttons when the title bar has no room for them.
 fn page_intro(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let compact = v.vp().w < COMPACT
+    let compact = v.vp().w < SETTINGS_WIDE
     v.col("intro",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
         prose(mut v,"about",section_about(s.settings_page()),p.dim)
         if compact && has_actions(s) { v.row("actions",ui.Box { gap: 8.0, align: .Center }) { mut v => page_actions(s,mut v,p) } }

@@ -2,12 +2,22 @@
 /// Closing the last window may post both messages in one host pump.
 namespace desktop
 
-fn State.pending_file_changes(s: State) -> bool {
+/// Whether the file in the editor has changes.
+fn State.file_edited(s: State) -> bool {
     if s.preview.dirty || s.saving.is_some() { return true }
     if s.preview.picked is .Some(ix) && ix < s.preview.fields.len() {
         return s.edit.value != s.preview.edit_text(ix)
     }
     false
+}
+
+/// Whether any open file has changes.
+fn State.pending_file_changes(s: State) -> bool { s.file_edited() || s.parked_edits() != "" }
+
+/// A file with changes in another tab.
+fn State.parked_edits(s: State) -> str {
+    for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.dirty { return path.clone() } }
+    ""
 }
 
 fn State.unsaved_work(s: State) -> bool {
@@ -16,42 +26,28 @@ fn State.unsaved_work(s: State) -> bool {
         || s.prompt.is_some() || s.waiting || s.running != "" || s.starting
 }
 
-fn State.forget_preview(mut s: State) {
-    s.preview = Document {}
-    s.edit.set("")
-    s.screen = .Files
-}
-
 fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let background = fill(mut v,p.bg)
-    let panel = surface(mut v,p,p.panel)
     let quitting = s.verifying_exit
-    v.col("close",ui.Box { h: .Fill, pad: ui.Insets.all(24.0), style: background, align: .Center }) { mut v =>
-        v.space()
-        v.col("decision",ui.Box { max_w: 475.0, pad: ui.Insets.all(24.0), style: panel, gap: 14.0 }) { mut v =>
-            line(mut v,if quitting { "Close Cowork?" } else { "Discard your edits?" },p.text,23.0,1)
-            if s.pending_file_changes() {
-                paragraph(mut v,"local","Unsaved document edits are still in memory. The original file is unchanged.",p.dim)
-            }
-            if quitting && (s.running != "" || s.waiting || s.prompt.is_some()) {
-                paragraph(mut v,"turn","A turn is still active. Closing this window disconnects from it. Check the transcript before retrying.",p.dim)
-            }
-            if quitting && (s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty()) {
-                paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",p.dim)
-            }
-            if s.error != "" { paragraph(mut v,"problem",s.error,p.danger) }
-            if s.info != "" { paragraph(mut v,"result",s.info,p.accent) }
-            if s.pending_file_changes() && s.saving.is_none() { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
-            v.row("choice",ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                action(mut v,p,"stay","Cancel",.Soft,.KeepOpen)
-                v.space()
-                action(mut v,p,"leave",if quitting { "Close anyway" } else { "Discard" },.Danger,
-                    if quitting { .ConfirmClose } else { .DiscardPreview })
-            }
+    dialog(mut v,p,"close",if quitting { "Close Cowork?" } else { "Discard your edits?" },440.0,{ => .KeepOpen }) { mut v, q =>
+        if if quitting { s.pending_file_changes() } else { s.file_edited() } {
+            let name = std.path.file_name(if s.file_edited() { s.preview.path.clone() } else { s.parked_edits() }) ?? "This document"
+            paragraph(mut v,"local","$name has unsaved edits. The original file is unchanged.",q.dim)
         }
-        v.space()
+        if quitting && (s.running != "" || s.waiting || s.prompt.is_some()) {
+            paragraph(mut v,"turn","A turn is still active. Closing this window disconnects from it. Check the transcript before retrying.",q.dim)
+        }
+        if quitting && (s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty()) {
+            paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",q.dim)
+        }
+        if s.error != "" { paragraph(mut v,"problem",s.error,q.danger) }
+        if s.info != "" { paragraph(mut v,"result",s.info,q.accent) }
+        v.row("answers",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if s.file_edited() && s.saving.is_none() { action(mut v,q,"save","Save a copy…",.Primary,.SaveCopy) }
+            v.space()
+            action(mut v,q,"stay","Cancel",.Soft,.KeepOpen)
+            action(mut v,q,"leave",if quitting { "Close anyway" } else { "Discard" },.Danger,if quitting { .ConfirmClose } else { .DiscardPreview })
+        }
     }
-    v.key(.Escape,ui.Mods {},.KeepOpen)
 }
 
 test "closing, project changes and discard preserve even uncommitted field edits" {
@@ -70,7 +66,7 @@ test "closing, project changes and discard preserve even uncommitted field edits
     assert !s.discard_requested && s.preview.dirty
     s.act(.ResetFile)
     s.act(.DiscardPreview)
-    assert !s.pending_file_changes() && s.screen == .Files
+    assert !s.pending_file_changes() && s.screen == .Chat
     s.act(.Quit)
     assert s.quit
 }

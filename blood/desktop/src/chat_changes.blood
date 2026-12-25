@@ -1,0 +1,175 @@
+/// Changes to any chat of the list: its name, pin, mark, section, archive and deletion.
+/// The list shows a change at once and the server confirms it. One change of a kind is on its way per chat.
+/// A later one waits, and only the last is sent.
+namespace desktop
+
+/// A named group of chats inside a project.
+struct ChatSection { id: str, name: str, position: u64 = 0 }
+
+@derive(Copy,Eq)
+enum ChangeKind { Title, Pinned, Unread, Archived, Section, Delete }
+
+struct ChatChange { chat: str, title: str, kind: ChangeKind, value: str, next: Option<str> = .None }
+
+const CHAT_CHANGE: str = "chat-change"
+const NEW_SECTION: str = "new-section "
+
+priv fn ChangeKind.method(k: ChangeKind) -> str {
+    match k {
+        .Title => "cowork/session/title/set", .Pinned => "thread/pinned/set", .Unread => "thread/unread/set",
+        .Archived => "thread/archived/set", .Section => "thread/section/set", .Delete => "cowork/session/delete",
+    }
+}
+
+/// The words between "Couldn’t" and the title. Opening a chat marks it read, and a failure there is not worth a notice.
+priv fn ChatChange.verb(c: ChatChange) -> str {
+    match c.kind {
+        .Title => "rename", .Pinned => "update the pin on", .Unread => if c.value == "true" { "mark as unread" } else { "" }
+        .Section => "move", .Archived => if c.value == "true" { "archive" } else { "restore" }, .Delete => "delete",
+    }
+}
+
+fn State.chat_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.chats.len() { if s.chats[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn chat_title(c: Chat) -> str { if c.title.trim_view().is_empty() { "Untitled chat" } else { c.title.clone() } }
+
+/// Whether a turn runs in this chat, which must end before the chat can go away.
+fn State.busy_chat(s: State, id: str) -> bool {
+    id != "" && id == s.active && (s.waiting || s.starting || s.running != "" || s.prompt.is_some())
+}
+
+fn State.change_chat(mut s: State, id: str, kind: ChangeKind, value: str) {
+    let .Some(at) = s.chat_at(id) else { return }
+    let change = ChatChange { chat: id.clone(), title: chat_title(s.chats[at]), kind, value: value.clone() }
+    if s.link != .Open {
+        if change.verb() != "" { s.change_failed(change,"The workspace server isn’t running. Restart it and try again.") }
+        return
+    }
+    if s.busy_chat(id) && (kind == .Delete || (kind == .Archived && value == "true")) {
+        s.change_failed(change,"Finish, answer or stop this turn first.")
+        return
+    }
+    let leave = id == s.active && (kind == .Delete || (kind == .Archived && value == "true"))
+    if leave {
+        s.select("")
+        if s.active == id { return }
+    }
+    if kind == .Archived && value == "true" { s.toast(Toast { key: "archived $id", title: "Archived “${change.title}”", undo: id.clone() }) }
+    s.show_change(change)
+    for open in mut s.chrome.changes {
+        if open.chat == id && open.kind == kind { open.next = .Some(value.clone()); return }
+    }
+    s.send_change(move change)
+}
+
+priv fn State.send_change(mut s: State, move c: ChatChange) {
+    let o = std.json.object()
+    if c.kind == .Delete { o.push("targetSessionId",loose.text(c.chat)) } else { o.push("threadId",loose.text(c.chat)) }
+    match c.kind {
+        .Title => o.push("title",loose.text(c.value))
+        .Pinned => o.push("pinned",loose.flag(c.value == "true"))
+        .Unread => o.push("unread",loose.flag(c.value == "true"))
+        .Archived => o.push("archived",loose.flag(c.value == "true"))
+        .Section => o.push("sectionId",if c.value == "" { .Null } else { loose.text(c.value) })
+        .Delete => {}
+    }
+    if s.issue(c.kind.method(),o.finish(),"","$CHAT_CHANGE ${c.kind.method()} ${c.chat}") { s.chrome.changes.push(move c) }
+    else { s.refresh() }
+}
+
+/// Puts the change into the list and, for the open chat, into the title.
+priv fn State.show_change(mut s: State, c: ChatChange) {
+    let .Some(at) = s.chat_at(c.chat) else { return }
+    let on = c.value == "true"
+    match c.kind {
+        .Title => {
+            s.chats[at].title = c.value.clone()
+            if c.chat == s.active { s.title = c.value.clone(); s.rename.set(c.value) }
+        }
+        .Pinned => s.chats[at].pinned = on
+        .Unread => s.chats[at].unread = on
+        .Archived => s.chats[at].archived = on
+        .Section => s.chats[at].section = c.value.clone()
+        .Delete => { let _ = s.chats.try_remove(at); s.chrome.gone.push(c.chat.clone()) }
+    }
+}
+
+/// A list that was read before the server heard of a change must not undo it on the screen.
+fn State.keep_changes(mut s: State) {
+    for c in s.chrome.changes.clone() {
+        let value = c.next.clone() ?? c.value.clone()
+        s.show_change(ChatChange { chat: c.chat.clone(), title: "", kind: c.kind, value })
+    }
+}
+
+fn is_chat_change(p: Pending) -> bool { p.value.starts_with(CHAT_CHANGE) || p.value.starts_with(NEW_SECTION) || p.method == MAKE_MEMORY }
+
+fn State.chat_change_reply(mut s: State, p: Pending, error: Option<str>) {
+    if p.method == MAKE_MEMORY { s.memory_made(error); return }
+    if p.value.starts_with(NEW_SECTION) { s.section_made(p,error); return }
+    let found: Option<u64> = .None
+    for i in 0..s.chrome.changes.len() {
+        let c = s.chrome.changes[i]
+        if p.value == "$CHAT_CHANGE ${c.kind.method()} ${c.chat}" { found = .Some(i); break }
+    }
+    let .Some(at) = found else { return }
+    let .Ok(done) = try s.chrome.changes.remove(at) else { return }
+    if done.next is .Some(value) {
+        if value != done.value { s.send_change(ChatChange { chat: done.chat.clone(), title: done.title.clone(), kind: done.kind, value: value.clone() }); return }
+    }
+    if error is .Some(message) { s.change_failed(done,message) }
+    s.refresh()
+}
+
+priv fn State.change_failed(mut s: State, c: ChatChange, message: str) {
+    if c.verb() == "" { return }
+    s.toast(Toast { key: "change ${c.chat}", title: "Couldn’t ${c.verb()} “${shorten(c.title,60)}”", about: shorten(message,300), tone: .Bad })
+}
+
+/// Makes a section and moves the chat into it once the server knows the section.
+fn State.make_section(mut s: State, title: str, chat: str) {
+    let name = shorten(title.trim(),80)
+    if name == "" || s.chrome.space == "" { return }
+    let id = "section-${s.launch}-${s.serial+1}"
+    let data = loose.object([("projectId",loose.text(s.chrome.space)),("sectionId",loose.text(id)),("name",loose.text(name)),
+        ("position",number(s.chrome.sections.len()))])
+    if s.issue("thread/section/upsert",data,"","$NEW_SECTION$id $chat") {
+        s.chrome.sections.push(ChatSection { id, name, position: s.chrome.sections.len() })
+    }
+}
+
+fn State.drop_section(mut s: State, id: str) {
+    if s.chrome.space == "" { return }
+    let data = loose.object([("projectId",loose.text(s.chrome.space)),("sectionId",loose.text(id))])
+    if s.issue("thread/section/delete",data,"","$NEW_SECTION$id ") {
+        let at: u64 = 0
+        while at < s.chrome.sections.len() { if s.chrome.sections[at].id == id { let _ = s.chrome.sections.try_remove(at) } else { at += 1 } }
+        for c in mut s.chats { if c.section == id { c.section = "" } }
+    }
+}
+
+priv fn State.section_made(mut s: State, p: Pending, error: Option<str>) {
+    if error is .Some(message) {
+        s.toast(Toast { key: "section", title: if p.method == "thread/section/delete" { "Couldn’t delete the section" } else { "Couldn’t create the section" }, about: shorten(message,300), tone: .Bad })
+        s.refresh()
+        return
+    }
+    let .Ok(names) = try p.value[NEW_SECTION.len()..].split_once(" ") else { return }
+    if names.after != "" { s.change_chat(names.after,.Section,names.before) } else { s.refresh() }
+}
+
+const MAKE_MEMORY: str = "cowork/memory/advanced/generate"
+
+fn State.make_memory(mut s: State, id: str) {
+    if s.chrome.remembering != "" { return }
+    if s.issue(MAKE_MEMORY,thread_params(id),"",id) { s.chrome.remembering = id.clone() }
+}
+
+priv fn State.memory_made(mut s: State, error: Option<str>) {
+    s.chrome.remembering = ""
+    if error is .Some(message) { s.toast(Toast { key: "memory", title: "Could not generate memory", about: shorten(message,300), tone: .Bad }) }
+    else { s.toast(Toast { key: "memory", title: "Memory generation complete", about: "Review saved memories in Settings.", tone: .Good }) }
+}

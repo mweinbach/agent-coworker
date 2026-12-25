@@ -173,13 +173,13 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
     let on = t.name == name
     // A dot takes three bytes, so the places of a hidden text are counted in characters.
     let places = if on && a.secret { Typing { name: t.name.clone(), at: 3*value[..t.at].char_count(), from: 3*value[..t.from].char_count() } } else { Typing { name: name.clone(), at: if on { t.at } else { 0 }, from: if on { t.from } else { 0 } } }
-    let font = ui.Font.sized(14.0,0)
-    let l = measured_lines(mut v,shown,font,if a.secret { 1.0e6 } else { a.width-22.0 })
+    let face = font(14.0,0)
+    let l = measured_lines(mut v,shown,face,if a.secret { 1.0e6 } else { a.width-22.0 })
     let row = l.line_of(places.at)
     let most = l.lines.len()-std.num.min(l.lines.len(),a.rows)
     let top = std.num.min(if on { t.top } else { 0 },most)
     if on && t.follow { top = std.num.clamp(top,if row+1 > a.rows { row+1-a.rows } else { 0 },row) }
-    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, border: .Some(p.focus), border_w: if on { 1.5 } else { 0.0 }, clip_children: true, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, border: .Some(p.focus), border_w: if on { 1.5 } else { 0.0 }, clip_children: true, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     let tall = AREA_LINE*a.rows.to_f32()+if a.secret { 12.0 } else { 16.0 }
     v.stack(name,ui.Box { h: .Fixed { pt: tall } }) { mut v =>
         v.button_box("input",label,.Fill,.Fill,style,typed(.Focus(name.clone())))
@@ -217,7 +217,7 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
             for i in top..std.num.min(l.lines.len(),top+a.rows) {
                 let (start,end) = l.lines[i]
                 v.stack_ix(i+1,ui.Box { h: .Fixed { pt: AREA_LINE } }) { mut v =>
-                    if on { selected_part(mut v,p,l,places,i,shown,font) }
+                    if on { selected_part(mut v,p,l,places,i,shown,face) }
                     area_line(mut v,p,0,shown[start..end],p.text)
                 }
             }
@@ -227,7 +227,7 @@ fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hin
 
 priv fn area_line(mut v: ui.View<Msg>, p: Paint, i: u64, words: str, ink: ui.Color) {
     let _ = p
-    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(14.0,0) })
+    let style = v.style(ui.Style { color: .Some(ink), font: font(14.0,0) })
     v.text_box("text-$i",words,.Fixed { pt: 4000.0 },.Fixed { pt: AREA_LINE },style)
 }
 

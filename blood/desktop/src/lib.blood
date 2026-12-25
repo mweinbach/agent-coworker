@@ -1,5 +1,6 @@
 /// Native Cowork using Blood's ui and the same WebSocket protocol as Rune.
-/// This window has one workspace connection. Changing folders starts another server.
+/// The main window and the small ones (quick chat, one chat, the overview) share one
+/// workspace connection. Changing folders starts another server.
 /// Scenes share the live draw and event handlers and never start or attach to a server.
 /// Office page preview is a read-only snapshot. The block and cell editors
 /// keep their own selection, navigation, formulas and unsaved changes.
@@ -16,8 +17,7 @@
 /// The chat expands one locally validated report series as labeled bars.
 /// Rust can present a line plot. Blood keeps the exact number and category
 /// together at narrow widths. Unsupported axes remain visible as source.
-/// The interface uses the system font where Rust bundles Inter. Icons are the
-/// same Lucide outlines, drawn as strokes so every platform shows them alike.
+/// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
 /// Durable Task mode is intentionally absent.
 namespace desktop
@@ -127,56 +127,49 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
-    let r = ui.app.Runner.open<u8,Msg>()
+    let d = AllWindows { main: move s }
+    let r = ui.app.Runner.open<u64,Msg>()
     defer r.close()
     r.set_quit_policy(.Ask)
-    let fonts = ui.app.FontSet.new()
-    fonts.add(FACE_DISPLAY,display_font())
-    r.set_fonts(move fonts)
+    r.set_fonts(interface_fonts(d.main.home))
     // Guided setup and the empty chat shell run without a worker or listener.
     // Folder selection or starting an isolated chat grants a working directory.
-    while !s.quit && s.choosing_first_project {
+    while !d.main.quit && d.main.choosing_first_project {
         r.set_idle_wait_ms(750)
-        if !r.next(mut s, shell, window, update) { return 0 }
-        if (s.paste_requested || s.copy_request.is_some() || s.window_stale()) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
-            let changed = s.clipboard(mut slot.sh)
-            if s.tend_window(mut slot.sh) { changed = true }
-            r.restore_slot(i,move slot)
-            if changed { r.invalidate(0) }
-        }
-        let actions = std.mem.take(mut s.effects)
+        if !turn(mut r,mut d) { return 0 }
+        let actions = std.mem.take(mut d.main.effects)
         for e in move actions {
-            if s.quit && !(e is .Remember) { continue }
+            if d.main.quit && !(e is .Remember) { continue }
             match move e {
-                .Folder => if s.choosing_first_project { s.choose(.Workspace) }
-                .QuickHome => if s.choosing_first_project { s.open_quick_home() }
-                .Remember => s.store_preferences()
-                .SaveDiagnostics => s.export_diagnostics()
-                .CheckRelease => s.review_release()
-                .OpenUrl(url) => s.launch_link(url)
-                .ReadLook => s.act(.Set(.SystemLook(system_is_dark())))
-                .ReadZone => s.act(.Set(.Zone(time_zone())))
-                .SaveReport => s.save_report()
-                .Reveal(path) => s.show_in_folder(path)
-                .OpenLogs => s.open_logs()
-                .ShowWindow => s.raise = true
+                .Folder => if d.main.choosing_first_project { d.main.choose(.Workspace) }
+                .QuickHome => if d.main.choosing_first_project { d.main.open_quick_home() }
+                .Remember => d.main.store_preferences()
+                .SaveDiagnostics => d.main.export_diagnostics()
+                .CheckRelease => d.main.review_release()
+                .OpenUrl(url) => d.main.launch_link(url)
+                .Reveal(path) => d.main.reveal(path)
+                .ReadLook => d.main.act(.Set(.SystemLook(system_is_dark())))
+                .ReadZone => d.main.act(.Set(.Zone(time_zone())))
+                .SaveReport => d.main.save_report()
+                .OpenLogs => d.main.open_logs()
                 _ => {}
             }
             r.invalidate(0)
         }
+        if d.look_after(mut r) { r.invalidate_all() }
     }
-    if s.root.is_empty() { return 0 }
-    s.reconnect = true
-    while !s.quit && s.reconnect {
-        s.reconnect = false
-        s.link = .Starting
+    if d.main.root.is_empty() { return 0 }
+    d.main.reconnect = true
+    while !d.main.quit && d.main.reconnect {
+        d.main.reconnect = false
+        d.main.link = .Starting
         let worker = client.Worker.new()
         defer worker.release()
-        let phone = s.take_mobile_host()
+        let phone = d.main.take_mobile_host()
         let options = client.Options {
-            dir: s.root.clone(), name: "cowork-desktop", home: s.home.clone(),
-            server: s.server.clone(), mobile_host: phone.clone(), startup: s.setup_models.grants.clone(), yolo: s.pages.options.yolo,
-            relay: if client.Relay.matches(s.phone_relay,phone) { s.phone_relay.clone() } else { .None },
+            dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
+            server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(), yolo: d.main.pages.options.yolo,
+            relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
         }
         let inputs = std.sync.Channel.new<WorkerInput>(2)
         let results = std.sync.Channel.new<Completion>(2)
@@ -185,23 +178,14 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         scope {
             let processor = fork { background(inputs,results) }
             let io = fork { worker.run(options) }
-            while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
-                if !r.next(mut s, shell, window, update) { s.quit = true; break }
-                let dirty = s.pump(worker)
-                if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
-                let complete = s.finish_jobs(results)
-                let reflow = false
-                s.feed.settle()
-                if (s.paste_requested || s.copy_request.is_some() || s.window_stale() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
-                    if s.clipboard(mut slot.sh) { dirty = true }
-                    if s.tend_window(mut slot.sh) { dirty = true }
-                    s.images(mut slot.sh)
-                    s.remote.update_image(mut slot.sh)
-                    reflow = s.feed.measured(slot.session.scene)
-                    r.restore_slot(i,move slot)
-                }
-                if dirty || complete || reflow { r.invalidate(0) }
+            while !d.main.quit && !d.main.reconnect {
+                r.set_idle_wait_ms(d.pause())
+                if !turn(mut r,mut d) { d.main.quit = true; break }
+                let dirty = d.pump(worker)
+                d.start_jobs(inputs)
+                if d.finish_jobs(results) { dirty = true }
+                if d.look_after(mut r) { dirty = true }
+                if dirty { r.invalidate_all() }
             }
             worker.stop()
             inputs.close()
@@ -209,14 +193,55 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             io.join_ok()
             processor.join_ok()
         }
-        if s.reconnect { s.closed(""); s.error = ""; r.invalidate_all() }
+        if d.main.reconnect {
+            d.main.closed("")
+            d.main.error = ""
+            for s in mut d.small { s.closed(""); s.error = "" }
+            r.invalidate_all()
+        }
     }
     if r.open_error_count() == 0 { 0 } else { 2 }
+}
+
+/// What every window needs between two turns. Says whether something on the screen changed.
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let dirty = d.settle()
+    let now = unix_now()
+    if d.main.look_after(0,now,mut r) { dirty = true }
+    for s in mut d.small { let id = s.chrome.window; if s.look_after(id,now,mut r) { dirty = true } }
+    dirty
+}
+
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost } {
+    let dirty = s.tick(now)
+    s.feed.settle()
+    let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.window_stale() || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    if !wants { return dirty }
+    let .Some(i) = r.find_slot(id) else { return dirty }
+    let .Some(slot) = r.take_slot(i) else { return dirty }
+    if s.clipboard(mut slot.sh) { dirty = true }
+    if s.tend_window(mut slot.sh) { dirty = true }
+    s.images(mut slot.sh)
+    s.remote.update_image(mut slot.sh)
+    if s.feed.measured(slot.session.scene) { dirty = true }
+    if s.chrome.scale != s.chrome.scale_now {
+        s.chrome.scale_now = s.chrome.scale
+        let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
+        dirty = true
+    }
+    r.restore_slot(i,move slot)
+    dirty
 }
 
 priv fn State.launch_link(mut s: State, url: str) needs { ui.desktop.Host } {
     if !safe_link(url) || (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." }
 }
+
+fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
+    if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not show this file." }
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(0,std.time.wall_ns())/1_000_000_000).to_u64() }
 
 priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
     let dirty = false
@@ -239,22 +264,10 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     dirty
 }
 
-fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+/// Does what the reducer asked for outside the window.
+fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if s.effects.is_empty() { return false }
     let dirty = false
-    let began = std.sys.Clock.now()
-    for _ in 0..48 {
-        let .Some(e) = worker.poll() else { break }
-        dirty = true
-        match move e {
-            .Ready(lineage) => { s.tool_lineage = lineage; s.ready(); s.remote.opened() }
-            .Frame(frame) => s.receive(frame)
-            .Closed(reason) => { s.remote.disconnect(); s.closed(reason) }
-            .File { id, status, body } => s.got_file(id,status,move body)
-        }
-        if std.sys.Clock.now() - began > 4_000_000 { break }
-    }
-    if s.pump_remote(worker) { dirty = true }
-    if s.effects.is_empty() { return dirty }
     let actions = std.mem.take(mut s.effects)
     for e in move actions {
         let ok = true
@@ -275,15 +288,18 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
                 }
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }
-            .Remember => { s.store_preferences(); dirty = true }
+            // The settings of a small window are those of the main one.
+            .Remember => if s.chrome.window == 0 { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
             .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
             .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }
             .SaveReport => { s.save_report(); dirty = true }
-            .Reveal(path) => { s.show_in_folder(path); dirty = true }
             .OpenLogs => { s.open_logs(); dirty = true }
-            .ShowWindow => s.raise = true
+            .Reveal(path) => { s.reveal(path); dirty = true }
+            .OpenFile(path) => { s.open_outside(path); dirty = true }
+            .Trash(path) => { s.trash_file(path); dirty = true }
+            .RenameFile(path,name) => { s.rename_file(path,name); dirty = true }
         }
         if !ok {
             worker.stop()
@@ -306,7 +322,8 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
     }
     let .Ok(chosen) = try ui.desktop.open_files(opts) else {
             if s.screen == .Onboarding { s.setup.manual = true }
-            else { s.screen = if project { .Workspace } else { .Files } }
+            else if project { s.screen = .Workspace }
+            else { s.act(.Rail(.Show(.Files))) }
             s.info = "File dialogs are unavailable here. Enter the path instead."
             return
     }
@@ -317,28 +334,3 @@ fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
         s.act(.Attached(paths[i].clone()))
     }
 }
-
-priv fn shell(s: State, mut sh: ui.app.Shell<u8,Msg>) {
-    let name = match s.mode {
-        .Quick => "Cowork   ·   Quick chat"
-        .Thread => "Cowork   ·   Conversation"
-        .Utility => "Cowork   ·   Activity"
-        .Main => "Cowork"
-    }
-    let size = match s.mode {
-        .Quick => ui.app.Size { w: 740.0, h: 490.0 }
-        .Thread => ui.app.Size { w: 896.0, h: 708.0 }
-        .Utility => ui.app.Size { w: 514.0, h: 578.0 }
-        .Main => ui.app.Size { w: 1200.0, h: 800.0 }
-    }
-    if s.remote.host != "" && s.link is .Open { name.push("   ·   Remote Access on") }
-    sh.window_with(0, name, ui.app.WindowSpec {
-        kind: .Standard { initial_size: size, toolbar: .Unified {}, close: .Ask }
-        capacity: 8192
-    })
-    sh.on_change { info => .Set(.Seen(info.focused)) }
-    sh.on_close(.Quit)
-    sh.on_quit(.Quit)
-}
-
-priv fn window(_id: u8, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }

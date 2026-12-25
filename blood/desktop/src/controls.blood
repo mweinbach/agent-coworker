@@ -39,7 +39,7 @@ fn tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
 fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg, enabled: bool = true) {
     let track = v.style(ui.Style {
         bg: .Some(if on { p.strong } else { p.edge_strong }), hover_bg: if !enabled { .None } else { .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }) },
-        corners: .Capsule, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        corners: .Capsule, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     let size = ui.Box.fixed(36.0,20.0)
     size.style = faded(mut v,enabled)
@@ -75,7 +75,7 @@ fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: T
 fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { p.soft }), radius: 9.0 })
     let wide: f32 = 0.0
-    for l in labels { wide = std.num.max(wide,v.measure_text(l,ui.Font.sized(13.0,1))+28.0) }
+    for l in labels { wide = std.num.max(wide,v.measure_text(l,font(13.0,1))+28.0) }
     let even = wide*labels.len().to_f32() < std.num.min(560.0,page_width(v))
     v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, align: .Center, gap: 2.0, pad: ui.Insets.all(3.0) }) { mut v =>
         for i in 0..labels.len() {
@@ -84,7 +84,7 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
             let style = v.style(ui.Style {
                 bg: .Some(if on { p.input } else { rest }), hover_bg: .Some(if on { p.input } else { ui.Color.over_srgb(rest,p.text,0.06) }),
                 border: if on { .Some(p.edge) } else { .None }, border_w: if on { 1.0 } else { 0.0 },
-                color: .Some(if on { p.text } else { p.dim }), font: ui.Font.sized(13.0,1), text_trim: .Cap, text_align: .Some(.Center), radius: 6.0, pad: ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0),
+                color: .Some(if on { p.text } else { p.dim }), font: font(13.0,1), text_trim: .Cap, text_align: .Some(.Center), radius: 6.0, pad: ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0),
             })
             v.button_box("part-$i",labels[i],if even { .Fixed { pt: wide } } else { .Hug },.Fill,style,pick(i))
             v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
@@ -95,7 +95,7 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
 /// Running text of 14 points. One line is 20 high. The lines of a longer text are closer, because text on macOS is drawn
 /// with the spacing of the font, whatever `line_height` says.
 fn prose(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
-    v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
+    v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: font(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
 }
 
 /// The name of a group of settings and a line about all of them, with buttons at the right.
@@ -122,7 +122,7 @@ struct Setting {
 /// The width of a page of settings.
 fn page_width(v: ui.View<Msg>) -> f32 {
     let w = v.vp().w
-    std.num.min(1040.0,if w < COMPACT { w-48.0 } else { w-269.0-48.0 })
+    std.num.min(1040.0,if w < SETTINGS_WIDE { w-48.0 } else { w-269.0-48.0 })
 }
 
 /// Draws the setting, with its control at the right.
@@ -193,7 +193,7 @@ fn search_text(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, value: str, c
     let frame = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
     v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
         symbol(mut v,"icon","search",15.0,p.dim)
-        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
         v.field("text",hint,value,ui.FieldSpec { style }) { move text => change(move text) }
     }
 }

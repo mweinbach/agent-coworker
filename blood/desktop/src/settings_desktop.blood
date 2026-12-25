@@ -4,7 +4,7 @@ namespace desktop
 fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let o = s.pages.options
     section_header(mut v,p,"quick","Quick chat","Open the lighter-weight floating chat surface without bringing the full app window forward.",0.0) { mut v =>
-        press(mut v,p,"open","","Open quick chat",.Soft,true,.QuickSpace)
+        press(mut v,p,"open","","Open quick chat",.Soft,true,.Chrome(.QuickWindow))
     }
     setting(mut v,p,"icon",Setting { title: "Show quick chat icon", first: true,
         about: "Keep the compact popup available from the macOS menu bar or Windows/Linux system tray.",
@@ -52,7 +52,7 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         switch(mut v,p,"remote","Remote access",s.flag("remoteAccess") || shared,.Set(.Flag("remoteAccess")),!shared)
     }
 
-    section_header(mut v,p,"start","Projects","Cowork keeps at most eight folder paths, on this computer only. Drafts stay in memory.",28.0) { mut v => nothing(mut v) }
+    section_header(mut v,p,"start","Projects","Cowork keeps the folder paths on this computer only. Drafts stay in memory.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"reopen",Setting { title: "Reopen the last project", about: "Otherwise the project picker shows at launch.", first: true }) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
     setting(mut v,p,"remember",Setting { title: "Remember recent projects" }) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
     if !s.projects.is_empty() {
@@ -73,7 +73,7 @@ priv fn accent_choice(s: State, mut v: ui.View<Msg>, p: Paint) {
         if v.vp().w >= 560.0 { v.row("dots",ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
             for i in 0..ACCENTS.len() {
                 let on = i == at
-                let ring = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), corners: .Circle, border: .Some(p.text), border_w: if on { 1.5 } else { 0.0 }, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+                let ring = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), corners: .Circle, border: .Some(p.text), border_w: if on { 1.5 } else { 0.0 }, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
                 v.stack("dot-$i",ui.Box.fixed(14.0,14.0)) { mut v =>
                     v.button_box("action","Use ${names[i]}",.Fill,.Fill,ring,.Accent(ACCENTS[i]))
                     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")

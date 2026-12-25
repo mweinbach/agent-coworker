@@ -137,14 +137,14 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
                 state.settings = match i % 4 { 0 => .Privacy, 1 => .Models, 2 => .Desktop, _ => .Tools }
             }
             "sidebar_toggle" => state.act(.Sidebar)
-            "inspector_toggle" => state.screen = if state.screen == .Chat { .Files } else { .Chat }
+            "inspector_toggle" => state.act(.Inspector)
             "resize" | "resize_breakpoints" => {
                 let width: f32 = if name == "resize" { 1030.0 + (i%45).to_f32()*3.0 } else {
                     match i % 4 { 0 => 839.0, 1 => 841.0, 2 => 1080.0, _ => 519.0 }
                 }
                 scene.input_with(mut state,.Resize { width, height: 820.0 },draw,on_scene)
             }
-            "overlays" => state.screen = if i % 2 == 0 { .Palette } else { .Chat }
+            "overlays" => if i % 2 == 0 { state.open_sheet(.Palette) } else { state.act(.Chrome(.CloseSheet)) }
             "canvas_and_previews" => {
                 let sample = ["word-editor","comparison-csv","sheet-editor","slides-editor"][i%4]
                 state.load_office_scene(sample)

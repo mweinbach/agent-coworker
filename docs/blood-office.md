@@ -153,7 +153,7 @@ A worktree has none of the files that Git ignores. Copy them from the main check
 
 ```sh
 main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
-for d in blood/pkg blood/vendor blood/.blood blood/config_core/src/bundled.blood blood/drawing_fonts/src/noto_sans.blood; do [ -e "$d" ] || cp -Rc "$main/$d" "$d"; done
+for d in blood/pkg blood/vendor blood/.blood blood/config_core/src/bundled.blood blood/drawing_fonts/src/noto_sans.blood blood/desktop/src/inter.blood; do [ -e "$d" ] || cp -Rc "$main/$d" "$d"; done
 ```
 
 `cp -c` makes copies that take no room on APFS. Never share `target/` or `.blood/` with another checkout.

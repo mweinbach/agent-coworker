@@ -1,0 +1,327 @@
+/// The tab about the open chat: what it costs, its plan, its helpers and its workflow runs. And the tab with its sources.
+namespace desktop
+
+struct Todo { status: str, words: str }
+
+/// A helper that the chat started.
+struct Helper { id: str, name: str, role: str, model: str, state: str, last: str }
+
+struct RunStep { name: str, state: str }
+struct Run { id: str, name: str, state: str, phase: str, steps: Vec<RunStep>, log: Vec<str>, cost: Option<f64>, problem: str }
+
+/// What the server told about one chat. It is empty for every other chat.
+struct Facts { chat: str = "", todos: Vec<Todo> = [], agents: Vec<Helper> = [], runs: Vec<Run> = [] }
+
+const MAX_HELPERS: u64 = 64
+const MAX_RUNS: u64 = 6
+
+priv fn State.facts_for(mut s: State, chat: str) -> bool {
+    if chat == "" || chat != s.active { return false }
+    if s.chrome.facts.chat != chat { s.chrome.facts = Facts { chat: chat.clone() } }
+    true
+}
+
+fn State.ask_agents(mut s: State) {
+    if s.active != "" && s.link == .Open && !s.asking_agents() {
+        let id = s.active.clone()
+        let _ = s.issue(AGENT_LIST,thread_params(id),"","")
+    }
+}
+
+priv fn State.asking_agents(s: State) -> bool {
+    let found = false
+    s.pending.for_each() { _, q => if q.method == AGENT_LIST { found = true } }
+    found
+}
+
+const AGENT_LIST: str = "cowork/session/agent/list"
+
+/// Takes in a notice about helpers or workflows. Says whether it was one.
+fn State.work_notice(mut s: State, method: str, p: std.json.Value) -> bool {
+    if !(method is "cowork/session/agentList" | "cowork/session/agentSpawned" | "cowork/session/agentStatus" | "cowork/session/workflowProgress") { return false }
+    if !s.facts_for(string(p,"sessionId")) { return true }
+    match method {
+        "cowork/session/agentList" => if get(p,"agents") is .List { items } {
+            s.chrome.facts.agents.clear()
+            for i in 0..std.num.min(items.len(),MAX_HELPERS) { s.keep_helper(items[i]) }
+        }
+        "cowork/session/workflowProgress" => s.keep_run(get(p,"progress"))
+        _ => s.keep_helper(get(p,"agent"))
+    }
+    true
+}
+
+priv fn State.keep_helper(mut s: State, v: std.json.Value) {
+    let id = string(v,"agentId")
+    if id == "" || id.len() > 1024 { return }
+    let name = loose.text_at(v,"nickname") ?? ""
+    if name == "" { name = string(v,"title") }
+    let run = string(v,"executionState")
+    let next = Helper { id: id.clone(), name: if name == "" { "Subagent" } else { shorten(name,160) }, role: shorten(string(v,"role"),80), model: shorten(string(v,"effectiveModel"),160),
+        state: if get(v,"busy").as_bool() == .Some(true) { "running" } else if run == "" { shorten(string(v,"lifecycleState"),40) } else { shorten(run,40) }, last: shorten(loose.text_at(v,"lastMessagePreview") ?? "",4000) }
+    for old in mut s.chrome.facts.agents { if old.id == id { old = move next; return } }
+    if s.chrome.facts.agents.len() < MAX_HELPERS { s.chrome.facts.agents.push(move next) }
+}
+
+priv fn State.keep_run(mut s: State, v: std.json.Value) {
+    let id = string(v,"runId")
+    if id == "" || id.len() > 1024 { return }
+    let steps: Vec<RunStep> = []
+    if get(v,"agents") is .List { items } {
+        for i in 0..std.num.min(items.len(),64) {
+            let name = string(items[i],"label")
+            steps.push(RunStep { name: if name == "" { "Agent ${i+1}" } else { shorten(name,160) }, state: shorten(string(items[i],"state"),40) })
+        }
+    }
+    let problem = shorten(loose.text_at(v,"error") ?? "",2000)
+    let outcome = shorten(loose.text_at(v,"outcome") ?? "",40)
+    let next = Run { id: id.clone(), name: shorten(string(v,"name"),160), state: if outcome != "" { outcome } else if problem != "" { "failed" } else { "running" }, phase: shorten(loose.text_at(v,"currentPhase") ?? "",160),
+        steps: move steps, log: strings(v,"logs",40), cost: usage_usd(v,"spentUsd"), problem }
+    for old in mut s.chrome.facts.runs { if old.id == id { old = move next; return } }
+    if s.chrome.facts.runs.len() >= MAX_RUNS { let _ = s.chrome.facts.runs.try_remove(0) }
+    s.chrome.facts.runs.push(move next)
+}
+
+/// Remembers the plan when a turn writes one. A turn's plan replaces the one before.
+fn State.learn_plan(mut s: State, item: std.json.Value) {
+    if string(item,"type") != "todos" { return }
+    let id = s.active.clone()
+    if !s.facts_for(id) { return }
+    let .List { items } = get(item,"todos") else { return }
+    let todos: Vec<Todo> = []
+    for i in 0..std.num.min(items.len(),100) { todos.push(Todo { status: shorten(string(items[i],"status"),40), words: shorten(string(items[i],"content"),400) }) }
+    s.chrome.facts.todos = move todos
+}
+
+fn State.learn_plans(mut s: State, thread: std.json.Value) {
+    let .List { items: turns } = get(thread,"turns") else { return }
+    for i in 0..turns.len() {
+        if get(turns[i],"items") is .List { items } { for j in 0..items.len() { s.learn_plan(items[j]) } }
+    }
+}
+
+/// The word for a state, its colour and its picture.
+fn state_look(state: str) -> (str,Hue,str) {
+    match state {
+        "running" | "in_progress" | "busy" | "active" => ("Running",.Accent,"loader-circle")
+        "waiting" | "waiting_for_input" | "paused" => ("Waiting for input",.Warning,"clock")
+        "completed" | "done" | "closed" | "cached" => ("Completed",.Good,"circle-check")
+        "failed" | "errored" | "error" => ("Failed",.Bad,"circle-alert")
+        "cancelled" | "canceled" | "stopped" => ("Cancelled",.Warning,"circle-x")
+        "queued" | "pending" | "pending_init" => ("Queued",.Plain,"circle")
+        "" | "scheduled" => ("Scheduled",.Plain,"clock")
+        "draft" => ("Draft",.Plain,"pencil")
+        _ => (state.replace("_"," "),.Plain,"circle")
+    }
+}
+
+/// A group of the tab: its picture and name, then what it holds. A line above parts it from the one before.
+@inline
+priv fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: |mut ui.View<Msg>| -> ()) {
+    if !first { hairline(mut v,"above-$key",p) }
+    first = false
+    v.col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            symbol(mut v,"icon",name,16.0,p.dim)
+            caption(mut v,"title",title,p.text,14.0,1,true)
+            v.describe_heading()
+        }
+        body(mut v)
+    }
+}
+
+fn context_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let f = s.chrome.facts
+    let mine = s.active != "" && f.chat == s.active
+    let first = true
+    v.scroll("context",ui.Box { h: .Fill, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+        if s.active != "" && s.usage.current is .Some(c) { part(mut v,p,"usage","sparkles","Usage",mut first) { mut v => context_usage(s,c,mut v,p) } }
+        if mine && !f.todos.is_empty() { part(mut v,p,"plan","square-check","Plan",mut first) { mut v => context_plan(f.todos,mut v,p) } }
+        if mine && !f.agents.is_empty() {
+            part(mut v,p,"agents","sparkles","Subagents (${f.agents.len()})",mut first) { mut v =>
+                for a in f.agents { work_row(mut v,p,"agent ${a.id}",(a.name.clone(),a.role.clone(),a.state.clone()),.Rail(.Agent(a.id.clone()))) }
+            }
+        }
+        if mine && !f.runs.is_empty() {
+            part(mut v,p,"runs","clock","Workflow runs",mut first) { mut v =>
+                for i in 0..f.runs.len() {
+                    let r = f.runs[f.runs.len()-1-i]
+                    work_row(mut v,p,"run ${r.id}",(r.name.clone(),if r.problem != "" { r.problem.clone() } else { r.phase.clone() },r.state.clone()),.Rail(.Run(r.id.clone())))
+                }
+            }
+        }
+        if first { empty_state(mut v,p,"none","info",("No active context","Usage, plans, subagents, and workflow runs for this chat appear here.")) { mut v => nothing(mut v) } }
+    }
+}
+
+/// The share of a limit that is spent, as a bar.
+priv fn spent_bar(mut v: ui.View<Msg>, p: Paint, room: f32, share: f32, over: bool) {
+    let track = v.style(ui.Style { bg: .Some(p.soft), corners: .Capsule })
+    let ink = if over || share >= 0.95 { p.danger } else if share >= 0.8 { p.warning } else { p.accent }
+    let done = v.style(ui.Style { bg: .Some(ink), corners: .Capsule })
+    v.row("spent",ui.Box { h: .Fixed { pt: 5.0 }, style: track }) { mut v =>
+        if share > 0.0 { v.rect("done",ui.Box { w: .Fixed { pt: std.num.max(5.0,room*share) }, h: .Fill, style: done }) }
+    }
+}
+
+priv fn pair(mut v: ui.View<Msg>, p: Paint, key: str, name: str, value: str, ink: ui.Color) {
+    v.row(key,ui.Box { align: .Center, h: .Fixed { pt: 21.0 } }) { mut v =>
+        caption(mut v,"name",name,p.dim,14.0,0,true)
+        caption(mut v,"value",value,ink,14.0,0,false)
+    }
+}
+
+priv fn context_usage(s: State, c: UsageCount, mut v: ui.View<Msg>, p: Paint) {
+    let stop: Option<f64> = if s.usage.status is .Some(b) { b.stop_at_usd } else { .None }
+    let over = s.usage.stopped()
+    let cost = money(c.cost)
+    pair(mut v,p,"cost","Estimated cost",if stop is .Some(cap) { "$cost / ${money(.Some(cap))} cap" } else { cost },if over { p.danger } else { p.text })
+    if stop is .Some(cap) && cap > 0.0 { spent_bar(mut v,p,std.num.max(OVERLAY_RAIL,s.frame(v.vp().w).rail)-32.0,std.num.clamp((c.cost ?? 0.0)/cap,0.0,1.0).to_f32(),over) }
+    v.row("counts",ui.Box { gap: 12.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+        for (name,n) in [("Input",c.input),("Cached",c.cache),("Output",c.output)] {
+            v.col("count-$name",ui.Box { gap: 2.0 }) { mut v =>
+                caption(mut v,"name",name,p.dim,13.0,0,true)
+                caption(mut v,"value",usage_tokens(n),p.text,14.0,1,true)
+            }
+        }
+    }
+    if over { cap_reached(s,mut v,p) }
+}
+
+/// The notice that a chat spent all it may, with the button that takes the limit away.
+fn cap_reached(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.row("capped",ui.Box { align: .Center, h: .Fixed { pt: 32.0 } }) { mut v =>
+        caption(mut v,"words","Hard cap reached",p.danger,14.0,0,true)
+        if s.can_edit_budget() { action(mut v,p,"clear","Clear cap",.Danger,.Usage(.DropStop(s.generation))) }
+    }
+}
+
+/// A price the way Rust writes it.
+fn money(cost: Option<f64>) -> str { if cost.is_none() { "—" } else { usage_cost(cost) } }
+
+priv fn context_plan(todos: Vec<Todo>, mut v: ui.View<Msg>, p: Paint) {
+    let done = todos.filter({ t => t.status == "completed" }).len()
+    v.row("steps",ui.Box { align: .Center }) { mut v =>
+        caption(mut v,"name","Steps completed",p.dim,14.0,0,true)
+        badge(mut v,p,"count","$done/${todos.len()}")
+    }
+    for i in 0..todos.len() {
+        let (_,h,name) = state_look(todos[i].status)
+        v.row("todo-$i",ui.Box { gap: 8.0 }) { mut v =>
+            v.col("mark",ui.Box { w: .Fixed { pt: 16.0 }, pad: ui.Insets { top: 2.0 } }) { mut v => symbol(mut v,"icon",name,16.0,hue(p,h)) }
+            paragraph(mut v,"words",todos[i].words,p.text,14.0)
+        }
+    }
+}
+
+/// A helper or a run: its name, a line about it, and its state.
+priv fn work_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str,str), move msg: Msg) {
+    let (title,about,state) = words
+    let (word,h,_) = state_look(state)
+    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: if about == "" { 36.0 } else { 50.0 } }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+            caption(mut v,"title",title,p.text,14.0,0,true)
+            if about != "" { caption(mut v,"about",about,p.dim,13.0,0,true) }
+        }
+        badge(mut v,p,"state",word,h)
+    }
+}
+
+fn agent_sheet(s: State, id: str, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(a) = s.chrome.facts.agents.find({ a => a.id == id }) else { return }
+    dialog(mut v,p,"agent",a.name,500.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
+        let (word,h,_) = state_look(a.state)
+        v.row("state",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            badge(mut v,q,"word",word,h)
+            caption(mut v,"kind",if a.model == "" { a.role.clone() } else { "${a.role} · ${a.model}" },q.dim,13.0,0,true)
+        }
+        if a.last == "" { paragraph(mut v,"none","No message from this agent yet.",q.dim) }
+        else { v.scroll("last",ui.Box { max_h: 320.0 }) { mut v => paragraph(mut v,"words",a.last,q.text) } }
+    }
+}
+
+fn run_sheet(s: State, id: str, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(r) = s.chrome.facts.runs.find({ r => r.id == id }) else { return }
+    dialog(mut v,p,"run",r.name,500.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
+        let (word,h,_) = state_look(r.state)
+        v.row("state",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            badge(mut v,q,"word",word,h)
+            caption(mut v,"phase",r.phase,q.dim,13.0,0,true)
+            if r.cost.is_some() { caption(mut v,"cost",money(r.cost),q.dim,13.0,0,false) }
+        }
+        if r.problem != "" { paragraph(mut v,"problem",r.problem,q.danger) }
+        v.scroll("more",ui.Box { max_h: 320.0, gap: 6.0 }) { mut v =>
+            for i in 0..r.steps.len() {
+                let (word,h,_) = state_look(r.steps[i].state)
+                v.row("step-$i",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 28.0 } }) { mut v =>
+                    caption(mut v,"name",r.steps[i].name,q.text,14.0,0,true)
+                    badge(mut v,q,"word",word,h)
+                }
+            }
+            if !r.log.is_empty() { well(mut v,q,"log",std.text.join(r.log,"\n")) }
+        }
+        if r.steps.is_empty() && r.log.is_empty() && r.problem == "" { paragraph(mut v,"none","No output summary recorded for this workflow run.",q.dim) }
+    }
+}
+
+struct Source { title: str, url: str, host: str }
+
+/// The web pages that the replies of the open chat link to, each once.
+fn State.sources(s: State) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for row in s.feed.rows {
+        if !(row.role is .Agent) { continue }
+        for b in row.blocks {
+            if b.kind != .Link || !b.tag.starts_with("https://") || !safe_link(b.tag) || seen.contains(b.tag) { continue }
+            seen.insert(b.tag.clone(),true)
+            let host = url_host(b.tag)
+            out.push(Source { title: if b.body.trim_view().is_empty() { host.clone() } else { shorten(b.body,160) }, url: b.tag.clone(), host })
+            if out.len() == 200 { return out }
+        }
+    }
+    out
+}
+
+/// The tools that ran in the open chat, each once.
+priv fn State.tools_used(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in s.feed.rows {
+        if !(row.role is .Tool) { continue }
+        let name = row.label.splitn("  ·  ",2)[0].clone()
+        if name != "" && !out.contains(name) && out.len() < 64 { out.push(move name) }
+    }
+    out
+}
+
+fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let sources = s.sources()
+    let tools = s.tools_used()
+    let first = true
+    v.scroll("sources",ui.Box { h: .Fill, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+        if !sources.is_empty() {
+            part(mut v,p,"pages","globe","Sources (${sources.len()})",mut first) { mut v =>
+                for i in 0..sources.len() {
+                    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+                    v.row("source-$i",ui.Box { h: .Fixed { pt: 46.0 }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                        v.on_click(.OpenUrl(sources[i].url.clone()))
+                        symbol(mut v,"icon","globe",16.0,p.dim)
+                        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+                            caption(mut v,"title",sources[i].title,p.text,14.0,0,true)
+                            caption(mut v,"host",sources[i].host,p.dim,13.0,0,true)
+                        }
+                        symbol(mut v,"open","external-link",14.0,p.faint)
+                    }
+                }
+            }
+        }
+        if !tools.is_empty() {
+            part(mut v,p,"tools","wrench","Tools used",mut first) { mut v =>
+                for i in 0..tools.len() { v.row("tool-$i",ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v => symbol(mut v,"icon","wrench",14.0,p.dim); caption(mut v,"name",tools[i],p.text,14.0,0,true) } }
+            }
+        }
+        if first { empty_state(mut v,p,"none","globe",("No sources","Pages and tools that the replies used appear here.")) { mut v => nothing(mut v) } }
+    }
+}

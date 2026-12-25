@@ -20,6 +20,10 @@ enum Completion {
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
+fn Completion.stamp(c: Completion) -> u64 {
+    match c { .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp }
+}
+
 fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
@@ -55,15 +59,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
             if stamp != s.browser.stamp { return }
             s.browser.busy = false
             match move result {
-                .Ok(file) => {
-                    if !s.flush_editor() { return }
-                    if s.preview.dirty { s.error = "Save a copy or discard edits before changing files."; return }
-                    s.preview = move file
-                    s.screen = .Preview
-                    s.answer.set("")
-                    s.query.set("")
-                    s.edit.set("")
-                }
+                .Ok(file) => s.file_arrived(move file)
                 .Err(e) => s.error = shorten(e.message,384)
             }
         }
@@ -86,6 +82,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
 }
 
 fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
+    if s.work.is_empty() && !s.preview.page_requested() { return }
     let queued = std.mem.take(mut s.work)
     // Work entries can own MiB of untrusted document bytes. Move the bounded
     // queue to the worker instead of cloning each file on the event thread.
@@ -104,16 +101,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             s.preview.receive_page(stamp,.Err(FileError { message: "The document worker is busy. Try again in a moment." }))
         }
     }
-}
-
-fn State.finish_jobs(mut s: State, replies: std.sync.Channel<Completion>) -> bool {
-    let dirty = false
-    for _ in 0..4 {
-        let .Ok(result) = replies.try_recv() else { break }
-        s.accept_job(move result)
-        dirty = true
-    }
-    dirty
 }
 
 /// CPU images live on the worker. Only the host thread may upload or drop a

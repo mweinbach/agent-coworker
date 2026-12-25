@@ -2,19 +2,19 @@
 namespace desktop
 
 struct SubagentsPage {
-    profiles: Vec<Helper> = [],
+    profiles: Vec<SavedHelper> = [],
     warnings: Vec<str> = [],
     loaded: bool = false,
     /// Shows the profiles of the folder instead of the ones for every folder.
     folder: bool = false,
     /// What the editor holds besides its texts.
-    draft: Option<Helper> = .None,
+    draft: Option<SavedHelper> = .None,
     saving: bool = false,
     problem: str = "",
 }
 
 /// A profile: a kind of subagent, with what it is told and what it may use.
-struct Helper {
+struct SavedHelper {
     id: str = "", folder: bool = false, name: str = "", about: str = "", prompt: str = "",
     enabled: bool = true, role: str = "worker", model: str = "", effort: str = "",
     tools: Vec<str> = [], servers: Vec<str> = [], skills: Vec<str> = [],
@@ -32,8 +32,8 @@ priv const ROLES: [(str,str); 5] = [("default","Default"),("explorer","Explorer"
 priv const BUILT_IN: [str; 11] = ["bash","read","write","edit","glob","grep","webSearch","webFetch","skill","memory","todoWrite"]
 priv const EFFORTS: [str; 8] = ["none","minimal","light","low","medium","high","xhigh","max"]
 
-priv fn Helper.key(h: Helper) -> str { "${if h.folder { "workspace" } else { "global" }}:${h.id}" }
-priv fn Helper.fixed(h: Helper) -> bool { h.locked || h.id == "default" }
+priv fn SavedHelper.key(h: SavedHelper) -> str { "${if h.folder { "workspace" } else { "global" }}:${h.id}" }
+priv fn SavedHelper.fixed(h: SavedHelper) -> bool { h.locked || h.id == "default" }
 
 priv fn role_name(id: str) -> str {
     for (role,name) in ROLES { if role == id { return name.clone() } }
@@ -78,7 +78,7 @@ fn State.helper_action(mut s: State, move a: HelperAction) {
             let n = std.num.parse_u64(s.pages.text("concurrent").trim()) ?? s.helper_limit()
             s.helper_action(.Limit(n))
         }
-        .New => s.edit_helper(Helper { folder: s.pages.agents.folder, tools: role_tools("worker") })
+        .New => s.edit_helper(SavedHelper { folder: s.pages.agents.folder, tools: role_tools("worker") })
         .Edit(at) => if s.pages.agents.profiles.get_cloned(at) is .Some(h) && !h.fixed() { s.edit_helper(move h) }
         .Save => s.save_helper()
         .Copy(at) => {
@@ -125,7 +125,7 @@ priv fn State.agent_request(mut s: State, what: str, a: (str,std.json.Value), b:
     s.issue("cowork/agentProfiles/$what",body.finish(),"","")
 }
 
-priv fn State.edit_helper(mut s: State, move h: Helper) {
+priv fn State.edit_helper(mut s: State, move h: SavedHelper) {
     s.pages.reset_text("agent name",h.name)
     s.pages.reset_text("agent about",h.about)
     s.pages.reset_text("agent prompt",h.prompt)
@@ -135,7 +135,7 @@ priv fn State.edit_helper(mut s: State, move h: Helper) {
     s.pages.ask = .Helper
 }
 
-priv fn State.helper_id(s: State, h: Helper) -> str { if h.id != "" { h.id.clone() } else { slug(s.pages.text("agent name")) } }
+priv fn State.helper_id(s: State, h: SavedHelper) -> str { if h.id != "" { h.id.clone() } else { slug(s.pages.text("agent name")) } }
 
 priv fn State.save_helper(mut s: State) {
     let .Some(h) = s.pages.agents.draft.clone() else { return }
@@ -173,7 +173,7 @@ fn State.helpers_failed(mut s: State, r: Pending, reason: str) {
 fn State.helpers_result(mut s: State, r: Pending, reply: std.json.Value) {
     let catalog = get(get(reply,"event"),"catalog")
     let a = SubagentsPage { folder: s.pages.agents.folder, loaded: true, draft: std.mem.take(mut s.pages.agents.draft), saving: s.pages.agents.saving }
-    for item in loose.items_of(get(catalog,"profiles")) { if a.profiles.len() < 1024 { if Helper.read(item) is .Some(h) { a.profiles.push(move h) } } }
+    for item in loose.items_of(get(catalog,"profiles")) { if a.profiles.len() < 1024 { if SavedHelper.read(item) is .Some(h) { a.profiles.push(move h) } } }
     a.profiles.sort_by(|x,y| if x.fixed() != y.fixed() { if x.fixed() { .Less } else { .Greater } } else { x.name.lower().cmp(y.name.lower()) })
     for d in loose.items_of(get(catalog,"diagnostics")) {
         if a.warnings.len() < 5 { a.warnings.push(shorten("[${string(d,"scope")}] ${string(d,"path")}: ${string(d,"message")}",400)) }
@@ -187,12 +187,12 @@ fn State.helpers_result(mut s: State, r: Pending, reply: std.json.Value) {
     s.pages.agents = move a
 }
 
-priv fn Helper.read(item: std.json.Value) -> Option<Helper> {
+priv fn SavedHelper.read(item: std.json.Value) -> Option<SavedHelper> {
     let x = get(item,"profile")
     let id = string(x,"id")
     if id == "" || id.len() > 80 { return .None }
     let name = shorten(string(x,"displayName"),120)
-    .Some(Helper {
+    .Some(SavedHelper {
         folder: string(item,"scope") == "workspace", name: if name == "" { id.clone() } else { name }, id,
         about: shorten(string(x,"description"),2000), prompt: shorten(string(x,"prompt"),40000), enabled: get(x,"enabled").as_bool() ?? true,
         role: shorten(string(x,"baseRole"),40), model: shorten(string(x,"model"),300), effort: shorten(string(x,"reasoningEffort"),20),
@@ -255,7 +255,7 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: Helper, i: u64) {
+priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: SavedHelper, i: u64) {
     let marks: Vec<(str,Hue)> = []
     if h.built_in { marks.push(("Built-in",.Plain)) }
     if h.fixed() { marks.push(("Locked",.Plain)) }

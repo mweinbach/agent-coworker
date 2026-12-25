@@ -56,6 +56,7 @@ struct State {
     accent: Accent = .BurntOrange,
     contrast: bool = false,
     popup: Popup = Popup {},
+    chrome: Chrome = Chrome {},
     files_open: bool = false,
     show_archived: bool = false,
     error: str = "",
@@ -150,6 +151,12 @@ struct Chat {
     archived: bool = false,
     unread: bool = false,
     attention: bool = false,
+    /// The section it is in, or nothing.
+    section: str = "",
+    /// Seconds since 1970.
+    updated: u64 = 0,
+    /// A turn runs in it, perhaps from another window.
+    busy: bool = false,
 }
 
 struct Draft { text: str, files: Vec<str>, mentions: Vec<Mention> = [] }
@@ -180,7 +187,7 @@ struct Pending { method: str, thread: str = "", value: str = "", stamp: u64 = 0 
 
 enum Effect {
     WriteCopy { stamp: u64, prepared: Document },
-    ReadSheet { path: str, stamp: u64 }, WriteSheet,
+    ReadSheet { path: str, stamp: u64 }, WriteSheet(u64),
     PivotFile { path: str, source: str },
     Send(str),
     File { id: str, path: str },
@@ -194,10 +201,12 @@ enum Effect {
     CheckRelease,
     OpenUrl(str),
     SaveCopy,
+    Reveal(str), OpenFile(str), Trash(str), RenameFile(str,str),
 }
 
 enum Msg {
-    Popup(PopupAction),
+    Window(WindowAction),
+    Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
@@ -224,7 +233,7 @@ enum Msg {
     Expand(u64), Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Sheet(SheetAction),
     Browse(str), ViewFile(str), FilePage(i32), ShowSheet(u64), ChangeBlock(u64), GridMove(i32,i32), WalkCells(i32,i32), EditEmpty(u64,u64), CommitEdit, SaveCopy, Zoom(i32), CloseFile,
-    FileRange(u64), ResetFile, SearchText, EndWidget,
+    ResetFile, SearchText, EndWidget,
     Generate { row: u64, part: u64 }, WidgetEvent { stamp: u64, key: u64 },
 }
 
@@ -235,21 +244,17 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
         update(mut s,move picked,mut cmds)
         return
     }
+    if s.sheet.is_open() { msg = sheet_message(move msg) }
     let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     if msg is .Sheet(_) {
         let .Sheet(action) = move msg else { return }
-        let now = action is .FocusNow
-        if !(action is .Focused(_) | .FocusNow | .FocusSoon) { s.popup = Popup {} }
-        s.sheet_action(move action)
-        if s.sheet.focus_on is .Some(key) {
-            // A field that only now appears can't take the focus before it is drawn.
-            if now { s.sheet.focus_on = .None; cmds.focus(key) } else { cmds.after(std.time.millis(30),.Sheet(.FocusNow)) }
-            return
-        }
-        if s.sheet.refocus && s.sheet.is_open() && s.screen == .Preview && !s.popup.is_open() { cmds.focus(sheet_field_key()) }
+        s.sheet_update(move action,mut cmds)
         return
     }
+    let (renaming,sheet) = (s.chrome.renaming.clone(),s.sheet_field())
     s.act(move msg)
+    if s.chrome.renaming != "" && s.chrome.renaming != renaming { cmds.focus(s.rename_field()); return }
+    if s.sheet_field() != sheet && !s.sheet_field().is_none() { cmds.focus(s.sheet_field()); return }
     if compose && s.screen == .Chat && s.widget.source == "" {
         cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
     }
@@ -257,7 +262,8 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
 
 fn State.act(mut s: State, move msg: Msg) {
     // Text goes to the fields of a popup too.
-    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. }) { s.popup = Popup {} }
+    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Rail(.Breakdown)) { s.popup = Popup {} }
+    if s.chrome.sheet.is_open() && !s.sheet_keeps(msg) { s.chrome.sheet = .None }
     if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."
         return
@@ -270,11 +276,16 @@ fn State.act(mut s: State, move msg: Msg) {
         if msg is .ChangeBlock(_) | .GridMove(_,_) | .WalkCells(_,_) | .EditEmpty(_,_) | .ShowSheet(_) | .CommitEdit { return }
         if msg is .Text { input, .. } && input is .Formula | .Preview { return }
     }
-    if s.drawer && msg is .Navigate(_) | .Select(_) | .Workspace(_) | .Settings(_) | .New | .ChooseFolder {
+    if msg is .Navigate(_) | .Select(_) | .Workspace(_) | .Settings(_) | .New | .ChooseFolder {
         s.drawer = false
+        s.chrome.rail_over = false
     }
     match move msg {
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
+        .Chrome(action) => s.chrome_action(move action)
+        .Window(action) => s.window_action(move action)
+        .Rail(action) => s.rail_action(move action)
+        .File(action) => s.file_action(move action)
         .Project(action) => s.project_action(move action)
         .Setup(action) => s.setup_action(move action)
         .SetupModel(action) => s.setup_model_action(move action)
@@ -297,6 +308,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .Quit => {
             if s.unsaved_work() {
                 if !s.verifying_exit { s.error = ""; s.info = "" }
+                // The question offers to save the file in the editor, so one with changes goes there.
+                if s.flush_editor() && !s.file_edited() { let path = s.parked_edits(); if path != "" { let _ = s.unpark(path) } }
                 s.verifying_exit = true
             }
             else { s.quit = true }
@@ -310,15 +323,14 @@ fn State.act(mut s: State, move msg: Msg) {
         .Scroll(delta) => s.feed.pan(delta)
         .Latest => { s.feed.follow = true; s.feed.settle() }
         .ToggleDetails => s.feed.expanded = !s.feed.expanded
-        .OpenUrl(url) => if safe_link(url) { s.effects.push(.OpenUrl(url)) }
+        .OpenUrl(url) => if safe_link(url) { if s.screen is .Chat | .Preview { s.open_sheet(.Link(url)) } else { s.effects.push(.OpenUrl(url)) } }
         .Sidebar => s.side = !s.side
         .Drawer => s.drawer = !s.drawer
-        .StepResult(forward) => s.move_result(forward)
-        .ChooseResult(position) => s.jump_result(position)
+        .StepResult(forward) => s.step_hit(forward)
+        .ChooseResult(position) => s.take_hit(position)
         .Inspector => s.toggle_files()
         .Browse(path) => s.browse(path)
         .ViewFile(path) => s.open_file(path)
-        .FileRange(n) => s.browser.first = n
         .Sheet(action) => provide { drawing_fonts.FontFiles.Nothing } { s.sheet_action(move action) }
         .ShowSheet(i) => s.show_sheet(i)
         .FilePage(delta) => s.next_page(delta)
@@ -334,9 +346,9 @@ fn State.act(mut s: State, move msg: Msg) {
         .UndoFile => s.undo_edit(false)
         .RedoFile => s.undo_edit(true)
         .SaveCopy => if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
-        .CloseFile => if s.sheet.is_open() { s.close_sheet() } else if s.preview.layout.is_some() { s.preview.close_layout() } else { s.act(.Navigate(.Files)) }
+        .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else if s.preview.path != "" { let path = s.preview.path.clone(); s.act(.Rail(.Close(.File(path)))) }
         .ResetFile => {
-            if s.pending_file_changes() { s.discard_requested = true }
+            if s.file_edited() { s.discard_requested = true }
             else { s.forget_preview() }
         }
         .SearchText => {}
@@ -346,9 +358,10 @@ fn State.act(mut s: State, move msg: Msg) {
 
         .Navigate(page) => {
             s.show_topics = false
+            if s.shows_in_frame(page) { return }
             if page != .Preview && s.screen == .Preview && !s.flush_editor() { return }
-            if page == .Files { s.ensure_files() }
-            s.remember_page(page)
+            let chat = s.active.clone()
+            s.remember_spot(page,chat)
             if page is .Onboarding { s.start_setup(); return }
             s.screen = page
             s.query.set("")
@@ -410,9 +423,9 @@ fn State.act(mut s: State, move msg: Msg) {
         .Reply(ticket,answer) => s.decide(ticket,.None,answer)
         .Approve(ticket,on) => s.decide(ticket,.Some(on),"")
         .Retry => s.retry()
-        .Pin(pin) => s.set_flag("thread/pinned/set","pinned",pin)
-        .Archive(on) => s.set_flag("thread/archived/set","archived",on)
-        .Rename => s.rename_chat()
+        .Pin(pin) => { let id = s.active.clone(); s.change_chat(id,.Pinned,if pin { "true" } else { "false" }) }
+        .Archive(on) => { let id = s.active.clone(); s.change_chat(id,.Archived,if on { "true" } else { "false" }) }
+        .Rename => { let id = s.active.clone(); s.act(.Chrome(.Rename(id))) }
         .Fork => s.fork_chat()
         .ToggleArchived => s.show_archived = !s.show_archived
         .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
@@ -496,7 +509,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     if s.pending_auth { s.error = "Complete the account action before switching folders."; return }
     if s.saving.is_some() { s.error = "Finish saving the copy before changing projects."; return }
     if !s.flush_editor() { return }
-    if s.preview.dirty { s.error = "Save a copy or discard your local file edits first."; return }
+    if s.pending_file_changes() { s.error = "Save a copy or discard your local file edits first."; return }
     if !project_path(path) {
         s.error = "Choose an absolute project folder below the filesystem root."
         return
@@ -526,6 +539,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     if !s.remember_draft() { return }
     s.reset_send()
     s.generation += 1
+    s.keep_elsewhere()
     s.root = path.clone()
     s.behavior = Behavior {}
     if !quick { s.quick_send = .None }
@@ -537,12 +551,15 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.active = ""
     s.usage = UsageBook {}
     s.for_next_chat()
-    s.chats.clear()
+    s.chats = s.chrome.elsewhere.remove(if quick { "" } else { path.clone() }) ?? []
     s.chat_range = ChatRange {}
     s.list_generation += 1
     s.browser = Browser {}
     s.project_nav = ProjectNav {}
     s.files_open = false
+    s.chrome.rail = [.Files]
+    s.chrome.tab = .Files
+    s.chrome.parked.clear()
     s.show_archived = false
     s.backups = BackupPanel {}
     s.extensions = Registry {}
@@ -597,6 +614,7 @@ fn State.select(mut s: State, id: str) {
         return
     }
     if id != "" && !s.chats.any({ row => row.id == id }) { return }
+    s.remember_spot(.Chat,id)
     if s.active != id {
         if !s.remember_draft() { return }
         if s.active != "" && s.link is .Open {
@@ -616,13 +634,13 @@ fn State.select(mut s: State, id: str) {
     s.running = ""
     s.title = "New chat"
     if id.is_empty() { s.for_next_chat() }
-    for chat in s.chats {
-        if chat.id == id {
-            s.title = chat.title.clone()
-            s.provider = chat.provider.clone()
-            s.model = chat.model.clone()
-            s.model_input.set(s.model)
-        }
+    if s.chat_at(id) is .Some(at) {
+        let chat = s.chats[at].clone()
+        s.title = chat.title.clone()
+        s.provider = chat.provider.clone()
+        s.model = chat.model.clone()
+        s.model_input.set(s.model)
+        if chat.unread { s.act(.Chrome(.Change(id.clone(),.Unread,"false"))) }
     }
     s.rename.set(s.title)
     s.screen = .Chat

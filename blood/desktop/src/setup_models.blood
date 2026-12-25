@@ -8,7 +8,6 @@ struct SetupModels {
     studio: StudioSetup = .Unchecked,
     expanded: str = "",
     order: Vec<str> = [],
-    picker: SetupPicker = .Closed,
     root: str = "",
     ticket: str = "",
     confirmed: Option<SetupDefaults> = .None,
@@ -22,16 +21,13 @@ struct SetupDefaults {
 }
 
 @derive(Copy,Eq)
-enum SetupPicker { Closed, Provider, Model }
-
-@derive(Copy,Eq)
 enum StudioSetup { Unchecked, Running, Stopped, Startable, Failed }
 
 priv const STUDIO_STATUS: str = "cowork/provider/lmstudio/local/status"
 priv const STUDIO_START: str = "cowork/provider/lmstudio/local/start"
 
 enum SetupModelAction {
-    Expand(str), Request, CancelRequest, Allow, Refresh, Reload, Menu(SetupPicker), CheckStudio, StartStudio,
+    Expand(str), Request, CancelRequest, Allow, Refresh, Reload, CheckStudio, StartStudio,
     Provider(str), Model(str,str), Mcp(bool), Backups(bool), SignIn(str,str), FinishClientLogin,
 }
 
@@ -265,7 +261,6 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
         if s.setup_models.root != s.root { s.setup_load_defaults(); return }
         s.setup_models.problem = ""
         s.setup_models.saving = .None
-        s.setup_models.picker = .Closed
         s.setup_request(FOLDER_GET,loose.object([("cwd",loose.text(s.root))]))
         return
     }
@@ -275,12 +270,8 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
     let body = std.json.object()
     body.push("cwd",loose.text(s.root))
     match move action {
-        .Menu(which) => {
-            s.setup_models.picker = if s.setup_models.picker == which { .Closed } else { which }
-            return
-        }
         .Provider(id) => {
-            if id == before.provider { s.setup_models.picker = .Closed; return }
+            if id == before.provider { return }
             let .Some(model) = s.setup_first_choice(id) else { return }
             s.setup_model_action(.Model(move id,move model))
             return
@@ -305,7 +296,6 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
         }
         _ => return
     }
-    s.setup_models.picker = .Closed
     if before == after { return }
     s.setup_models.saving = .Some(move after)
     s.setup_request(FOLDER_SET,body.finish())
@@ -355,7 +345,7 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
         return
     }
     if row.id == "claude-sdk" {
-        paragraph(mut v,"client","Manage your sign-in in Claude Code. Use /login there, then refresh this list.",p.dim,13.0)
+        check_again(s,mut v,p,if row.ready { "Manage your account in Claude Code." } else { "Sign in to Claude Code with /login, then check again." })
         return
     }
     if s.pending_auth { line(mut v,"Waiting for the server…",p.dim,13.0); return }
@@ -393,7 +383,14 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
         }
     }
     if !available {
-        paragraph(mut v,"missing","No supported sign-in method is available here. Check the provider setup, then refresh.",p.dim,13.0)
+        check_again(s,mut v,p,"No supported sign-in method is available here. Check the provider setup, then check again.")
+    }
+}
+
+priv fn check_again(s: State, mut v: ui.View<Msg>, p: Paint, words: str) {
+    v.row("client",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        paragraph(mut v,"words",words,p.dim,12.0)
+        if !s.checking_providers() { action(mut v,p,"again","Check again",.Soft,.SetupModel(.Refresh)) }
     }
 }
 
@@ -402,18 +399,14 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
     let n: u64 = 0
     for id in order { if s.setup_usable(id) { n += 1 } }
     let busy = s.checking_providers()
-    v.row("provider-title",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        paragraph(mut v,"title","Connect a provider",p.text,22.0,1)
-        if busy { line(mut v,"Checking…",p.dim,12.0) }
-        else if n > 0 { line(mut v,"$n connected",p.green,12.0,1) }
-    }
-    if !s.setup_online() {
-        paragraph(mut v,"offline","Connect to your project server to check providers.",p.dim)
-        return
-    }
-    paragraph(mut v,"help",if s.setup.return_page.is_some() { "Review provider access for this window. Your current chat and workspace defaults stay the same." }
+    let state = if !s.setup_online() { "" } else if n > 0 { "$n connected" } else if busy { "Checking…" } else { "None connected" }
+    let about = if !s.setup_online() { "Connect to your project server to check providers." }
+        else if s.setup.return_page.is_some() { "Review provider access for this window. Your current chat and workspace defaults stay the same." }
         else if n > 0 { "Continue to choose a default model, or connect another provider." }
-        else { "Choose the provider you’d like to use for your chats." },p.dim)
+        else if s.setup_models.grants.providers.is_empty() { "Choose a provider. You'll review its access before Cowork connects." }
+        else { "Sign in with an installed client or add an API key." }
+    setup_title(mut v,p,"Connect a provider",about,state,n > 0)
+    if !s.setup_online() { return }
     if s.setup_models.requested.is_some() {
         for row in s.providers {
             if row.id == s.setup_models.expanded { provider_access(s,row,mut v,p); return }
@@ -421,144 +414,73 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
         action(mut v,p,"cancel","Back to providers",.Soft,.SetupModel(.CancelRequest))
         return
     }
-    if s.setup_models.grants.providers.is_empty() {
-        paragraph(mut v,"consent","Choose a provider below. You’ll review access before Cowork connects.",p.dim,13.0)
-    }
-    if !busy && s.challenge.is_none() && !s.pending_auth {
-        action(mut v,p,"refresh","Refresh providers",.Soft,.SetupModel(.Refresh))
-    }
     if order.is_empty() {
-        paragraph(mut v,"empty",if busy { "Loading providers…" } else { "The server returned no providers." },p.dim)
+        if busy { paragraph(mut v,"empty","Loading providers…",p.dim) } else { check_again(s,mut v,p,"The server returned no providers.") }
         return
     }
-    let card = surface(mut v,p,p.well)
-    let title = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()), font: ui.Font.sized(14.0,1), color: .Some(p.text), text_align: .Some(.Left),
-        hover_bg: .Some(p.hover), radius: 7.0, pad: ui.Insets.xy(7.0,0.0), text_trim: .Cap,
-    })
-    for i in 0..order.len() {
-        let id = order[i]
-        for row in s.providers {
-            if row.id != id { continue }
-            let expanded = if s.challenge is .Some(c) { c.provider == id } else { s.setup_models.expanded == id }
-            let on = s.setup_models.enabled(id)
-            let status = if !on { "Disabled" } else if row.ready { "Connected" } else { "Not connected" }
-            let ink = if on && row.ready { p.green } else { p.dim }
-            let chip = v.style(ui.Style { bg: .Some(p.hover), hover_bg: .Some(p.rim), radius: 6.0 })
-            v.col("provider-$i",ui.Box { style: card, gap: 7.0, pad: ui.Insets.xy(9.0,6.0) }) { mut v =>
-                v.row("summary",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                    v.button_box("expand",setup_name(row),.Fill,.Fixed { pt: 33.0 },title,.SetupModel(.Expand(id.clone())))
-                    v.row("status",ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0,
-                        pad: ui.Insets.xy(8.0,0.0), style: chip }) { mut v =>
+    let card = setup_card(mut v,p)
+    let q = p.on(p.bg)
+    let press = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed), radius: 12.0 })
+    v.col("providers",ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..order.len() {
+            let id = order[i]
+            for row in s.providers {
+                if row.id != id { continue }
+                let expanded = if s.challenge is .Some(c) { c.provider == id } else { s.setup_models.expanded == id }
+                let on = s.setup_models.enabled(id)
+                v.col("provider-$i",ui.Box { style: card }) { mut v =>
+                    v.row("summary",ui.Box { style: press, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0,11.0) }) { mut v =>
                         v.on_click(.SetupModel(.Expand(id.clone())))
-                        caption(mut v,"state",status,ink,12.0,1,false)
-                        symbol(mut v,"chevron",if expanded { "chevron-down" } else { "chevron-right" },13.0,p.dim)
+                        v.describe(if expanded { ui.EXPANDED } else { 0u8 },"")
+                        caption(mut v,"name",setup_name(row),q.text,14.0,0,true)
+                        badge(mut v,q,"state",if !on { "Disabled" } else if row.ready { "Connected" } else { "Not connected" },if on && row.ready { .Good } else { .Plain })
+                        symbol(mut v,"chevron",if expanded { "chevron-down" } else { "chevron-right" },16.0,q.dim)
+                    }
+                    if expanded {
+                        hairline(mut v,"rule",q)
+                        v.col("details",ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 16.0 } }) { mut v => setup_provider_details(s,row,mut v,q) }
                     }
                 }
-                if expanded {
-                    rule(mut v,"rule",p)
-                    setup_provider_details(s,row,mut v,p)
-                }
+                break
             }
-            break
         }
     }
 }
 
-priv fn select_box(mut v: ui.View<Msg>, p: Paint, key: str, name: str, open: bool, w: ui.Sizing, style: ui.StyleId, move msg: Msg) {
-    v.row(key,ui.Box { w, h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-        v.on_click(move msg)
-        caption(mut v,"value",name,p.text,14.0,0,true)
-        symbol(mut v,"chevron",if open { "chevron-up" } else { "chevron-down" },14.0,p.dim)
+priv fn State.setup_provider_items(s: State, d: SetupDefaults) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for row in s.providers {
+        if !s.setup_usable(row.id) { continue }
+        let none = s.setup_first_choice(row.id).is_none()
+        items.push(MenuItem { label: setup_name(row), msg: .SetupModel(.Provider(row.id.clone())), checked: d.provider == row.id, disabled: none, detail: if none { "No enabled models" } else { "" } })
     }
+    items
 }
 
-priv fn setup_select(s: State, d: SetupDefaults, which: SetupPicker, mut v: ui.View<Msg>, p: Paint) {
-    let provider = which == .Provider
-    let title = if provider { "Default provider" } else { "Default model" }
-    let name = if provider { d.provider.clone() } else { d.model.clone() }
-    if provider {
-        for row in s.providers { if row.id == d.provider { name = setup_name(row); break } }
-    } else {
-        for entry in s.choices {
-            if entry.provider == d.provider && entry.id == d.model && entry.label != "" { name = entry.label.clone(); break }
-        }
+priv fn State.setup_model_items(s: State, d: SetupDefaults) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for m in s.choices {
+        if m.provider != d.provider || !setup_model_id(m.id) { continue }
+        items.push(MenuItem { label: if m.label == "" { m.id.clone() } else { m.label.clone() }, msg: .SetupModel(.Model(m.provider.clone(),m.id.clone())), checked: d.model == m.id })
     }
-    let open = s.setup_models.picker == which
-    let style = v.style(ui.Style {
-        bg: .Some(p.hover), hover_bg: .Some(p.select), pressed_bg: .Some(p.rim), radius: 8.0,
-    })
-    let slim = v.vp().w < 530.0
-    let key = if provider { "onboarding-default-provider" } else { "onboarding-default-model" }
-    let note = if provider { "Used for new chats in this project." } else { "You can switch models in each chat." }
-    if slim {
-        line(mut v,title,p.text,14.0,1)
-        select_box(mut v,p,key,name,open,.Fill,style,.SetupModel(.Menu(which)))
-    } else {
-        v.row("setting",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.col("label",ui.Box { gap: 4.0 }) { mut v =>
-                line(mut v,title,p.text,14.0,1)
-                paragraph(mut v,"detail",note,p.dim,13.0)
-            }
-            select_box(mut v,p,key,name,open,.Fixed { pt: 192.0 },style,.SetupModel(.Menu(which)))
-        }
-    }
-    if !open { return }
-    let menu = surface(mut v,p,p.bg,8.0)
-    v.col("options",ui.Box { style: menu, pad: ui.Insets.all(4.0), gap: 2.0 }) { mut v =>
-        if provider {
-            for i in 0..s.providers.len() {
-                let row = s.providers[i]
-                if !s.setup_usable(row.id) { continue }
-                if s.setup_first_choice(row.id).is_none() {
-                    paragraph(mut v,"no-model-$i","${setup_name(row)}   ·   No enabled models",p.dim,13.0)
-                } else {
-                    nav(mut v,p,"provider-$i",setup_name(row),d.provider == row.id,.SetupModel(.Provider(row.id.clone())))
-                }
-            }
-        } else {
-            let count: u64 = 0
-            for i in 0..s.choices.len() {
-                let item = s.choices[i]
-                if item.provider != d.provider || !setup_model_id(item.id) { continue }
-                let label = if item.label == "" { item.id.clone() } else { item.label.clone() }
-                nav(mut v,p,"model-$i",label,d.model == item.id,.SetupModel(.Model(item.provider.clone(),item.id.clone())))
-                count += 1
-            }
-            if count == 0 { paragraph(mut v,"unavailable","No enabled models. Choose another provider or go back to refresh.",p.dim,13.0) }
-        }
-    }
+    if items.is_empty() { items.push(MenuItem { label: "No enabled models", msg: .Dismiss, disabled: true }) }
+    items
 }
 
-priv fn setup_toggle(s: State, d: SetupDefaults, which: SetupModelAction, mut v: ui.View<Msg>, p: Paint) {
-    let mcp = which is .Mcp(_)
-    let granted = !mcp || s.setup_models.grants.mcp
-    let on = if mcp { d.mcp } else { d.backups }
-    let title = if mcp { "MCP servers" } else { "Backups" }
-    let info = if mcp {
-        if granted { "Allow external tool servers configured for this project." }
-        else { "Start Cowork with --enable-mcp to allow external tool servers." }
-    } else { "Save a local snapshot before the first turn and after changes to project files." }
-    v.row("option",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        v.col("description",ui.Box { gap: 4.0 }) { mut v =>
-            line(mut v,title,p.text,14.0,1)
-            paragraph(mut v,"detail",info,p.dim,13.0)
+priv fn setup_row(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, first: bool, control: |mut ui.View<Msg>| -> ()) {
+    if !first { hairline(mut v,"$key-line",p) }
+    v.row(key,ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0,14.0) }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            paragraph(mut v,"title",title,p.text)
+            paragraph(mut v,"about",about,p.dim)
         }
-        let label = if on { "On" } else { "Off" }
-        if granted {
-            action(mut v,p,"toggle",label,if on { .Primary } else { .Soft },.SetupModel(which.clone()))
-            v.describe_switch(on)
-        } else {
-            line(mut v,label,p.faint,13.0,1)
-        }
+        control(mut v)
     }
 }
 
 fn setup_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
     let m = s.setup_models
-    line(mut v,"Review defaults",p.text,22.0,1)
-    let folder = std.path.file_name(s.root) ?? s.root.clone()
-    paragraph(mut v,"help","Defaults for ${shorten(folder,72)}. You can always change these later in Settings.",p.dim)
+    setup_title(mut v,p,"Review defaults","Defaults for ${shorten(folder_title(s.root),72)}. You can always change these later in Settings.")
     if !s.setup_online() { paragraph(mut v,"offline","Reconnect to review your project defaults.",p.dim); return }
     if m.problem != "" {
         paragraph(mut v,"problem",m.problem,p.danger)
@@ -579,15 +501,27 @@ fn setup_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
         return
     }
     let .Some(d) = m.confirmed else { return }
-    let frame = surface(mut v,p,p.panel)
-    v.col("onboarding-defaults-card",ui.Box { style: frame, gap: 14.0, pad: ui.Insets.all(14.0) }) { mut v =>
-        v.col("provider",ui.Box { gap: 6.0 }) { mut v => setup_select(s,d,.Provider,mut v,p) }
-        rule(mut v,"provider-rule",p)
-        v.col("model",ui.Box { gap: 6.0 }) { mut v => setup_select(s,d,.Model,mut v,p) }
-        rule(mut v,"model-rule",p)
-        v.col("mcp",ui.Box {}) { mut v => setup_toggle(s,d,.Mcp(!d.mcp),mut v,p) }
-        rule(mut v,"mcp-rule",p)
-        v.col("backups",ui.Box {}) { mut v => setup_toggle(s,d,.Backups(!d.backups),mut v,p) }
+    let provider = d.provider.clone()
+    for row in s.providers { if row.id == d.provider { provider = setup_name(row); break } }
+    let model = d.model.clone()
+    for entry in s.choices { if entry.provider == d.provider && entry.id == d.model && entry.label != "" { model = entry.label.clone(); break } }
+    let width = std.num.min(196.0,v.vp().w*0.45)
+    let card = setup_card(mut v,p)
+    let q = p.on(p.bg)
+    v.col("onboarding-defaults-card",ui.Box { style: card, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+        setup_row(mut v,q,"provider","Default provider","Provider used when starting new chats.",true) { mut v =>
+            choice_box(mut v,q,s,"onboarding-default-provider","Default provider",provider,width) { => s.setup_provider_items(d) }
+        }
+        setup_row(mut v,q,"model","Default model","Can be switched per chat in the chat bar.",false) { mut v =>
+            choice_box(mut v,q,s,"onboarding-default-model","Default model",model,width) { => s.setup_model_items(d) }
+        }
+        let mcp = m.grants.mcp
+        setup_row(mut v,q,"mcp","MCP servers",if mcp { "Allow external tool servers configured for this workspace." } else { "Start Cowork with --enable-mcp to allow external tool servers." },false) { mut v =>
+            if mcp { switch(mut v,q,"toggle","MCP servers",d.mcp,.SetupModel(.Mcp(!d.mcp))) } else { badge(mut v,q,"state","Off") }
+        }
+        setup_row(mut v,q,"backups","Backups","Opt-in recovery snapshots before workspace edits.",false) { mut v =>
+            switch(mut v,q,"toggle","Backups",d.backups,.SetupModel(.Backups(!d.backups)))
+        }
     }
     if !s.setup_usable(d.provider) {
         paragraph(mut v,"unavailable","Choose a connected provider with an available model.",p.danger)

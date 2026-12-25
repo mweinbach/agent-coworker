@@ -1,7 +1,7 @@
 /// Notes, links and protection: what a cell or a sheet has beside its values, and the dialogs that change it.
 namespace desktop
 
-fn SheetView.note_at(v: SheetView, at: Spot) -> Option<view sheet_model.Comment> {
+fn SheetView.note_at(v: SheetView, at: CellSpot) -> Option<view sheet_model.Comment> {
     let list = v.page().comments
     for i in 0..list.len() { if list[i].row == at.row && list[i].col == at.col { return .Some(list[i]) } }
     .None
@@ -13,7 +13,7 @@ fn State.ask_sheet(mut s: State, what: SheetAsk, text: str) {
     s.sheet.answer.set(text)
     s.sheet.answer.select_all()
     s.sheet.refocus = false
-    s.sheet.focus_on = .Some(in_window("sheet-question").child("place").child("card").child("answer"))
+    s.sheet.focus_on = ["window","sheet-question","place","card","answer"]
 }
 
 /// The answer to the open question. Escape and Cancel give no.
@@ -22,7 +22,7 @@ fn State.answer_sheet(mut s: State, yes: bool) needs { drawing_fonts.FontFiles }
     let text = s.sheet.answer.value.trim()
     if !yes {
         if what == .Restricted { s.sheet.refused.clear(); s.sheet.notice = "" }
-        s.sheet.save.then = .None
+        s.sheet.save.leaving = false
         return
     }
     let at = s.sheet.picked.at
@@ -39,7 +39,7 @@ fn State.answer_sheet(mut s: State, yes: bool) needs { drawing_fonts.FontFiles }
             s.lock_change(if text == "" { op.done() } else { op.text("password",text).done() })
         }
         .KeepMacros => { s.sheet.save.keeps_macros = .Some(true); s.save_sheet() }
-        .Leave => if s.sheet.save.old { s.save_sheet() } else { let next = std.mem.replace(mut s.sheet.save.then,.None); s.retry_sheet(); s.sheet.save.then = move next }
+        .Leave => if s.sheet.save.old { s.save_sheet() } else { s.retry_sheet(); s.sheet.save.leaving = true }
         .Restricted => {
             s.sheet.override_lock = true
             s.sheet.save.person = true
@@ -99,7 +99,7 @@ fn after_mark(place: str) -> u64 { if (try place.rfind("!")) is .Ok(i) { i+1 } e
 /// The question that waits for an answer. Those about an older format stand above the cells instead.
 fn sheet_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
-    if g.ask is .None | .KeepMacros | .Leave || s.screen != .Preview { return }
+    if g.ask is .None | .KeepMacros | .Leave || !s.file_shown() { return }
     let (title,words,hint,yes) = match g.ask {
         .Note => ("Note for ${sheet_model.Area.cell(g.picked.at.row,g.picked.at.col)}","","What should people know about this cell?","Save note")
         .Link => ("Link","A web address, or a place in this workbook such as Notes!A1. Leave it empty to remove the link.","https://example.com","Save link")

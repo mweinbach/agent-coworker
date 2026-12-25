@@ -285,8 +285,8 @@ fn State.drawing_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool needs {
 fn SheetView.reveal_drawing(mut v: SheetView, i: u64) {
     let r = v.drawing_frame_at(i)
     let m = v.metrics()
-    let first = Spot { row: std.num.min(m.row_at(r.y),sheet_model.MAX_ROWS-1), col: std.num.min(m.col_at(r.x),sheet_model.MAX_COLS-1) }
-    let last = Spot { row: std.num.min(m.row_at(r.y+r.h),sheet_model.MAX_ROWS-1), col: std.num.min(m.col_at(r.x+r.w),sheet_model.MAX_COLS-1) }
+    let first = CellSpot { row: std.num.min(m.row_at(r.y),sheet_model.MAX_ROWS-1), col: std.num.min(m.col_at(r.x),sheet_model.MAX_COLS-1) }
+    let last = CellSpot { row: std.num.min(m.row_at(r.y+r.h),sheet_model.MAX_ROWS-1), col: std.num.min(m.col_at(r.x+r.w),sheet_model.MAX_COLS-1) }
     v.reveal_spot(last)
     v.reveal_spot(first)
 }
@@ -315,7 +315,7 @@ fn State.paste_drawing(mut s: State, text: str) -> bool needs { drawing_fonts.Fo
     let .Some(i) = at else { return true }
     let to = s.sheet.picked.at
     if s.sheet.drawing.is_some() || (c.sheet == s.sheet.page().name && list[i].anchor.start.row == to.row && list[i].anchor.start.col == to.col) {
-        to = Spot { row: std.num.min(list[i].anchor.start.row+1,sheet_model.MAX_ROWS-1), col: std.num.min(list[i].anchor.start.col+1,sheet_model.MAX_COLS-1) }
+        to = CellSpot { row: std.num.min(list[i].anchor.start.row+1,sheet_model.MAX_ROWS-1), col: std.num.min(list[i].anchor.start.col+1,sheet_model.MAX_COLS-1) }
     }
     let ops: Vec<str> = [sheet_op("copy_drawing").text("sheet",c.sheet).text("name",c.picture).text("to",s.sheet.place(sheet_model.Area.cell(to.row,to.col))).done()]
     if c.cut { ops.push(sheet_op("delete_drawing").text("sheet",c.sheet).text("name",c.picture).done()) }
@@ -468,7 +468,7 @@ priv fn chart_look(s: State, c: sheet_model.Chart, mut v: ui.View<Msg>, p: Paint
             let key = "sheet-series-$i"
             let open = s.popup.key == key
             let c = paper_ink(colors[i].color)
-            let style = v.style(ui.Style { bg: .Some(c), hover_bg: .Some(c), radius: 4.0, border: .Some(if open { p.accent } else { p.edge_strong }), border_w: if open { 2.0 } else { 1.0 }, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+            let style = v.style(ui.Style { bg: .Some(c), hover_bg: .Some(c), radius: 4.0, border: .Some(if open { p.accent } else { p.edge_strong }), border_w: if open { 2.0 } else { 1.0 }, font: font(0.0,0), pad: ui.Insets.zero() })
             v.button_box("color-$i","Color of ${colors[i].name}",.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },style,.Popup(.Close))
             opens_popup(mut v) { at => Popup { key: "sheet-series-$i", at, card: .SheetSeries(i), width: SWATCHES_WIDE } }
         }

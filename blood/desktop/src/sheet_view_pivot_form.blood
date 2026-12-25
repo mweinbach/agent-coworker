@@ -95,7 +95,7 @@ fn SheetView.ask_pivot(mut v: SheetView, kind: PivotAsk, field: u32) {
     v.start_pivot_task(.Ask { kind, field },"","")
     let focus = ""
     for question in v.pivot_questions() { if focus == "" && question.reply is .Typed { .. } { focus = question.name.clone() } }
-    if focus != "" { v.focus_on = .Some(pivot_text_key().child(focus)) }
+    if focus != "" { v.focus_on = ["middle","pivots",focus.clone()] }
 }
 
 /// The answers that say how things are now.
@@ -443,7 +443,7 @@ fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u3
                     let own = g.pivots.answer(question.name,choices)
                     let shown = ""
                     for c in choices { if c.value == own { shown = c.label.clone() } }
-                    filled_choice(mut v,p,key,question.label,shown,s.popup.key == key,true)
+                    filled_choice(mut v,p,key,shown,s.popup.key == key,true)
                     opens_popup(mut v) { at =>
                         let items: Vec<MenuItem> = []
                         for c in choices { items.push(MenuItem { label: c.label.clone(), checked: c.value == own, msg: .Sheet(.Pivot(.Answer { name: question.name.clone(), value: c.value.clone() })) }) }

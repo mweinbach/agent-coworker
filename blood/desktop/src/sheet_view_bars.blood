@@ -1,8 +1,7 @@
-/// What is around the cells of the spreadsheet editor: the file's name, the toolbar, the formula bar, the find bar, notices
+/// What is around the cells of the spreadsheet editor: the toolbar, the formula bar, the find bar, notices
 /// and the tabs of the sheets.
 namespace desktop
 
-const SHEET_NAME_ROW: f32 = 40.0
 const SHEET_FOOTER: f32 = 36.0
 const RAW_LINE: f32 = 20.0
 
@@ -10,8 +9,6 @@ fn sheet_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     let bg = v.style(ui.Style { bg: .Some(p.bg) })
     v.col("sheet",ui.Box { h: .Fill, style: bg }) { mut v =>
-        sheet_name_row(s,mut v,p)
-        hairline(mut v,"under-name",p)
         sheet_toolbar(s,mut v,p)
         hairline(mut v,"under-tools",p)
         if !(g.text_file && g.raw) {
@@ -37,19 +34,6 @@ priv fn sheet_middle(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !g.shows_pivots() { return }
     if g.narrow { hairline(mut v,"edge",p) } else { v.rect("edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) }) }
     pivot_panel(s,mut v,p,g.narrow)
-}
-
-priv fn sheet_name_row(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let path = s.sheet.path
-    v.row("name",ui.Box { h: .Fixed { pt: SHEET_NAME_ROW }, align: .Center, gap: 2.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
-        symbol(mut v,"icon","file-spreadsheet",16.0,p.green)
-        v.spacer("gap",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
-        caption(mut v,"text",std.path.file_name(path) ?? path.clone(),p.text,13.0,1,true)
-        glyph(mut v,p,"attach","paperclip","Attach to the message",false,.Attached(path.clone()))
-        glyph(mut v,p,"open","external-link","Open in its own program",false,.Sheet(.Outside(false)))
-        glyph(mut v,p,"reveal","folder","Show in folder",false,.Sheet(.Outside(true)))
-        glyph(mut v,p,"close","x","Close",false,.CloseFile)
-    }
 }
 
 priv fn tool_gap(mut v: ui.View<Msg>, key: str) { v.spacer(key,.Fixed { pt: 8.0 },.Fixed { pt: 1.0 }) }
@@ -81,7 +65,7 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
     let cells = g.drawing.is_none()
     let look = if cells { g.style_at(g.picked.at) } else { sheet_model.Style {} }
     let macros = g.has_macros() || g.can_hold_macros()
-    let room = (if g.wide > 0.0 { g.wide } else { v.vp().w })-16.0-70.0-104.0-34.0-(if macros { 30.0 } else { 0.0 })
+    let room = (if g.wide > 0.0 { g.wide } else { s.file_width(v.vp().w) })-16.0-70.0-104.0-34.0-(if macros { 30.0 } else { 0.0 })
     let shown: u64 = 0
     if can {
         for wide in [160.0f32,160.0,130.0,160.0] { if room >= wide { room -= wide; shown += 1 } else { break } }
@@ -127,7 +111,7 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         v.space()
         tool(mut v,p,"find","search","Find",false,!g.raw,.Sheet(.Do(if g.find.open { .FindClose } else { .Find })))
-        let ask = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.dim), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
+        let ask = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.dim), font: font(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
         v.button_box("ask","Ask agent",.Hug,.Fixed { pt: SMALL_BUTTON },ask,.Sheet(.Do(.Ask)))
     }
 }
@@ -176,7 +160,7 @@ priv fn formula_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
         let area = g.area()
         let place = if g.drawing.is_some() { g.drawing_word() } else if area == g.active_area() { "$at" } else { "$at in $area" }
         v.row("place",ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-            let style = v.style(ui.Style { color: .Some(p.dim), font: ui.Font.sized(13.0,ui.FACE_MONO), text_trim: .Cap })
+            let style = v.style(ui.Style { color: .Some(p.dim), font: font(13.0,ui.FACE_MONO), text_trim: .Cap })
             v.text_box("text",place,.Hug,.Fixed { pt: 20.0 },style)
             if place.len() < 7 { v.spacer("rest",.Fixed { pt: 56.0-8.0*place.len().to_f32() },.Fixed { pt: 1.0 }) }
         }
@@ -226,8 +210,8 @@ priv fn find_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.row("what",ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: FILLED_FIELD }, style: frame, align: .Center, pad: ui.Insets { left: 11.0 } }) { mut v =>
                 symbol(mut v,"icon","search",15.0,p.dim)
                 let empty = f.text.value == ""
-                let style = v.style(ui.Style { bg: .Some(p.soft), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(p.accent), radius: 8.0, font: ui.Font.sized(14.0,0), pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 4.0 } })
-                v.text_field("text","Find in this sheet",f.text,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(ui.Font.sized(14.0,0)) }) { move change => .Sheet(.FindText(move change)) }
+                let style = v.style(ui.Style { bg: .Some(p.soft), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(p.accent), radius: 8.0, font: font(14.0,0), pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 4.0 } })
+                v.text_field("text","Find in this sheet",f.text,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(.FindText(move change)) }
                 v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.FindNext)))
                 v.on_key(.Enter,ui.Mods { shift: true },.Sheet(.Do(.FindBack)))
                 v.on_key(.Char { ch: 'g' },ui.Mods { cmd: true },.Sheet(.Do(.FindNext)))
@@ -273,10 +257,9 @@ priv fn sheet_notices(s: State, mut v: ui.View<Msg>, p: Paint) {
                 small_button(mut v,p,"reload","Load the file",true,.Sheet(.Do(.Reload)))
             } else { small_button(mut v,p,"close","Close",true,.Sheet(.Do(.CloseNotice))) }
         }
-        return
     }
-    if g.save.old { older_notice(g,mut v,p); return }
-    if g.left_out.is_empty() || g.hide_banner { return }
+    if g.save.old || g.ask is .KeepMacros | .Leave { older_notice(g,mut v,p); return }
+    if g.notice != "" || g.left_out.is_empty() || g.hide_banner { return }
     sheet_note(mut v,p,"notes",p.warning,std.text.join(g.left_out," ")) { mut v => small_button(mut v,p,"close","Close",true,.Sheet(.Do(.HideBanner))) }
 }
 
@@ -284,8 +267,8 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     let bg = v.style(ui.Style { bg: .Some(p.well) })
     let status = s.sheet_status()
-    let full = if g.wide > 0.0 { g.wide } else { v.vp().w }
-    let small = ui.Font.sized(12.0,0)
+    let full = if g.wide > 0.0 { g.wide } else { s.file_width(v.vp().w) }
+    let small = font(12.0,0)
     let totals = if g.totals != "" && full > 560.0 { v.measure_text(g.totals,small)+12.0 } else { 0.0 }
     let room = full-34.0-60.0-totals-(if g.save.old { 130.0 } else { 0.0 })-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
     v.row("tabs",ui.Box { h: .Fixed { pt: SHEET_FOOTER }, style: bg, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
@@ -353,14 +336,14 @@ priv fn raw_lines(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     let clip = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
     v.stack("grid",ui.Box { h: .Fill, style: clip }) { mut v =>
         let digits = "${g.raw_lines.len()}".len().to_f32()*8.0+4.0
-        let number = ui.Font { align: .Right, ..ui.Font.sized(12.0,ui.FACE_MONO) }
+        let number = ui.Font { align: .Right, ..font(12.0,ui.FACE_MONO) }
         let first = (std.num.max(g.raw_y-8.0,0.0)/RAW_LINE).to_u64()
         for i in first..g.raw_lines.len() {
             let y = 8.0+i.to_f32()*RAW_LINE-g.raw_y
             if y > g.size.h { break }
             // Letters far outside of the window aren't drawn.
             let line = shorten(g.raw_lines[i],4000)
-            let _ = v.paint_text(line,ui.PaintText { at: ui.Rect.new(digits+26.0-g.raw_x,y+2.0,16000.0,16.0), color: p.text, font: ui.Font.sized(12.0,ui.FACE_MONO) })
+            let _ = v.paint_text(line,ui.PaintText { at: ui.Rect.new(digits+26.0-g.raw_x,y+2.0,16000.0,16.0), color: p.text, font: font(12.0,ui.FACE_MONO) })
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,digits+20.0,RAW_LINE), fill: p.bg })
             let _ = v.paint_text("${i+1}",ui.PaintText { at: ui.Rect.new(12.0,y+2.0,digits,16.0), color: p.faint, font: number })
         }

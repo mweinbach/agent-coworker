@@ -194,7 +194,7 @@ fn SheetView.cell_items(v: SheetView) -> Vec<MenuItem> {
         items.push(MenuItem { group: .Some(""), ..does(if has_note { "Edit note" } else { "Add note" },.Note) })
         if has_note { items.push(does("Delete note",.DeleteNote)) }
         items.push(does(if v.link_at(v.picked.at).is_some() { "Edit link" } else { "Add link" },.Link))
-        if v.picked.at != (Spot {}) { items.push(does("Freeze above and to the left",.Freeze)) }
+        if v.picked.at != (CellSpot {}) { items.push(does("Freeze above and to the left",.Freeze)) }
         if v.page().frozen_rows > 0 || v.page().frozen_cols > 0 { items.push(does("Unfreeze",.Unfreeze)) }
     }
     if v.table_slicer() is .Some(row) { items.push(move row) }
@@ -252,7 +252,7 @@ fn sheet_colors(g: SheetView, mut v: ui.View<Msg>, p: Paint, what: Inked) {
             v.row("line-$line",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
                 for i in 0..10 {
                     let (name,rgb) = SWATCHES[line*10+i]
-                    let style = v.style(ui.Style { bg: .Some(color(rgb)), hover_bg: .Some(color(rgb)), radius: 4.0, border: .Some(p.edge_strong), border_w: 1.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                    let style = v.style(ui.Style { bg: .Some(color(rgb)), hover_bg: .Some(color(rgb)), radius: 4.0, border: .Some(p.edge_strong), border_w: 1.0, font: font(0.0,0), pad: ui.Insets.zero() })
                     v.button_box("color-$i",name,.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },style,g.inks(what,.Some(rgb)))
                 }
             }

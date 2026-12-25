@@ -111,7 +111,7 @@ fn State.sheet_do(mut s: State, what: SheetDo) needs { drawing_fonts.FontFiles }
     let look = v.style_at(v.picked.at)
     match what {
         .CloseNotice => { s.sheet.notice = ""; s.sheet.pivots.blocked.clear(); return }
-        .Find => { s.sheet.find.open = true; s.sheet.find.text.select_all(); s.sheet.focus_on = .Some(sheet_key_of("find").child("first").child("what").child("text")); return }
+        .Find => { s.sheet.find.open = true; s.sheet.find.text.select_all(); s.sheet.focus_on = ["find","first","what","text"]; return }
         .FindNext | .FindBack => { s.sheet.next_hit(what == .FindBack); return }
         .FindClose => { s.sheet.find.open = false; return }
         .HideBanner => { s.sheet.hide_banner = true; return }
@@ -179,7 +179,7 @@ fn State.sheet_do(mut s: State, what: SheetDo) needs { drawing_fonts.FontFiles }
             let _ = s.sheet_change(sheet_op("replace").text("find",find).text("replace",s.sheet.find.with.value).text("sheet",s.sheet.page().name).done())
             s.sheet.search(false)
         }
-        .InsertTable => { let a = s.sheet.block(); if s.sheet_change(sheet_op("add_table").text("range",s.sheet.place(a)).done()) { s.sheet.choose(Spot { row: a.top, col: a.left },Spot { row: a.bottom, col: a.right }) } }
+        .InsertTable => { let a = s.sheet.block(); if s.sheet_change(sheet_op("add_table").text("range",s.sheet.place(a)).done()) { s.sheet.choose(CellSpot { row: a.top, col: a.left },CellSpot { row: a.bottom, col: a.right }) } }
         .RemoveTable => if s.sheet.table_here() is .Some(name) { let _ = s.sheet_change(sheet_op("delete_table").text("name",name).done()) }
         .Filter => {
             let op = sheet_op("auto_filter")
@@ -206,7 +206,7 @@ priv fn SheetView.shift_picked(mut v: SheetView, rows: u32, cols: u32) {
     v.read_field()
 }
 
-priv fn Spot.moved(at: Spot, rows: u32, cols: u32) -> Spot { Spot { row: std.num.min(at.row+rows,sheet_model.MAX_ROWS-1), col: std.num.min(at.col+cols,sheet_model.MAX_COLS-1) } }
+priv fn CellSpot.moved(at: CellSpot, rows: u32, cols: u32) -> CellSpot { CellSpot { row: std.num.min(at.row+rows,sheet_model.MAX_ROWS-1), col: std.num.min(at.col+cols,sheet_model.MAX_COLS-1) } }
 
 /// What a selection has on the clipboard: what the cells show, with a tab between them.
 fn SheetView.cells_text(v: SheetView, area: sheet_model.Area) -> Option<str> {
@@ -328,7 +328,7 @@ fn State.paste_cells(mut s: State, text: str, plain: bool) needs { drawing_fonts
             } }
         }
         if s.sheet_change(s.sheet.set_op(to,values)) {
-            s.sheet.choose(Spot { row: to.top, col: to.left },Spot { row: to.bottom, col: to.right })
+            s.sheet.choose(CellSpot { row: to.top, col: to.left },CellSpot { row: to.bottom, col: to.right })
             if lost { s.sheet.notice = "Values that belong under merged cells were not pasted." }
         }
         return
@@ -342,7 +342,7 @@ fn State.paste_cells(mut s: State, text: str, plain: bool) needs { drawing_fonts
     let op = if cut { sheet_op("move").text("from",source).text("to",s.sheet.place(sheet_model.Area.cell(to.top,to.left))).done() }
         else { sheet_op("copy").text("from",source).text("to",s.sheet.place(to)).text("what",if plain || s.sheet.text_file { "values" } else { "all" }).done() }
     if !s.sheet_change(op) { return }
-    s.sheet.choose(Spot { row: to.top, col: to.left },Spot { row: to.bottom, col: to.right })
+    s.sheet.choose(CellSpot { row: to.top, col: to.left },CellSpot { row: to.bottom, col: to.right })
     // What was copied can be pasted again, unless this changed it.
     if cut || (same && from.touches(to)) { s.sheet.copied = .None }
 }
@@ -371,7 +371,7 @@ priv fn SheetView.copy_op(v: SheetView, from: sheet_model.Area, to: sheet_model.
 fn State.fill_to(mut s: State, all: sheet_model.Area) needs { drawing_fonts.FontFiles } {
     let from = s.sheet.area()
     if all == from { return }
-    if s.sheet_changes(s.sheet.fill_ops(from,all)) { s.sheet.choose(Spot { row: all.top, col: all.left },Spot { row: all.bottom, col: all.right }) }
+    if s.sheet_changes(s.sheet.fill_ops(from,all)) { s.sheet.choose(CellSpot { row: all.top, col: all.left },CellSpot { row: all.bottom, col: all.right }) }
 }
 
 /// What fills `all` from the cells in `from`, which lie at one of its ends.
@@ -435,7 +435,7 @@ priv fn SheetView.series(v: SheetView, from: sheet_model.Area, line: u32, down: 
         let .Some(cell) = v.page().cell(row,col) else { return .None }
         if cell.has_formula() { return .None }
         let .Some(n) = cell.number() else { return .None }
-        if i == 0 { date = sheet_model.NumberFormat.parse(v.style_at(Spot { row, col }).number_format).is_date() }
+        if i == 0 { date = sheet_model.NumberFormat.parse(v.style_at(CellSpot { row, col }).number_format).is_date() }
         numbers.push(n)
     }
     let first = numbers[0]
@@ -514,8 +514,8 @@ priv fn State.add_sum(mut s: State) needs { drawing_fonts.FontFiles } {
 priv fn SheetView.has_number(v: SheetView, row: u32, col: u32) -> bool { if v.page().cell(row,col) is .Some(c) { c.number().is_some() } else { false } }
 
 /// Where sums of an area go, and what they add up.
-priv fn SheetView.sums(v: SheetView, area: sheet_model.Area) -> Vec<(Spot,sheet_model.Area)> {
-    let list: Vec<(Spot,sheet_model.Area)> = []
+priv fn SheetView.sums(v: SheetView, area: sheet_model.Area) -> Vec<(CellSpot,sheet_model.Area)> {
+    let list: Vec<(CellSpot,sheet_model.Area)> = []
     let used = v.page().used_area() ?? return list
     let a = area.intersect(used) ?? return list
     if a.rows() == 1 {
@@ -523,7 +523,7 @@ priv fn SheetView.sums(v: SheetView, area: sheet_model.Area) -> Vec<(Spot,sheet_
         for col in a.left..=a.right { if v.has_number(a.top,col) { last = .Some(col) } }
         let end = last ?? return list
         for col in end+1..std.num.min(used.right+3,sheet_model.MAX_COLS) {
-            if !v.filled(Spot { row: a.top, col }) { list.push((Spot { row: a.top, col },sheet_model.Area.new(a.top,a.left,a.top,end))); break }
+            if !v.filled(CellSpot { row: a.top, col }) { list.push((CellSpot { row: a.top, col },sheet_model.Area.new(a.top,a.left,a.top,end))); break }
         }
         return list
     }
@@ -539,8 +539,8 @@ priv fn SheetView.sums(v: SheetView, area: sheet_model.Area) -> Vec<(Spot,sheet_
     cols.sort()
     if cols.is_empty() { return list }
     for row in end+1..std.num.min(used.bottom+3,sheet_model.MAX_ROWS) {
-        if cols.any({ col => v.filled(Spot { row, col: col }) }) { continue }
-        for col in cols { list.push((Spot { row, col },sheet_model.Area.new(a.top,col,end,col))) }
+        if cols.any({ col => v.filled(CellSpot { row, col: col }) }) { continue }
+        for col in cols { list.push((CellSpot { row, col },sheet_model.Area.new(a.top,col,end,col))) }
         break
     }
     list
@@ -590,7 +590,7 @@ fn State.ask_about_cells(mut s: State) needs { drawing_fonts.FontFiles } {
 }
 
 /// Opens the link of a cell. A place in the workbook is shown, and everything else opens outside.
-fn State.open_link(mut s: State, at: Spot) -> bool needs { drawing_fonts.FontFiles } {
+fn State.open_link(mut s: State, at: CellSpot) -> bool needs { drawing_fonts.FontFiles } {
     let .Some(address) = s.sheet.link_at(at) else { return false }
     if !address.starts_with("#") { s.act(.OpenUrl(address)); return true }
     let name = address[1..].clone()
@@ -607,21 +607,21 @@ fn State.open_link(mut s: State, at: Spot) -> bool needs { drawing_fonts.FontFil
         v.book().sheet_index(own)
     }
     if area is .Some(a) && sheet is .Some(i) {
-        if i.to_u64() != s.sheet.sheet { s.show_tab(i.to_u64()) }
-        s.sheet.choose(Spot { row: a.top, col: a.left },Spot { row: a.bottom, col: a.right })
-        s.sheet.reveal_spot(Spot { row: a.top, col: a.left })
+        if i.to_u64() != s.sheet.sheet { s.turn_to_sheet(i.to_u64()) }
+        s.sheet.choose(CellSpot { row: a.top, col: a.left },CellSpot { row: a.bottom, col: a.right })
+        s.sheet.reveal_spot(CellSpot { row: a.top, col: a.left })
         return true
     }
     s.sheet.notice = "The place \"$name\" of this link does not exist."
     true
 }
 
-fn SheetView.link_at(v: SheetView, at: Spot) -> Option<str> {
+fn SheetView.link_at(v: SheetView, at: CellSpot) -> Option<str> {
     for link in v.page().links { if link.area.contains(at.row,at.col) { return .Some(link.text.clone()) } }
     .None
 }
 
-fn State.show_tab(mut s: State, at: u64) needs { drawing_fonts.FontFiles } {
+fn State.turn_to_sheet(mut s: State, at: u64) needs { drawing_fonts.FontFiles } {
     if at >= s.sheet.book().sheets.len() || at == s.sheet.sheet || !s.sheet_commit() { return }
     s.sheet.left_at.insert(s.sheet.page().name.clone(),(s.sheet.picked,s.sheet.scroll_x,s.sheet.scroll_y))
     s.sheet.sheet = at
@@ -675,7 +675,7 @@ fn State.end_rename(mut s: State, keep: bool) needs { drawing_fonts.FontFiles } 
 priv fn State.add_sheet(mut s: State) needs { drawing_fonts.FontFiles } {
     let n = s.sheet.book().sheets.len()+1
     while s.sheet.book().sheet_index("Sheet$n").is_some() { n += 1 }
-    if s.sheet_change(sheet_op("add_sheet").text("name","Sheet$n").number("position",(s.sheet.sheet+2).to_f64()).done()) { s.show_tab(s.sheet.sheet+1) }
+    if s.sheet_change(sheet_op("add_sheet").text("name","Sheet$n").number("position",(s.sheet.sheet+2).to_f64()).done()) { s.turn_to_sheet(s.sheet.sheet+1) }
 }
 
 /// Finds the cells that have a text. `jump` goes to the first one after the selected cell.
@@ -686,7 +686,7 @@ fn SheetView.search(mut v: SheetView, jump: bool) {
     v.find.more = false
     if text == "" { return }
     let formats = sheet_model.FormatCache.new()
-    let hits: Vec<Spot> = []
+    let hits: Vec<CellSpot> = []
     let sheet = v.page()
     if sheet.used_area() is .Some(used) {
         for row in used.top..=used.bottom {
@@ -694,7 +694,7 @@ fn SheetView.search(mut v: SheetView, jump: bool) {
             for col in used.left..=used.right {
                 let .Some(cell) = sheet.cell(row,col) else { continue }
                 if !cell.has_content() || v.hides_col(col) { continue }
-                if v.book().shown(sheet,cell,mut formats).text.lower().contains(text) || (cell.has_formula() && v.book().input(sheet,cell,mut formats).lower().contains(text)) { hits.push(Spot { row, col }) }
+                if v.book().shown(sheet,cell,mut formats).text.lower().contains(text) || (cell.has_formula() && v.book().input(sheet,cell,mut formats).lower().contains(text)) { hits.push(CellSpot { row, col }) }
             }
             if hits.len() >= MAX_HITS { v.find.more = true; break }
         }

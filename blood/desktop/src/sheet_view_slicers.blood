@@ -404,7 +404,7 @@ fn slicer_styles(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
                     let style = if slicer.is_timeline() { "Time$short" } else { short.clone() }
                     let ink = paper_ink(sheet_layout.slicer_colors(.Some(style.clone()),g.book().theme).chosen.fill)
                     let on = own == short
-                    let look = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ink), radius: 4.0, border: .Some(if on { p.accent } else { p.edge }), border_w: if on { 2.0 } else { 1.0 }, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                    let look = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ink), radius: 4.0, border: .Some(if on { p.accent } else { p.edge }), border_w: if on { 2.0 } else { 1.0 }, font: font(0.0,0), pad: ui.Insets.zero() })
                     v.button_box("style-$n","$tone $n",.Fixed { pt: 26.0 },.Fixed { pt: 20.0 },look,.Sheet(.Edit([change_slicer(slicer.name).text("style",style).done()])))
                 }
             }

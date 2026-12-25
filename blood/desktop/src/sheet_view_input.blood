@@ -24,7 +24,6 @@ enum SheetAction {
     Answer(bool),
     TabMenu { at: u64, x: f32, y: f32 },
     /// Opens the file outside, or shows it in its folder.
-    Outside(bool),
     InsertChart(str),
     /// One member of an operation on the chosen chart.
     SetChart(str,str),
@@ -43,6 +42,8 @@ enum SheetAction {
     /// Sees to it that `FocusNow` comes after the next picture.
     FocusSoon,
     StopOpening,
+    /// Percent more, less, or 0 for the usual size.
+    Zoom(i32),
     Filter(FilterDo), FilterText(ui.FieldChange),
 }
 
@@ -100,7 +101,32 @@ fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: Typing) -> ui.Reply<Msg> {
     if used { .Send(.Sheet(.Key { key, mods })) } else { .Pass }
 }
 
+/// Does something in the editor from its window, and gives the focus to where typing goes on.
+fn State.sheet_update(mut s: State, move action: SheetAction, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
+    let now = action is .FocusNow
+    if !(action is .Focused(_) | .FocusNow | .FocusSoon) { s.popup = Popup {} }
+    s.sheet_action(move action)
+    if !s.sheet.focus_on.is_empty() {
+        // A field that only now appears can't take the focus before it is drawn.
+        if now { let key = s.sheet.focus_key(); s.sheet.focus_on.clear(); cmds.focus(key) } else { cmds.after(std.time.millis(30),.Sheet(.FocusNow)) }
+        return
+    }
+    if s.sheet.refocus && s.sheet.is_open() && s.file_shown() && !s.popup.is_open() { cmds.focus(s.sheet.key_of("formula").child("text")) }
+}
+
+/// The keys of the window mean the open workbook.
+fn sheet_message(move msg: Msg) -> Msg {
+    match move msg {
+        .UndoFile => .Sheet(.Do(.Undo))
+        .RedoFile => .Sheet(.Do(.Redo))
+        .SaveCopy => .Sheet(.Do(.Save))
+        .Zoom(by) => .Sheet(.Zoom(by))
+        other => move other
+    }
+}
+
 fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fonts.FontFiles } {
+    if action is .StopOpening { s.cancel_opening(); return }
     if !s.sheet.is_open() { return }
     // The grid gives the focus back to the formula bar, but not to a field that isn't its own.
     s.sheet.refocus = !(action is .Focused(_) | .FindText(_) | .ReplaceText(_) | .TabName(_) | .RenameTab(_) | .Move { .. } | .Wheel { .. } | .ChartText { .. } | .AnswerText(_) | .FilterText(_) | .Filter(_) | .MoreTabs(_) | .FocusNow | .FocusSoon | .Pivot(.Text { .. }) | .Pivot(.Query(_)) | .Pivot(.Answer { .. }) | .Pivot(.Check(_)) | .Pivot(.Place(_)) | .Pivot(.Mark(_)) | .Pivot(.MarkAll(_)) | .Pivot(.Menu { .. }) | .Pivot(.Submit) | .Do(.Find) | .Do(.FindNext) | .Do(.FindBack) | .Do(.Replace) | .Do(.ReplaceAll))
@@ -128,13 +154,13 @@ fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fo
         .Do(what) => s.sheet_do(what)
         .Format(look) => s.sheet_format(look)
         .Edit(ops) => if s.sheet_commit() { let _ = s.sheet_changes(ops) }
-        .Tab(at) => s.show_tab(at)
+        .Tab(at) => s.turn_to_sheet(at)
         .RenameTab(at) => if !s.sheet.read_only && !s.sheet.text_file {
             s.sheet.renaming = .Some(at)
             let name = s.sheet.book().sheets[at].name.clone()
             s.sheet.name.set(name)
             s.sheet.name.select_all()
-            s.sheet.focus_on = .Some(sheet_key_of("tabs").child("rename").child("text"))
+            s.sheet.focus_on = ["tabs","rename","text"]
         }
         .TabName(change) => { let _ = s.sheet.name.apply_change(change) }
         .NameDone(keep) => s.end_rename(keep)
@@ -143,10 +169,9 @@ fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fo
         .Complete(at) => s.sheet.complete(at)
         .Answer(yes) => s.answer_sheet(yes)
         .TabMenu { at, x, y } => {
-            s.show_tab(at)
+            s.turn_to_sheet(at)
             if s.sheet.sheet == at { s.popup = Popup { key: "sheet-tab-menu", at: ui.Rect.new(x,y,0.0,0.0), items: s.sheet.tab_items(at) } }
         }
-        .Outside(folder) => s.open_outside(folder)
         .InsertChart(kind) => s.add_chart(kind)
         .SetChart(name,json) => s.set_chart(name,json)
         .SeriesColor { at, rgb } => s.series_color(at,rgb)
@@ -165,8 +190,8 @@ fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fo
         .AddSlicer(op) => s.add_slicer(op)
         .Filter(what) => s.filter_do(what)
         .Pivot(what) => s.pivot_do(move what)
-        .FocusNow | .FocusSoon => {}
-        .StopOpening => s.cancel_opening()
+        .Zoom(by) => s.sheet.set_zoom(if by == 100-s.preview.zoom { 1.0 } else { s.sheet.zoom+by.to_f64()/100.0 })
+        .FocusNow | .FocusSoon | .StopOpening => {}
         .FilterText(change) => { let _ = s.sheet.filter.text.apply_change(change) }
         .Colors(what) => s.popup = Popup { key: "sheet-colors", at: ui.Rect.new(s.sheet.corner.0+s.sheet.size.w-SWATCHES_WIDE-60.0,s.sheet.corner.1-50.0,0.0,0.0), card: if what is .Fill { .SheetFill } else { .SheetInk }, width: SWATCHES_WIDE }
     }
@@ -179,8 +204,8 @@ fn SheetView.typed(mut v: SheetView) {
     v.completing = 0
 }
 
-fn SheetView.choose(mut v: SheetView, start: Spot, end: Spot) {
-    v.picked = Picked { start, end, at: if v.page().merge_at(start.row,start.col) is .Some(m) { Spot { row: m.top, col: m.left } } else { start } }
+fn SheetView.choose(mut v: SheetView, start: CellSpot, end: CellSpot) {
+    v.picked = Picked { start, end, at: if v.page().merge_at(start.row,start.col) is .Some(m) { CellSpot { row: m.top, col: m.left } } else { start } }
     v.row_start = .None
     v.drawing = .None
     v.look_open = false
@@ -188,7 +213,7 @@ fn SheetView.choose(mut v: SheetView, start: Spot, end: Spot) {
     v.read_field()
 }
 
-fn SheetView.go(mut v: SheetView, to: Spot, extend: bool) {
+fn SheetView.go(mut v: SheetView, to: CellSpot, extend: bool) {
     let at = v.picked.at
     v.choose(if extend { v.picked.start } else { to },to)
     if extend { v.picked.at = at; v.read_field() }
@@ -197,12 +222,12 @@ fn SheetView.go(mut v: SheetView, to: Spot, extend: bool) {
 
 priv enum Way { Up, Down, Left, Right }
 
-priv fn Spot.next(p: Spot, way: Way) -> Option<Spot> {
+priv fn CellSpot.next(p: CellSpot, way: Way) -> Option<CellSpot> {
     match way {
-        .Up => if p.row > 0 { .Some(Spot { row: p.row-1, col: p.col }) } else { .None }
-        .Down => if p.row+1 < sheet_model.MAX_ROWS { .Some(Spot { row: p.row+1, col: p.col }) } else { .None }
-        .Left => if p.col > 0 { .Some(Spot { row: p.row, col: p.col-1 }) } else { .None }
-        .Right => if p.col+1 < sheet_model.MAX_COLS { .Some(Spot { row: p.row, col: p.col+1 }) } else { .None }
+        .Up => if p.row > 0 { .Some(CellSpot { row: p.row-1, col: p.col }) } else { .None }
+        .Down => if p.row+1 < sheet_model.MAX_ROWS { .Some(CellSpot { row: p.row+1, col: p.col }) } else { .None }
+        .Left => if p.col > 0 { .Some(CellSpot { row: p.row, col: p.col-1 }) } else { .None }
+        .Right => if p.col+1 < sheet_model.MAX_COLS { .Some(CellSpot { row: p.row, col: p.col+1 }) } else { .None }
     }
 }
 
@@ -210,7 +235,7 @@ fn SheetView.hides_row(v: SheetView, row: u32) -> bool { v.metrics().y(row+1) <=
 fn SheetView.hides_col(v: SheetView, col: u32) -> bool { v.metrics().x(col+1) <= v.metrics().x(col) }
 
 /// The nearest cell in sight in one direction, beyond the merged cell that `from` lies in.
-fn SheetView.step(v: SheetView, from: Spot, way: Way) -> Spot {
+fn SheetView.step(v: SheetView, from: CellSpot, way: Way) -> CellSpot {
     let own = v.page().merge_at(from.row,from.col)
     let at = from
     while at.next(way) is .Some(to) {
@@ -223,7 +248,7 @@ fn SheetView.step(v: SheetView, from: Spot, way: Way) -> Spot {
 }
 
 /// The end of the filled cells in one direction, or the next filled one after a gap.
-fn SheetView.jump(v: SheetView, from: Spot, way: Way) -> Spot {
+fn SheetView.jump(v: SheetView, from: CellSpot, way: Way) -> CellSpot {
     let first = v.step(from,way)
     if first == from { return from }
     let used = v.page().used_area() ?? sheet_model.Area.cell(0,0)
@@ -238,8 +263,8 @@ fn SheetView.jump(v: SheetView, from: Spot, way: Way) -> Spot {
     at
 }
 
-fn SheetView.filled(v: SheetView, at: Spot) -> bool { if v.page().cell(at.row,at.col) is .Some(c) { c.has_content() } else { false } }
-priv fn Spot.beyond(p: Spot, used: sheet_model.Area, way: Way) -> bool { match way { .Down => p.row > used.bottom, .Right => p.col > used.right, _ => false } }
+fn SheetView.filled(v: SheetView, at: CellSpot) -> bool { if v.page().cell(at.row,at.col) is .Some(c) { c.has_content() } else { false } }
+priv fn CellSpot.beyond(p: CellSpot, used: sheet_model.Area, way: Way) -> bool { match way { .Down => p.row > used.bottom, .Right => p.col > used.right, _ => false } }
 
 /// Cells that Enter or Tab may pass by at once. Only an area with next to nothing in sight has more.
 const MAX_PASSED: u64 = 3_000_000
@@ -258,7 +283,7 @@ fn SheetView.advance(mut v: SheetView, down: bool, back: bool) {
             at = (if back { at+all-1 } else { at+1 })%all
             let major = (at/line).to_u32()
             let minor = (at%line).to_u32()
-            let to = if down { Spot { row: a.top+minor, col: a.left+major } } else { Spot { row: a.top+major, col: a.left+minor } }
+            let to = if down { CellSpot { row: a.top+minor, col: a.left+major } } else { CellSpot { row: a.top+major, col: a.left+minor } }
             if v.hides_row(to.row) || v.hides_col(to.col) { continue }
             if v.page().merge_at(to.row,to.col) is .Some(m) && (m.top != to.row || m.left != to.col) { continue }
             v.picked.at = to
@@ -271,7 +296,7 @@ fn SheetView.advance(mut v: SheetView, down: bool, back: bool) {
     // Enter after some cells with Tab goes back below the first one.
     let start = v.row_start
     let way: Way = if down { if back { .Up } else { .Down } } else if back { .Left } else { .Right }
-    let base = if start is .Some(col) && down && !back { Spot { row: from.row, col } } else { from }
+    let base = if start is .Some(col) && down && !back { CellSpot { row: from.row, col } } else { from }
     v.go(v.step(base,way),false)
     if !down { v.row_start = if start.is_some() { start } else { .Some(from.col) } }
 }
@@ -313,7 +338,7 @@ fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_f
         .Backspace | .Delete => s.sheet_do(.Clear)
         .Space => if s.sheet.entry is .None {
             let a = s.sheet.area()
-            s.sheet.choose(Spot { row: a.top, col: 0 },Spot { row: a.bottom, col: sheet_model.MAX_COLS-1 })
+            s.sheet.choose(CellSpot { row: a.top, col: 0 },CellSpot { row: a.bottom, col: sheet_model.MAX_COLS-1 })
         }
         .PageUp | .PageDown => if s.sheet_commit() {
             let at = if shift { s.sheet.picked.end } else { s.sheet.picked.at }
@@ -323,12 +348,12 @@ fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_f
         }
         .Home => {
             let at = if shift { s.sheet.picked.end } else { s.sheet.picked.at }
-            s.sheet.go(Spot { row: at.row, col: 0 },shift)
+            s.sheet.go(CellSpot { row: at.row, col: 0 },shift)
         }
         _ => if way is .Some(w) {
             if s.sheet.entry is .Typed && s.sheet.can_point() {
                 // While a formula waits for cells, the arrows choose which.
-                let (from,to) = if s.sheet.pointed is .Some(p) { (Spot { row: p.0.top, col: p.0.left },Spot { row: p.0.bottom, col: p.0.right }) } else { (s.sheet.picked.at,s.sheet.picked.at) }
+                let (from,to) = if s.sheet.pointed is .Some(p) { (CellSpot { row: p.0.top, col: p.0.left },CellSpot { row: p.0.bottom, col: p.0.right }) } else { (s.sheet.picked.at,s.sheet.picked.at) }
                 let next = s.sheet.step(to,w)
                 s.sheet.point(if shift { from } else { next },next)
                 s.sheet.reveal_spot(next)
@@ -346,14 +371,14 @@ priv fn State.sheet_command(mut s: State, key: ui.KeyIn, shift: bool) needs { dr
         .Down => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Down),shift)
         .Left => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Left),shift)
         .Right => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Right),shift)
-        .Home => s.sheet.go(Spot {},shift)
+        .Home => s.sheet.go(CellSpot {},shift)
         .End => {
             let used = s.sheet.page().used_area() ?? sheet_model.Area.cell(0,0)
-            s.sheet.go(Spot { row: used.bottom, col: used.right },shift)
+            s.sheet.go(CellSpot { row: used.bottom, col: used.right },shift)
         }
         .Space => {
             let a = s.sheet.area()
-            s.sheet.choose(Spot { row: 0, col: a.left },Spot { row: sheet_model.MAX_ROWS-1, col: a.right })
+            s.sheet.choose(CellSpot { row: 0, col: a.left },CellSpot { row: sheet_model.MAX_ROWS-1, col: a.right })
         }
         .Char { ch } => {
             let letter = if ch >= 'A' && ch <= 'Z' { ch+32 } else { ch }
@@ -379,9 +404,9 @@ priv fn State.sheet_command(mut s: State, key: ui.KeyIn, shift: bool) needs { dr
     }
 }
 
-priv fn SheetView.head(v: SheetView, extend: bool) -> Spot { if extend { v.picked.end } else { v.picked.at } }
+priv fn SheetView.head(v: SheetView, extend: bool) -> CellSpot { if extend { v.picked.end } else { v.picked.at } }
 
-fn SheetView.choose_all(mut v: SheetView) { v.choose(Spot {},Spot { row: sheet_model.MAX_ROWS-1, col: sheet_model.MAX_COLS-1 }) }
+fn SheetView.choose_all(mut v: SheetView) { v.choose(CellSpot {},CellSpot { row: sheet_model.MAX_ROWS-1, col: sheet_model.MAX_COLS-1 }) }
 
 fn SheetView.start_editing(mut v: SheetView) {
     if v.read_only || v.drawing.is_some() { return }
@@ -446,7 +471,7 @@ fn SheetView.can_point(v: SheetView) -> bool {
 }
 
 /// Puts the name of cells into the formula, in place of the last ones that were pointed at.
-fn SheetView.point(mut v: SheetView, from: Spot, to: Spot) {
+fn SheetView.point(mut v: SheetView, from: CellSpot, to: CellSpot) {
     let area = v.whole_merges(sheet_model.Area.new(from.row,from.col,to.row,to.col))
     let start = v.field.selection.anchor
     let end = v.field.selection.caret
@@ -647,8 +672,8 @@ fn State.sheet_down(mut s: State, x: f32, y: f32, right: bool, clicks: u32, mods
         let a = s.sheet.area()
         let inside = if heading_x { a.is_all_rows() && spot.col >= a.left && spot.col <= a.right } else if heading_y { a.is_all_cols() && spot.row >= a.top && spot.row <= a.bottom } else { a.contains(spot.row,spot.col) }
         if !inside {
-            if heading_x { s.sheet.choose(Spot { row: 0, col: spot.col },Spot { row: last_row, col: spot.col }) }
-            else if heading_y { s.sheet.choose(Spot { row: spot.row, col: 0 },Spot { row: spot.row, col: last_col }) }
+            if heading_x { s.sheet.choose(CellSpot { row: 0, col: spot.col },CellSpot { row: last_row, col: spot.col }) }
+            else if heading_y { s.sheet.choose(CellSpot { row: spot.row, col: 0 },CellSpot { row: spot.row, col: last_col }) }
             else { s.sheet.choose(spot,spot) }
         }
         s.popup = Popup { key: "sheet-cell-menu", at: ui.Rect.new(s.sheet.corner.0+x,s.sheet.corner.1+y,0.0,0.0), items: s.sheet.cell_items(), width: 250.0 }
@@ -658,12 +683,12 @@ fn State.sheet_down(mut s: State, x: f32, y: f32, right: bool, clicks: u32, mods
     let from = s.sheet.picked.start
     if heading_y {
         s.sheet.drag = .Rows
-        s.sheet.choose(Spot { row: if extend { from.row } else { spot.row }, col: 0 },Spot { row: spot.row, col: last_col })
+        s.sheet.choose(CellSpot { row: if extend { from.row } else { spot.row }, col: 0 },CellSpot { row: spot.row, col: last_col })
         return
     }
     if heading_x {
         s.sheet.drag = .Columns
-        s.sheet.choose(Spot { row: 0, col: if extend { from.col } else { spot.col } },Spot { row: last_row, col: spot.col })
+        s.sheet.choose(CellSpot { row: 0, col: if extend { from.col } else { spot.col } },CellSpot { row: last_row, col: spot.col })
         return
     }
     s.sheet.drag = .Cells
@@ -675,7 +700,7 @@ fn State.sheet_down(mut s: State, x: f32, y: f32, right: bool, clicks: u32, mods
     }
 }
 
-fn SheetView.extend(mut v: SheetView, to: Spot) {
+fn SheetView.extend(mut v: SheetView, to: CellSpot) {
     if to == v.picked.end { return }
     let at = v.picked.at
     v.picked.end = to
@@ -694,8 +719,8 @@ fn SheetView.drag_to(mut v: SheetView, x: f32, y: f32) {
     match v.drag {
         .None => {}
         .Cells => v.extend(spot)
-        .Rows => v.extend(Spot { row: spot.row, col: last_col })
-        .Columns => v.extend(Spot { row: last_row, col: spot.col })
+        .Rows => v.extend(CellSpot { row: spot.row, col: last_col })
+        .Columns => v.extend(CellSpot { row: last_row, col: spot.col })
         .Reference { from } => v.point(from,spot)
         .Fill { .. } => {
             let a = v.area()

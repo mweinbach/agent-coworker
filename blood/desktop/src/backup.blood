@@ -245,8 +245,8 @@ priv fn State.issue_backup(mut s: State, op: BackupOp, key: BackupKey) {
             // Invalidate clean previews and old file-worker completions even
             // if the server disconnects after committing the restore.
             s.browser = Browser {}
-            s.preview = Document {}
-            s.edit.set("")
+            // The editor of workbooks sees by itself that its file changed.
+            if !s.sheet.is_open() { s.preview = Document {}; s.edit.set("") }
         }
     }
 }

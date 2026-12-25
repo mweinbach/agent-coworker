@@ -115,9 +115,9 @@ fn SheetView.paper_at(v: SheetView, x: f32, y: f32) -> (f64,f64) {
     (if px < fw { px/u } else { (px+v.scroll_x)/u },if py < fh { py/u } else { (py+v.scroll_y)/u })
 }
 
-fn SheetView.spot_at(v: SheetView, x: f32, y: f32) -> Spot {
+fn SheetView.spot_at(v: SheetView, x: f32, y: f32) -> CellSpot {
     let (px,py) = v.paper_at(x,y)
-    Spot { row: std.num.min(v.metrics().row_at(py),sheet_model.MAX_ROWS-1), col: std.num.min(v.metrics().col_at(px),sheet_model.MAX_COLS-1) }
+    CellSpot { row: std.num.min(v.metrics().row_at(py),sheet_model.MAX_ROWS-1), col: std.num.min(v.metrics().col_at(px),sheet_model.MAX_COLS-1) }
 }
 
 /// The furthest that the sheet scrolls.
@@ -139,7 +139,7 @@ fn SheetView.scroll_by(mut v: SheetView, dx: f64, dy: f64) {
 }
 
 /// Scrolls just so far that a cell is in sight.
-fn SheetView.reveal_spot(mut v: SheetView, at: Spot) {
+fn SheetView.reveal_spot(mut v: SheetView, at: CellSpot) {
     if v.size.w <= 0.0 || v.canvas.is_empty() { return }
     let (fw,fh) = v.frozen()
     let u = v.unit()
@@ -189,19 +189,31 @@ fn SheetView.thumbs(v: SheetView) -> (Option<ui.Rect>,Option<ui.Rect>) {
     (across,down)
 }
 
-/// The key of the grid in the window.
-fn sheet_key_of(part: str) -> ui.Id { in_window("shell").child("main").child("sheet").child(part) }
-priv fn grid_key() -> ui.Id { sheet_key_of("middle").child("cells").child("grid") }
-fn sheet_field_key() -> ui.Id { sheet_key_of("formula").child("text") }
+/// The key of a part of the editor, which fills the page or stands beside the chat.
+fn SheetView.key_of(v: SheetView, part: str) -> ui.Id { editor_key(v.in_rail).child(part) }
+priv fn editor_key(in_rail: bool) -> ui.Id {
+    let shell = in_window("shell")
+    (if in_rail { shell.child("rail").child("body") } else { shell.child("main") }).child("file").child("sheet")
+}
+priv fn grid_key(in_rail: bool) -> ui.Id { editor_key(in_rail).child("middle").child("cells").child("grid") }
+
+/// The key of the field in `focus_on`.
+fn SheetView.focus_key(v: SheetView) -> ui.Id {
+    let key = if v.focus_on[0] == "window" { ui.key("window") } else { v.key_of(v.focus_on[0]) }
+    for i in 1..v.focus_on.len() { key = key.child(v.focus_on[i]) }
+    key
+}
 
 /// Takes the size of the grid from the last frame. Gives whether it changed.
 fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
-    if s.screen != .Preview || !s.sheet.is_open() { return false }
-    let .Some(r) = scene.rect_of(grid_key()) else { return false }
+    if !s.file_shown() || !s.sheet.is_open() { return false }
+    let beside = scene.rect_of(grid_key(false)).is_none()
+    let .Some(r) = scene.rect_of(grid_key(beside)) else { return false }
+    s.sheet.in_rail = beside
     s.sheet.corner = (r.x,r.y)
-    s.sheet.field_at = scene.rect_of(sheet_field_key())
+    s.sheet.field_at = scene.rect_of(s.sheet.key_of("formula").child("text"))
     let changed = false
-    if scene.rect_of(sheet_key_of("middle")) is .Some(m) {
+    if scene.rect_of(s.sheet.key_of("middle")) is .Some(m) {
         changed = m.w != s.sheet.wide
         s.sheet.wide = m.w
         s.sheet.narrow = m.w < PIVOT_BESIDE
@@ -220,7 +232,7 @@ fn SheetView.needs_window(v: SheetView) -> bool { v.is_open() || !v.tiles.is_emp
 /// Measures the grid and draws the cells that came into sight. Gives whether the window has to be drawn again.
 fn State.sheet_frame(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock, drawing_fonts.FontFiles } {
     if !s.sheet.is_open() { return s.sheet.drop_tiles(mut win,0) }
-    if s.screen != .Preview { return false }
+    if !s.file_shown() { return false }
     let changed = s.sheet_measured(scene)
     let vp = scene.slab.v.vp()
     let pixels = win.pixel_size()
@@ -477,7 +489,7 @@ priv fn headings(g: SheetView, mut v: ui.View<Msg>, p: Paint, panes: Vec<SheetPa
     let u = g.unit()
     let area = g.area()
     let main = panes[0]
-    let font = ui.Font { align: .Center, ..ui.Font.sized(12.0,0) }
+    let letters = ui.Font { align: .Center, ..font(12.0,0) }
     let edge = ui.Color.mix_srgb(p.well,p.rim,0.8)
     let strips: Vec<(f32,f32,f64)> = [(main.x,main.w,main.left)]
     if main.x > side { strips.push((side,main.x-side,0.0)) }
@@ -496,7 +508,7 @@ priv fn headings(g: SheetView, mut v: ui.View<Msg>, p: Paint, panes: Vec<SheetPa
                         let full = chosen && area.is_all_rows()
                         if chosen { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at,0.0,wide,HEADING), fill: if full { p.strong } else { p.accent_soft } }) }
                         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at+wide-1.0,0.0,1.0,HEADING), fill: edge })
-                        if wide > 9.0 { let _ = v.paint_text(sheet_model.col_name(col),ui.PaintText { at: ui.Rect.new(at,3.5,wide,15.0), color: if full { p.on_strong } else if chosen { p.text } else { p.dim }, font }) }
+                        if wide > 9.0 { let _ = v.paint_text(sheet_model.col_name(col),ui.PaintText { at: ui.Rect.new(at,3.5,wide,15.0), color: if full { p.on_strong } else if chosen { p.text } else { p.dim }, font: letters }) }
                     }
                     col += 1
                 }
@@ -522,7 +534,7 @@ priv fn headings(g: SheetView, mut v: ui.View<Msg>, p: Paint, panes: Vec<SheetPa
                     let full = chosen && area.is_all_cols()
                     if chosen { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,at,side,high), fill: if full { p.strong } else { p.accent_soft } }) }
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,at+high-1.0,side,1.0), fill: edge })
-                    if high > 9.0 { let _ = v.paint_text("${row+1}",ui.PaintText { at: ui.Rect.new(0.0,at+(high-15.0)/2.0,side,15.0), color: if full { p.on_strong } else if chosen { p.text } else { p.dim }, font }) }
+                    if high > 9.0 { let _ = v.paint_text("${row+1}",ui.PaintText { at: ui.Rect.new(0.0,at+(high-15.0)/2.0,side,15.0), color: if full { p.on_strong } else if chosen { p.text } else { p.dim }, font: letters }) }
                     row += 1
                 }
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(side-1.0,0.0,1.0,h), fill: edge })

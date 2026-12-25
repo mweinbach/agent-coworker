@@ -35,6 +35,8 @@ struct Document {
     image: Option<image.Image> = .None,
     image_id: ui.ImageId = ui.ImageId.none(),
     width: u32 = 0, height: u32 = 0,
+    /// The workbook of a tab that was put aside. The one that shows is in [[State.sheet]].
+    sheet: Option<std.Box<SheetView>> = .None,
 }
 
 struct FileError { message: str }

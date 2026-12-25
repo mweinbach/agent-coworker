@@ -95,7 +95,7 @@ fn opening_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
                 caption(mut v,"title","Opening ${open.name}",p.text,14.0,1,true)
                 caption(mut v,"state",open.words,p.dim,13.0,0,true)
                 v.spacer("gap",.Fill,.Fixed { pt: 4.0 })
-                let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.select), radius: 8.0, color: .Some(p.text), font: ui.Font.sized(14.0,1), text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0) })
+                let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.select), radius: 8.0, color: .Some(p.text), font: font(14.0,1), text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0) })
                 v.button_box("cancel","Cancel",.Hug,.Fixed { pt: 30.0 },style,.Sheet(.StopOpening))
             }
         }

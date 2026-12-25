@@ -15,12 +15,12 @@ const MAX_SHEET_HISTORY: u64 = 256 * 1024 * 1024
 
 /// A cell, both parts counted from zero.
 @derive(Copy,Eq,Show)
-struct Spot { row: u32 = 0, col: u32 = 0 }
+struct CellSpot { row: u32 = 0, col: u32 = 0 }
 
 /// Selected cells. Shift and dragging move `end` and leave `start`. Typing goes to `at`, which Enter and Tab move among them.
 /// Whole rows reach to the last column, and whole columns to the last row.
 @derive(Copy,Eq,Show)
-struct Picked { start: Spot = Spot {}, end: Spot = Spot {}, at: Spot = Spot {} }
+struct Picked { start: CellSpot = CellSpot {}, end: CellSpot = CellSpot {}, at: CellSpot = CellSpot {} }
 
 /// What typing goes to.
 @derive(Copy,Eq,Show)
@@ -31,7 +31,7 @@ enum Typing { None, Typed, Editing }
 enum SheetDrag {
     None, Cells, Rows, Columns,
     /// A range that goes into the formula.
-    Reference { from: Spot },
+    Reference { from: CellSpot },
     Fill { to: sheet_model.Area },
     Width { col: u32, points: f64 },
     Height { row: u32, points: f64 },
@@ -51,13 +51,15 @@ struct SheetTile { x: i64, y: i64, stamp: u64, image: ui.ImageId, used: u64 }
 /// Cells that were copied.
 struct SheetCopied { area: sheet_model.Area, sheet: str, cut: bool, text: str, path: str, picture: str = "" }
 
-struct SheetFind { open: bool = false, text: ui.TextField = ui.TextField {}, with: ui.TextField = ui.TextField {}, hits: Vec<Spot> = [], at: u64 = 0, stamp: u64 = 0, more: bool = false }
+struct SheetFind { open: bool = false, text: ui.TextField = ui.TextField {}, with: ui.TextField = ui.TextField {}, hits: Vec<CellSpot> = [], at: u64 = 0, stamp: u64 = 0, more: bool = false }
 
 /// A question over the grid that has to be answered first.
 @derive(Copy,Eq)
 enum SheetAsk { None, KeepMacros, Leave, Restricted, Note, Link, Protect, Unprotect }
 
 struct SheetView {
+    /// Requests to the server name the workbook with it.
+    id: u64 = 0,
     path: str = "",
     /// The open file, as a list so that it changes where it is. The same for the next two.
     file: Vec<workbooks.OpenFile> = [],
@@ -108,8 +110,10 @@ struct SheetView {
     /// Whether to paste, and then whether only values.
     paste_wanted: Option<bool> = .None,
     refocus: bool = false,
-    /// A field that gets the focus once it is drawn.
-    focus_on: Option<ui.Id> = .None,
+    /// The keys of a field that gets the focus once it is drawn, below the editor or, after "window", below the window.
+    focus_on: Vec<str> = [],
+    /// Whether the editor stands in the column beside the chat.
+    in_rail: bool = false,
     /// Whether keys go to the cells and the formula bar.
     focused: bool = true,
 
@@ -179,8 +183,10 @@ fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock, mut f
 /// Shows a file that was opened. After a change by someone else the place in it stays.
 fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, move fonts: drawing_text.TextFonts, clock: workbooks.Clock) needs { drawing_fonts.FontFiles } {
     let again = s.sheet.path == path && s.sheet.is_open()
+    if !again { s.park() }
     let old = std.mem.replace(mut s.sheet,SheetView {})
-    let v = SheetView { path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, narrow: old.narrow, wide: old.wide, zoom: if again { old.zoom } else { 1.0 } }
+    s.serial += 1
+    let v = SheetView { id: s.serial, in_rail: old.in_rail, path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, narrow: old.narrow, wide: old.wide, zoom: if again { old.zoom } else { 1.0 } }
     v.text_file = file.kind() is .Csv
     v.left_out = file.notes()
     v.sheet = file.book().active.to_u64()
@@ -191,8 +197,12 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
     v.file.push(move file)
     v.fonts.push(move fonts)
     s.sheet = move v
-    s.preview = Document { path: path.clone(), kind: .Grid }
-    s.screen = .Preview
+    if !again {
+        s.preview = Document { path: path.clone() }
+        s.query.set("")
+        s.edit.set("")
+        s.file_opened()
+    }
     if again && old.sheet < s.sheet.book().sheets.len() {
         s.sheet.sheet = old.sheet
         s.sheet.picked = old.picked
@@ -200,7 +210,7 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
         s.sheet.scroll_y = old.scroll_y
         s.sheet.find = move old.find
         s.sheet.pivots.closed = old.pivots.closed
-    } else { s.sheet.focus_on = .Some(sheet_field_key()) }
+    } else { s.sheet.focus_on = ["formula","text"] }
     s.sheet.settle()
     s.sheet.read_field()
     s.sheet.refocus = true
@@ -254,13 +264,13 @@ fn SheetView.active_area(v: SheetView) -> sheet_model.Area {
 }
 
 /// What a person would type to get the content of a cell.
-fn SheetView.input_at(v: SheetView, at: Spot) -> str {
+fn SheetView.input_at(v: SheetView, at: CellSpot) -> str {
     let .Some(cell) = v.page().cell(at.row,at.col) else { return "" }
     let formats = sheet_model.FormatCache.new()
     v.book().input(v.page(),cell,mut formats)
 }
 
-fn SheetView.style_at(v: SheetView, at: Spot) -> sheet_model.Style {
+fn SheetView.style_at(v: SheetView, at: CellSpot) -> sheet_model.Style {
     let sheet = v.page()
     let index = if sheet.cell(at.row,at.col) is .Some(cell) { cell.style } else { sheet.style_at(at.row,at.col) }
     v.book().style(index).to_owned()

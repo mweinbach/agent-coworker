@@ -35,6 +35,8 @@ sheet-view-old-leave
 sheet-view-opening
 sheet-view-csv
 sheet-view-raw
+sheet-view-beside
+sheet-view-tabs
 """
 
 priv const SAMPLE_CLOCK: workbooks.Clock = workbooks.Clock {}
@@ -115,6 +117,7 @@ fn State.show_sample_sheet(mut s: State, installed: [drawing_fonts.Installed]) -
 
 fn State.sheet_scene(mut s: State, name: str, installed: [drawing_fonts.Installed]) -> bool needs { drawing_fonts.FontFiles } {
     if !SHEET_SCENES.lines().contains(name) { return false }
+    s.screen = if name == "sheet-view-beside" { .Chat } else { .Preview }
     let pose = if name.len() > 11 { name[11..].clone() } else { "" }
     if pose is "csv" | "raw" {
         let text = "Region,Item,Sales\nNorth,Tea,120\nSouth,\"Coffee, ground\",185.5\nEast,Cocoa,97\n"
@@ -136,19 +139,27 @@ fn State.sheet_scene(mut s: State, name: str, installed: [drawing_fonts.Installe
         s.sheet.left_out = ["Pictures in the header or footer are left out.","2 formulas could not be read, so the new file keeps only their values."]
         s.sheet.ask = match pose { "old-macros" => .KeepMacros, "old-leave" => .Leave, _ => .None }
     }
+    if pose == "tabs" {
+        // A file with an edit waits behind another one.
+        s.sheet.save.old = true
+        s.sheet.save.changed = true
+        let _ = s.sheet_scene("sheet-view-csv",installed)
+        s.screen = .Chat
+        s.files_open = true
+    }
     if pose == "opening" { s.sheet.opening = .Some(SheetOpening { stamp: 0, name: "All regions 2026.xlsx", words: "42% read" }) }
     true
 }
 
 priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFiles } {
-    s.sheet.choose(Spot { row: 1, col: 1 },if pose == "" { Spot { row: 1, col: 1 } } else { Spot { row: 4, col: 3 } })
+    s.sheet.choose(CellSpot { row: 1, col: 1 },if pose == "" { CellSpot { row: 1, col: 1 } } else { CellSpot { row: 4, col: 3 } })
     let tools = ui.Rect.new(140.0,86.0,30.0,30.0)
     match pose {
         "type" => {
-            s.sheet.choose(Spot { row: 9, col: 1 },Spot { row: 9, col: 1 })
+            s.sheet.choose(CellSpot { row: 9, col: 1 },CellSpot { row: 9, col: 1 })
             s.sheet.field.commit("=AVERAGE(",0)
             s.sheet.typed()
-            s.sheet.point(Spot { row: 1, col: 1 },Spot { row: 6, col: 1 })
+            s.sheet.point(CellSpot { row: 1, col: 1 },CellSpot { row: 6, col: 1 })
         }
         "menu" => s.popup = Popup { key: "sheet-cells", at: ui.Rect.new(420.0,380.0,0.0,0.0), items: s.sheet.cell_items(), width: 230.0 }
         "chart" => s.sheet.pick_drawing(0)
@@ -158,13 +169,13 @@ priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFile
         "chart-insert" => s.popup = Popup { key: "sheet-chart", at: ui.Rect.new(720.0,85.0,30.0,30.0), items: chart_items() }
         "numbers" => s.popup = Popup { key: "sheet-numbers", at: tools, items: number_items(s.sheet.style_at(s.sheet.picked.at).number_format), width: 260.0 }
         "fill" => s.popup = Popup { key: "sheet-fill", at: ui.Rect.new(400.0,85.0,30.0,30.0), card: .SheetFill, width: SWATCHES_WIDE }
-        "find" => { s.sheet.choose(Spot { row: 1, col: 0 },Spot { row: 1, col: 0 }); s.sheet_do(.Find); s.sheet.find.text.set("re"); s.sheet.search(true) }
+        "find" => { s.sheet.choose(CellSpot { row: 1, col: 0 },CellSpot { row: 1, col: 0 }); s.sheet_do(.Find); s.sheet.find.text.set("re"); s.sheet.search(true) }
         "filter" => {
             s.sheet_action(.Tab(2))
             let _ = s.sheet_change(sheet_op("add_table").text("range","Orders!A1:D49").done())
             let _ = s.sheet_change(r##"{"op":"auto_filter","range":"Orders!A1:D49","columns":[{"column":"B","values":["Tea","Cocoa"]}]}"##)
-            let .Some((area,rules)) = s.sheet.filter_at(Spot { row: 0, col: 1 }) else { return }
-            s.sheet.filter = s.sheet.filter_values(Spot { row: 0, col: 1 },area,rules)
+            let .Some((area,rules)) = s.sheet.filter_at(CellSpot { row: 0, col: 1 }) else { return }
+            s.sheet.filter = s.sheet.filter_values(CellSpot { row: 0, col: 1 },area,rules)
             s.popup = Popup { key: "sheet-filter", at: ui.Rect.new(150.0,166.0,16.0,16.0), card: .SheetFilter, width: FILTER_WIDE }
         }
         "slicers" | "slicer" | "slicer-style" | "slicer-pivots" | "slicer-level" => {
@@ -172,7 +183,7 @@ priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFile
             for op in VISITS { ops.push(op.replace("ROWS",visits())) }
             let _ = s.sheet_changes(ops)
             s.sheet_action(.Tab(3))
-            s.sheet.choose(Spot { row: 9, col: 0 },Spot { row: 9, col: 0 })
+            s.sheet.choose(CellSpot { row: 9, col: 0 },CellSpot { row: 9, col: 0 })
             if pose != "slicers" { s.sheet.pick_drawing(1) }
             if pose == "slicer-level" { s.sheet.pick_drawing(2) }
             let at = ui.Rect.new(640.0,320.0,30.0,30.0)
@@ -186,7 +197,7 @@ priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFile
         "pivot-new" => { s.sheet_action(.Tab(2)); s.sheet_action(.Pivot(.Toggle)) }
         "pivot" | "pivot-field" | "pivot-value" | "pivot-filter" => {
             s.sheet_action(.Tab(2))
-            s.sheet.choose(Spot { row: 4, col: 6 },Spot { row: 4, col: 6 })
+            s.sheet.choose(CellSpot { row: 4, col: 6 },CellSpot { row: 4, col: 6 })
             let at = ui.Rect.new(960.0,340.0,220.0,32.0)
             match pose {
                 "pivot-field" => s.popup = Popup { key: "sheet-pivot-rows-0", at, items: chip_items(s.sheet,.Rows,0,"sheet-pivot-rows-0",at), width: PIVOT_MENU, right: true }

@@ -6,7 +6,7 @@ const FILTER_ROWS: u64 = 200
 
 struct FilterCard {
     /// The header cell.
-    at: Spot = Spot {},
+    at: CellSpot = CellSpot {},
     area: sheet_model.Area = sheet_model.Area {},
     values: Vec<(str,bool)> = [],
     /// There were more different values than a filter may list.
@@ -16,7 +16,7 @@ struct FilterCard {
 }
 
 /// The area that the filter button of a cell belongs to, with its rules.
-fn SheetView.filter_at(v: SheetView, at: Spot) -> Option<(sheet_model.Area,Vec<sheet_model.FilterColumn>)> {
+fn SheetView.filter_at(v: SheetView, at: CellSpot) -> Option<(sheet_model.Area,Vec<sheet_model.FilterColumn>)> {
     let page = v.page()
     if page.auto_filter is .Some(area) && area.top == at.row && area.contains(at.row,at.col) { return .Some((area,page.filter_rules.clone())) }
     for table in page.tables {
@@ -30,16 +30,16 @@ fn SheetView.filter_at(v: SheetView, at: Spot) -> Option<(sheet_model.Area,Vec<s
 }
 
 /// Where the button of a header cell is, on paper.
-priv fn SheetView.filter_button(v: SheetView, at: Spot) -> drawing.Rect {
+priv fn SheetView.filter_button(v: SheetView, at: CellSpot) -> drawing.Rect {
     let r = v.paper(sheet_model.Area.cell(at.row,at.col))
     let side = std.num.min(12.0,r.h-1.0)
     drawing.Rect { x: r.x+std.num.max(r.w-side-1.5,0.0), y: r.y+r.h-side-1.0, w: side, h: side }
 }
 
 /// Header cells with a filter button in a pane.
-priv fn SheetView.filters_in(v: SheetView, pane: SheetPane) -> Vec<(Spot,bool)> {
+priv fn SheetView.filters_in(v: SheetView, pane: SheetPane) -> Vec<(CellSpot,bool)> {
     let page = v.page()
-    let found: Vec<(Spot,bool)> = []
+    let found: Vec<(CellSpot,bool)> = []
     if page.auto_filter.is_none() && page.tables.is_empty() { return found }
     let m = v.metrics()
     let u = v.unit()
@@ -53,7 +53,7 @@ priv fn SheetView.filters_in(v: SheetView, pane: SheetPane) -> Vec<(Spot,bool)> 
         for col in std.num.max(area.left,sight.left)..std.num.min(area.right,sight.right)+1 {
             let wide = m.x(col+1)-m.x(col)
             if wide < 14.0 { continue }
-            found.push((Spot { row: area.top, col },rules.any({ rule => rule.col == col-area.left })))
+            found.push((CellSpot { row: area.top, col },rules.any({ rule => rule.col == col-area.left })))
         }
     }
     found
@@ -73,7 +73,7 @@ fn filter_buttons(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) 
 }
 
 /// Opens the card when a press in the grid hits the button of a cell.
-fn State.press_filter(mut s: State, x: f32, y: f32, spot: Spot) -> bool {
+fn State.press_filter(mut s: State, x: f32, y: f32, spot: CellSpot) -> bool {
     let .Some((area,rules)) = s.sheet.filter_at(spot) else { return false }
     let r = s.sheet.filter_button(spot)
     let (px,py) = s.sheet.paper_at(x,y)
@@ -90,7 +90,7 @@ fn State.press_filter(mut s: State, x: f32, y: f32, spot: Spot) -> bool {
 }
 
 /// The different values of a column as the cells show them, and which of them are shown now.
-fn SheetView.filter_values(v: SheetView, at: Spot, area: sheet_model.Area, rules: Vec<sheet_model.FilterColumn>) -> FilterCard {
+fn SheetView.filter_values(v: SheetView, at: CellSpot, area: sheet_model.Area, rules: Vec<sheet_model.FilterColumn>) -> FilterCard {
     let card = FilterCard { at, area }
     let chosen: Option<std.Set<str>> = .None
     let blanks = true

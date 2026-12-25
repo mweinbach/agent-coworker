@@ -200,7 +200,7 @@ priv fn below_line(mut items: Vec<MenuItem>, rows: Vec<MenuItem>) {
     }
 }
 
-priv fn asks(label: str, kind: PivotAsk, field: u32, checked: bool = false) -> MenuItem { MenuItem { label: label.clone(), checked, msg: .Sheet(.Pivot(.Ask { kind, field })) } }
+priv fn needs_answer(label: str, kind: PivotAsk, field: u32, checked: bool = false) -> MenuItem { MenuItem { label: label.clone(), checked, msg: .Sheet(.Pivot(.Ask { kind, field })) } }
 
 priv fn leads_to(label: str, which: PivotMenu, key: str, at: ui.Rect) -> MenuItem { MenuItem { label: label.clone(), leads: true, msg: .Sheet(.Pivot(.Menu { which, key: key.clone(), at })) } }
 
@@ -278,13 +278,13 @@ priv fn field_items(g: SheetView, mut items: Vec<MenuItem>, pivot: sheet_model.P
             let ways: [(str,sheet_model.PivotOrder,str); 2] = [("largest",.Descending,"descending"),("smallest",.Ascending,"ascending")]
             for o in ways { items.push(MenuItem { label: "$value, ${o.0} first", checked: own.order == o.1 && own.order_by == .Some(by.to_u32()), msg: g.pivot_wish(field_settings(name,"\"sort\":\"${o.2}\",\"sort_by\":${quoted(value)}")) }) }
         }
-        if !pivot.data.is_empty() && !fields_across(pivot,field).is_empty() { items.push(asks(if list is .Rows { "Sort by one column…" } else { "Sort by one row…" },.Sort,field,!own.order_in.is_empty())) }
+        if !pivot.data.is_empty() && !fields_across(pivot,field).is_empty() { items.push(needs_answer(if list is .Rows { "Sort by one column…" } else { "Sort by one row…" },.Sort,field,!own.order_in.is_empty())) }
     }
     let rows: Vec<MenuItem> = [MenuItem { label: "Choose items…", msg: .Sheet(.Pivot(.Items(field))) }]
     if !(list is .Filters) {
-        rows.push(asks("Filter…",.Filter,field))
+        rows.push(needs_answer("Filter…",.Filter,field))
         let kept = cache.fields[field.to_u64()]
-        if kept.is_stored && kept.group.is_none() { rows.push(asks("Calculated item…",.Item,field)) }
+        if kept.is_stored && kept.group.is_none() { rows.push(needs_answer("Calculated item…",.Item,field)) }
         let axis = if list is .Rows { pivot.rows } else { pivot.columns }
         let inner = false
         for n in at+1..axis.len() { if axis[n] is .Field(_) { inner = true } }
@@ -372,7 +372,7 @@ fn SheetView.pivot_menu(g: SheetView, which: PivotMenu) -> Vec<MenuItem> {
                 if s.0.needs_item() { settings.push(",\"base_item\":\"previous\"") }
                 items.push(MenuItem { label: s.1.clone(), checked: own.show_as == s.0, msg: g.pivot_wish(value_settings(pivot,cache,at,settings)) })
             }
-            below_line(mut items,[asks("Choose what to compare with…",.Compare { at },own.field)])
+            below_line(mut items,[needs_answer("Choose what to compare with…",.Compare { at },own.field)])
         }
         .Group { list, at } => if pivot_field_at(pivot,list,at) is .Some(field) {
             let name = pivot.field_name(cache,field)
@@ -381,7 +381,7 @@ fn SheetView.pivot_menu(g: SheetView, which: PivotMenu) -> Vec<MenuItem> {
                 let on = if now is .Some(group) && group.kind is .Steps(own) { step.1 == if own.by is .Range { sheet_model.full_precision(own.interval) } else { "[\"${own.by.name()}\"]" } } else { false }
                 items.push(MenuItem { label: step.0.clone(), checked: on, msg: g.pivot_wish(field_settings(name,"\"group\":{\"by\":${step.1}}")) })
             }
-            items.push(asks("Other groups…",.Group,field))
+            items.push(needs_answer("Other groups…",.Group,field))
             if now.is_some() { below_line(mut items,[MenuItem { label: "Ungroup", msg: g.pivot_wish(field_settings(name,"\"group\":null")) }]) }
         }
     }
@@ -415,7 +415,7 @@ priv fn more_items(g: SheetView, at: ui.Rect) -> Vec<MenuItem> {
     rows.clear()
     for f in flags { rows.push(MenuItem { label: f.0.clone(), checked: f.2, msg: g.pivot_wish("\"${f.1}\":${!f.2}") }) }
     below_line(mut items,rows)
-    below_line(mut items,[asks("Calculated field…",.Field,0),leads_to("Add slicer",.Slicer,"sheet-pivot-more",at)])
+    below_line(mut items,[needs_answer("Calculated field…",.Field,0),leads_to("Add slicer",.Slicer,"sheet-pivot-more",at)])
     below_line(mut items,[move delete])
     items
 }
@@ -433,8 +433,6 @@ fn SheetView.pivot_rows(v: SheetView) -> Vec<MenuItem> {
 
 // What the panel does
 
-fn pivot_text_key() -> ui.Id { in_window("shell").child("main").child("sheet").child("middle").child("pivots") }
-
 /// Changes pivot tables. The one in use stays in use, also when it no longer reaches the chosen cell.
 priv fn State.make_pivot(mut s: State, ops: Vec<str>) -> bool needs { drawing_fonts.FontFiles } {
     if !s.sheet_commit() { return false }
@@ -443,7 +441,7 @@ priv fn State.make_pivot(mut s: State, ops: Vec<str>) -> bool needs { drawing_fo
     if s.sheet.pivot().is_some() || name == "" { return true }
     for pivot in s.sheet.page().pivots {
         if pivot.name != name { continue }
-        let to = Spot { row: pivot.area.top, col: pivot.area.left }
+        let to = CellSpot { row: pivot.area.top, col: pivot.area.left }
         s.sheet.choose(to,to)
         s.sheet.reveal_spot(to)
         break
@@ -464,7 +462,7 @@ fn SheetView.start_pivot_task(mut v: SheetView, task: PivotTask, text: str, focu
     v.pivots.text.set(text)
     v.pivots.text.select_all()
     v.pivots.closed = false
-    if focus != "" { v.focus_on = .Some(pivot_text_key().child(focus)) }
+    if focus != "" { v.focus_on = ["middle","pivots",focus.clone()] }
 }
 
 fn State.pivot_do(mut s: State, move what: PivotDo) needs { drawing_fonts.FontFiles } {
@@ -580,8 +578,8 @@ priv fn State.submit_pivot(mut s: State) needs { drawing_fonts.FontFiles } {
                 let n: u64 = 1
                 while s.sheet.book().sheets.any({ sheet => sheet.name.lower() == "pivot$n" }) { n += 1 }
                 if !s.make_pivot([sheet_op("create_pivot").raw("source",source).text("sheet","Pivot$n").done()]) { return }
-                for i in 0..s.sheet.book().sheets.len() { if s.sheet.book().sheets[i].name == "Pivot$n" { s.show_tab(i); break } }
-                s.sheet.choose(Spot { row: 2, col: 0 },Spot { row: 2, col: 0 })
+                for i in 0..s.sheet.book().sheets.len() { if s.sheet.book().sheets[i].name == "Pivot$n" { s.turn_to_sheet(i); break } }
+                s.sheet.choose(CellSpot { row: 2, col: 0 },CellSpot { row: 2, col: 0 })
             } else {
                 let at = s.sheet.picked.at
                 if !s.make_pivot([sheet_op("create_pivot").raw("source",source).text("at",s.sheet.place(sheet_model.Area.cell(at.row,at.col))).done()]) { return }
@@ -675,7 +673,7 @@ fn pivot_panel(s: State, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
 
 /// The name of what the panel shows, with a cross that ends it.
 fn pivot_header(mut v: ui.View<Msg>, p: Paint, title: str) {
-    v.row("header",ui.Box { h: .Fixed { pt: SHEET_NAME_ROW }, align: .Center, pad: ui.Insets { left: 16.0, right: 7.0 } }) { mut v =>
+    v.row("header",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets { left: 16.0, right: 7.0 } }) { mut v =>
         caption(mut v,"title",title,p.text,14.0,1,true)
         glyph(mut v,p,"close","x","Cancel",false,.Sheet(.Pivot(.Cancel)))
     }
@@ -724,7 +722,7 @@ priv fn pivot_fields(s: State, mut v: ui.View<Msg>, p: Paint) {
     let pivot = g.page().pivots[i]
     let cache = cache_at(g.book(),pivot)
     let fixed = pivot.why_fixed(cache)
-    v.row("header",ui.Box { h: .Fixed { pt: SHEET_NAME_ROW }, align: .Center, pad: ui.Insets { left: 16.0, right: 7.0 } }) { mut v =>
+    v.row("header",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets { left: 16.0, right: 7.0 } }) { mut v =>
         caption(mut v,"title",pivot.name,p.text,14.0,1,true)
         if !g.read_only {
             if pivot.why_only_excel(cache).is_none() { glyph(mut v,p,"refresh","rotate-cw","Refresh",false,.Sheet(.Pivot(.Refresh))) }
@@ -761,7 +759,7 @@ priv fn pivot_list(s: State, mut v: ui.View<Msg>, p: Paint, pivot: sheet_model.P
             let filtered = !(list is .Values) && pivot_field_at(pivot,list,at) is .Some(field) && hides_items(pivot,field)
             let shown = if filtered { "${names[at]} (filtered)" } else { names[at].clone() }
             let key = "sheet-pivot-${list.key()}-$at"
-            filled_choice(mut v,p,key,"${names[at]} in ${list.key()}",shown,s.popup.key == key,usable)
+            filled_choice(mut v,p,key,shown,s.popup.key == key,usable)
             if usable { opens_popup(mut v) { r => Popup { key: key.clone(), at: r, items: chip_items(g,list,at,key,r), width: PIVOT_MENU, right: true } } }
         }
     }

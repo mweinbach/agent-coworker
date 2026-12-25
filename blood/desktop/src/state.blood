@@ -12,7 +12,7 @@ enum Section { Connectors, ProtocolServers, General, Models, Tools, Defaults, Me
 enum Link { Offline, Starting, Open }
 
 @derive(Copy, Eq)
-enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress }
+enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter }
 
 @derive(Copy,Eq)
 enum Mode { Main, Quick, Utility, Thread }
@@ -27,12 +27,15 @@ struct State {
     collector: Marker = .Disabled,
     persist_projects: bool = true,
     auto_start: bool = true,
+    choosing_first_project: bool = false,
     home: str = "",
     server: str = "",
     endpoint: str = "",
     link: Link = .Offline,
     screen: Page = .Chat,
     settings: Section = .General,
+    importer: ConversationImport = ConversationImport {},
+    backups: BackupPanel = BackupPanel {},
     remote: RemoteAccess = RemoteAccess {},
     next_mobile_host: str = "",
     phone_relay: Option<client.Relay> = .None,
@@ -86,6 +89,9 @@ struct State {
     rename: ui.TextField = ui.TextField {},
     edit: ui.TextField = ui.TextField {},
     model_input: ui.TextField = ui.TextField {},
+    next_provider: str = "",
+    next_model: str = "",
+    behavior: Behavior = Behavior {},
     model: str = "",
     provider: str = "",
     choices: Vec<Model> = [],
@@ -99,7 +105,7 @@ struct State {
     waiting: bool = false,
     starting: bool = false,
     running: str = "",
-    elapsed: str = "",
+    usage: UsageBook = UsageBook {},
     prompt: Option<Decision> = .None,
     questions: Vec<Decision> = [],
     pending: std.BTreeMap<str,Pending> = std.BTreeMap.new(),
@@ -176,6 +182,10 @@ enum Effect {
 }
 
 enum Msg {
+    ConversationImport(ImportAction),
+    Backup(BackupAction),
+    Usage(UsageAction),
+    Behavior(BehaviorEdit), InheritModel,
     Remote(RemoteAction),
     RetryTool(RowKey), InspectText(RowKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
     UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
@@ -205,6 +215,12 @@ fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
 }
 
 fn State.act(mut s: State, move msg: Msg) {
+    if s.backups.writing() && msg is .Workspace(_) | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
+        s.error = "Wait for the backup operation to finish first."
+        return
+    }
+    if s.backups.review.is_some() && !(msg is .Backup(_)) { s.backups.review = .None }
+    if s.choosing_first_project { s.project_intent(move msg); return }
     if s.preview.layout.is_some() {
         if msg is .UndoFile | .RedoFile { s.preview.close_layout() }
         if msg is .ChangeBlock(_) | .GridMove(_,_) | .WalkCells(_,_) | .EditEmpty(_,_) | .Sheet(_) | .CommitEdit { return }
@@ -214,6 +230,9 @@ fn State.act(mut s: State, move msg: Msg) {
         s.drawer = false
     }
     match move msg {
+        .ConversationImport(action) => s.import_action(move action)
+        .Backup(action) => s.backup_action(move action)
+        .Usage(action) => s.usage_action(move action)
         .Remote(action) => s.remote_action(move action)
         .Error(error) => s.error = move error
         .Dismiss => { s.error = ""; s.info = "" }
@@ -280,7 +299,8 @@ fn State.act(mut s: State, move msg: Msg) {
             s.screen = page
             s.query.set("")
             s.highlighted = 0
-            if page is .Settings | .Models | .Onboarding { s.study_models() }
+            if page == .Settings { s.load_section() }
+            else if page is .Models | .Onboarding { s.study_models() }
         }
         .Topics => s.show_topics = !s.show_topics
         .Settings(tab) => {
@@ -288,12 +308,10 @@ fn State.act(mut s: State, move msg: Msg) {
             s.disconnect_for = ""
             s.screen = .Settings
             s.settings = tab
-            if tab is .Agents | .Connectors | .ProtocolServers | .Memory { s.read_resources() }
-            if tab == .Tools { s.read_extensions() }
-            if tab is .Models { s.study_models() }
+            s.load_section()
         }
         .New => { s.mode = if s.mode is .Thread { .Main } else { s.mode }; s.select("") }
-        .Refresh => s.refresh()
+        .Refresh => if s.backup_page() { s.read_backups() } else { s.refresh() }
         .HistoryPage(older) => s.browse_chats(older)
         .Select(id) => s.select(id)
         .Command(name) => s.run_command(name)
@@ -316,6 +334,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Text { input, value } => {
             let value = shorten(value, 4096)
             match input {
+                .BackupFilter => s.filter_backups(value)
                 .Search | .Find => { s.query.set(value); s.highlighted = 0 }
                 .NewMemory => s.memory_draft.set(value)
                 .Answer => s.answer.set(value)
@@ -361,13 +380,17 @@ fn State.act(mut s: State, move msg: Msg) {
             s.reset_send()
             s.generation += 1
             s.root = path
+            s.behavior = Behavior {}
             s.track_project(s.root)
             s.screen = .Chat
             s.active = ""
+            s.usage = UsageBook {}
+            s.for_next_chat()
             s.chats.clear()
             s.chat_range = ChatRange {}
             s.list_generation += 1
             s.browser = Browser {}
+            s.backups = BackupPanel {}
             s.extensions = Registry {}
             s.resources = Catalog {}
             s.memory_draft.set("")
@@ -386,6 +409,13 @@ fn State.act(mut s: State, move msg: Msg) {
             s.reconnect = true
             s.effects.push(.Remember)
         }
+        .Behavior(edit) => s.behavior_change(move edit)
+        .InheritModel => {
+            s.next_model = ""
+            s.next_provider = ""
+            s.for_next_chat()
+            s.effects.push(.Remember)
+        }
         .Reconnect => {
             if s.running != "" || s.waiting || s.prompt.is_some() {
                 s.error = "Finish this turn before reconnecting."
@@ -393,9 +423,9 @@ fn State.act(mut s: State, move msg: Msg) {
         }
         .UseModel(i) => {
             let .Some(model) = s.choices.get_view(i) else { return }
-            s.provider = model.provider.clone()
             s.model_input.set(model.id)
-            s.set_model()
+            let requested = model.provider.clone()
+            s.switch_model(requested)
         }
         .SetModel => s.set_model()
         .ToggleTools => { s.cancel_attachment_send(); s.tools = !s.tools; s.effects.push(.Remember) }
@@ -447,6 +477,9 @@ fn State.act(mut s: State, move msg: Msg) {
         }
         .More => s.feed.more()
     }
+    if s.importer.active() && (!s.import_page_open() || s.reconnect) {
+        if s.importer.stage != .Applying || s.importer.root != s.root { s.importer = ConversationImport {} }
+    }
 }
 
 /// Dynamic keys are tree ordered. Drafts never move between workspaces or threads.
@@ -493,13 +526,16 @@ fn State.select(mut s: State, id: str) {
         s.widget = Widget {}
     }
     s.generation += 1
+    s.usage.switch_chat(id)
     s.running = ""
     s.title = "New chat"
+    if id.is_empty() { s.for_next_chat() }
     for chat in s.chats {
         if chat.id == id {
             s.title = chat.title.clone()
             s.provider = chat.provider.clone()
             s.model = chat.model.clone()
+            s.model_input.set(s.model)
         }
     }
     s.rename.set(s.title)

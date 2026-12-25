@@ -1,0 +1,348 @@
+/// One connection owns the catalog, selection and in-flight operation.
+/// Each mutation returns a new full catalog. Nothing is changed optimistically.
+namespace desktop
+
+const BACKUP_PAGE_SIZE: u64 = 6
+const BACKUP_FILE_PAGE: u64 = 12
+const BACKUP_SETTINGS: str = "cowork/session/state/read"
+const BACKUP_DEFAULT: str = "cowork/session/defaults/apply"
+
+@derive(Copy,Eq)
+enum BackupOp { List, Save, Delta, Restore, DeleteCheckpoint, DeleteEntry }
+
+fn BackupOp.method(op: BackupOp) -> str {
+    let suffix = match op {
+        .List => "read"
+        .Save => "checkpoint"
+        .Delta => "delta/read"
+        .Restore => "restore"
+        .DeleteCheckpoint => "deleteCheckpoint"
+        .DeleteEntry => "deleteEntry"
+    }
+    "cowork/backups/workspace/$suffix"
+}
+
+struct BackupRequest { token: str, op: BackupOp, key: BackupKey, previous_count: u64 = 0 }
+
+struct BackupReview {
+    ticket: u64, revision: u64, workspace: str, key: BackupKey, op: BackupOp,
+}
+
+struct BackupPanel {
+    root: str = "",
+    revision: u64 = 0,
+    request: Option<BackupRequest> = .None,
+    review: Option<BackupReview> = .None,
+    history: BackupHistory = BackupHistory {},
+    loaded: bool = false,
+    selected: Option<u64> = .None,
+    filter: ui.TextField = ui.TextField {},
+    visible: Vec<u64> = [],
+    delta: Option<protocol.WorkspaceBackupDeltaEvent> = .None,
+    file_start: u64 = 0,
+    notice: str = "",
+    problem: str = "",
+    config_token: str = "",
+    config_owner: str = "",
+    enabled: Option<bool> = .None,
+    applying: Option<bool> = .None,
+    config_error: bool = false,
+}
+
+enum BackupAction {
+    Refresh,
+    Default(u64,bool),
+    Select(u64,u64),
+    Files(u64,u64),
+    Save(u64,str),
+    Inspect(u64),
+    Review(u64,BackupOp),
+    Cancel(u64),
+    Confirm(u64,BackupOp),
+}
+
+fn is_backup_rpc(p: Pending) -> bool {
+    p.method.starts_with("cowork/backups/workspace/")
+        || ((p.method == BACKUP_SETTINGS || p.method == BACKUP_DEFAULT) && p.value.starts_with("backup:"))
+}
+
+fn State.backup_page(s: State) -> bool { s.screen == .Settings && s.settings == .Backups }
+
+fn BackupPanel.writing(b: BackupPanel) -> bool {
+    b.applying.is_some() || (b.request is .Some(q) && !(q.op is .List | .Delta))
+}
+
+fn BackupPanel.current(b: BackupPanel) -> Option<view Snapshot> {
+    let .Some(i) = b.selected else { return .None }
+    b.history.rows.get_view(i)
+}
+
+fn BackupPanel.review_matches(b: BackupPanel, review: BackupReview) -> bool {
+    if review.workspace != b.root || review.revision != b.revision { return false }
+    b.current() is .Some(row) && row.key == review.key && row.can_review(review.op)
+}
+
+fn Snapshot.can_review(row: Snapshot, op: BackupOp) -> bool {
+    match op {
+        .Restore => row.status == .Ready
+        .DeleteCheckpoint => row.key.checkpoint.is_some() && row.trigger != .Initial
+        .DeleteEntry => row.key.checkpoint.is_none()
+        _ => false
+    }
+}
+
+fn State.backup_blocker(s: State, op: BackupOp) -> str {
+    if s.running != "" || s.waiting || s.starting || s.loading || s.prompt.is_some() {
+        return "Finish the current turn before changing backups."
+    }
+    if op == .Restore && (s.pending_file_changes() || s.browser.busy || !s.attachments.is_empty()) {
+        return "Finish opening files, save or discard file edits and remove draft attachments before restoring."
+    }
+    ""
+}
+
+fn State.first_backup_target(s: State) -> str {
+    if s.active != "" { return if backup_id(s.active) { s.active.clone() } else { "" } }
+    for chat in s.chats { if !chat.archived && backup_id(chat.id) { return chat.id.clone() } }
+    ""
+}
+
+fn State.read_backups(mut s: State) {
+    if !s.backup_page() || s.backups.writing() { return }
+    s.backups = BackupPanel { root: s.root.clone() }
+    if s.link != .Open || s.reconnect { return }
+    if !std.path.is_abs(s.root) || !backup_text(s.root,4096) {
+        s.backups.problem = "Choose a project with a readable absolute path."
+        return
+    }
+    s.issue_backup(.List,BackupKey {})
+    let params = loose.object([("cwd",loose.text(s.root))])
+    if s.issue(BACKUP_SETTINGS,params,"","backup:${s.serial+1}") {
+        s.backups.config_token = "backup:${s.serial}"
+    } else { s.backups.config_error = true }
+}
+
+fn State.filter_backups(mut s: State, query: str) {
+    if !s.backup_page() || s.backups.root != s.root || !s.backups.loaded || s.backups.writing() { return }
+    s.update_backup_filter(query)
+}
+
+priv fn State.update_backup_filter(mut s: State, query: str) {
+    s.backups.filter.set(shorten(query,96))
+    let q = s.backups.filter.value.trim().lower()
+    let matches: Vec<u64> = []
+    for i in 0..s.backups.history.rows.len() {
+        let r = s.backups.history.rows[i]
+        if q == "" || r.title.lower().contains(q) || r.key.session.lower().contains(q)
+            || r.label().lower().contains(q) || r.reason().lower().contains(q) { matches.push(i) }
+    }
+    s.backups.visible = move matches
+    let index = s.backups.visible.get_cloned(0)
+    s.choose_backup(index)
+}
+
+priv fn State.choose_backup(mut s: State, at: Option<u64>) {
+    s.serial += 1
+    s.backups.revision = s.serial
+    s.backups.selected = at
+    s.backups.review = .None
+    s.backups.delta = .None
+    s.backups.file_start = 0
+    s.backups.problem = ""
+    if s.backups.request is .Some(req) && req.op == .Delta { s.backups.request = .None }
+}
+
+fn State.backup_action(mut s: State, move action: BackupAction) {
+    if !s.backup_page() || s.link != .Open || s.reconnect || s.verifying_exit || s.discard_requested || s.backups.writing() { return }
+    if action is .Refresh { s.read_backups(); return }
+    if s.backups.root != s.root { s.backups.review = .None; return }
+    let revision = s.backups.revision
+    if action is .Cancel(ticket) {
+        if s.backups.review is .Some(review) && review.ticket == ticket { s.backups.review = .None }
+        return
+    }
+    if action is .Confirm(ticket,op) {
+        // A confirmation is one use. Never derive its target from a label, a
+        // list position alone, or the current conversation.
+        let .Some(review) = std.mem.take(mut s.backups.review) else { return }
+        if ticket != review.ticket || op != review.op || !s.backups.review_matches(review)
+            || !s.backups.loaded || s.backups.request.is_some() { return }
+        s.issue_backup(op,review.key)
+        return
+    }
+    s.backups.review = .None
+    if action is .Default(stamp,on) {
+        if stamp != revision || !s.backups.loaded || s.backups.enabled != .Some(!on) || s.backups.config_token != "" || s.backups.request.is_some() { return }
+        let patch = loose.object([("backupsEnabled",loose.flag(on))])
+        let body = loose.object([("cwd",loose.text(s.root)),("config",patch)])
+        if s.issue(BACKUP_DEFAULT,body,"","backup:${s.serial+1}") {
+            s.backups.config_token = "backup:${s.serial}"
+            s.backups.applying = .Some(on)
+            s.backups.config_error = false
+            s.backups.notice = ""
+        }
+        return
+    }
+    if !s.backups.loaded { return }
+    if action is .Select(stamp,at) {
+        if stamp == revision && at < s.backups.history.rows.len() && s.backups.visible.contains(at) {
+            s.choose_backup(.Some(at))
+        }
+        return
+    }
+    if s.backups.request.is_some() { return }
+    match move action {
+        .Files(stamp,start) => if stamp == revision && s.backups.delta is .Some(d) && start < d.files.len() {
+            s.backups.file_start = start
+        }
+        .Save(stamp,id) => {
+            if stamp != revision || !backup_id(id) { return }
+            if s.backups.current() is .Some(row) {
+                if row.key.session != id || row.status != .Ready { return }
+            } else if !s.backups.history.rows.is_empty() || id != s.first_backup_target() { return }
+            s.issue_backup(.Save,BackupKey { session: move id })
+        }
+        .Inspect(stamp) => {
+            if stamp != revision { return }
+            let .Some(row) = s.backups.current() else { return }
+            if row.status != .Ready || row.key.checkpoint.is_none() { return }
+            let key = row.key.clone()
+            s.issue_backup(.Delta,key)
+        }
+        .Review(stamp,op) => {
+            if stamp != revision { return }
+            let .Some(row) = s.backups.current() else { return }
+            if !row.can_review(op) { return }
+            let key = row.key.clone()
+            let reason = s.backup_blocker(op)
+            if reason != "" { s.backups.problem = reason; return }
+            s.serial += 1
+            s.backups.problem = ""
+            s.backups.review = .Some(BackupReview {
+                ticket: s.serial, revision, op, workspace: s.root.clone(), key,
+            })
+        }
+        _ => {}
+    }
+}
+
+priv fn State.issue_backup(mut s: State, op: BackupOp, key: BackupKey) {
+    let block = if op is .List | .Delta { "" } else { s.backup_blocker(op) }
+    if block != "" { s.backups.problem = block; return }
+    let count = if s.backups.current() is .Some(row) { row.checkpoints } else { 0 }
+    let body = std.json.object()
+    body.push("cwd",loose.text(s.root))
+    if op != .List { body.push("targetSessionId",loose.text(key.session)) }
+    // Absence means restore the original. No null, empty or placeholder id.
+    if key.checkpoint is .Some(point) { body.push("checkpointId",loose.text(point)) }
+    s.backups.notice = ""
+    s.backups.problem = ""
+    s.backups.delta = .None
+    s.backups.file_start = 0
+    if s.issue(op.method(),body.finish(),"","backup:${s.serial+1}") {
+        s.backups.request = .Some(BackupRequest { token: "backup:${s.serial}", op, key: key.clone(), previous_count: count })
+        if op == .Restore {
+            // Invalidate clean previews and old file-worker completions even
+            // if the server disconnects after committing the restore.
+            s.browser = Browser {}
+            s.preview = Document {}
+            s.edit.set("")
+        }
+    }
+}
+
+priv fn State.owns_backup(s: State, p: Pending) -> bool {
+    if s.link != .Open || s.reconnect || s.root != s.backups.root { return false }
+    if p.method == BACKUP_SETTINGS || p.method == BACKUP_DEFAULT {
+        return p.value == s.backups.config_token && (p.method == BACKUP_DEFAULT) == s.backups.applying.is_some()
+    }
+    s.backups.request is .Some(q) && q.token == p.value && p.method == q.op.method()
+}
+
+fn State.backup_failed(mut s: State, p: Pending) {
+    if !s.owns_backup(p) { return }
+    if p.method == BACKUP_SETTINGS || p.method == BACKUP_DEFAULT {
+        s.backups.config_token = ""
+        s.backups.applying = .None
+        s.backups.enabled = .None
+        s.backups.config_error = true
+        return
+    }
+    let .Some(q) = std.mem.take(mut s.backups.request) else { return }
+    s.backups.review = .None
+    s.backups.delta = .None
+    s.backups.problem = match q.op {
+        .List => "Couldn’t verify backup history for this folder. Refresh to try again."
+        .Delta => "Couldn’t verify the changes for this checkpoint. Refresh and select it again."
+        .Restore => "Restore status unknown. Check the project and refresh its history before trying again."
+        _ => "Couldn’t verify the backup change. Refresh and check the history before retrying."
+    }
+    if q.op != .Delta {
+        s.backups.history = BackupHistory {}
+        s.backups.loaded = false
+        s.backups.selected = .None
+        s.backups.visible.clear()
+    }
+}
+
+priv fn BackupRequest.matches(q: BackupRequest, rows: Vec<Snapshot>) -> bool {
+    match q.op {
+        .List => true
+        // Both a manual save and a restore add a checkpoint. An echoed
+        // pre-mutation list is not sufficient evidence that either happened.
+        .Save | .Restore => rows.any(|r| r.key == q.key && r.checkpoints > q.previous_count && r.status == .Ready)
+        .DeleteCheckpoint => rows.any(|r| r.key.session == q.key.session && r.checkpoints < q.previous_count)
+            && !rows.any(|r| r.key == q.key)
+        .DeleteEntry => !rows.any(|r| r.key.session == q.key.session)
+        .Delta => false
+    }
+}
+
+fn State.backup_result(mut s: State, p: Pending, data: std.json.Value) {
+    if !s.owns_backup(p) { return }
+    if p.method == BACKUP_SETTINGS || p.method == BACKUP_DEFAULT {
+        let config = if p.method == BACKUP_SETTINGS { backup_default(data,s.root) } else { backup_default_event(get(data,"event")) }
+        let .Some((owner,on)) = config else { s.backup_failed(p); return }
+        if (s.backups.applying is .Some(expected) && (on != expected || owner != s.backups.config_owner))
+            || (s.backups.history.owner is .Some(session) && owner != session) { s.backup_failed(p); return }
+        s.backups.config_token = ""
+        s.backups.config_owner = owner
+        s.backups.enabled = .Some(on)
+        s.backups.applying = .None
+        return
+    }
+    let .Some(q) = s.backups.request else { return }
+    if q.op == .Delta {
+        if !(s.backups.current() is .Some(row) && row.key == q.key) { s.backup_failed(p); return }
+        let .Some(delta) = backup_delta(data,q.key,s.backups.history.owner) else { s.backup_failed(p); return }
+        s.backups.delta = .Some(move delta)
+        s.backups.request = .None
+        return
+    }
+    let .Some(history) = backup_history(data,s.root,s.launch) else { s.backup_failed(p); return }
+    if history.owner is .Some(id) && s.backups.config_owner != "" && id != s.backups.config_owner {
+        s.backup_failed(p)
+        return
+    }
+    if (s.backups.history.owner.is_some() && history.owner != s.backups.history.owner)
+        || !q.matches(history.rows) { s.backup_failed(p); return }
+    let op = q.op
+    let session = q.key.session.clone()
+    s.backups.request = .None
+    s.backups.history = move history
+    s.backups.loaded = true
+    s.update_backup_filter("")
+    if op is .Save | .Restore {
+        for i in 0..s.backups.history.rows.len() {
+            if s.backups.history.rows[i].key.session == session { s.backups.selected = .Some(i); break }
+        }
+    }
+    s.backups.notice = match op {
+        .Save => "Checkpoint saved."
+        .Restore => "Workspace restored. Check the safety checkpoint before making further changes."
+        .DeleteCheckpoint => "Checkpoint deleted."
+        .DeleteEntry => "Backup and checkpoints deleted."
+        _ => ""
+    }
+    if op == .Restore { s.scan_starters() }
+}

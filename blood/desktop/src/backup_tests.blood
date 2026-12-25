@@ -1,0 +1,469 @@
+namespace desktop
+
+test "Backups opens only for an online project and always starts with a read" {
+    let s = State { root: "/Example/Launch notes" }
+    s.act(.Settings(.Backups))
+    assert s.effects.is_empty() && s.backups.review.is_none()
+    s.link = .Open
+    s.act(.Settings(.Backups))
+    assert s.effects.len() == 2 && s.backups.request is .Some(req) && req.op == .List
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    let packet = std.json.Value.parse(frame)?
+    assert string(packet,"method") == "cowork/backups/workspace/read"
+    assert string(get(packet,"params"),"cwd") == s.root
+}
+
+test "Backups fixtures display real semantic controls and require a separate confirmation at wide and narrow sizes" {
+    for name in ["settings-backups","backup-restore"] {
+        let s = fixture(name)
+        assert s.screen == .Settings && s.settings == .Backups && s.effects.is_empty()
+        assert s.backups.loaded && s.backups.enabled == .Some(true)
+        assert s.backups.history.rows.len() == 4 && s.backups.selected == .Some(0)
+        for width in [360.0f32,520.0f32,1200.0f32] {
+            let w = ui.Scene.open<Msg>(4096,width,740.0)
+            let host = ui.FakeShell {}
+            let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+            assert semantic_ids_ok(w)
+            let tree = accessibility_tree(w)
+            assert tree.contains("Backups") && tree.contains("cp-0003")
+            if name == "backup-restore" {
+                assert tree.contains("Restore workspace files?") && tree.contains("Restore files") && tree.contains("Cancel")
+                assert tree.contains("/Example/Launch notes") && tree.contains("thread") && !tree.contains("Delete checkpoint…")
+            } else {
+                assert tree.contains("Create checkpoint") && tree.contains("Inspect delta")
+                assert tree.contains("Restore checkpoint…") && tree.contains("Delete checkpoint…")
+                assert tree.contains("Saved changes") && tree.contains("Roadmap.csv")
+                assert !tree.contains("Restore files")
+            }
+        }
+    }
+}
+
+priv fn sent_backup(s: State) -> std.json.Value {
+    let .Some(.Send(raw)) = s.effects.get_cloned(s.effects.len()-1) else { assert false; return .Null }
+    std.json.Value.parse(raw) ?? .Null
+}
+
+priv fn answer_backup(mut s: State, data: std.json.Value) {
+    let packet = sent_backup(s)
+    let id = string(packet,"id")
+    assert s.pending.contains(id)
+    s.receive(client.answer(.Text(id),data))
+}
+
+priv fn backup_review_ticket(mut s: State, op: BackupOp) -> u64 {
+    let sent = s.effects.len()
+    s.act(.Backup(.Review(s.backups.revision,op)))
+    assert s.effects.len() == sent
+    let .Some(review) = s.backups.review else { assert false; return 0 }
+    assert review.op == op && review.workspace == s.root && s.backups.review_matches(review)
+    review.ticket
+}
+
+priv fn change_backup_json(old: str, new: str) -> std.json.Value {
+    std.json.Value.parse(sample_backup_list().encode().replace(old,new)) ?? .Null
+}
+
+test "Backups history orders the original separately and binds manual actions to the selected saved session" {
+    let s = fixture("settings-backups")
+    assert s.backups.history.rows[0].key.checkpoint == .Some("cp-0003")
+    assert s.backups.history.rows[2].trigger == .Initial
+    assert s.backups.history.rows[3].key.checkpoint.is_none()
+    s.active = "another-chat"
+    let stamp = s.backups.revision
+    s.act(.Backup(.Save(stamp,"another-chat")))
+    assert s.effects.is_empty()
+    s.act(.Backup(.Save(stamp,"thread")))
+    let frame = sent_backup(s)
+    assert string(frame,"method") == "cowork/backups/workspace/checkpoint"
+    let params = get(frame,"params")
+    assert params == loose.object([("cwd",loose.text(s.root)),("targetSessionId",loose.text("thread"))])
+    let .Ok(.BackupsWorkspaceCheckpoint(_)) = try protocol.Request.of(string(frame,"method"),.Some(params.clone())) else { assert false; return }
+    assert s.backups.writing() && s.effects.len() == 1
+    s.act(.Backup(.Save(stamp,"thread")))
+    s.act(.Backup(.Refresh))
+    s.act(.Workspace("/Example/Other"))
+    assert s.effects.len() == 1 && s.root == "/Example/Launch notes"
+}
+
+test "Backups never issues a restore without a current single-use workspace, session, snapshot and operation approval" {
+    let s = fixture("settings-backups")
+    s.act(.Backup(.Confirm(0,.Restore)))
+    assert s.effects.is_empty()
+    let stale = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Cancel(stale)))
+    s.act(.Backup(.Confirm(stale,.Restore)))
+    assert s.effects.is_empty()
+    let wrong_kind = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Confirm(wrong_kind,.DeleteCheckpoint)))
+    assert s.effects.is_empty()
+    let selected = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Select(s.backups.revision,1)))
+    s.act(.Backup(.Confirm(selected,.Restore)))
+    assert s.effects.is_empty() && s.backups.review.is_none()
+    let history = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Refresh))
+    let pending = s.effects.len()
+    s.act(.Backup(.Confirm(history,.Restore)))
+    assert s.effects.len() == pending
+    assert s.backups.request is .Some(req) && req.op == .List
+    let t = fixture("settings-backups")
+    let unauthorised = backup_review_ticket(mut t,.Restore)
+    t.root = "/Example/Other"
+    t.act(.Backup(.Confirm(unauthorised,.Restore)))
+    assert t.effects.is_empty()
+    let latest = fixture("settings-backups")
+    let before_leave = backup_review_ticket(mut latest,.Restore)
+    latest.act(.Navigate(.Chat))
+    latest.act(.Backup(.Confirm(before_leave,.Restore)))
+    assert latest.backups.review.is_none() && latest.effects.is_empty()
+    let lost = fixture("backup-restore")
+    let .Some(review) = lost.backups.review else { assert false; return }
+    let old_ticket = review.ticket
+    lost.closed("test disconnect")
+    lost.link = .Open
+    lost.act(.Backup(.Confirm(old_ticket,.Restore)))
+    assert lost.effects.is_empty() && lost.backups.review.is_none()
+}
+
+test "Backups restore specifies an exact checkpoint, keeps the original id absent and consumes consent once" {
+    for at in [0u64,3] {
+        let s = fixture("settings-backups")
+        s.act(.Backup(.Select(s.backups.revision,at)))
+        let ticket = backup_review_ticket(mut s,.Restore)
+        assert s.effects.is_empty()
+        s.act(.Backup(.Confirm(ticket,.Restore)))
+        s.act(.Backup(.Confirm(ticket,.Restore)))
+        assert s.backups.writing() && s.backups.review.is_none() && s.effects.len() == 1
+        let req = sent_backup(s)
+        assert string(req,"method") == "cowork/backups/workspace/restore"
+        let args = get(req,"params")
+        assert string(args,"targetSessionId") == "thread" && string(args,"cwd") == s.root
+        if at == 0 { assert string(args,"checkpointId") == "cp-0003" }
+        else { assert args.get_view("checkpointId").is_none() }
+        let .Ok(params) = try wire.decode<protocol.BackupsWorkspaceRestoreParams>(args) else { assert false; return }
+        assert params.target_session_id == "thread" && params.cwd == .Some(s.root.clone())
+        assert params.checkpoint_id == if at == 0 { .Some("cp-0003") } else { .None }
+        assert s.backups.notice == ""
+    }
+}
+
+test "Backups rechecks unsaved files, attachments and active turns at the final restore click" {
+    for reason in 0..5 {
+        let s = fixture("settings-backups")
+        let ticket = backup_review_ticket(mut s,.Restore)
+        match reason {
+            0 => s.running = "turn"
+            1 => s.preview.dirty = true
+            2 => s.attachments = ["/Example/Launch notes/synthetic.png"]
+            3 => s.browser.busy = true
+            _ => s.waiting = true
+        }
+        s.act(.Backup(.Confirm(ticket,.Restore)))
+        assert s.effects.is_empty() && !s.backups.problem.is_empty() && s.backups.review.is_none()
+        if reason == 1 { assert s.preview.dirty }
+        s.running = ""
+        s.waiting = false
+        s.browser.busy = false
+        s.preview.dirty = false
+        s.attachments.clear()
+        s.act(.Backup(.Confirm(ticket,.Restore)))
+        assert s.effects.is_empty()
+    }
+}
+
+test "Backups delete checkpoint and entry never reuse a restore ticket or allow deleting the initial checkpoint" {
+    let s = fixture("settings-backups")
+    let stale = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Select(s.backups.revision,2)))
+    s.act(.Backup(.Review(s.backups.revision,.DeleteCheckpoint)))
+    s.act(.Backup(.Review(s.backups.revision,.DeleteEntry)))
+    assert s.backups.review.is_none() && s.effects.is_empty()
+    s.act(.Backup(.Select(s.backups.revision,0)))
+    let ticket = backup_review_ticket(mut s,.DeleteCheckpoint)
+    s.act(.Backup(.Confirm(ticket,.DeleteCheckpoint)))
+    let outgoing = sent_backup(s)
+    assert string(outgoing,"method") == "cowork/backups/workspace/deleteCheckpoint"
+    assert string(get(outgoing,"params"),"checkpointId") == "cp-0003"
+    let t = fixture("settings-backups")
+    t.act(.Backup(.Select(t.backups.revision,3)))
+    let entry = backup_review_ticket(mut t,.DeleteEntry)
+    t.act(.Backup(.Confirm(stale,.Restore)))
+    assert t.effects.is_empty()
+    let next = backup_review_ticket(mut t,.DeleteEntry)
+    assert next != entry
+    t.act(.Backup(.Confirm(next,.DeleteEntry)))
+    let frame = sent_backup(t)
+    assert string(frame,"method") == "cowork/backups/workspace/deleteEntry"
+    assert get(frame,"params") == loose.object([("cwd",loose.text(t.root)),("targetSessionId",loose.text("thread"))])
+    let empty = loose.object([("event",loose.object([
+        ("type",loose.text("workspace_backups")),("workspacePath",loose.text(t.root)),
+        ("sessionId",loose.text("fixture-control")),("backups",loose.list([])),
+    ]))])
+    answer_backup(mut t,empty)
+    assert !t.backups.writing() && t.backups.loaded && t.backups.history.rows.is_empty()
+    assert t.backups.notice.contains("deleted") && !t.backups.problem.contains("private")
+}
+
+test "Backups ignores superseded list, configuration, delta and cross-workspace replies" {
+    let s = State { root: "/Example/Launch notes", link: .Open, active: "thread" }
+    s.act(.Settings(.Backups))
+    s.act(.Backup(.Refresh))
+    assert s.effects.len() == 4
+    s.receive(client.answer(.Text("desktop-1"),sample_backup_list()))
+    s.receive(client.answer(.Text("desktop-2"),sample_backup_settings()))
+    assert !s.backups.loaded && s.backups.enabled.is_none() && s.backups.request.is_some()
+    s.receive(client.answer(.Text("desktop-4"),sample_backup_settings()))
+    s.receive(client.answer(.Text("desktop-3"),sample_backup_list()))
+    assert s.backups.loaded && s.backups.enabled == .Some(true)
+    s.effects.clear()
+    let revision = s.backups.revision
+    s.act(.Backup(.Inspect(revision)))
+    let delta = sent_backup(s)
+    assert string(delta,"method") == "cowork/backups/workspace/delta/read"
+    s.act(.Backup(.Select(revision,1)))
+    assert s.backups.request.is_none() && s.backups.delta.is_none()
+    s.receive(client.answer(.Text(string(delta,"id")),sample_backup_delta()))
+    assert s.backups.delta.is_none() && s.backups.problem == ""
+    s.act(.Backup(.Inspect(revision)))
+    assert s.effects.len() == 1
+    s.act(.Backup(.Inspect(s.backups.revision)))
+    answer_backup(mut s,sample_backup_delta())
+    assert s.backups.delta.is_none() && s.backups.problem != "" && s.backups.loaded
+    s.act(.Backup(.Refresh))
+    let id = "desktop-${s.serial-1}"
+    s.act(.Workspace("/Example/New folder"))
+    assert s.backups.request.is_none() && s.backups.root == ""
+    s.receive(client.answer(.Text(id),sample_backup_list()))
+    assert s.backups.history.rows.is_empty() && !s.backups.loaded
+}
+
+test "Backups search, target selection, scope reversal, duplicate errors and disconnection never reuse another delta" {
+    let s = fixture("settings-backups")
+    assert s.backups.delta is .Some(d) && d.files.len() == 3
+    s.act(.Text { input: .BackupFilter, value: "cp-0001" })
+    assert s.backups.delta.is_none() && s.backups.selected == .Some(2) && s.backups.visible.len() == 1
+    s.act(.Backup(.Select(s.backups.revision,0)))
+    assert s.backups.selected == .Some(2)
+    s.act(.Text { input: .BackupFilter, value: "no active matches" })
+    s.act(.Backup(.Save(s.backups.revision,s.active.clone())))
+    assert s.backups.current().is_none() && s.effects.is_empty()
+    s.act(.Text { input: .BackupFilter, value: "MANUAL" })
+    assert s.backups.selected == .Some(0)
+    s.act(.Backup(.Inspect(s.backups.revision)))
+    let frame = sent_backup(s)
+    let wrong = std.json.Value.parse(sample_backup_delta().encode().replace("thread","different"))?
+    answer_backup(mut s,wrong)
+    assert s.backups.delta.is_none() && s.backups.request.is_none() && s.backups.problem != ""
+    s.receive(client.answer(.Text(string(frame,"id")),sample_backup_delta()))
+    assert s.backups.delta.is_none()
+    s.act(.Backup(.Inspect(s.backups.revision)))
+    let id = string(sent_backup(s),"id")
+    s.receive(protocol.refuse(.Some(.Text(id)),protocol.Fault.new(-32602,"private unverified /home path")))
+    assert s.backups.request.is_none() && !s.backups.problem.contains("private") && s.error == ""
+    assert s.backups.delta.is_none()
+    s.act(.Backup(.Inspect(s.backups.revision)))
+    let open = sent_backup(s)
+    s.closed("")
+    s.receive(client.answer(.Text(string(open,"id")),sample_backup_delta()))
+    assert s.backups.history.rows.is_empty() && s.backups.delta.is_none() && s.pending.is_empty()
+}
+
+test "Backups rejects malformed, ambiguous, cross-project, oversized and duplicate identities before they become actions" {
+    let base = "/Example/Launch notes"
+    for bad in ["", "cp-0001", "original", "..", " cp-0003", "cp-0003 ", "a/b", "a\\b", "x".repeat(256), "left\u{202e}right"] {
+        assert backup_history(change_backup_json("cp-0003",bad),base,"fixture").is_none()
+    }
+    let duplicate = get(get(sample_backup_list(),"event"),"backups")
+    let row = duplicate.at(0)?
+    let bad = loose.object([("event",loose.object([
+        ("type",loose.text("workspace_backups")),("workspacePath",loose.text(base)),("backups",loose.list([row.clone(),row.clone()])),
+    ]))])
+    assert backup_history(bad,base,"fixture").is_none()
+    for wrong in [
+        change_backup_json("workspace_backups","unknown"),
+        change_backup_json("2026-12-22","not a date"),
+        change_backup_json("fixture-control","bad\nsession"),
+        change_backup_json("tar_gz","future"),
+        change_backup_json("thread","../outside"),
+        change_backup_json("cp-0002","cp-0003"),
+        sample_backup_delta(),loose.object([]),
+    ] { assert backup_history(wrong,base,"fixture").is_none() }
+    assert backup_history(sample_backup_list(),"/Example/Other","fixture").is_none()
+    assert backup_history(sample_backup_list(),"","fixture").is_none()
+    let excess = loose.object([("event",loose.object([("backups",loose.list([loose.object([
+        ("checkpoints",loose.list([number(i) for i in 0..1025]))
+    ])]))]))])
+    assert backup_history(excess,base,"fixture").is_none()
+    let s = fixture("backup-restore")
+    s.act(.Backup(.Refresh))
+    s.receive(client.answer(.Text("desktop-${s.serial-1}"),wrong_workspace()))
+    assert !s.backups.loaded && s.backups.history.rows.is_empty() && s.backups.review.is_none() && !s.backups.problem.is_empty()
+}
+
+priv fn wrong_workspace() -> std.json.Value {
+    change_backup_json("/Example/Launch notes","/Example/Other")
+}
+
+test "Backups delta checks session, checkpoint, file limits, safe labels and exact counts before showing any server text" {
+    let key = BackupKey { session: "thread", checkpoint: .Some("cp-0003") }
+    let owner = Option.Some("fixture-control")
+    let valid = sample_backup_delta().encode()
+    for (part,replacement) in [("cp-0003","cp-0004"),("thread","wrong"),("fixture-control","another-workspace"),("added\":1","added\":0")] {
+        assert valid.contains(part)
+        let corrupt = std.json.Value.parse(valid.replace(part,replacement))?
+        assert backup_delta(corrupt,key,owner).is_none()
+    }
+    let over = loose.object([("event",loose.object([("files",loose.list([number(i) for i in 0..201]))]))])
+    assert backup_delta(over,key,owner).is_none()
+    let file = std.json.Value.parse(valid.replace("Roadmap.csv","README\\nRestore now"))?
+    let .Some(masked) = backup_delta(file,key,owner) else { assert false; return }
+    assert masked.files[1].path == "[Name omitted]"
+    let truncated = valid.replace("added\":1","added\":109").replace("truncated\":false","truncated\":true")
+    let .Some(first) = backup_delta(std.json.Value.parse(truncated)?,key,owner) else { assert false; return }
+    assert first.truncated && first.counts.added == 109
+}
+
+test "Backups default issues a scoped config-only patch, checks effective readback and does not invent an offline setting" {
+    let s = fixture("settings-backups")
+    s.act(.Backup(.Default(s.backups.revision,false)))
+    let frame = sent_backup(s)
+    assert string(frame,"method") == "cowork/session/defaults/apply"
+    let body = get(frame,"params")
+    let .Ok(.SessionDefaultsApply(args)) = try protocol.Request.of(string(frame,"method"),.Some(body.clone())) else { assert false; return }
+    assert args.cwd == .Some(s.root.clone()) && args.thread_id.is_none()
+    assert args.config is .Some(conf) && conf.backups_enabled == .Some(false)
+    assert s.backups.enabled == .Some(true) && s.backups.applying == .Some(false)
+    let config = std.json.Value.parse(r#"{"event":{"type":"session_config","sessionId":"fixture-control","config":{"backupsEnabled":false,"defaultBackupsEnabled":false}}}"#)?
+    answer_backup(mut s,config)
+    assert !s.backups.writing() && s.backups.enabled == .Some(false)
+    s.act(.Backup(.Default(s.backups.revision,true)))
+    answer_backup(mut s,config)
+    assert s.backups.config_error && s.backups.enabled.is_none() && s.backups.loaded
+    let n = s.effects.len()
+    s.act(.Backup(.Default(s.backups.revision,true)))
+    assert s.effects.len() == n
+}
+
+test "Backups Escape cancels review in place and never approves by pressing Return" {
+    let s = fixture("backup-restore")
+    let scene = ui.Scene.open<Msg>(4096,520.0,760.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    scene.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
+    assert s.effects.is_empty() && s.backups.review.is_some()
+    scene.input_with(mut s,.Key { key: .Escape, mods: ui.Mods {} },draw,on_scene)
+    assert s.backups.review.is_none() && s.effects.is_empty() && s.backup_page()
+}
+
+priv fn checkpoint_after_save() -> std.json.Value {
+    let .Ok(reply) = try wire.decode<protocol.WorkspaceBackupsResult>(sample_backup_list()) else { return .Null }
+    reply.event.backups[0].checkpoints.push(protocol.BackupCheckpoint {
+        id: "cp-0004", index: 4, created_at: "2026-12-24T16:40:00Z", trigger: .Manual, changed: true, patch_bytes: 80,
+    })
+    std.json.Value.parse(wire.encode<protocol.WorkspaceBackupsResult>(reply)) ?? .Null
+}
+
+test "Backups save and confirmed restore accept only fresh server catalogs that contain the requested session and safety point" {
+    for op in [BackupOp.Save,BackupOp.Restore] {
+        let s = fixture("settings-backups")
+        if op == .Save { s.act(.Backup(.Save(s.backups.revision,"thread"))) }
+        else {
+            let ticket = backup_review_ticket(mut s,.Restore)
+            s.act(.Backup(.Confirm(ticket,.Restore)))
+        }
+        assert s.backups.writing() && s.backups.delta.is_none() && s.backups.notice.is_empty()
+        answer_backup(mut s,checkpoint_after_save())
+        assert s.backups.loaded && s.backups.problem == "" && !s.backups.writing()
+        assert s.backups.current() is .Some(row) && row.key.checkpoint == .Some("cp-0004")
+        assert s.backups.history.rows.len() == 5
+        assert s.backups.notice.contains(if op == .Restore { "restored" } else { "saved" })
+        let old = fixture("settings-backups")
+        if op == .Save { old.act(.Backup(.Save(old.backups.revision,"thread"))) }
+        else {
+            let ticket = backup_review_ticket(mut old,.Restore)
+            old.act(.Backup(.Confirm(ticket,.Restore)))
+        }
+        answer_backup(mut old,sample_backup_list())
+        assert !old.backups.loaded && !old.backups.problem.is_empty() && old.backups.notice.is_empty()
+        assert old.backups.history.rows.is_empty() && old.backups.review.is_none()
+    }
+}
+
+test "Backups an empty list offers only a live saved thread and a checkpoint error can be retried only after a refresh" {
+    let s = State { root: "/Example/Launch notes", link: .Open, active: "fixture-thread" }
+    s.act(.Settings(.Backups))
+    let empty = loose.object([("event",loose.object([
+        ("type",loose.text("workspace_backups")),("workspacePath",loose.text(s.root)),("backups",loose.list([])),
+    ]))])
+    s.receive(client.answer(.Text("desktop-1"),empty))
+    s.receive(client.answer(.Text("desktop-2"),sample_backup_settings()))
+    assert s.backups.loaded && s.backups.visible.is_empty()
+    let stamp = s.backups.revision
+    s.act(.Backup(.Save(stamp,"not-current")))
+    assert s.effects.len() == 2
+    s.act(.Backup(.Save(stamp,"fixture-thread")))
+    let sent = sent_backup(s)
+    assert string(get(sent,"params"),"targetSessionId") == s.active
+    s.receive(protocol.refuse(.Some(.Text(string(sent,"id"))),protocol.Fault.new(-32602,"/private/message")))
+    assert !s.backups.writing() && !s.backups.loaded && !s.backups.problem.is_empty() && !s.backups.problem.contains("private")
+    s.act(.Backup(.Save(stamp,"fixture-thread")))
+    assert s.effects.len() == 3
+    s.act(.Backup(.Refresh))
+    assert s.backups.request is .Some(req) && req.op == .List
+    s.receive(client.answer(.Text("desktop-${s.serial-1}"),sample_backup_list()))
+    assert s.backups.loaded && s.backups.problem == ""
+}
+
+test "Backups a queue refusal consumes the review, and errors and unexpected snapshots neither retry nor report a successful delete" {
+    let s = fixture("backup-restore")
+    let .Some(review) = s.backups.review else { assert false; return }
+    let token = review.ticket
+    for _ in 0..128 { s.effects.push(.Remember) }
+    s.act(.Backup(.Confirm(token,.Restore)))
+    assert !s.backups.writing() && s.backups.review.is_none() && s.error != ""
+    s.effects.clear()
+    s.act(.Backup(.Confirm(token,.Restore)))
+    assert s.effects.is_empty()
+    let t = fixture("settings-backups")
+    let ticket = backup_review_ticket(mut t,.DeleteCheckpoint)
+    t.act(.Backup(.Confirm(ticket,.DeleteCheckpoint)))
+    answer_backup(mut t,sample_backup_list())
+    assert !t.backups.loaded && t.backups.notice == "" && t.backups.review.is_none()
+    assert t.backups.problem != "" && t.effects.len() == 1
+    t.act(.Backup(.Confirm(ticket,.DeleteCheckpoint)))
+    assert t.effects.len() == 1
+}
+
+test "Backups selection, ticket, workspace path and turn changes invalidate stale controls without discarding a local document" {
+    let s = fixture("settings-backups")
+    let ticket = backup_review_ticket(mut s,.Restore)
+    let first = s.backups.revision
+    s.act(.Backup(.Select(first,3)))
+    let other = backup_review_ticket(mut s,.Restore)
+    assert ticket != other
+    s.act(.Backup(.Confirm(ticket,.Restore)))
+    assert s.effects.is_empty()
+    let .Some(key) = s.backups.current() else { assert false; return }
+    assert key.key.checkpoint.is_none()
+    s.act(.Backup(.Review(first,.Restore)))
+    assert s.backups.review.is_none()
+    let previous = backup_review_ticket(mut s,.Restore)
+    s.act(.Backup(.Refresh))
+    s.receive(client.answer(.Text("desktop-${s.serial-1}"),sample_backup_list()))
+    s.act(.Backup(.Confirm(previous,.Restore)))
+    assert s.effects.len() == 2
+    s.act(.Backup(.Review(s.backups.revision,.Save)))
+    s.act(.Backup(.Review(s.backups.revision,.List)))
+    assert s.backups.review.is_none()
+    let t = fixture("settings-backups")
+    let danger = backup_review_ticket(mut t,.Restore)
+    t.preview = Document { path: "/Example/Launch notes/notes.md", dirty: true }
+    t.act(.Backup(.Confirm(danger,.Restore)))
+    assert t.preview.dirty && t.effects.is_empty() && t.backups.review.is_none()
+    let u = fixture("settings-backups")
+    let interrupted = backup_review_ticket(mut u,.Restore)
+    u.act(.Backup(.Confirm(interrupted,.Restore)))
+    u.closed("")
+    assert u.info.contains("Backup change interrupted") && u.backups.request.is_none()
+}

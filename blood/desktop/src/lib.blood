@@ -59,7 +59,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 s.active = args[i].clone()
                 s.side = false
             }
-            "--dir" => s.root = args[i].clone()
+            "--dir" => {
+                if !project_path(args[i]) { std.sys.Stdio.eprintln("Choose an absolute project folder."); return 2 }
+                s.root = args[i].clone()
+            }
             "--home" => s.home = args[i].clone()
             "--server" => s.server = args[i].clone()
             "--allow-phone-relay" => {
@@ -90,8 +93,9 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             }
         }
     }
-    s.root = std.path.resolve(if s.root == "" { "." } else { s.root.clone() }) ?? ""
-    if !std.path.is_abs(s.root) || (s.home != "" && !std.path.is_abs(s.home)) {
+    let explicit = s.root != ""
+    let folder = std.path.resolve(if explicit { s.root.clone() } else { "." }) ?? ""
+    if (explicit && !project_path(folder)) || !std.path.is_abs(s.home) {
         std.sys.Stdio.eprintln("Use absolute workspace and home paths.")
         return 2
     }
@@ -100,14 +104,21 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
-    if s.mode != .Main { s.screen = .Chat }
-    else if !s.profile_loaded && s.screen is .Chat { s.screen = .Onboarding }
-    s.path.set(s.root)
     let r = ui.app.Runner.open<u8,Msg>()
     defer r.close()
     r.set_quit_policy(.Ask)
+    // Run the project picker before allocating any worker, listener or model catalog.
+    while !s.quit && s.choosing_first_project {
+        r.set_idle_wait_ms(750)
+        if !r.next(mut s, shell, window, update) { return 0 }
+        let actions = std.mem.take(mut s.effects)
+        for e in move actions {
+            if e is .Folder && !s.quit && s.choosing_first_project { s.choose(true); r.invalidate(0) }
+        }
+    }
     s.reconnect = true
     while !s.quit && s.reconnect {
         s.reconnect = false

@@ -1,0 +1,374 @@
+/// Pure sidecar frames and actual native controls, with no provider or account.
+namespace desktop
+
+priv fn usage_state(stopped: bool = false) -> State {
+    let s = State { active: "one", title: "Plan", root: "/Example", link: .Open, screen: .Settings, settings: .Usage }
+    s.usage_snapshot(example_usage_read(s.active,example_usage(s.active,stopped)))
+    s
+}
+
+priv fn usage_notice(id: str, usage: std.json.Value) -> std.json.Value {
+    loose.object([("type",loose.text("session_usage")), ("sessionId",loose.text(id)), ("usage",usage.clone())])
+}
+
+priv fn receive_usage(mut s: State, id: str, u: std.json.Value) {
+    let params = usage_notice(id,u)
+    s.receive(loose.object([("method",loose.text("cowork/session/usage")),("params",params)]).encode())
+}
+
+priv fn usage_request(s: State) -> std.json.Value fails { std.json.Bad } {
+    let .Send(raw) = s.effects[s.effects.len()-1] else { assert false; return .Null }
+    std.json.Value.parse(raw)?
+}
+
+priv fn usage_reply(mut s: State, id: str, data: std.json.Value) {
+    s.receive(loose.object([("id",loose.text(id)),("result",data.clone())]).encode())
+}
+
+test "usage snapshot, last turn and wire events stay separate and scoped to this chat" {
+    let s = usage_state()
+    let .Some(c) = s.usage.current else { assert false; return }
+    assert c.tokens == .Some(22900) && c.input == .Some(19600) && c.output == .Some(3300)
+    assert c.cache == .Some(1400) && c.cost == .Some(1.75)
+    assert s.usage.last is .Some(n) && n.tokens == .Some(854)
+    assert s.usage.status is .Some(b) && b.warning_triggered && !b.stop_triggered
+    assert usage_amount(s.usage.editor.warning.value) == .Some(1.50)
+    assert usage_amount(s.usage.editor.stop.value) == .Some(3.00)
+    receive_usage(mut s,"another",example_usage("another",true))
+    receive_usage(mut s,"one",example_usage("two",true))
+    assert !s.usage.stopped() && s.usage.recent.len() == 1
+    s.receive(r#"{"method":"cowork/session/turnUsage","params":{"sessionId":"one","turnId":"t1","usage":{"promptTokens":1000,"completionTokens":24,"totalTokens":1024}}}"#)
+    assert s.usage.last is .Some(t) && t.tokens == .Some(1024)
+    assert s.usage.current is .Some(total) && total.tokens == .Some(22900)
+    receive_usage(mut s,"one",example_usage("one",true))
+    assert s.usage.stopped()
+    assert s.usage.recent.len() == 1 && s.usage.recent[0].count.cost == .Some(3.40)
+    s.act(.Compose("Keep this draft"))
+    s.act(.Send)
+    assert s.effects.is_empty() && s.draft.value == "Keep this draft"
+    assert !s.can_retry_tool()
+}
+
+test "usage edits validate thresholds and wait for a bounded matching response" {
+    let s = usage_state()
+    let stamp = s.generation
+    s.act(.Usage(.Edit { stamp, stop: false, text: "4" }))
+    s.act(.Usage(.Save(stamp)))
+    assert s.usage.editor.error != "" && s.effects.is_empty()
+    s.act(.Usage(.Edit { stamp, stop: true, text: "5" }))
+    s.act(.Usage(.Save(stamp)))
+    let req = usage_request(s)?
+    assert string(req,"method") == "cowork/session/usageBudget/set"
+    let args = get(req,"params")
+    assert string(args,"threadId") == "one"
+    assert usage_usd(args,"warnAtUsd") == .Some(4.0) && usage_usd(args,"stopAtUsd") == .Some(5.0)
+    s.act(.Usage(.Save(stamp)))
+    assert s.effects.len() == 1 && s.usage.status is .Some(b) && b.warn_at_usd == .Some(1.50)
+    let id = string(req,"id")
+    usage_reply(mut s,id,loose.object([("event",usage_notice("wrong",example_usage("wrong")))]))
+    assert s.usage.editor.error != "" && s.usage.editor.saving == "" && !s.usage.editor.saved
+    assert s.usage.status is .Some(b) && b.warn_at_usd == .Some(1.50)
+    for text in ["-1","nan","1.1.1","1e25","5,000","-0.1","9".repeat(33),"1\n2"] {
+        assert usage_amount(text).is_none()
+    }
+    assert usage_amount(" 0.125 ") == .Some(0.125)
+    assert usage_amount("0") == .Some(0.0)
+}
+
+test "usage fields render through native controls at wide and narrow sizes" {
+    for name in ["settings-usage","usage-models","usage-limit","usage-error"] {
+        for width in [1200.0f32,520.0,375.0] {
+            let s = fixture(name)
+            s.feed.settle()
+            let w = ui.Scene.open<Msg>(8192,width,700.0)
+            let host = ui.FakeShell {}
+            for _ in 0..6 {
+                let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+                if !s.feed.measured(w) { break }
+                w.invalidate()
+            }
+            assert semantic_ids_ok(w)
+            assert w.node_count() < 1024 && s.effects.is_empty()
+            let labels = accessibility_tree(w)
+            if name == "usage-limit" {
+                assert labels.contains("Spending limit reached")
+            } else {
+                assert labels.contains("Spending limits")
+                if name == "usage-error" { assert labels.contains("valid usage snapshot") }
+                else { assert labels.contains("Save limits") }
+            }
+        }
+    }
+}
+
+priv fn adjust_usage(v: std.json.Value, key: str, replacement: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { assert false; return .Null }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != key { out.push(keys[i],values[i].clone()) }
+    }
+    out.push(key,replacement)
+    out.finish()
+}
+
+test "usage refresh never replaces feed rows, transcript cursor or a newer live event" {
+    let s = usage_state()
+    s.feed.record("turn","piece",.Agent,"Cowork","Live","",false)
+    s.act(.Usage(.Refresh))
+    let req = usage_request(s)?
+    assert string(req,"method") == "thread/read"
+    assert get(get(req,"params"),"includeTurns").as_bool() == .Some(false)
+    assert !s.loading && s.usage.reading != ""
+    s.act(.Usage(.Refresh))
+    assert s.effects.len() == 1
+    receive_usage(mut s,"one",example_usage("one",true))
+    usage_reply(mut s,string(req,"id"),example_usage_read("one",example_usage("one")))
+    assert s.usage.stopped() && s.usage.reading == ""
+    assert s.feed.rows.len() == 1 && s.feed.rows[0].text == "Live" && s.effects.len() == 1
+    let old = adjust_usage(example_usage("one"),"updatedAt",loose.text("2026-01-02T02:03:04Z"))
+    receive_usage(mut s,"one",old)
+    assert s.usage.stopped() && s.usage.current is .Some(count) && count.cost == .Some(3.40)
+    s.act(.Usage(.Refresh))
+    let check = usage_request(s)?
+    usage_reply(mut s,string(check,"id"),example_usage_read("wrong",example_usage("wrong")))
+    assert s.usage.notice != "" && !s.can_edit_budget() && s.usage.stopped()
+    s.act(.Usage(.Refresh))
+    let again = usage_request(s)?
+    usage_reply(mut s,string(again,"id"),example_usage_read("one",example_usage("one")))
+    assert s.can_edit_budget() && !s.usage.stopped() && s.usage.notice == ""
+}
+
+test "usage action and pending replies cannot follow a switch, same-id reopen or project change" {
+    let s = usage_state(true)
+    s.chats = [Chat { id: "one", title: "Plan" },Chat { id: "two", title: "Invoice" }]
+    s.act(.Usage(.DropStop(s.generation)))
+    let req = usage_request(s)?
+    let args = get(req,"params")
+    assert args.get_view("stopAtUsd") is .Some(.Null)
+    assert args.get_view("warnAtUsd").is_none() && s.usage.stopped()
+    let stale = s.generation
+    s.act(.Select("two"))
+    assert s.active == "two" && s.usage.current.is_none() && s.usage.last.is_none() && s.usage.status.is_none()
+    assert !s.usage.stopped() && s.usage.editor.warning.value == "" && s.usage.editor.saving == ""
+    let read = usage_request(s)?
+    let read_id = string(read,"id")
+    usage_reply(mut s,read_id,example_usage_read("two",example_usage("two")))
+    assert s.usage.current.is_some() && s.usage.recent.len() == 2
+    s.act(.Select("one"))
+    let reopen = usage_request(s)?
+    let reopen_id = string(reopen,"id")
+    usage_reply(mut s,reopen_id,example_usage_read("one",example_usage("one",true)))
+    assert s.active == "one" && s.usage.stopped()
+    let old = loose.object([("event",usage_notice("one",example_usage("one")))])
+    usage_reply(mut s,string(req,"id"),old)
+    assert s.usage.stopped() && !s.usage.editor.saved && s.usage.editor.error.is_empty()
+    s.screen = .Settings
+    s.settings = .Usage
+    let list = s.effects.len()
+    s.act(.Usage(.Edit { stamp: stale,stop: true,text: "" }))
+    s.act(.Usage(.DropStop(stale)))
+    assert s.effects.len() == list && !s.usage.editor.edited
+    s.act(.Workspace("/Another"))
+    assert s.active == "" && s.usage.recent.is_empty() && s.usage.current.is_none() && s.usage.last.is_none()
+    assert !s.usage.stopped()
+}
+
+test "usage aggregates per provider and model, with one row per root, bounded and project local" {
+    let s = usage_state()
+    receive_usage(mut s,"one",example_usage("one"))
+    let r = s.usage_report()
+    assert r.sessions == 1 && r.providers.len() == 2 && r.models.len() == 2
+    assert r.totals.tokens == .Some(22900) && r.totals.cost == .Some(1.75)
+    assert r.providers[0].label == "openai" && r.providers[0].sessions == 1
+    assert r.models[0].totals.tokens == .Some(14100)
+    assert r.providers[1].totals.cost == .Some(0.25)
+    s.usage.switch_chat("child")
+    s.active = "child"
+    s.usage_snapshot(example_usage_read("child",example_usage("child"),"agent"))
+    receive_usage(mut s,"child",example_usage("child"))
+    assert !s.usage.root_chat && s.usage.current.is_some() && s.usage.recent.len() == 1
+    for i in 0..USAGE_CHATS+2 {
+        let id = "chat-$i"
+        s.usage.switch_chat(id)
+        s.active = id.clone()
+        s.title = "Chat $i"
+        s.usage_snapshot(example_usage_read(id,example_usage(id)))
+        assert s.usage.recent.len() <= USAGE_CHATS
+    }
+    let many = s.usage_report()
+    assert many.sessions == USAGE_CHATS
+    assert many.providers.len() == 2 && many.providers[0].sessions == USAGE_CHATS
+    assert many.models.len() == 2 && many.models[1].sessions == USAGE_CHATS
+    assert many.totals.tokens == .Some(22900 * USAGE_CHATS)
+    assert many.totals.cost == .Some(1.75 * USAGE_CHATS.to_f64())
+    assert many.chats.len() == USAGE_CHATS
+    assert !s.usage.recent.any({ row => row.id == "one" || row.id == "child" })
+}
+
+test "usage unpriced and malformed values never become free or wrap counts" {
+    let s = usage_state()
+    let sample = example_usage("one")
+    let price_missing = adjust_usage(sample,"estimatedTotalCostUsd",.Null)
+    receive_usage(mut s,"one",price_missing)
+    assert s.usage.current is .Some(c) && c.cost.is_none()
+    assert s.usage_report().totals.cost.is_none()
+    assert usage_cost(.None) == "Unavailable" && usage_cost(.Some(0.0)) == "$0.00"
+    let unpriced = adjust_usage(sample,"costTrackingAvailable",loose.flag(false))
+    receive_usage(mut s,"one",unpriced)
+    assert s.usage.current is .Some(c) && c.cost.is_none() && c.tokens == .Some(22900)
+    let zero = adjust_usage(sample,"estimatedTotalCostUsd",std.json.Value.from_f64(0.0))
+    receive_usage(mut s,"one",zero)
+    assert s.usage.current is .Some(c) && c.cost == .Some(0.0)
+    for invalid in ["-1","1.5",r#""123""#,"false","null","18446744073709551616"] {
+        let .Ok(raw) = try std.json.Value.parse(invalid) else { continue }
+        assert usage_numbers(adjust_usage(sample,"totalTokens",raw),.Session).is_none()
+    }
+    let bad_price = adjust_usage(sample,"estimatedTotalCostUsd",std.json.Value.from_f64(-0.1))
+    assert usage_numbers(bad_price,.Session) is .Some(n) && n.cost.is_none()
+    let c = UsageCount { tokens: .Some(std.u64.MAX), cost: .Some(1.0e308) }
+    c.add(UsageCount { tokens: .Some(1), cost: .Some(1.0e308) })
+    assert c.tokens.is_none() && c.cost.is_none()
+    c.add(UsageCount { tokens: .Some(1), cost: .Some(0.0) })
+    assert c.tokens.is_none() && c.cost.is_none()
+    let .Ok(no_total) = try std.json.Value.parse(r#"{"totalPromptTokens":8,"totalCompletionTokens":2,"totalCachedPromptTokens":5}"#) else { assert false; return }
+    assert usage_numbers(no_total,.Session) is .Some(r) && r.tokens == .Some(10)
+}
+
+test "usage oversized model lists drop the entire split and keep a true session total" {
+    let s = usage_state()
+    let pricing = example_usage("one")
+    let cols = get(pricing,"byModel")
+    let models = loose.items_of(cols)
+    let wide: Vec<std.json.Value> = []
+    for _ in 0..USAGE_MODELS+1 { wide.push(models[0].clone()) }
+    let large = adjust_usage(pricing,"byModel",loose.list(wide))
+    receive_usage(mut s,"one",large)
+    assert s.usage.recent.len() == 1 && s.usage.recent[0].models.is_empty()
+    let report = s.usage_report()
+    assert report.sessions == 1 && report.incomplete && report.totals.tokens == .Some(22900)
+    assert report.models.is_empty() && report.providers.is_empty()
+    let bad = adjust_usage(models[0],"model",loose.text("a".repeat(256*1024)))
+    let one = adjust_usage(pricing,"byModel",loose.list([bad]))
+    receive_usage(mut s,"one",one)
+    assert s.usage.recent[0].models.is_empty() && s.usage.recent[0].incomplete
+    receive_usage(mut s,"one",adjust_usage(pricing,"budgetStatus",.Null))
+    assert s.usage.notice != "" && !s.can_edit_budget()
+    assert s.usage.current is .Some(n) && n.tokens == .Some(22900)
+}
+
+test "usage negative or failed acknowledgements preserve the draft and the last confirmed stop" {
+    let s = usage_state(true)
+    s.act(.Usage(.DropStop(s.generation)))
+    let frame = usage_request(s)?
+    assert s.usage.stopped() && s.usage.editor.saving != ""
+    let id = string(frame,"id")
+    s.receive(loose.object([("id",loose.text(id)),("error",loose.object([("code",number(500)),("message",loose.text("synthetic failure"))]))]).encode())
+    assert s.usage.editor.saving == "" && s.usage.editor.error != "" && s.usage.stopped()
+    assert !s.usage.editor.saved
+    s.act(.Usage(.DropStop(s.generation)))
+    let retry = usage_request(s)?
+    let v = example_usage("one")
+    let b = get(v,"budgetStatus")
+    let status = adjust_usage(b,"stopAtUsd",.Null)
+    let confirmed = adjust_usage(v,"budgetStatus",status)
+    usage_reply(mut s,string(retry,"id"),loose.object([("event",usage_notice("one",confirmed))]))
+    assert !s.usage.stopped() && s.usage.editor.saved && s.usage.editor.saving == ""
+    assert s.usage.status is .Some(known) && known.warn_at_usd == .Some(1.50) && known.stop_at_usd.is_none()
+    s.act(.Usage(.Edit { stamp: s.generation, stop: false, text: "0.25" }))
+    receive_usage(mut s,"one",example_usage("one"))
+    assert s.usage.editor.conflict && s.usage.editor.warning.value == "0.25"
+    let unsettled = s.effects.len()
+    s.act(.Usage(.Save(s.generation)))
+    assert s.effects.len() == unsettled
+    s.act(.Usage(.Reset(s.generation)))
+    assert !s.usage.editor.edited && !s.usage.editor.conflict
+}
+
+test "usage can open before any project or active chat without scheduling provider work" {
+    let s = State { screen: .Projects, link: .Offline }
+    s.act(.Settings(.Usage))
+    s.act(.Usage(.Refresh))
+    assert s.effects.is_empty() && s.usage.current.is_none() && s.usage.status.is_none()
+    s.act(.Usage(.Save(s.generation)))
+    assert s.pending.is_empty()
+    let other = State { screen: .Settings, settings: .Usage, link: .Open }
+    other.act(.Settings(.Usage))
+    assert other.effects.is_empty()
+}
+
+
+test "usage warning and exceeded events work with either scope, refresh once and fail closed" {
+    let s = usage_state()
+    s.receive(r#"{"method":"cowork/session/budgetExceeded","params":{"sessionId":"another","type":"budget_exceeded","message":"Too high"}} "#)
+    assert !s.usage.stopped() && s.effects.is_empty()
+    s.receive(r#"{"method":"cowork/session/budgetWarning","params":{"threadId":"one","type":"budget_warning","message":"over warning"}} "#)
+    assert s.usage.warned && !s.usage.stopped() && s.effects.len() == 1
+    s.receive(r#"{"method":"cowork/session/budgetExceeded","params":{"sessionId":"one","type":"budget_exceeded","message":"over stop"}} "#)
+    assert s.usage.stopped() && s.effects.len() == 1
+    let request = usage_request(s)?
+    s.receive(loose.object([("id",loose.text(string(request,"id"))),("error",loose.object([
+        ("code",number(500)),("message",loose.text("Synthetic read error")),
+    ]))]).encode())
+    assert s.usage.notice != "" && s.usage.reading == "" && s.usage.stopped()
+    s.request_usage()
+    let next = usage_request(s)?
+    usage_reply(mut s,string(next,"id"),example_usage_read(s.active,example_usage(s.active)))
+    assert s.usage.notice == "" && !s.usage.stopped()
+    s.closed("Synthetic disconnect")
+    assert s.usage.current.is_none() && s.usage.status.is_none() && s.usage.recent.is_empty()
+    assert s.usage.last.is_none() && s.usage.editor.saving == "" && s.usage.editor.warning.value == ""
+}
+
+test "usage controls and summaries report authoritative counts without staging history or probing credentials" {
+    let s = usage_state()
+    s.screen = .Chat
+    s.act(.Settings(.Usage))
+    let request = usage_request(s)?
+    assert string(request,"method") == "thread/read"
+    assert string(get(request,"params"),"threadId") == s.active && s.pending.len() == 1 && s.effects.len() == 1
+    s.receive(r#"{"method":"cowork/session/budgetWarning","params":{"sessionId":"one","threadId":"different","message":"No"}} "#)
+    assert s.effects.len() == 1 && !s.usage.warned
+    usage_reply(mut s,string(request,"id"),example_usage_read(s.active,example_usage(s.active)))
+    s.act(.Usage(.Tab(.Models)))
+    assert s.usage.tab == .Models && s.usage.page == 0
+    s.act(.Usage(.Rows(std.u64.MAX)))
+    assert s.usage.page <= USAGE_CHATS*USAGE_MODELS
+    s.act(.Usage(.Tab(.Providers)))
+    assert s.usage.page == 0
+    assert s.usage.current is .Some(c) && c.tokens == .Some(22900) && c.turns == .Some(9)
+    assert s.usage_report().totals.cost == .Some(1.75)
+    assert s.effects.len() == 1
+}
+
+test "usage request with no previous limits can set and clear only a warning" {
+    let s = State { active: "one", link: .Open, screen: .Settings, settings: .Usage }
+    s.usage_snapshot(example_usage_read("one",.Null))
+    assert s.usage.status is .Some(b) && !b.configured && s.can_edit_budget()
+    s.act(.Usage(.Edit { stamp: s.generation, stop: false, text: "1.50" }))
+    s.act(.Usage(.Save(s.generation)))
+    let frame = usage_request(s)?
+    let args = get(frame,"params")
+    assert usage_usd(args,"warnAtUsd") == .Some(1.50) && args.get_view("stopAtUsd").is_none()
+    let usage = example_usage("one")
+    let status = adjust_usage(get(usage,"budgetStatus"),"stopAtUsd",.Null)
+    let saved = adjust_usage(usage,"budgetStatus",status)
+    usage_reply(mut s,string(frame,"id"),loose.object([("event",usage_notice("one",saved))]))
+    assert s.usage.editor.saved && !s.usage.editor.edited
+    s.act(.Usage(.Edit { stamp: s.generation, stop: false, text: "" }))
+    s.act(.Usage(.Save(s.generation)))
+    let reset = get(usage_request(s)?,"params")
+    assert reset.get_view("warnAtUsd") is .Some(.Null)
+    assert reset.get_view("stopAtUsd").is_none() && s.usage.editor.saving != ""
+}
+
+test "usage reports and replays never add stale or unscoped child totals" {
+    let s = State { active: "one", link: .Open }
+    receive_usage(mut s,"one",example_usage("one",true))
+    assert s.usage.recent.is_empty() && s.usage.stopped()
+    s.usage_snapshot(example_usage_read("one",example_usage("one"),"agent"),"0")
+    assert s.usage.stopped() && !s.usage.root_chat && s.usage.recent.is_empty()
+    s.usage_snapshot(example_usage_read("one",example_usage("one"),"unknown"))
+    assert !s.usage.root_chat && s.usage.recent.is_empty()
+    s.usage_snapshot(example_usage_read("one",example_usage("one")))
+    assert s.usage.root_chat && s.usage.recent.len() == 1 && !s.usage.stopped()
+}

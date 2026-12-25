@@ -1,0 +1,138 @@
+/// Usage notices are snapshots, not deltas. Blood also stores them on
+/// coworkSnapshot, even for a thread/read that omits the turn history.
+namespace desktop
+
+fn UsageBook.switch_chat(mut u: UsageBook, id: str) {
+    let recent = std.mem.take(mut u.recent)
+    u = UsageBook { recent: move recent, tab: u.tab }
+    u.forget(id)
+}
+
+fn UsageBook.forget(mut u: UsageBook, id: str) {
+    for i in 0..u.recent.len() {
+        if u.recent[i].id == id { let .Ok(_) = try u.recent.remove(i) else { return }; return }
+    }
+}
+
+fn UsageBook.cache(mut u: UsageBook, move row: ChatUsage) {
+    u.current = .Some(row.count.clone())
+    u.forget(row.id)
+    if !u.root_chat { return }
+    if u.recent.len() == USAGE_CHATS { let .Ok(_) = try u.recent.remove(0) else { return } }
+    u.recent.push(move row)
+}
+
+/// Rust uses sessionId, other thread notifications use threadId. Reject
+/// conflicting scopes, including an event with the wrong inner sessionId.
+fn usage_scope(p: std.json.Value, active: str) -> bool {
+    if active == "" || active.len() > 1024 { return false }
+    let scoped = false
+    for key in ["threadId","sessionId"] {
+        if p.get_view(key) is .Some(v) {
+            if v.as_str() != .Some(active.clone()) { return false }
+            scoped = true
+        }
+    }
+    if p.get_view("usage") is .Some(data) && data.get_view("sessionId") is .Some(id) {
+        if id.as_str() != .Some(active.clone()) { return false }
+        scoped = true
+    }
+    scoped
+}
+
+fn State.request_usage(mut s: State) {
+    if s.active == "" || s.link != .Open || s.reconnect || s.loading || s.usage.reading != ""
+        || s.usage.editor.saving != "" { return }
+    let params = loose.object([("threadId",loose.text(s.active)),("includeTurns",loose.flag(false))])
+    let value = "usage-${s.serial+1}"
+    let id = s.active.clone()
+    if s.issue("thread/read",params,id,value) { s.usage.reading = value.clone() }
+}
+
+/// A usage-only read must never replace the transcript or move the replay
+/// cursor. A newer live snapshot also supersedes that outstanding read.
+fn State.usage_read(mut s: State, p: Pending, data: std.json.Value) {
+    if p.thread != s.active || p.stamp != s.generation || p.value != s.usage.reading { return }
+    s.usage.reading = ""
+    if data.get_view("thread") is .Some(t) && string(t,"id") == s.active {
+        s.usage_snapshot(data)
+    } else { s.usage.notice = "Couldn’t refresh usage. Try again." }
+}
+
+fn State.usage_snapshot(mut s: State, response: std.json.Value, revision: str = "") {
+    let .Some(snapshot) = response.get_view("coworkSnapshot") else { s.usage.unavailable(); return }
+    if string(snapshot,"sessionId") != s.active || s.active == "" { s.usage.unavailable(); return }
+    // The root already pays for child work. Only a root identified by its
+    // own read can enter the report, even if a newer usage notice arrived first.
+    s.usage.root_chat = string(snapshot,"sessionKind") == "root" && !loose.text_at(snapshot,"parentSessionId").is_some()
+    if !s.usage.root_chat { s.usage.forget(s.active) }
+    if revision != "" && revision != "${s.usage.revision}" { return }
+    let .Some(v) = snapshot.get_view("sessionUsage") else { s.usage.unavailable(); return }
+    if v is .Null {
+        if s.usage.current.is_some() || s.usage.stopped() { s.usage.unavailable(); return }
+        s.usage.notice = ""
+        s.usage.status = .Some(protocol.BudgetStatus {
+            configured: false, warn_at_usd: .None, stop_at_usd: .None,
+            warning_triggered: false, stop_triggered: false, current_cost_usd: .None,
+        })
+    } else if !s.accept_usage(v) { s.usage.unavailable(); return }
+    if snapshot.get_view("lastTurnUsage") is .Some(last) && last.get_view("usage") is .Some(turn) {
+        s.usage.last = usage_numbers(turn,.Turn)
+    }
+}
+
+fn UsageBook.unavailable(mut u: UsageBook) {
+    u.notice = "The server couldn’t provide a valid usage snapshot. Refresh to try again."
+}
+
+fn State.accept_usage(mut s: State, v: std.json.Value) -> bool {
+    let .Some(row) = usage_summary(v,s.active,s.title) else { return false }
+    let .Some(b) = budget_of(v) else { return false }
+    // Live updates and journal hydration can describe the same chat
+    // at different instants. Never let an older frame lift a confirmed stop.
+    let updated: Option<std.time.Timestamp> = .None
+    if v.get_view("updatedAt") is .Some(stamp) {
+        let .Some(raw) = stamp.as_str() else { return false }
+        if raw.len() > 64 { return false }
+        let .Ok(t) = try std.time.parse_rfc3339(raw) else { return false }
+        if s.usage.updated is .Some(previous) && previous.ns > t.ns { return false }
+        updated = .Some(t)
+    } else if s.usage.updated.is_some() { return false }
+    if s.usage.editor.edited && s.usage.editor.saving == "" && s.usage.status is .Some(old)
+        && (old.warn_at_usd != b.warn_at_usd || old.stop_at_usd != b.stop_at_usd) {
+        s.usage.editor.conflict = true
+        s.usage.editor.error = "The saved limits changed while you were editing. Reset to review them before saving."
+    }
+    s.usage.cache(move row)
+    s.usage.updated = updated
+    s.usage.status = .Some(b)
+    s.usage.reading = ""
+    s.usage.warned = false
+    s.usage.exceeded = false
+    s.usage.notice = ""
+    s.usage.revision += 1
+    if !s.usage.editor.edited && s.usage.editor.saving == "" { s.usage.editor.restore(.Some(b)) }
+    true
+}
+
+fn State.usage_event(mut s: State, method: str, p: std.json.Value) {
+    if !usage_scope(p,s.active) || s.reconnect || s.link != .Open { return }
+    match method {
+        "cowork/session/turnUsage" => {
+            let id = string(p,"turnId")
+            if id == "" || id.len() > 1024 || (s.running != "" && s.running != id) { return }
+            let .Some(v) = p.get_view("usage") else { return }
+            s.usage.last = usage_numbers(v,.Turn)
+        }
+        "cowork/session/usage" => {
+            let .Some(v) = p.get_view("usage") else { s.usage.unavailable(); return }
+            if !s.accept_usage(v) { s.usage.unavailable() }
+        }
+        "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" => {
+            if method == "cowork/session/budgetExceeded" { s.usage.exceeded = true }
+            else { s.usage.warned = true }
+            s.request_usage()
+        }
+        _ => {}
+    }
+}

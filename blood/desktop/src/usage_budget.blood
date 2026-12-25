@@ -1,0 +1,161 @@
+/// The server changes only the fields in the patch. A missing key keeps
+/// its old setting, while a JSON null removes it. Edits are local to one chat.
+namespace desktop
+
+enum UsageAction {
+    Tab(UsageTab), Rows(u64), Refresh,
+    Edit { stamp: u64, stop: bool, text: str },
+    Save(u64), DropStop(u64), Reset(u64),
+}
+
+struct BudgetEditor {
+    warning: ui.TextField = ui.TextField {},
+    stop: ui.TextField = ui.TextField {},
+    edited: bool = false,
+    saving: str = "",
+    expected_warn: Option<f64> = .None,
+    expected_stop: Option<f64> = .None,
+    error: str = "",
+    saved: bool = false,
+    conflict: bool = false,
+}
+
+fn amount_text(value: Option<f64>) -> str {
+    let .Some(x) = value else { return "" }
+    std.json.Value.from_f64(x).encode()
+}
+
+fn BudgetEditor.restore(mut e: BudgetEditor, status: Option<protocol.BudgetStatus>) {
+    e = BudgetEditor {}
+    if status is .Some(b) {
+        e.warning.set(amount_text(b.warn_at_usd))
+        e.stop.set(amount_text(b.stop_at_usd))
+    }
+}
+
+fn usage_amount(raw: str) -> Option<f64> {
+    if raw.len() > 32 { return .None }
+    let text = raw.trim()
+    let digits: u64 = 0
+    let point = false
+    for b in std.bytes.of_str(text) {
+        if b == 46 && !point { point = true }
+        else if b >= 48 && b <= 57 { digits += 1 }
+        else { return .None }
+    }
+    if digits == 0 { return .None }
+    let .Ok(x) = try std.num.parse_f64(text) else { return .None }
+    if x >= 0.0 && std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+fn UsageBook.stopped(u: UsageBook) -> bool { u.exceeded || (u.status is .Some(b) && b.stop_triggered) }
+
+fn State.can_edit_budget(s: State) -> bool {
+    s.active != "" && s.link == .Open && !s.reconnect && !s.loading && !s.starting && !s.waiting
+        && s.running == "" && s.usage.reading == "" && s.usage.editor.saving == ""
+        && s.usage.status.is_some() && s.usage.notice == ""
+}
+
+fn State.usage_action(mut s: State, move intent: UsageAction) {
+    if s.screen == .Chat && intent is .DropStop(stamp) && stamp == s.generation && s.usage.stopped() && s.can_edit_budget() {
+        s.change_budget(true)
+        return
+    }
+    if s.screen != .Settings || s.settings != .Usage { return }
+    match move intent {
+        .Tab(tab) => { s.usage.tab = tab; s.usage.page = 0 }
+        .Rows(page) => s.usage.page = std.num.min(page,USAGE_CHATS*USAGE_MODELS)
+        .Refresh => s.request_usage()
+        .Edit { stamp,stop,text } => {
+            if stamp != s.generation || !s.can_edit_budget() { return }
+            s.usage.editor.error = ""
+            s.usage.editor.saved = false
+            s.usage.editor.edited = true
+            if stop { s.usage.editor.stop.set(shorten(text,40)) }
+            else { s.usage.editor.warning.set(shorten(text,40)) }
+        }
+        .Reset(stamp) => if stamp == s.generation && s.can_edit_budget() {
+            s.usage.editor.restore(s.usage.status)
+        }
+        .Save(stamp) => if stamp == s.generation && s.can_edit_budget() { s.change_budget(false) }
+        .DropStop(stamp) => if stamp == s.generation && s.can_edit_budget() { s.change_budget(true) }
+    }
+}
+
+priv fn State.change_budget(mut s: State, drop_stop: bool) {
+    let .Some(b) = s.usage.status else { return }
+    let e = s.usage.editor
+    if e.conflict { return }
+    let warn = b.warn_at_usd
+    let stop: Option<f64> = .None
+    if drop_stop {
+        if b.stop_at_usd.is_none() { return }
+    } else {
+        if !e.edited { return }
+        let a = e.warning.value.trim()
+        let z = e.stop.value.trim()
+        warn = usage_amount(a)
+        stop = usage_amount(z)
+        if (a != "" && warn.is_none()) || (z != "" && stop.is_none()) {
+            s.usage.editor.error = "Use non-negative USD amounts, such as 2.50. Leave a field empty to remove its limit."
+            return
+        }
+        if warn is .Some(x) && stop is .Some(y) && x >= y {
+            s.usage.editor.error = "Set the warning below the stop limit."
+            return
+        }
+    }
+    if warn == b.warn_at_usd && stop == b.stop_at_usd { s.usage.editor.restore(.Some(b)); return }
+    let changes = protocol.SessionUsageBudgetSetParams {
+        thread_id: s.active.clone(),
+        warn_at_usd: if warn != b.warn_at_usd { .Some(warn) } else { .None },
+        stop_at_usd: if stop != b.stop_at_usd { .Some(stop) } else { .None },
+    }
+    let data = std.json.Value.parse(wire.encode<protocol.SessionUsageBudgetSetParams>(changes)) catch { std.json.Bad { .. } => {
+        s.usage.editor.error = "Couldn’t prepare those limits. Check the amounts and try again."
+        return
+    } }
+    let marker = "budget-${s.serial+1}"
+    let thread = s.active.clone()
+    if !s.issue(BUDGET_METHOD,data,thread,marker) { return }
+    s.usage.reading = ""
+    s.usage.editor.saving = marker.clone()
+    s.usage.editor.expected_warn = warn
+    s.usage.editor.expected_stop = stop
+    s.usage.editor.error = ""
+    s.usage.editor.saved = false
+}
+
+fn budget_of(raw: std.json.Value) -> Option<protocol.BudgetStatus> {
+    let .Some(v) = raw.get_view("budgetStatus") else { return .None }
+    let .Ok(b) = try wire.decode<protocol.BudgetStatus>(v) else { return .None }
+    for amount in [b.warn_at_usd,b.stop_at_usd,b.current_cost_usd] {
+        if amount is .Some(x) && (!std.f64.is_finite(x) || x < 0.0) { return .None }
+    }
+    if b.configured != (b.warn_at_usd.is_some() || b.stop_at_usd.is_some()) { return .None }
+    if b.warn_at_usd is .Some(x) && b.stop_at_usd is .Some(y) && x >= y { return .None }
+    if (b.warning_triggered && b.warn_at_usd.is_none()) || (b.stop_triggered && b.stop_at_usd.is_none()) { return .None }
+    .Some(b)
+}
+
+fn State.budget_result(mut s: State, p: Pending, raw: std.json.Value) {
+    if p.thread != s.active || p.stamp != s.generation || p.value == "" || p.value != s.usage.editor.saving { return }
+    s.usage.editor.saving = ""
+    let .Some(event) = raw.get_view("event") else { s.budget_failed(); return }
+    if !usage_scope(event,s.active) || string(event,"type") != "session_usage" { s.budget_failed(); return }
+    let .Some(v) = event.get_view("usage") else { s.budget_failed(); return }
+    let .Some(b) = budget_of(v) else { s.budget_failed(); return }
+    if b.warn_at_usd != s.usage.editor.expected_warn || b.stop_at_usd != s.usage.editor.expected_stop
+        || !s.accept_usage(v) {
+        s.budget_failed()
+        return
+    }
+    s.usage.editor.restore(.Some(b))
+    s.usage.editor.saved = true
+}
+
+fn State.budget_failed(mut s: State) {
+    s.usage.editor.saving = ""
+    s.usage.editor.saved = false
+    s.usage.editor.error = "Couldn’t confirm the spending limits. Refresh usage and check before retrying."
+}

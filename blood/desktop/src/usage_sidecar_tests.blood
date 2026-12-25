@@ -1,0 +1,74 @@
+/// Optional sidecar check. Keep the transport handshake, skip normal desktop
+/// startup discovery and run no model, provider, account or tool request.
+namespace desktop
+
+priv fn usage_fixture_method(method: str) -> bool {
+    method == "thread/read" || method == BUDGET_METHOD
+}
+
+priv fn usage_exchange(mut s: State, w: client.Worker) -> bool {
+    let .Send(frame) = s.effects[s.effects.len()-1] else { return false }
+    let .Ok(doc) = try std.json.Value.parse(frame) else { return false }
+    if !usage_fixture_method(string(doc,"method")) { return false }
+    let key = string(doc,"id")
+    if key == "" || !w.send(frame) { return false }
+    for _ in 0..16 {
+        let .Some(.Frame(raw)) = w.wait(5000) else { return false }
+        s.receive(raw)
+        if !s.pending.contains(key) { return s.error == "" }
+    }
+    false
+}
+
+priv fn check_spending_limits(w: client.Worker, dir: str) -> bool {
+    let .Some(.Ready(_)) = w.wait(30000) else { return false }
+    let s = State { root: dir.clone(), link: .Open, launch: "usage-test" }
+    if !w.send(client.request(.Text("new-chat"),"thread/start",loose.object([]))) { return false }
+    // The normal desktop starts a model turn after creating a chat. This
+    // fixture directly chooses the empty id and only sends limit/read RPCs.
+    for _ in 0..16 {
+        let .Some(.Frame(raw)) = w.wait(5000) else { return false }
+        let .Ok(doc) = try std.json.Value.parse(raw) else { return false }
+        if string(doc,"id") == "new-chat" { s.active = string(get(get(doc,"result"),"thread"),"id"); break }
+    }
+    if s.active == "" { return false }
+    s.act(.Settings(.Usage))
+    if !usage_exchange(mut s,w) || !s.can_edit_budget() { return false }
+    let stamp = s.generation
+    s.act(.Usage(.Edit { stamp, stop: false, text: "0.75" }))
+    s.act(.Usage(.Edit { stamp, stop: true, text: "2.25" }))
+    s.act(.Usage(.Save(stamp)))
+    if s.usage.editor.saving == "" || !usage_exchange(mut s,w) || !s.usage.editor.saved { return false }
+    s.request_usage()
+    if !usage_exchange(mut s,w) || !(s.usage.status is .Some(b) && b.stop_at_usd == .Some(2.25)) { return false }
+    s.act(.Usage(.DropStop(stamp)))
+    if s.usage.editor.saving == "" || !usage_exchange(mut s,w) || !s.usage.editor.saved { return false }
+    s.request_usage()
+    if !usage_exchange(mut s,w) { return false }
+    s.usage.status is .Some(b) && b.stop_at_usd.is_none() && b.warn_at_usd == .Some(0.75)
+        && s.usage.current is .Some(c) && c.tokens == .Some(0) && s.pending.is_empty()
+}
+
+test "usage limits round-trip through an isolated native sidecar without starting a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !usage_fixture_method("turn/start") && usage_fixture_method(BUDGET_METHOD)
+        let .Some(binary) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let scratch = std.r#test.TempDir.new()?
+        defer scratch.close_quiet()
+        let dir = scratch.join("project")?
+        let home = scratch.join("profile")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(home)?
+        let w = client.Worker.with_runtime(client.Runtime {})
+        defer w.release()
+        let opts = client.Options { dir: dir.clone(), home, server: binary, name: "cowork-desktop" }
+        let ok = scope {
+            let io = fork { w.run(opts) }
+            let done = check_spending_limits(w,dir)
+            w.stop()
+            io.join_ok()
+            done
+        }
+        assert ok
+    }
+}

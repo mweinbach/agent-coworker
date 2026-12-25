@@ -417,6 +417,10 @@ This is as big as `cowork-office`, and each is more than a quarter of the codeba
 
 The sidebar and search can page through saved conversations. The composer sends selected project files through the authenticated sidecar and preserves pending attachments for a retry. Word, PowerPoint and Excel have a native page view of the current edits alongside the document editors. [Desktop checks and limits](../blood/desktop/README.md#scope-of-the-preview) describe the remaining platform and format tests.
 
+The [project picker](../blood/desktop/README.md#choosing-a-project) runs before a workspace server starts. An explicit folder still opens directly. An old chat keeps its own model, separate from any model chosen for new chats. Project defaults update the sidecar's workspace settings. The budget page limits its totals to recently opened root chats and preserves unknown costs.
+
+The desktop uses the [server's backup, chat import and usage APIs](../blood/desktop/README.md#chats-backups-and-usage). Backup operations and import previews belong to one project. The client asks for confirmation before a restore, deletion or import. A changed selection or connection invalidates the review. Native transport tests work in disposable homes. They create checkpoints and inspect changes. Restore and deletion are exercised with synthetic replies.
+
 The desktop work is organized in this order:
 
 1. A window, the protocol client and starting the server.

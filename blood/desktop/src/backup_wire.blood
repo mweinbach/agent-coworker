@@ -1,0 +1,157 @@
+/// Decode the real workspace events. Keep only display data and exact opaque RPC
+/// identities. Backup directories and delta paths never become file actions.
+namespace desktop
+
+@derive(Eq)
+struct BackupKey { session: str = "", checkpoint: Option<str> = .None }
+
+struct Snapshot {
+    key: BackupKey, title: str, date: str,
+    index: u64 = 0,
+    trigger: protocol.CheckpointTrigger = .Initial,
+    status: protocol.WorkspaceBackupStatus,
+    lifecycle: protocol.BackupLifecycle,
+    size: Option<u64>,
+    changed: bool = true,
+    checkpoints: u64,
+}
+
+struct BackupHistory {
+    owner: Option<str> = .None,
+    rows: Vec<Snapshot> = [],
+}
+
+fn Snapshot.label(row: Snapshot) -> str {
+    if row.key.checkpoint is .Some(id) { id.clone() } else { "Original snapshot" }
+}
+
+fn Snapshot.reason(row: Snapshot) -> str {
+    if row.key.checkpoint.is_none() { return "Original" }
+    match row.trigger { .Initial => "Initial", .Auto => "Automatic", .Manual => "Manual" }
+}
+
+fn backup_text(raw: str, limit: u64) -> bool {
+    if raw.len() > limit || raw.contains("\n") || !reviewable_command(raw) { return false }
+    for ch in raw.chars() { if ch >= 127 && ch < 160 { return false } }
+    true
+}
+
+/// Neither whitespace nor display shortening may create an alias. In particular
+/// the harness treats an empty id or the word "original" as the original tree.
+fn backup_id(id: str) -> bool {
+    id.len() <= 255 && id.trim_view() == id && !id.starts_with(".") && !id.contains("/")
+        && !id.contains("\\") && !id.contains(":") && backup_text(id,255)
+}
+
+priv fn backup_date(raw: str) -> bool {
+    raw.len() <= 48 && (try std.time.parse_rfc3339(raw)).is_ok()
+}
+
+priv fn within_backup_limits(data: std.json.Value) -> bool {
+    let .Some(event) = data.get_view("event") else { return false }
+    let .Some(.List { items }) = event.get_view("backups") else { return false }
+    if items.len() > 1000 { return false }
+    let remaining: u64 = 10_000
+    for i in 0..items.len() {
+        let .Some(.List { items: points }) = items[i].get_view("checkpoints") else { return false }
+        if points.len() > 1024 || points.len() > remaining { return false }
+        remaining -= points.len()
+    }
+    true
+}
+
+/// Match the harness's row budgets. One session id may appear once and a
+/// checkpoint id is unique within its session, even when display titles collide.
+fn backup_history(data: std.json.Value, root: str, nonce: str) -> Option<BackupHistory> {
+    if !within_backup_limits(data) { return .None }
+    let .Ok(reply) = try wire.decode<protocol.WorkspaceBackupsResult>(data) else { return .None }
+    let event = reply.event
+    if event.workspace_path != root || !backup_text(root,4096) || !std.path.is_abs(root) { return .None }
+    if event.session_id is .Some(owner) && !backup_text(owner,512) { return .None }
+    // The live launch nonce comes from std.sys.Random. No random service is
+    // required in the pure reducer or synthetic scene renderer.
+    let d = std.crypto.sha256(std.bytes.of_str(nonce))
+    let key = std.crypto.SipKey.from_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]])
+    let sessions: std.SecureMap<str,bool> = std.SecureMap.with_key(key)
+    let rows: Vec<Snapshot> = []
+    for b in event.backups {
+        let id = b.target_session_id
+        if b.working_directory != root || !backup_id(id) || sessions.contains(id) || !backup_date(b.created_at) { return .None }
+        sessions.insert(id.clone(),true)
+        let title = if b.title is .Some(.Some(text)) && backup_text(text,512) { shorten(text,96) } else { shorten(id,96) }
+        rows.push(Snapshot {
+            key: BackupKey { session: id.clone() }, title: title.clone(), date: b.created_at.clone(),
+            size: b.original_snapshot_bytes, checkpoints: b.checkpoints.len(), status: b.status, lifecycle: b.lifecycle,
+        })
+        let seen: std.SecureMap<str,bool> = std.SecureMap.with_key(key)
+        let previous: u64 = 0
+        for cp in b.checkpoints {
+            if !backup_id(cp.id) || cp.id == "original" || seen.contains(cp.id) || cp.index <= previous
+                || !backup_date(cp.created_at) || (cp.trigger == .Initial && cp.index != 1) { return .None }
+            seen.insert(cp.id.clone(),true)
+            previous = cp.index
+            rows.push(Snapshot {
+                key: BackupKey { session: id.clone(), checkpoint: .Some(cp.id.clone()) },
+                title: title.clone(), date: cp.created_at.clone(), index: cp.index, trigger: cp.trigger,
+                changed: cp.changed, size: .Some(cp.patch_bytes), checkpoints: b.checkpoints.len(),
+                status: b.status, lifecycle: b.lifecycle,
+            })
+        }
+    }
+    rows.sort_by { a,b => if a.date == b.date { b.index.cmp(a.index) } else { b.date.cmp(a.date) } }
+    .Some(BackupHistory { owner: event.session_id.clone(), rows: move rows })
+}
+
+fn backup_delta(data: std.json.Value, target: BackupKey, owner: Option<str>) -> Option<protocol.WorkspaceBackupDeltaEvent> {
+    let .Some(event) = data.get_view("event") else { return .None }
+    let .Some(.List { items }) = event.get_view("files") else { return .None }
+    if items.len() > 200 { return .None }
+    let .Ok(reply) = try wire.decode<protocol.BackupsWorkspaceDeltaReadResult>(data) else { return .None }
+    let delta = move reply.event
+    if delta.target_session_id != target.session || target.checkpoint != .Some(delta.checkpoint_id.clone())
+        || (delta.session_id.is_some() && owner.is_some() && delta.session_id != owner)
+        || !backup_text(delta.baseline_label,256) || !backup_text(delta.current_label,256) { return .None }
+    let shown = protocol.BackupDeltaCounts { added: 0, modified: 0, deleted: 0 }
+    for file in mut delta.files {
+        // A filename can legitimately contain newlines. Never let it impersonate
+        // another change or a control in this panel.
+        if !backup_text(file.path,4096) { file.path = "[Name omitted]" }
+        else { file.path = shorten(file.path,240) }
+        match file.change {
+            .Added => shown.added += 1
+            .Modified => shown.modified += 1
+            .Deleted => shown.deleted += 1
+        }
+    }
+    let c = delta.counts
+    if c.added < shown.added || c.modified < shown.modified || c.deleted < shown.deleted
+        || (!delta.truncated && (c.added != shown.added || c.modified != shown.modified || c.deleted != shown.deleted)) { return .None }
+    .Some(move delta)
+}
+
+fn backup_default_event(event: std.json.Value) -> Option<(str,bool)> {
+    if string(event,"type") != "session_config" { return .None }
+    let id = string(event,"sessionId")
+    if !backup_text(id,512) { return .None }
+    let config = get(event,"config")
+    let enabled = get(config,"defaultBackupsEnabled").as_bool() ?? get(config,"backupsEnabled").as_bool() ?? return .None
+    .Some((id,enabled))
+}
+
+fn backup_default(data: std.json.Value, root: str) -> Option<(str,bool)> {
+    let .Some(.List { items }) = data.get_view("events") else { return .None }
+    if items.len() > 16 { return .None }
+    let scope = ""
+    let result: Option<(str,bool)> = .None
+    for i in 0..items.len() {
+        if string(items[i],"type") == "config_updated" {
+            if string(get(items[i],"config"),"workingDirectory") != root || !scope.is_empty() { return .None }
+            scope = string(items[i],"sessionId")
+        } else if string(items[i],"type") == "session_config" {
+            if result.is_some() { return .None }
+            result = backup_default_event(items[i])
+        }
+    }
+    if result is .Some((id,_)) && id == scope { return result }
+    .None
+}

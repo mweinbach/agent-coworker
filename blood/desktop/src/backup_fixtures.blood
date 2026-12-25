@@ -1,0 +1,45 @@
+/// Named scenes only. Exercise the production decoder with local messages,
+/// without opening a project, looking up a provider or contacting a server.
+namespace desktop
+
+fn sample_backup_list() -> std.json.Value {
+    std.json.Value.parse(r#"{"event":{"type":"workspace_backups","sessionId":"fixture-control","workspacePath":"/Example/Launch notes","backups":[{
+        "targetSessionId":"thread","title":"Review project milestones","lifecycle":"active","status":"ready",
+        "workingDirectory":"/Example/Launch notes","backupDirectory":null,"originalSnapshotKind":"tar_gz",
+        "originalSnapshotBytes":16384,"checkpointBytesTotal":4096,"totalBytes":20480,
+        "createdAt":"2026-12-22T09:40:00Z","updatedAt":"2026-12-24T14:30:00Z","checkpoints":[
+            {"id":"cp-0001","index":1,"createdAt":"2026-12-22T09:40:00Z","trigger":"initial","changed":true,"patchBytes":16384},
+            {"id":"cp-0002","index":2,"createdAt":"2026-12-23T10:50:00Z","trigger":"auto","changed":false,"patchBytes":0},
+            {"id":"cp-0003","index":3,"createdAt":"2026-12-24T14:30:00Z","trigger":"manual","changed":true,"patchBytes":4096}
+        ]
+    }]}}"#) ?? .Null
+}
+
+fn sample_backup_delta() -> std.json.Value {
+    std.json.Value.parse(r#"{"event":{"type":"workspace_backup_delta","sessionId":"fixture-control",
+        "targetSessionId":"thread","checkpointId":"cp-0003","baselineLabel":"cp-0002","currentLabel":"cp-0003",
+        "counts":{"added":1,"modified":1,"deleted":1},"files":[
+            {"path":"Planning/Launch notes.md","kind":"file","change":"added"},
+            {"path":"Roadmap.csv","kind":"file","change":"modified"},
+            {"path":"Drafts","kind":"directory","change":"deleted"}
+        ],"truncated":false}}"#) ?? .Null
+}
+
+fn sample_backup_settings() -> std.json.Value {
+    std.json.Value.parse(r#"{"events":[
+        {"type":"config_updated","sessionId":"fixture-control","config":{"workingDirectory":"/Example/Launch notes"}},
+        {"type":"session_config","sessionId":"fixture-control","config":{"defaultBackupsEnabled":true,"backupsEnabled":true}}
+    ]}"#) ?? .Null
+}
+
+fn State.backup_fixture(mut s: State, name: str) {
+    s.act(.Settings(.Backups))
+    s.receive(client.answer(.Text("desktop-1"),sample_backup_list()))
+    s.receive(client.answer(.Text("desktop-2"),sample_backup_settings()))
+    if name == "backup-restore" { s.act(.Backup(.Review(s.backups.revision,.Restore))) }
+    else {
+        s.act(.Backup(.Inspect(s.backups.revision)))
+        s.receive(client.answer(.Text("desktop-${s.serial}"),sample_backup_delta()))
+    }
+    s.effects.clear()
+}

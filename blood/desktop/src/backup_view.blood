@@ -1,0 +1,62 @@
+namespace desktop
+
+fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let b = s.backups
+    let slim = v.vp().w < 560.0
+    v.row("backup-header",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        line(mut v,"Backups",p.text,27.0,1)
+        v.space()
+        if s.link == .Open && !b.writing() {
+            action(mut v,p,"reload","Refresh",.Soft,.Backup(.Refresh))
+        }
+    }
+    if s.link != .Open || s.reconnect {
+        paragraph(mut v,"offline","Connect to a project to manage its backups.",p.dim)
+        return
+    }
+    if b.problem != "" { paragraph(mut v,"backup-error",b.problem,p.danger) }
+    if b.notice != "" { paragraph(mut v,"saved",b.notice,p.green) }
+    if b.root != s.root { return }
+    if b.review is .Some(r) {
+        if b.review_matches(r) { backup_confirmation(b,r,mut v,p) }
+        return
+    }
+    paragraph(mut v,"folder",s.root,p.dim,14.0)
+    if b.config_error {
+        paragraph(mut v,"config-error","Couldn’t verify the workspace backup default. Refresh to check it again.",p.danger)
+    } else if b.applying.is_some() {
+        line(mut v,"Saving workspace default…",p.dim)
+    } else if b.enabled is .Some(on) {
+        v.row("default",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            line(mut v,"Workspace default",p.text,15.0,1)
+            v.space()
+            if b.request.is_none() {
+                action(mut v,p,"toggle",if on { "Turn off" } else { "Turn on" },.Soft,.Backup(.Default(b.revision,!on)))
+            }
+        }
+        paragraph(mut v,"default-status",
+            if on { "Backups are enabled by default. Individual chats can override this setting." }
+            else { "Backups are off by default. Existing snapshots stay available." },p.dim,13.0)
+    }
+    if b.request is .Some(req) {
+        line(mut v,match req.op {
+            .List => "Loading snapshots…"
+            .Delta => "Comparing saved snapshots…"
+            .Save => "Saving checkpoint…"
+            .DeleteEntry | .DeleteCheckpoint => "Deleting backup data…"
+            .Restore => "Restoring the project…"
+        },p.accent)
+    }
+    if !b.loaded || b.writing() { return }
+    if b.history.rows.is_empty() {
+        line(mut v,"No saved snapshots",p.text,18.0,1)
+        let target = s.first_backup_target()
+        if target == "" { paragraph(mut v,"hint","Open a saved chat in this project to create a checkpoint.",p.dim); return }
+        paragraph(mut v,"first","The first checkpoint also saves an original snapshot. Target session: $target",p.dim)
+        action(mut v,p,"first-checkpoint","Create checkpoint",.Primary,.Backup(.Save(b.revision,target.clone())))
+        return
+    }
+    backup_history_controls(b,mut v,p)
+    if b.current() is .Some(row) { backup_details(b,row,slim,mut v,p) }
+    if b.delta is .Some(delta) { backup_delta_view(b,delta,mut v,p) }
+}

@@ -1,0 +1,154 @@
+/// Only keep bounded display text and request identities from external data.
+/// Never use a conversation title, cwd or warning as a path or a view key.
+namespace desktop
+
+fn import_single_line(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+priv fn import_label(raw: str, limit: u64, fallback: str = "") -> str {
+    let text = shorten(raw,limit).trim()
+    if text.is_empty() || !import_single_line(text) { return fallback.clone() }
+    text
+}
+
+fn import_name(tag: str) -> str {
+    match tag {
+        "codex" => "Codex"
+        "claude-code" => "Claude Code"
+        "cowork" => "Cowork"
+        _ => ""
+    }
+}
+
+priv fn import_tag(kind: protocol.ConversationSource) -> str {
+    match kind { .Codex => "codex", .ClaudeCode => "claude-code", .Cowork => "cowork" }
+}
+
+fn ConversationImport.discovery(mut i: ConversationImport, data: std.json.Value) -> bool {
+    let .Some(.List { items }) = data.get_view("sources") else { return false }
+    if items.len() > i.sources.len() { return false }
+    for src in mut i.sources {
+        if !src.enabled { continue }
+        src.available = false
+        src.status = "Source unavailable"
+        let found = false
+        for j in 0..items.len() {
+            let item = items[j]
+            if string(item,"source") != src.kind { continue }
+            let .Ok(info) = try wire.decode<protocol.ImportSourceInfo>(item) else { return false }
+            if found { return false }
+            found = true
+            src.available = info.available
+            src.status = if !info.available { "Unavailable" }
+                else if info.conversation_count is .Some(n) { "$n found" } else { "Available" }
+            if info.warning is .Some(w) { src.status.push("  ·  ${import_label(w,180,"Check the export.")}") }
+        }
+    }
+    true
+}
+
+// Scope hash lookups of untrusted fingerprints to the desktop launch nonce.
+priv fn State.import_keys(s: State) -> std.SecureMap<str,u64> {
+    let key: [u8;16] = [0;16]
+    let _ = std.enc.hex_decode(s.launch,mut key) ?? 0
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key))
+}
+
+fn State.read_import_preview(mut s: State, v: std.json.Value) -> bool {
+    let .Some(.List { items }) = v.get_view("conversations") else { return false }
+    if items.len() > IMPORT_LIMIT { return false }
+    let seen = s.import_keys()
+    let rows: Vec<ImportRow> = []
+    for j in 0..items.len() {
+        let item = items[j]
+        if item.get_view("warnings") is .Some(.List { items: notes }) && notes.len() > 32 { return false }
+        let .Ok(chat) = try wire.decode<protocol.ImportedConversation>(item) else { return false }
+        let source = import_tag(chat.source)
+        if !s.importer.sources.any(|src| src.enabled && src.available && src.kind == source) { return false }
+        let fp = chat.fingerprint
+        if fp.is_empty() || fp.len() > 128 || import_label(fp,128) != fp || seen.contains(fp) { return false }
+        seen.insert(fp.clone(),rows.len())
+        let imported = chat.already_imported_thread_id.is_some()
+        let matched = chat.mapping is .Matched { workspace_path, .. } && workspace_path == s.importer.root
+        let messages = if chat.message_count == 1 { "1 message" } else { "${chat.message_count} messages" }
+        let details = "${import_name(source)}  ·  $messages"
+        if chat.tool_count != 0 { details.push(if chat.tool_count == 1 { "  ·  1 tool" } else { "  ·  ${chat.tool_count} tools" }) }
+        if chat.original_model is .Some(model) { details.push("  ·  ${import_label(model,48)}") }
+        if chat.updated_at.len() >= 10 && chat.updated_at.is_char_boundary(10) { details.push("  ·  ${import_label(chat.updated_at[..10],10)}") }
+        let warning = ""
+        if !chat.warnings.is_empty() {
+            warning = import_label(chat.warnings[0].message,180,"Some content could not be imported.")
+            if chat.warnings.len() > 1 { warning.push("  +${chat.warnings.len()-1} more") }
+        }
+        rows.push(ImportRow {
+            source, fingerprint: fp.clone(), title: import_label(chat.title,180,"Untitled conversation"),
+            folder: if chat.cwd is .Some(cwd) { import_label(cwd,240) } else { "" },
+            details, warning, imported, matched, selected: !imported,
+        })
+    }
+    s.importer.rows = move rows
+    s.importer.first = 0
+    true
+}
+
+priv fn State.import_selection(s: State) -> std.SecureMap<str,u64> {
+    let selected = s.import_keys()
+    for j in 0..s.importer.rows.len() {
+        let row = s.importer.rows[j]
+        if row.selected { selected.insert(row.fingerprint.clone(),j) }
+    }
+    selected
+}
+
+/// Require one exact, local match per chosen fingerprint. A duplicate key
+/// cannot cover an omitted entry. Never decode untrusted keys into a bare Map.
+fn State.import_destinations_valid(s: State, v: std.json.Value) -> bool {
+    if get(v,"valid").as_bool() != .Some(true) { return false }
+    let .Some(.List { items }) = v.get_view("errors") else { return false }
+    if items.len() != 0 { return false }
+    let .Some(.Object { keys, values }) = v.get_view("mappings") else { return false }
+    let needed = s.import_selection()
+    if keys.len() != needed.len() || keys.len() != values.len() || keys.len() == 0 { return false }
+    for j in 0..keys.len() {
+        if keys[j].len() > 128 || needed.remove(keys[j]).is_none() { return false }
+        let .Ok(.Matched { workspace_id, workspace_path }) = try wire.decode<protocol.ConversationMapping>(values[j]) else { return false }
+        if workspace_id.is_empty() || workspace_id.len() > 4096 || workspace_path != s.importer.root { return false }
+    }
+    needed.is_empty()
+}
+
+fn State.read_import_outcome(mut s: State, v: std.json.Value) -> bool {
+    let needed = s.import_selection()
+    let total: u64 = 0
+    for key in ["imported","skipped","failed","createdWorkspaces"] {
+        let .Some(.List { items }) = v.get_view(key) else { return false }
+        if items.len() > IMPORT_LIMIT || (key == "createdWorkspaces" && items.len() != 0) { return false }
+        total += items.len()
+    }
+    if total == 0 || total != needed.len() { return false }
+    let .Ok(outcome) = try wire.decode<protocol.ConversationImportResult>(v) else { return false }
+    let failed: Vec<str> = []
+    for entry in outcome.imported {
+        let .Some(k) = needed.remove(entry.fingerprint) else { return false }
+        if s.importer.rows[k].source != import_tag(entry.source) || entry.workspace_path != s.importer.root
+            || entry.thread_id.trim().is_empty() || entry.thread_id.len() > 1024 { return false }
+    }
+    for entry in outcome.skipped {
+        let .Some(k) = needed.remove(entry.fingerprint) else { return false }
+        if s.importer.rows[k].source != import_tag(entry.source) { return false }
+    }
+    for entry in outcome.failed {
+        let .Some(k) = needed.remove(entry.fingerprint) else { return false }
+        let row = s.importer.rows[k]
+        if row.source != import_tag(entry.source) { return false }
+        let reason = import_label(entry.message,220,"Couldn’t import this conversation.")
+        failed.push("${row.title} — $reason")
+    }
+    s.importer.summary = "${outcome.imported.len()} imported  ·  ${outcome.skipped.len()} skipped  ·  ${failed.len()} failed"
+    s.importer.failures = move failed
+    true
+}

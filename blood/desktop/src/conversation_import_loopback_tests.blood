@@ -1,0 +1,98 @@
+namespace desktop
+
+/// This check has its own empty server home and two generated JSONL exports.
+/// Connect just the request reducer. Do not run startup catalog/account probes.
+priv fn import_roundtrip(mut s: State, w: client.Worker, move act: ImportAction) -> bool needs { std.sys.Clock } {
+    s.act(.ConversationImport(move act))
+    import_replies(mut s,w)
+}
+
+priv fn import_replies(mut s: State, w: client.Worker) -> bool needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 20_000_000_000 {
+        let work = std.mem.take(mut s.effects)
+        for effect in work {
+            let .Send(body) = effect else { return false }
+            let .Ok(req) = try std.json.Value.parse(body) else { return false }
+            if !(string(req,"method") is "thread/list" | "thread/read" | "thread/resume" | "thread/unsubscribe"
+                | "cowork/conversationImport/sources/list" | "cowork/conversationImport/preview"
+                | "cowork/conversationImport/workspaceMappings/validate" | "cowork/conversationImport/import") { return false }
+            if !w.send(body) { return false }
+        }
+        if s.pending.is_empty() { return s.error == "" && s.importer.problem == "" }
+        let .Some(event) = w.wait(100) else { continue }
+        match move event {
+            .Frame(frame) => s.receive(frame)
+            .Closed(_) => return false
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn choose_synthetic_exports(mut s: State) {
+    for k in 0..2 {
+        s.act(.ConversationImport(.Source(k)))
+        s.act(.ConversationImport(.Path(k,if k == 0 { "demo-codex.jsonl" } else { "demo-claude.jsonl" })))
+    }
+}
+
+test "conversation import uses isolated exports and the real desktop worker only with a test server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let option = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")
+        assert option.is_none() || (option is .Some(path) && std.path.is_abs(path))
+        let .Some(server) = option else { return }
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let dir = scratch.join("work")?
+        let home = scratch.join("profile")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(home)?
+        let first = r#"{"type":"user","sessionId":"example","uuid":"item-01","timestamp":"2026-01-01T00:01:00Z","cwd":"/no-such-synthetic-path","message":{"role":"user","content":"First synthetic import question"}}"#
+        let second = r#"{"type":"event_msg","timestamp":"2026-01-01T00:00:02.123Z","payload":{"type":"user_message","message":"Second synthetic import question"}}"#
+        std.sys.write_text(std.path.join(dir,"demo-claude.jsonl"),first)?
+        std.sys.write_text(std.path.join(dir,"demo-codex.jsonl"),second)?
+        let w = client.Worker.new()
+        defer w.release()
+        let opts = client.Options { dir: dir.clone(), name: "cowork-desktop", home: home.clone(), server: server.clone() }
+        scope {
+            let task = fork { w.run(opts) }
+            defer task.join_ok()
+            defer w.stop()
+            assert w.wait(20_000) is .Some(.Ready(_))
+            let s = State { root: dir.clone(), home: home.clone(), link: .Open, screen: .Settings, settings: .Chats }
+            choose_synthetic_exports(mut s)
+            assert s.effects.is_empty()
+            assert import_roundtrip(mut s,w,.Discover)
+            assert s.importer.stage == .Found && s.importer.sources[0].available && s.importer.sources[1].available
+            assert import_roundtrip(mut s,w,.Preview)
+            assert s.importer.rows.len() == 2 && s.importer.selected() == 2 && !s.importer.can_validate()
+            for j in 0..s.importer.rows.len() { s.act(.ConversationImport(.Destination(j))) }
+            assert s.importer.can_validate()
+            assert import_roundtrip(mut s,w,.Validate)
+            assert s.importer.stage == .Review && s.chats.is_empty()
+            let ticket = s.importer.ticket
+            assert import_roundtrip(mut s,w,.Confirm(ticket))
+            assert s.importer.summary.contains("2 imported") && s.importer.failures.is_empty()
+            assert s.chats.len() == 2 && s.active == ""
+            assert s.importer.rows.is_empty() && !s.importer.sources[0].enabled
+            s.act(.ConversationImport(.Finish))
+            choose_synthetic_exports(mut s)
+            assert import_roundtrip(mut s,w,.Discover)
+            assert import_roundtrip(mut s,w,.Preview)
+            assert s.importer.rows.len() == 2 && s.importer.selected() == 0
+            assert s.importer.rows[0].imported && s.importer.rows[1].imported
+            s.act(.ConversationImport(.All(true)))
+            s.act(.ConversationImport(.Validate))
+            s.act(.ConversationImport(.Confirm(ticket)))
+            assert s.effects.is_empty() && s.chats.len() == 2
+            for j in 0..2 {
+                let id = s.chats[j].id.clone()
+                s.act(.Select(id.clone()))
+                assert import_replies(mut s,w)
+                assert s.active == id && !s.loading && s.feed.rows.any(|row| row.text.contains("synthetic import question"))
+            }
+            std.sys.Stdio.eprintln("Conversation import loopback passed. Two synthetic chats saved, refreshed, skipped on rescan and opened from history.")
+        }
+    }
+}

@@ -9,7 +9,7 @@ struct ToolRetry { item: str = "", receipt: str = "" }
 
 fn State.can_retry_tool(s: State) -> bool {
     s.tool_lineage && s.link == .Open && s.active != "" && s.tools && !s.loading && !s.starting
-        && !s.waiting && s.running == "" && !s.reconnect && s.prompt.is_none() && s.retry_id == ""
+        && !s.waiting && s.running == "" && !s.reconnect && s.prompt.is_none() && s.retry_id == "" && !s.usage.stopped()
 }
 
 fn State.retry_tool(mut s: State, key: RowKey) {

@@ -1,0 +1,179 @@
+/// Keep summaries of recently opened root chats only. The desktop connects to
+/// one project at a time. Never retain the feed, pricing catalog or turn log.
+namespace desktop
+
+const USAGE_CHATS: u64 = 16
+const USAGE_MODELS: u64 = 32
+const BUDGET_METHOD: str = "cowork/session/usageBudget/set"
+
+@derive(Copy,Eq)
+enum UsageTab { Providers, Models, Chats, Project }
+
+@derive(Copy,Eq)
+enum UsageSource { Session, Model, Turn }
+
+struct UsageCount {
+    input: Option<u64> = .Some(0),
+    output: Option<u64> = .Some(0),
+    cache: Option<u64> = .Some(0),
+    tokens: Option<u64> = .Some(0),
+    turns: Option<u64> = .Some(0),
+    cost: Option<f64> = .Some(0.0),
+}
+
+struct UsageModel { provider: str, model: str, count: UsageCount }
+struct ChatUsage {
+    id: str, title: str, count: UsageCount,
+    models: Vec<UsageModel> = [],
+    incomplete: bool = false,
+}
+
+struct UsageBook {
+    recent: Vec<ChatUsage> = [],
+    current: Option<UsageCount> = .None,
+    last: Option<UsageCount> = .None,
+    tab: UsageTab = .Providers,
+    page: u64 = 0,
+    status: Option<protocol.BudgetStatus> = .None,
+    editor: BudgetEditor = BudgetEditor {},
+    root_chat: bool = false,
+    reading: str = "",
+    revision: u64 = 0,
+    updated: Option<std.time.Timestamp> = .None,
+    notice: str = "",
+    exceeded: bool = false,
+    warned: bool = false,
+}
+
+/// Optional counters stay unknown. In particular a cache hit is part of the
+/// prompt and must never be added to the total a second time.
+priv fn both_counts(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let (.Some(x),.Some(y)) = (a,b) else { return .None }
+    if y > std.u64.MAX-x { return .None }
+    .Some(x+y)
+}
+
+fn UsageCount.add(mut a: UsageCount, b: UsageCount) {
+    a.input = both_counts(a.input,b.input)
+    a.output = both_counts(a.output,b.output)
+    a.cache = both_counts(a.cache,b.cache)
+    a.tokens = both_counts(a.tokens,b.tokens)
+    a.turns = both_counts(a.turns,b.turns)
+    a.cost = match (a.cost,b.cost) {
+        (.Some(x),.Some(y)) if std.f64.is_finite(x+y) => .Some(x+y)
+        _ => .None
+    }
+}
+
+fn usage_usd(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(raw) = v.get_view(key) else { return .None }
+    let .Some(x) = raw.as_f64() else { return .None }
+    if std.f64.is_finite(x) && x >= 0.0 { .Some(x) } else { .None }
+}
+
+fn usage_numbers(v: std.json.Value, source: UsageSource) -> Option<UsageCount> {
+    let session = source == .Session
+    let turn = source == .Turn
+    let input = loose.count_at(v,if turn { "promptTokens" } else { "totalPromptTokens" })
+    let output = loose.count_at(v,if turn { "completionTokens" } else { "totalCompletionTokens" })
+    let direct = loose.count_at(v,"totalTokens")
+    if direct.is_none() && v.get_view("totalTokens").is_some() { return .None }
+    let tokens = direct ?? both_counts(input,output) ?? return .None
+    let cache = loose.count_at(v,if turn { "cachedPromptTokens" } else { "totalCachedPromptTokens" })
+    let turns: Option<u64> = if turn { .Some(1) } else { loose.count_at(v,if session { "totalTurns" } else { "turns" }) }
+    let available = v.get_view("costTrackingAvailable")
+    let price: Option<f64> = if (session || available.is_some()) && !(available is .Some(.Bool { value: true })) { .None }
+        else { usage_usd(v,if session { "estimatedTotalCostUsd" } else { "estimatedCostUsd" }) }
+    .Some(UsageCount { input, output, cache, turns, tokens: .Some(tokens), cost: price })
+}
+
+/// Session totals may include tool charges and cannot be reconstructed by
+/// adding model estimates. Do not guess the missing provider or price.
+fn usage_summary(v: std.json.Value, thread: str, title: str) -> Option<ChatUsage> {
+    if thread == "" || thread.len() > 1024 || loose.text_at(v,"sessionId") != .Some(thread.clone()) { return .None }
+    let .Some(count) = usage_numbers(v,.Session) else { return .None }
+    let row = ChatUsage { id: thread.clone(), title: shorten(title,160), count }
+    let .Some(.List { items }) = v.get_view("byModel") else { row.incomplete = true; return .Some(move row) }
+    if items.len() > USAGE_MODELS { row.incomplete = true; return .Some(move row) }
+    for i in 0..items.len() {
+        let .Some(n) = usage_numbers(items[i],.Model) else { row.incomplete = true; continue }
+        let .Some(provider) = usage_name(items[i],"provider") else { row.incomplete = true; continue }
+        let .Some(model) = usage_name(items[i],"model") else { row.incomplete = true; continue }
+        row.models.push(UsageModel { provider, model, count: n })
+    }
+    if row.models.is_empty() && (row.count.tokens ?? 0) > 0 { row.incomplete = true }
+    .Some(move row)
+}
+
+priv fn usage_name(v: std.json.Value, field: str) -> Option<str> {
+    let .Some(value) = v.get_view(field) else { return .None }
+    let .Some(name) = value.as_str() else { return .None }
+    if name.len() > 160 || name.trim_view().is_empty() || name.contains("\n") || name.contains("\r") { return .None }
+    .Some(name.trim())
+}
+
+struct UsageRow {
+    label: str, detail: str = "", totals: UsageCount = UsageCount {},
+    sessions: u64 = 0, last_session: u64 = 0,
+}
+
+struct UsageReport {
+    totals: UsageCount = UsageCount {},
+    sessions: u64 = 0,
+    providers: Vec<UsageRow> = [],
+    models: Vec<UsageRow> = [],
+    chats: Vec<UsageRow> = [],
+    incomplete: bool = false,
+}
+
+/// Use the launch nonce for the hash key. The fixed scene launch keeps
+/// fixtures reproducible without a random source in draw.
+priv fn usage_key(launch: str) -> std.crypto.SipKey {
+    let digest = std.crypto.sha256(std.bytes.of_str(launch).view_of())
+    let bytes: [u8;16] = [
+        digest[0],digest[1],digest[2],digest[3],digest[4],digest[5],digest[6],digest[7],
+        digest[8],digest[9],digest[10],digest[11],digest[12],digest[13],digest[14],digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn add_group(mut rows: Vec<UsageRow>, mut index: std.SecureMap<str,u64>, key: str,
+    label: str, detail: str, count: UsageCount, session: u64) {
+    let i = index.get_cloned_str(key) ?? rows.len()
+    if i == rows.len() {
+        index.insert(key.clone(),i)
+        rows.push(UsageRow { label: label.clone(), detail: detail.clone() })
+    }
+    rows[i].totals.add(count)
+    if rows[i].last_session != session { rows[i].sessions += 1; rows[i].last_session = session }
+}
+
+fn State.usage_report(s: State) -> UsageReport {
+    let out = UsageReport {}
+    let key = usage_key(s.launch)
+    let providers: std.SecureMap<str,u64> = std.SecureMap.with_key(key)
+    let models: std.SecureMap<str,u64> = std.SecureMap.with_key(key)
+    for chat in s.usage.recent {
+        out.sessions += 1
+        out.totals.add(chat.count)
+        out.incomplete = out.incomplete || chat.incomplete
+        out.chats.push(UsageRow { label: chat.title.clone(), detail: "Chat total", totals: chat.count.clone(), sessions: 1 })
+        for m in chat.models {
+            let group = "${m.provider.len()}:${m.provider}${m.model}"
+            add_group(mut out.providers,mut providers,m.provider,m.provider,"",m.count,out.sessions)
+            add_group(mut out.models,mut models,group,m.model,m.provider,m.count,out.sessions)
+        }
+    }
+    rank_usage(mut out.providers)
+    rank_usage(mut out.models)
+    rank_usage(mut out.chats)
+    move out
+}
+
+priv fn rank_usage(mut rows: Vec<UsageRow>) {
+    rows.sort_by() { a,b =>
+        let x = a.totals.cost ?? -1.0
+        let y = b.totals.cost ?? -1.0
+        if x > y { .Less } else if x < y { .Greater } else { a.label.cmp(b.label) }
+    }
+}

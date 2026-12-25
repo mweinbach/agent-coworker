@@ -31,6 +31,12 @@ fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
                 model_page(s,mut v,p)
             } else if s.settings == .Access {
                 remote_page(s,mut v,p)
+            } else if s.settings == .Chats {
+                conversation_import_page(s,mut v,p)
+            } else if s.settings == .Backups {
+                backups_page(s,mut v,p)
+            } else if s.settings == .Usage {
+                usage_page(s,mut v,p)
             } else {
                 preferences(s,mut v,p)
             }
@@ -39,7 +45,10 @@ fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 fn topics() -> Vec<(Section,str)> {
-    [(.General,"General"),(.Models,"Models"),(.Tools,"Tool access"),(.Connectors,"Connectors"),(.ProtocolServers,"MCP servers"),(.Agents,"Agent profiles"),(.Memory,"Memory"),(.Desktop,"Desktop"),(.Access,"Remote Access"),(.Diagnostics,"Connection"),(.Updates,"Updates")]
+    [(.General,"General"),(.Defaults,"Project defaults"),(.Models,"Models"),(.Tools,"Tool access"),
+        (.Backups,"Backups"),(.Chats,"Chats"),(.Usage,"Usage"),(.Connectors,"Connectors"),
+        (.ProtocolServers,"MCP servers"),(.Agents,"Agent profiles"),(.Memory,"Memory"),(.Desktop,"Desktop"),
+        (.Access,"Remote Access"),(.Privacy,"Privacy"),(.Diagnostics,"Connection"),(.Updates,"Updates")]
 }
 
 fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -107,7 +116,7 @@ fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
             line(mut v,"Project",p.text,17.0,1)
             paragraph(mut v,"directory",s.root,p.dim)
             action(mut v,p,"change","Choose another folder…",.Soft,.ChooseFolder)
-            action(mut v,p,"startup",if s.auto_start { "Startup   ·   Current folder" } else { "Startup   ·   Show project picker" },.Soft,.Startup)
+            action(mut v,p,"startup",if s.auto_start { "Startup   ·   Reopen known folder" } else { "Startup   ·   Show project picker" },.Soft,.Startup)
             if s.settings == .Desktop {
                 line(mut v,"Recent projects",p.text,15.0,1)
                 paragraph(mut v,"privacy","Remember at most eight folder paths in your local desktop settings. Message drafts stay in memory.",p.dim)
@@ -122,7 +131,7 @@ fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
             if s.notify { action(mut v,p,"test-alert","Send a test notification",.Soft,.TestNotification) }
         }
         if s.settings == .General {
-            line(mut v,"Default model",p.text,16.0,1)
+            line(mut v,if s.active == "" { "Model for new chats" } else { "Model for this chat" },p.text,16.0,1)
             action(mut v,p,"select",if s.model == "" { "Choose a model" } else { shorten(s.model,80) },.Soft,.Settings(.Models))
         }
     } else if s.settings == .Tools {
@@ -139,6 +148,10 @@ fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
             if s.running != "" { action(mut v,p,"activity","View turn activity",.Primary,.Navigate(.Activity)) }
         }
         extension_panel(s,mut v,p)
+    } else if s.settings == .Defaults {
+        behavior_section(s,mut v,p)
+    } else if s.settings == .Privacy {
+        privacy_panel(s,mut v,p)
     } else if s.settings == .Diagnostics {
         diagnostics(s,mut v,p)
     } else if s.settings == .Updates {
@@ -156,4 +169,15 @@ fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         action(mut v,p,"notes","View release notes",.Soft,.OpenUrl(updater.RELEASE_NOTES_URL))
     }
+}
+
+fn State.load_section(mut s: State) {
+    if s.screen != .Settings || s.link != .Open { return }
+    let tab = s.settings
+    if tab == .Backups { s.read_backups() }
+    if tab == .Defaults { s.read_behavior(false) }
+    if tab is .Agents | .Connectors | .ProtocolServers | .Memory { s.read_resources() }
+    if tab == .Tools { s.read_extensions() }
+    if tab is .Usage { s.request_usage() }
+    if tab is .Models { s.study_models() }
 }

@@ -27,9 +27,9 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     let provider = string(data,"provider")
     let model = string(data,"model")
     if provider.len() <= 128 && model.len() <= 256 && !provider.contains("\u{0}") && !model.contains("\u{0}") {
-        s.provider = provider
-        s.model = model
-        s.model_input.set(s.model)
+        s.next_provider = provider
+        s.next_model = model
+        s.for_next_chat()
     }
     s.projects.clear()
     let history = strings(data,"projects",8)
@@ -46,7 +46,7 @@ priv fn State.preference_body(s: State) -> str {
     loose.object([
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("tools",loose.flag(s.tools)),
-        ("trace",loose.flag(s.trace)), ("model",loose.text(s.model)), ("provider",loose.text(s.provider)),
+        ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
 }
@@ -61,8 +61,6 @@ fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     if loaded is .Some(body) {
         if !s.read_preferences(body) { s.info = "Some local settings could not be read. Using defaults." }
     }
-    s.track_project(s.root)
-    if !s.auto_start { s.screen = .Workspace }
 }
 
 fn State.store_preferences(mut s: State) needs { std.sys.Fs } {
@@ -104,7 +102,7 @@ fn State.review_release(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
 }
 
 test "settings stay scoped, small and free of conversation or authentication data" {
-    let s = State { dark: false, tools: false, provider: "mock", model: "test", trace: true }
+    let s = State { dark: false, tools: false, next_provider: "mock", next_model: "test", trace: true }
     s.draft.set("Do not persist this private draft")
     s.answer.set("or this response")
     s.track_project("/home/example/Projects")
@@ -121,4 +119,36 @@ test "settings stay scoped, small and free of conversation or authentication dat
     assert !restored.read_preferences(r#"{"format":"unknown"}"#)
     let disabled = updater.initial(restored.release)
     assert disabled.status == "disabled" && disabled.available_version.is_none()
+}
+
+test "turning off recent folders also prevents automatic workspace selection after a relaunch" {
+    let s = fixture("settings-privacy")
+    assert s.screen is .Settings && s.settings == .Privacy
+    s.act(.KeepProjects)
+    assert !s.persist_projects && s.projects.is_empty()
+    let next = State {}
+    assert next.read_preferences(s.preference_body())
+    next.prepare_project("/Example/Launch notes",false)
+    assert next.choosing_first_project && next.root == "" && next.projects.is_empty()
+    next.act(.Workspace("/Example/Launch notes"))
+    assert next.root == "/Example/Launch notes" && next.projects.is_empty()
+    next.act(.KeepProjects)
+    next.track_project("/Other project")
+    next.act(.ClearProjects)
+    assert next.projects.is_empty() && !next.preference_body().contains("Other project")
+}
+
+test "viewing a thread and saving appearance must never silently choose that model for new conversations" {
+    let s = State { next_provider: "openai", next_model: "chosen", link: .Open }
+    s.for_next_chat()
+    s.chats.push(Chat { id: "other", title: "Cached", model: "unrelated", provider: "google" })
+    s.act(.Select("other"))
+    assert s.model == "unrelated" && s.provider == "google"
+    s.act(.Theme(false))
+    let prefs = std.json.Value.parse(s.preference_body())?
+    assert string(prefs,"model") == "chosen" && string(prefs,"provider") == "openai"
+    s.act(.New)
+    assert s.active == "" && s.provider == "openai" && s.model == "chosen"
+    s.act(.InheritModel)
+    assert s.model == "" && s.provider == "" && s.next_model == ""
 }

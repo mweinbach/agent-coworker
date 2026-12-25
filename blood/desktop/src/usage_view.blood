@@ -1,0 +1,221 @@
+namespace desktop
+
+fn usage_cost(cost: Option<f64>) -> str {
+    let .Some(x) = cost else { return "Unavailable" }
+    if !std.f64.is_finite(x) || x < 0.0 { return "Unavailable" }
+    if x > 0.0 && x < 0.00005 { return "< $0.0001" }
+    if x > 999999999.99 { return "> $999M" }
+    let result = "$"
+    std.text.push_f64_ties_even(mut result,x,if x > 0.0 && x < 0.01 { 4 } else { 2 })
+    move result
+}
+
+fn usage_tokens(n: Option<u64>) -> str {
+    let .Some(x) = n else { return "—" }
+    if x < 1000 { return "$x" }
+    let (factor,suffix): (f64,str) = if x >= 1_000_000_000 { (1_000_000_000.0,"B") }
+        else if x >= 1_000_000 { (1_000_000.0,"M") } else { (1000.0,"K") }
+    let out = ""
+    std.text.push_f64_ties_even(mut out,x.to_f64()/factor,if x < 10000 { 2 } else { 1 })
+    out.push(suffix)
+    move out
+}
+
+priv fn token_detail(c: UsageCount) -> str {
+    let cache = if c.cache.is_some() { "   ·   ${usage_tokens(c.cache)} cached" } else { "" }
+    "${usage_tokens(c.input)} in   ·   ${usage_tokens(c.output)} out$cache"
+}
+
+priv fn unit_count(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn chat_status(u: UsageBook) -> str {
+    if u.stopped() { return "Spending limit reached" }
+    if u.warned || (u.status is .Some(b) && b.warning_triggered) { return "Spending warning" }
+    ""
+}
+
+fn usage_link(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let label = chat_status(s.usage)
+    if label == "" {
+        label = if s.usage.current is .Some(c) { "${usage_tokens(c.tokens)} tokens  ·  ${usage_cost(c.cost)}" }
+            else if s.usage.last is .Some(t) { "Last turn  ·  ${usage_tokens(t.tokens)} tokens" }
+            else { "Usage & limits" }
+    }
+    v.row("chat-usage",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        action(mut v,p,"show-usage",label,if s.usage.stopped() { .Danger } else { .Accent },.Settings(.Usage))
+        v.space()
+        if s.usage.stopped() && s.can_edit_budget() && !s.usage.editor.edited && s.usage.status is .Some(b) && b.stop_at_usd.is_some() {
+            action(mut v,p,"remove-stop","Remove stop limit",.Danger,.Usage(.DropStop(s.generation)))
+        } else if s.usage.stopped() && v.vp().w >= 470.0 { line(mut v,"Sending paused",p.dim,13.0) }
+        else if label != "Usage & limits" && v.vp().w >= 410.0 { action(mut v,p,"manage","Usage & limits",.Muted,.Settings(.Usage)) }
+    }
+}
+
+fn usage_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.row("usage-title",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        line(mut v,"Usage",p.text,28.0,1)
+        v.space()
+        if s.active != "" && s.link == .Open {
+            if s.usage.reading != "" || s.loading { line(mut v,"Refreshing…",p.dim,13.0) }
+            else if s.usage.editor.saving == "" { action(mut v,p,"refresh","Refresh",.Border,.Usage(.Refresh)) }
+        }
+    }
+    if s.active == "" {
+        paragraph(mut v,"select-chat","Open a chat to view its tokens and manage its spending limits.",p.dim)
+    } else {
+        usage_active_chat(s,mut v,p)
+    }
+    usage_breakdown(s,mut v,p)
+}
+
+priv fn usage_active_chat(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let panel = surface(mut v,p,p.panel)
+    v.col("active-usage",ui.Box { style: panel, gap: 9.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        line(mut v,"Active chat",p.dim,13.0,1)
+        paragraph(mut v,"chat-title",shorten(s.title,96),p.text,18.0,1)
+        if s.usage.notice != "" {
+            let stale = if s.usage.current.is_some() { "Showing the last known values. " } else { "" }
+            paragraph(mut v,"warning","$stale${s.usage.notice}",p.danger)
+        }
+        if s.usage.current is .Some(c) {
+            let total = usage_tokens(c.tokens)
+            let cost = usage_cost(c.cost)
+            paragraph(mut v,"tokens","$total tokens   ·   ${usage_tokens(c.turns)} turns   ·   $cost",p.text,15.0,1)
+            paragraph(mut v,"counts",token_detail(c),p.dim,13.0)
+        } else if s.usage.last.is_none() && s.usage.notice == "" && s.usage.reading == "" && !s.loading {
+            paragraph(mut v,"empty","No usage reported for this chat.",p.dim)
+        }
+        if s.usage.last is .Some(t) {
+            paragraph(mut v,"last","Last turn   ${usage_tokens(t.tokens)} tokens   ·   ${usage_cost(t.cost)}",p.dim,13.0)
+        }
+        let status = chat_status(s.usage)
+        if status != "" { paragraph(mut v,"limit-hit",status,if s.usage.stopped() { p.danger } else { p.accent },15.0,1) }
+        rule(mut v,"split",p)
+        usage_budget_controls(s,mut v,p)
+    }
+}
+
+priv fn usage_budget_controls(s: State, mut v: ui.View<Msg>, p: Paint) {
+    line(mut v,"Spending limits",p.text,16.0,1)
+    let .Some(status) = s.usage.status else {
+        if s.usage.reading == "" && s.usage.notice == "" { paragraph(mut v,"unknown","Limits unavailable. Refresh this chat to check.",p.dim) }
+        return
+    }
+    let e = s.usage.editor
+    let stamp = s.generation
+    if status.configured {
+        let warning = if status.warn_at_usd.is_some() { usage_cost(status.warn_at_usd) } else { "None" }
+        let stop = if status.stop_at_usd.is_some() { usage_cost(status.stop_at_usd) } else { "None" }
+        paragraph(mut v,"confirmed","Warning   $warning    ·    Stop   $stop",p.dim,13.0,1)
+    }
+    if e.error != "" { paragraph(mut v,"budget-error",e.error,p.danger) }
+    if e.saved { line(mut v,"Limits confirmed by the server.",p.green,13.0) }
+    if e.conflict && s.can_edit_budget() {
+        action(mut v,p,"reload","Use server limits",.Border,.Usage(.Reset(stamp)))
+        return
+    }
+    if !s.can_edit_budget() {
+        let reason = if e.saving != "" { "Saving spending limits…" }
+            else if s.link != .Open { "Reconnect to edit limits." }
+            else if s.running != "" || s.waiting { "You can edit limits when the turn finishes." }
+            else if s.usage.notice != "" { "Refresh usage before editing these limits." }
+            else { "Waiting for current spending limits." }
+        paragraph(mut v,"busy",reason,p.dim)
+        return
+    }
+    paragraph(mut v,"explain","USD for this chat only. Leave a field empty to remove a limit. Limits rely on available pricing.",p.dim,13.0)
+    let compact = v.vp().w < 500.0
+    if compact {
+        usage_field(mut v,p,"warn","Warn at",e.warning.value,false,stamp)
+        usage_field(mut v,p,"stop","Stop at",e.stop.value,true,stamp)
+    } else {
+        v.row("limits",ui.Box { gap: 12.0 }) { mut v =>
+            usage_field(mut v,p,"warn","Warn at",e.warning.value,false,stamp)
+            usage_field(mut v,p,"stop","Stop at",e.stop.value,true,stamp)
+        }
+    }
+    if status.stop_triggered && !e.edited {
+        action(mut v,p,"remove-stop","Remove stop limit",.Danger,.Usage(.DropStop(stamp)))
+    } else {
+        v.row("budget-controls",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action(mut v,p,"save","Save limits",if e.edited { .Primary } else { .Soft },.Usage(.Save(stamp)))
+            if e.edited { action(mut v,p,"undo","Reset",.Border,.Usage(.Reset(stamp))) }
+        }
+    }
+}
+
+priv fn usage_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, stop: bool, stamp: u64) {
+    v.col(key,ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        line(mut v,"$label  (USD)",p.dim,13.0,1)
+        let spec = field_style(mut v,p)
+        v.field("amount","No limit",value,spec) { move text => .Usage(.Edit { stamp, stop, text: move text }) }
+        v.on_key(.Enter,ui.Mods {},.Usage(.Save(stamp)))
+    }
+}
+
+priv fn usage_breakdown(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let report = s.usage_report()
+    line(mut v,"Project usage",p.text,20.0,1)
+    paragraph(mut v,"scope","Snapshots from up to $USAGE_CHATS recently opened top-level chats in this project. Other chats and projects are excluded.",p.dim,13.0)
+    if report.sessions == 0 {
+        paragraph(mut v,"none","No usage data recorded yet.",p.dim)
+        return
+    }
+    let totals = report.totals
+    let style = surface(mut v,p,p.panel)
+    v.col("summary",ui.Box { style, pad: ui.Insets.all(14.0), gap: 6.0 }) { mut v =>
+        let n = unit_count(report.sessions,"chat")
+        let m = unit_count(report.models.len(),"model")
+        let groups = unit_count(report.providers.len(),"provider")
+        paragraph(mut v,"count","$n   ·   $groups   ·   $m",p.dim,13.0)
+        paragraph(mut v,"total","${usage_tokens(totals.tokens)} tokens    ${usage_cost(totals.cost)}",p.text,21.0,1)
+        paragraph(mut v,"totals",token_detail(totals),p.dim,13.0)
+    }
+    paragraph(mut v,"pricing","Costs are estimates in USD. Totals are unavailable when any included chat lacks pricing.",p.dim,13.0)
+    v.row("by",ui.Box { gap: 4.0 }) { mut v =>
+        for (tab,label) in [(UsageTab.Providers,"Providers"),(.Models,"Models"),(.Chats,"Chats"),(.Project,"Project")] {
+            action(mut v,p,label,label,if tab == s.usage.tab { .Soft } else { .Muted },.Usage(.Tab(tab)))
+        }
+    }
+    if report.incomplete && s.usage.tab is .Providers | .Models {
+        paragraph(mut v,"missing","Some chats have missing or oversized model details. Their totals are included above.",p.accent,13.0)
+    }
+    match s.usage.tab {
+        .Providers => usage_rows(report.providers,s.usage.page,mut v,p)
+        .Models => usage_rows(report.models,s.usage.page,mut v,p)
+        .Chats => usage_rows(report.chats,s.usage.page,mut v,p)
+        .Project => usage_row(std.path.file_name(s.root) ?? "Current project",unit_count(report.sessions,"chat"),totals,mut v,p)
+    }
+}
+
+priv fn usage_rows(rows: Vec<UsageRow>, requested: u64, mut v: ui.View<Msg>, p: Paint) {
+    if rows.is_empty() { line(mut v,"No breakdown reported.",p.dim); return }
+    let page = std.num.min(requested,(rows.len()-1)/16)
+    let first = page*16
+    let end = std.num.min(first+16,rows.len())
+    if rows.len() > 16 {
+        v.row("pages",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if page > 0 { action(mut v,p,"previous","Previous",.Soft,.Usage(.Rows(page-1))) }
+            v.space()
+            line(mut v,"${first+1}–$end of ${rows.len()}",p.dim,13.0)
+            v.space()
+            if end < rows.len() { action(mut v,p,"next","Next",.Soft,.Usage(.Rows(page+1))) }
+        }
+    }
+    for i in first..end {
+        let row = rows[i]
+        v.col_ix(i,ui.Box { gap: 5.0 }) { mut v =>
+            let detail = if row.detail != "" { row.detail.clone() } else { unit_count(row.sessions,"chat") }
+            usage_row(row.label,detail,row.totals,mut v,p)
+            rule(mut v,"separator",p)
+        }
+    }
+}
+
+priv fn usage_row(label: str, detail: str, n: UsageCount, mut v: ui.View<Msg>, p: Paint) {
+    paragraph(mut v,"name",label,p.text,15.0,1)
+    paragraph(mut v,"volume","$detail   ·   ${usage_tokens(n.tokens)} tokens   ·   ${usage_cost(n.cost)}",p.text,14.0)
+    paragraph(mut v,"split","${token_detail(n)}   ·   ${usage_tokens(n.turns)} turns",p.dim,13.0)
+}

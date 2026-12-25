@@ -27,22 +27,30 @@ fn State.ready(mut s: State) {
     s.refresh()
     s.study_models()
     s.scan_starters()
+    if s.backup_page() { s.read_backups() }
+    if s.screen == .Settings && !(s.settings is .Models | .Backups) { s.load_section() }
     if s.active != "" { let id = s.active.clone(); s.load(id) }
 }
 
 fn State.closed(mut s: State, reason: str) {
     s.link = .Offline
+    if s.importer.stage == .Applying { s.info = "Import status unknown. Reconnect and check your chats before scanning again." }
+    s.importer = ConversationImport {}
+    s.behavior = Behavior {}
     s.tool_lineage = false
     s.challenge = .None
     s.pending_auth = false
     s.disconnect_for = ""
     s.extensions = Registry {}
     s.resources = Catalog {}
+    if s.backups.writing() { s.info = "Backup change interrupted. Check the workspace and refresh before trying again." }
+    s.backups = BackupPanel {}
     s.methods.clear()
     s.providers.clear()
     s.provider_state.clear()
     s.choices.clear()
     s.cancel_attachment_send()
+    s.usage = UsageBook {}
     s.pending.clear()
     s.chat_range.seeking = .None
     s.effects.clear()
@@ -71,11 +79,12 @@ fn State.study_models(mut s: State) {
 fn State.load(mut s: State, id: str) {
     s.loading = true
     let params = loose.object([("threadId",loose.text(id)),("includeTurns",loose.flag(true))])
-    if !s.issue("thread/read",params,id,"") { s.loading = false }
+    if !s.issue("thread/read",params,id,"${s.usage.revision}") { s.loading = false }
 }
 
 fn State.send(mut s: State) {
     if !s.has_draft_content() && s.attachments.is_empty() { return }
+    if s.usage.stopped() { s.error = "This chat reached its spending limit. Review Usage to continue."; return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
     if s.link != .Open || s.waiting || s.starting || s.loading || s.prompt.is_some() || s.running != "" || s.reconnect { return }
     if s.message_length() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
@@ -108,7 +117,7 @@ fn State.send(mut s: State) {
 }
 
 fn State.start_turn(mut s: State) {
-    if s.active == "" || s.waiting || s.running != "" || s.reconnect { return }
+    if s.active == "" || s.waiting || s.running != "" || s.reconnect || s.usage.stopped() { return }
     if s.upload.parts.len() < s.sending_files.len() { s.read_attachment(); return }
     let o = std.json.object()
     o.push("threadId",loose.text(s.active))
@@ -189,13 +198,32 @@ fn State.fork_chat(mut s: State) {
 }
 
 fn State.set_model(mut s: State) {
+    let provider = s.provider.clone()
+    s.switch_model(provider)
+}
+
+fn State.for_next_chat(mut s: State) {
+    if s.active != "" { return }
+    s.provider = s.next_provider.clone()
+    s.model = s.next_model.clone()
+    s.model_input.set(s.model)
+}
+
+fn State.switch_model(mut s: State, provider: str) {
     let model = s.model_input.value.trim()
     if model == "" || model.len() > 256 || s.running != "" || s.waiting { return }
-    if s.active == "" { s.model = model; s.effects.push(.Remember); s.screen = .Chat; return }
+    if s.active == "" {
+        s.next_provider = provider.clone()
+        s.next_model = model
+        s.for_next_chat()
+        s.effects.push(.Remember)
+        s.screen = .Chat
+        return
+    }
     let o = std.json.object()
     o.push("threadId",loose.text(s.active))
     o.push("model",loose.text(model))
-    if s.provider != "" { o.push("provider",loose.text(s.provider)) }
+    if provider != "" { o.push("provider",loose.text(provider)) }
     let id = s.active.clone()
     let _ = s.issue("cowork/session/model/set",o.finish(),id,model)
 }
@@ -226,6 +254,15 @@ fn State.receive(mut s: State, raw: str) {
 }
 
 fn State.failed(mut s: State, p: Pending, message: str) {
+    if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
+    if is_backup_rpc(p) { s.backup_failed(p); return }
+    if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
+        if p.thread != s.active || p.stamp != s.generation { return }
+        if p.method == BUDGET_METHOD && p.value == s.usage.editor.saving { s.budget_failed() }
+        if p.method == "thread/read" && p.value == s.usage.reading { s.usage_read(p,.Null) }
+        return
+    }
+    if project_policy(p.method) { s.behavior_failed(p); return }
     if p.method == UPLOAD_METHOD {
         if s.take_attachment_request(p) { s.error = "The workspace could not stage the attachment. Retry or remove the file." }
         return
@@ -236,7 +273,11 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     }
     if p.method == "thread/unsubscribe" { return }
     if p.thread != "" && p.thread != s.active { return }
-    if p.method == "thread/read" && p.stamp == s.generation { s.loading = false }
+    if p.method == "thread/read" {
+        if p.stamp != s.generation { return }
+        s.loading = false
+        s.usage.unavailable()
+    }
     if p.method == "thread/start" {
         s.starting = false
         s.upload.request = ""
@@ -274,12 +315,17 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 }
 
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
+    if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
+    if is_backup_rpc(p) { s.backup_result(p,v); return }
+    if project_policy(p.method) { s.behavior_result(p,v); return }
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
     if resource_method(p.method) { s.resource_result(p,v); return }
     if extension_method(p.method) { s.extension_result(p,v); return }
     if p.thread != "" && p.thread != s.active { return }
     if p.thread != "" && p.stamp != s.generation { return }
+    if p.method == "thread/read" && p.value.starts_with("usage-") { s.usage_read(p,v); return }
     match p.method {
+        method if method == BUDGET_METHOD => s.budget_result(p,v)
         "thread/list" => s.listed(p,v)
         "thread/start" | "thread/fork" => {
             if p.stamp != s.generation || s.reconnect || (p.method == "thread/fork" && (s.waiting || s.running != "")) { return }
@@ -288,6 +334,8 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             let .Some(row) = parse_chat(get(v,"thread")) else { s.error = "Missing chat identifier."; return }
             if p.method == "thread/fork" && !s.remember_draft() { return }
             s.store_chat(row)
+            s.generation += 1
+            s.usage.switch_chat(row.id)
             s.active = row.id.clone()
             s.title = row.title.clone()
             s.model = row.model.clone()
@@ -309,9 +357,11 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.loading = false
             let t = get(v,"thread")
             if string(t,"id") != p.thread || !(get(t,"turns") is .List { .. }) {
+                s.usage.unavailable()
                 s.error = "The saved conversation is unavailable."
                 return
             }
+            s.usage_snapshot(v,p.value)
             let next = Feed {}
             s.running = next.load(t,get(v,"coworkSnapshot"))
             s.feed = move next
@@ -366,7 +416,16 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         "cowork/provider/auth/authorize" | "cowork/provider/auth/logout" | "cowork/provider/auth/callback"
         | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig" => s.auth_result(get(v,"event"),p.value)
         "cowork/provider/status/refresh" => s.statuses(get(v,"event"))
-        "cowork/session/model/set" => { s.model = p.value.clone(); s.screen = .Chat; s.refresh() }
+        "cowork/session/model/set" => {
+            let cfg = get(get(v,"event"),"config")
+            let confirmed = string(cfg,"provider")
+            let model = string(cfg,"model")
+            if confirmed != "" && confirmed.len() <= 128 { s.provider = confirmed }
+            s.model = if model != "" && model.len() <= 256 { model } else { p.value.clone() }
+            s.model_input.set(s.model)
+            s.screen = .Chat
+            s.refresh()
+        }
         "cowork/session/config/set" => s.info = "Updated the session."
         _ => {}
     }
@@ -396,6 +455,10 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         if parse_chat(get(p,"thread")) is .Some(row) { s.store_chat(row) }
         return
     }
+    if method is "cowork/session/usage" | "cowork/session/turnUsage" | "cowork/session/budgetWarning" | "cowork/session/budgetExceeded" {
+        s.usage_event(method,p)
+        return
+    }
     if string(p,"threadId") != s.active || s.active == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")
@@ -417,6 +480,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
                 else { s.upload = Attachments {} }
             }
             s.refresh()
+            s.request_usage()
         }
         "item/started" | "item/completed" => {
             let data = get(p,"item")
@@ -428,10 +492,6 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         "item/agentMessage/delta" => s.feed.stream(turn,item,.Agent,string(p,"delta"))
         "item/reasoning/delta" => s.feed.stream(turn,item,.Reason,string(p,"delta"))
         "serverRequest/resolved" => s.resolve_decision(string(p,"requestId"))
-        "cowork/session/usage" | "cowork/session/turnUsage" => {
-            let usage = get(p,"usage")
-            if loose.count_at(usage,"totalTokens") is .Some(n) { s.elapsed = "$n tokens" }
-        }
         _ => {}
     }
 }

@@ -91,6 +91,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool) {
     })
     v.col("composer",ui.Box { gap: 5.0, max_w: if landing { 696.0 } else { 768.0 },
         pad: ui.Insets.xy(11.0,10.0), style: panel }) { mut v =>
+        if s.active != "" { usage_link(s,mut v,p) }
         if s.has_draft_lines() { draft_navigation(s,mut v,p) }
         else { composer_options(s,mut v,p) }
         if !s.attachments.is_empty() {
@@ -128,6 +129,8 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool) {
                 line(mut v,"Waiting…",p.faint,13.0)
             } else if s.link is .Offline {
                 action(mut v,p,"reconnect","Connect",.Primary,.Reconnect)
+            } else if s.usage.stopped() {
+                action(mut v,p,"limits","Limits",.Danger,.Settings(.Usage))
             } else {
                 let send = s.has_draft_content() || !s.attachments.is_empty()
                 action(mut v,p,"submit","Send ↑",if send { .Primary } else { .Soft },.Send)

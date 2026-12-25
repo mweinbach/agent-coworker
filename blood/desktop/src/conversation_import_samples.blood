@@ -1,0 +1,30 @@
+namespace desktop
+
+/// Fixed fixtures only. Opening settings or rendering any named scene does
+/// not discover apps, read export files or connect to a sidecar.
+fn State.import_fixture(mut s: State, name: str) {
+    s.screen = .Settings
+    s.settings = .Chats
+    s.importer = ConversationImport { root: s.root.clone(), ticket: 4 }
+    s.importer.sources[0].enabled = true
+    s.importer.sources[0].path.set("Exports/Codex")
+    if name == "settings-chats" { return }
+    s.importer.sources[1].enabled = true
+    s.importer.sources[1].path.set("Exports/Claude")
+    s.importer.stage = .Choosing
+    s.importer.rows = [
+        ImportRow { source: "codex", fingerprint: "sample-a", title: "Plan the release checklist",
+            details: "Codex  ·  14 messages  ·  3 tools  ·  2026-11-08", imported: false, matched: true, selected: true, warning: "" },
+        ImportRow { source: "claude-code", fingerprint: "sample-b", title: "Review the new navigation",
+            details: "Claude Code  ·  8 messages  ·  1 tool  ·  2026-11-06", imported: false, matched: false, selected: true,
+            warning: "The original folder is unavailable." },
+        ImportRow { source: "codex", fingerprint: "sample-c", title: "Prepare a project brief",
+            details: "Codex  ·  5 messages  ·  0 tools  ·  2026-11-03", imported: true, matched: true, selected: false, warning: "" },
+    ]
+    if name == "conversation-import-review" { s.importer.rows[1].fallback = true; s.importer.stage = .Review }
+    if name == "conversation-import-complete" {
+        s.importer.stage = .Complete
+        s.importer.summary = "1 imported  ·  0 skipped  ·  1 failed"
+        s.importer.failures = ["Review the new navigation — The export changed after preview."]
+    }
+}

@@ -1,0 +1,88 @@
+/// Opt in with a trusted native test server. Both the workspace and session
+/// store are disposable siblings. No provider, remote grant or model turn.
+namespace desktop
+
+priv fn backup_roundtrip(w: client.Worker, frame: str) -> Option<std.json.Value> {
+    let .Ok(packet) = try std.json.Value.parse(frame) else { return .None }
+    let id = string(packet,"id")
+    if id.is_empty() || !w.send(frame) { return .None }
+    for _ in 0..40 {
+        let .Some(note) = w.wait(300) else { continue }
+        match move note {
+            .Frame(raw) => {
+                let .Ok(msg) = try std.json.Value.parse(raw) else { return .None }
+                if string(msg,"id") == id { return loose.value_at(msg,"result") }
+            }
+            .Closed(_) => return .None
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn backup_drain(mut s: State, worker: client.Worker) -> bool {
+    let queue = std.mem.take(mut s.effects)
+    for effect in move queue {
+        let .Send(raw) = move effect else { return false }
+        let .Ok(p) = try std.json.Value.parse(raw) else { return false }
+        let route = string(p,"method")
+        if !(route is "cowork/session/state/read" | "cowork/session/defaults/apply" | "cowork/backups/workspace/read"
+            | "cowork/backups/workspace/checkpoint" | "cowork/backups/workspace/delta/read") { return false }
+        let .Some(data) = backup_roundtrip(worker,raw) else { return false }
+        s.receive(client.answer(.Text(string(p,"id")),data))
+        if s.backups.problem != "" || s.backups.config_error || s.error != "" { return false }
+    }
+    s.pending.is_empty()
+}
+
+test "Backups desktop worker creates two disposable checkpoints and reads the saved delta without a provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let exe = std.sys.Env.var("COWORK_DESKTOP_BACKUP_TEST_SERVER")
+        assert exe.is_none() || (exe is .Some(path) && std.path.is_abs(path))
+        let .Some(server) = exe else { return }
+        std.sys.Stdio.eprintln("Using isolated local backup test server.")
+        let temp = std.test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("project")?
+        let profile = temp.join("fixture-home")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(profile)?
+        let work = std.sys.Fs.resolve(dir)?
+        let w = client.Worker.new()
+        defer w.release()
+        let opts = client.Options { dir: work.clone(), name: "cowork-desktop", home: profile, server }
+        scope {
+            let task = fork { w.run(opts) }
+            defer task.join_ok()
+            defer w.stop()
+            assert w.wait(20_000) is .Some(.Ready(_))
+            let request = client.request(.Text("new"),"thread/start",loose.object([("cwd",loose.text(work))]))
+            let .Some(started) = backup_roundtrip(w,request) else { assert false; return }
+            let id = string(get(started,"thread"),"id")
+            assert backup_id(id)
+            let s = State { link: .Open, root: work.clone(), active: id.clone(), launch: "test" }
+            s.act(.Settings(.Backups))
+            assert backup_drain(mut s,w)
+            assert s.backups.loaded && s.backups.enabled.is_some() && s.backups.history.rows.is_empty()
+            let .Some(on) = s.backups.enabled else { assert false; return }
+            s.act(.Backup(.Default(s.backups.revision,!on)))
+            assert s.backups.writing() && backup_drain(mut s,w)
+            assert s.backups.enabled == .Some(!on)
+            s.act(.Backup(.Refresh))
+            assert backup_drain(mut s,w) && s.backups.enabled == .Some(!on)
+            let note = temp.join("project/synthetic.txt")?
+            for text in ["before","after"] {
+                std.sys.Fs.write_atomic(note,std.bytes.of_str(text).view_of())?
+                s.act(.Backup(.Save(s.backups.revision,id.clone())))
+                assert s.backups.writing() && backup_drain(mut s,w)
+            }
+            let .Some(row) = s.backups.current() else { assert false; return }
+            assert row.key.session == id && row.key.checkpoint == .Some("cp-0003")
+            s.act(.Backup(.Inspect(s.backups.revision)))
+            assert backup_drain(mut s,w)
+            assert s.backups.delta is .Some(d) && d.counts.modified == 1 && d.files.len() == 1 && d.files[0].path == "synthetic.txt"
+            assert std.sys.Fs.read_text(note)? == "after"
+            std.sys.Stdio.eprintln("Verified two checkpoints and one modified file through the desktop worker.")
+        }
+    }
+}

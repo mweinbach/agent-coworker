@@ -1,0 +1,335 @@
+namespace desktop
+
+priv fn import_data(raw: str) -> std.json.Value {
+    let .Ok(value) = try std.json.Value.parse(raw) else { assert false; return .Null }
+    value
+}
+
+priv fn last_import_call(s: State, method: str) -> std.json.Value {
+    let .Some(.Send(frame)) = s.effects.get_cloned(s.effects.len()-1) else { assert false; return .Null }
+    let req = import_data(frame)
+    assert string(req,"method") == method
+    let payload = get(req,"params")
+    assert (try protocol.Request.of(method,.Some(payload.clone()))).is_ok()
+    payload
+}
+
+priv fn answer_import(mut s: State, response: str) {
+    s.receive(client.answer(.Text("desktop-${s.importer.ticket}"),import_data(response)))
+}
+
+priv fn importing_desktop() -> State {
+    State { link: .Open, root: "/sandbox/work", home: "/sandbox/private", screen: .Settings, settings: .Chats,
+        launch: "00112233445566778899aabbccddeeff" }
+}
+
+priv const SYNTHETIC_LIST: str = r#"{"sources":[{"source":"codex","id":"codex:export","path":"/sandbox/work/archive","available":true,"conversationCount":3}]}"#
+priv const SYNTHETIC_PREVIEW: str = r#"{"conversations":[
+    {"source":"codex","sourceId":"a","sourcePath":null,"fingerprint":"alpha","title":"Mock launch notes","cwd":"/sandbox/work","createdAt":"2026-01-21T08:00:00Z","updatedAt":"2026-01-21T08:10:00Z","originalProvider":null,"originalModel":"fixture","messageCount":4,"toolCount":2,"warnings":[],"mapping":{"status":"matched","workspaceId":"local","workspacePath":"/sandbox/work"},"alreadyImportedThreadId":null},
+    {"source":"codex","sourceId":"b","sourcePath":null,"fingerprint":"beta","title":"Missing folder","cwd":"/outside","createdAt":"2026-01-19","updatedAt":"2026-01-19","originalProvider":null,"originalModel":null,"messageCount":2,"toolCount":0,"warnings":[{"code":"missing_workspace","message":"Choose your local folder."}],"mapping":{"status":"missing","originalPath":"/outside","reason":"path_missing"},"alreadyImportedThreadId":null},
+    {"source":"codex","sourceId":"c","sourcePath":null,"fingerprint":"prior","title":"Archived notes","cwd":null,"createdAt":"2026-01-18","updatedAt":"2026-01-18","originalProvider":null,"originalModel":null,"messageCount":2,"toolCount":0,"warnings":[],"mapping":{"status":"missing","originalPath":null,"reason":"no_cwd"},"alreadyImportedThreadId":"old"}
+]}"#
+priv const SYNTHETIC_VALID: str = r#"{"valid":true,"errors":[],"mappings":{"alpha":{"status":"matched","workspaceId":"local","workspacePath":"/sandbox/work"},"beta":{"status":"matched","workspaceId":"local","workspacePath":"/sandbox/work"}}}"#
+priv const SYNTHETIC_OUTCOME: str = r#"{"imported":[{"source":"codex","fingerprint":"alpha","threadId":"import-new","workspaceId":"local","workspacePath":"/sandbox/work","title":"Mock launch notes"}],"skipped":[],"failed":[{"source":"codex","fingerprint":"beta","message":"Export changed."}],"createdWorkspaces":[]}"#
+
+priv fn choose_sources(mut s: State) {
+    s.act(.ConversationImport(.Source(0)))
+    s.act(.ConversationImport(.Path(0,"archive")))
+    s.act(.ConversationImport(.Discover))
+    assert s.importer.stage == .Listing
+    answer_import(mut s,SYNTHETIC_LIST)
+    assert s.importer.stage == .Found && s.importer.sources[0].available
+}
+
+priv fn choose_chats(mut s: State) {
+    choose_sources(mut s)
+    s.act(.ConversationImport(.Preview))
+    assert s.importer.stage == .Reading
+    answer_import(mut s,SYNTHETIC_PREVIEW)
+    assert s.importer.stage == .Choosing && s.importer.rows.len() == 3
+}
+
+test "conversation import only discovers explicitly selected exports within the connected project" {
+    let s = State { link: .Open, root: "/sandbox/work", home: "/sandbox/profile" }
+    s.act(.ConversationImport(.Discover))
+    s.act(.Settings(.Chats))
+    assert s.effects.is_empty()
+    s.act(.ConversationImport(.Discover))
+    s.act(.ConversationImport(.Source(0)))
+    s.act(.ConversationImport(.Discover))
+    for bad in ["/sandbox/work","/sandbox/workspace/folder","child/../test","/sandbox/work/.","notes/./here","folder/","\u{202e}path","private\n","/sandbox/work/../elsewhere","sub/../../secrets",
+        "/sandbox/profile/exports","file:///tmp/a","bad\npath","a\u{0}b","x".repeat(4097)] {
+        s.act(.ConversationImport(.Path(0,bad.clone())))
+        s.act(.ConversationImport(.Discover))
+        assert s.effects.is_empty()
+    }
+    s.act(.ConversationImport(.Path(0,"codex/export.jsonl")))
+    s.act(.ConversationImport(.Source(1)))
+    s.act(.ConversationImport(.Path(1,"claude/project")))
+    s.act(.ConversationImport(.Source(2)))
+    s.act(.ConversationImport(.Path(2,"backup/sessions.db")))
+    s.act(.ConversationImport(.Source(1)))
+    assert s.effects.is_empty()
+    s.act(.ConversationImport(.Discover))
+    let params = last_import_call(s,IMPORT_LIST)
+    assert params.encode() == r#"{"sources":[{"source":"codex","path":"/sandbox/work/codex/export.jsonl"},{"source":"cowork","path":"/sandbox/work/backup/sessions.db"}]}"#
+    s.act(.ConversationImport(.Discover))
+    assert s.effects.len() == 1
+    answer_import(mut s,r#"{"sources":[{"source":"codex","id":"a","path":"unused","available":true,"conversationCount":5},{"source":"cowork","id":"b","path":"not-a-grant","available":false,"warning":"Not found."}]}"#)
+    assert s.importer.sources[0].available && s.importer.sources[2].status.contains("Not found.")
+    s.act(.ConversationImport(.Preview))
+    let preview = last_import_call(s,IMPORT_PREVIEW)
+    assert get(preview,"sources").encode() == r#"[{"source":"codex","path":"/sandbox/work/codex/export.jsonl"}]"#
+    assert loose.count_at(preview,"limit") == .Some(IMPORT_LIMIT)
+}
+
+test "conversation import excludes prior imports and checks each chosen fallback before explicit confirmation" {
+    let s = importing_desktop()
+    choose_chats(mut s)
+    assert s.importer.selected() == 2 && !s.importer.can_validate()
+    s.act(.ConversationImport(.Toggle(2)))
+    s.act(.ConversationImport(.Destination(2)))
+    s.act(.ConversationImport(.Confirm(s.importer.ticket)))
+    s.act(.ConversationImport(.Validate))
+    assert s.effects.len() == 2 && !s.importer.rows[2].selected
+    s.act(.ConversationImport(.Toggle(1)))
+    assert s.importer.can_validate() && s.importer.selected() == 1
+    s.act(.ConversationImport(.All(false)))
+    assert !s.importer.can_validate()
+    s.act(.ConversationImport(.All(true)))
+    assert s.importer.selected() == 2 && !s.importer.can_validate()
+    s.act(.ConversationImport(.Destination(1)))
+    s.act(.ConversationImport(.Validate))
+    let check = last_import_call(s,IMPORT_VALIDATE)
+    let map = get(check,"mappings")
+    assert string(get(map,"alpha"),"kind") == "existing"
+    assert string(get(map,"beta"),"kind") == "fallback"
+    assert string(get(map,"beta"),"workspaceId") == s.root && !map.encode().contains("/outside")
+    assert !map.encode().contains("prior")
+    assert s.importer.stage == .Validating
+    s.act(.ConversationImport(.Confirm(s.importer.ticket)))
+    assert s.effects.len() == 3
+    answer_import(mut s,SYNTHETIC_VALID)
+    assert s.importer.stage == .Review && s.effects.len() == 3
+    let reviewed = s.importer.ticket
+    s.act(.ConversationImport(.Toggle(0)))
+    s.act(.ConversationImport(.Confirm(reviewed - 1)))
+    assert s.effects.len() == 3 && s.importer.selected() == 2
+    s.act(.ConversationImport(.Confirm(reviewed)))
+    s.act(.ConversationImport(.Confirm(reviewed)))
+    assert s.importer.stage == .Applying && s.effects.len() == 4
+    let apply = last_import_call(s,IMPORT_APPLY)
+    assert string(apply,"mode") == "skip-existing"
+    assert get(apply,"mappings").encode() == map.encode()
+    assert get(apply,"sources").encode() == get(last_import_at(s,0),"sources").encode()
+    assert get(apply,"selected").encode() == r#"[{"source":"codex","fingerprint":"alpha"},{"source":"codex","fingerprint":"beta"}]"#
+    assert !apply.encode().contains("Mock launch notes") && !apply.encode().contains("/outside")
+    answer_import(mut s,SYNTHETIC_OUTCOME)
+    assert s.importer.stage == .Complete && s.importer.summary.contains("1 imported") && s.importer.summary.contains("1 failed")
+    assert s.importer.failures.len() == 1 && s.importer.failures[0].contains("Missing folder")
+    assert s.effects.len() == 5
+    let listing = last_import_call(s,"thread/list")
+    assert loose.count_at(listing,"offset") == .Some(0)
+    s.receive(client.answer(.Text("desktop-${s.serial}"),import_data(r#"{"threads":[{"id":"import-new","title":"Mock launch notes"}]}"#)))
+    assert s.chats.len() == 1 && s.chats[0].id == "import-new"
+    s.act(.ConversationImport(.Confirm(reviewed)))
+    assert s.effects.len() == 5
+}
+
+priv fn last_import_at(s: State, idx: u64) -> std.json.Value {
+    let .Send(raw) = s.effects[idx] else { assert false; return .Null }
+    get(import_data(raw),"params")
+}
+
+test "conversation import binds every scan and validation to the active source set and workspace" {
+    let s = importing_desktop()
+    choose_sources(mut s)
+    s.act(.ConversationImport(.Preview))
+    let old = "desktop-${s.importer.ticket}"
+    s.act(.ConversationImport(.Edit))
+    s.act(.ConversationImport(.Path(0,"another")))
+    assert s.importer.stage == .Setup && !s.importer.sources[0].available
+    s.act(.ConversationImport(.Discover))
+    answer_import(mut s,SYNTHETIC_LIST)
+    s.act(.ConversationImport(.Preview))
+    s.receive(client.answer(.Text(old.clone()),import_data(SYNTHETIC_PREVIEW)))
+    assert s.importer.stage == .Reading && s.importer.rows.is_empty()
+    answer_import(mut s,SYNTHETIC_PREVIEW)
+    s.act(.ConversationImport(.Destination(1)))
+    s.act(.ConversationImport(.Validate))
+    let validation = "desktop-${s.importer.ticket}"
+    s.act(.ConversationImport(.Back))
+    s.act(.ConversationImport(.Toggle(0)))
+    s.act(.ConversationImport(.Validate))
+    s.receive(client.answer(.Text(validation.clone()),import_data(SYNTHETIC_VALID)))
+    assert s.importer.stage == .Validating
+    answer_import(mut s,SYNTHETIC_VALID)
+    assert s.importer.stage == .Choosing && s.importer.problem != ""
+    s.act(.ConversationImport(.Validate))
+    let left = "desktop-${s.importer.ticket}"
+    s.act(.Navigate(.Chat))
+    s.act(.Settings(.Chats))
+    s.receive(client.answer(.Text(left.clone()),import_data(SYNTHETIC_VALID)))
+    assert s.importer.stage == .Setup && s.importer.rows.is_empty()
+    choose_sources(mut s)
+    s.act(.ConversationImport(.Preview))
+    let foreign = "desktop-${s.importer.ticket}"
+    s.act(.Workspace("/sandbox/other"))
+    s.receive(client.answer(.Text(foreign.clone()),import_data(SYNTHETIC_PREVIEW)))
+    assert s.importer.rows.is_empty()
+}
+
+test "conversation import rejects foreign, missing, duplicate and invalid workspace mappings" {
+    let s = importing_desktop()
+    choose_chats(mut s)
+    s.act(.ConversationImport(.Destination(1)))
+    let v = import_data(SYNTHETIC_VALID)
+    assert s.import_destinations_valid(v)
+    for bad in [
+        SYNTHETIC_VALID.replace("/sandbox/work","/sandbox/other"),
+        SYNTHETIC_VALID.replace("alpha","not-selected"),
+        SYNTHETIC_VALID.replace("beta","alpha"),
+        SYNTHETIC_VALID.replace("true","false"),
+        SYNTHETIC_VALID.replace("matched","create"),
+        SYNTHETIC_VALID.replace("local",""),
+        r#"{"valid":true,"errors":[],"mappings":{}}"#,
+        r#"{"valid":true,"mappings":{"alpha":{"status":"matched","workspaceId":"x","workspacePath":"/sandbox/work"}},"errors":[]}"#,
+    ] { assert !s.import_destinations_valid(import_data(bad)) }
+    s.act(.ConversationImport(.Validate))
+    answer_import(mut s,SYNTHETIC_VALID.replace("/sandbox/work","/outside"))
+    assert s.importer.stage == .Choosing && s.importer.problem != ""
+    let n = s.effects.len()
+    s.act(.ConversationImport(.Confirm(s.importer.ticket)))
+    assert s.effects.len() == n
+}
+
+test "conversation import rejects unselected sources and ambiguous identities without enabling apply" {
+    let s = importing_desktop()
+    choose_sources(mut s)
+    for bad in [SYNTHETIC_PREVIEW.replace("codex","cowork"),SYNTHETIC_PREVIEW.replace("alpha","beta"),
+        SYNTHETIC_PREVIEW.replace("alpha",""),SYNTHETIC_PREVIEW.replace("beta","x".repeat(129)),
+        SYNTHETIC_PREVIEW.replace("matched","unknown"),r#"{"conversations":{}}"#] {
+        s.act(.ConversationImport(.Preview))
+        answer_import(mut s,bad)
+        assert s.importer.stage == .Found && s.importer.rows.is_empty() && s.importer.problem != ""
+    }
+    let rows: Vec<std.json.Value> = []
+    for _ in 0..IMPORT_LIMIT+1 { rows.push(.Null) }
+    assert !s.read_import_preview(loose.object([("conversations",loose.list(rows))]))
+    s.act(.ConversationImport(.Preview))
+    answer_import(mut s,SYNTHETIC_PREVIEW.replace("Mock launch notes","Spoof\u{202e}txt"))
+    assert s.importer.rows[0].title == "Untitled conversation"
+    assert !s.diagnostic_json().contains("Missing folder")
+    s.closed("disconnected")
+    assert s.importer.rows.is_empty() && !s.importer.active()
+}
+
+test "conversation import synthetic previews render at both settings breakpoints without server effects" {
+    for name in ["settings-chats","conversation-import","conversation-import-review","conversation-import-complete"] {
+        let s = fixture(name)
+        assert s.import_page_open() && s.effects.is_empty()
+        for width in [360.0f32,520.0f32,770.0f32,1200.0f32] {
+            let w = ui.Scene.open<Msg>(4096,width,760.0)
+            let host = ui.FakeShell {}
+            let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+            assert semantic_ids_ok(w)
+            let text = accessibility_tree(w)
+            assert text.contains("Import conversations")
+            if name == "settings-chats" { assert text.contains("Codex") && text.contains("Cowork") }
+            if name == "conversation-import" { assert text.contains("Already imported") && text.contains("Use this project") }
+            if name == "conversation-import-review" { assert text.contains("Import 2 selected") }
+            if name == "conversation-import-complete" { assert text.contains("1 imported") && text.contains("The export changed") }
+            assert s.effects.is_empty()
+        }
+    }
+}
+
+test "conversation import keeps selection across pages and excludes previously saved rows" {
+    let s = importing_desktop()
+    choose_sources(mut s)
+    let exports: Vec<std.json.Value> = []
+    let .List { items } = get(import_data(SYNTHETIC_PREVIEW),"conversations") else { assert false; return }
+    for j in 0..(2*IMPORT_PAGE+1) { exports.push(import_data(items[0].encode().replace("alpha","fp-$j"))) }
+    exports.push(items[2].clone())
+    s.act(.ConversationImport(.Preview))
+    s.receive(client.answer(.Text("desktop-${s.importer.ticket}"),loose.object([("conversations",loose.list(exports))])))
+    assert s.importer.selected() == 2*IMPORT_PAGE+1
+    s.act(.ConversationImport(.Toggle(0)))
+    s.act(.ConversationImport(.Page(true)))
+    s.act(.ConversationImport(.Toggle(IMPORT_PAGE)))
+    s.act(.ConversationImport(.Page(true)))
+    assert s.importer.first == 2*IMPORT_PAGE
+    s.act(.ConversationImport(.Page(true)))
+    s.act(.ConversationImport(.Toggle(2*IMPORT_PAGE+1)))
+    assert s.importer.first == 2*IMPORT_PAGE && s.importer.selected() == 2*IMPORT_PAGE-1
+    s.act(.ConversationImport(.Page(false)))
+    s.act(.ConversationImport(.Page(false)))
+    assert s.importer.first == 0 && !s.importer.rows[0].selected && !s.importer.rows[IMPORT_PAGE].selected
+    s.act(.ConversationImport(.Validate))
+    let params = last_import_call(s,IMPORT_VALIDATE)
+    let map = get(params,"mappings")
+    assert map.get_view("fp-0").is_none() && map.get_view("prior").is_none()
+    assert map.get_view("fp-${2*IMPORT_PAGE}").is_some()
+}
+
+test "conversation import refreshes a confirmed same-project write after leaving settings once" {
+    let s = importing_desktop()
+    choose_chats(mut s)
+    s.act(.ConversationImport(.Destination(1)))
+    s.act(.ConversationImport(.Validate))
+    answer_import(mut s,SYNTHETIC_VALID)
+    s.act(.ConversationImport(.Confirm(s.importer.ticket)))
+    let prev = "desktop-${s.importer.ticket}"
+    s.act(.Navigate(.Chat))
+    assert s.importer.stage == .Applying
+    s.act(.ConversationImport(.Finish))
+    s.receive(client.answer(.Text(prev.clone()),import_data(SYNTHETIC_OUTCOME)))
+    assert s.screen == .Chat && s.importer.rows.is_empty() && !s.importer.active()
+    let _ = last_import_call(s,"thread/list")
+    let now = s.effects.len()
+    s.receive(client.answer(.Text(prev.clone()),import_data(SYNTHETIC_OUTCOME)))
+    assert s.effects.len() == now
+}
+
+test "conversation import never retries unverified writes and rejects mismatched receipts" {
+    let s = importing_desktop()
+    choose_chats(mut s)
+    s.act(.ConversationImport(.Destination(1)))
+    for bad in [SYNTHETIC_OUTCOME.replace("/sandbox/work","/another-folder"),
+        SYNTHETIC_OUTCOME.replace("alpha","not-requested"),SYNTHETIC_OUTCOME.replace("codex","cowork"),
+        SYNTHETIC_OUTCOME.replace("beta","alpha"),SYNTHETIC_OUTCOME.replace("import-new",""),"{}"] {
+        assert !s.read_import_outcome(import_data(bad))
+    }
+    s.act(.ConversationImport(.Validate))
+    answer_import(mut s,SYNTHETIC_VALID)
+    let id = s.importer.ticket
+    s.act(.ConversationImport(.Confirm(id)))
+    let request = Pending { method: IMPORT_APPLY, value: "${s.importer.ticket}" }
+    s.failed(request,"untrusted fault text with private paths")
+    assert s.importer.stage == .Complete && s.importer.problem != "" && !s.importer.problem.contains("private paths")
+    assert s.importer.rows.is_empty() && s.importer.summary.is_empty()
+    let now = s.effects.len()
+    s.act(.ConversationImport(.Confirm(id)))
+    assert s.effects.len() == now
+}
+
+test "conversation import a foreign match still needs explicit fallback and cannot grant a project" {
+    let s = importing_desktop()
+    s.projects = ["/sandbox/work","/outside"]
+    choose_sources(mut s)
+    s.act(.ConversationImport(.Preview))
+    answer_import(mut s,SYNTHETIC_PREVIEW.replace("/sandbox/work","/outside"))
+    assert !s.importer.rows[0].matched
+    s.act(.ConversationImport(.Toggle(1)))
+    s.act(.ConversationImport(.Validate))
+    assert s.importer.stage == .Choosing && s.effects.len() == 2
+    s.act(.ConversationImport(.Destination(0)))
+    s.act(.ConversationImport(.Validate))
+    let request = last_import_call(s,IMPORT_VALIDATE)
+    assert string(get(get(request,"mappings"),"alpha"),"workspaceId") == "/sandbox/work"
+    assert !request.encode().contains("/outside")
+    s.closed("test disconnect")
+    s.link = .Open
+    s.act(.ConversationImport(.Confirm(3)))
+    assert s.importer.stage == .Setup && s.effects.is_empty()
+}

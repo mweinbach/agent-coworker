@@ -37,7 +37,7 @@ cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [-
 
 Launch permissions are off unless selected in this process. Both native clients accept `--allow-provider-settings` for local sign-in controls, `--enable-provider NAME` for each allowed model source, `--enable-tools` for the full catalog and `--enable-mcp` for configured servers. `--provider-program NAME=/absolute/path` additionally binds a CLI executable to an already enabled provider. The server rechecks every selected path. Selecting an executable does not sign you in. The Claude Code CLI owns its own sign-in. Remote access is a separate, per-connection confirmation on the settings page. It starts on loopback and requires a new grant to bind a chosen LAN address.
 
-The default project is the current directory. An unspecified home uses
+An unspecified home uses
 `COWORK_HOME_OVERRIDE`, then `~/.cowork-blood-desktop`. The preview does not adopt or migrate the
 shipping profile. Project history, theme and a small preference allowlist live in
 `desktop-preferences.json` inside that directory. The server owns transcripts, provider
@@ -48,6 +48,82 @@ separately. Keep each profile isolated while comparing different builds.
 Pass `--memory review` to let a model use memory and present proposed writes
 for approval. Only `--memory auto` permits automatic writes. Memory defaults
 to off, even with tools enabled.
+
+## Choosing a project
+
+Starting the window and opening a project are separate actions. The project
+picker runs before the provider catalog, chat history, mobile listener or
+project server exist. Use the native chooser, type the full folder path and press
+Enter, or select a recent folder. Closing the picker leaves the sidecar stopped.
+
+An explicit `--dir` always selects that project. Without it, automatic
+startup can reuse the current directory only if the desktop profile already
+remembers the folder. A new profile, an unfamiliar directory and launches
+from a filesystem root start at the picker. Use Settings → Privacy to change
+startup, clear recent folders, stop recording folder paths, control turn alerts or
+save a local diagnostics report. These actions leave project files and chats alone.
+The report contains activity counts. It omits provider replies, file paths,
+secrets and message content.
+
+## Defaults for new chats
+
+Settings → Project defaults reads the effective configuration of the project.
+Each button changes a single property. After saving, the desktop loads the settings
+again to show the sidecar’s actual selection. The tool strategy, code mode,
+deferred tool search and maximum concurrent agents affect future conversations
+and do not grant a model more access. Reset tool calling to remove all three
+tool preferences at once.
+
+Choosing a model for an open chat affects just that chat. Choosing a model
+on an empty composer sets an explicit desktop override for new conversations.
+Clear the override in Project defaults to follow each folder’s model. Changing
+a display preference or visiting a saved chat never promotes its model.
+
+## Chats, backups and usage
+
+**Chats** imports conversation exports from the current project. Choose a source
+and a path relative to that project. Cowork checks the selected files, previews
+the matching chats and validates the destination folder. Review the selected
+rows before confirming. Existing imports are omitted on the next preview.
+Changing a source or reconnecting invalidates the review. If the connection
+drops during import, reload chat history before trying again. The desktop never
+searches personal account directories for an export.
+
+**Backups** lists project history, including snapshots of chats that were
+removed. Open a saved chat to create a checkpoint. Select a checkpoint to
+inspect its file changes. The restore and delete confirmations identify the
+chosen project, chat and checkpoint. Changing the selection invalidates the
+review. Restoring changes workspace files. Save local edits and finish active
+turns first. Turning off the workspace default keeps existing snapshots visible.
+
+**Usage** shows the latest reported token and cost totals for a chat. The project
+summary includes up to 16 recently opened root chats in this connection.
+Unavailable prices stay unknown. To change a limit, open a saved root chat
+and set a USD warning or stop amount. Removing a limit has no effect on
+the other threshold. The server owns the budget. A stopped chat stays paused
+until the sidecar confirms the change. No settings page needs a model turn.
+
+### Check the live settings routes offline
+
+From the Blood workspace, point both test switches at a freshly built Blood
+sidecar you trust. The optional transport checks use fresh project folders,
+separate profiles and synthetic data. No account or real project is required.
+Backup restore and deletion are tested with synthetic frames. The transport
+check writes only temporary fixtures and inspects differences.
+
+```sh
+(
+  set -eu
+  export PATH="$HOME/.blood/bin:$PATH"
+  scratch=$(mktemp -d)
+  trap 'rm -f "$scratch/cowork-server" && rmdir "$scratch"' EXIT
+  blood build server.main --all-errors --release -o "$scratch/cowork-server"
+  COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" \
+  COWORK_DESKTOP_BACKUP_TEST_SERVER="$scratch/cowork-server" \
+  BLOOD_TEST_NO_RESULT_CACHE=1 \
+  blood test desktop/ --engine native --timeout 540 --all-errors
+)
+```
 
 ## Phone access
 
@@ -148,17 +224,19 @@ Use `--list-scenes` for the current registry. The list includes every active Rus
 The deprecated durable Tasks view is excluded.
 
 ```text
-default light dark chat chat-demo settings models onboarding
-search history needs-input approval activity streaming insights genui
-quick-chat thread-window utility files comparison-csv word word-editor sheet-editor
-slides-editor updates plugins archived handoff comparison file-starters diagnostics
-settings-general settings-models settings-tools settings-desktop settings-updates markdown genui-card reconnecting
-genui-toggle genui-svg release-check preview-error editor-dirty sign-in provider-status extensions mcp-servers
-connectors memory agent-profiles settings-privacy settings-memory settings-mcp settings-connectors settings-agents
-vector-preview pdf-preview workspace-markdown commands mentions settings-project unsaved-before-close quit-draft
-discard-edits thread-compact quick-compose settings-account credential-error editor-undo sheet-dirty account-switch
-composer-attachments smoke-compact message-reader command-palette compact-drawer queued-decisions awaiting-receipt file-approval
-long-question
+default light dark chat chat-demo release-check settings models onboarding search history needs-input
+approval activity streaming insights genui quick-chat thread-window utility files comparison-csv word
+word-editor sheet-editor slides-editor updates plugins archived handoff comparison file-starters diagnostics
+settings-general settings-models settings-tools settings-desktop settings-updates markdown genui-card
+reconnecting genui-toggle genui-svg preview-error editor-dirty sign-in provider-status extensions
+mcp-servers connectors memory agent-profiles settings-privacy settings-memory settings-mcp
+settings-connectors settings-agents vector-preview pdf-preview workspace-markdown commands mentions
+settings-project unsaved-before-close quit-draft discard-edits thread-compact quick-compose settings-account
+credential-error editor-undo sheet-dirty account-switch composer-attachments smoke-compact message-reader
+command-palette compact-drawer queued-decisions awaiting-receipt file-approval long-question
+multiline-composer draft-reader formula-bar formula-edit settings-chats conversation-import
+conversation-import-review conversation-import-complete settings-backups backup-restore settings-usage
+usage-models usage-limit usage-error project-picker settings-defaults
 ```
 
 `--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline

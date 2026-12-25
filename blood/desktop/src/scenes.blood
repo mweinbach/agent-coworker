@@ -2,7 +2,7 @@
 /// ordinary reducer, native renderer and accessibility projection are used.
 namespace desktop
 
-priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit"
+priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit\nsettings-chats\nconversation-import\nconversation-import-review\nconversation-import-complete\nsettings-backups\nbackup-restore\nsettings-usage\nusage-models\nusage-limit\nusage-error\nproject-picker\nsettings-defaults"
 
 priv struct Selection {
     scene: str = "default",
@@ -139,12 +139,16 @@ fn fixture(name: str) -> State {
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
     match name {
+        "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
+            s.import_fixture(name)
         "commands" => s.draft.set("/")
         "mentions" => {
             s.draft.set("@")
             s.extensions.skills.push(Extension { id: "summary", title: "summarize", description: "Summarize an attached report.", enabled: true, scope: "workspace" })
             s.extensions.plugins.push(Extension { id: "writer", title: "editorial", description: "Review a draft.", enabled: true, scope: "user" })
         }
+        "settings-backups" | "backup-restore" => s.backup_fixture(name)
+        "settings-usage" | "usage-models" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
         "editor-undo" | "sheet-dirty" => {
@@ -245,7 +249,16 @@ fn fixture(name: str) -> State {
             }
             s.resource_result(Pending { method: "cowork/mcp/servers/read", value: "2" },std.json.Value.parse(data) ?? .Null)
         }
-        "settings-privacy" => { s.screen = .Settings; s.settings = .Desktop }
+        "settings-privacy" => { s.screen = .Settings; s.settings = .Privacy }
+        "settings-defaults" => { s.screen = .Settings; s.settings = .Defaults; s.behavior = sample_behavior() }
+        "project-picker" => {
+            s.root = ""
+            s.active = ""
+            s.path.set("")
+            s.link = .Offline
+            s.choosing_first_project = true
+            s.screen = .Workspace
+        }
         "plugins" => { s.screen = .Settings; s.settings = .Tools }
         "models" => s.screen = .Models
         "search" => { s.screen = .Search; s.query.set("project") }

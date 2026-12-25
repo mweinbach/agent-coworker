@@ -1,0 +1,61 @@
+/// Extra protocol test for a locally built sidecar. It shares no profile
+/// or environment with the normal desktop and never starts a turn.
+namespace desktop
+
+priv fn project_message(mut s: State, w: client.Worker, expected: str) -> bool {
+    let .Ok(effect) = try s.effects.pop() else { return false }
+    let .Send(frame) = move effect else { return false }
+    let .Ok(doc) = try std.json.Value.parse(frame) else { return false }
+    if string(doc,"method") != expected || !project_policy(expected) { return false }
+    if !(get(get(doc,"params"),"threadId") is .Null) { return false }
+    let id = string(doc,"id")
+    if id == "" || !w.send(frame) { return false }
+    for _ in 0..16 {
+        let .Some(.Frame(json)) = w.wait(5000) else { return false }
+        s.receive(json)
+        if !s.pending.contains(id) { return s.error == "" }
+    }
+    false
+}
+
+priv fn controls_round_trip(w: client.Worker, dir: str) -> bool {
+    let .Some(.Ready(_)) = w.wait(30000) else { return false }
+    let s = State { root: dir.clone(), link: .Open, launch: "policy-test" }
+    s.act(.Settings(.Defaults))
+    if !project_message(mut s,w,FOLDER_GET) || !s.behavior.loaded { return false }
+    let starter = s.behavior.strategy.clone()
+    for edit in [BehaviorEdit.Agents(5),.Strategy("harness"),.Code(true),.Search(false)] {
+        s.act(.Behavior(edit.clone()))
+        if !project_message(mut s,w,FOLDER_SET) || !project_message(mut s,w,FOLDER_GET) || !s.behavior.loaded { return false }
+    }
+    if s.behavior.agents != .Some(5) || s.behavior.code_mode != .Some(true) || s.behavior.deferred != .Some(false)
+        || s.behavior.strategy != "harness" || s.active != "" { return false }
+    s.act(.Behavior(.Inherit))
+    if !project_message(mut s,w,FOLDER_SET) || !project_message(mut s,w,FOLDER_GET) { return false }
+    s.behavior.strategy == starter && s.behavior.agents == .Some(5)
+        && s.pending.is_empty() && s.effects.is_empty() && !s.reconnect
+}
+
+test "workspace defaults survive a native server readback and isolated tool reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !project_policy("turn/start") && project_policy(FOLDER_GET) && project_policy(FOLDER_SET)
+        let .Some(binary) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.join("project")?
+        let home = temp.join("profile")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(home)?
+        let w = client.Worker.with_runtime(client.Runtime {})
+        defer w.release()
+        let opts = client.Options { dir: dir.clone(), home, server: binary, name: "cowork-desktop" }
+        let ok = scope {
+            let io = fork { w.run(opts) }
+            let progress = controls_round_trip(w,dir)
+            w.stop()
+            io.join_ok()
+            progress
+        }
+        assert ok
+    }
+}

@@ -1,0 +1,57 @@
+/// Deterministic pricing and model names. Exercise the same snapshot decoder
+/// used by thread/read. No provider, profile or workspace must exist.
+namespace desktop
+
+fn example_usage(id: str, stopped: bool = false) -> std.json.Value {
+    let price = if stopped { 3.40 } else { 1.75 }
+    let u = protocol.SessionUsage {
+        session_id: id.clone(), total_turns: 9, total_prompt_tokens: 19600,
+        total_completion_tokens: 3300, total_tokens: 22900,
+        total_cached_prompt_tokens: .Some(1400), total_cache_write_prompt_tokens: .None, total_reasoning_output_tokens: .None,
+        estimated_total_cost_usd: .Some(price), cost_tracking_available: true,
+        cost_breakdown: .None, turns: [],
+        by_model: [
+            protocol.ModelUsage {
+                provider: .Openai, model: "Example large", turns: 4, total_prompt_tokens: 12000,
+                total_completion_tokens: 2100, total_tokens: 14100, total_cached_prompt_tokens: .Some(1000),
+                total_cache_write_prompt_tokens: .None, total_reasoning_output_tokens: .None,
+                estimated_cost_usd: .Some(price-0.25), cost_breakdown: .None,
+            },
+            protocol.ModelUsage {
+                provider: .Anthropic, model: "Example fast", turns: 5, total_prompt_tokens: 7600,
+                total_completion_tokens: 1200, total_tokens: 8800, total_cached_prompt_tokens: .Some(400),
+                total_cache_write_prompt_tokens: .None, total_reasoning_output_tokens: .None,
+                estimated_cost_usd: .Some(0.25), cost_breakdown: .None,
+            },
+        ],
+        budget_status: protocol.BudgetStatus {
+            configured: true, warn_at_usd: .Some(1.50), stop_at_usd: .Some(3.00),
+            warning_triggered: true, stop_triggered: stopped, current_cost_usd: .Some(price),
+        },
+        created_at: "2026-12-20T10:00:00.000Z", updated_at: "2026-12-21T14:00:00.000Z",
+    }
+    std.json.Value.parse(wire.encode<protocol.SessionUsage>(u)) ?? .Null
+}
+
+fn example_usage_read(id: str, usage: std.json.Value, kind: str = "root") -> std.json.Value {
+    let snapshot = loose.object([
+        ("sessionId",loose.text(id)), ("sessionKind",loose.text(kind)), ("sessionUsage",usage.clone()),
+        ("lastTurnUsage",loose.object([("turnId",loose.text("last-1")),("usage",loose.object([
+            ("promptTokens",number(740)), ("completionTokens",number(114)),
+            ("totalTokens",number(854)), ("estimatedCostUsd",std.json.Value.from_f64(0.04)),
+        ]))])),
+    ])
+    loose.object([
+        ("thread",loose.object([("id",loose.text(id)),("turns",loose.list([]))])),
+        ("coworkSnapshot",snapshot),
+    ])
+}
+
+fn State.usage_scene(mut s: State, name: str) {
+    s.usage_snapshot(example_usage_read(s.active,example_usage(s.active,name == "usage-limit")))
+    if name == "usage-limit" { return }
+    s.settings = .Usage
+    s.screen = .Settings
+    if name == "usage-models" { s.usage.tab = .Models }
+    if name == "usage-error" { s.usage.unavailable() }
+}

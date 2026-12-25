@@ -1,0 +1,143 @@
+namespace desktop
+
+fn conversation_import_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let i = s.importer
+    line(mut v,"Chats",p.text,28.0,1)
+    line(mut v,"Import conversations",p.text,18.0,1)
+    if s.link != .Open || s.reconnect || s.root.is_empty() {
+        paragraph(mut v,"offline","Connect to a project to import conversations.",p.dim)
+        return
+    }
+    if !i.problem.is_empty() { paragraph(mut v,"import-error",i.problem,p.danger) }
+    if i.stage is .Setup | .Found {
+        paragraph(mut v,"project","Project    ${shorten(s.root,4096)}",p.dim,13.0,1)
+        source_choices(i,mut v,p)
+        return
+    }
+    if i.stage == .Complete {
+        if i.summary != "" { paragraph(mut v,"summary",i.summary,if i.failures.is_empty() { p.green } else { p.danger },16.0,1) }
+        action(mut v,p,"done","Done",.Soft,.ConversationImport(.Finish))
+        for j in 0..std.num.min(8,i.failures.len()) {
+            paragraph(mut v,"failure-$j",i.failures[j],p.danger)
+        }
+        if i.failures.len() > 8 { line(mut v,"Showing the first 8 failures.",p.dim,13.0) }
+        return
+    }
+    if i.stage == .Review {
+        let bg = surface(mut v,p,p.panel)
+        v.col("review-import",ui.Box { style: bg, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
+            line(mut v,"Confirm import",p.text,18.0,1)
+            paragraph(mut v,"target","Save these chats in this project?",p.text)
+            paragraph(mut v,"project",i.root,p.text,14.0,1)
+            for src in i.sources {
+                let count: u64 = 0
+                for row in i.rows { if row.selected && row.source == src.kind { count += 1 } }
+                if count != 0 {
+                    let noun = if count == 1 { "chat" } else { "chats" }
+                    line(mut v,"$count  ${src.name} $noun",p.text,14.0)
+                }
+            }
+            paragraph(mut v,"effect","Cowork will read the same exports again and save copies in your chat history. Existing chats will be skipped. The original exports stay unchanged.",p.dim)
+            v.row("decision",ui.Box { gap: 8.0 }) { mut v =>
+                action(mut v,p,"back","Go back",.Soft,.ConversationImport(.Back))
+                action(mut v,p,"confirm","Import ${i.selected()} selected",.Primary,.ConversationImport(.Confirm(i.ticket)))
+            }
+        }
+        return
+    }
+    if i.stage == .Choosing {
+        preview_choices(i,mut v,p)
+        return
+    }
+    let status = match i.stage {
+        .Listing => "Checking selected sources…"
+        .Reading => "Reading conversation previews…"
+        .Validating => "Checking workspace mappings…"
+        _ => "Importing selected conversations…"
+    }
+    paragraph(mut v,"pending",status,p.dim)
+    if i.stage == .Validating { action(mut v,p,"cancel","Back to selection",.Soft,.ConversationImport(.Back)) }
+    else if i.stage != .Applying { action(mut v,p,"edit","Change sources",.Soft,.ConversationImport(.Edit)) }
+}
+
+priv fn source_choices(i: ConversationImport, mut v: ui.View<Msg>, p: Paint) {
+    paragraph(mut v,"help","Choose local exports in this project. Enter a project-relative path for each source. Scanning reads those exports without saving chats.",p.dim)
+    let panel = surface(mut v,p,p.panel)
+    v.col("sources",ui.Box { gap: 8.0, pad: ui.Insets.all(14.0), style: panel }) { mut v =>
+        for k in 0..i.sources.len() {
+            let src = i.sources[k]
+            v.col_ix(k,ui.Box { gap: 6.0 }) { mut v =>
+                let mark = if src.enabled { "✓" } else { "＋" }
+                nav(mut v,p,"toggle","$mark   ${src.name}",src.enabled,.ConversationImport(.Source(k)))
+                if src.enabled {
+                    let spec = field_style(mut v,p)
+                    v.field("path",src.hint,src.path.value,spec) { move value => .ConversationImport(.Path(k,move value)) }
+                    if src.status != "" { paragraph(mut v,"status",src.status,if src.available { p.green } else { p.danger },13.0) }
+                }
+            }
+        }
+    }
+    if i.sources.any(|src| src.enabled) {
+        v.row("discover",ui.Box { gap: 8.0 }) { mut v =>
+            if i.stage == .Found && i.sources.any(|src| src.available) {
+                action(mut v,p,"preview","Preview chats",.Primary,.ConversationImport(.Preview))
+            }
+            action(mut v,p,"scan","Scan sources",if i.stage == .Found { .Soft } else { .Primary },.ConversationImport(.Discover))
+        }
+    }
+}
+
+priv fn preview_choices(i: ConversationImport, mut v: ui.View<Msg>, p: Paint) {
+    let count = i.rows.len()
+    if count == 0 {
+        line(mut v,"No conversations found.",p.dim)
+        action(mut v,p,"edit","Change sources",.Soft,.ConversationImport(.Edit))
+        return
+    }
+    v.row("count",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        line(mut v,"${i.selected()} of $count selected",p.text,15.0,1)
+        v.space()
+        action(mut v,p,"edit","Sources",.Soft,.ConversationImport(.Edit))
+    }
+    paragraph(mut v,"target","Destination    ${i.root}",p.dim)
+    if count == IMPORT_LIMIT { paragraph(mut v,"limit","Preview limited to $IMPORT_LIMIT chats. Choose a smaller export to see other conversations.",p.dim,13.0) }
+    v.row("batch",ui.Box { gap: 6.0 }) { mut v =>
+        action(mut v,p,"all","Select new",.Soft,.ConversationImport(.All(true)))
+        action(mut v,p,"none","Clear",.Soft,.ConversationImport(.All(false)))
+    }
+    if i.can_validate() {
+        action(mut v,p,"validate","Review selection…",.Primary,.ConversationImport(.Validate))
+    } else if i.selected() != 0 {
+        paragraph(mut v,"missing","For each missing destination, choose this project or deselect the chat.",p.danger)
+    }
+    let end = std.num.min(i.first + IMPORT_PAGE,count)
+    if count > IMPORT_PAGE {
+        v.row("pages",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if i.first > 0 { action(mut v,p,"prior","Previous",.Soft,.ConversationImport(.Page(false))) }
+            line(mut v,"${i.first+1}–$end of $count",p.dim,13.0)
+            if end < count { action(mut v,p,"next","Next",.Soft,.ConversationImport(.Page(true))) }
+        }
+    }
+    for j in i.first..end {
+        let row = i.rows[j]
+        let panel = surface(mut v,p,if row.selected { p.select } else { p.panel })
+        v.col_ix(j,ui.Box { pad: ui.Insets.all(14.0), style: panel, gap: 6.0 }) { mut v =>
+            v.row("choice",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if !row.imported {
+                    glyph(mut v,p,"select",if row.selected { "✓" } else { "□" },row.selected,.ConversationImport(.Toggle(j)))
+                }
+                paragraph(mut v,"title",row.title,p.text,15.0,1)
+            }
+            paragraph(mut v,"details",row.details,p.dim,13.0)
+            if !row.imported && !row.matched && row.folder != "" { paragraph(mut v,"origin","Original folder    ${row.folder}",p.dim,13.0) }
+            if row.imported { line(mut v,"Already imported",p.green,13.0,1) }
+            else {
+                if row.warning != "" { paragraph(mut v,"warning",row.warning,p.dim,13.0) }
+                if row.selected && !row.matched {
+                    action(mut v,p,"assign",if row.fallback { "✓   Use this project" } else { "Use this project" },
+                        if row.fallback { .Soft } else { .Border },.ConversationImport(.Destination(j)))
+                } else if row.matched { line(mut v,"Matches this project",p.green,13.0) }
+            }
+        }
+    }
+}

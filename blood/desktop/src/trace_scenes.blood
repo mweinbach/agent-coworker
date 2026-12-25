@@ -43,7 +43,7 @@ kit.c.bg_contrast = tok.cta_bg;
 
 Review the pending command approval below to run tests."#
 
-priv const LIVE_STEPS: str = r#"{"id":"tool-agent-live-0","type":"toolCall","toolName":"spawn_agent","state":"running","args":{"agentId":"sub-shell-1","title":"Migrate shell views to primitives","prompt":"You are migrating one area of a Rust desktop app."},"result":{"agentId":"sub-shell-1"}}
+priv const LIVE_STEPS: str = r#"{"id":"tool-agent-live-0","type":"toolCall","toolName":"spawn_agent","state":"running","args":{"agentId":"sub-shell-1","title":"Migrate shell views to primitives","prompt":"You are migrating one area of a Rust desktop app (Rune + rune_kit) onto a new base primitive library so the UI reads like the Claude desktop app. Repo: `/Users/me/Projects/agent-coworker`, crate `crates/cowork-desktop`.\n\n**Read first, in full:**\n\n1. `scratchpad/spec.md`: goal, reference screenshots of the Claude app (read the images in `ref/`; they are the source of truth), visual language, hard constraints, how to render headless snapshots, and the final-report format.\n2. `scratchpad/base-api.md`: cheat-sheet for `crate::views::base`. Then skim `crates/cowork-desktop/src/views/base/*.rs`."},"result":{"agentId":"sub-shell-1"}}
 {"id":"tool-agent-live-1","type":"toolCall","toolName":"spawn_agent","state":"running","args":{"agentId":"sub-settings-1","prompt":"You are migrating one area of a Rust desktop app (Rune + rune_kit) onto a new base primitive library so the UI reads like the Claude desktop app."},"result":{"agentId":"sub-settings-1"}}"#
 
 priv const TRACE_STEPS: str = r##"{"id": "q", "type": "userMessage", "content": [{"type": "text", "text": "Review `theme.rs` and verify the patch diff."}]}

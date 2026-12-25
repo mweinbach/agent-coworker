@@ -101,7 +101,7 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
     let font = ui.OutlineText {}
     for _ in 0..12 {
         let _ = scene.step_with(state,mut host,font,draw)
-        if !state.feed.measured(scene) { break }
+        if !state.measured(scene) { break }
         scene.invalidate()
     }
     let idle = host.presented
@@ -156,7 +156,7 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
         state.feed.settle()
         if !idle_case { scene.invalidate() }
         let _ = scene.step_with(state,mut host,font,draw)
-        let _ = state.feed.measured(scene)
+        let _ = state.measured(scene)
         times.push(std.sys.Clock.now() - before)
         highest = std.num.max(highest,scene.node_count())
     }

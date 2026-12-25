@@ -90,7 +90,7 @@ fn latest_pill(s: State, mut v: ui.View<Msg>, p: Paint) {
         let style = v.style(ui.Style { bg: .Some(p.popup), hover_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.06)), pressed_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.10)), corners: .Capsule, border: .Some(q.edge), border_w: 1.0, shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: if p.dark { 0.4 } else { 0.14 } })
         v.row("over",ui.Box { w: .Hug, h: .Hug, style: lifted }) { mut v =>
             v.row("pill",ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
-                v.on_click(.Latest)
+                v.on_click(if s.is_helper() { .Chat(.HelperLatest) } else { .Latest })
                 symbol(mut v,"icon","arrow-down",14.0,q.text)
                 caption(mut v,"label",if n == 0 { "Scroll to bottom" } else if n == 1 { "1 new update" } else { "$n new updates" },q.text,12.0,1,false)
             }

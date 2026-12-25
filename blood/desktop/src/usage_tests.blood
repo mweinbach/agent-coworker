@@ -84,7 +84,7 @@ test "usage fields render through native controls at wide and narrow sizes" {
             let host = ui.FakeShell {}
             for _ in 0..6 {
                 let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
-                if !s.feed.measured(w) { break }
+                if !s.measured(w) { break }
                 w.invalidate()
             }
             assert semantic_ids_ok(w)

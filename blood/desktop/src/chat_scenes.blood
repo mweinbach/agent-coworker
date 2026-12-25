@@ -36,6 +36,9 @@ sources
 source-card
 chat-loading
 chat-offline
+helper
+helper-transcript
+helper-window
 """
 
 fn State.chat_scene(mut s: State, name: str) -> bool {
@@ -54,6 +57,16 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
         }
         "chat-loading" => { s.feed = s.new_feed(); s.active = "a"; s.loading = true }
         "chat-offline" => { s.feed = s.new_feed(); s.active = "a"; s.link = .Offline }
+        "helper" | "helper-transcript" | "helper-window" => {
+            s.trace_scene("trace-live")
+            if name == "helper-window" { s.side = false; s.mode = .Thread }
+            s.chrome.facts = Facts { chat: s.active.clone(), agents: [
+                Helper { id: "sub-shell-1", name: "Migrate shell views to primitives", role: "worker", model: "claude-sonnet-4-5", state: "running", depth: 1 },
+                Helper { id: "sub-settings-1", name: "migrator", role: "worker", model: "claude-sonnet-4-5", state: "running", depth: 1, spent: "4.2K tok · $0.04" },
+            ] }
+            s.act(.Rail(.Agent(if name == "helper" { "sub-shell-1" } else { "sub-settings-1" })))
+            if name != "helper" { s.helper_transcript() }
+        }
         "prose" => {
             s.feed = Feed {}
             s.feed.record("a","q",.User,"You","What does the settings page do?","",true)
@@ -338,7 +351,20 @@ $$
 \frac{a}{b
 $$"#
 
-/// Messages from three days, read from a snapshot as the server sends it.
+/// Gives the helper a few steps and a reply.
+priv fn State.helper_transcript(mut s: State) {
+    let items: Vec<std.json.Value> = []
+    for line in HELPER_STEPS.lines() { items.push(std.json.Value.parse(line) ?? .Null) }
+    let turn = loose.object([("id",loose.text("h")),("status",loose.text("inProgress")),("items",loose.list(items))])
+    for h in mut s.helper { h.read_helper(loose.object([("turns",loose.list([turn.clone()]))]),.Null) }
+}
+
+priv const HELPER_STEPS: str = r##"{"id":"q","type":"userMessage","content":[{"type":"text","text":"You are migrating one area of a Rust desktop app (Rune + rune_kit) onto a new base primitive library so the UI reads like the Claude desktop app."}]}
+{"id":"r","type":"toolCall","toolName":"read","state":"completed","args":{"path":"src/views/settings/mod.rs"},"result":{"content":"mod usage;"}}
+{"id":"g","type":"toolCall","toolName":"grep","state":"completed","args":{"pattern":"ToolbarButton"},"result":{"matches":3}}
+{"id":"m","type":"agentMessage","text":"The settings pages build their rows by hand in **three** places:\n\n- `usage.rs` draws its own switch\n- `models.rs` has a second kind of list\n\n```rust\nlet row = SettingsRow::new(\"Theme\").control(theme_picker());\n```\n\nI'll move them to one row."}
+{"id":"e","type":"toolCall","toolName":"edit","state":"completed","args":{"path":"src/views/settings/usage.rs","oldString":"let a = 1;","newString":"let a = 2;\nlet b = 3;"},"result":{"ok":true}}"##
+
 priv fn State.long_chat(mut s: State) {
     let items: Vec<std.json.Value> = []
     let feed: Vec<std.json.Value> = []

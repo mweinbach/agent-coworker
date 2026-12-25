@@ -70,7 +70,7 @@ priv fn drawers(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
             backdrop(mut v,p.scrim,move close)
             v.row("place",ui.Box { h: .Fill, justify: if left { .Start } else { .End } }) { mut v =>
                 let room = v.vp().w-44.0
-                if left { sidebar(s,mut v,p.on(p.well),std.num.min(OVERLAY_SIDE,room),true) } else { rail(s,mut v,p,std.num.min(OVERLAY_RAIL,room),true) }
+                if left { sidebar(s,mut v,p.on(p.well),std.num.min(OVERLAY_SIDE,room),true) } else { rail(s,mut v,p,std.num.min(if s.chrome.tab is .Agent { .. } { HELPER_WIDTH } else { OVERLAY_RAIL },room),true) }
             }
         }
     }

@@ -33,6 +33,8 @@ fn State.ready(mut s: State) {
     if s.backup_page() { s.read_backups() }
     if s.screen == .Settings && !(s.settings is .Models | .Backups) { s.load_section() }
     if s.active != "" { let id = s.active.clone(); s.load(id) } else { s.send_waiting() }
+    s.lend_look()
+    s.ask_helper()
 }
 
 fn State.closed(mut s: State, reason: str) {
@@ -60,6 +62,7 @@ fn State.closed(mut s: State, reason: str) {
     s.usage = UsageBook {}
     s.pending.clear()
     s.shots.lost()
+    for h in mut s.helper { h.running = ""; h.loading = false }
     s.chat_range.seeking = .None
     s.effects.clear()
     s.starting = false
@@ -288,6 +291,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.chat_range.seeking = .None
     }
     if p.method == "thread/unsubscribe" { return }
+    if is_helper_call(p) { s.helper_reply(p,.Null,if message == "" { "The transcript is unavailable." } else { message.clone() }); return }
     if p.thread != "" && p.thread != s.active { return }
     if p.method == "thread/read" {
         if p.stamp != s.generation { return }
@@ -346,6 +350,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
     if resource_method(p.method) { s.resource_result(p,v); return }
     if extension_method(p.method) { s.extension_result(p,v); return }
+    if is_helper_call(p) { s.helper_reply(p,v,""); return }
     if p.thread != "" && p.thread != s.active { return }
     if p.thread != "" && p.stamp != s.generation { return }
     if p.method == "thread/read" && p.value.starts_with("usage-") { s.usage_read(p,v); return }
@@ -359,6 +364,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             let .Some(row) = parse_chat(get(v,"thread")) else { s.error = "Missing chat identifier."; return }
             if p.method == "thread/fork" && !s.remember_draft() { return }
             s.store_chat(row)
+            s.close_helpers()
             s.generation += 1
             s.reading = .None
             s.usage.switch_chat(row.id)
@@ -494,6 +500,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
     if s.work_notice(method,p) { return }
     let thread = string(p,"threadId")
     if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started" } }
+    if s.helper_event(method,p) { return }
     if thread != s.active || thread == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")

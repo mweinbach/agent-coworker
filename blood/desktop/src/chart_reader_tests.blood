@@ -125,7 +125,7 @@ test "Click the chart from a rendered, streaming report then read and return wit
         let font = ui.OutlineText {}
         for _ in 0..12 {
             let _ = w.step_with(s,mut shell,font,draw)
-            if !s.feed.measured(w) { break }
+            if !s.measured(w) { break }
             w.invalidate()
         }
         assert s.reading.is_none() && semantic_ids_ok(w)

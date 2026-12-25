@@ -15,7 +15,7 @@ fn ChatWindow.show(mut d: ChatWindow, mut s: State) needs { std.sys.Clock } {
     for _ in 0..8 {
         d.w.invalidate()
         let _ = d.w.step_with(s,mut d.host,ui.OutlineText {},draw)
-        if !s.resolve_fixture_jobs(mut kit) && !s.feed.measured(d.w) { return }
+        if !s.resolve_fixture_jobs(mut kit) && !s.measured(d.w) { return }
     }
 }
 

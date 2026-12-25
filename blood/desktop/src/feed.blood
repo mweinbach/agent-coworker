@@ -388,9 +388,20 @@ fn Feed.settle(mut f: Feed) {
     else { let _ = f.list.scroll_to(f.list.offset()) }
 }
 
-fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>) -> bool {
+/// Takes over the heights of what was drawn. Says whether another drawing is needed.
+fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let changed = s.feed.measured(scene,in_window("shell").child("main").child("chat"))
+    for h in mut s.helper {
+        let docked = in_window("shell").child("rail")
+        let rail = if scene.rect_of(docked).is_some() { docked } else { in_window("drawers").child("over").child("place").child("rail") }
+        if h.feed.measured(scene,rail.child("body").child("helper")) { changed = true }
+    }
+    changed
+}
+
+fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
     if f.rows.is_empty() || f.rows.len() != f.list.len() { return false }
-    let key = in_window("shell").child("main").child("chat").child("feed").child("transcript")
+    let key = place.child("feed").child("transcript")
     let .Some(box) = scene.rect_of(key) else { return false }
     if !box.h.is_finite() || !box.w.is_finite() || box.h <= 0.0 || box.w <= 0.0 { return false }
     let at = f.list.shown()

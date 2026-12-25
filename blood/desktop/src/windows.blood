@@ -293,8 +293,8 @@ fn AllWindows.pause(d: AllWindows) -> u64 {
 }
 
 priv fn State.pause(s: State) -> u64 {
-    if s.browser.busy || s.live.waits() || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 }
-    else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 }
+    if s.browser.busy || s.live.waits() || s.helper.any({ h => h.live.waits() }) || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 }
+    else if s.link is .Offline { 750 } else if s.running != "" || s.waiting || s.helper.any({ h => h.running != "" }) { 16 } else { 70 }
 }
 
 /// Declares the windows that are open.

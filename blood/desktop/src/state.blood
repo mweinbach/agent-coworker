@@ -84,6 +84,8 @@ struct State {
     reading: Option<ReadMessage> = .None,
     copy_request: Option<str> = .None,
     chat: ChatView = ChatView {},
+    /// The transcript of a helper beside the chat: one or none.
+    helper: Vec<State> = [],
     shots: Shots = Shots {},
     picker: Picker = Picker {},
     saving: Option<SaveRequest> = .None,
@@ -305,6 +307,7 @@ fn State.act(mut s: State, move msg: Msg) {
         s.drawer = false
         s.chrome.rail_over = false
     }
+    if s.for_helper(msg) { s.helper_act(move msg); return }
     match move msg {
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Chrome(action) => s.chrome_action(move action)
@@ -501,9 +504,9 @@ fn State.act(mut s: State, move msg: Msg) {
         .CancelChange => s.resources.confirmation = .None
         .CreateMemory => s.create_memory()
         .RefreshModels => s.study_models()
-        .Theme(dark) => { s.dark = dark; s.effects.push(.Remember) }
-        .Accent(accent) => { s.accent = accent; s.effects.push(.Remember) }
-        .Contrast => { s.contrast = !s.contrast; s.effects.push(.Remember) }
+        .Theme(dark) => { s.dark = dark; s.lend_look(); s.effects.push(.Remember) }
+        .Accent(accent) => { s.accent = accent; s.lend_look(); s.effects.push(.Remember) }
+        .Contrast => { s.contrast = !s.contrast; s.lend_look(); s.effects.push(.Remember) }
         .SettingsSave => s.effects.push(.Remember)
         .CheckRelease => s.effects.push(.CheckRelease)
         .Attach => s.effects.push(.Attach)
@@ -566,6 +569,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.root = path.clone()
     s.shots.clear()
     s.chat.picture = .None
+    s.helper.clear()
     s.behavior = Behavior {}
     if !quick { s.quick_send = .None }
     s.reset_setup_models()
@@ -641,6 +645,7 @@ fn State.select(mut s: State, id: str) {
     s.remember_spot(.Chat,id)
     if s.active != id {
         if !s.remember_draft() { return }
+        s.close_helpers()
         if s.active != "" && s.link is .Open {
             let old = s.active.clone()
             s.ask("thread/unsubscribe",thread_params(old),old)

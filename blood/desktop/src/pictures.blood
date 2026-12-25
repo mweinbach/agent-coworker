@@ -27,6 +27,8 @@ struct Shots {
     fresh: Vec<(str,image.Image)> = [],
     dropped: Vec<ui.ImageId> = [],
     bytes: u64 = 0, clock: u64 = 0,
+    /// Changes with every picture that comes, goes or gets its texture.
+    ready: u64 = 0,
 }
 
 struct PictureJob { key: str, what: PictureSource }
@@ -128,14 +130,21 @@ fn State.ask_pictures(mut s: State) {
     if s.screen is .Preview { s.shots.need_blocks(s.preview.blocks,192,s.dark) }
     if s.screen is .Chat {
         if s.chat.comparison is .Some(c) && c.handoff.picture is .Some(picture) { s.shots.need(picture.src) }
-        let at = s.feed.list.shown()
-        for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
-            if s.feed.rows[i].is_step() { s.ask_steps(i); continue }
-            s.shots.need_blocks(s.feed.rows[i].blocks,MAX_BLOCKS,s.dark)
-            s.shots.need_blocks(s.feed.rows[i].tail,MAX_BLOCKS,s.dark)
-        }
+        s.ask_rows()
+        for h in s.helper { s.shots.need_blocks(h.chat.asked,MAX_BLOCKS,s.dark) }
+        s.with_helper() { h => h.ask_rows() }
     }
     s.fetch_pictures()
+}
+
+/// The pictures of the rows that show.
+priv fn State.ask_rows(mut s: State) {
+    let at = s.feed.list.shown()
+    for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
+        if s.feed.rows[i].is_step() { s.ask_steps(i); continue }
+        s.shots.need_blocks(s.feed.rows[i].blocks,MAX_BLOCKS,s.dark)
+        s.shots.need_blocks(s.feed.rows[i].tail,MAX_BLOCKS,s.dark)
+    }
 }
 
 /// The pictures of the open steps in the group that begins at row `head`.
@@ -200,6 +209,7 @@ fn picture_path(root: str, src: str) -> Option<str> {
 priv fn Shots.fail(mut t: Shots, key: str) {
     let old = t.get(key) ?? Shot {}
     t.release(old)
+    t.ready += 1
     t.put(key,Shot { state: .Failed, used: t.clock })
 }
 
@@ -220,6 +230,7 @@ fn Shots.add(mut t: Shots, move drawn: Vec<Drawn>) {
 }
 
 priv fn Shots.take(mut t: Shots, move drawn: Vec<Drawn>) {
+    t.ready += 1
     for d in move drawn {
         let Drawn { key, image, width, height, base } = move d
         let .Some(old) = t.get(key) else { continue }
@@ -247,7 +258,7 @@ priv fn Shots.make_room(mut t: Shots) {
 }
 
 priv fn Shots.forget(mut t: Shots, key: str) {
-    if t.known.remove(key) is .Some(shot) { t.release(shot) }
+    if t.known.remove(key) is .Some(shot) { t.release(shot); t.ready += 1 }
 }
 
 /// The files of the project may have changed, because a turn ended or another chat was opened.
@@ -279,6 +290,7 @@ fn Shots.waits(t: Shots) -> bool { t.busy || !t.jobs.is_empty() }
 fn Shots.has_images(t: Shots) -> bool { !t.fresh.is_empty() || !t.dropped.is_empty() }
 
 fn Shots.upload(mut t: Shots, mut win: ui.Window) needs { ui.WindowHost } {
+    if !t.fresh.is_empty() { t.ready += 1 }
     for image in std.mem.take(mut t.dropped) { win.release_image(image) }
     for (key,pic) in std.mem.take(mut t.fresh) {
         let .Some(shot) = t.get(key) else { continue }

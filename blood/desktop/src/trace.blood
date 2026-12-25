@@ -75,7 +75,7 @@ fn turn_activity(s: State, mut v: ui.View<Msg>, p: Paint, head: u64, width: f32)
         if live { working_dots(mut v,p) }
         let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
         v.row("line",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0, style }) { mut v =>
-            v.on_click(.Chat(.Group(head)))
+            v.on_click(.Chat(.Group(s.row_number(head))))
             trace_words(mut v,p,line,room)
             symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
         }
@@ -171,7 +171,7 @@ priv fn thought(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, at: u64, widt
     let plain = alone || !row.finalized || row.text.len() <= 400
     let open = plain || row.fold.open(false)
     if !plain {
-        cell_head(mut v,p,.Chat(.Step(at)),open) { mut v =>
+        cell_head(mut v,p,.Chat(.Step(s.row_number(at))),open) { mut v =>
             words(mut v,"line",if open { "Thinking" } else { clip_line(mut v,thought_line(row),p.trace(p.dim).font(),width-52.0) },p.dim)
         }
         if !open { return }
@@ -187,7 +187,11 @@ priv fn thought(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, at: u64, widt
 
 priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step, at: u64, width: f32) {
     let open = row.fold.open(row.starts_open())
-    cell_head(mut v,p,.Chat(.Step(at)),open) { mut v => trace_words(mut v,p,step_line(step),width-52.0) }
+    // A helper has more to show than its step.
+    let opens: Msg = if step.agent != "" && !open { .Rail(.Agent(step.agent.clone())) } else { .Chat(.Step(s.row_number(at))) }
+    let words = step_line(step)
+    if step.kind == .Subagent && s.chrome.facts.agents.find({ a => a.id == step.agent }) is .Some(a) { words.object = a.name.clone() }
+    cell_head(mut v,p,move opens,open) { mut v => trace_words(mut v,p,words,width-52.0) }
     if !open { return }
     let .Some(d) = step.detail else { return }
     let key = RowKey { index: at, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
@@ -219,9 +223,9 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
         }
         if !step.pictures.is_empty() { trace_pictures(s,mut v,p,step.pictures,wide) }
         if step.cut { line(mut v,"Output truncated",p.warning,12.5) }
-        if !d.patch.is_empty() { change_view(mut v,p,d,step.split,at,wide) }
+        if !d.patch.is_empty() { change_view(mut v,p,d,step.split,s.row_number(at),wide) }
         if step.raw { code_panel(s,mut v,p,"raw",d,key,wide) }
-        else { v.row("json",ui.Box { h: .Fixed { pt: 24.0 } }) { mut v => quiet_button(mut v,p,"show","Show raw JSON",.Chat(.Raw(at))) } }
+        else { v.row("json",ui.Box { h: .Fixed { pt: 24.0 } }) { mut v => quiet_button(mut v,p,"show","Show raw JSON",.Chat(.Raw(s.row_number(at)))) } }
     }
 }
 
@@ -301,7 +305,7 @@ priv fn code_panel(s: State, mut v: ui.View<Msg>, p: Paint, key: str, d: Detail,
     v.col(key,ui.Box { style }) { mut v =>
         v.row("bar",ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
             caption(mut v,"label",if raw { "Raw payload" } else { d.code_label },p.dim,12.5,0,true)
-            if raw { quiet_button(mut v,p,"hide","Hide raw JSON",.Chat(.Raw(row.index))) }
+            if raw { quiet_button(mut v,p,"hide","Hide raw JSON",.Chat(.Raw(s.row_number(row.index)))) }
             copy_chip(mut v,p,"copy",if raw { "Copy JSON" } else { "Copy code" },s.chat.copied == copy_name(row,.Some(if raw { 1 } else { 0 })),.Chat(.CopyStep { key: row.clone(), raw }))
         }
         hairline(mut v,"line",p)

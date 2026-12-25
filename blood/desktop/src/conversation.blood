@@ -20,6 +20,8 @@ struct ChatView {
     orbs: bool = false,
     /// The reply whose sources show beside the chat. Without one the tab has those of the whole chat.
     sources: Option<RowKey> = .None,
+    /// What a helper was asked to do, and whether all of it shows.
+    asked: Vec<Block> = [], asked_text: str = "", asked_open: bool = false,
 }
 
 /// What only the conversation does.
@@ -39,12 +41,20 @@ enum ChatAction {
     Live(LiveEdit),
     /// The sources of the reply in a row, of all replies, and the page behind another mark.
     Sources(u64), AllSources, Cited(str),
+    /// The transcript of a helper: the wheel, the way to its end, and its whole prompt.
+    HelperScroll(f32), HelperLatest, Prompt,
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
     match move action {
-        .CopySeen(name) => if s.chat.copied == name { s.chat.copied = "" }
-        .Chart(key,edit) => s.chat.edit_chart(key,edit)
+        .CopySeen(name) => {
+            if s.chat.copied == name { s.chat.copied = "" }
+            for h in mut s.helper { if h.chat.copied == name { h.chat.copied = "" } }
+        }
+        .Chart(key,edit) => {
+            for h in mut s.helper { h.chat.edit_chart(key,edit) }
+            s.chat.edit_chart(key,edit)
+        }
         .Compare { key, part } => s.open_comparison(key,part)
         .Group(at) => s.fold(at,true)
         .Step(at) => s.fold(at,false)
@@ -71,6 +81,9 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Sources(at) => s.show_sources(at)
         .AllSources => s.chat.sources = .None
         .Cited(mark) => if s.popup.card == .Cited { s.popup.key = move mark }
+        .HelperScroll(dy) => for h in mut s.helper { h.feed.pan(dy) }
+        .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
+        .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }
@@ -80,8 +93,15 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
 fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
     let width = std.num.min(768.0,room)
     if s.feed.rows.is_empty() && s.running == "" { v.col("empty",ui.Box { h: .Fill, justify: .Center }) { mut v => no_messages(s,mut v,p) }; return }
+    transcript(s,mut v,p,width)
+    if s.waits_for_words() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
+}
+
+/// The rows of a feed, with the way back to its end.
+fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let at = s.feed.list.shown()
     if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
+    let helper = s.is_helper()
     v.stack("feed",ui.Box { h: .Fill, max_w: 768.0 }) { mut v =>
         v.list("transcript",ui.Box { h: .Fill },at) { mut v =>
             for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
@@ -96,13 +116,12 @@ fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
                     message(s,row,i,mut v,p,Prose { width, key: move key })
                 }
                 // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
-                v.on_input(transcript_event)
+                v.on_input() { move e => transcript_event(move e,helper) }
             }
         }
-        v.on_input(transcript_event)
+        v.on_input() { move e => transcript_event(move e,helper) }
         latest_pill(s,mut v,p)
     }
-    if s.waits_for_words() { v.col("wait",ui.Box { max_w: 768.0 }) { mut v => working_row(mut v,p) } }
 }
 
 /// What stands in a chat without messages.
@@ -114,15 +133,15 @@ priv fn no_messages(s: State, mut v: ui.View<Msg>, p: Paint) {
     empty_state(mut v,p,"none",picture,(title,about)) { mut v => nothing(mut v) }
 }
 
-priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {
+priv fn transcript_event(move e: ui.InputEvent, helper: bool) -> ui.Reply<Msg> {
     match e.kind {
-        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        .Wheel { dy, .. } => .Send(if helper { .Chat(.HelperScroll(dy)) } else { .Scroll(dy) })
         _ => .Pass
     }
 }
 
 /// Whether a turn runs and nothing on the page shows it.
-priv fn State.waits_for_words(s: State) -> bool {
+fn State.waits_for_words(s: State) -> bool {
     if s.running == "" { return false }
     let .Some(i) = s.feed.last() else { return true }
     !(s.feed.rows[i].is_step() || (s.feed.rows[i].role is .Agent && !s.feed.rows[i].finalized))

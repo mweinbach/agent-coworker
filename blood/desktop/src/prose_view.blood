@@ -155,21 +155,21 @@ fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: 
             v.row_ix(i,ui.Box { h: .Fixed { pt: line_height(lines[i],t) }, align: .Center }) { mut v =>
                 for j in 0..lines[i].len() {
                     let run = lines[i][j]
-                    piece(mut v,p,"$j",spans[run.span],run,t)
+                    piece(mut v,p,"$j",spans[run.span],run,t,s.is_helper())
                 }
             }
         }
     }
 }
 
-priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: Type) {
+priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: Type, helper: bool) {
     let text = s.text[run.from..run.to]
     let ink = if s.link != "" { p.accent } else if s.tint != .None { p.tinted(s.tint) } else { t.ink }
     if run.shot is .Some(shot) { inline_equation(mut v,p,key,s.text,shot,t,run.width); return }
     if s.link.starts_with(CITED) {
         let style = v.style(ui.Style { bg: .Some(p.popup), hover_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.08)), border: .Some(p.edge), border_w: 1.0, radius: 5.0, color: .Some(p.dim), font: s.font(t), text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.zero() })
         v.button_box(key,text,.Fixed { pt: run.width },.Fixed { pt: 18.0 },style,.Popup(.Close))
-        opens_popup(mut v) { at => Popup { key: s.link.clone(), at, card: .Cited, width: CITED_WIDTH } }
+        opens_popup(mut v) { at => Popup { key: if helper { "$HELPER_CALL${s.link}" } else { s.link.clone() }, at, card: .Cited, width: CITED_WIDTH } }
         return
     }
     let chip = (s.code || s.math) && t.face != ui.FACE_MONO

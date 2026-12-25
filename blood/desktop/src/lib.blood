@@ -218,6 +218,12 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     if s.feed.tick(now,s.running) { dirty = true }
     if s.feed.date_rows() { dirty = true }
     s.feed.settle()
+    for h in mut s.helper {
+        let running = h.running.clone()
+        if h.feed.tick(now,running) { dirty = true }
+        if h.feed.date_rows() { dirty = true }
+        h.feed.settle()
+    }
     let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
@@ -225,7 +231,7 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
     if s.clipboard(mut slot.sh) { dirty = true }
     s.images(mut slot.sh)
     s.remote.update_image(mut slot.sh)
-    if s.feed.measured(slot.session.scene) { dirty = true }
+    if s.measured(slot.session.scene) { dirty = true }
     if s.chrome.scale != s.chrome.scale_now {
         s.chrome.scale_now = s.chrome.scale
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())

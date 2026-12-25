@@ -95,7 +95,10 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         match move task {
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
-            .Generate { stamp, run } => s.live.put_back(stamp,move run)
+            .Generate { stamp, run } => {
+                for h in mut s.helper { if h.live.runs(stamp) { h.live.put_back(stamp,run.clone()) } }
+                s.live.put_back(stamp,move run)
+            }
             .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
         }
     }
@@ -128,6 +131,7 @@ fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
         s.texture = ui.ImageId.none()
     }
     s.shots.upload(mut win)
+    s.lend_pictures()
 }
 
 fn State.has_images(s: State) -> bool {

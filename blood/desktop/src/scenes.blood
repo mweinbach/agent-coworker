@@ -205,14 +205,14 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
             let _ = s.resolve_fixture_jobs(mut kit)
             s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
-            if s.feed.measured(w) { w.invalidate() }
+            if s.measured(w) { w.invalidate() }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
         if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
     } else {
         let sh = ui.FakeShell {}
         let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
-        if s.feed.measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
+        if s.measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
     }
     if sel.tree != "" {
         let text = accessibility_tree(w)
@@ -559,7 +559,7 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
     s.feed.settle()
     for _ in 0..10 {
         let _ = w.step_with(s,mut shell,t,draw)
-        if !s.feed.measured(w) { break }
+        if !s.measured(w) { break }
         w.invalidate()
     }
     let idle = shell.presented
@@ -574,7 +574,7 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
         s.feed.settle()
         w.invalidate()
         let _ = w.step_with(s,mut shell,t,draw)
-        let _ = s.feed.measured(w)
+        let _ = s.measured(w)
         elapsed.push(std.sys.Clock.now()-at)
     }
     elapsed.sort()
@@ -585,6 +585,7 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
 fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs { std.sys.Clock } {
     let guard = visualization.RunawayGuard.new()
     let changed = s.feed.date_rows()
+    for h in mut s.helper { if h.feed.date_rows() { changed = true }; h.feed.settle() }
     for _ in 0..64 {
         if s.resolve_pictures(mut kit) { changed = true }
         s.ask_live()
@@ -605,6 +606,7 @@ fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs
             })
         }
     }
+    s.lend_pictures()
     changed
 }
 
@@ -619,7 +621,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
     let settled = false
     for _ in 0..10 {
         let _ = w.step_with(s,mut host,font,draw)
-        if !s.feed.measured(w) { settled = true; break }
+        if !s.measured(w) { settled = true; break }
         w.invalidate()
     }
     assert settled
@@ -656,7 +658,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let settled = for _ in 0..15 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
                 let grew = state.resolve_fixture_jobs(mut kit)
-                if !state.feed.measured(w) && !grew { break true }
+                if !state.measured(w) && !grew { break true }
                 w.invalidate()
             } else { false }
             let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)

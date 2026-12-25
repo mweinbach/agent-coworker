@@ -102,6 +102,7 @@ fn State.ask_live(mut s: State) {
         for name in s.live.blocks[i].graphics { if !s.shots.touch(name) { s.live.blocks[i].stale = true } }
     }
     s.run_live()
+    s.with_helper() { h => h.ask_live() }
 }
 
 /// Its program, when the block has one.
@@ -171,7 +172,10 @@ priv fn State.run_live(mut s: State) {
     s.work.push(.Generate { stamp: s.serial, run })
 }
 
+fn LiveBlocks.runs(b: LiveBlocks, stamp: u64) -> bool { b.blocks.any({ one => one.stamp == stamp }) }
+
 fn State.got_live(mut s: State, stamp: u64, move result: Result<Rendered,FileError>) {
+    if s.helper.any({ h => h.live.runs(stamp) }) { s.with_helper() { h => h.got_live(stamp,result.clone()) }; return }
     let at: Option<u64> = .None
     for i in 0..s.live.blocks.len() { if s.live.blocks[i].stamp == stamp { at = .Some(i) } }
     let .Some(i) = at else { return }
@@ -290,7 +294,7 @@ priv fn Node.report_of(n: Node, id: u64) -> Option<Report> {
 
 /// Words of a button that go to the assistant. They are sent as the user's when nothing is in the way, and otherwise wait
 /// in the composer.
-priv fn State.take_prompt(mut s: State, prompt: str, sends: bool) {
+fn State.take_prompt(mut s: State, prompt: str, sends: bool) {
     let free = s.link is .Open && s.active != "" && !s.busy() && s.prompt.is_none() && !s.loading && !s.usage.stopped()
     if sends && free && s.message_length() == 0 && s.attachments.is_empty() && !prompt.starts_with("/") {
         s.set_draft(prompt)

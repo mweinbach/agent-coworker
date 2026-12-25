@@ -576,9 +576,14 @@ const CALENDAR_HEIGHT: f32 = 288.0
 
 /// The calendar of the date field whose popup is open.
 fn calendar_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    calendar_for(s,mut v,p,s.popup.key)
+    for h in s.helper { calendar_for(h,mut v,p,s.popup.key) }
+}
+
+priv fn calendar_for(s: State, mut v: ui.View<Msg>, p: Paint, key: str) {
     for b in s.live.blocks {
-        if !s.popup.key.starts_with("${b.key}#") { continue }
-        let id = std.num.parse_u64(s.popup.key[b.key.len()+1..]) catch { _ => return }
+        if !key.starts_with("${b.key}#") { continue }
+        let id = std.num.parse_u64(key[b.key.len()+1..]) catch { _ => return }
         if b.view is .Some(view) && view.with_id(id) is .Some(n) { calendar(s,mut v,p,b,n,248.0) }
         return
     }

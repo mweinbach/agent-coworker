@@ -317,7 +317,13 @@ fn State.cited(s: State, mark: str) -> Option<(u64,u64)> {
 
 /// The page behind the mark that was pressed, and the way to the others of the same reply.
 fn cited_card(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let .Some((row,at)) = s.cited(s.popup.key) else { return }
+    let key = s.popup.key
+    if !key.starts_with(HELPER_CALL) { cited_page(s,mut v,p,"",key); return }
+    for h in s.helper { cited_page(h,mut v,p,HELPER_CALL,key[HELPER_CALL.len()..]) }
+}
+
+priv fn cited_page(s: State, mut v: ui.View<Msg>, p: Paint, whose: str, mark: str) {
+    let .Some((row,at)) = s.cited(mark) else { return }
     let pages = s.feed.rows[row].pages
     let n = pages.len()
     let page = pages[at]
@@ -326,8 +332,8 @@ fn cited_card(s: State, mut v: ui.View<Msg>, p: Paint) {
             symbol(mut v,"icon","globe",14.0,p.dim)
             caption(mut v,"which","Source ${at+1} of $n",p.dim,14.0,0,true)
             if n > 1 {
-                quiet_button(mut v,p,"back","Prev",.Chat(.Cited("$CITED$row:${(at+n-1) % n}")))
-                quiet_button(mut v,p,"next","Next",.Chat(.Cited("$CITED$row:${(at+1) % n}")))
+                quiet_button(mut v,p,"back","Prev",.Chat(.Cited("$whose$CITED$row:${(at+n-1) % n}")))
+                quiet_button(mut v,p,"next","Next",.Chat(.Cited("$whose$CITED$row:${(at+1) % n}")))
             }
             small_glyph(mut v,p,"close","x","Close",false,.Popup(.Close))
         }

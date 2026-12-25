@@ -84,7 +84,7 @@ fn failure_card(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, key:
         }
         set_text(mut v,"words",shorten(row.text,if long && !open { LONG_ERROR } else { 16384 }),p.small(p.text),width-32.0)
         v.row("actions",ui.Box { align: .Center, justify: .End, gap: 6.0 }) { mut v =>
-            if long { quiet_button(mut v,p,"more",if open { "Show less" } else { "Show more" },.Chat(.Step(at))) }
+            if long { quiet_button(mut v,p,"more",if open { "Show less" } else { "Show more" },.Chat(.Step(s.row_number(at)))) }
             if s.can_retry_turn(at) { small_button(mut v,p,"retry","rotate-ccw","Retry",.Chat(.RetryTurn(at))) }
             copy_chip(mut v,p,"copy","Copy",s.chat.copied == copy_name(key,.None),.CopyText(key.clone()))
         }

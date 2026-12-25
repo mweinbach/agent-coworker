@@ -1,0 +1,791 @@
+/// Macros of the open workbook: what the file has of them, and what runs.
+///
+/// A macro is code from someone else, so nothing here starts one by itself. It works on a copy in a task of its own, see
+/// `sheet_view_macro_engine.blood`. What it changed becomes one change of the open file, and only when it reached its end. Code that
+/// runs when something happens needs another yes, for the open workbook as a whole. That ends with the workbook and isn't remembered.
+///
+/// One thing runs after the other, each on the workbook as the one before left it. [[State.turn_macros]] goes on with them between two
+/// frames, so everything else only notes what is due.
+namespace desktop
+
+const MACROS_CHANGED: str = "The macros in this file changed, so they were turned off. You can turn them on again."
+const PROJECT_PART: str = "xl/vbaProject.bin"
+/// Milliseconds that code may run before a person is told.
+const MACRO_QUIET: u64 = 400
+/// Lines of output that are kept.
+const MAX_MACRO_LINES: u64 = 1000
+
+/// What was found when the file was read.
+struct FoundMacros {
+    modules: Vec<vba_projects.Module> = [],
+    constants: str = "",
+    /// Those that can be started.
+    list: Vec<vba.Macro> = [],
+    /// The events that the code listens to.
+    heard: Vec<str> = [],
+    lock: vba_projects.Lock = .Open,
+    signed: bool = false,
+    /// Why the code could not be read.
+    error: str = "",
+}
+
+/// Why something runs, which decides what becomes of what it changes.
+enum MacroKind {
+    /// A person started the macro with this name.
+    Macro(str),
+    /// Cells were edited. What the code changes joins that edit.
+    Edit,
+    /// Other cells or another sheet were chosen, in these words. What the code changes joins the last edit.
+    Choice(str),
+    /// Something else that a person did.
+    Other(str),
+    /// Everything was saved. This waits until that is so.
+    Saved,
+}
+
+/// What to go on with after code ran that could have said no to it.
+enum MacroThen { None, Type, Menu(Popup), Change(Vec<str>), Leave }
+
+struct MacroDue { what: sheet_macros.What, kind: MacroKind, then: MacroThen = .None }
+
+enum MacroAsked { None, Message(vba.Message), Question(vba.Question) }
+
+struct MacroRun {
+    number: u64,
+    kind: MacroKind,
+    then: MacroThen,
+    /// Nothing once it was started.
+    what: Option<sheet_macros.What>,
+    /// What was chosen when it started.
+    sheet: str = "",
+    area: sheet_model.Area = sheet_model.Area.cell(0,0),
+    since: u64 = 0,
+    /// How long it runs before a person is told.
+    quiet: u64 = 0,
+    output: Vec<str> = [],
+    asked: MacroAsked = .None,
+    /// A form waits for a person.
+    waits: bool = false,
+    stopping: bool = false,
+    /// The file changed somewhere else since it started.
+    missed: bool = false,
+}
+
+/// How something ended.
+struct MacroReport {
+    title: str,
+    text: str = "",
+    /// What went wrong, and the line of code.
+    trouble: str = "",
+    place: Option<vba.Place> = .None,
+    notes: Vec<str> = [],
+    output: Vec<str> = [],
+}
+
+/// What the dialog about macros shows.
+enum MacroShown {
+    None, List, Code, Locked, First,
+    /// The macro that would be started. `back` says that the code was open before.
+    Confirm { name: str, back: bool },
+    TurnOn,
+    Report(MacroReport),
+}
+
+/// A change that has to wait for running code.
+enum HeldChange { Ops(Vec<str>), Step(bool) }
+
+/// Who makes a change. What code does after a change of a person joins that change.
+@derive(Copy,Eq)
+enum ChangeBy { Person, Macro, Event }
+
+struct SheetMacros {
+    found: Option<FoundMacros> = .None,
+    /// The bytes that `found` was read from.
+    part: Vec<u8> = [],
+    shown: MacroShown = .None,
+    /// Whether a person turned macros on.
+    on: bool = false,
+    /// The number of the task that runs them, or 0.
+    key: u64 = 0,
+    /// The code that the person said yes to.
+    code: Vec<vba_projects.Module> = [],
+    constants: str = "",
+    heard: Vec<str> = [],
+    run: Option<MacroRun> = .None,
+    next: Vec<MacroDue> = [],
+    held: Vec<HeldChange> = [],
+    /// What macros know to be chosen. Nothing when they don't have to hear about it.
+    known: Option<(str,sheet_model.Area)> = .None,
+    /// The chart in use, by its name and its place among those with that name.
+    chart: Option<(str,u64)> = .None,
+    keys: Vec<sheet_macros.Key> = [],
+    /// When a macro wants to start by itself.
+    timer: Option<u64> = .None,
+    /// What code for events printed, and what a person was told about it.
+    output: Vec<str> = [],
+    told: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    /// The code was asked about closing, and has nothing against it.
+    leaving: bool = false,
+    answer: ui.TextField = ui.TextField {},
+    packed: Option<(workbooks.FileVersion,Vec<u8>)> = .None,
+    forms: MacroForms = MacroForms {},
+    coder: Coder = Coder {},
+    /// What waits for the text of the clipboard.
+    paste: Option<PanePlace> = .None,
+}
+
+/// A text that a person can paste into.
+@derive(Copy)
+enum PanePlace { Code, Password, Form { form: u32, control: u32 } }
+
+/// What the tasks of macros get from the window. The loop takes the orders.
+struct MacroDesk {
+    /// Milliseconds.
+    now: u64 = 0,
+    orders: Vec<MacroOrder> = [],
+    /// A copy whose code shows once it is open.
+    code_to_open: str = "",
+}
+
+enum MacroDo {
+    Open, Close,
+    /// A click beside a dialog that has to be answered.
+    Stay,
+    /// Asks before a macro runs. The name can come from a button on the sheet.
+    Ask(str),
+    Run, TurnOn, TurnOff, Stop,
+    /// Asks whether macros may run by themselves.
+    AskTurnOn,
+    Press(vba.Button),
+    Answer(ui.FieldChange), GiveAnswer(bool),
+    /// Shows a module, at a line that counts from 1.
+    Code { module: str, line: u32 },
+    Coder(CoderDo),
+    Form(MacroFormDo),
+}
+
+fn MacroKind.words(k: MacroKind) -> str {
+    match k {
+        .Macro(name) => name.clone()
+        .Edit => "the code for changed cells"
+        .Choice(what) | .Other(what) => "the code for $what"
+        .Saved => "the code for a saved workbook"
+    }
+}
+
+fn MacroKind.title(k: MacroKind) -> str { if k is .Macro(name) { name.clone() } else { "T${k.words()[1..]}" } }
+
+/// Reads the macros again if the file has other ones now.
+fn SheetView.read_macros(mut v: SheetView) {
+    let part = v.file[0].part(PROJECT_PART) ?? []
+    if part == v.macros.part && (v.macros.found.is_some() || part.is_empty()) { return }
+    v.macros.part = part.clone()
+    v.macros.found = .None
+    if part.is_empty() { return }
+    let signed = sheet_edit.has_signed_macros(v.packed() ?? [])
+    let read: Result<Option<FoundMacros>,vba_projects.Error> = try {
+        let .Some(project) = vba_projects.parse_project(part.clone())? else { fail vba_projects.Error { message: "The code can't be read." } }
+        let lock = vba_projects.read_lock(part)?
+        let sources = sheet_macros.sources_of(project)
+        .Some(FoundMacros { modules: project.modules.clone(), constants: project.constants.clone(), list: sheet_macros.macros(project), heard: sheet_macros.heard_events(sources), lock, signed })
+    }
+    v.macros.found = match move read { .Ok(found) => move found, .Err(e) => .Some(FoundMacros { error: e.message.clone() }) }
+}
+
+/// The file as macros read it. It is packed once for each state of the workbook.
+priv fn SheetView.packed(mut v: SheetView) -> Option<Vec<u8>> {
+    let version = v.file[0].version()
+    if v.macros.packed is .Some((own,bytes)) && own == version { return .Some(bytes.clone()) }
+    let bytes = v.file[0].save() catch { workbooks.Error { .. } => return .None }
+    v.macros.packed = .Some((version,bytes.clone()))
+    .Some(bytes)
+}
+
+fn SheetView.file_name(v: SheetView) -> str { std.path.file_name(v.path) ?? v.path.clone() }
+
+/// Why no macro can be started in this file.
+fn SheetView.cannot_run(v: SheetView) -> str {
+    if !v.read_only { "" }
+    else if v.is_part { "This file can only be read here, and so can its macros." }
+    else { "This file is read-only, so its macros can only be read." }
+}
+
+fn SheetView.place_now(v: SheetView) -> (str,sheet_model.Area) { (v.page().name.clone(),v.area()) }
+
+/// Changes what runs, where it is.
+fn SheetMacros.with_run(mut m: SheetMacros, body: |mut MacroRun| -> ()) {
+    let .Some(run) = std.mem.replace(mut m.run,.None) else { return }
+    body(mut run)
+    m.run = .Some(move run)
+}
+
+/// Whether a macro is at work or about to be.
+fn SheetMacros.busy(m: SheetMacros) -> bool { m.run.is_some() || !m.next.is_empty() }
+
+fn SheetMacros.has_edit(m: SheetMacros) -> bool { m.next.any({ due => due.kind is .Edit }) }
+
+fn SheetMacros.hears(m: SheetMacros, event: str) -> bool { m.on && sheet_macros.is_heard(m.heard,event) }
+
+/// Whether new changes have to wait, because code runs on the workbook as it is now or has to run before them.
+fn SheetMacros.holds(m: SheetMacros) -> bool {
+    if m.has_edit() { return true }
+    let .Some(run) = m.run else { return false }
+    run.what.is_none() || run.kind is .Edit
+}
+
+/// Whether a person sees that something runs.
+fn MacroRun.is_shown(r: MacroRun, now: u64) -> bool { !(r.asked is .None) || (!r.waits && now >= r.since+r.quiet) }
+
+/// Forgets everything that runs, with its forms.
+fn State.turn_off_macros(mut s: State) {
+    if s.sheet.macros.key != 0 { s.macros.orders.push(.End(s.sheet.macros.key)) }
+    let old = std.mem.replace(mut s.sheet.macros,SheetMacros {})
+    s.sheet.macros.found = std.mem.replace(mut old.found,.None)
+    s.sheet.macros.part = std.mem.take(mut old.part)
+    s.sheet.macros.packed = std.mem.replace(mut old.packed,.None)
+    s.sheet.macros.held = std.mem.take(mut old.held)
+    s.sheet.macros.shown = std.mem.replace(mut old.shown,.None)
+    s.sheet.macros.coder = std.mem.replace(mut old.coder,Coder {})
+}
+
+/// The tasks ended, for example because the window connects to another server.
+fn State.lose_macros(mut s: State) {
+    s.turn_off_macros()
+    let parked: Vec<u64> = []
+    for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.sheet is .Some(own) { parked.push(own.view().id) } }
+    for id in parked { s.with_sheet(id) { mut s => s.turn_off_macros() } }
+    s.macros.orders.clear()
+}
+
+/// Keeps macros in use after someone else changed the file, when their code is still the one that the person said yes to.
+fn State.keep_macros(mut s: State, move old: SheetMacros) {
+    if old.key == 0 && !old.on { return }
+    let same = s.sheet.macros.has_code(old.code,old.constants)
+    if !same || (!old.on && old.forms.is_empty() && old.run.is_none()) {
+        if old.key != 0 { s.macros.orders.push(.End(old.key)) }
+        if !same && (old.on || !old.forms.is_empty()) { s.sheet.notice = MACROS_CHANGED }
+        return
+    }
+    let fresh = std.mem.replace(mut s.sheet.macros,move old)
+    s.sheet.macros.found = std.mem.replace(mut fresh.found,.None)
+    s.sheet.macros.part = std.mem.take(mut fresh.part)
+    s.sheet.macros.packed = .None
+    s.sheet.macros.known = .None
+    s.sheet.macros.held.clear()
+    s.sheet.macros.with_run { mut run => run.missed = true }
+}
+
+priv fn SheetMacros.has_code(m: SheetMacros, code: Vec<vba_projects.Module>, constants: str) -> bool {
+    let .Some(found) = m.found else { return false }
+    found.modules == code && found.constants == constants
+}
+
+/// Ends the macros in use when their code was changed here. The yes was only for the code from before.
+fn State.end_old_macros(mut s: State) {
+    s.sheet.read_macros()
+    let m = s.sheet.macros
+    if (m.key == 0 && !m.on) || m.has_code(m.code,m.constants) { return }
+    let seen = m.on || !m.forms.is_empty()
+    s.turn_off_macros()
+    if seen { s.sheet.notice = MACROS_CHANGED }
+}
+
+fn SheetMacros.add(mut m: SheetMacros, move event: sheet_macros.Event, move kind: MacroKind, move then: MacroThen = .None) { m.next.push(MacroDue { what: .Event(event), kind, then }) }
+
+// What code hears about.
+
+/// Tells the macros about an edit that a person made.
+fn SheetView.tell_edit(mut v: SheetView, ops: Vec<str>) {
+    v.macros.leaving = false
+    if !["change","calculate","newsheet"].any({ e => v.macros.hears(e) }) { return }
+    let list = std.json.Value.parse("[${std.text.join(ops,",")}]") catch { std.json.Bad { .. } => return }
+    v.macros.add(.Edited(loose.items_of(list)),.Edit)
+}
+
+/// Tells the macros about other chosen cells and another shown sheet.
+priv fn SheetView.tell_place(mut v: SheetView) {
+    if !(v.drag is .None) || v.macros.has_edit() { return }
+    let place = v.place_now()
+    let old = std.mem.replace(mut v.macros.known,.Some(place.clone()))
+    let .Some(before) = old else { return }
+    if before == place { return }
+    v.macros.leaving = false
+    if before.0 != place.0 {
+        if v.macros.hears("activate") || v.macros.hears("deactivate") { v.macros.add(.Activated(before.0.clone()),.Choice("another sheet")) }
+        return
+    }
+    // The task says what is chosen when it starts, so one is enough.
+    if v.macros.hears("selectionchange") && !v.macros.next.any({ due => due.what is .Event(.Selected) }) { v.macros.add(.Selected,.Choice("chosen cells")) }
+}
+
+/// The chosen chart, as macros find it.
+priv fn SheetView.chart_in_use(v: SheetView) -> Option<(str,u64)> {
+    let .Some(at) = v.drawing else { return .None }
+    let drawings = v.page().drawings
+    if at >= drawings.len() || v.picked_chart().is_none() { return .None }
+    let name = drawings[at].name.clone()
+    let nth: u64 = 0
+    for i in 0..at { if drawings[i].name == name { nth += 1 } }
+    .Some((name,nth))
+}
+
+fn SheetView.tell_chart_use(mut v: SheetView, what: sheet_macros.ChartEvent) -> bool {
+    let event = if what is .Resize { "resize" } else { "beforedoubleclick" }
+    if !v.macros.hears(event) { return false }
+    let .Some(chart) = v.chart_in_use() else { return false }
+    v.macros.add(.Chart(sheet_macros.ChartAction { name: chart.0, nth: chart.1, what }),.Other("a chart"))
+    true
+}
+
+priv fn SheetView.tell_chart(mut v: SheetView) {
+    let chart = v.chart_in_use()
+    if chart == v.macros.chart { return }
+    let old = std.mem.replace(mut v.macros.chart,chart.clone())
+    if old is .Some(c) && v.macros.hears("deactivate") { v.macros.add(.Chart(sheet_macros.ChartAction { name: c.0.clone(), nth: c.1, what: .Deactivate }),.Choice("a chart")) }
+    if chart is .Some(c) && v.macros.hears("activate") { v.macros.add(.Chart(sheet_macros.ChartAction { name: c.0.clone(), nth: c.1, what: .Activate }),.Choice("a chart")) }
+}
+
+/// Lets code answer before a double click opens a cell. False when no code listens, so that the click can do it at once.
+fn SheetView.asks_before_typing(mut v: SheetView) -> bool {
+    if !v.macros.hears("beforedoubleclick") { return false }
+    let at = v.picked.at
+    v.macros.add(.BeforeDoubleClick(at.row,at.col),.Other("a double click"),.Type)
+    true
+}
+
+/// The same before a menu opens, of cells or of a drawing.
+fn SheetView.asks_before_menu(mut v: SheetView, menu: Popup) -> bool {
+    if !v.macros.hears("beforerightclick") { return false }
+    let event: sheet_macros.Event = if v.drawing.is_some() {
+        let .Some(chart) = v.chart_in_use() else { return false }
+        .Chart(sheet_macros.ChartAction { name: chart.0, nth: chart.1, what: .BeforeRightClick })
+    } else { .BeforeRightClick }
+    v.macros.add(event,.Other("a right click"),.Menu(menu.clone()))
+    true
+}
+
+fn SheetView.tell_link(mut v: SheetView, at: CellSpot) { if v.macros.hears("followhyperlink") { v.macros.add(.FollowHyperlink(at.row,at.col),.Other("a followed link")) } }
+
+fn SheetView.asks_before_delete(mut v: SheetView, sheet: str, ops: Vec<str>) -> bool {
+    if !v.macros.hears("beforedelete") { return false }
+    v.macros.add(.BeforeDelete(sheet.clone()),.Other("a deleted sheet"),.Change(ops.clone()))
+    true
+}
+
+/// Runs what listens to saving, which a person asked for.
+fn SheetView.tell_save(mut v: SheetView) {
+    if v.macros.hears("beforesave") { v.macros.add(.BeforeSave,.Other("saving the workbook")) }
+    // An older file is saved later, when it is known where to.
+    if !v.save.old { v.tell_saved() }
+}
+
+fn SheetView.tell_saved(mut v: SheetView) { if v.macros.hears("aftersave") { v.macros.add(.AfterSave,.Saved) } }
+
+/// Whether code still has to be asked about closing the workbook. It is asked then.
+fn SheetView.asks_before_closing(mut v: SheetView) -> bool {
+    let m = v.macros
+    if m.leaving || !m.on || !(m.hears("beforeclose") || m.hears("deactivate") || m.heard.contains("auto_close")) { return false }
+    if !m.next.any({ due => due.then is .Leave }) && !(m.run is .Some(run) && run.then is .Leave) { v.macros.add(.BeforeClose,.Other("closing the workbook"),.Leave) }
+    true
+}
+
+/// Runs the macro that took over a key. False when none did.
+fn SheetView.take_macro_key(mut v: SheetView, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if v.macros.keys.is_empty() { return false }
+    let .Some(pressed) = macro_key(key,mods) else { return false }
+    if !v.macros.keys.contains(pressed) { return false }
+    v.macros.next.push(MacroDue { what: .Key(pressed), kind: .Other("a key") })
+    true
+}
+
+/// The key as Application.OnKey names it.
+fn macro_key(key: ui.KeyIn, mods: ui.Mods) -> Option<sheet_macros.Key> {
+    let name = match key {
+        .Char { ch } => char_text(ch).lower()
+        .Enter => "ENTER", .Backspace => "BACKSPACE", .Delete => "DELETE", .Tab => "TAB", .Escape => "ESC"
+        .Left => "LEFT", .Right => "RIGHT", .Up => "UP", .Down => "DOWN", .Home => "HOME", .End => "END", .PageUp => "PGUP", .PageDown => "PGDN"
+        .F { n } => "F$n"
+        _ => return .None
+    }
+    // The name of a sign says already how it is typed.
+    let sign = key is .Char { ch } && !(ch >= 128 || is_name_byte(ch.to_u8()) && ch != '_' && ch != '.' && ch != '$')
+    .Some(sheet_macros.Key { control: mods.cmd || mods.ctrl, shift: mods.shift && !sign, alt: mods.opt, name })
+}
+
+priv fn char_text(ch: u32) -> str {
+    let out = ""
+    std.text.push_char(mut out,std.text.Char.check(ch) ?? std.text.Char('?'))
+    out
+}
+
+// What runs.
+
+/// Goes on with macros between two frames. Says whether something else is shown now.
+fn State.turn_macros(mut s: State, now: u64) -> bool needs { drawing_fonts.FontFiles } {
+    s.macros.now = now
+    if !s.sheet.is_open() { return false }
+    let shown = s.shows_run()
+    s.hold_spinner()
+    if s.sheet.macros.on && !(s.sheet.macros.shown is .Report(_)) {
+        s.sheet.tell_place()
+        s.sheet.tell_chart()
+        if s.sheet.macros.timer is .Some(at) && now >= at {
+            s.sheet.macros.timer = .None
+            s.sheet.macros.next.push(MacroDue { what: .Timer, kind: .Other("a planned time") })
+        }
+    }
+    s.go_on() || s.shows_run() != shown
+}
+
+/// Whether the dialog says that something runs.
+fn State.shows_run(s: State) -> bool { if s.sheet.macros.run is .Some(run) { run.is_shown(s.macros.now) } else { false } }
+
+/// Milliseconds until macros need the loop, or nothing when they don't.
+fn State.macro_pause(s: State) -> Option<u64> {
+    if !s.sheet.is_open() { return .None }
+    if !s.macros.orders.is_empty() { return .Some(0) }
+    if s.sheet.macros.busy() || s.sheet.macros.forms.is_held() { return .Some(16) }
+    let .Some(at) = s.sheet.macros.timer else { return .None }
+    .Some(at.saturating_sub(s.macros.now))
+}
+
+/// Starts what is due, and makes the changes that had to wait.
+priv fn State.go_on(mut s: State) -> bool needs { drawing_fonts.FontFiles } {
+    let changed = false
+    while s.sheet.is_open() {
+        s.start_next()
+        if s.sheet.macros.holds() || s.sheet.macros.held.is_empty() { return changed }
+        let next = s.sheet.macros.held.remove(0) ?? return changed
+        match move next {
+            .Ops(ops) => { let _ = s.make_change(ops,.Person) }
+            .Step(forward) => s.sheet_step(forward)
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn State.start_next(mut s: State) {
+    if s.sheet.macros.run.is_none() {
+        if s.sheet.macros.next.is_empty() { return }
+        let due = s.sheet.macros.next.remove(0) ?? return
+        let MacroDue { what, kind, then } = due
+        s.serial += 1
+        s.sheet.macros.run = .Some(MacroRun { number: s.serial, quiet: if kind is .Macro(_) { 0 } else { MACRO_QUIET }, kind, then, what: .Some(what), since: s.macros.now })
+    }
+    let save = s.sheet.save
+    let saved = save.stuck || (!save.busy && save.waiting.is_empty() && !save.whole)
+    let .Some(due) = s.sheet.macros.run else { return }
+    if due.what.is_none() || (due.kind is .Saved && !saved) { return }
+    let .Some(bytes) = s.sheet.packed() else { return }
+    if s.sheet.macros.key == 0 {
+        s.serial += 1
+        s.sheet.macros.key = s.serial
+        if s.sheet.macros.found is .Some(found) {
+            let (code,constants) = (found.modules.clone(),found.constants.clone())
+            s.sheet.macros.code = code
+            s.sheet.macros.constants = constants
+        }
+        s.macros.orders.push(.Begin { from: s.serial, has_events: s.sheet.macros.on })
+    }
+    let (sheet,area) = s.sheet.place_now()
+    let name = s.sheet.file_name()
+    let now = s.macros.now
+    let number: u64 = 0
+    let given: Option<sheet_macros.What> = .None
+    s.sheet.macros.with_run { mut run =>
+        given = std.mem.replace(mut run.what,.None)
+        run.since = now
+        run.sheet = sheet.clone()
+        run.area = area
+        number = run.number
+    }
+    let .Some(what) = given else { return }
+    s.tell_run(.Do { run: number, task: sheet_macros.Task { bytes, file_name: name, sheet, selection: [area], what } })
+}
+
+fn State.tell_run(mut s: State, move input: MacroInput) { s.macros.orders.push(.Give { from: s.sheet.macros.key, input }) }
+
+/// Asks what runs to stop. It does so at its next statement.
+priv fn State.stop_macro(mut s: State) {
+    let .Some(run) = s.sheet.macros.run else {
+        // Only a form is left, which goes with the macros behind it.
+        s.turn_off_macros()
+        return
+    }
+    let number = run.number
+    if run.what.is_some() { s.sheet.macros.run = .None; s.sheet.macros.shown = .None; return }
+    s.sheet.macros.with_run { mut own => own.stopping = true; own.asked = .None }
+    s.tell_run(.Stop(number))
+}
+
+/// Takes all news of the tasks, and goes on with what is due. Says whether something else is shown now.
+fn State.hear_macros(mut s: State, news: std.sync.Channel<MacroNews>) -> bool needs { std.sys.Clock, drawing_fonts.FontFiles } {
+    let heard = false
+    while news.try_recv() is .Ok(told) { s.macro_news(move told); heard = true }
+    let went = s.turn_macros(std.sys.Clock.now()/1_000_000)
+    if s.sheet.macros.coder.wanted { s.send_copy() }
+    heard || went
+}
+
+/// Takes over what a task did. It can belong to a workbook in a tab that doesn't show.
+fn State.macro_news(mut s: State, move news: MacroNews) needs { drawing_fonts.FontFiles } {
+    let MacroNews { from, run, what } = news
+    let .Some(id) = s.sheet_with_macros(from) else { return }
+    let given: Vec<MacroTold> = [move what]
+    s.with_sheet(id) { mut s =>
+        let at = if s.sheet.macros.run is .Some(own) { own.number } else { 0 }
+        if at == run && (try given.pop()) is .Ok(told) { s.macro_told(move told) }
+    }
+}
+
+priv fn State.sheet_with_macros(s: State, key: u64) -> Option<u64> {
+    if s.sheet.macros.key == key { return .Some(s.sheet.id) }
+    for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.sheet is .Some(own) && own.view().macros.key == key { return .Some(own.view().id) } }
+    .None
+}
+
+priv fn State.macro_told(mut s: State, move told: MacroTold) needs { drawing_fonts.FontFiles } {
+    if told is .Forms(content) {
+        if s.sheet.macros.forms.take(content) is .Some(focus) { s.sheet.focus_on = focus }
+        return
+    }
+    if told is .Done { .. } {
+        if told is .Done { reply, taken } { s.finish_macro(reply,taken) }
+        return
+    }
+    let .Some(run) = std.mem.replace(mut s.sheet.macros.run,.None) else { return }
+    match move told {
+        .Line(line) => run.output.push(line)
+        .Waits => run.waits = true
+        // It was asked to stop, so it gets no answer.
+        .Message(message) => if !run.stopping {
+            let at = 0u64
+            for i in 0..message.buttons.len() { if message.buttons[i] == message.default { at = i } }
+            run.asked = .Message(message)
+            s.sheet.focus_on = macro_focus("button-$at")
+        }
+        .Question(question) => if !run.stopping {
+            s.sheet.macros.answer.set(question.default)
+            s.sheet.macros.answer.select_all()
+            run.asked = .Question(question)
+            s.sheet.focus_on = ["window","sheet-macros","place","card","answer","text"]
+        }
+        _ => {}
+    }
+    s.sheet.macros.run = .Some(move run)
+}
+
+/// Puts what was changed into the file, or says why it doesn't.
+priv fn State.finish_macro(mut s: State, reply: sheet_macros.Reply, taken: u64) needs { drawing_fonts.FontFiles } {
+    let .Some(run) = std.mem.replace(mut s.sheet.macros.run,.None) else { return }
+    s.sheet.macros.keys = reply.keys.clone()
+    s.sheet.macros.timer = if reply.next_timer is .Some(wait) { .Some(s.macros.now+wait) } else { .None }
+    // What was done in forms after the code last looked runs next.
+    let left = s.sheet.macros.forms.left_after(taken)
+    if !left.is_empty() { left.append_move(std.mem.take(mut s.sheet.macros.next)); s.sheet.macros.next = left }
+    if s.sheet.macros.forms.is_empty() && !s.sheet.macros.on {
+        s.macros.orders.push(.End(s.sheet.macros.key))
+        s.sheet.macros.key = 0
+    }
+    let by_person = run.kind is .Macro(_)
+    if !by_person {
+        for line in run.output { s.sheet.macros.output.push(line.clone()) }
+        let all = s.sheet.macros.output.len()
+        if all > MAX_MACRO_LINES { s.sheet.macros.output = s.sheet.macros.output.slice(all-MAX_MACRO_LINES,all) }
+    }
+    if reply.is_canceled && run.then is .Leave && reply.result is .Ok(_) {
+        s.sheet.ask = .None
+        s.sheet.save.leaving = false
+        s.sheet.notice = "A macro in this workbook wants it to stay open. To close it anyway, turn macros off first."
+    }
+    let report = match reply.result { .Err(fault) => s.macro_failed(run,fault), .Ok(outcome) => s.macro_done(run,outcome) }
+    let failed = report is .Some(r) && r.trouble != ""
+    let shows = report.is_some()
+    if report is .Some(r) {
+        s.sheet.macros.shown = .Report(r)
+        s.sheet.focus_on = macro_focus("close")
+    } else if by_person { s.sheet.focus_on = s.sheet.macros.forms.focus() ?? ["formula","text"] }
+    if reply.is_canceled { return }
+    match run.then {
+        .None => {}
+        // A mistake in the code that asks whether to close must not keep the workbook open, but the person sees it first.
+        .Leave => {
+            s.sheet.macros.leaving = true
+            if !shows { s.act(.Rail(.Close(.File(s.sheet.path.clone())))) }
+        }
+        .Type => if !failed { s.sheet.start_editing(); s.sheet.focus_on = ["formula","text"] }
+        .Menu(menu) => if !failed { s.popup = menu.clone() }
+        .Change(ops) => if !failed { let _ = s.make_change(ops,.Person) }
+    }
+}
+
+priv fn State.macro_failed(mut s: State, run: MacroRun, fault: vba.Fault) -> Option<MacroReport> {
+    if fault.kind is .Changed {
+        s.turn_off_macros()
+        return .Some(MacroReport { title: "Macros are off", trouble: fault.text.clone() })
+    }
+    let stopped = fault.kind is .Stopped
+    .Some(MacroReport {
+        title: if stopped { "You stopped ${run.kind.words()}" } else { "${run.kind.title()} did not finish" }
+        text: if run.kind is .Edit { "Your own change stays in the workbook. What the code did with it was left out." } else { "Nothing in the workbook was changed." }
+        trouble: if stopped { "" } else { fault.shown() }
+        place: fault.place.clone()
+        output: if run.kind is .Macro(_) { run.output.clone() } else { [] }
+    })
+}
+
+/// Uses what the code changed. The report is for what a person has to know about that.
+priv fn State.macro_done(mut s: State, run: MacroRun, outcome: sheet_macros.Outcome) -> Option<MacroReport> needs { drawing_fonts.FontFiles } {
+    let changes = !outcome.ops.is_empty()
+    if changes && run.missed {
+        if run.kind is .Choice(_) { return .None }
+        return .Some(MacroReport {
+            title: "The changes of ${run.kind.words()} were not used"
+            text: if run.kind is .Edit { "" } else { "Nothing in the workbook was changed." }
+            trouble: "This file changed somewhere else while the macro ran. Run it again to use it on the new version."
+        })
+    }
+    if changes {
+        let ops: Vec<str> = []
+        for op in outcome.ops { ops.push(std.json.encode<std.json.Value>(op)) }
+        // The notice above the cells says why it didn't work.
+        if !s.make_change(ops,if run.kind is .Edit | .Choice(_) { .Event } else { .Macro }) { return .None }
+    }
+    // The person can have gone on since then, and stays there unless the code chose something.
+    let chose = outcome.sheet != run.sheet || (outcome.selection is .Some(area) && area != run.area)
+    if chose { s.sheet.go_to(outcome.sheet,outcome.selection) }
+    if chose || changes { s.sheet.macros.known = .None }
+    let notes = outcome.notes.clone()
+    for refused in outcome.refused { notes.push(refused.clone()) }
+    let .Macro(name) = run.kind else {
+        // Code that runs all the time says each thing once.
+        let fresh: Vec<str> = []
+        for note in notes { if !s.sheet.macros.told.contains(note) { s.sheet.macros.told.insert(note.clone(),true); fresh.push(note.clone()) } }
+        return if fresh.is_empty() { .None } else { .Some(MacroReport { title: "About ${run.kind.words()}", notes: fresh }) }
+    }
+    let title = "$name is done"
+    let text = if changes { "It changed this workbook. You can undo all of it at once." } else { "It changed nothing in this workbook." }
+    if !run.output.is_empty() || !notes.is_empty() { return .Some(MacroReport { title, text, notes, output: run.output.clone() }) }
+    // A form that is still open shows that the macro did something.
+    if s.sheet.macros.forms.is_empty() { s.toast(Toast { key: "sheet-macro", title, about: text, tone: .Good }) }
+    .None
+}
+
+/// Deletes a sheet, after code that listens to that could answer.
+fn State.delete_tab(mut s: State, at: u64) needs { drawing_fonts.FontFiles } {
+    if !s.sheet_commit() || at >= s.sheet.book().sheets.len() { return }
+    let name = s.sheet.book().sheets[at].name.clone()
+    let ops: Vec<str> = [sheet_op("delete_sheet").text("sheet",name).done()]
+    if !s.sheet.asks_before_delete(name,ops) { let _ = s.sheet_changes(ops) }
+}
+
+/// Shows what a macro chose.
+priv fn SheetView.go_to(mut v: SheetView, sheet: str, area: Option<sheet_model.Area>) needs { drawing_fonts.FontFiles } {
+    for i in 0..v.book().sheets.len() {
+        if v.book().sheets[i].name != sheet || i == v.sheet { continue }
+        v.left_at.insert(v.page().name.clone(),(v.picked,v.scroll_x,v.scroll_y))
+        v.sheet = i
+        v.drawing = .None
+        v.settle()
+        break
+    }
+    if area is .Some(a) {
+        v.choose(CellSpot { row: a.top, col: a.left },CellSpot { row: a.bottom, col: a.right })
+        v.reveal_spot(CellSpot { row: a.top, col: a.left })
+    }
+    v.read_field()
+}
+
+/// The keys of a control in the dialog about macros.
+fn macro_focus(key: str) -> Vec<str> { ["window","sheet-macros","place","card","actions",key.clone()] }
+
+fn State.macro_do(mut s: State, move what: MacroDo) needs { drawing_fonts.FontFiles } {
+    match move what {
+        .Open => if s.sheet_commit() { s.show_macros(.List,"close") }
+        .Close => s.close_macros()
+        .Stay => {}
+        .Ask(name) => s.ask_macro(name)
+        .Run => {
+            let .Confirm { name, .. } = s.sheet.macros.shown else { return }
+            s.start_macro(name.clone())
+        }
+        .AskTurnOn => s.show_macros(.TurnOn,"cancel")
+        .TurnOn => s.turn_on_macros()
+        .TurnOff => { s.turn_off_macros(); s.close_macros() }
+        .Stop => s.stop_macro()
+        .Press(button) => {
+            let .Some(run) = s.sheet.macros.run else { return }
+            let number = run.number
+            if !(run.asked is .Message(_)) { return }
+            s.sheet.macros.with_run { mut own => own.asked = .None }
+            s.tell_run(.Button { run: number, button })
+            s.sheet.focus_on = s.sheet.macros.forms.focus() ?? macro_focus("stop")
+        }
+        .Answer(change) => { let _ = s.sheet.macros.answer.apply_change(change) }
+        .GiveAnswer(yes) => {
+            let .Some(run) = s.sheet.macros.run else { return }
+            let number = run.number
+            if !(run.asked is .Question(_)) { return }
+            s.sheet.macros.with_run { mut own => own.asked = .None }
+            let text: Option<str> = if yes { .Some(s.sheet.macros.answer.value.clone()) } else { .None }
+            s.tell_run(.Text { run: number, text })
+            s.sheet.focus_on = s.sheet.macros.forms.focus() ?? macro_focus("stop")
+        }
+        .Code { module, line } => s.show_code(module,line)
+        .Coder(what) => s.coder_do(move what)
+        .Form(what) => s.form_do(move what)
+    }
+}
+
+fn State.show_macros(mut s: State, move shown: MacroShown, focus: str) {
+    s.sheet.macros.shown = move shown
+    s.sheet.focus_on = macro_focus(focus)
+}
+
+/// Closes the dialog. Closing the question before a macro goes back to the code that was open.
+priv fn State.close_macros(mut s: State) {
+    if s.sheet.macros.shown is .Confirm { back, .. } && back { s.show_macros(.Code,"close"); return }
+    s.sheet.macros.shown = .None
+    s.sheet.focus_on = ["formula","text"]
+    // The workbook closes after a report about the code that was asked.
+    if s.sheet.macros.leaving { s.act(.Rail(.Close(.File(s.sheet.path.clone())))) }
+}
+
+/// Asks before a macro runs.
+priv fn State.ask_macro(mut s: State, name: str) needs { drawing_fonts.FontFiles } {
+    if !s.sheet_commit() || s.sheet.macros.busy() { return }
+    if s.sheet.cannot_run() != "" { s.show_macros(.List,"close"); return }
+    let found: Option<str> = if s.sheet.macros.found is .Some(f) && vba.find_macro(f.list,name) is .Some(m) { .Some(m.full_name()) } else { .None }
+    let .Some(full) = found else {
+        s.show_macros(.Report(MacroReport { title: "This macro cannot be started", trouble: "There is no macro ${quoted(name)} in this file that can be started." }),"close")
+        return
+    }
+    // The person said yes to all code of the workbook already.
+    if s.sheet.macros.on { s.start_macro(full); return }
+    s.show_macros(.Confirm { name: full, back: s.sheet.macros.shown is .Code },"cancel")
+}
+
+/// Starts a macro that the person said yes to.
+fn State.start_macro(mut s: State, name: str) {
+    s.sheet.macros.shown = .None
+    s.sheet.macros.next.push(MacroDue { what: .Run(name.clone()), kind: .Macro(name.clone()) })
+    s.sheet.focus_on = macro_focus("stop")
+}
+
+/// The person said yes to all code of the open workbook.
+priv fn State.turn_on_macros(mut s: State) {
+    if s.sheet.macros.found.is_none() || s.sheet.cannot_run() != "" { return }
+    s.turn_off_macros()
+    s.sheet.macros.shown = .None
+    s.sheet.macros.on = true
+    if s.sheet.macros.found is .Some(found) {
+        let (heard,code,constants) = (found.heard.clone(),found.modules.clone(),found.constants.clone())
+        s.sheet.macros.heard = heard
+        s.sheet.macros.code = code
+        s.sheet.macros.constants = constants
+    }
+    s.sheet.macros.known = .Some(s.sheet.place_now())
+    s.sheet.macros.add(.Open,.Other("opening the workbook"))
+    s.sheet.focus_on = ["formula","text"]
+}

@@ -1,0 +1,533 @@
+/// The code editor for macros: what was typed, and how it gets into the workbook. Also the question for the password of the code, and
+/// the copy that a file gets which can't hold macros.
+///
+/// `sheet_view_macro_code_view.blood` draws it.
+namespace desktop
+
+const EMPTY_MACRO: str = "Sub Macro1()\n    \nEnd Sub\n"
+const MAX_CODE_MATCHES: u64 = 1000
+const MAX_CODE_COPIES: u32 = 100
+
+/// Where to go after the code was saved or given up.
+enum CodeThen { None, Close, List, Run(str) }
+
+@derive(Copy,Eq)
+enum CodeNaming { Module, Class, Rename }
+
+/// What has to be answered before the person goes on with the code.
+enum CodeAsk { None, Leave(CodeThen), Delete, Name(CodeNaming) }
+
+struct Coder {
+    module: str = "",
+    /// What was opened, by the names of the modules.
+    texts: std.BTreeMap<str,TextPane> = std.BTreeMap.new(),
+    ask: CodeAsk = .None,
+    name: ui.TextField = ui.TextField {},
+    finds: bool = false,
+    query: ui.TextField = ui.TextField {},
+    /// The first bytes of what was found.
+    found: Vec<u64> = [],
+    /// The mistake in the code, with its line from 0.
+    problem: Option<(u64,str)> = .None,
+    /// The person agreed to lose the signature.
+    may_unsign: bool = false,
+
+    password: TextPane = TextPane {},
+    is_wrong: bool = false,
+    /// The password that opened the code.
+    known: str = "",
+    /// The line to show once the password was given.
+    line: u32 = 1,
+
+    /// The copy that can hold macros: which name is tried, whether it is on its way, and what went wrong.
+    number: u32 = 1,
+    wanted: bool = false,
+    sent: bool = false,
+    error: str = "",
+}
+
+enum CoderDo {
+    Module(str), Pane(PaneDo), Line(u64),
+    Find(bool), Query(ui.FieldChange), Step(bool),
+    AllowUnsigned, Save, SaveAnd(CodeThen), GiveUp(CodeThen), Leave(CodeThen), StopAsking, Run,
+    Name(CodeNaming), NameText(ui.FieldChange), GiveName, AskDelete, Delete,
+    AddFirst, Password(PaneDo), Unlock,
+    AskCopy, MakeCopy,
+}
+
+fn FoundMacros.module(f: FoundMacros, name: str) -> Option<view vba_projects.Module> {
+    for i in 0..f.modules.len() { if f.modules[i].name.eq_ignore_ascii_case(name) { return f.modules.get_view(i) } }
+    .None
+}
+
+/// The module to show first. Those of the workbook and its sheets come before the others, and most of them have no code.
+fn FoundMacros.first(f: FoundMacros) -> str {
+    for m in f.modules { if m.source.trim() != "" { return m.name.clone() } }
+    if f.modules.is_empty() { "" } else { f.modules[0].name.clone() }
+}
+
+priv fn FoundMacros.free_name(f: FoundMacros, stem: str) -> str {
+    let n: u64 = 1
+    while f.module("$stem$n").is_some() { n += 1 }
+    "$stem$n"
+}
+
+fn SheetView.can_change_code(v: SheetView) -> bool {
+    let .Some(found) = v.macros.found else { return !v.read_only && v.can_hold_macros() }
+    !v.read_only && v.can_hold_macros() && found.error == "" && (!found.signed || v.macros.coder.may_unsign)
+}
+
+/// Whether a module has text that isn't in the workbook yet.
+fn SheetMacros.is_changed(m: SheetMacros, name: str) -> bool {
+    let .Some(pane) = m.coder.texts.get_view(name) else { return false }
+    let .Some(found) = m.found else { return true }
+    let .Some(module) = found.module(name) else { return true }
+    module.source != pane.text
+}
+
+fn SheetMacros.has_new_code(m: SheetMacros) -> bool { m.coder.texts.keys_cloned().any({ name => m.is_changed(name) }) }
+
+priv fn SheetMacros.open_module(mut m: SheetMacros, name: str) {
+    let .Some(found) = m.found else { return }
+    let .Some(module) = found.module(name) else { return }
+    let (own,source) = (module.name.clone(),module.source.clone())
+    m.coder.module = own.clone()
+    if m.coder.texts.contains(own) { return }
+    let pane = TextPane {}
+    pane.set(source)
+    m.coder.texts.insert(own,move pane)
+}
+
+/// Changes the shown text in place.
+priv fn Coder.with_text(mut c: Coder, body: |mut TextPane| -> ()) {
+    let .Some(pane) = c.texts.remove(c.module) else { return }
+    body(mut pane)
+    c.texts.insert(c.module.clone(),move pane)
+}
+
+fn Coder.text(c: Coder) -> Option<view TextPane> { c.texts.get_view(c.module) }
+
+/// Puts the caret on a line, at its first letter.
+priv fn Coder.go_to_line(mut c: Coder, line: u64) {
+    c.with_text { mut t =>
+        let found = PaneRoom {}.rows_of(t.text,line,1)
+        let at = if found.is_empty() { t.text.len() } else { found[0].0 }
+        while at < t.text.len() && (t.text.byte(at) == ' ' || t.text.byte(at) == '\t') { at += 1 }
+        t.select(at,at)
+        t.reveal()
+    }
+}
+
+/// The macro without arguments that a place in the code is in.
+fn macro_at(code: str, at: u64) -> Option<str> {
+    let line = line_around(code,at)
+    let is_first = true
+    while true {
+        let text = code[line.0..line.1].clone()
+        let words = words_of(text.lower())
+        let w: u64 = 0
+        while w < words.len() && words[w] is "public" | "static" | "friend" { w += 1 }
+        let word = if w < words.len() { words[w].clone() } else { "" }
+        if word == "sub" {
+            let after = text.lower().find("sub") ?? return .None
+            let rest = text[after+3..].clone()
+            let open = rest.find("(") ?? rest.len()
+            let name = rest[0..open].trim()
+            if name == "" { return .None }
+            if open == rest.len() { return .Some(name) }
+            let close = rest.find_from(")",open) ?? return .None
+            return if rest[open+1..close].trim() == "" { .Some(name) } else { .None }
+        }
+        if word is "private" | "function" | "property" && words.any({ part => part is "sub" | "function" | "property" }) { return .None }
+        if word == "end" && !is_first && w+1 < words.len() && words[w+1] is "sub" | "function" | "property" { return .None }
+        if line.0 == 0 { return .None }
+        is_first = false
+        line = line_around(code,line.0-1)
+    }
+    .None
+}
+
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.replace("\t"," ").split(" ") { if word != "" { out.push(word.clone()) } }
+    out
+}
+
+/// Looks for the first mistake in the shown module.
+fn SheetView.check_code(mut v: SheetView) {
+    v.macros.coder.problem = .None
+    v.macros.coder.look()
+    let .Some(found) = v.macros.found else { return }
+    let .Some(module) = found.module(v.macros.coder.module) else { return }
+    let .Some(pane) = v.macros.coder.text() else { return }
+    let own = vba_projects.Module { source: pane.text.clone(), ..module.to_owned() }
+    let project = vba_projects.Project { name: "", modules: [own], constants: found.constants.clone() }
+    let problem = code_problem(project)
+    v.macros.coder.problem = problem
+}
+
+fn code_problem(project: vba_projects.Project) -> Option<(u64,str)> {
+    let machine = vba.new_machine(vba.NoApplication {},sheet_macros.sources_of(project),project.constants,vba.ASSISTANT,1)
+    for broken in machine.broken { return .Some((broken.line.to_u64().saturating_sub(1),broken.text.clone())) }
+    .None
+}
+
+/// Finds what is searched for in the shown text.
+priv fn Coder.look(mut c: Coder) {
+    c.found = []
+    if !c.finds || c.query.value == "" { return }
+    let .Some(pane) = c.text() else { return }
+    let code = std.text.ascii_lower_str(pane.text)
+    let query = std.text.ascii_lower_str(c.query.value)
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while out.len() < MAX_CODE_MATCHES {
+        let at = code.find_from(query,from) ?? break
+        out.push(at)
+        from = at+query.len()
+    }
+    c.found = out
+}
+
+/// Which match is selected.
+fn Coder.chosen_match(c: Coder) -> Option<u64> {
+    let .Some(pane) = c.text() else { return .None }
+    if pane.to()-pane.from() != c.query.value.len() { return .None }
+    for i in 0..c.found.len() { if c.found[i] == pane.from() { return .Some(i) } }
+    .None
+}
+
+priv fn Coder.choose_match(mut c: Coder, at: u64) {
+    if at >= c.found.len() { return }
+    let from = c.found[at]
+    let to = from+c.query.value.len()
+    c.with_text { mut t => t.select(from,to); t.reveal() }
+}
+
+/// Goes to the next match, or back. `stays` allows the one that starts at the selection.
+priv fn Coder.step(mut c: Coder, forward: bool, stays: bool) {
+    let .Some(pane) = c.text() else { return }
+    let (start,all) = (pane.from(),c.found.len())
+    if all == 0 { return }
+    let pick = if forward { 0 } else { all-1 }
+    if forward {
+        for i in 0..all { if c.found[i] > start || (stays && c.found[i] == start) { pick = i; break } }
+    } else { for i in 0..all { if c.found[i] < start { pick = i } } }
+    c.choose_match(pick)
+}
+
+/// The macros of the workbook changed. Text that was saved goes over to the new code, and the rest stays as typed.
+priv fn SheetMacros.settle_code(mut m: SheetMacros, renamed: Option<(str,str)>) {
+    let .Some(found) = m.found else { m.coder.texts = std.BTreeMap.new(); return }
+    let kept: std.BTreeMap<str,TextPane> = std.BTreeMap.new()
+    for name in m.coder.texts.keys_cloned() {
+        let .Some(pane) = m.coder.texts.remove(name) else { continue }
+        let now = if renamed is .Some((old,new)) && old == name { new.clone() } else { name.clone() }
+        let .Some(module) = found.module(now) else { continue }
+        kept.insert(module.name.clone(),move pane)
+    }
+    m.coder.texts = move kept
+    let wanted = if renamed is .Some((old,new)) && old == m.coder.module { new.clone() } else { m.coder.module.clone() }
+    let shown = if found.module(wanted).is_some() { wanted } else { found.first() }
+    m.open_module(shown)
+}
+
+/// Saves what was typed, with one more change of the modules. False when that didn't work; the notice says why.
+priv fn State.save_code(mut s: State, more: str) -> bool needs { drawing_fonts.FontFiles } {
+    if !s.sheet.can_change_code() || s.sheet.macros.holds() { return false }
+    let changes: Vec<str> = []
+    let sent: Vec<str> = []
+    for name in s.sheet.macros.coder.texts.keys_cloned() {
+        if !s.sheet.macros.is_changed(name) || (s.sheet.macros.coder.ask is .Delete && name == s.sheet.macros.coder.module) { continue }
+        let .Some(pane) = s.sheet.macros.coder.texts.get_view(name) else { continue }
+        changes.push("{\"action\":\"set\",\"module\":${quoted(name)},\"code\":${quoted(pane.text)}}")
+        sent.push(name.clone())
+    }
+    if more != "" { changes.push(more.clone()) }
+    if changes.is_empty() { return true }
+    let op = sheet_op("change_macros").raw("changes","[${std.text.join(changes,",")}]")
+    if s.sheet.macros.coder.known != "" { op = op.text("password",s.sheet.macros.coder.known) }
+    if !s.sheet_changes([op.done()]) { return false }
+    // The engine can write the code a little differently, such as its line ends.
+    for name in sent {
+        let source = if s.sheet.macros.found is .Some(f) && f.module(name) is .Some(m) { m.source.clone() } else { continue }
+        let .Some(pane) = s.sheet.macros.coder.texts.remove(name) else { continue }
+        let (anchor,caret) = (pane.anchor,pane.caret)
+        if pane.text != source { pane.set(source); pane.select(anchor,caret) }
+        s.sheet.macros.coder.texts.insert(name.clone(),move pane)
+    }
+    s.sheet.check_code()
+    true
+}
+
+fn State.save_open_code(mut s: State) needs { drawing_fonts.FontFiles } { let _ = s.save_code("") }
+
+/// Shows a module, after its password when it has one.
+fn State.show_code(mut s: State, module: str, line: u32) {
+    let known = s.sheet.macros.coder.known.clone()
+    s.sheet.macros.coder = Coder { module: module.clone(), known: known.clone(), line }
+    let refused = if s.sheet.macros.found is .Some(f) { !f.lock.opens_with(if known == "" { .None } else { .Some(known) }) } else { false }
+    if refused {
+        let asks = s.sheet.macros.found is .Some(f) && f.lock is .Password(_)
+        s.show_macros(.Locked,"close")
+        if asks { s.sheet.focus_on = ["window","sheet-macros","place","card","password","text"] }
+        return
+    }
+    s.sheet.macros.open_module(module)
+    s.sheet.macros.coder.go_to_line(line.to_u64().saturating_sub(1))
+    s.sheet.macros.shown = .Code
+    s.sheet.check_code()
+    s.sheet.focus_on = code_focus()
+}
+
+fn code_focus() -> Vec<str> { ["window","sheet-macros","place","card","pane","side","code"] }
+
+priv fn State.leave_code(mut s: State, move then: CodeThen) needs { drawing_fonts.FontFiles } {
+    match move then {
+        .Close | .None => s.macro_do(.Close)
+        .List => s.show_macros(.List,"close")
+        .Run(name) => s.macro_do(.Ask(name))
+    }
+}
+
+/// The macro that the caret is in, if it can be started.
+fn SheetView.macro_here(v: SheetView) -> Option<str> {
+    let c = v.macros.coder
+    if c.problem.is_some() || v.cannot_run() != "" { return .None }
+    let .Some(pane) = c.text() else { return .None }
+    macro_at(pane.text,pane.caret)
+}
+
+fn State.coder_do(mut s: State, move what: CoderDo) needs { drawing_fonts.FontFiles } {
+    match move what {
+        .Module(name) => {
+            s.sheet.macros.coder.ask = .None
+            s.sheet.macros.open_module(name)
+            s.sheet.check_code()
+            s.sheet.focus_on = code_focus()
+        }
+        .Pane(what) => {
+            if what is .Paste { .. } { s.sheet.macros.paste = .Some(.Code) }
+            let locked = !s.sheet.can_change_code() || !(s.sheet.macros.coder.ask is .None)
+            let before = if s.sheet.macros.coder.text() is .Some(pane) { pane.text.clone() } else { return }
+            let act: Vec<PaneDo> = [move what]
+            let copied = ""
+            s.sheet.macros.coder.with_text { mut t =>
+                t.read_only = locked
+                if (try act.pop()) is .Ok(own) { copied = t.act(move own) }
+            }
+            if copied != "" { s.copy_request = .Some(copied) }
+            let changed = if s.sheet.macros.coder.text() is .Some(pane) { pane.text != before } else { false }
+            if changed { s.sheet.check_code() }
+        }
+        .Line(line) => { s.sheet.macros.coder.go_to_line(line); s.sheet.focus_on = code_focus() }
+        .Find(on) => {
+            s.sheet.macros.coder.finds = on
+            if !on { s.sheet.macros.coder.found = []; s.sheet.focus_on = code_focus(); return }
+            let chosen = if s.sheet.macros.coder.text() is .Some(pane) { pane.selected() } else { "" }
+            if chosen != "" && !chosen.contains("\n") { s.sheet.macros.coder.query.set(chosen) }
+            s.sheet.macros.coder.query.select_all()
+            s.sheet.macros.coder.look()
+            s.sheet.focus_on = ["window","sheet-macros","place","card","pane","side","find","query","text"]
+        }
+        .Query(change) => {
+            let _ = s.sheet.macros.coder.query.apply_change(change)
+            s.sheet.macros.coder.look()
+            s.sheet.macros.coder.step(true,true)
+        }
+        .Step(forward) => s.sheet.macros.coder.step(forward,false)
+        .AllowUnsigned => { s.sheet.macros.coder.may_unsign = true; s.sheet.focus_on = code_focus() }
+        .Save => s.save_open_code()
+        .SaveAnd(then) => {
+            s.sheet.macros.coder.ask = .None
+            if s.save_code("") { s.leave_code(move then) }
+        }
+        .GiveUp(then) => {
+            let known = s.sheet.macros.coder.known.clone()
+            s.sheet.macros.coder = Coder { known }
+            s.leave_code(move then)
+        }
+        .Leave(then) => {
+            if !(s.sheet.macros.coder.ask is .None) { s.stop_asking(); return }
+            if !s.sheet.macros.has_new_code() { s.leave_code(move then); return }
+            s.sheet.macros.coder.ask = .Leave(move then)
+            s.sheet.focus_on = macro_focus("save-first")
+        }
+        .StopAsking => s.stop_asking()
+        .Run => {
+            let .Some(name) = s.sheet.macro_here() else { return }
+            if !(s.sheet.macros.coder.ask is .None) { return }
+            let full = "${s.sheet.macros.coder.module}.$name"
+            if s.sheet.can_change_code() && !s.save_code("") { return }
+            s.leave_code(.Run(full))
+        }
+        .Name(what) => {
+            let name = match what {
+                .Rename => s.sheet.macros.coder.module.clone()
+                .Module => if s.sheet.macros.found is .Some(f) { f.free_name("Module") } else { "Module1" }
+                .Class => if s.sheet.macros.found is .Some(f) { f.free_name("Class") } else { "Class1" }
+            }
+            s.sheet.macros.coder.name.set(name)
+            s.sheet.macros.coder.name.select_all()
+            s.sheet.macros.coder.ask = .Name(what)
+            s.sheet.focus_on = ["window","sheet-macros","place","card","actions","name","text"]
+        }
+        .NameText(change) => { let _ = s.sheet.macros.coder.name.apply_change(change) }
+        .GiveName => s.give_name()
+        .AskDelete => { s.sheet.macros.coder.ask = .Delete; s.sheet.focus_on = macro_focus("keep") }
+        .Delete => {
+            let module = s.sheet.macros.coder.module.clone()
+            if s.save_code("{\"action\":\"remove\",\"module\":${quoted(module)}}") { s.stop_asking() }
+        }
+        .AddFirst => {
+            s.sheet.macros.coder = Coder {}
+            if s.sheet_changes([first_macro()]) { s.show_code("Module1",2) }
+        }
+        .Password(what) => {
+            if what is .Paste { .. } { s.sheet.macros.paste = .Some(.Password) }
+            if what is .Type { .. } { s.sheet.macros.coder.is_wrong = false }
+            // A password never goes to the clipboard.
+            if !(what is .Copy | .Cut) { let _ = s.sheet.macros.coder.password.act(move what) }
+        }
+        .Unlock => {
+            let given = s.sheet.macros.coder.password.text.clone()
+            let opens = if s.sheet.macros.found is .Some(f) { f.lock.opens_with(.Some(given.clone())) } else { false }
+            if !opens {
+                s.sheet.macros.coder.is_wrong = true
+                s.sheet.macros.coder.password.select(0,given.len())
+                return
+            }
+            s.sheet.macros.coder.known = given
+            let (module,line) = (s.sheet.macros.coder.module.clone(),s.sheet.macros.coder.line)
+            s.show_code(module,line)
+        }
+        .AskCopy => if s.sheet_commit() { s.sheet.macros.coder = Coder {}; s.show_macros(.First,"cancel") }
+        .MakeCopy => { s.sheet.macros.coder.wanted = true; s.sheet.macros.coder.error = ""; s.send_copy() }
+    }
+}
+
+/// Closing the workbook would lose code that was typed, so that is asked first.
+fn State.ask_about_code(mut s: State) {
+    s.sheet.macros.shown = .Code
+    s.sheet.macros.coder.ask = .Leave(.Close)
+    s.sheet.focus_on = macro_focus("save-first")
+}
+
+priv fn State.stop_asking(mut s: State) {
+    s.sheet.macros.coder.ask = .None
+    s.sheet.focus_on = code_focus()
+}
+
+priv fn State.give_name(mut s: State) needs { drawing_fonts.FontFiles } {
+    let .Name(what) = s.sheet.macros.coder.ask else { return }
+    let name = s.sheet.macros.coder.name.value.trim()
+    let module = s.sheet.macros.coder.module.clone()
+    if name == "" { return }
+    if what is .Rename && name == module { s.stop_asking(); return }
+    let more = match what {
+        .Module => "{\"action\":\"add\",\"name\":${quoted(name)}}"
+        .Class => "{\"action\":\"add\",\"name\":${quoted(name)},\"kind\":\"class\"}"
+        .Rename => "{\"action\":\"rename\",\"module\":${quoted(module)},\"name\":${quoted(name)}}"
+    }
+    if !s.save_code(more) { return }
+    s.sheet.macros.open_module(name)
+    s.sheet.check_code()
+    s.stop_asking()
+}
+
+fn first_macro() -> str {
+    sheet_op("change_macros").raw("changes","[{\"action\":\"add\",\"name\":\"Module1\",\"code\":${quoted(EMPTY_MACRO)}}]").done()
+}
+
+/// The code was changed in the workbook, by the editor or with undo.
+fn State.code_changed(mut s: State) {
+    let before: Vec<str> = []
+    if s.sheet.macros.found is .Some(f) { for m in f.modules { before.push(m.name.clone()) } }
+    s.sheet.read_macros()
+    let after: Vec<str> = []
+    if s.sheet.macros.found is .Some(f) { for m in f.modules { after.push(m.name.clone()) } }
+    let gone: Vec<str> = []
+    let new: Vec<str> = []
+    for name in before { if !after.contains(name) { gone.push(name.clone()) } }
+    for name in after { if !before.contains(name) { new.push(name.clone()) } }
+    let renamed: Option<(str,str)> = if gone.len() == 1 && new.len() == 1 && before.len() == after.len() { .Some((gone[0].clone(),new[0].clone())) } else { .None }
+    if s.sheet.macros.shown is .Code | .Confirm { back: true, .. } { s.sheet.macros.settle_code(renamed); s.sheet.check_code() }
+    s.end_old_macros()
+}
+
+// A copy next to the file, for one that can't hold macros.
+
+/// The name of the copy, or nothing for a file that has no counterpart with macros.
+fn macro_copy_name(name: str, number: u32) -> str {
+    let kind = match (std.path.extension(name) ?? "").lower() { "xlsx" => "xlsm", "xltx" => "xltm", _ => return "" }
+    let stem = name[0..name.len()-5].clone()
+    if number <= 1 { "$stem.$kind" } else { "$stem $number.$kind" }
+}
+
+/// Whether macros need another file than this one.
+fn SheetView.needs_copy(v: SheetView) -> bool { !v.read_only && !v.can_hold_macros() && macro_copy_name(v.file_name(),1) != "" }
+
+/// Asks the server for the copy once everything before it is saved.
+fn State.send_copy(mut s: State) {
+    let c = s.sheet.macros.coder
+    if !(s.sheet.macros.shown is .First) || !c.wanted || c.sent { return }
+    if s.sheet.save.stuck {
+        s.sheet.macros.coder.wanted = false
+        s.sheet.macros.coder.error = "Your last changes to this file are not saved. Close this, and save them or give them up first."
+        return
+    }
+    if s.sheet.save.busy || !s.sheet.save.waiting.is_empty() || s.sheet.save.whole { return }
+    let name = macro_copy_name(s.sheet.file_name(),c.number)
+    if s.send_macro_copy(name,first_macro()) { s.sheet.macros.coder.sent = true; return }
+    s.sheet.macros.coder.wanted = false
+    s.sheet.macros.coder.error = "This file's workspace is not open."
+}
+
+/// Takes the answer of the server, and opens the copy.
+fn State.copy_answered(mut s: State, answer: std.json.Value) {
+    s.sheet.macros.coder.sent = false
+    if get(answer,"ok").as_bool() ?? false {
+        let folder = std.path.parent(s.sheet.path) ?? ""
+        let path = std.path.join(folder,macro_copy_name(s.sheet.file_name(),s.sheet.macros.coder.number))
+        s.sheet.macros.shown = .None
+        s.macros.code_to_open = path.clone()
+        s.act(.ViewFile(path))
+        return
+    }
+    let error = get(answer,"error")
+    if string(error,"kind") == "already_exists" && s.sheet.macros.coder.number < MAX_CODE_COPIES {
+        s.sheet.macros.coder.number += 1
+        s.send_copy()
+        return
+    }
+    let message = string(error,"message")
+    s.copy_failed(if message == "" { "The copy was not saved." } else { message })
+}
+
+fn State.copy_failed(mut s: State, message: str) {
+    s.sheet.macros.coder.sent = false
+    s.sheet.macros.coder.wanted = false
+    s.sheet.macros.coder.error = shorten(message,400)
+}
+
+/// Puts the text of the clipboard where it was asked for.
+fn State.paste_text(mut s: State, place: PanePlace, move text: str) needs { drawing_fonts.FontFiles } {
+    if text == "" { return }
+    match place {
+        .Code => {
+            let room = if s.sheet.macros.coder.text() is .Some(pane) { pane.room.clone() } else { return }
+            s.coder_do(.Pane(.Type { text, room }))
+        }
+        .Password => {
+            // A password has one line, and a copied one often ends with a break.
+            let room = s.sheet.macros.coder.password.room.clone()
+            s.coder_do(.Password(.Type { text: text.lines().get_cloned(0) ?? "", room }))
+        }
+        .Form { form, control } => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let .Some(field) = s.sheet.macros.forms.open[at].fields.get_view(control) else { return }
+            let room = field.pane.room.clone()
+            s.form_do(.Pane { form, control, what: .Type { text, room } })
+        }
+    }
+}

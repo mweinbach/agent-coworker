@@ -123,6 +123,12 @@ fn paragraph(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32 
     v.text_box(key,body,.Fill,.Hug,style)
 }
 
+/// A paragraph whose lines are `pitch` apart.
+fn lines_of(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32, pitch: f32) {
+    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font { line_height: pitch, trim_line_height: true, ..font(size,0) } })
+    v.text_box(key,body,.Fill,.Hug,style)
+}
+
 fn fill(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg) }) }
 
 fn surface(mut v: ui.View<Msg>, p: Paint, bg: ui.Color, radius: f32 = 12.0) -> ui.StyleId {

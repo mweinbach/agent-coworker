@@ -1,0 +1,189 @@
+/// The editor for the code of macros: the modules on the left, the text, what is wrong with it, and the buttons.
+namespace desktop
+
+const CODE_HIGH: f32 = 460.0
+const CODE_HEAD: f32 = 32.0
+const CODE_FIND: f32 = 40.0
+const CODE_SIDE: f32 = 210.0
+const SIGNED_CODE: str = "These macros have a digital signature. It is only valid for this code, so it is removed when you change the code."
+
+priv fn code_msg(move what: CoderDo) -> Msg { .Sheet(.Macro(.Coder(move what))) }
+
+/// The name of a module, with the name that its sheet has in the workbook.
+priv fn SheetView.module_label(g: SheetView, name: str) -> str {
+    for sheet in g.book().sheets {
+        if sheet.code_name is .Some(own) && own.eq_ignore_ascii_case(name) { return if sheet.name.eq_ignore_ascii_case(name) { name.clone() } else { "$name (${sheet.name})" } }
+    }
+    name.clone()
+}
+
+fn code_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
+    let vp = v.vp()
+    let c = g.macros.coder
+    let .Some(found) = g.macros.found else { return }
+    let reason = g.cannot_run()
+    let asks_to_unsign = reason == "" && found.signed && !c.may_unsign
+    macro_window(mut v,p,"Code in $name","",CODE_WIDE,.Some(.Coder(.Leave(.Close))),false) { mut v, p =>
+        v.key(.Char { ch: 's' },ui.Mods { cmd: true },code_msg(.Save))
+        v.key(.Char { ch: 'f' },ui.Mods { cmd: true },code_msg(.Find(true)))
+        v.key(.Char { ch: 'g' },ui.Mods { cmd: true },code_msg(.Step(true)))
+        v.key(.Char { ch: 'g' },ui.Mods { cmd: true, shift: true },code_msg(.Step(false)))
+        v.key(.F { n: 5 },ui.Mods {},code_msg(.Run))
+        if reason != "" { macro_note(mut v,p,"reason",p.warning,reason) }
+        if asks_to_unsign { unsign_note(mut v,p) }
+        // The text is as high as the window allows.
+        let notes = if reason != "" || asks_to_unsign { 48.0 } else { 0.0 }+(if g.notice != "" { 48.0 } else { 0.0 })
+        let high = std.num.clamp(vp.h-48.0-132.0-notes,180.0,CODE_HIGH)
+        let wide = std.num.min(CODE_WIDE,vp.w-32.0)-32.0-CODE_SIDE-12.0
+        v.row("pane",ui.Box { h: .Fixed { pt: high }, gap: 12.0 }) { mut v =>
+            code_modules(g,found,mut v,p)
+            v.col("side",ui.Box { w: .Fixed { pt: wide }, h: .Fill }) { mut v =>
+                code_head(g,found,mut v,p)
+                if c.finds { code_find(c,mut v,p) }
+                code_text(g,mut v,p,wide,high-CODE_HEAD*2.0-(if c.finds { CODE_FIND } else { 0.0 }))
+                code_status(c,mut v,p)
+            }
+        }
+        if g.notice != "" { macro_note(mut v,p,"trouble",p.danger,g.notice) }
+        code_footer(g,mut v,p)
+    }
+}
+
+priv fn unsign_note(mut v: ui.View<Msg>, p: Paint) {
+    v.row("signed",ui.Box { style: v.style(ui.Style { bg: .Some(p.tint(p.warning,0.12)), radius: 8.0 }), gap: 8.0, pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
+        symbol(mut v,"icon","triangle-alert",16.0,p.warning)
+        lines_of(mut v,"words",SIGNED_CODE,p.text,14.0,20.0)
+        small_button(mut v,p.on(p.tint(p.warning,0.12)),"unsign","Change the code",true,code_msg(.AllowUnsigned))
+    }
+}
+
+priv fn code_modules(g: SheetView, found: FoundMacros, mut v: ui.View<Msg>, p: Paint) {
+    let shown = g.macros.coder.module
+    v.col("modules",ui.Box { w: .Fixed { pt: CODE_SIDE }, h: .Fill, gap: 8.0 }) { mut v =>
+        v.scroll("list",ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            for (kind,title) in [(vba_projects.ModuleKind.Standard,"Modules"),(vba_projects.ModuleKind.Class,"Classes"),(vba_projects.ModuleKind.Document,"Workbook and sheets"),(vba_projects.ModuleKind.Form,"Forms")] {
+                if !found.modules.any({ m => m.kind == kind }) { continue }
+                v.row("group-$title",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(4.0,0.0) }) { mut v => caption(mut v,"title",title,p.dim,12.0,0,true) }
+                for i in 0..found.modules.len() {
+                    let m = found.modules[i]
+                    if m.kind != kind { continue }
+                    module_row(mut v,p,i,g.module_label(m.name),m.name == shown,g.macros.is_changed(m.name),code_msg(.Module(m.name.clone())))
+                }
+            }
+        }
+        if g.can_change_code() {
+            v.row("add",ui.Box { gap: 4.0 }) { mut v =>
+                small_button(mut v,p,"new-module","New module",true,code_msg(.Name(.Module)))
+                small_button(mut v,p,"new-class","New class",true,code_msg(.Name(.Class)))
+            }
+        }
+    }
+}
+
+/// `is_changed` puts a dot behind a module with text that isn't saved.
+priv fn module_row(mut v: ui.View<Msg>, p: Paint, at: u64, label: str, is_shown: bool, is_changed: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(if is_shown { p.select } else { ui.Color.clear() }), hover_bg: .Some(if is_shown { p.select } else { p.hover }), radius: 8.0 })
+    v.row_at("module",at,ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        caption(mut v,"name",label,p.text,14.0,0,true)
+        if is_changed { v.rect("dot",ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 }) }) }
+    }
+    v.describe(if is_shown { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },if is_changed { "$label, has changes that are not saved" } else { "" })
+}
+
+priv fn code_head(g: SheetView, found: FoundMacros, mut v: ui.View<Msg>, p: Paint) {
+    let name = g.macros.coder.module
+    let has_free_name = found.module(name) is .Some(m) && m.kind is .Standard | .Class
+    v.row("head",ui.Box { h: .Fixed { pt: CODE_HEAD }, align: .Center, gap: 4.0 }) { mut v =>
+        caption(mut v,"name",g.module_label(name),p.text,14.0,0,true)
+        if has_free_name && g.can_change_code() {
+            small_button(mut v,p,"rename","Rename",true,code_msg(.Name(.Rename)))
+            small_button(mut v,p,"delete","Delete",true,code_msg(.AskDelete))
+        }
+        tool(mut v,p,"open-find","search","Find",Press {},code_msg(.Find(true)))
+    }
+}
+
+priv fn code_find(c: Coder, mut v: ui.View<Msg>, p: Paint) {
+    let count = c.found.len()
+    let words = if c.query.value == "" { "" } else if count == 0 { "No matches" } else if c.chosen_match() is .Some(at) { "${at+1} of $count" } else if count == 1 { "1 match" } else { "$count matches" }
+    v.row("find",ui.Box { h: .Fixed { pt: CODE_FIND }, align: .Center, gap: 4.0 }) { mut v =>
+        v.col("query",ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug }) { mut v =>
+            let is_typed = c.text() is .Some(pane) && pane.away
+            filled_field(mut v,p,"Find in this module","Find in this module",c.query,is_typed) { move change => .Macro(.Coder(.Query(move change))) }
+            v.on_key(.Enter,ui.Mods {},code_msg(.Step(true)))
+            v.on_key(.Enter,ui.Mods { shift: true },code_msg(.Step(false)))
+            v.on_key(.Escape,ui.Mods {},code_msg(.Find(false)))
+        }
+        tool(mut v,p,"previous","arrow-up","Previous match",Press { usable: count > 0 },code_msg(.Step(false)))
+        tool(mut v,p,"next","arrow-down","Next match",Press { usable: count > 0 },code_msg(.Step(true)))
+        caption(mut v,"count",words,p.dim,13.0,0,true)
+        glyph(mut v,p,"close","x","Close search",false,code_msg(.Find(false)))
+    }
+}
+
+priv fn code_text(g: SheetView, mut v: ui.View<Msg>, p: Paint, wide: f32, high: f32) {
+    let c = g.macros.coder
+    let frame = v.style(ui.Style { border: .Some(p.hairline), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col("text",ui.Box { h: .Fixed { pt: high }, style: frame, pad: ui.Insets.all(1.0) }) { mut v =>
+        let .Some(pane) = c.text() else { return }
+        let look = PaneLook {
+            label: "Code of ${c.module}", w: wide-2.0, h: high-2.0, ink: p.text, is_code: true,
+            marks: if c.finds { c.found.clone() } else { [] }, mark_size: c.query.value.len(), chosen: if c.finds { c.chosen_match() } else { .None },
+            problem: if c.problem is .Some((line,_)) { .Some(line) } else { .None },
+        }
+        text_pane(mut v,p,"code",pane,look) { move what => code_msg(.Pane(move what)) }
+    }
+}
+
+/// Where the caret is, or what is wrong with the code. It always has the same height.
+priv fn code_status(c: Coder, mut v: ui.View<Msg>, p: Paint) {
+    let line = if c.text() is .Some(pane) { line_number(pane.text,pane.caret) } else { 0 }
+    v.row("status",ui.Box { h: .Fixed { pt: CODE_HEAD }, align: .Center, gap: 8.0 }) { mut v =>
+        let .Some((wrong,text)) = c.problem else { caption(mut v,"words","Line ${line+1}",p.dim,13.0,0,true); return }
+        // The line that somebody types is not wrong yet, only unfinished.
+        let is_here = wrong == line
+        caption(mut v,"words","Line ${wrong+1}: $text",if is_here { p.dim } else { p.danger },13.0,0,true)
+        small_button(mut v,p,"go","Go to line",!is_here,code_msg(.Line(wrong)))
+    }
+}
+
+/// The buttons, or a question in their place.
+priv fn code_footer(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    let c = g.macros.coder
+    macro_actions(mut v) { mut v =>
+        match c.ask {
+            .None => {
+                dialog_button(mut v,p,"back","Back to the list",.Soft,true,code_msg(.Leave(.List)))
+                dialog_button(mut v,p,"close","Close",.Soft,true,code_msg(.Leave(.Close)))
+                if g.cannot_run() == "" {
+                    let here = g.macro_here()
+                    dialog_button(mut v,p,"run-here",if here is .Some(name) { "Run $name" } else { "Run" },.Soft,here.is_some() && !g.macros.holds(),code_msg(.Run))
+                    if here.is_none() { v.describe(0u8,if c.problem.is_some() { "Correct the mistake first" } else { "Put the cursor into a macro to run it" }) }
+                }
+                if g.can_change_code() { dialog_button(mut v,p,"save","Save",.Primary,!g.macros.holds() && g.macros.has_new_code(),code_msg(.Save)) }
+            }
+            .Leave(then) => {
+                caption(mut v,"question","Save the changes to the code?",p.text,14.0,0,false)
+                dialog_button(mut v,p,"keep-editing","Keep editing",.Soft,true,code_msg(.StopAsking))
+                dialog_button(mut v,p,"give-up","Don't save",.Soft,true,code_msg(.GiveUp(then.clone())))
+                dialog_button(mut v,p,"save-first","Save",.Primary,true,code_msg(.SaveAnd(then.clone())))
+            }
+            .Delete => {
+                caption(mut v,"question","Delete ${c.module} with all its code? You can undo this in the workbook.",p.text,14.0,0,false)
+                dialog_button(mut v,p,"keep","Keep it",.Soft,true,code_msg(.StopAsking))
+                dialog_button(mut v,p,"delete-now","Delete",.Danger,true,code_msg(.Delete))
+            }
+            .Name(what) => {
+                let label = match what { .Module => "Name of the new module", .Class => "Name of the new class", .Rename => "New name" }
+                caption(mut v,"question",label,p.text,14.0,0,false)
+                v.col("name",ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug }) { mut v =>
+                    filled_field(mut v,p,label,label,c.name,true) { move change => .Macro(.Coder(.NameText(move change))) }
+                    v.on_key(.Enter,ui.Mods {},code_msg(.GiveName))
+                }
+                dialog_button(mut v,p,"no-name","Cancel",.Soft,true,code_msg(.StopAsking))
+                dialog_button(mut v,p,"give-name",if what is .Rename { "Rename" } else { "Add" },.Primary,c.name.value.trim() != "",code_msg(.GiveName))
+            }
+        }
+    }
+}

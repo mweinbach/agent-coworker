@@ -28,6 +28,10 @@ Package {
         Dep { name: "drawing_text" }
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_macros" }
+        Dep { name: "macro_forms" }
+        Dep { name: "vba" }
+        Dep { name: "vba_projects" }
         Dep { name: "office_files" }
         Dep { name: "image" }
         Dep { name: "visualization" }

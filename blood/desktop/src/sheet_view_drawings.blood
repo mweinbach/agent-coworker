@@ -148,7 +148,8 @@ fn State.drawing_down(mut s: State, x: f32, y: f32, right: bool, mods: ui.Mods) 
         s.sheet.pick_drawing(i)
     }
     if right {
-        s.popup = Popup { key: "sheet-drawing-menu", at: ui.Rect.new(s.sheet.corner.0+x,s.sheet.corner.1+y,0.0,0.0), items: s.sheet.drawing_items() }
+        let menu = Popup { key: "sheet-drawing-menu", at: ui.Rect.new(s.sheet.corner.0+x,s.sheet.corner.1+y,0.0,0.0), items: s.sheet.drawing_items() }
+        if !s.sheet.asks_before_menu(menu) { s.popup = move menu }
         return true
     }
     if s.sheet.read_only { return true }
@@ -172,7 +173,8 @@ fn SheetView.drag_drawing(mut v: SheetView, x: f32, y: f32) {
 fn State.drop_drawing(mut s: State, drag: SheetDrag) needs { drawing_fonts.FontFiles } {
     let .Drawing { from, now, moved, .. } = drag else { return }
     let .Some(i) = s.sheet.drawing else { return }
-    if moved && now != from { let _ = s.sheet_change(s.sheet.place_op(i,now)) }
+    if !moved || now == from { return }
+    if s.sheet_change(s.sheet.place_op(i,now)) && (now.w != from.w || now.h != from.h) { let _ = s.sheet.tell_chart_use(.Resize) }
 }
 
 /// Uses what was typed about the chosen chart. False when it is refused.

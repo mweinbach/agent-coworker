@@ -1,0 +1,238 @@
+/// Draws a `TextPane`: only the rows in sight, with line numbers and colours where it holds code.
+namespace desktop
+
+const PANE_PAD: f32 = 8.0
+const CODE_PAD: f32 = 10.5
+/// Longer code has no colours, since they take time with each key.
+const MAX_COLORED: u64 = 256*1024
+
+/// What a pane looks like.
+struct PaneLook {
+    label: str,
+    w: f32,
+    h: f32,
+    size: f32 = 12.5,
+    /// The height of a row.
+    row: f32 = 20.0,
+    face: u8 = ui.FACE_MONO,
+    ink: ui.Color,
+    /// Line numbers and colours.
+    is_code: bool = false,
+    is_hidden: bool = false,
+    one_line: bool = false,
+    wraps: bool = false,
+    /// What was found, and which one is chosen.
+    marks: Vec<u64> = [],
+    mark_size: u64 = 0,
+    chosen: Option<u64> = .None,
+    /// The line with a mistake.
+    problem: Option<u64> = .None,
+}
+
+@derive(Copy,Eq)
+enum CodeInk { Name, Mark, Comment, Text, Number, Word, Type, Call, Property }
+
+const CODE_WORDS: str = " addressof and any as attribute byref byval call case close compare const declare dim do each else elseif empty end enum erase error event exit explicit false for friend function get global gosub goto if implements in is let lib like loop lset me mod new next not nothing null on open option optional or paramarray preserve private property ptrsafe public raiseevent redim resume return rset select set static step stop sub then to true type typeof until wend while with withevents xor "
+
+/// The parts of a line of Basic with their colours.
+fn code_parts(line: str) -> Vec<(u64,u64,CodeInk)> {
+    let out: Vec<(u64,u64,CodeInk)> = []
+    let at: u64 = 0
+    let before = ""
+    while at < line.len() {
+        let from = at
+        let b = line.byte(at)
+        if b == ' ' || b == '\t' { at += 1; continue }
+        if b == '\'' { out.push((from,line.len(),.Comment)); return out }
+        if b == '"' {
+            at += 1
+            while at < line.len() {
+                if line.byte(at) == '"' { if at+1 < line.len() && line.byte(at+1) == '"' { at += 2; continue } else { at += 1; break } }
+                at += 1
+            }
+            out.push((from,at,.Text))
+            before = "\""
+            continue
+        }
+        let is_digit = b >= '0' && b <= '9'
+        if is_digit || (b == '&' && at+1 < line.len() && line.byte(at+1) is 'H' | 'h' | 'O' | 'o') {
+            at += 1
+            while at < line.len() && (is_code_byte(line.byte(at)) || line.byte(at) == '.') { at += 1 }
+            out.push((from,at,.Number))
+            before = "0"
+            continue
+        }
+        if is_code_byte(b) {
+            while at < line.len() && is_code_byte(line.byte(at)) { at += 1 }
+            let word = std.text.ascii_lower_str(line[from..at].clone())
+            if word == "rem" && (before == "" || before == ":") { out.push((from,line.len(),.Comment)); return out }
+            let calls = at < line.len() && line.byte(at) == '('
+            let ink: CodeInk = if before == "." { if calls { .Call } else { .Property } }
+                else if before == "as" { if word == "new" { .Word } else { .Type } }
+                else if CODE_WORDS.contains(" $word ") { .Word }
+                else if calls || before is "sub" | "function" { .Call } else { .Name }
+            out.push((from,at,ink))
+            before = if before == "as" && word == "new" { "as" } else { word }
+            continue
+        }
+        at += 1
+        before = line[from..at].clone()
+        out.push((from,at,if b is '(' | ')' | ',' | '.' | ':' | ';' { .Mark } else { .Name }))
+    }
+    out
+}
+
+priv fn is_code_byte(b: u8) -> bool { is_name_byte(b) && b != '.' && b != '$' }
+
+/// The colours of code in Rust. The other surfaces of the app have no code that is typed.
+priv fn code_ink(p: Paint, ink: CodeInk) -> ui.Color {
+    let (light,dark): (u32,u32) = match ink {
+        .Name => if p.dark { return p.text } else { return color(0x6c6c6c) }
+        .Mark | .Comment => return p.dim
+        .Text => (0x357a3a,0x97d198)
+        .Number => (0x9a5505,0xf0b17d)
+        .Word => (0x7955a0,0xcfb0f4)
+        .Type => (0x00787a,0x67d4d4)
+        .Call => (0x346aac,0x94c3ff)
+        .Property => (0xa24852,0xf9a5ab)
+    }
+    color(if p.dark { dark } else { light })
+}
+
+/// The widths of the characters of a typeface, or nothing for one where they are all the same.
+priv fn pane_widths(mut v: ui.View<Msg>, look: PaneLook, face: ui.Font) -> Vec<f32> {
+    if look.face == ui.FACE_MONO || look.is_hidden { return [] }
+    let out: Vec<f32> = []
+    for b in 0..128 {
+        let text = ""
+        std.text.push_char(mut text,std.text.Char(if b < 32 { 32 } else { b.to_u32() }))
+        out.push(v.measure_text(text,face))
+    }
+    out
+}
+
+/// How far a byte of a row is from its start.
+priv fn pane_x(mut v: ui.View<Msg>, text: str, from: u64, at: u64, look: PaneLook, face: ui.Font, each: f32) -> f32 {
+    if look.is_hidden { return chars_in(text[from..at]).to_f32()*each }
+    let is_plain = look.face == ui.FACE_MONO
+    for i in from..at { if text.byte(i) >= 0x80 { is_plain = false; break } }
+    if is_plain { (at-from).to_f32()*each } else { v.measure_text(text[from..at],face) }
+}
+
+/// The byte at a place of the pane.
+priv fn TextPane.byte_under(p: TextPane, room: PaneRoom, x: f32, y: f32, each: f32) -> u64 {
+    let row = std.num.max(p.top+y,0.0).to_u64()
+    let rows = room.rows_of(p.text,row,1)
+    if rows.is_empty() { return p.text.len() }
+    let columns = std.num.max(x,0.0)/each+p.left
+    room.byte_near(p.text,rows[0],if room.widths.is_empty() { columns } else { std.num.max(x,0.0) })
+}
+
+/// The keys that a pane takes. Others are for the window that it is in.
+priv fn pane_key(key: ui.KeyIn, mods: ui.Mods, one_line: bool, move room: PaneRoom) -> Option<PaneDo> {
+    let command = mods.cmd || mods.ctrl
+    match key {
+        .Enter | .Tab => if one_line || command { .None } else { .Some(.Key { key, mods, room }) }
+        .Up | .Down | .PageUp | .PageDown => if one_line { .None } else { .Some(.Key { key, mods, room }) }
+        .Left | .Right | .Home | .End | .Backspace | .Delete | .Space => .Some(.Key { key, mods, room })
+        .Char { ch } => {
+            if !command { return .None }
+            match ch {
+                'c' | 'C' => .Some(.Copy)
+                'x' | 'X' => .Some(.Cut)
+                'v' | 'V' => .Some(.Paste { room })
+                'a' | 'A' | 'z' | 'Z' | 'y' => .Some(.Key { key, mods, room })
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// A text that can be changed, `w` wide and `h` high. `send` gets what is done in it.
+fn text_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: TextPane, look: PaneLook, send: |move PaneDo| -> Msg) {
+    let face = font(look.size,look.face)
+    let each = if look.is_hidden { v.measure_text("•",face)+1.0 } else { std.num.max(v.measure_text("MMMMMMMMMM",face)/10.0,1.0) }
+    let digits = std.num.max("${line_number(pane.text,pane.text.len())+1}".len(),2).to_f32()
+    let gutter = if look.is_code { std.f32.round(CODE_PAD+digits*each+CODE_PAD-1.0) } else { 0.0 }
+    let left = gutter+(if look.is_code { CODE_PAD } else { PANE_PAD })
+    let top = if look.is_code { PANE_PAD } else if look.one_line { std.num.max((look.h-look.row)/2.0,0.0) } else { 4.0 }
+    let wide = std.num.max(look.w-left-PANE_PAD,1.0)
+    let room = PaneRoom {
+        rows: std.num.max((look.h-top*2.0)/look.row,1.0), cols: std.num.max(wide/each,1.0),
+        wrap: if look.wraps { if look.face == ui.FACE_MONO { wide/each } else { wide } } else { 0.0 }, widths: pane_widths(mut v,look,face),
+    }
+    v.stack(key,ui.Box { w: .Fixed { pt: look.w }, h: .Fixed { pt: look.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let first = pane.top.to_u64()
+        let rows = room.rows_of(pane.text,first,(look.h/look.row).to_u64()+2)
+        let (from,to) = (pane.from(),pane.to())
+        let here = room.row_at(pane.text,pane.caret).1
+        let colored = look.is_code && pane.text.len() <= MAX_COLORED
+        let start = left-(if room.wrap > 0.0 { 0.0 } else { pane.left*each })
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let number = first+i
+            let y = top+(number.to_f32()-pane.top)*look.row
+            let text = pane.text
+            if look.is_code && number == here && from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,look.w,look.row), fill: p.tint(p.text,0.05) }) }
+            for m in 0..look.marks.len() {
+                let mark = look.marks[m]
+                if mark < row.0 || mark > row.1 { continue }
+                let x0 = pane_x(mut v,text,row.0,mark,look,face,each)
+                let x1 = pane_x(mut v,text,row.0,std.num.min(mark+look.mark_size,row.1),look,face,each)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start+x0,y,x1-x0,look.row), fill: p.tint(p.accent,if look.chosen == .Some(m) { 0.42 } else { 0.18 }), radius: 2.0 })
+            }
+            if from < to && to >= row.0 && from <= row.1 && look.chosen.is_none() {
+                let x0 = pane_x(mut v,text,row.0,std.num.max(from,row.0),look,face,each)
+                let x1 = pane_x(mut v,text,row.0,std.num.min(to,row.1),look,face,each)
+                // A break that is selected shows as a bit of space.
+                let more = if to > row.1 { 6.0 } else { 0.0 }
+                if x1+more > x0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start+x0,y,x1-x0+more,look.row), fill: p.tint(p.accent,0.24) }) }
+            }
+            let high = look.size*1.25
+            let at_y = y+(look.row-high)/2.0
+            if look.is_hidden {
+                let dots = ""
+                for _ in 0..std.num.min(chars_in(text[row.0..row.1]),200) { dots.push("•") }
+                for d in 0..chars_in(dots) { let _ = v.paint_text("•",ui.PaintText { at: ui.Rect.new(start+d.to_f32()*each,at_y,each+2.0,high), color: look.ink, font: face }) }
+            } else if colored {
+                let line = text[row.0..row.1].clone()
+                for (a,b,ink) in code_parts(line) {
+                    let x = start+pane_x(mut v,line,0,a,look,face,each)
+                    if x > look.w { break }
+                    let part = shorten(line[a..b].clone(),2000)
+                    let _ = v.paint_text(part,ui.PaintText { at: ui.Rect.new(x,at_y,8000.0,high), color: code_ink(p,ink), font: face })
+                }
+            } else if row.1 > row.0 {
+                let line = shorten(text[row.0..row.1].clone(),4000).replace("\t"," ")
+                let _ = v.paint_text(line,ui.PaintText { at: ui.Rect.new(start,at_y,16000.0,high), color: look.ink, font: face })
+            }
+            if number == here && !pane.away {
+                let x = start+pane_x(mut v,text,row.0,pane.caret,look,face,each)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x-0.25,y+(look.row-look.size*1.25)/2.0,1.5,look.size*1.25), fill: p.accent })
+            }
+            if !look.is_code { continue }
+            // Code that is scrolled sideways goes under the numbers.
+            let is_wrong = look.problem == .Some(number)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,gutter,look.row), fill: if number == here && from == to { p.tint(p.text,0.05) } else { p.bg } })
+            if is_wrong { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,3.0,look.row), fill: p.danger }) }
+            let _ = v.paint_text("${number+1}",ui.PaintText { at: ui.Rect.new(CODE_PAD,at_y,gutter,high), color: if is_wrong { p.danger } else if number == here { p.text } else { p.dim }, font: face })
+        }
+        if look.is_code { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(gutter,0.0,1.0,look.h), fill: p.hairline }) }
+    }
+    v.on_input() { move e =>
+        let done: Option<PaneDo> = match move e.kind {
+            .Down { button, clicks } => if button == .Left { .Some(.Down { at: pane.byte_under(room,e.x-left,(e.y-top)/look.row,each), extend: e.mods.shift, clicks }) } else { .None }
+            .Move => if pane.held { .Some(.Move { at: pane.byte_under(room,e.x-left,(e.y-top)/look.row,each), room: room.clone() }) } else { .None }
+            .Up { .. } | .Cancel => .Some(.Up)
+            .Wheel { dx, dy, .. } => if look.one_line { .None } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
+            .Text { text } => .Some(.Type { text: if look.one_line { text.replace("\n"," ") } else { text }, room: room.clone() })
+            .Key { key, .. } => pane_key(key,e.mods,look.one_line,room.clone())
+            .Focus => .Some(.Focus(true))
+            .Blur => .Some(.Focus(false))
+            _ => .None
+        }
+        if done is .Some(what) { .Send(send(move what)) } else { .Pass }
+    }
+    v.describe(0u8,if look.is_hidden { look.label.clone() } else { "${look.label}: ${shorten(pane.text,2000)}" })
+}

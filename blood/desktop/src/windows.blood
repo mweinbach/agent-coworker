@@ -294,6 +294,11 @@ fn AllWindows.pause(d: AllWindows) -> u64 {
 }
 
 priv fn State.pause(s: State) -> u64 {
+    let usual = s.usual_pause()
+    std.num.min(usual,s.macro_pause() ?? usual)
+}
+
+priv fn State.usual_pause(s: State) -> u64 {
     if !(s.sheet.drag is .None) { 16 } else if s.sheet.opening.is_some() || s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 }
     else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 }
 }

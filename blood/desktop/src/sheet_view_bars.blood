@@ -111,6 +111,7 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         v.space()
         tool(mut v,p,"find","search","Find",Press { usable: !g.raw },.Sheet(.Do(if g.find.open { .FindClose } else { .Find })))
+        if !g.text_file && (g.has_macros() || g.can_hold_macros()) { tool(mut v,p,"macros","sheet-macro","Macros",Press { on: !(g.macros.shown is .None) || g.macros.on },.Sheet(.Macro(.Open))) }
         let ask = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.dim), font: font(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
         v.button_box("ask","Ask agent",.Hug,.Fixed { pt: SMALL_BUTTON },ask,.Sheet(.Do(.Ask)))
     }
@@ -270,7 +271,7 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let full = if g.wide > 0.0 { g.wide } else { s.file_width(v.vp().w) }
     let small = font(12.0,0)
     let totals = if g.totals != "" && full > 560.0 { v.measure_text(g.totals,small)+12.0 } else { 0.0 }
-    let room = full-34.0-60.0-totals-(if g.save.old { 130.0 } else { 0.0 })-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
+    let room = full-34.0-60.0-totals-(if g.save.old { 130.0 } else { 0.0 })-(if g.macros.on { 180.0 } else { 0.0 })-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
     v.row("tabs",ui.Box { h: .Fixed { pt: SHEET_FOOTER }, style: bg, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         if !g.text_file {
             let sheets = g.book().sheets
@@ -293,6 +294,10 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         v.space()
         v.row("state",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if g.macros.on {
+                caption(mut v,"macros","Macros are on",p.dim,12.0,0,false)
+                small_quiet(mut v,p,"macros-off","Turn off",.Sheet(.Macro(.TurnOff)))
+            }
             if totals > 0.0 { caption(mut v,"totals",g.totals,p.dim,12.0,0,false) }
             if status != "" { caption(mut v,"status",status,p.dim,12.0,0,false) }
             if g.save.old { small_primary(mut v,p,"save",if g.save.busy { "Saving…" } else { "Save as new file" },!g.save.busy,.Sheet(.Do(.Save))) }

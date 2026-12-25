@@ -1,0 +1,7 @@
+/// How the forms of macros look.
+namespace desktop
+
+/// The height of a line of text in a form.
+fn form_line(look: vba_projects.Look) -> f32 { 14.0 }
+
+fn macro_forms_view(s: State, mut v: ui.View<Msg>, p: Paint) {}

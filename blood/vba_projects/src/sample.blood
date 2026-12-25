@@ -13,6 +13,16 @@ pub fn sample_project_with_forms(modules: [(str, ModuleKind, str)], forms: Vec<F
     storage.write()?
 }
 
+/// The same as [[sample_project]], but its code is only shown to people who know a password.
+pub fn sample_locked_project(modules: [(str, ModuleKind, str)], password: str) -> Vec<u8> fails { Error } {
+    let storage = sample_storage(modules)
+    let id = "{917DED54-440B-4FD1-A5C1-74ACF261E600}"
+    let list = std.bytes.of_str("ID=\"$id\"\r\n${protection_lines(id, Protection { state: 1, password: .Some(password.clone()) })}")
+    if storage.stream("PROJECT") is .Some(own) { list.push_bytes(own.to_owned()) }
+    storage.set("PROJECT", list)
+    storage.write()?
+}
+
 fn sample_storage(modules: [(str, ModuleKind, str)]) -> Storage {
     let records: Vec<Record> = [
         Record { id: CODE_PAGE, data: [0xe4, 4] },

@@ -171,7 +171,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let progress = std.sync.Shared.new(office_files.Progress.new())
         defer progress.release()
         let places = font_places()
+        let starts = std.sync.Channel.unbounded<MacroStart>()
+        let news = std.sync.Channel.unbounded<MacroNews>()
         scope {
+            let lines = Vec.new_linear<MacroLine>()
             let processor = fork { background(inputs,results,places,progress) }
             let io = fork { worker.run(options) }
             while !d.main.quit && !d.main.reconnect {
@@ -180,7 +183,24 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 let dirty = d.pump(worker)
                 if d.main.watch_sheet() { dirty = true }
                 d.start_jobs(inputs)
-                if d.finish_jobs(results) {
+                let done = d.finish_jobs(results)
+                if provide { system_fonts.Files } { d.main.hear_macros(news) } { done = true }
+                for order in std.mem.take(mut d.main.macros.orders) {
+                    match move order {
+                        .Begin { from, has_events } => {
+                            let inbox = std.sync.Shared.new(std.sync.Channel.unbounded<MacroInput>())
+                            begin_macros(starts,MacroStart { from, has_events, seed: macro_seed(), inbox: inbox.share() })
+                            let task = fork { serve_macros(starts,news) }
+                            lines.push_linear(MacroLine { from, inbox, task })
+                        }
+                        .Give { from, input } => {
+                            let given: Vec<MacroInput> = [move input]
+                            for l in lines { if l.from == from { l.inbox.with({ c => if (try given.pop()) is .Ok(own) { let _ = c.send(move own) } }) } }
+                        }
+                        .End(from) => for l in lines { if l.from == from { l.inbox.with({ c => c.close() }) } }
+                    }
+                }
+                if done {
                     dirty = true
                     if !d.main.sheet.focus_on.is_empty() { let _ = provide { system_fonts.Files } { r.send(mut d,0,.Sheet(.FocusSoon),{ mut d, move m, mut c => d.update(0,move m,mut c) }) } }
                 }
@@ -188,12 +208,16 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                 if dirty { r.invalidate_all() }
             }
+            lines.drain_with({ move l => end_macros(move l) })
             worker.stop()
             inputs.close()
             results.close()
             io.join_ok()
             processor.join_ok()
         }
+        starts.close_drain({ move start => drop_macro_start(move start) })
+        news.release()
+        d.main.lose_macros()
         if d.main.reconnect {
             d.main.closed("")
             d.main.error = ""

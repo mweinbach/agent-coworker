@@ -38,6 +38,7 @@ struct State {
     starter_files: Vec<str> = [],
     home: str = "",
     sheet: SheetView = SheetView {},
+    macros: MacroDesk = MacroDesk {},
     server: str = "",
     endpoint: str = "",
     link: Link = .Offline,

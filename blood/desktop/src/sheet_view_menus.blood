@@ -220,7 +220,8 @@ fn SheetView.tab_items(v: SheetView, at: u64) -> Vec<MenuItem> {
     }
     let locked = sheets[at].protection.is_some()
     items.push(MenuItem { label: if locked { "Unprotect sheet" } else { "Protect sheet" }, icon: if locked { "unlock" } else { "lock" }, group: .Some(""), msg: .Sheet(.Do(if locked { .Unprotect } else { .Protect })) })
-    items.push(MenuItem { label: "Delete", danger: true, disabled: shown < 2, group: .Some(""), msg: .Sheet(.Edit([sheet_op("delete_sheet").text("sheet",name).done()])) })
+    items.push(MenuItem { label: "Delete", danger: true, disabled: shown < 2, group: .Some(""), msg: .Sheet(.DeleteTab(at)) })
+    if v.needs_copy() { items.push(MenuItem { label: "Add a macro…", icon: "sheet-macro", group: .Some(""), msg: .Sheet(.Macro(.Coder(.AskCopy))) }) }
     items
 }
 

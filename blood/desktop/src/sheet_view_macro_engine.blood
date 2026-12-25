@@ -1,0 +1,187 @@
+/// The tasks in which macros run, one for each workbook whose macros are in use.
+///
+/// The window and a task only exchange messages. A task reads its inbox when the code asks whether to stop or waits for a person,
+/// so an answer that comes too late finds a task that has another number, and is dropped.
+namespace desktop
+
+enum MacroInput {
+    Do { run: u64, task: sheet_macros.Task },
+    Button { run: u64, button: vba.Button },
+    Text { run: u64, text: Option<str> },
+    Act { run: u64, action: macro_forms.Action },
+    Stop(u64),
+}
+
+/// What the window wants from the tasks. `from` is the number of the macros in use, see [[SheetMacros.key]].
+enum MacroOrder { Begin { from: u64, has_events: bool }, Give { from: u64, input: MacroInput }, End(u64) }
+
+enum MacroTold {
+    Line(str),
+    Message(vba.Message),
+    Question(vba.Question),
+    /// What changed in forms, for [[macro_forms.Screen.take]].
+    Forms(str),
+    /// A form waits for a person.
+    Waits,
+    /// `taken` is the number of the last action in a form that the code saw.
+    Done { reply: sheet_macros.Reply, taken: u64 },
+}
+
+struct MacroNews { from: u64, run: u64, what: MacroTold }
+
+linear struct MacroStart { from: u64, has_events: bool, seed: u64, inbox: std.sync.Shared<std.sync.Channel<MacroInput>> }
+linear struct MacroLine { from: u64, inbox: std.sync.Shared<std.sync.Channel<MacroInput>>, task: std.tasks.Task<(),std.tasks.NoError> }
+
+fn drop_macro_start(move s: MacroStart) {
+    let MacroStart { inbox, .. } = s
+    inbox.release_with({ move c => c.release() })
+}
+
+/// Hands the inbox to the task that starts next.
+fn begin_macros(starts: std.sync.Channel<MacroStart>, move s: MacroStart) {
+    match starts.send(move s) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => drop_macro_start(move item)
+        .Err(.Full { item }) => drop_macro_start(move item)
+    }
+}
+
+fn end_macros(move l: MacroLine) needs { std.tasks.Tasks } {
+    let MacroLine { inbox, task, .. } = l
+    inbox.with({ c => c.close() })
+    task.join_ok()
+    inbox.release_with({ move c => c.release() })
+}
+
+fn serve_macros(starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>) needs { std.sys.Clock } {
+    let start = starts.recv() catch { std.sync.ChannelClosed => return }
+    let MacroStart { from, has_events, seed, inbox } = start
+    let session = sheet_macros.new_session(has_events,vba.PERSON,seed)
+    let host = MacroHost { from }
+    while true {
+        let next = inbox.with({ c => try c.recv() })
+        let .Ok(order) = next else { break }
+        let .Do { run, task } = order else { continue }
+        host.begin(run)
+        let reply = session.perform({ (r: vba.Request) -> vba.Reply => inbox.with({ c => host.answer(r,c,news) }) },move task)
+        let _ = news.send(MacroNews { from, run, what: .Done { reply, taken: host.taken } })
+    }
+    inbox.release_with({ move c => c.release() })
+}
+
+struct MacroHost {
+    from: u64,
+    run: u64 = 0,
+    since: u64 = 0,
+    stopped: bool = false,
+    /// Actions in forms that the code didn't look at yet.
+    acts: Vec<macro_forms.Action> = [],
+    taken: u64 = 0,
+}
+
+priv fn MacroHost.begin(mut h: MacroHost, run: u64) needs { std.sys.Clock } {
+    h.run = run
+    h.since = std.sys.Clock.now()
+    h.stopped = false
+    h.acts.clear()
+}
+
+priv fn MacroHost.tell(h: MacroHost, news: std.sync.Channel<MacroNews>, move what: MacroTold) { let _ = news.send(MacroNews { from: h.from, run: h.run, what }) }
+
+/// Keeps what an input means for the running code. Answers to questions are only for the one who waits for them.
+priv fn MacroHost.take(mut h: MacroHost, move input: MacroInput) -> Option<vba.Reply> {
+    match move input {
+        .Stop(run) => if run == h.run { h.stopped = true }
+        .Act { run, action } => if run == h.run { h.acts.push(move action) }
+        .Button { run, button } => if run == h.run { return .Some(.Button(.Some(button))) }
+        .Text { run, text } => if run == h.run { return .Some(.Text(move text)) }
+        .Do { .. } => {}
+    }
+    .None
+}
+
+/// Waits for a person. Nothing when they stopped the code or closed the workbook.
+priv fn MacroHost.wait(mut h: MacroHost, inbox: std.sync.Channel<MacroInput>) -> Option<vba.Reply> {
+    while !h.stopped {
+        match try inbox.recv() {
+            .Ok(input) => if h.take(move input) is .Some(answer) { return .Some(answer) }
+            .Err(_) => h.stopped = true
+        }
+    }
+    .None
+}
+
+fn MacroHost.answer(mut h: MacroHost, request: vba.Request, inbox: std.sync.Channel<MacroInput>, news: std.sync.Channel<MacroNews>) -> vba.Reply needs { std.sys.Clock } {
+    match request {
+        .Message(message) => {
+            h.tell(news,.Message(message.clone()))
+            h.wait(inbox) ?? .Button(.None)
+        }
+        .Question(question) => {
+            h.tell(news,.Question(question.clone()))
+            h.wait(inbox) ?? .Text(.None)
+        }
+        .Print(line) => { h.tell(news,.Line(line.clone())); .Done }
+        .IsStopped => { h.look(inbox); .Bool(h.stopped) }
+        .Now => .Date(vba_now())
+        .Elapsed => .Count((std.sys.Clock.now()-h.since)/1_000_000)
+        .Sleep(ms) => { h.sleep(inbox,ms); .Done }
+        .Exchange(topic,content) => .Text(h.exchange(topic,content,inbox,news))
+    }
+}
+
+/// Takes what is in the inbox now.
+priv fn MacroHost.look(mut h: MacroHost, inbox: std.sync.Channel<MacroInput>) {
+    while !h.stopped {
+        let next = inbox.try_recv()
+        if next is .Err(e) { if e is .Closed { h.stopped = true }; return }
+        if (move next).ok() is .Some(input) { let _ = h.take(move input) }
+    }
+}
+
+priv fn MacroHost.sleep(mut h: MacroHost, inbox: std.sync.Channel<MacroInput>, ms: u64) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()+std.num.min(ms,vba.PERSON.milliseconds)*1_000_000
+    while !h.stopped {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return }
+        match move inbox.recv_timeout(left) {
+            .Ok(input) => { let _ = h.take(move input) }
+            .Err(_) => h.look(inbox)
+        }
+    }
+}
+
+/// Forms go to the window as text. See `macro_forms` for the topics.
+priv fn MacroHost.exchange(mut h: MacroHost, topic: str, content: str, inbox: std.sync.Channel<MacroInput>, news: std.sync.Channel<MacroNews>) -> Option<str> {
+    if topic == macro_forms.CAN_SHOW { return .Some("yes") }
+    if topic == macro_forms.SHOW { h.tell(news,.Forms(content.clone())); return .Some("") }
+    if !(topic == macro_forms.NEXT || topic == macro_forms.WAIT) { return .None }
+    h.look(inbox)
+    let must_wait = topic == macro_forms.WAIT
+    if must_wait && h.acts.is_empty() && !h.stopped { h.tell(news,.Waits) }
+    while must_wait && h.acts.is_empty() && !h.stopped {
+        match try inbox.recv() {
+            .Ok(input) => { let _ = h.take(move input) }
+            .Err(_) => h.stopped = true
+        }
+    }
+    if h.stopped || h.acts.is_empty() { return .None }
+    let action = h.acts.remove(0) ?? return .None
+    h.taken = action.number
+    .Some(action.encode())
+}
+
+/// The time as VBA counts it: days since the end of 1899, as a clock on the wall shows them.
+fn vba_now() -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let zone = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => 0 }
+    (now.ns/1_000_000).to_f64()/86_400_000.0+zone.to_f64()/86_400.0+25_569.0
+}
+
+/// A start for the random numbers of the code.
+fn macro_seed() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => return 1 }
+    let out: u64 = 0
+    for b in bytes.view_of() { out = out*256+b.to_u64() }
+    out
+}

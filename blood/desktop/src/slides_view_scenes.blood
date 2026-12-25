@@ -1,0 +1,121 @@
+/// Scenes of the presentation editor. They edit and draw a real deck, but answer in turn on one thread.
+namespace desktop
+
+const SLIDES_SCENES: str = """
+slides-editor
+slides-select
+slides-type
+slides-insert
+slides-layout
+slides-fill
+slides-arrange
+slides-shape-menu
+slides-picked
+slides-notices
+slides-old
+slides-guarded
+slides-locked
+slides-problem
+"""
+
+priv const REVIEW_DECK: str = r#"{"theme":"clean","title":"Third quarter review","slides":[
+{"layout":"title","title":"Third quarter review","subtitle":"What changed, and what we do next"},
+{"layout":"content","title":"Growth came from existing customers","notes":"Lead with retention.","body":["Net revenue retention rose to 118%","New customers were flat against last year","Pricing changes land in the fourth quarter"]},
+{"layout":"chart","title":"Subscriptions now carry the quarter","body":"Services shrank by choice.","chart":{"type":"column","categories":["Q4","Q1","Q2","Q3"],"series":[{"name":"Subscriptions","values":[4.1,4.6,5.2,6.4]},{"name":"Services","values":[2.2,2.1,1.9,1.8]}]}},
+{"layout":"table","title":"Results by region","table":{"rows":[["Region","Revenue","Growth"],["North America","$4.1M","+18%"],["Europe","$2.7M","+11%"]]}},
+{"layout":"closing","title":"Approve the build plan","body":"We need a decision this month."}]}"#
+
+/// Shows the editor. The deck comes with [[State.fill_slides_scene]].
+fn State.slides_scene(mut s: State, name: str) -> bool {
+    if !SLIDES_SCENES.lines().contains(name) { return false }
+    s.screen = .Preview
+    s.slides.file.path = std.path.join(s.root,if name == "slides-old" { "Quarterly review.ppt" } else { "Quarterly review.pptx" })
+    s.slides.file.loading = false
+    if name == "slides-locked" { s.slides.file.locked = true; s.slides.file.password = "plan" }
+    if name == "slides-problem" { s.slides.file.problem = "The file is damaged. Its list of slides is missing." }
+    true
+}
+
+/// Answers what the editor asks until it has nothing left to ask.
+fn State.answer_slides(mut s: State, mut desk: SlideDesk) needs { drawing_fonts.FontFiles, std.sys.Fs } {
+    for _ in 0..200 {
+        s.slides.refresh()
+        let asks = std.mem.take(mut s.slides.outbox)
+        if asks.is_empty() { return }
+        for ask in move asks { s.slides.accept(desk.answer(move ask)) }
+    }
+}
+
+fn review_deck(move book: drawing_fonts.FontBook) -> slide_edit.Editor needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let outline = std.json.Value.parse(REVIEW_DECK) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(move book))
+    slide_edit.create(outline,slide_edit.Files.new(),drawer,"2026-10-05T09:00:00Z")?.editor
+}
+
+fn State.fill_slides_scene(mut s: State, name: str, mut desk: SlideDesk) needs { drawing_fonts.FontFiles, std.sys.Fs } {
+    if !s.slides.is_open() || name is "slides-locked" | "slides-problem" { return }
+    let ed = review_deck(desk.book.clone()) catch { office_files.Error { message, .. } => { s.slides.error = message; return } }
+    s.slides.file.loading = true
+    s.slides.owed += 1
+    s.slides.waiting += 1
+    s.slides.accept(desk.take(move ed,[],false))
+    s.slides.go_to(1)
+    s.answer_slides(mut desk)
+    s.pose_slides(name)
+    s.answer_slides(mut desk)
+    s.finish_slides_pose(name)
+    s.answer_slides(mut desk)
+}
+
+priv fn Slides.pick_text(mut d: Slides) {
+    let n: u64 = 0
+    for shape in d.shapes() {
+        if shape.kind != "text" && shape.placeholder.is_none() { continue }
+        n += 1
+        if n == 2 { d.selected = [shape.id.clone()]; return }
+    }
+}
+
+priv fn State.pose_slides(mut s: State, name: str) {
+    match name {
+        "slides-select" | "slides-shape-menu" | "slides-guarded" => s.slides.pick_text()
+        "slides-type" => { s.slides.pick_text(); let _ = s.slides.type_in_selected() }
+        "slides-fill" => s.slides.act(.AddShape("roundRect"))
+        "slides-arrange" => {
+            let ops: Vec<std.json.Value> = []
+            let places: [(str,u64); 3] = [("rect",480),("ellipse",640),("chevron",700)]
+            for (geometry,x) in places {
+                ops.push(slide_op("add_shape",s.slides.current,[("geometry",loose.text(geometry)),("x",std.json.Value.from_u64(x)),("y",std.json.Value.from_u64(x/2)),("width",std.json.Value.from_u64(110)),("height",std.json.Value.from_u64(80))]))
+            }
+            s.slides.act(.Run { ops, then: .SelectNew })
+            s.slides.act(.Duplicate)
+        }
+        "slides-picked" => s.slides.act(.Pick { index: 3, through: true })
+        "slides-notices" => s.slides.act(.AddShape("star5"))
+        "slides-old" => s.slides.file.old = .Some(OldSlides { notes: ["Two drawings became pictures."], has_macros: true })
+        _ => {}
+    }
+}
+
+/// What shows once the edits of a scene are done. Menus are where their buttons are in a window that is 1280 points wide.
+priv fn State.finish_slides_pose(mut s: State, name: str) {
+    let d: view Slides = s.slides
+    let menu: Option<(str,f32,f32,Vec<MenuItem>)> = match name {
+        "slides-insert" => .Some(("insert",396.0,98.0,d.insert_menu()))
+        "slides-layout" => .Some(("slide",346.0,98.0,d.layout_menu()))
+        "slides-picked" => .Some(("context slide",330.0,400.0,d.slide_menu()))
+        "slides-shape-menu" => .Some(("context shape",620.0,330.0,d.shape_menu()))
+        "slides-arrange" => .Some(("arrange",764.0,98.0,d.arrange_menu()))
+        _ => .None
+    }
+    if name == "slides-arrange" { s.slides.selected = [shape.id.clone() for shape in s.slides.shapes() if shape.kind == "shape" && shape.placeholder.is_none()] }
+    if name == "slides-guarded" { s.slides.file.guard = ["The author marked this presentation as final."] }
+    if name == "slides-notices" {
+        s.slides.file.leave = .Some(.Close)
+        s.slides.file.failed = "The document changed on disk."
+        s.slides.file.stale = true
+        s.slides.error = "Only pictures can be pasted from files."
+    }
+    if name == "slides-fill" { s.popup = Popup { key: "fill", at: ui.Rect.new(703.0,98.0,28.0,26.0), card: .Slides(.Fill), width: 234.0 } }
+    if menu is .Some((key,x,y,items)) { s.popup = Popup { key, at: ui.Rect.new(x,y,if key.starts_with("context") { 0.0 } else { 28.0 },if key.starts_with("context") { 0.0 } else { 26.0 }), items } }
+}

@@ -166,7 +166,8 @@ test "page replies cannot replace a newer render or a document that has left pag
 }
 
 test "a missing slide layout leaves the text in an editable document" {
-    let s = fixture("slides-editor")
+    let s = State {}
+    s.load_office_scene("slides-editor")
     s.act(.PagePreview)
     s.finish_fixture_page()
     assert s.preview.layout is .Some(page) && page.phase is .Failed(_)

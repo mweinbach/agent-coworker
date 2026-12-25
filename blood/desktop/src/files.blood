@@ -44,6 +44,7 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
     }
     let full = if std.path.is_abs(path) { path.clone() } else { std.path.join(s.root,path) }
     if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
+    if !dir && is_slides_path(full) { s.open_slides(full); return }
     if s.pending.len() >= 64 || s.browser.busy {
         s.error = "Choose a project entry after the previous preview has loaded."
         return
@@ -70,6 +71,7 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
 
 fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     let .Some(q) = s.pending.remove(id) else { return }
+    if q.method == SLIDES_RAW { s.got_slides(q,status,move body); return }
     if q.method == "fs/attachment" {
         if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
         return
@@ -165,6 +167,7 @@ fn State.address_intent(s: State) -> Msg {
 }
 
 fn files(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.showing_slides() { slides_view(s,mut v,p); return }
     if s.screen is .Preview && !s.preview.path.is_empty() {
         if s.files_open && s.project_folder() && v.vp().w >= 1260.0 {
             v.row("reader-files",ui.Box { h: .Fill }) { mut v =>

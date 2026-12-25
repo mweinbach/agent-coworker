@@ -567,3 +567,26 @@ fn own_sources(text: str) -> Vec<slide_edit.Source> {
     }
     out
 }
+
+/// Where this computer keeps its fonts.
+fn font_places() -> system_fonts.Places needs { std.sys.Env } {
+    let system: system_fonts.System = match std.os.target() { .MacOs => .Mac, .Windows => .Windows, _ => .Linux }
+    system_fonts.Places.from_env(system) { name => std.sys.Env.var(name.to_owned()) }
+}
+
+/// Answers what the editor asks until its window closes.
+fn slides_worker(places: system_fonts.Places, asks: std.sync.Channel<SlideAsk>, answers: std.sync.Channel<SlideAnswer>) needs { std.sys.Fs, std.sys.Clock } {
+    provide { system_fonts.Files } {
+        let desk: Option<SlideDesk> = .None
+        while true {
+            let .Ok(ask) = try asks.recv() else { return }
+            // Looking for the fonts takes a moment, so it waits for the first deck.
+            let own = std.mem.take(mut desk) ?? SlideDesk.new(drawing_fonts.FontBook.new(system_fonts.list(places)))
+            let now = std.time.format_rfc3339(std.sys.Clock.wall())
+            if now.len() >= 10 { own.today = "${now[5..7]}/${now[8..10]}/${now[0..4]}"; own.now = now }
+            let answer = own.answer(move ask)
+            desk = .Some(own)
+            if answers.send(move answer).is_err() { return }
+        }
+    }
+}

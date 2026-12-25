@@ -1,0 +1,198 @@
+/// The menus of the presentation editor, and the card with colors.
+namespace desktop
+
+/// Cards that show colors. Each says what a color is for.
+@derive(Copy,Eq)
+enum SlidesCard { Fill, Line, Text, Motion }
+
+/// The keys of a menu row, as this system writes them.
+fn chord(keys: str) -> str { if std.os.macos() { keys.clone() } else { keys.replace("⌘","Ctrl+").replace("⇧","Shift+") } }
+
+fn slides_item(label: str, move action: SlidesAction, move more: MenuItem = plain_item()) -> MenuItem { MenuItem { label: label.clone(), msg: .Slides(action), ..more } }
+
+fn plain_item() -> MenuItem { MenuItem { label: "", msg: .Dismiss } }
+
+fn Slides.layout_menu(d: Slides) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = [slides_item("New slide",.NewSlide),slides_item("Duplicate slide",.DuplicateSlides,MenuItem { disabled: !d.has_slide(), ..plain_item() })]
+    let own = if d.view is .Some(view) && view.slide == d.current { view.layout.clone() } else { "" }
+    let group: Option<str> = .Some(if d.has_slide() { "Layout of this slide" } else { "" })
+    for (part,name) in d.facts.layouts {
+        out.push(slides_item(name,if d.has_slide() { .SetLayout(part.clone()) } else { .NewSlideAs(part.clone()) },MenuItem { checked: part == own, group: std.mem.take(mut group), ..plain_item() }))
+    }
+    let ratio = d.facts.w/d.facts.h
+    out.push(slides_item("Widescreen (16:9)",.SetSize("16:9"),MenuItem { checked: std.f64.abs(ratio-16.0/9.0) < 0.01, group: .Some(""), ..plain_item() }))
+    out.push(slides_item("Standard (4:3)",.SetSize("4:3"),MenuItem { checked: std.f64.abs(ratio-4.0/3.0) < 0.01, ..plain_item() }))
+    out
+}
+
+const SHAPES: str = "Rectangle rect
+Rounded rectangle roundRect
+Oval ellipse
+Triangle triangle
+Arrow rightArrow
+Chevron chevron
+Star star5
+Speech bubble wedgeRoundRectCallout"
+
+fn Slides.insert_menu(_d: Slides) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = [
+        slides_item("Text box",.AddText), slides_item("Picture…",.ChoosePicture), slides_item("Video or sound…",.ChooseMedia), slides_item("Table",.AddTable),
+        slides_item("Column chart",.AddChart("column")), slides_item("Line chart",.AddChart("line")), slides_item("Pie chart",.AddChart("pie")),
+        slides_item("Line",.AddLine(false),MenuItem { group: .Some(""), ..plain_item() }), slides_item("Line with arrow",.AddLine(true)),
+    ]
+    for row in SHAPES.lines() {
+        let at = std.text.rfind(row," ") ?? 0
+        out.push(slides_item(row[0..at].clone(),.AddShape(row[at+1..].clone())))
+    }
+    out
+}
+
+const TEXT_FONTS: [str; 12] = ["Aptos","Arial","Calibri","Cambria","Courier New","Georgia","Helvetica Neue","Tahoma","Times New Roman","Trebuchet MS","Verdana","Garamond"]
+const TEXT_SIZES: [u64; 14] = [10,12,14,16,18,20,24,28,32,40,48,60,72,96]
+
+fn Slides.font_menu(d: Slides) -> Vec<MenuItem> {
+    let own = if d.look() is .Some((look,_)) { look.font } else { "" }
+    let out: Vec<MenuItem> = [slides_item("Theme heading font",.Format(loose.object([("font",loose.text("heading"))]))),slides_item("Theme body font",.Format(loose.object([("font",loose.text("body"))])))]
+    let group: Option<str> = .Some("")
+    // A font of the deck that isn't in the list comes first.
+    if own != "" && !TEXT_FONTS.any(|name| name == own) { out.push(slides_item(own,.Format(loose.object([("font",loose.text(own))])),MenuItem { checked: true, group: std.mem.take(mut group), ..plain_item() })) }
+    for name in TEXT_FONTS { out.push(slides_item(name,.Format(loose.object([("font",loose.text(name))])),MenuItem { checked: name == own, group: std.mem.take(mut group), ..plain_item() })) }
+    out
+}
+
+fn Slides.size_menu(d: Slides) -> Vec<MenuItem> {
+    let own = if d.look() is .Some((look,_)) { look.size } else { 0.0 }
+    [slides_item("$pt",.Format(loose.object([("size",std.json.Value.from_u64(pt))])),MenuItem { checked: std.f64.abs(own-pt.to_f64()) < 0.05, ..plain_item() }) for pt in TEXT_SIZES]
+}
+
+priv fn Slides.paragraph_look(d: Slides) -> Option<slide_files.ParagraphLook> { if d.look() is .Some((_,.Some(own))) { .Some(own) } else { .None } }
+
+fn Slides.align_icon(d: Slides) -> str {
+    match d.paragraph_look() { .Some(own) => match own.align { .Center => "slides-align-center", .Right => "slides-align-right", _ => "slides-align-left" }, .None => "slides-align-left" }
+}
+
+fn Slides.align_menu(d: Slides) -> Vec<MenuItem> {
+    let own = d.paragraph_look()
+    let (bullets,numbers) = if own is .Some(look) { (look.has_bullet && !look.is_numbered,look.is_numbered) } else { (false,false) }
+    let here = d.align_icon()
+    let out: Vec<MenuItem> = []
+    for (name,to) in [("Left","left"),("Center","center"),("Right","right")] {
+        let icon = "slides-align-$to"
+        out.push(slides_item(name,.Format(loose.object([("align",loose.text(to))])),MenuItem { icon: icon.clone(), checked: own.is_some() && icon == here, ..plain_item() }))
+    }
+    out.push(slides_item("Bullets",.Format(loose.object([("bullet",loose.flag(!bullets))])),MenuItem { icon: "list", checked: bullets, group: .Some(""), ..plain_item() }))
+    out.push(slides_item("Numbers",.Format(loose.object([("bullet",if numbers { loose.flag(false) } else { loose.text("number") })])),MenuItem { icon: "list-ordered", checked: numbers, ..plain_item() }))
+    out
+}
+
+priv fn Slides.order_rows(d: Slides) -> Vec<MenuItem> {
+    [
+        slides_item("Bring to front",.Order("front"),MenuItem { keys: chord("⌘⇧]"), ..plain_item() }), slides_item("Bring forward",.Order("forward"),MenuItem { keys: chord("⌘]"), ..plain_item() }),
+        slides_item("Send backward",.Order("backward"),MenuItem { keys: chord("⌘["), ..plain_item() }), slides_item("Send to back",.Order("back"),MenuItem { keys: chord("⌘⇧["), ..plain_item() }),
+        slides_item("Group",.Group,MenuItem { keys: chord("⌘G"), disabled: d.selected.len() < 2, group: .Some(""), ..plain_item() }),
+        slides_item("Ungroup",.Ungroup,MenuItem { keys: chord("⌘⇧G"), disabled: !d.has_group(), ..plain_item() }),
+    ]
+}
+
+fn Slides.arrange_menu(d: Slides) -> Vec<MenuItem> {
+    let out = d.order_rows()
+    let group: Option<str> = .Some("")
+    for to in ["left","center","right","top","middle","bottom"] {
+        out.push(slides_item("Align $to",.Arrange(slide_op("align_shapes","",[("to",loose.text(to))])),MenuItem { group: std.mem.take(mut group), ..plain_item() }))
+    }
+    for way in ["horizontally","vertically"] {
+        out.push(slides_item("Distribute $way",.Arrange(slide_op("distribute_shapes","",[("direction",loose.text(if way == "vertically" { "vertical" } else { "horizontal" }))])),MenuItem { disabled: d.selected.len() < 3, ..plain_item() }))
+    }
+    out.push(slides_item("Turn right",.TurnRight,MenuItem { group: .Some(""), ..plain_item() }))
+    out.push(slides_item("Duplicate",.Duplicate,MenuItem { keys: chord("⌘D"), ..plain_item() }))
+    out.push(slides_item("Delete",.Delete,MenuItem { danger: true, ..plain_item() }))
+    out
+}
+
+priv fn paste_rows() -> Vec<MenuItem> {
+    [slides_item("Paste",.Paste(false),MenuItem { keys: chord("⌘V"), ..plain_item() }),slides_item("Paste as plain text",.Paste(true),MenuItem { keys: chord("⌘⇧V"), ..plain_item() })]
+}
+
+fn Slides.shape_menu(d: Slides) -> Vec<MenuItem> {
+    if d.selected.is_empty() { return paste_rows() }
+    let out: Vec<MenuItem> = [slides_item("Cut",.Copy(true),MenuItem { keys: chord("⌘X"), ..plain_item() }),slides_item("Copy",.Copy(false),MenuItem { keys: chord("⌘C"), ..plain_item() })]
+    out.append_move(paste_rows())
+    out.push(slides_item("Duplicate",.Duplicate,MenuItem { keys: chord("⌘D"), ..plain_item() }))
+    let order = d.order_rows()
+    order[0].group = .Some("")
+    out.append_move(move order)
+    out.push(slides_item("Delete",.Delete,MenuItem { danger: true, group: .Some(""), ..plain_item() }))
+    out
+}
+
+fn Slides.slide_menu(d: Slides) -> Vec<MenuItem> {
+    let count = d.chosen().len()
+    let all = d.facts.slides.len()
+    let here = d.index()
+    let hidden = here < all && d.facts.slides[here].hidden
+    let many = count > 1
+    let out: Vec<MenuItem> = [slides_item("Cut",.CopySlides(true),MenuItem { keys: chord("⌘X"), disabled: count >= all, ..plain_item() }),slides_item("Copy",.CopySlides(false),MenuItem { keys: chord("⌘C"), ..plain_item() })]
+    out.append_move(paste_rows())
+    out.push(slides_item(if many { "Duplicate slides" } else { "Duplicate slide" },.DuplicateSlides,MenuItem { keys: chord("⌘D"), ..plain_item() }))
+    out.push(slides_item(if hidden { "Show in slide show" } else { "Hide in slide show" },.HideSlides(!hidden),MenuItem { group: .Some(""), ..plain_item() }))
+    out.push(slides_item("Move up",.MoveSlide(true),MenuItem { disabled: many || here == 0, ..plain_item() }))
+    out.push(slides_item("Move down",.MoveSlide(false),MenuItem { disabled: many || here+1 >= all, ..plain_item() }))
+    out.push(slides_item(if many { "Delete slides" } else { "Delete slide" },.DeleteSlides,MenuItem { danger: true, disabled: count >= all, group: .Some(""), ..plain_item() }))
+    out
+}
+
+// Colors
+
+const FIXED_COLORS: [u32; 10] = [0xc00000,0xff0000,0xffc000,0xffff00,0x92d050,0x00b050,0x00b0f0,0x0070c0,0x002060,0x7030a0]
+
+priv fn color_action(card: SlidesCard, name: str) -> SlidesAction {
+    match card {
+        .Fill => .Paint { line: false, color: name.clone() }
+        .Line => .Paint { line: true, color: name.clone() }
+        .Text => .Format(loose.object([("color",loose.text(name))]))
+        .Motion => .MotionColor(name.clone())
+    }
+}
+
+/// The row below the colors that takes the color away.
+priv fn no_color(d: Slides, card: SlidesCard) -> str {
+    match card { .Line => "No outline", .Fill => if d.selected.is_empty() { "Theme background" } else { "No fill" }, _ => "" }
+}
+
+fn swatches_height(d: Slides, card: SlidesCard) -> f32 { 2.0+12.0+5.0*18.0+4.0*4.0+4.0 + if no_color(d,card) == "" { 0.0 } else { 38.0 } }
+
+fn hex_name(rgb: u32) -> str {
+    let out = "#"
+    for i in 0..6 { out.push_scalar("0123456789ABCDEF".byte(((rgb >> (20-4*i.to_u32())) & 15).to_u64()).to_u32()) }
+    out
+}
+
+/// The colors of the theme with their shades, and ten that stay the same in each deck.
+fn swatches(d: Slides, card: SlidesCard, mut v: ui.View<Msg>, p: Paint) {
+    v.col("swatches",ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(8.0,7.0) }) { mut v =>
+        let known: Vec<Option<drawing.Color>> = if d.view is .Some(view) { view.swatches.clone() } else { [] }
+        for row in 0..SHADES.len() {
+            v.row("row-$row",ui.Box { h: .Fixed { pt: 18.0 }, gap: 4.0 }) { mut v =>
+                for i in 0..THEME_COLORS.len() {
+                    let at = row*THEME_COLORS.len()+i
+                    let c = if at < known.len() && known[at] is .Some(own) { ui.Color.from_rgb(own.r.to_u32()*65536+own.g.to_u32()*256+own.b.to_u32(),1.0) } else { p.soft }
+                    let name = "${THEME_COLORS[i]}${SHADES[row]}"
+                    swatch(mut v,p,"color-$i",c,name,.Slides(color_action(card,name)))
+                }
+            }
+        }
+        v.row("fixed",ui.Box { h: .Fixed { pt: 22.0 }, gap: 4.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            for i in 0..FIXED_COLORS.len() { let name = hex_name(FIXED_COLORS[i]); swatch(mut v,p,"color-$i",color(FIXED_COLORS[i]),name,.Slides(color_action(card,name))) }
+        }
+        let none = no_color(d,card)
+        if none != "" { nav(mut v,p,"none",none,false,.Slides(color_action(card,"none"))) }
+    }
+}
+
+priv fn swatch(mut v: ui.View<Msg>, p: Paint, key: str, c: ui.Color, label: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(c), hover_bg: .Some(ui.Color.over_srgb(c,p.text,0.12)), pressed_bg: .Some(c), radius: 4.0, border: .Some(p.edge_strong), border_w: 1.0,
+        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.button_box(key,label,.Fixed { pt: 18.0 },.Fixed { pt: 18.0 },style,move msg)
+}

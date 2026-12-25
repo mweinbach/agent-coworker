@@ -9,7 +9,7 @@ const SLIDES_RAW: str = "fs/slides"
 const MAX_SLIDES_FILE: u64 = 28 * 1024 * 1024
 
 /// What to do once the changes are saved or discarded.
-enum SlidesLeave { Close, Reload, Open(str) }
+enum SlidesLeave { Close, Chat, Reload, Open(str) }
 
 struct SlidesSave { path: str, copy: bool, attempt: u64 = 0, mark: u64 = 0, sent: bool = false }
 
@@ -30,7 +30,7 @@ struct SlidesFile {
     bytes: Vec<u8> = [],
     locked: bool = false,
     wrong: bool = false,
-    password: ui.TextField = ui.TextField {},
+    password: str = "",
     old: Option<OldSlides> = .None,
     /// Why the author doesn't want changes, and whether the user makes some anyway.
     guard: Vec<str> = [],
@@ -49,7 +49,8 @@ struct SlidesFile {
 }
 
 enum SlidesFileAction {
-    Save, SaveAs, SaveTo(str), Done, KeepEditing, Discard, SaveFirst, Reload, Explained, Macros(bool), NoMacros, Unlock, EditAnyway, OpenOutside, Dismiss,
+    Save, SaveAs, SaveTo(str), Done, KeepEditing, Discard, SaveFirst, Reload, Explained, Macros(bool), NoMacros, Unlock, EditAnyway, OpenOutside, ShowInFolder, Dismiss, Close,
+    Password(str), PasswordBack(bool),
 }
 
 fn slides_extension(path: str) -> str { (std.path.extension(path) ?? "").lower() }
@@ -71,6 +72,8 @@ fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
 }
 
 // Opening
+
+fn State.showing_slides(s: State) -> bool { s.screen is .Preview && s.slides.is_open() }
 
 fn State.open_slides(mut s: State, move path: str) {
     s.screen = .Preview
@@ -166,7 +169,7 @@ fn Slides.file_answer(mut d: Slides, move answer: SlideAnswer) {
             d.file.loading = false
             d.file.problem = ""
             d.file.bytes = []
-            d.file.password.set("")
+            d.file.password = ""
             // A file whose format doesn't fit its name can't be written in place either.
             if is_old || bytes || presentations.new_extension(slides_extension(d.file.path)).is_some() { d.file.old = .Some(OldSlides { notes, has_macros }) }
             d.file.locked = false
@@ -200,7 +203,16 @@ fn Slides.file_answer(mut d: Slides, move answer: SlideAnswer) {
 fn State.slides_action(mut s: State, move a: SlidesAction) {
     if a is .File(_) { let .File(action) = move a else { return }; s.slides_file_action(move action); return }
     if s.slides.is_guarded() && a.edits() { s.slides.file.failed = ""; s.slides.error = "Choose Edit anyway to change this presentation."; return }
+    let menu: Option<(str,f32,f32)> = match a {
+        .ShapeMenu(e) => .Some(("shape",e.rect.x+e.x,e.rect.y+e.y))
+        .SlideMenu { x, y, .. } => .Some(("slide",x,y))
+        _ => .None
+    }
     s.slides.act(move a)
+    let .Some((about,x,y)) = menu else { return }
+    let items = if about == "shape" { s.slides.shape_menu() } else { s.slides.slide_menu() }
+    s.popup = Popup { key: "context $about", at: ui.Rect.new(x,y,0.0,0.0), items }
+    s.popup.chosen = std.u64.MAX
 }
 
 /// Whether the author asked for no changes and the user hasn't decided otherwise.
@@ -210,8 +222,9 @@ fn SlidesAction.edits(a: SlidesAction) -> bool {
     match a {
         .Stage(e) => e.kind is .Text { .. } | .Composing { .. } | .Down { button: .Left, clicks: 2 }
             || e.kind is .Key { key, .. } && !(key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Tab | .Escape | .Char { .. })
-        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .Zoom(_) | .DismissError | .Escape
-            | .NotesFocus(_) | .File(_) => false
+        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .CopySlides(false) | .MotionPanel | .Present | .ShapeMenu(_) | .SlideMenu { .. } | .Zoom(_) | .DismissError | .Escape
+            | .NotesFocus(_) | .NotesPress { .. } | .NotesDrag(_) | .NotesUp | .NotesTo { .. } | .NotesRow(_) | .File(_) => false
+        .NotesKey { key, .. } => key is .Backspace | .Delete | .Enter | .Space
         _ => true
     }
 }
@@ -241,7 +254,7 @@ fn State.slides_file_action(mut s: State, move action: SlidesFileAction) {
         }
         .NoMacros => if s.slides.file.old is .Some(_) { let .Some(old) = std.mem.take(mut s.slides.file.old) else { return }; old.asking = false; s.slides.file.old = .Some(old); s.slides.file.leave = .None }
         .Unlock => {
-            let word = s.slides.file.password.value.clone()
+            let word = s.slides.file.password.clone()
             if word == "" || s.slides.file.bytes.is_empty() { return }
             s.slides.file.wrong = false
             s.slides.file.loading = true
@@ -252,7 +265,11 @@ fn State.slides_file_action(mut s: State, move action: SlidesFileAction) {
             s.slides.error = ""
             s.slides.ask(.Unguard)
         }
-        .OpenOutside => s.effects.push(.ShowFile(s.slides.file.path.clone()))
+        .OpenOutside => s.effects.push(.OpenFile(s.slides.file.path.clone()))
+        .ShowInFolder => s.effects.push(.ShowFile(s.slides.file.path.clone()))
+        .Close => s.leave_slides(.Chat)
+        .Password(text) => { s.slides.file.password.push(typed_letters(text).replace("\n","")); s.slides.file.wrong = false }
+        .PasswordBack(all) => { let word = s.slides.file.password.clone(); s.slides.file.password = if all { "" } else { word[0..char_before(word,word.len())].clone() } }
         .Dismiss => { s.slides.file.failed = ""; s.slides.file.newer = false }
     }
 }
@@ -265,6 +282,7 @@ fn State.leave_slides(mut s: State, move to: SlidesLeave) {
 priv fn State.follow_leave(mut s: State, move to: SlidesLeave) {
     match move to {
         .Close => { s.slides.reset(""); s.screen = .Files; s.ensure_files() }
+        .Chat => { s.slides.reset(""); s.screen = .Chat }
         .Reload => { let path = s.slides.file.path.clone(); s.slides.reset(path); s.request_slides() }
         .Open(path) => { s.slides.reset(path); s.request_slides() }
     }

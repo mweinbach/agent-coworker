@@ -1,0 +1,10 @@
+/// The panel with the animations and the transition of a slide.
+namespace desktop
+
+const MOTION_WIDTH: f32 = 264.0
+
+struct SlideMotion { open: bool = false }
+
+fn motion_panel(_s: State, mut v: ui.View<Msg>, p: Paint, w: ui.Sizing, h: ui.Sizing) {
+    v.col("motion-panel",ui.Box { w, h, style: fill(mut v,p.panel) }) { mut v => v.space() }
+}

@@ -191,7 +191,7 @@ enum Effect {
     Remember,
     CheckRelease,
     OpenUrl(str),
-    ShowFile(str),
+    ShowFile(str), OpenFile(str),
     SaveCopy,
 }
 
@@ -239,6 +239,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if compose && s.screen == .Chat && s.widget.source == "" {
         cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
     }
+    if s.slides.focus == .Stage { s.slides.focus = .Stay; cmds.focus(stage_key()) }
 }
 
 fn State.act(mut s: State, move msg: Msg) {

@@ -28,6 +28,23 @@ upload user user-round user-round-cog users-round wand-sparkles workflow wrench 
     /\s+/,
   );
 
+/** Outlines that the presentation editor draws itself. */
+const OWN = {
+  "slides-align-center": "M4 6h16M7 12h10M6 18h12",
+  "slides-align-left": "M4 6h16M4 12h10M4 18h13",
+  "slides-align-right": "M4 6h16M10 12h10M7 18h13",
+  "slides-file":
+    "M5.475 4.5h13.05a2.1 2.1 0 0 1 2.1 2.1v7.05a2.1 2.1 0 0 1-2.1 2.1H5.475a2.1 2.1 0 0 1-2.1-2.1V6.6a2.1 2.1 0 0 1 2.1-2.1M12 15.75v4.125M8.25 19.875h7.5M7.8 11.7V9.6M12 11.7V7.8M16.2 11.7v-1.35",
+  "slides-fill": "m11 3-8 8 7 7 8-8-7-7M5 11h12M20 15s-2 2.5-2 4a2 2 0 0 0 4 0c0-1.5-2-4-2-4z",
+  "slides-layers": "m12 3 9 5-9 5-9-5 9-5M3 13l9 5 9-5",
+  "slides-motion":
+    "m14 4 2.2 5.3L21.5 11.5l-5.3 2.2L14 19l-2.2-5.3-5.3-2.2 5.3-2.2L14 4M3 5h3M2 17h4",
+  "slides-outline":
+    "M8 4H6a2 2 0 0 0-2 2v2M16 4h2a2 2 0 0 1 2 2v2M8 20H6a2 2 0 0 1-2-2v-2M16 20h2a2 2 0 0 0 2-2v-2M11 4h2M11 20h2M4 11v2M20 11v2",
+  "slides-play": "M7 4.5v15l12-7.5z",
+  "slides-text-color": "m7 15 5-12 5 12M9 11h6M5 20h14",
+};
+
 const here = dirname(fileURLToPath(import.meta.url));
 const lucide = join(here, "../../node_modules/lucide-react");
 const version = JSON.parse(readFileSync(join(lucide, "package.json"), "utf8")).version;
@@ -179,12 +196,18 @@ namespace desktop
 
 `;
 const cases = [];
-for (const name of NAMES) {
+for (const name of [...NAMES, ...Object.keys(OWN)]) add(name, await outlineOf(name));
+
+async function outlineOf(name) {
+  if (OWN[name]) return outline(OWN[name]);
   const file = join(lucide, "dist/esm/icons", `${name}.mjs`);
   // A renamed icon keeps its old name as a file that only re-exports the new one.
   const moved = readFileSync(file, "utf8").match(/^export \{ default \} from '(.+)';/m);
   const { __iconNode } = await import(moved ? join(dirname(file), moved[1]) : file);
-  const parts = __iconNode.flatMap(shape);
+  return __iconNode.flatMap(shape);
+}
+
+function add(name, parts) {
   if (parts.length > 80) throw new Error(`${name} has too many segments`);
   const id = name.replaceAll("-", "_").toUpperCase();
   const values = parts.flat().map(fixed);
@@ -203,7 +226,7 @@ ${cases.join("\n")}
     }
 }
 
-const ICON_NAMES: str = "${NAMES.join(" ")}"
+const ICON_NAMES: str = "${[...NAMES, ...Object.keys(OWN)].join(" ")}"
 `;
 writeFileSync(join(here, "src/icon_paths.blood"), source);
-console.log(`${NAMES.length} icons`);
+console.log(`${cases.length} icons`);

@@ -3,7 +3,7 @@
 namespace desktop
 
 fn State.pending_file_changes(s: State) -> bool {
-    if s.preview.dirty || s.saving.is_some() { return true }
+    if s.preview.dirty || s.saving.is_some() || s.slides.is_dirty() { return true }
     if s.preview.picked is .Some(ix) && ix < s.preview.fields.len() {
         return s.edit.value != s.preview.edit_text(ix)
     }

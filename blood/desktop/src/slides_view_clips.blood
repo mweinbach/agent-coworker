@@ -11,6 +11,7 @@ struct SlidesClip {
     /// A paste that waits for the clipboard, and whether it is of plain text.
     read: Option<bool> = .None,
     choose: bool = false,
+    choose_media: bool = false,
 }
 
 fn Slides.copy_chosen(mut d: Slides, cut: bool) {
@@ -20,6 +21,8 @@ fn Slides.copy_chosen(mut d: Slides, cut: bool) {
 }
 
 fn Slides.paste_text(mut d: Slides, text: str, plain: bool, own: bool) {
+    if d.file.locked { d.file.password.push(typed_letters(text).replace("\n","")); return }
+    if d.notes.focused { d.notes.type_text(text); return }
     if d.typing is .Some(_) { d.type_text(text); return }
     if own && !plain { d.ask(.Paste { slide: d.current.clone(), at: d.place() }); return }
     let words = typed_letters(text)
@@ -115,6 +118,28 @@ fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.Wind
         let .Some(target) = chosen else { return true }
         if !allowed(s.root,target) { s.slides.error = "Choose a place in this workspace." } else { s.save_slides(.Some(target)) }
     }
+    changed
+}
+
+/// Hands over what the desk is asked and takes its answers. Returns whether something changed.
+fn State.slides_turn(mut s: State, asks: std.sync.Channel<SlideAsk>, answers: std.sync.Channel<SlideAnswer>) -> bool {
+    let changed = false
+    for _ in 0..64 {
+        let .Ok(answer) = answers.try_recv() else { break }
+        s.slides.accept(move answer)
+        changed = true
+    }
+    s.slides.refresh()
+    s.send_slides()
+    let left: Vec<SlideAsk> = []
+    let queued = std.mem.take(mut s.slides.outbox)
+    for ask in move queued {
+        // The order matters, so one that has to wait makes the rest wait too.
+        if !left.is_empty() { left.push(move ask); continue }
+        let .Err(e) = asks.try_send(move ask) else { continue }
+        match move e { .Full { item } | .Closed { item } => left.push(move item) }
+    }
+    s.slides.outbox = left
     changed
 }
 

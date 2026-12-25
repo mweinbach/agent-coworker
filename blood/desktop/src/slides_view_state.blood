@@ -69,13 +69,12 @@ struct Slides {
     drop_at: Option<u64> = .None,
     clip: SlidesClip = SlidesClip {},
     focus: SlidesFocus = .Stay,
+    motion: SlideMotion = SlideMotion {},
 }
 
 /// Where the keyboard goes next.
 @derive(Copy,Eq)
 enum SlidesFocus { Stay, Stage }
-
-struct SlideNotes { slide: str = "", before: str = "", text: str = "", focused: bool = false }
 
 enum SlidesAction {
     /// Edits as they are, for menus. New things are selected or opened.
@@ -88,14 +87,18 @@ enum SlidesAction {
     TurnRight,
     Choose(u64), Pick { index: u64, through: bool }, Extend(bool), Go(u64),
     ListWheel(f32), DragSlides { from: u64, to: Option<u64>, done: bool },
-    NewSlide, DuplicateSlides, DeleteSlides, HideSlides(bool), MoveSlide(bool), MoveSlides(u64),
+    NewSlide, NewSlideAs(str), SetLayout(str), SetSize(str), DuplicateSlides, DeleteSlides, HideSlides(bool), MoveSlide(bool), MoveSlides(u64),
     Undo, Redo,
+    MotionPanel, MotionColor(str), Present,
+    /// A right click on the slide, and one on a slide in the list.
+    ShapeMenu(ui.InputEvent), SlideMenu { index: u64, x: f32, y: f32 },
     Stage(ui.InputEvent),
     /// Goes on typing after an edit.
     Resume { of: slide_files.WordsOf, anchor: u64, focus: u64 },
-    Notes(str), NotesFocus(bool),
-    Copy(bool), Paste(bool), Pasted { text: str, plain: bool, own: bool }, PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
-    ChoosePicture,
+    NotesText(str), NotesComposing { text: str, caret: u64 }, NotesKey { key: ui.KeyIn, mods: ui.Mods },
+    NotesPress { at: u64, clicks: u32, extend: bool }, NotesDrag(u64), NotesUp, NotesTo { at: u64, extend: bool }, NotesRow(u64), NotesFocus(bool),
+    Copy(bool), CopySlides(bool), Paste(bool), Pasted { text: str, plain: bool, own: bool }, PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
+    ChoosePicture, ChooseMedia,
     Zoom(i32), DismissError, Escape,
     File(SlidesFileAction),
 }
@@ -181,7 +184,8 @@ fn Slides.keep_notes(mut d: Slides) {
 
 fn SlidesAction.waits(a: SlidesAction) -> bool {
     match a {
-        .ListWheel(_) | .Zoom(_) | .DragSlides { .. } | .Notes(_) | .File(_) => false
+        .ListWheel(_) | .Zoom(_) | .DragSlides { .. } | .File(_) | .NotesText(_) | .NotesComposing { .. } | .NotesKey { .. }
+            | .NotesPress { .. } | .NotesDrag(_) | .NotesUp | .NotesTo { .. } | .NotesRow(_) => false
         .Stage(e) => !(e.kind is .Wheel { .. } | .Leave | .Mods)
         _ => true
     }
@@ -213,7 +217,7 @@ priv fn Slides.catch_up(mut d: Slides) {
 priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
     // A command from a menu needs the words that were typed before it.
     if a is .Run { .. } | .Arrange(_) | .Order(_) | .Group | .Ungroup | .Duplicate | .AddShape(_) | .AddLine(_) | .AddText | .AddTable | .AddChart(_)
-        | .Paint { .. } | .TurnRight | .NewSlide | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
+        | .Paint { .. } | .TurnRight | .NewSlide | .NewSlideAs(_) | .SetLayout(_) | .SetSize(_) | .CopySlides(_) | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
         | .Extend(_) | .Choose(_) | .Go(_) | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete {
         if !d.finish(a.clone()) { return }
     }
@@ -254,7 +258,10 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .Go(index) => d.go_to(index)
         .ListWheel(dy) => if d.list is .Some(_) { let .Some(list) = std.mem.take(mut d.list) else { return }; let _ = list.scroll_by(dy); d.list = .Some(list) }
         .DragSlides { from, to, done } => d.drag_slides(from,to,done)
-        .NewSlide => d.new_slide(.None)
+        .NewSlide => d.new_slide(d.same_layout())
+        .NewSlideAs(part) => d.new_slide(.Some(part))
+        .SetLayout(part) => d.run([slide_op("set_layout",id,[("layout",loose.text(part))]) for id in d.chosen()])
+        .SetSize(size) => d.run([slide_op("set_slide_size","",[("size",loose.text(size))])])
         .DuplicateSlides => d.duplicate_slides()
         .DeleteSlides => if d.has_slide() { d.run([slide_op("delete_slide","",[("slides",texts(d.chosen()))])]) }
         .HideSlides(hidden) => d.run([slide_op("hide_slide",id,[("hidden",loose.flag(hidden))]) for id in d.chosen()])
@@ -264,14 +271,28 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .Redo => if d.facts.can_redo { d.ask(.Step { back: false, at: d.place() }) }
         .Stage(e) => d.stage_event(move e)
         .Resume { of, anchor, focus } => { d.resume = .Some((anchor,focus)); d.begin_typing(of.shape,of.cell,false) }
-        .Notes(text) => d.notes.text = text
+        .NotesText(text) => if d.notes.slide != "" { d.notes.type_text(text) }
+        .NotesComposing { text, caret } => if d.notes.slide != "" { d.notes.compose(text,caret) }
+        .NotesKey { key, mods } => if d.notes.slide != "" { d.notes_key(key,mods) }
+        .NotesPress { at, clicks, extend } => d.notes_press(at,clicks,extend)
+        .NotesDrag(at) => d.notes.move_to(at,true)
+        .NotesUp => d.notes.dragging = false
+        .NotesTo { at, extend } => d.notes.move_to(at,extend)
+        .NotesRow(row) => { d.notes.first = row; d.notes.follows = false }
         .NotesFocus(on) => { d.notes.focused = on; if on { if d.typing.is_some() { d.end_typing() } } else { d.keep_notes() } }
         .Copy(cut) => d.copy_chosen(cut)
+        .CopySlides(cut) => { d.selected = []; d.copy_chosen(cut) }
         .Paste(plain) => d.clip.read = .Some(plain)
         .Pasted { text, plain, own } => d.paste_text(text,plain,own)
         .PastedPicture(bytes) => d.place_picture("Pasted picture.png",move bytes)
         .PastedFiles(paths) => d.paste_files(paths)
         .ChoosePicture => d.clip.choose = true
+        .ChooseMedia => d.clip.choose_media = true
+        .MotionPanel => d.motion.open = !d.motion.open
+        .MotionColor(_) => {}
+        .Present => {}
+        .ShapeMenu(e) => d.stage_event(move e)
+        .SlideMenu { index, .. } => { if !(index < d.facts.slides.len() && d.is_picked(d.facts.slides[index].id)) { d.go_to(index); d.picked = [] }; d.selected = [] }
         .Zoom(step) => d.zoom_by(step)
         .DismissError => d.error = ""
         .Escape => {
@@ -469,6 +490,12 @@ priv fn Slides.extend(mut d: Slides, back: bool) {
     d.picked = if picked.contains(id) { [own.clone() for own in picked if own != from] } else { picked.push(id); picked }
 }
 
+/// A new slide looks like the open one, unless that is a title slide.
+priv fn Slides.same_layout(d: Slides) -> Option<str> {
+    let .Some(view) = d.view else { return .None }
+    if view.slide != d.current || view.layout == "" || d.facts.layouts.is_empty() || d.facts.layouts[0].0 == view.layout { .None } else { .Some(view.layout.clone()) }
+}
+
 fn Slides.new_slide(mut d: Slides, layout: Option<str>) {
     let op = slide_op("add_slide","",[])
     if !d.facts.slides.is_empty() { add_fields(mut op,[("position",std.json.Value.from_u64(d.index()+2))]) }
@@ -609,7 +636,7 @@ fn Slides.take_facts(mut d: Slides, move facts: DeckFacts, at: Option<DeckPlace>
         d.show_slide(if n == 0 { "" } else { d.facts.slides[next].id.clone() })
     }
     // Notes are read again after an undo.
-    if at.is_some() { d.notes = SlideNotes {} }
+    if at.is_some() { d.notes = SlideNotes { focused: d.notes.focused } }
 }
 
 fn Slides.lay_out_list(mut d: Slides) {
@@ -624,7 +651,7 @@ priv fn Slides.take_view(mut d: Slides, move view: DrawnView) {
     if view.slide != d.current { return }
     if view.want != d.asked_id && view.stamp != d.stamp(view.slide) { return }
     if view.error != "" { d.error = view.error.clone() }
-    if d.notes.slide != view.slide { d.notes = SlideNotes { slide: view.slide.clone(), before: view.notes.clone(), text: view.notes.clone() } }
+    if d.notes.slide != view.slide { d.notes = SlideNotes { slide: view.slide.clone(), before: view.notes.clone(), text: view.notes.clone(), focused: d.notes.focused } }
     d.lines_from(view)
     // Without a new picture, the one before stays.
     d.view = .Some(move view)

@@ -1805,6 +1805,56 @@ priv const ICON_ZOOM_OUT: [f32; 60] = [
     11.0, 19.0, 7.69, 19.0, 5.34, 16.66, 5.34, 16.66, 3.0, 14.31, 3.0, 11.0, 21.0, 21.0, 21.0, 21.0, 16.65, 16.65,
     8.0, 11.0, 8.0, 11.0, 14.0, 11.0,
 ]
+priv const ICON_SLIDES_ALIGN_CENTER: [f32; 18] = [
+    4.0, 6.0, 4.0, 6.0, 20.0, 6.0, 7.0, 12.0, 7.0, 12.0, 17.0, 12.0, 6.0, 18.0, 6.0, 18.0, 18.0, 18.0,
+]
+priv const ICON_SLIDES_ALIGN_LEFT: [f32; 18] = [
+    4.0, 6.0, 4.0, 6.0, 20.0, 6.0, 4.0, 12.0, 4.0, 12.0, 14.0, 12.0, 4.0, 18.0, 4.0, 18.0, 17.0, 18.0,
+]
+priv const ICON_SLIDES_ALIGN_RIGHT: [f32; 18] = [
+    4.0, 6.0, 4.0, 6.0, 20.0, 6.0, 10.0, 12.0, 10.0, 12.0, 20.0, 12.0, 7.0, 18.0, 7.0, 18.0, 20.0, 18.0,
+]
+priv const ICON_SLIDES_FILE: [f32; 102] = [
+    5.48, 4.5, 5.48, 4.5, 18.52, 4.5, 18.52, 4.5, 19.39, 4.5, 20.01, 5.12, 20.01, 5.12, 20.63, 5.73, 20.63, 6.6,
+    20.63, 6.6, 20.63, 6.6, 20.63, 13.65, 20.63, 13.65, 20.63, 14.52, 20.01, 15.13, 20.01, 15.13, 19.39, 15.75, 18.52, 15.75,
+    18.52, 15.75, 18.52, 15.75, 5.48, 15.75, 5.48, 15.75, 4.61, 15.75, 3.99, 15.13, 3.99, 15.13, 3.37, 14.52, 3.37, 13.65,
+    3.37, 13.65, 3.37, 13.65, 3.37, 6.6, 3.37, 6.6, 3.37, 5.73, 3.99, 5.12, 3.99, 5.12, 4.61, 4.5, 5.48, 4.5,
+    12.0, 15.75, 12.0, 15.75, 12.0, 19.88, 8.25, 19.88, 8.25, 19.88, 15.75, 19.88, 7.8, 11.7, 7.8, 11.7, 7.8, 9.6,
+    12.0, 11.7, 12.0, 11.7, 12.0, 7.8, 16.2, 11.7, 16.2, 11.7, 16.2, 10.35,
+]
+priv const ICON_SLIDES_FILL: [f32; 90] = [
+    11.0, 3.0, 11.0, 3.0, 3.0, 11.0, 3.0, 11.0, 3.0, 11.0, 10.0, 18.0, 10.0, 18.0, 10.0, 18.0, 18.0, 10.0,
+    18.0, 10.0, 18.0, 10.0, 11.0, 3.0, 5.0, 11.0, 5.0, 11.0, 17.0, 11.0, 20.0, 15.0, 20.0, 15.0, 19.48, 15.7,
+    19.48, 15.7, 19.04, 16.34, 18.52, 17.3, 18.52, 17.3, 18.07, 18.19, 18.0, 19.0, 18.0, 19.0, 18.0, 19.83, 18.59, 20.41,
+    18.59, 20.41, 19.17, 21.0, 20.0, 21.0, 20.0, 21.0, 20.83, 21.0, 21.41, 20.41, 21.41, 20.41, 22.0, 19.83, 22.0, 19.0,
+    22.0, 19.0, 22.0, 18.25, 21.48, 17.3, 21.48, 17.3, 21.04, 16.41, 20.52, 15.7, 20.52, 15.7, 20.07, 15.06, 20.0, 15.0,
+]
+priv const ICON_SLIDES_LAYERS: [f32; 36] = [
+    12.0, 3.0, 12.0, 3.0, 21.0, 8.0, 21.0, 8.0, 21.0, 8.0, 12.0, 13.0, 12.0, 13.0, 12.0, 13.0, 3.0, 8.0,
+    3.0, 8.0, 3.0, 8.0, 12.0, 3.0, 3.0, 13.0, 3.0, 13.0, 12.0, 18.0, 12.0, 18.0, 12.0, 18.0, 21.0, 13.0,
+]
+priv const ICON_SLIDES_MOTION: [f32; 60] = [
+    14.0, 4.0, 14.0, 4.0, 16.2, 9.3, 16.2, 9.3, 16.2, 9.3, 21.5, 11.5, 21.5, 11.5, 21.5, 11.5, 16.2, 13.7,
+    16.2, 13.7, 16.2, 13.7, 14.0, 19.0, 14.0, 19.0, 14.0, 19.0, 11.8, 13.7, 11.8, 13.7, 11.8, 13.7, 6.5, 11.5,
+    6.5, 11.5, 6.5, 11.5, 11.8, 9.3, 11.8, 9.3, 11.8, 9.3, 14.0, 4.0, 3.0, 5.0, 3.0, 5.0, 6.0, 5.0,
+    2.0, 17.0, 2.0, 17.0, 6.0, 17.0,
+]
+priv const ICON_SLIDES_OUTLINE: [f32; 120] = [
+    8.0, 4.0, 8.0, 4.0, 6.0, 4.0, 6.0, 4.0, 5.17, 4.0, 4.59, 4.59, 4.59, 4.59, 4.0, 5.17, 4.0, 6.0,
+    4.0, 6.0, 4.0, 6.0, 4.0, 8.0, 16.0, 4.0, 16.0, 4.0, 18.0, 4.0, 18.0, 4.0, 18.83, 4.0, 19.41, 4.59,
+    19.41, 4.59, 20.0, 5.17, 20.0, 6.0, 20.0, 6.0, 20.0, 6.0, 20.0, 8.0, 8.0, 20.0, 8.0, 20.0, 6.0, 20.0,
+    6.0, 20.0, 5.17, 20.0, 4.59, 19.41, 4.59, 19.41, 4.0, 18.83, 4.0, 18.0, 4.0, 18.0, 4.0, 18.0, 4.0, 16.0,
+    16.0, 20.0, 16.0, 20.0, 18.0, 20.0, 18.0, 20.0, 18.83, 20.0, 19.41, 19.41, 19.41, 19.41, 20.0, 18.83, 20.0, 18.0,
+    20.0, 18.0, 20.0, 18.0, 20.0, 16.0, 11.0, 4.0, 11.0, 4.0, 13.0, 4.0, 11.0, 20.0, 11.0, 20.0, 13.0, 20.0,
+    4.0, 11.0, 4.0, 11.0, 4.0, 13.0, 20.0, 11.0, 20.0, 11.0, 20.0, 13.0,
+]
+priv const ICON_SLIDES_PLAY: [f32; 18] = [
+    7.0, 4.5, 7.0, 4.5, 7.0, 19.5, 7.0, 19.5, 7.0, 19.5, 19.0, 12.0, 19.0, 12.0, 19.0, 12.0, 7.0, 4.5,
+]
+priv const ICON_SLIDES_TEXT_COLOR: [f32; 24] = [
+    7.0, 15.0, 7.0, 15.0, 12.0, 3.0, 12.0, 3.0, 12.0, 3.0, 17.0, 15.0, 9.0, 11.0, 9.0, 11.0, 15.0, 11.0,
+    5.0, 20.0, 5.0, 20.0, 19.0, 20.0,
+]
 
 /// Draw `name` in a square canvas. A name outside the list draws nothing.
 fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
@@ -2026,8 +2076,18 @@ fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
         "zap" => trace_outline(mut c,ICON_ZAP,size,ink)
         "zoom-in" => trace_outline(mut c,ICON_ZOOM_IN,size,ink)
         "zoom-out" => trace_outline(mut c,ICON_ZOOM_OUT,size,ink)
+        "slides-align-center" => trace_outline(mut c,ICON_SLIDES_ALIGN_CENTER,size,ink)
+        "slides-align-left" => trace_outline(mut c,ICON_SLIDES_ALIGN_LEFT,size,ink)
+        "slides-align-right" => trace_outline(mut c,ICON_SLIDES_ALIGN_RIGHT,size,ink)
+        "slides-file" => trace_outline(mut c,ICON_SLIDES_FILE,size,ink)
+        "slides-fill" => trace_outline(mut c,ICON_SLIDES_FILL,size,ink)
+        "slides-layers" => trace_outline(mut c,ICON_SLIDES_LAYERS,size,ink)
+        "slides-motion" => trace_outline(mut c,ICON_SLIDES_MOTION,size,ink)
+        "slides-outline" => trace_outline(mut c,ICON_SLIDES_OUTLINE,size,ink)
+        "slides-play" => trace_outline(mut c,ICON_SLIDES_PLAY,size,ink)
+        "slides-text-color" => trace_outline(mut c,ICON_SLIDES_TEXT_COLOR,size,ink)
         _ => {}
     }
 }
 
-const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out"
+const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out slides-align-center slides-align-left slides-align-right slides-file slides-fill slides-layers slides-motion slides-outline slides-play slides-text-color"

@@ -234,8 +234,9 @@ fn State.switch_model(mut s: State, provider: str) {
 }
 
 fn State.receive(mut s: State, raw: str) {
-    if raw.len() > 16 * 1024 * 1024 {
-        s.error = "The server response is larger than 16 MiB. Reconnect to load a smaller session."
+    // An Office file of 28 MiB comes as base64.
+    if raw.len() > 40 * 1024 * 1024 {
+        s.error = "The server response is larger than 40 MiB. Reconnect to load a smaller session."
         s.reconnect = true
         return
     }
@@ -259,6 +260,7 @@ fn State.receive(mut s: State, raw: str) {
 }
 
 fn State.failed(mut s: State, p: Pending, message: str) {
+    if is_slides_rpc(p) { s.slides_failed(p,message); return }
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
     if is_backup_rpc(p) { s.backup_failed(p); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
@@ -321,6 +323,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 }
 
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
+    if is_slides_rpc(p) { s.slides_result(p,v); return }
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }

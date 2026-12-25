@@ -375,6 +375,11 @@ priv fn Slides.release(mut d: Slides, g: SlideGesture) {
     d.view = .Some(view)
 }
 
+fn Slides.pointer_for(d: Slides, e: ui.InputEvent) -> ui.PointerCursor {
+    let (ox,oy,z) = d.fit(e.rect.w.to_f64(),e.rect.h.to_f64())
+    d.pointer_at(((e.x.to_f64()-ox)/z,(e.y.to_f64()-oy)/z),z)
+}
+
 /// The library has no cursors for corners or for turning, so those stay arrows.
 priv fn Slides.pointer_at(d: Slides, at: (f64,f64), zoom: f64) -> ui.PointerCursor {
     if d.typing.is_some() && d.is_in_text(at) { return .Text }

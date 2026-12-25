@@ -40,7 +40,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
     v.key(.Char { ch: 'r' },cmd,.Refresh)
     v.key(.Char { ch: 'w' },cmd,.Quit)
     v.key(.Char { ch: 'q' },cmd,.Quit)
-    if s.mode == .Main && !(s.screen is .Settings | .Models | .Onboarding) {
+    if s.mode == .Main && !(s.screen is .Settings | .Models | .Onboarding) && !s.showing_slides() {
         v.key(.Char { ch: 'b' },cmd,if collapsed { .Drawer } else { .Sidebar })
     }
     if show && collapsed { v.key(.Escape,ui.Mods {},.Drawer); return }
@@ -65,6 +65,8 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
         }
         v.key(.Char { ch: 'o' },shifted,.Attach)
     }
+    // The presentation editor has keys of its own.
+    if s.showing_slides() { return }
     if s.screen == .Preview {
         v.key(.Char { ch: 's' },cmd,.SaveCopy)
         v.key(.Char { ch: 's' },shifted,.SaveCopy)

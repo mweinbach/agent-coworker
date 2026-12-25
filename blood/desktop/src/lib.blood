@@ -172,15 +172,22 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let results = std.sync.Channel.new<Completion>(2)
         defer inputs.release()
         defer results.release()
+        let slide_asks = std.sync.Channel.new<SlideAsk>(32)
+        let slide_answers = std.sync.Channel.new<SlideAnswer>(32)
+        defer slide_asks.release()
+        defer slide_answers.release()
+        let places = font_places()
         scope {
             let processor = fork { background(inputs,results) }
             let io = fork { worker.run(options) }
+            let desk = fork { slides_worker(places,slide_asks,slide_answers) }
             while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                r.set_idle_wait_ms(if s.slides.owed > 0 { 5 } else if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
                 if !r.next(mut s, shell, window, update) { s.quit = true; break }
                 let dirty = s.pump(worker)
                 if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
+                if s.slides_turn(slide_asks,slide_answers) { dirty = true }
                 let reflow = false
                 s.feed.settle()
                 if (s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
@@ -190,11 +197,19 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     reflow = s.feed.measured(slot.session.scene)
                     r.restore_slot(i,move slot)
                 }
+                if s.slides.wants_window() && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+                    if s.slides_window(mut slot.sh) { dirty = true }
+                    if s.showing_slides() && s.slides.measured(slot.session.scene) { dirty = true }
+                    r.restore_slot(i,move slot)
+                }
                 if dirty || complete || reflow { r.invalidate(0) }
             }
             worker.stop()
             inputs.close()
             results.close()
+            slide_asks.close()
+            slide_answers.close()
+            desk.join_ok()
             io.join_ok()
             processor.join_ok()
         }
@@ -225,7 +240,15 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     dirty
 }
 
-fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+/// Opens a file in the app that the system has for it.
+priv fn open_outside(path: str) -> bool needs { std.sys.Process } {
+    let program = match std.os.target() { .MacOs => "/usr/bin/open", .Windows => "explorer.exe", _ => "xdg-open" }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd,path)
+    (try std.sys.run_bytes(cmd,4096)).is_ok()
+}
+
+fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
     let dirty = false
     let began = std.sys.Clock.now()
     for _ in 0..48 {
@@ -264,6 +287,7 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             .Remember => { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
+            .OpenFile(path) => { if !open_outside(path) { s.slides.error = "Could not open the file in another app." }; dirty = true }
             .ShowFile(path) => { if (try ui.desktop.reveal_file(path)).is_err() { s.slides.error = "Could not show the file." }; dirty = true }
         }
         if !ok {

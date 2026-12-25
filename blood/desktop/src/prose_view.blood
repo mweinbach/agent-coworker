@@ -52,11 +52,12 @@ fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(li
 
 /// The part of span `span` between two places, in a line.
 @derive(Copy)
-priv struct Piece { span: u64, from: u64, to: u64, width: f32, shot: Option<Shot> = .None }
+priv struct Piece { span: u64, from: u64, to: u64, width: f32, is_drawn: bool = false }
 
 priv fn Span.font(s: Span, t: Type) -> ui.Font {
     if s.link.starts_with(CITED) { return font(11.5,1) }
     if s.code || s.math { return font(t.size*0.9,ui.FACE_MONO) }
+    if s.mention { return font(t.size,1) }
     if s.italic && !s.bold { return font(t.size,FACE_ITALIC) }
     font(t.size,if s.bold { ui.FACE_SEMIBOLD } else { t.face })
 }
@@ -74,7 +75,7 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
         if i < drawn.len() && drawn[i] is .Some(shot) {
             let w = shot.width*t.size/MATH_SIZE
             if x+w > width && x > 0.0 { lines.push(std.mem.take(mut row)); x = 0.0 }
-            row.push(Piece { span: i, from: 0, to: text.len(), width: std.num.min(w,width), shot: .Some(shot) })
+            row.push(Piece { span: i, from: 0, to: text.len(), width: std.num.min(w,width), is_drawn: true })
             x += w
             loose = false
             continue
@@ -144,18 +145,20 @@ priv fn fitting(mut v: ui.View<Msg>, text: str, from: u64, to: u64, font: ui.Fon
 
 /// Text in one or more styles, `width` wide.
 fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: Type, width: f32) {
-    if spans.len() == 1 && spans[0].link == "" && !spans[0].code && !spans[0].math && !spans[0].strike {
+    if spans.len() == 1 && spans[0].link == "" && !spans[0].mention && !spans[0].code && !spans[0].math && !spans[0].strike {
         let one = spans[0]
         set_text(mut v,key,one.text,Type { face: if one.bold { ui.FACE_SEMIBOLD } else if one.italic { FACE_ITALIC } else { t.face }, ink: if one.tint == .None { t.ink } else { p.tinted(one.tint) }, ..t },width)
         return
     }
-    let lines = set_lines(mut v,spans,s.drawn_math(spans),t,width)
+    let drawn = s.drawn_math(spans)
+    let lines = set_lines(mut v,spans,drawn,t,width)
     v.col(key,ui.Box {}) { mut v =>
         for i in 0..lines.len() {
-            v.row_ix(i,ui.Box { h: .Fixed { pt: line_height(lines[i],t) }, align: .Center }) { mut v =>
+            v.row_ix(i,ui.Box { h: .Fixed { pt: line_height(lines[i],drawn,t) }, align: .Center }) { mut v =>
                 for j in 0..lines[i].len() {
                     let run = lines[i][j]
-                    piece(mut v,p,"$j",spans[run.span],run,t,s.is_helper())
+                    if run.is_drawn && drawn[run.span] is .Some(shot) { inline_equation(mut v,p,"$j",spans[run.span].text,shot,t,run.width) }
+                    else { piece(mut v,p,"$j",spans[run.span],run,t,s.is_helper()) }
                 }
             }
         }
@@ -164,15 +167,14 @@ fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: 
 
 priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: Type, helper: bool) {
     let text = s.text[run.from..run.to]
-    let ink = if s.link != "" { p.accent } else if s.tint != .None { p.tinted(s.tint) } else { t.ink }
-    if run.shot is .Some(shot) { inline_equation(mut v,p,key,s.text,shot,t,run.width); return }
+    let ink = if s.link != "" || s.mention { p.accent } else if s.tint != .None { p.tinted(s.tint) } else { t.ink }
     if s.link.starts_with(CITED) {
         let style = v.style(ui.Style { bg: .Some(p.popup), hover_bg: .Some(ui.Color.over_srgb(p.popup,p.text,0.08)), border: .Some(p.edge), border_w: 1.0, radius: 5.0, color: .Some(p.dim), font: s.font(t), text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.zero() })
         v.button_box(key,text,.Fixed { pt: run.width },.Fixed { pt: 18.0 },style,.Popup(.Close))
         opens_popup(mut v) { at => Popup { key: if helper { "$HELPER_CALL${s.link}" } else { s.link.clone() }, at, card: .Cited, width: CITED_WIDTH } }
         return
     }
-    let chip = (s.code || s.math) && t.face != ui.FACE_MONO
+    let chip = (s.code || s.math || s.mention) && t.face != ui.FACE_MONO
     let style = v.style(ui.Style {
         color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true, pad: ui.Insets.zero(), radius: 4.0,
         bg: .Some(if chip { p.code } else { ui.Color.clear() }), hover_bg: if s.link != "" { .Some(p.hover) } else { .None },
@@ -183,7 +185,7 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
     if s.link != "" { v.button_box(key,text,w,h,style,link_action(s.link)); return }
     if chip || s.strike {
         v.stack(key,ui.Box { w, h }) { mut v =>
-            if chip { v.rect("chip",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.code), radius: 4.0 }) }) }
+            if chip { v.rect("chip",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if s.mention { p.tint(p.accent,0.18) } else { p.code }), radius: 4.0 }) }) }
             let plain = v.style(ui.Style { color: .Some(ink), font: s.font(t), text_trim: .Cap, skip_text_measure: true })
             v.text_box("text",text,.Fill,.Fill,plain)
             if s.strike { v.col("line",ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("ink",ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v,ink) }) } }
@@ -194,7 +196,7 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
 }
 
 /// The room above a block.
-priv fn gap_before(b: Block, last: Block) -> f32 {
+fn gap_before(b: Block, last: Block) -> f32 {
     match b.kind {
         .Heading => match b.level { 1 => 28.0, 2 => 24.0, _ => 20.0 }
         .Item | .Check => if last.kind is .Item | .Check { 4.0 } else { 8.0 }
@@ -203,20 +205,22 @@ priv fn gap_before(b: Block, last: Block) -> f32 {
 }
 
 /// Where blocks stand. `live` is the end of a reply that is still being written.
-struct Prose { width: f32, key: RowKey, first: u64 = 0, live: bool = false }
+/// `far` has the heights of blocks that are out of sight and only take their room.
+struct Prose { width: f32, key: RowKey, first: u64 = 0, live: bool = false, far: Vec<f32> = [] }
 
 /// The blocks from `from` to `to`, below each other. Each has the key of its place in the message.
 fn prose(s: State, mut v: ui.View<Msg>, p: Paint, blocks: Vec<Block>, from: u64, to: u64, how: Prose, t: Type) {
     for i in from..to {
         if i > from { spacer(mut v,"gap-${how.first+i}",gap_before(blocks[i],blocks[i-1])) }
+        if i < how.far.len() && how.far[i] > 0.0 { v.col_ix(how.first+i,ui.Box { h: .Fixed { pt: how.far[i] } }) { mut v => nothing(mut v) }; continue }
         v.col_ix(how.first+i,ui.Box {}) { mut v => prose_block(s,mut v,p,blocks[i],how.first+i,how,t) }
     }
 }
 
-fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose, t: Type) {
+fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose, plain: Type) {
     let indent = if b.kind is .Heading { 0.0 } else { std.num.min(b.level,8).to_f32()*26.0 }
     let room = std.num.max(40.0,how.width-indent-if b.quoted { 14.5 } else { 0.0 })
-    let t = if b.quoted { Type { ink: p.dim, ..t } } else { t }
+    let t = if b.quoted { Type { ink: p.dim, ..plain } } else { plain }
     if b.quoted {
         v.row("quote",ui.Box { gap: 12.0 }) { mut v =>
             v.rect("bar",ui.Box { w: .Fixed { pt: 2.5 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.edge_strong), radius: 1.0 }) })
@@ -285,8 +289,8 @@ priv fn source_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64,
     let q = p.on(p.code)
     v.col("source",ui.Box { style: frame }) { mut v =>
         v.row("head",ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 5.0 } }) { mut v =>
-            caption(mut v,"language",if b.kind is .Diff { "diff" } else if b.tag == "" { "code" } else { shorten(b.tag,40) },q.dim,13.0,2,true)
-            if how.key.item != "" { copy_chip(mut v,q,"copy-excerpt","Copy",s.chat.copied == copy_name(how.key,.Some(at)),.CopyCode { key: how.key.clone(), block: at }) }
+            caption(mut v,"language",if b.kind is .Diff { "diff" } else if b.tag == "" { "code" } else { shorten(b.tag,40) },q.dim,13.0,ui.FACE_MONO,true)
+            if how.key.item != "" { copy_chip(mut v,Paint { dim: q.text, ..q },"copy-excerpt","Copy",s.chat.copied == copy_name(how.key,.Some(at)),.CopyCode { key: how.key.clone(), block: at }) }
         }
         hairline(mut v,"line",p)
         v.col("text",ui.Box { pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
@@ -332,7 +336,7 @@ fn table(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, width: f32, t: Type)
             if c >= b.cells[i].len() { continue }
             let w: f32 = 1.0
             for span in b.cells[i][c] {
-                if span.math && s.shots.equation(span.text,false,s.dark) is .Some(shot) { w += shot.width*small.size/MATH_SIZE; continue }
+                if span.math && s.shots.equation(span.text,MathLook { display: false, dark: s.dark }) is .Some(shot) { w += shot.width*small.size/MATH_SIZE; continue }
                 w += v.measure_text(shorten(span.text,400),Span { text: "", bold: span.bold || i == 0, code: span.code || span.math, italic: span.italic }.font(small))
             }
             most = std.num.max(most,w)
@@ -388,7 +392,6 @@ fn fit_columns(mut wide: Vec<f32>, room: f32) {
     }
 }
 
-/// A quiet button that says for a moment that it copied.
 /// How wide spans are in one line.
 fn natural_width(mut v: ui.View<Msg>, spans: Vec<Span>, t: Type) -> f32 {
     let sum: f32 = 0.0
@@ -396,6 +399,18 @@ fn natural_width(mut v: ui.View<Msg>, spans: Vec<Span>, t: Type) -> f32 {
     sum
 }
 
+/// How wide the widest line is when spans break at `width`.
+fn broken_width(mut v: ui.View<Msg>, spans: Vec<Span>, t: Type, width: f32) -> f32 {
+    let widest: f32 = 0.0
+    for row in set_lines(mut v,spans,[],t,width) {
+        let sum: f32 = 0.0
+        for run in row { sum += run.width }
+        widest = std.num.max(widest,sum)
+    }
+    std.num.min(widest,width)
+}
+
+/// A quiet button that says for a moment that it copied.
 fn copy_chip(mut v: ui.View<Msg>, p: Paint, key: str, label: str, copied: bool, move msg: Msg) {
     let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
     v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>

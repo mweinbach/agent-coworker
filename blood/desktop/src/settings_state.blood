@@ -83,7 +83,12 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .Telemetry(channel) => s.flip_channel(channel)
         .NoTelemetry => { s.pages.options.channels.clear(); s.effects.push(.Remember) }
         .HiddenFiles => { s.pages.options.hidden_files = !s.pages.options.hidden_files; s.effects.push(.Remember); s.forget_files() }
-        .Developer => { s.pages.options.developer = !s.pages.options.developer; s.effects.push(.Remember) }
+        .Developer => {
+            s.pages.options.developer = !s.pages.options.developer
+            s.feed.developer = s.pages.options.developer
+            s.feed.regroup()
+            s.effects.push(.Remember)
+        }
         .Overflow(config) => if s.save_defaults(loose.object([("config",move config)])) {
             s.pages.reset_text("threshold","${loose.count_at(s.defaults.config,"toolOutputOverflowChars") ?? USUAL_OVERFLOW}")
         }

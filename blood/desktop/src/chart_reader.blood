@@ -41,10 +41,10 @@ fn enlarged_chart(s: State, f: Figure, mut v: ui.View<Msg>, p: Paint) {
 priv fn figure_table(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, width: f32) {
     let cells: Vec<Vec<Vec<Span>>> = [[[Span { text: "" }]]]
     let columns: Vec<markdown.Alignment> = [.Left]
-    for s in f.series { cells[0].push([Span { text: s.name.clone() }]); columns.push(.Right) }
+    for one in f.series { cells[0].push([Span { text: one.name.clone() }]); columns.push(.Right) }
     for i in 0..f.labels.len() {
         let row: Vec<Vec<Span>> = [[Span { text: f.labels[i].clone() }]]
-        for s in f.series { row.push([Span { text: "${exact_text(s.values[i])} ${f.unit}".trim_end() }]) }
+        for one in f.series { row.push([Span { text: "${exact_text(one.values[i])} ${f.unit}".trim_end() }]) }
         cells.push(move row)
     }
     if f.target is .Some(goal) {

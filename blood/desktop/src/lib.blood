@@ -14,9 +14,9 @@
 /// can submit a starter directly and keep permission across launches.
 /// Project defaults are separate from the model override for new chats. Spending
 /// totals cover recently opened root chats and preserve missing prices.
-/// The chat expands one locally validated report series as labeled bars.
-/// Rust can present a line plot. Blood keeps the exact number and category
-/// together at narrow widths. Unsupported axes remain visible as source.
+/// The chat draws reports, charts, equations, handoffs and interactive blocks inside the message. Only a row that is
+/// on the screen is drawn, and text that still streams is read again only from its last finished block.
+/// Pictures from the web are never loaded, and Mermaid diagrams stay code.
 /// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.
 /// Durable Task mode is intentionally absent.

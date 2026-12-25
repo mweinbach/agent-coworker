@@ -4,7 +4,7 @@ namespace desktop
 /// The pictures of the equations between these spans. Nothing when there are none.
 fn State.drawn_math(s: State, spans: Vec<Span>) -> Vec<Option<Shot>> {
     if !spans.any({ one => one.math }) { return [] }
-    [if one.math { s.shots.equation(one.text,false,s.dark) } else { .None } for one in spans]
+    [if one.math { s.shots.equation(one.text,MathLook { display: false, dark: s.dark }) } else { .None } for one in spans]
 }
 
 /// How far the middle of the letters is above the line that they stand on, for a size of 1.
@@ -17,9 +17,9 @@ priv fn reach(shot: Shot, t: Type) -> f32 {
 }
 
 /// A line is as high as the equations in it need.
-fn line_height(line: Vec<Piece>, t: Type) -> f32 {
+fn line_height(line: Vec<Piece>, drawn: Vec<Option<Shot>>, t: Type) -> f32 {
     let half = t.height/2.0
-    for run in line { if run.shot is .Some(shot) { half = std.num.max(half,reach(shot,t)) } }
+    for run in line { if run.is_drawn && drawn[run.span] is .Some(shot) { half = std.num.max(half,reach(shot,t)) } }
     half*2.0
 }
 
@@ -33,7 +33,7 @@ fn inline_equation(mut v: ui.View<Msg>, p: Paint, key: str, tex: str, shot: Shot
 }
 
 fn display_equation(s: State, mut v: ui.View<Msg>, p: Paint, tex: str, t: Type, width: f32) {
-    let .Some(shot) = s.shots.equation(tex,true,s.dark) else {
+    let .Some(shot) = s.shots.equation(tex,MathLook { display: true, dark: s.dark }) else {
         let q = p.on(p.code)
         v.col("source",ui.Box { style: v.style(ui.Style { bg: .Some(p.code), radius: 6.0, border: .Some(p.hairline), border_w: 1.0 }), pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
             set_text(mut v,"tex","$$$$\n$tex\n$$$$",Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: q.text },width-24.0)

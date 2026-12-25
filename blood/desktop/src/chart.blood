@@ -12,8 +12,10 @@ struct Series { name: str, values: Vec<f64> }
 struct Figure { title: str, kind: ChartKind, unit: str, labels: Vec<str>, series: Vec<Series>, target: Option<f64> }
 
 /// What the user changed about a chart. It stays while the message scrolls away and streams on.
+@derive(Copy)
 struct ChartLook { index: Option<u64> = .None, pinned: bool = false, hidden: u64 = 0, kind: Option<ChartKind> = .None, choosing: bool = false }
 
+@derive(Copy)
 enum ChartEdit { Point(u64), Leave, Pin(u64), Release, Toggle(u64), Choose, Kind(ChartKind) }
 
 priv fn chart_word(v: std.json.Value, most: u64) -> Option<str> {
@@ -133,7 +135,7 @@ fn series_ink(p: Paint, j: u64) -> ui.Color {
 }
 
 fn ChatView.look(c: ChatView, key: str) -> ChartLook {
-    for (name,look) in c.charts { if name == key { return look.clone() } }
+    for (name,look) in c.charts { if name == key { return look } }
     ChartLook {}
 }
 
@@ -150,7 +152,7 @@ fn ChatView.edit_chart(mut c: ChatView, key: str, edit: ChartEdit) {
     }
     c.charts.retain { entry => entry.0 != key }
     c.charts.push((key.clone(),move look))
-    if c.charts.len() > 32 { let _ = try c.charts.remove(0) }
+    while c.charts.len() > 32 { c.charts.try_remove(0) }
 }
 
 /// A chart `width` wide. `open` is the message of its "Expand" button, which the big view leaves out.
@@ -329,9 +331,9 @@ priv fn upright(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartL
     }
 }
 
-priv fn category_labels(mut v: ui.View<Msg>, p: Paint, f: Figure, index: u64, w: f32, most: u64) {
+priv fn category_labels(mut v: ui.View<Msg>, p: Paint, f: Figure, index: u64, w: f32, limit: u64) {
     let count = f.labels.len()
-    let most = std.num.max(1,std.num.min(most,(w/44.0).to_u64()))
+    let most = std.num.max(1,std.num.min(limit,(w/44.0).to_u64()))
     let stride = (count+most-1)/most
     v.row("labels",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
         let start: u64 = 0

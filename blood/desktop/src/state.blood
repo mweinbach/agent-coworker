@@ -708,7 +708,7 @@ fn State.select(mut s: State, id: str) {
 }
 
 /// A feed without rows that shows as much as the one before it.
-fn State.new_feed(s: State) -> Feed { Feed { trace: s.trace, now: s.feed.now } }
+fn State.new_feed(s: State) -> Feed { Feed { trace: s.trace, developer: s.pages.options.developer && !s.is_helper(), now: s.feed.now, helper: s.is_helper() } }
 
 fn shorten(s: str, limit: u64) -> str from {} {
     if s.len() <= limit { return s.clone() }

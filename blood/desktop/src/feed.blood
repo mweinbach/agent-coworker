@@ -20,10 +20,14 @@ struct Feed {
     by_item: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     total: u64 = 0,
     skipped: bool = false,
+    /// The transcript of a helper, whose reports come in tags.
+    helper: bool = false,
     expanded: bool = false,
     version: u64 = 0,
-    /// Developers see the notes of the server, and every group of steps starts open.
+    /// Keeps every group of steps open.
     trace: bool = false,
+    /// Also shows notices of the system, and scripts beside the calls that they made.
+    developer: bool = false,
     /// The clock in seconds, the turn that runs, and when it began. 0 when that was before the chat was opened.
     now: u64 = 0,
     turn: str = "",
@@ -67,6 +71,8 @@ struct Row {
     label: str = "",
     text: str = "",
     details: str = "",
+    /// Where the files of a message are, while the app that sent it runs.
+    files: Vec<str> = [],
     /// The blocks that no later word changes, and while a reply streams, what comes after `preview_end`.
     blocks: Vec<Block> = [],
     tail: Vec<Block> = [],
@@ -89,6 +95,11 @@ struct Row {
     began: u64 = 0,
     retryable: bool = false,
     version: u64 = 0,
+    /// Its height when it was last drawn, or 0. A reply that is taller than the page also has the heights of its blocks,
+    /// for the width `drawn_w`.
+    drawn_h: f32 = 0.0,
+    drawn_w: f32 = 0.0,
+    heights: Vec<f32> = [],
 }
 
 /// The block that the view calls `at`: first the settled ones, then those still being written.
@@ -140,7 +151,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     let next = Row {
         turn: turn.clone(), item: item.clone(), role, label: shorten(label, 160),
         text: body[..n].clone(), details: details[..m].clone(), finalized: done,
-        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(),
+        version: f.version + 1, head: row.head, group_fold: row.group_fold, fold: row.fold, hidden: row.hidden, began: row.began, at: row.at, day: row.day, step: step.clone(), drawn_h: row.drawn_h,
     }
     if role is .Agent | .Reason {
         if done { next.blocks = rich_text(next.text) }
@@ -226,7 +237,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             f.record(turn,id,.User,"You",std.text.join(lines,"\n"),"",done)
         }
         "agentMessage" => {
-            f.record(turn,id,.Agent,"Cowork",without_marks(string(data,"text")),"",done)
+            f.record(turn,id,.Agent,"Cowork",without_marks(if f.helper { helper_words(string(data,"text")) } else { string(data,"text") }),"",done)
             if done { f.cite(turn,id,data) }
         }
         "reasoning" => f.record(turn,id,.Reason,"Thinking",string(data,"text"),"",done)
@@ -248,7 +259,8 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             f.record(turn,id,.Checklist,"Plan",body,"",done)
         }
         "error" => f.record(turn,id,.Failure,"Error",string(data,"message"),"",done)
-        "system" | "log" => f.record(turn,id,.Note,"Activity",string(data,"line"),"",done)
+        "system" => f.record(turn,id,.Note,"system",string(data,"line"),"",done)
+        "log" => { let level = string(data,"level"); f.record(turn,id,.Note,if level == "" { "info" } else { level },string(data,"line"),"",done) }
         _ => {}
     }
 }
@@ -282,7 +294,7 @@ fn Feed.regroup(mut f: Feed) {
     let plan: Option<u64> = .None
     for i in 0..f.rows.len() {
         f.rows[i].head = i
-        f.rows[i].hidden = f.rows[i].role is .Note && !f.trace
+        f.rows[i].hidden = f.rows[i].role is .Note && !f.developer
         if f.rows[i].role is .Checklist { if plan is .Some(old) { f.rows[old].hidden = true }; plan = .Some(i) }
         f.hide_script(i)
     }
@@ -294,7 +306,7 @@ fn Feed.regroup(mut f: Feed) {
 /// Settles a row that changed: what it hides, its group, and its height until it is measured.
 priv fn Feed.gather(mut f: Feed, i: u64) {
     if f.loading { return }
-    if f.rows[i].role is .Note { f.rows[i].hidden = !f.trace }
+    if f.rows[i].role is .Note { f.rows[i].hidden = !f.developer }
     if f.rows[i].role is .Checklist {
         for j in 0..i { if f.rows[j].role is .Checklist { f.rows[j].hidden = true } }
     }
@@ -304,7 +316,7 @@ priv fn Feed.gather(mut f: Feed, i: u64) {
 
 /// A script shows as the calls that it made.
 priv fn Feed.hide_script(mut f: Feed, i: u64) {
-    if f.trace || !(f.rows[i].role is .Tool) { return }
+    if f.developer || !(f.rows[i].role is .Tool) { return }
     let .Some(parent) = protocol.code_mode.parent_item_id(f.rows[i].item) else { return }
     let turn = f.rows[i].turn.clone()
     let .Some(at) = f.by_item.get_cloned("${turn.len()}:$turn$parent") else { return }
@@ -314,7 +326,7 @@ priv fn Feed.hide_script(mut f: Feed, i: u64) {
 }
 
 priv fn Feed.sum_up(mut f: Feed, head: u64) {
-    if !f.rows[head].is_step() { let _ = f.list.resize(head,if f.rows[head].hidden { 0.0 } else { estimate_height(f.rows[head]) }); return }
+    if !f.rows[head].is_step() { let _ = f.list.resize(head,if f.rows[head].hidden { 0.0 } else { f.rows[head].likely_height() }); return }
     let g = Group { last: head }
     let tally = Tally {}
     let i = head
@@ -338,7 +350,7 @@ priv fn Feed.sum_up(mut f: Feed, head: u64) {
     g.sentence = tally.sentence()
     f.rows[head].group = move g
     f.prepare(head)
-    let _ = f.list.resize(head,estimate_height(f.rows[head]))
+    let _ = f.list.resize(head,f.rows[head].likely_height())
 }
 
 /// Reads what the open steps of a group show.
@@ -383,6 +395,9 @@ fn estimate_height(row: Row) -> f32 {
     60.0 + 21.0 * lines.to_f32()
 }
 
+/// What it had when it was last drawn is closer than the estimate, so a long reply doesn't jump.
+priv fn Row.likely_height(row: Row) -> f32 { if row.drawn_h > 0.0 { row.drawn_h } else { estimate_height(row) } }
+
 fn Feed.settle(mut f: Feed) {
     if f.follow { let _ = f.list.scroll_to(f.list.rows.total()) }
     else { let _ = f.list.scroll_to(f.list.offset()) }
@@ -397,6 +412,30 @@ fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
         if h.feed.measured(scene,rail.child("body").child("helper")) { changed = true }
     }
     changed
+}
+
+priv fn Feed.keep_heights(mut f: Feed, i: u64, rect: ui.Rect, scene: ui.Scene<Msg>, key: ui.Id) {
+    if rect.h < 2.0*f.measured_h { f.rows[i].heights.clear(); return }
+    if rect.w != f.rows[i].drawn_w { f.rows[i].heights.clear(); f.rows[i].drawn_w = rect.w }
+    let n = std.num.min(f.rows[i].blocks.len(),MAX_BLOCKS)
+    while f.rows[i].heights.len() < n { f.rows[i].heights.push(0.0) }
+    for b in 0..n { if scene.rect_of(key.index(b)) is .Some(r) && r.h.is_finite() { f.rows[i].heights[b] = r.h } }
+}
+
+/// The heights of the blocks of a tall reply that are far outside the page, and 0 for those that have to be drawn.
+fn Feed.far_blocks(f: Feed, at: u64) -> Vec<f32> {
+    let row = f.rows[at]
+    let far: Vec<f32> = []
+    let top = ui.engine.points(f.list.offset().saturating_sub(f.list.rows.top(at)))-256.0
+    let end = top+f.measured_h+512.0
+    let y: f32 = 0.0
+    for b in 0..std.num.min(row.heights.len(),row.blocks.len()) {
+        if b > 0 { y += gap_before(row.blocks[b],row.blocks[b-1]) }
+        let h = row.heights[b]
+        far.push(if y+h < top || y > end { h } else { 0.0 })
+        y += h
+    }
+    far
 }
 
 fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
@@ -424,6 +463,8 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
         let .Some(rect) = scene.rect_of(key.index(i)) else { continue }
         if rect.h < 0.0 || !rect.h.is_finite() || rect.h > 16777216.0 { continue }
         if f.list.resize(i,rect.h) { changed = true }
+        f.rows[i].drawn_h = rect.h
+        if f.rows[i].role is .Agent { f.keep_heights(i,rect,scene,key.index(i)) }
     }
     let offset = f.list.offset()
     f.settle()

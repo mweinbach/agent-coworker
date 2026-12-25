@@ -112,8 +112,7 @@ fn picture_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
             v.col("stage",ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 if ready {
                     let more = std.num.max(0.0001,l.zoom-1.0)
-                    let look = v.style(ui.Style { scale: l.zoom, anchor_x: 0.5-l.x/(r.fit_w*more), anchor_y: 0.5-l.y/(r.fit_h*more) })
-                    v.image_styled("image",ui.Size { w: r.fit_w, h: r.fit_h },shot.image,look)
+                    v.image_styled("image",ui.Size { w: r.fit_w, h: r.fit_h },shot.image,v.style(ui.Style { scale: l.zoom, anchor_x: 0.5-l.x/(r.fit_w*more), anchor_y: 0.5-l.y/(r.fit_h*more) }))
                 } else { caption(mut v,"words",if shot.state == .Failed { "Image unavailable" } else { "Loading image…" },p.dim,14.0,0,false) }
             }
             let held = l.held.is_some()

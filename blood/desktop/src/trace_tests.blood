@@ -70,3 +70,42 @@ test "an error can send its question again once" {
     s.act(.Chat(.RetryTurn(1)))
     assert s.effects.len() == 1
 }
+
+test "developers see the notices of the server, everybody else does not" {
+    let s = State {}
+    s.feed.item("a",std.json.Value.parse(r#"{"id":"n","type":"system","line":"Compacted"}"#) ?? .Null,true)
+    assert s.feed.rows[0].hidden
+    s.act(.Set(.Developer))
+    assert !s.feed.rows[0].hidden && s.new_feed().developer
+    s.act(.Set(.Developer))
+    assert s.feed.rows[0].hidden
+}
+
+test "code has a colour for each word, and comments go on in the next line" {
+    let rows = tinted("let a = \"b\" /* one\n\ntwo */ f(a)\n","ts")
+    assert rows.len() == 3 && rows[1].is_empty()
+    assert rows[0][0].text == "let" && rows[0][0].tint == .Code(.Keyword)
+    assert rows[0][rows[0].len()-1].text == "/* one" && rows[2][0].text == "two */" && rows[2][0].tint == .Code(.Comment)
+    for i in 0..rows.len() { assert std.text.join([one.text.clone() for one in rows[i]],"") == "let a = \"b\" /* one\n\ntwo */ f(a)".lines()[i] }
+    assert tinted("plain words","text").is_empty()
+}
+
+test "a reply much taller than the page draws only what is near it, and scrolling brings the rest" {
+    provide { std.sys.Clock.Live } {
+        let s = State { active: "a", screen: .Chat }
+        s.feed = s.new_feed()
+        let text = std.text.join(["Part $i of the reply.\n\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n```" for i in 0..60],"\n\n")
+        s.feed.record("a","m",.Agent,"Cowork",text,"",true)
+        s.feed.settle()
+        let d = ChatWindow.new(mut s)
+        d.show(mut s)
+        let whole = s.feed.rows[0].drawn_h
+        assert whole > 4000.0 && s.feed.rows[0].heights.len() == 120
+        assert d.says("Part 59 of the reply.") && !d.says("Part 3 of the reply.")
+        assert d.w.node_count() < 1200
+        s.act(.Scroll(-100000.0))
+        d.show(mut s)
+        assert d.says("Part 3 of the reply.") && !d.says("Part 59 of the reply.")
+        assert std.f32.abs(s.feed.rows[0].drawn_h-whole) < 1.0
+    }
+}

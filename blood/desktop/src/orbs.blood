@@ -133,8 +133,8 @@ priv fn fraction(x: f64) -> f64 { x-std.f64.floor(x) }
 
 priv fn ease(x: f64) -> f64 { x*x*(3.0-2.0*x) }
 
-priv fn orb_noise(x: f64, y: f64) -> f64 {
-    let (u,w,x,y) = (ease(fraction(x)),ease(fraction(y)),std.f64.floor(x),std.f64.floor(y))
+priv fn orb_noise(across: f64, down: f64) -> f64 {
+    let (u,w,x,y) = (ease(fraction(across)),ease(fraction(down)),std.f64.floor(across),std.f64.floor(down))
     let above = orb_hash(x,y)*(1.0-u)+orb_hash(x+1.0,y)*u
     let below = orb_hash(x,y+1.0)*(1.0-u)+orb_hash(x+1.0,y+1.0)*u
     above*(1.0-w)+below*w

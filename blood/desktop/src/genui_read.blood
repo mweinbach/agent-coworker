@@ -48,7 +48,7 @@ fn plain_text(v: std.json.Value) -> str {
 }
 
 fn finite(v: std.json.Value) -> Option<f64> {
-    let x = v.as_f64() ?? { let text = v.as_str() ?? return .None; std.num.parse_f64(text.trim()) catch { _ => return .None } }
+    let x = v.as_f64() ?? { let text = v.as_str() ?? return .None; std.num.parse_f64(text.trim()) ?? return .None }
     if x.is_finite() { .Some(x) } else { .None }
 }
 
@@ -312,7 +312,7 @@ priv fn number_in(text: str) -> (Option<f64>,str) {
     while end < clean.len() && (clean.byte(end) >= '0' && clean.byte(end) <= '9' || clean.byte(end) is '.' | '-' | '+') { end += 1 }
     let unit = clean[end..].trim()
     if unit.len() > 12 { return (.None,"") }
-    let x = std.num.parse_f64(clean[..end]) catch { _ => return (.None,"") }
+    let x = std.num.parse_f64(clean[..end]) ?? return (.None,"")
     if x.is_finite() { (.Some(x),unit) } else { (.None,"") }
 }
 

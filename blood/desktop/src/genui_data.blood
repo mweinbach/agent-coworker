@@ -85,7 +85,7 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
         wide.push(std.num.max(h.least,std.num.min(most,420.0)+2.0*px))
     }
     spread(mut wide,g.heads,width-2.0)
-    let q = p.on(p.panel)
+    let q = p.on(p.bg)
     let sorter = n.handler("onSort")
     let click = n.handler("onRowClick")
     let sorted = n.word("sortKey")
@@ -96,12 +96,12 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
     v.col("table",ui.Box { gap: 8.0 }) { mut v =>
         if n.flag("searchable") || g.csv != "" {
             v.row("tools",ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
-                if n.flag("searchable") { v.row("search",ui.Box { w: .Fixed { pt: std.num.min(300.0,width*0.6) } }) { mut v => text_field(mut v,p,b,n,hint,hint,n.handler("onSearch"),"") } }
+                if n.flag("searchable") { v.row("search",ui.Box { w: .Fixed { pt: std.num.min(300.0,width*0.6) } }) { mut v => text_field(mut v,p,b,n,(hint.clone(),hint),n.handler("onSearch"),"") } }
                 v.space()
                 if g.csv != "" { copy_chip(mut v,p,"csv","Copy CSV",s.chat.copied == mark,.Chat(.Live(.Press { block: b.key.clone(), press: Press { copy: g.csv.clone(), mark: mark.clone() } }))) }
             }
         }
-        v.col("frame",ui.Box { style: v.style(ui.Style { bg: .Some(p.panel), radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
+        v.col("frame",ui.Box { style: v.style(ui.Style { bg: .Some(p.bg), radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
             v.row("head",ui.Box { style: fill(mut v,q.soft) }) { mut v =>
                 for c in 0..g.heads.len() {
                     let h = g.heads[c]
@@ -125,7 +125,7 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
             }
             for r in 0..g.rows.len() {
                 let row = g.rows[r]
-                let bg = if row.tone != .Plain { q.tint(hue(p,row.tone),if p.dark { 0.08 } else { 0.05 }) } else if n.flag("striped") && r%2 == 1 { ui.Color.mix_srgb(p.panel,q.soft,0.55) } else { p.panel }
+                let bg = if row.tone != .Plain { q.tint(hue(p,row.tone),if p.dark { 0.08 } else { 0.05 }) } else if n.flag("striped") && r%2 == 1 { ui.Color.mix_srgb(p.bg,q.soft,0.55) } else { p.bg }
                 hairline(mut v,"line-$r",q)
                 v.row("row-$r",ui.Box { style: v.style(ui.Style { bg: .Some(bg), hover_bg: if click == "" { .None } else { .Some(ui.Color.over_srgb(bg,p.text,0.05)) } }), align: .Center }) { mut v =>
                     if click != "" { v.on_click(b.does(click,number(row.index))) }
@@ -295,7 +295,7 @@ priv fn step(mut v: ui.View<Msg>, p: Paint, b: Live, item: std.json.Value, i: u6
         let circle = v.style(ui.Style { bg: .Some(h.ink(p,p.soft)), corners: .Circle, border: .Some(h.ink(p,p.edge_strong)), border_w: 1.0 })
         v.row("mark",ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: circle, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            if h == .Good { symbol(mut v,"tick","check",12.0,p.panel) } else { caption(mut v,"number","${i+1}",if h == .Plain { p.dim } else { p.panel },11.0,ui.FACE_SEMIBOLD,false) }
+            if h == .Good { symbol(mut v,"tick","check",12.0,p.bg) } else { caption(mut v,"number","${i+1}",if h == .Plain { p.dim } else { p.bg },11.0,ui.FACE_SEMIBOLD,false) }
         }
         v.col("words",ui.Box { gap: 1.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
             set_text(mut v,"title",step_title(item),Type { face: if h == .Accent { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ..p.ui_text(if h == .Bad { p.danger } else if h == .Plain { p.dim } else { p.text }) },width-36.0)
@@ -642,7 +642,8 @@ priv fn initials(name: str) -> str {
 }
 
 /// A round sign for a person, with a dot for their state.
-fn avatar(mut v: ui.View<Msg>, p: Paint, key: str, name: str, letters: str, status: str, size: f32, h: Hue = .Plain) {
+fn avatar(mut v: ui.View<Msg>, p: Paint, key: str, who: (str,str), status: str, size: f32, h: Hue = .Plain) {
+    let (name,letters) = who
     let bg = if h == .Plain { p.soft } else { p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 }) }
     v.stack(key,ui.Box.fixed(size,size)) { mut v =>
         v.row("face",ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), corners: .Circle, border: .Some(p.edge), border_w: 1.0 }) }) { mut v =>
@@ -651,7 +652,7 @@ fn avatar(mut v: ui.View<Msg>, p: Paint, key: str, name: str, letters: str, stat
         if status == "" { return }
         let state: Hue = match std.text.ascii_lower_str(status) { "online" | "active" | "available" => .Good, "busy" | "dnd" | "error" => .Bad, "away" | "idle" | "warning" => .Warning, _ => .Plain }
         let small = std.num.clamp(size*0.3,6.0,11.0)
-        v.col("corner",ui.Box { h: .Fill, align: .End, justify: .End }) { mut v => v.rect("dot",ui.Box { w: .Fixed { pt: small }, h: .Fixed { pt: small }, style: v.style(ui.Style { bg: .Some(hue(p,state)), corners: .Circle, border: .Some(p.panel), border_w: 1.5 }) }) }
+        v.col("corner",ui.Box { h: .Fill, align: .End, justify: .End }) { mut v => v.rect("dot",ui.Box { w: .Fixed { pt: small }, h: .Fixed { pt: small }, style: v.style(ui.Style { bg: .Some(hue(p,state)), corners: .Circle, border: .Some(p.bg), border_w: 1.5 }) }) }
     }
 }
 
@@ -674,9 +675,9 @@ fn avatars(mut v: ui.View<Msg>, p: Paint, n: Node) {
     v.stack("people",ui.Box.fixed(size+step*(if more > 0 { shown } else { shown-1 }).to_f32(),size)) { mut v =>
         for i in 0..(if more > 0 { shown+1 } else { shown }) {
             v.row_ix(i,ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: step*i.to_f32() } }) { mut v =>
-                if i == shown { avatar(mut v,p,"more","","+$more","",size) }
-                else if items[i].is_object() { avatar(mut v,p,"one",entry_word(items[i],["name","label"]),"",entry_word(items[i],["status"]),size,tone_named(entry_word(items[i],["tone"]))) }
-                else { avatar(mut v,p,"one",plain_text(items[i]),"","",size) }
+                if i == shown { avatar(mut v,p,"more",("","+$more"),"",size) }
+                else if items[i].is_object() { avatar(mut v,p,"one",(entry_word(items[i],["name","label"]),""),entry_word(items[i],["status"]),size,tone_named(entry_word(items[i],["tone"]))) }
+                else { avatar(mut v,p,"one",(plain_text(items[i]),""),"",size) }
             }
         }
     }

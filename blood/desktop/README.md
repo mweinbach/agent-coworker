@@ -314,6 +314,10 @@ chat-files-pane setup-dismiss home-no-project guided-setup
 sidebar-sections sidebar-asks rename-chat chat-menu chat-menu-sections project-menu link-question
 delete-chat new-section trash-file rail-context rail-sources helper-details notices server-failed
 chat-gone overview-chats
+prose charts chat-failed chat-approval chat-loading chat-offline chat-developer approval-risky ask-steps
+trace-collapsed trace-expanded trace-step trace-image trace-edit trace-live popup-model popup-effort
+gallery image-preview math orbs days scrolled-up sources source-card sent-files stop-helpers
+helper helper-transcript helper-window composer-offline composer-steer composer-commands composer-long
 ```
 
 `--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline

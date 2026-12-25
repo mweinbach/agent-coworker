@@ -145,7 +145,7 @@ priv fn LiveBlocks.make_room(mut b: LiveBlocks) {
         let gone = b.blocks.remove(oldest) ?? return
         if gone.touched { b.kept.push(Live { key: gone.key.clone(), source: gone.source.clone(), done: gone.done, state: gone.state.clone(), touched: true }) }
     }
-    if b.kept.len() > KEPT_STATES { let _ = try b.kept.remove(0) }
+    while b.kept.len() > KEPT_STATES { b.kept.try_remove(0) }
 }
 
 /// Starts the next run. A press goes before new text.
@@ -314,7 +314,7 @@ priv fn hex(c: ui.Color) -> str {
 /// The colours that programs draw with.
 fn Paint.ui_theme(p: Paint) -> protocol.genui.UiTheme {
     protocol.genui.UiTheme {
-        dark: p.dark, bg: hex(p.bg), surface: hex(p.panel), well: hex(p.soft), border: hex(p.edge), text: hex(p.text), muted: hex(p.dim), faint: hex(p.faint),
+        dark: p.dark, bg: hex(p.bg), surface: hex(p.bg), well: hex(p.soft), border: hex(p.edge), text: hex(p.text), muted: hex(p.dim), faint: hex(p.faint),
         accent: hex(p.accent), accent_soft: hex(p.accent_soft), success: hex(p.green), warning: hex(p.warning), danger: hex(p.danger), info: hex(p.info),
         chart: [hex(series_ink(p,j)) for j in 0..6],
     }

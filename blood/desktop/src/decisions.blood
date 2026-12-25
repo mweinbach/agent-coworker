@@ -163,6 +163,7 @@ priv fn State.respond(mut s: State, d: Decision, response: std.json.Value) {
     s.prompt = .Some(move next)
 }
 
+@derive(Copy)
 enum AnswerMove { Pick(u64), Back, Next, Skip, Send }
 
 /// The answers so far: what is picked, then what is typed. A typed answer replaces a single choice.
@@ -194,7 +195,7 @@ fn State.answer_ask(mut s: State, ticket: u64, move how: AnswerMove) {
         .Next => if step+1 < d.asks.len() && s.can_answer(d) { d.step += 1 }
         .Skip => {
             let skip = d.clone()
-            for i in 0..skip.asks.len() { skip.asks[i].picked = []; skip.asks[i].typed = "" }
+            for ask in mut skip.asks { ask.picked = []; ask.typed = "" }
             s.respond(d,skip.reply())
             return
         }

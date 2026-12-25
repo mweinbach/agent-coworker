@@ -13,6 +13,8 @@ enum Sheet {
     Trash(str),
     /// A workflow run of the open chat.
     Run(str),
+    /// Whether to stop the helpers with the turn.
+    StopAll,
 }
 
 fn Sheet.is_open(h: Sheet) -> bool { !(h is .None) }
@@ -155,6 +157,7 @@ fn sheet_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Trash(path) => question(mut v,p,"trash",("Move to Trash","Are you sure you want to move this file to the trash?",path.clone()),"Move to Trash",.Chrome(.ToTrash(path.clone())))
         .Section(_) => section_question(s,mut v,p)
         .Run(id) => run_sheet(s,id,mut v,p)
+        .StopAll => stop_question(s,mut v,p)
     }
 }
 

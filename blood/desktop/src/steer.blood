@@ -19,7 +19,7 @@ fn State.steer(mut s: State) {
     o.push("threadId",loose.text(s.active))
     o.push("turnId",loose.text(s.running))
     o.push("clientMessageId",loose.text(tag))
-    o.push("input",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(text))])]))
+    o.push("input",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(with_mentions(text,s.references)))])]))
     if !s.references.is_empty() {
         let refs: Vec<std.json.Value> = []
         for m in s.references { refs.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))])) }

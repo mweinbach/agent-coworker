@@ -107,7 +107,7 @@ priv fn node_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
         "StatusDot" => status_view(mut v,p,n)
         "Icon" => if named_icon(n.first(["name","icon"])) is .Some(name) { symbol(mut v,"icon",name,n.size("size",16.0,10.0,48.0),n.tone().ink(p,p.dim)) }
         "Kbd" => keys_view(mut v,p,n.keys())
-        "Avatar" => avatar(mut v,p,"avatar",n.first(["name","label"]),n.word("initials"),n.word("status"),n.avatar_size())
+        "Avatar" => avatar(mut v,p,"avatar",(n.first(["name","label"]),n.word("initials")),n.word("status"),n.avatar_size())
         "AvatarGroup" => avatars(mut v,p,n)
         "Stat" => stat_view(mut v,p,n,room)
         "Callout" => callout_view(s,mut v,p,b,n,width)
@@ -252,10 +252,10 @@ fn inner_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, gap: f3
 
 priv fn stack_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
     let kind = n.word("surface")
-    let on = match kind { "card" | "panel" => p.panel, "well" | "soft" => p.soft, _ => p.ground }
-    let q = if on == p.ground { p } else { p.on(on) }
-    let pad = n.space("padding",match kind { "card" | "panel" => 16.0, "well" | "soft" => 12.0, _ => 0.0 })
-    let style = if on == p.ground { ui.StyleId.none() } else if on == p.panel { card_style(mut v,p) } else { v.style(ui.Style { bg: .Some(on), radius: 8.0 }) }
+    let card = kind is "card" | "panel"
+    let q = if card { p.on(p.bg) } else if kind is "well" | "soft" { p.on(p.soft) } else { p }
+    let pad = n.space("padding",if card { 16.0 } else if kind is "well" | "soft" { 12.0 } else { 0.0 })
+    let style = if card { card_style(mut v,p) } else if kind is "well" | "soft" { v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }) } else { ui.StyleId.none() }
     let press = n.press()
     v.col("stack",ui.Box { style, pad: ui.Insets.all(pad), h: if room.tall { .Fill } else { .Hug }, justify: if n.word("justify") == "center" { .Center } else if n.word("justify") == "end" { .End } else { .Start } }) { mut v =>
         if press != "" { v.on_click(b.does(press,.Null)) }
@@ -342,9 +342,9 @@ priv fn card_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
     let press = n.press()
     let toggle = if n.handler("onToggle") == "" { n.handler("onChange") } else { n.handler("onToggle") }
     let edge = if n.flag("active") { hue(p,if h == .Plain { .Accent } else { h }) } else if n.flag("dashed") { p.edge_strong } else { p.edge }
-    let q = p.on(p.panel)
+    let q = p.on(p.bg)
     let pad = n.space("padding",16.0)
-    let style = v.style(ui.Style { bg: .Some(p.panel), radius: 12.0, border: .Some(edge), border_w: if n.flag("active") { 1.5 } else { 1.0 }, hover_bg: if press == "" { .None } else { .Some(q.hover) }, clip_children: folds })
+    let style = v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(edge), border_w: if n.flag("active") { 1.5 } else { 1.0 }, hover_bg: if press == "" { .None } else { .Some(q.hover) }, clip_children: folds })
     v.col("card",ui.Box { style, h: if room.tall { .Fill } else { .Hug } }) { mut v =>
         if press != "" { v.on_click(b.does(press,.Null)) }
         if headed {
@@ -377,7 +377,7 @@ priv fn well_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
     let active = n.flag("active")
     let tone = n.word("tone")
     let h: Hue = if tone != "" { tone_named(tone) } else if active { .Accent } else { .Plain }
-    let ground = if h != .Plain { p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 }) } else if n.word("surface") is "panel" | "card" { p.panel } else { p.soft }
+    let ground = if h != .Plain { p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 }) } else if n.word("surface") is "panel" | "card" { p.bg } else { p.soft }
     let q = p.on(ground)
     let press = n.press()
     let framed = n.flag("border",active || n.flag("dashed")) || press != ""
@@ -428,7 +428,7 @@ priv fn connector_parts(mut v: ui.View<Msg>, p: Paint, to: (bool,bool,bool), lin
     let (across,start,end) = to
     arrow(mut v,"from",across,line,start,end && label == "",dashed,ink)
     if label == "" { return }
-    let style = v.style(ui.Style { bg: .Some(p.panel), radius: 6.0, border: .Some(if h == .Plain { p.edge } else { p.tint(ink,0.35) }), border_w: 1.0 })
+    let style = v.style(ui.Style { bg: .Some(p.bg), radius: 6.0, border: .Some(if h == .Plain { p.edge } else { p.tint(ink,0.35) }), border_w: 1.0 })
     v.row("pill",ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, style, align: .Center, pad: ui.Insets.xy(8.0,0.0) }) { mut v => caption(mut v,"word",label,h.ink(p,p.dim),12.0,0,false) }
     arrow(mut v,"to",across,line,false,end,dashed,ink)
 }

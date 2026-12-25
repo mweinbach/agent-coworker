@@ -42,6 +42,8 @@ enum ChatAction {
     /// The sources of the reply in a row, of all replies, and the page behind another mark.
     Sources(u64), AllSources, Cited(str),
     /// The transcript of a helper: the wheel, the way to its end, and its whole prompt.
+    /// Stops the turn, with or without its helpers.
+    Stop(bool),
     HelperScroll(f32), HelperLatest, Prompt,
 }
 
@@ -58,8 +60,8 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Compare { key, part } => s.open_comparison(key,part)
         .Group(at) => s.fold(at,true)
         .Step(at) => s.fold(at,false)
-        .Raw(at) => s.change_step(at,true,false)
-        .Split(at,on) => s.change_step(at,false,on)
+        .Raw(at) => s.change_step(at,.None)
+        .Split(at,on) => s.change_step(at,.Some(on))
         .CopyStep { key, raw } => if s.same_row(key) && s.feed.rows[key.index].step is .Some(step) && step.detail is .Some(d) {
             s.copy_request = .Some(if raw { d.raw.clone() } else { d.code_text.clone() })
             s.chat.copied = copy_name(key,.Some(if raw { 1 } else { 0 }))
@@ -76,11 +78,12 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
         .Resend => s.resend()
         .DropUnsent => s.chat.unsent = .None
-        .Look(action,stage) => s.look(move action,stage)
+        .Look(step,stage) => s.look(move step,stage)
         .Live(edit) => s.live_action(move edit)
         .Sources(at) => s.show_sources(at)
         .AllSources => s.chat.sources = .None
         .Cited(mark) => if s.popup.card == .Cited { s.popup.key = move mark }
+        .Stop(all) => { s.chrome.sheet = .None; s.stop_turn(all) }
         .HelperScroll(dy) => for h in mut s.helper { h.feed.pan(dy) }
         .HelperLatest => for h in mut s.helper { h.feed.follow = true; h.feed.settle() }
         .Prompt => for h in mut s.helper { h.chat.asked_open = !h.chat.asked_open }
@@ -113,7 +116,7 @@ fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                     if day != "" { day_mark(mut v,p,day) }
                     if row.is_step() { turn_activity(s,mut v,p,i,width); return }
                     let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
-                    message(s,row,i,mut v,p,Prose { width, key: move key })
+                    message(s,row,i,mut v,p,Prose { width, key: move key, far: s.feed.far_blocks(i) })
                 }
                 // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
                 v.on_input() { move e => transcript_event(move e,helper) }

@@ -79,3 +79,13 @@ test "another chat closes the helper of the one before, and a late answer does n
     s.act(.Rail(.Agent("")))
     assert s.helper.is_empty()
 }
+
+test "a report of a helper reads as text, whatever is in it" {
+    let words = helper_words("Done.<agent_report>{\"status\":\"blocked\",\"summary\":\"No key.\\nAsk for one.\",\"filesChanged\":[\"a.md\"],\"filesRead\":[1,2]}</agent_report>")
+    assert words.contains("**Report to main agent** · blocked\n\n> No key.\n> Ask for one.")
+    assert words.contains("**Files changed:** `a.md`") && words.contains("**Files read:** 2 files") && !words.contains("agent_report")
+    assert helper_words("<workflow_result>\"All good\"</workflow_result>").trim() == "All good"
+    assert helper_words("<workflow_result>{\"a\":1}</workflow_result>").contains("```json")
+    assert helper_words("<agent_report>oops</agent_report>").contains("```text\noops")
+    assert helper_words("<agent_report>never closed") == "<agent_report>never closed"
+}

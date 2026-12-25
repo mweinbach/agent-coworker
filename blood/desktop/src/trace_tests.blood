@@ -107,5 +107,11 @@ test "a reply much taller than the page draws only what is near it, and scrollin
         d.show(mut s)
         assert d.says("Part 3 of the reply.") && !d.says("Part 59 of the reply.")
         assert std.f32.abs(s.feed.rows[0].drawn_h-whole) < 1.0
+        // Another width measures all of it again.
+        d.w.input_with(mut s,.Resize { width: 700.0, height: 1700.0 },draw,on_scene)
+        d.show(mut s)
+        d.show(mut s)
+        let row = s.feed.rows[0]
+        assert row.drawn_w < 700.0 && row.heights.len() == 120 && !d.says("Part 59 of the reply.")
     }
 }

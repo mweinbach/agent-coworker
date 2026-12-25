@@ -278,6 +278,7 @@ fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv const TREE_STEP: f32 = 29.0
 
 /// How far the drawing of the tree is: the rows that may still come, the next one, and how many were left out before it.
+@derive(Copy)
 priv struct TreeDraw { left: u64, next: u64 = 0, out: u64 = 0 }
 
 /// Whether the next row is drawn. Rows far from the visible part only keep their room.

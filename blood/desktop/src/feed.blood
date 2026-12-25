@@ -16,6 +16,8 @@ struct Feed {
     follow: bool = true,
     list: ui.VList = ui.VList.from(MAX_FEED_ROWS,0,[],[],500.0,128.0),
     measured_h: f32 = 500.0,
+    /// The width at the last measurement.
+    page_w: f32 = 0.0,
     by_item: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     total: u64 = 0,
     skipped: bool = false,
@@ -415,12 +417,18 @@ fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     changed
 }
 
-priv fn Feed.keep_heights(mut f: Feed, i: u64, rect: ui.Rect, scene: ui.Scene<Msg>, key: ui.Id) {
-    if rect.h < 2.0*f.measured_h { f.rows[i].heights.clear(); return }
-    if rect.w != f.rows[i].drawn_w { f.rows[i].heights.clear(); f.rows[i].drawn_w = rect.w }
+/// Says whether another drawing is needed, for another width. While a panel slides, the old heights do.
+priv fn Feed.keep_heights(mut f: Feed, i: u64, rect: ui.Rect, is_moving: bool, scene: ui.Scene<Msg>, key: ui.Id) -> bool {
+    if rect.h < 2.0*f.measured_h { f.rows[i].heights.clear(); return false }
+    if f.rows[i].heights.is_empty() { f.rows[i].drawn_w = rect.w }
+    else if rect.w != f.rows[i].drawn_w {
+        if !is_moving { f.rows[i].heights.clear() }
+        return true
+    }
     let n = std.num.min(f.rows[i].blocks.len(),MAX_BLOCKS)
     while f.rows[i].heights.len() < n { f.rows[i].heights.push(0.0) }
     for b in 0..n { if scene.rect_of(key.index(b)) is .Some(r) && r.h.is_finite() { f.rows[i].heights[b] = r.h } }
+    false
 }
 
 /// The heights of the blocks of a tall reply that are far outside the page, and 0 for those that have to be drawn.
@@ -446,6 +454,8 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
     if !box.h.is_finite() || !box.w.is_finite() || box.h <= 0.0 || box.w <= 0.0 { return false }
     let at = f.list.shown()
     let changed = false
+    let is_moving = box.w != f.page_w
+    f.page_w = box.w
     if std.f32.abs(f.measured_h-box.h) >= 1.0 {
         let old = f.list.offset()
         f.measured_h = std.num.clamp(box.h,1.0,4096.0)
@@ -464,7 +474,7 @@ fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>, place: ui.Id) -> bool {
         if rect.h < 0.0 || !rect.h.is_finite() || rect.h > 16777216.0 { continue }
         if f.list.resize(i,rect.h) { changed = true }
         f.rows[i].drawn_h = rect.h
-        if f.rows[i].role is .Agent { f.keep_heights(i,rect,scene,key.index(i)) }
+        if f.rows[i].role is .Agent && f.keep_heights(i,rect,is_moving,scene,key.index(i)) { changed = true }
     }
     let offset = f.list.offset()
     f.settle()

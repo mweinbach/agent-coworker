@@ -547,7 +547,7 @@ priv fn Rig.play_previews(mut r: Rig, mut t: Samples) needs { PerfHost } {
 
 priv fn Rig.file_place(mut r: Rig) -> (f32,f32) { (r.size.w-300.0,r.size.h*0.55) }
 
-priv fn read_perf_table(path: str, stamp: u64) -> Completion needs { std.sys.Clock } {
+priv fn read_perf_table(path: str, stamp: u64) -> Completion {
     .Document { stamp, result: try document(path,std.bytes.of_str(perf_table())) }
 }
 
@@ -620,7 +620,7 @@ priv fn perf_answer(chat: str, items: u64) -> str {
         let rows: Vec<std.json.Value> = [
             loose.object([("type",loose.text("userMessage")),("id",loose.text("u-$tag")),("content",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(PERF_ASK))])]))]),
             loose.object([("type",loose.text("reasoning")),("id",loose.text("r-$tag")),("mode",loose.text("summary")),("text",loose.text("**Planning** Read the feed builder, patch the virtual-row cache, then measure."))]),
-            perf_step("t1-$tag","read_file",file.clone(),loose.object([("lines",number(288))]),""),
+            perf_step("t1-$tag","read_file",file,loose.object([("lines",number(288))]),""),
             if edit { perf_step("t2-$tag","edit_file",file,loose.object([("status",loose.text("applied")),("filesChanged",number(1))]),PERF_CHANGE) }
             else { perf_step("t2-$tag","bash",loose.object([("command",loose.text("cargo test -p cowork-desktop"))]),loose.object([("exitCode",number(0)),("stdout",loose.text(std.text.repeat("test result: ok. 412 passed; 0 failed\n",6)))]),"") },
             loose.object([("type",loose.text("agentMessage")),("id",loose.text("a-$tag")),("text",loose.text(if n%4 == 3 { PERF_MATH } else { PERF_CODE }))]),

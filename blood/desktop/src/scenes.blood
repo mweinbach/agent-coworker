@@ -97,6 +97,7 @@ setup-workspace-ready
 setup-provider
 setup-provider-permission
 setup-provider-expanded
+setup-provider-key
 setup-defaults
 setup-starters
 project-files
@@ -261,9 +262,9 @@ fn fixture(name: str) -> State {
         welcome.effects.clear()
         return welcome
     }
-    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-defaults" | "setup-starters" {
+    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-provider-key" | "setup-defaults" | "setup-starters" {
         s.screen = .Onboarding
-        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" => 2, "setup-defaults" => 3, _ => 4 }
+        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-provider-key" => 2, "setup-defaults" => 3, _ => 4 }
         s.setup.reached = s.setup.step
         s.setup_models.grants = client.Startup { providers: [.Openai,.Anthropic], settings: true, mcp: true }
         s.setup_models.root = s.root.clone()
@@ -271,6 +272,10 @@ fn fixture(name: str) -> State {
             s.setup_models.grants = client.Startup {}
             s.act(.SetupModel(.Expand("openai")))
             if name == "setup-provider-permission" { s.act(.SetupModel(.Request)) }
+        }
+        if name == "setup-provider-key" {
+            s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#) ?? .Null)
+            s.act(.SetupModel(.Expand("anthropic")))
         }
         if s.setup.step >= 3 {
             s.setup.step = 3

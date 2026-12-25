@@ -1,9 +1,10 @@
 /// A bounded second worker owns Office parsing, image decoding and GenUI evaluation.
 /// Neither the sidecar socket nor the native run loop waits on these operations.
-/// The worker has the clock service only. Its inputs are untrusted bytes.
+/// The worker has the clock, and reads the list of fonts once. Its inputs are untrusted bytes.
 namespace desktop
 
 enum Work {
+    Word { stamp: u64, read: WordRead, is_new: bool },
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
     Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
@@ -14,13 +15,15 @@ enum Work {
 enum WorkerInput { Job(Work), Page(OfficeRequest) }
 
 enum Completion {
+    Word { stamp: u64, is_new: bool, result: WordResult },
     Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places) needs { std.sys.Clock, std.sys.Fs } {
+    let fonts: Option<Vec<drawing_fonts.Installed>> = .None
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
         while true {
@@ -32,6 +35,12 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     finish_page(move request,workbooks.Clock { seconds })
                 }
                 .Job(job) => match move job {
+                    .Word { stamp, read, is_new } => {
+                        if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                        read.author = author.clone()
+                        read.origin = std.sys.Clock.wall().ns.to_u64()
+                        Completion.Word { stamp, is_new, result: open_word(move read,fonts ?? []) }
+                    }
                     .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                     .Inspect { stamp, path, bytes } => {
                         let result = try inspect_asset(path,move bytes)
@@ -50,6 +59,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
 
 fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
+        .Word { stamp, is_new, result } => s.word_ready(stamp,is_new,move result)
         .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }
@@ -58,6 +68,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
                 .Ok(file) => {
                     if !s.flush_editor() { return }
                     if s.preview.dirty { s.error = "Save a copy or discard edits before changing files."; return }
+                    s.close_word()
                     s.preview = move file
                     s.screen = .Preview
                     s.answer.set("")
@@ -93,6 +104,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         let .Err(e) = requests.try_send(.Job(move task)) else { continue }
         let .Job(task) = match move e { .Full { item } | .Closed { item } => move item } else { continue }
         match move task {
+            .Word { .. } => { s.browser.busy = false; s.word.file.asked = .None; s.error = "A previous file is still opening. Try again." }
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
             .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }

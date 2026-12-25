@@ -1,0 +1,338 @@
+/// The toolbar of the Word editor, the small bar over a document that is read, and their menus.
+namespace desktop
+
+/// A color with its name, as six digits.
+priv struct Swatch { name: str, value: str, rgb: u32 }
+
+priv fn Swatch.paint(s: Swatch) -> drawing.Color { drawing.Color.rgb((s.rgb >> 16).to_u8(),(s.rgb >> 8 & 255).to_u8(),(s.rgb & 255).to_u8()) }
+
+priv const COLORS: [Swatch; 16] = [
+    Swatch { name: "Black", value: "000000", rgb: 0x000000 }, Swatch { name: "Dark gray", value: "404040", rgb: 0x404040 },
+    Swatch { name: "Gray", value: "7F7F7F", rgb: 0x7F7F7F }, Swatch { name: "Light gray", value: "BFBFBF", rgb: 0xBFBFBF },
+    Swatch { name: "Dark red", value: "C00000", rgb: 0xC00000 }, Swatch { name: "Red", value: "FF0000", rgb: 0xFF0000 },
+    Swatch { name: "Orange", value: "ED7D31", rgb: 0xED7D31 }, Swatch { name: "Gold", value: "BF9000", rgb: 0xBF9000 },
+    Swatch { name: "Green", value: "37864B", rgb: 0x37864B }, Swatch { name: "Teal", value: "008080", rgb: 0x008080 },
+    Swatch { name: "Light blue", value: "2E9BD6", rgb: 0x2E9BD6 }, Swatch { name: "Blue", value: "1F5FBF", rgb: 0x1F5FBF },
+    Swatch { name: "Navy", value: "1F3863", rgb: 0x1F3863 }, Swatch { name: "Purple", value: "7030A0", rgb: 0x7030A0 },
+    Swatch { name: "Pink", value: "C2185B", rgb: 0xC2185B }, Swatch { name: "Brown", value: "7B4A1E", rgb: 0x7B4A1E },
+]
+/// The colors that Word has for highlighting.
+priv const HIGHLIGHTS: [Swatch; 8] = [
+    Swatch { name: "Yellow", value: "yellow", rgb: 0xFFFF00 }, Swatch { name: "Green", value: "green", rgb: 0x00FF00 },
+    Swatch { name: "Turquoise", value: "cyan", rgb: 0x00FFFF }, Swatch { name: "Pink", value: "magenta", rgb: 0xFF00FF },
+    Swatch { name: "Gray", value: "lightGray", rgb: 0xC0C0C0 }, Swatch { name: "Gold", value: "darkYellow", rgb: 0x808000 },
+    Swatch { name: "Red", value: "red", rgb: 0xFF0000 }, Swatch { name: "Blue", value: "blue", rgb: 0x0000FF },
+]
+priv const FONTS: [str; 10] = ["Aptos","Arial","Calibri","Cambria","Courier New","Garamond","Georgia","Helvetica","Times New Roman","Verdana"]
+priv const SIZES: [u64; 14] = [8,9,10,11,12,14,16,18,20,24,28,36,48,72]
+priv const ZOOMS: [u64; 6] = [50,75,100,125,150,200]
+const TABLE_ROWS: u64 = 6
+const TABLE_COLUMNS: u64 = 8
+
+@derive(Copy,Eq)
+priv enum BarItem { Undo, Redo, Line(u64), Style, Font, Size, Bold, Italic, Underline, Strike, Ink, Highlight, Bullets, Numbers, Align, Insert, Table, Review, Notes, Find, Zoom }
+
+priv fn BarItem.width(i: BarItem) -> f32 { match i { .Line(_) => 9.0, .Style => 136.0, .Font => 112.0, .Size => 70.0, _ => CONTROL } }
+
+/// The parts of the toolbar in rows, since a narrow pane has no room for all in one.
+priv fn bar_rows(room: f32, in_table: bool) -> Vec<Vec<BarItem>> {
+    let all: Vec<BarItem> = [.Undo,.Redo,.Line(0),.Style,.Font,.Size,.Line(1),.Bold,.Italic,.Underline,.Strike,.Ink,.Highlight,.Line(2),.Bullets,.Numbers,.Align,.Line(3),.Insert]
+    if in_table { all.push(.Table) }
+    for item in [BarItem.Review,.Notes,.Find,.Zoom] { all.push(item) }
+    let rows: Vec<Vec<BarItem>> = [[]]
+    let used: f32 = 0.0
+    for item in all {
+        let gap: f32 = if item is .Font | .Size { 5.0 } else { 1.0 }
+        if used+item.width()+gap > room && used > 0.0 {
+            rows.push([])
+            used = 0.0
+        }
+        // A line at the edge of a row parts nothing.
+        if item is .Line(_) && used == 0.0 { continue }
+        rows[rows.len()-1].push(item)
+        used += item.width()+gap
+    }
+    rows
+}
+
+fn word_toolbar(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let rows = bar_rows(width-16.0,d.in_table)
+    v.col("toolbar",ui.Box { gap: 2.0, pad: ui.Insets.xy(8.0,5.0) }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i,ui.Box { h: .Fixed { pt: if i == 0 { 32.0 } else { CONTROL } }, align: .Center, gap: 1.0 }) { mut v =>
+                for item in rows[i] { bar_item(s,d,mut v,p,item) }
+            }
+        }
+    }
+}
+
+priv fn tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move does: WordAction) { glyph(mut v,p,key,name,label,on,.Word(move does)) }
+
+priv fn bar_item(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint, item: BarItem) {
+    let look = d.look
+    match item {
+        .Line(n) => v.row("line-$n",ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 16.0 }, justify: .Center }) { mut v =>
+            v.rect("line",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
+        }
+        .Undo => if d.session.can_undo() { tool(mut v,p,"undo","undo-2","Undo",false,.Undo) } else { glyph_off(mut v,p,"undo","undo-2") }
+        .Redo => if d.session.can_redo() { tool(mut v,p,"redo","redo-2","Redo",false,.Redo) } else { glyph_off(mut v,p,"redo","redo-2") }
+        .Style => bar_choice(mut v,p,s,"style","Paragraph style",capital(if look.style == "" { "Mixed" } else { look.style.clone() }),136.0) { style_rows(d) }
+        .Font => bar_choice(mut v,p,s,"font","Font",look.font ?? "Mixed",112.0) { font_rows(d) }
+        .Size => bar_choice(mut v,p,s,"size","Font size",if look.size is .Some(n) { size_words(n) } else { "–" },70.0) { size_rows(d) }
+        .Bold => tool(mut v,p,"bold","bold","Bold",look.bold,.Toggle(.Bold))
+        .Italic => tool(mut v,p,"italic","italic","Italic",look.italic,.Toggle(.Italic))
+        .Underline => tool(mut v,p,"underline","underline","Underline",look.underline,.Toggle(.Underline))
+        .Strike => tool(mut v,p,"strike","strikethrough","Strikethrough",look.strike,.Toggle(.Strike))
+        .Ink => card_button(mut v,p,s,"ink","baseline","Text color",.WordColor,226.0)
+        .Highlight => card_button(mut v,p,s,"highlight","highlighter","Highlight",.WordHighlight,226.0)
+        .Bullets => tool(mut v,p,"bullets","list","Bulleted list",look.list == .Some(.Bullet),.List(.Bullet))
+        .Numbers => tool(mut v,p,"numbers","list-ordered","Numbered list",look.list == .Some(.Number),.List(.Number))
+        .Align => left_menu(mut v,p,s,"align",align_icon(look.align),"Alignment") { align_rows(d) }
+        .Insert => {
+            glyph_popup(mut v,p,"insert","plus","Insert",s.popup.key is "word-insert" | "word-sizes") { at => Popup { key: "word-insert", at, items: insert_rows(at) } }
+        }
+        .Table => left_menu(mut v,p,s,"table","table","Table") { table_rows(false) }
+        .Review => left_menu(mut v,p,s,"review","file-pen","Review") { review_rows(d) }
+        .Notes => tool(mut v,p,"notes","message-square","Comments and changes",d.shows_notes(),.Notes)
+        .Find => tool(mut v,p,"find","search","Find and replace",d.find.is_some(),.Find(.Toggle))
+        .Zoom => left_menu(mut v,p,s,"zoom","zoom-in","Zoom") { zoom_rows(d) }
+    }
+}
+
+@inline
+priv fn left_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, items: || -> Vec<MenuItem>) {
+    glyph_popup(mut v,p,key,name,label,s.popup.key == "word-$key") { at => Popup { key: "word-$key", at, items: items() } }
+}
+
+priv fn card_button(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, card: Card, width: f32) {
+    glyph_popup(mut v,p,key,name,label,s.popup.key == "word-$key") { at => Popup { key: "word-$key", at, card, width } }
+}
+
+/// A choice as the toolbar has them: filled, without an edge.
+@inline
+priv fn bar_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: || -> Vec<MenuItem>) {
+    let is_open = s.popup.key == "word-$key"
+    let style = v.style(ui.Style {
+        bg: .Some(if is_open { p.pressed } else { p.soft }), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.edge_strong), radius: 8.0,
+        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.row("$key-gap",ui.Box { w: .Fixed { pt: width+4.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
+            v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
+            v.describe(if is_open { ui.EXPANDED } else { 0u8 },value)
+            opens_popup(mut v) { at => Popup { key: "word-$key", at, items: items(), width: at.w } }
+            v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+                v.decorative()
+                caption(mut v,"value",value,p.text,14.0,0,true)
+                symbol(mut v,"arrow","chevron-down",14.0,p.dim)
+            }
+        }
+    }
+}
+
+/// Word stores the names of its own headings in small letters.
+priv fn capital(name: str) -> str {
+    if name == "" { return "" }
+    let end: u64 = 1
+    while !name.is_char_boundary(end) { end += 1 }
+    "${name[..end].upper()}${name[end..]}"
+}
+
+/// Half points show, and others are rounded to them.
+priv fn size_words(size: f64) -> str {
+    let halves = std.f64.round(std.num.clamp(size,0.0,4000.0)*2.0).to_u64()
+    if halves % 2 == 0 { "${halves/2}" } else { "${halves/2}.5" }
+}
+
+priv fn align_icon(align: Option<doc_edit.Align>) -> str { match align { .Some(.Center) => "align-center", .Some(.Right) => "align-right", .Some(.Justify) => "align-justify", _ => "align-left" } }
+
+priv fn style_rows(d: WordDoc) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    for style in d.styles { rows.push(MenuItem { label: capital(style.name), msg: .Word(.Style(style.name.clone())), checked: style.name == d.look.style }) }
+    rows
+}
+
+priv fn font_rows(d: WordDoc) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    let now = if d.look.font is .Some(font) { font.clone() } else { "" }
+    if now != "" && !FONTS.any({ f => f == now }) { rows.push(MenuItem { label: now.clone(), msg: .Word(.Dismiss), checked: true }) }
+    for name in FONTS { rows.push(MenuItem { label: "$name", msg: .Word(.Text(doc_edit.TextFormat { font: .Some("$name") })), checked: name == now }) }
+    rows
+}
+
+priv fn size_rows(d: WordDoc) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    for size in SIZES {
+        let points = size.to_f64()
+        rows.push(MenuItem { label: "$size", msg: .Word(.Text(doc_edit.TextFormat { size: .Some(points) })), checked: d.look.size == .Some(points) })
+    }
+    rows
+}
+
+priv fn align_rows(d: WordDoc) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    for (name,align) in [("Align left",doc_edit.Align.Left),("Center",.Center),("Align right",.Right),("Justify",.Justify)] {
+        rows.push(MenuItem { label: "$name", icon: align_icon(.Some(align)), checked: d.look.align == .Some(align), msg: .Word(.Paragraph(doc_edit.ParaFormat { align: .Some(align) })) })
+    }
+    rows.push(MenuItem { label: "Increase indent", icon: "indent-increase", msg: .Word(.Indent(.More)), group: .Some("") })
+    rows.push(MenuItem { label: "Decrease indent", icon: "indent-decrease", msg: .Word(.Indent(.Less)) })
+    for (name,spacing) in [("Single spacing",1.0f64),("1.15 spacing",1.15),("1.5 spacing",1.5),("Double spacing",2.0)] {
+        rows.push(MenuItem { label: "$name", msg: .Word(.Paragraph(doc_edit.ParaFormat { line_spacing: .Some(spacing) })), group: if spacing == 1.0 { .Some("") } else { .None } })
+    }
+    rows.push(MenuItem { label: "Space after paragraph", msg: .Word(.Paragraph(doc_edit.ParaFormat { space_after: .Some(8.0) })), group: .Some("") })
+    rows.push(MenuItem { label: "No space after paragraph", msg: .Word(.Paragraph(doc_edit.ParaFormat { space_after: .Some(0.0) })) })
+    rows
+}
+
+/// The keys of a command as this system writes them. `with` has `o` for Option or Alt, and `s` for Shift.
+priv fn keys(with: str, key: str) -> str {
+    if std.os.macos() { return "${if with.contains("o") { "⌥" } else { "" }}${if with.contains("s") { "⇧" } else { "" }}⌘$key" }
+    "Ctrl+${if with.contains("o") { "Alt+" } else { "" }}${if with.contains("s") { "Shift+" } else { "" }}$key"
+}
+
+priv fn insert_rows(at: ui.Rect) -> Vec<MenuItem> {
+    // The sizes for a table take the place of the menu, below the same button.
+    [
+        MenuItem { label: "Table…", icon: "table", msg: .Popup(.Open(word_sizes(at))) }
+        MenuItem { label: "Picture…", icon: "image", msg: .Word(.ChoosePicture) }
+        MenuItem { label: "Link…", icon: "link", keys: keys("","K"), msg: .Word(.Link(.Open)) }
+        MenuItem { label: "Comment", icon: "message-square", keys: keys("o","M"), msg: .Word(.Comment(.New)) }
+        MenuItem { label: "Page break", icon: "minus", keys: keys("","↩"), msg: .Word(.PageBreak), group: .Some("") }
+    ]
+}
+
+fn word_sizes(at: ui.Rect) -> Popup { Popup { key: "word-sizes", at, card: .WordTable, width: TABLE_COLUMNS.to_f32()*23.0+23.0 } }
+
+priv fn table_rows(is_part: bool) -> Vec<MenuItem> {
+    [
+        MenuItem { label: "Insert row above", msg: .Word(.Table(.RowAbove)), group: if is_part { .Some("") } else { .None } }
+        MenuItem { label: "Insert row below", msg: .Word(.Table(.RowBelow)) }
+        MenuItem { label: "Insert column left", msg: .Word(.Table(.ColumnLeft)) }
+        MenuItem { label: "Insert column right", msg: .Word(.Table(.ColumnRight)) }
+        MenuItem { label: "Delete row", msg: .Word(.Table(.DeleteRow)), group: .Some("") }
+        MenuItem { label: "Delete column", msg: .Word(.Table(.DeleteColumn)) }
+        MenuItem { label: "Delete table", danger: true, msg: .Word(.Table(.DeleteTable)) }
+    ]
+}
+
+priv fn review_rows(d: WordDoc) -> Vec<MenuItem> {
+    let none = d.changes.is_empty()
+    [
+        MenuItem { label: "Track changes", checked: d.session.is_tracking(), msg: .Word(.Track) }
+        MenuItem { label: "Show changes", checked: d.session.shows_changes(), msg: .Word(.ShowChanges) }
+        MenuItem { label: "Accept all changes", icon: "check", disabled: none, msg: .Word(.Settle { verdict: .Accept, edit: .None }), group: .Some("") }
+        MenuItem { label: "Reject all changes", icon: "x", disabled: none, msg: .Word(.Settle { verdict: .Reject, edit: .None }) }
+    ]
+}
+
+priv fn zoom_rows(d: WordDoc) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = [MenuItem { label: "Fit width", checked: d.view.zoom == .Width, msg: .Word(.Zoom(.Width)) }]
+    for n in ZOOMS { rows.push(MenuItem { label: "$n%", checked: d.view.zoom == .Percent(n), msg: .Word(.Zoom(.Percent(n))) }) }
+    rows
+}
+
+/// What the right button offers on a page.
+fn word_context(d: WordDoc) -> Vec<MenuItem> {
+    let has_text = d.session.has_selection()
+    let link = d.look.link ?? ""
+    let rows: Vec<MenuItem> = []
+    if d.is_editable { rows.push(MenuItem { label: "Cut", icon: "scissors", keys: keys("","X"), disabled: !has_text, msg: .Word(.Cut) }) }
+    rows.push(MenuItem { label: "Copy", icon: "copy", keys: keys("","C"), disabled: !has_text, msg: .Word(.Copy) })
+    if d.is_editable {
+        rows.push(MenuItem { label: "Paste", icon: "clipboard-paste", keys: keys("","V"), msg: .Word(.Paste { is_plain: false }) })
+        rows.push(MenuItem { label: "Paste as plain text", keys: keys("s","V"), msg: .Word(.Paste { is_plain: true }) })
+        rows.push(MenuItem { label: "Comment", icon: "message-square", msg: .Word(.Comment(.New)), group: .Some("") })
+        rows.push(MenuItem { label: if link == "" { "Link…" } else { "Edit link…" }, icon: "link", keys: keys("","K"), msg: .Word(.Link(.Open)) })
+    }
+    if opens_outside(link) { rows.push(MenuItem { label: "Open link", icon: "external-link", msg: .Word(.OpenLink), group: if d.is_editable { .None } else { .Some("") } }) }
+    if d.is_editable && d.in_table { for row in table_rows(true) { rows.push(row.clone()) } }
+    rows
+}
+
+/// The bar over a document that is only read.
+fn word_reading_bar(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    v.row("toolbar",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 1.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+        caption(mut v,"place",word_place(d),p.dim,13.0,0,true)
+        if !d.page_notes.is_empty() {
+            left_menu(mut v,p,s,"notes","info","Drawn differently from Word") {
+                let rows: Vec<MenuItem> = []
+                for note in d.page_notes { rows.push(MenuItem { label: note.clone(), msg: .Word(.Dismiss), group: if rows.is_empty() { .Some("Drawn differently from Word") } else { .None } }) }
+                rows
+            }
+        }
+        tool(mut v,p,"find","search","Find",d.find.is_some(),.Find(.Toggle))
+        left_menu(mut v,p,s,"zoom","zoom-in","Zoom") { zoom_rows(d) }
+    }
+}
+
+fn word_place(d: WordDoc) -> str {
+    let (page,count) = (d.page_here()+1,d.page_count)
+    let more = if d.is_complete { "" } else { "+" }
+    if d.view.width < 420.0 && d.view.width > 0.0 { "$page / $count$more" } else { "Page $page of $count$more" }
+}
+
+// The cards
+
+fn word_card_height(card: Card) -> f32 {
+    match card {
+        .WordColor | .WordHighlight => 12.0+MENU_ROW+6.0+22.0+(if card == .WordColor { 28.0 } else { 0.0 })+12.0
+        .WordTable => 12.0+22.0+TABLE_ROWS.to_f32()*21.0+10.0
+        _ => 0.0
+    }
+}
+
+fn word_card(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
+    if s.word.doc.is_empty() { return }
+    let d: view WordDoc = s.word.doc[0]
+    match card {
+        .WordColor => swatches(mut v,p,"Automatic",COLORS,d.look.color,true)
+        .WordHighlight => swatches(mut v,p,"No highlight",HIGHLIGHTS,d.look.highlight,false)
+        .WordTable => table_picker(d,mut v,p)
+        _ => {}
+    }
+}
+
+priv fn painted(is_ink: bool, value: str) -> Msg {
+    let value: Option<str> = .Some("$value")
+    .Word(.Text(if is_ink { doc_edit.TextFormat { color: move value } } else { doc_edit.TextFormat { highlight: move value } }))
+}
+
+priv fn swatches(mut v: ui.View<Msg>, p: Paint, none: str, all: [Swatch], now: Option<drawing.Color>, is_ink: bool) {
+    v.col("colors",ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        nav(mut v,p,"none",none,now.is_none(),painted(is_ink,"none"))
+        for row in 0..(all.len()+7)/8 {
+            v.row_ix(row,ui.Box { gap: 4.0 }) { mut v =>
+                for i in row*8..std.num.min(row*8+8,all.len()) {
+                    let one: view Swatch = all[i]
+                    let is_now = now == .Some(one.paint())
+                    let style = v.style(ui.Style {
+                        bg: .Some(color(one.rgb)), radius: 5.0, border: .Some(if is_now { p.focus } else { p.edge_strong }), border_w: if is_now { 2.0 } else { 1.0 },
+                        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+                    })
+                    v.button_box("color-$i","${one.name}",.Fixed { pt: 22.0 },.Fixed { pt: 22.0 },style,painted(is_ink,one.value))
+                    v.describe(if is_now { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+                }
+            }
+        }
+    }
+}
+
+priv fn table_picker(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+    let TableSize { rows, columns } = d.table_size
+    v.col("sizes",ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        caption(mut v,"size",if rows == 0 { "Choose a size" } else { "$rows ${if rows == 1 { "row" } else { "rows" }}, $columns ${if columns == 1 { "column" } else { "columns" }}" },p.dim,12.0,1,true)
+        for y in 0..TABLE_ROWS {
+            v.row_ix(y,ui.Box { gap: 3.0 }) { mut v =>
+                for x in 0..TABLE_COLUMNS {
+                    let is_in = y < rows && x < columns
+                    let style = v.style(ui.Style {
+                        bg: .Some(if is_in { p.tint(p.accent,0.35) } else { p.soft }), radius: 3.0, border: .Some(if is_in { p.accent } else { p.edge }), border_w: 1.0,
+                        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+                    })
+                    v.button_box("size-$x","${y+1} by ${x+1}",.Fixed { pt: 20.0 },.Fixed { pt: 18.0 },style,.Word(.NewTable { rows: y+1, columns: x+1 }))
+                    v.on_input() { move e => if e.kind is .Move { .Send(.Word(.TableSize { rows: y+1, columns: x+1 })) } else { .Pass } }
+                }
+            }
+        }
+    }
+}

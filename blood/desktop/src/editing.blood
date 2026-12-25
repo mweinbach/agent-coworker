@@ -145,6 +145,7 @@ fn State.write_copy(mut s: State, stamp: u64, move ready: Document) needs { std.
 }
 
 fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.word_shows() { word_screen(s,mut v,p); return }
     let d = s.preview
     let compact = v.vp().w < 880.0
     v.col("preview",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(18.0,10.0) }) { mut v =>
@@ -372,7 +373,7 @@ fn prepare_export_file(d: Document) -> Document fails { FileError } {
 }
 
 test "undo, redo and re-export are specific to the selected office block" {
-    let s = fixture("word-editor")
+    let s = fixture("slides-editor")
     let index = s.preview.picked ?? 0
     let before = s.preview.value(index)
     s.edit.set("New paragraph")

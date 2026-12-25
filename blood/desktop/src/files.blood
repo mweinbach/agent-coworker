@@ -51,6 +51,7 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
     if !dir && !s.flush_editor() { return }
     if !dir && s.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
     if !dir && full == s.preview.path && s.preview.dirty { s.screen = .Preview; return }
+    if !dir && s.word_open() && s.preview.dirty { s.leave_word(.Open(full)); return }
     if !dir && s.preview.dirty { s.error = "Save a copy or discard your edits before opening another file."; return }
     let encoded = ""
     std.url.encode_component(mut encoded,full)
@@ -111,6 +112,7 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     }
     if body.len() > MAX_FILE { s.error = "This preview exceeds 12 MiB. Attach the file to ask about it."; return }
     s.browser.busy = true
+    if is_word_file(q.value) { s.work.push(.Word { stamp: q.stamp, read: WordRead { path: q.value.clone(), bytes: move body }, is_new: true }); return }
     s.work.push(.Inspect { stamp: q.stamp, path: q.value.clone(), bytes: move body })
 }
 

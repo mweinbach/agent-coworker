@@ -28,8 +28,6 @@ thread-window
 utility
 files
 comparison-csv
-word
-word-editor
 sheet-editor
 slides-editor
 updates
@@ -121,7 +119,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,WORD_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -179,7 +177,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
     .Some(select)
 }
 
-fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     if args.len == 1 && args[0] == "--list-scenes" {
         if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(scene_names(),"\n")}\n"))).is_err() { return 2 }
         return 0
@@ -188,6 +186,8 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     let .Some(sel) = scene_args(args) else { std.sys.Stdio.eprintln("Use --list-scenes or --scene NAME --tree PATH --snap PATH."); return 2 }
     let s = fixture(sel.scene)
     if sel.scene != "light" { s.dark = sel.dark }
+    // Documents are drawn with the fonts of this computer.
+    if s.word_open() { provide { system_fonts.Files } { let _ = s.word_scene(sel.scene,installed_fonts(),ui.Size { w: sel.width.to_f32(), h: sel.height.to_f32() }) } }
     s.resolve_fixture_jobs()
     s.feed.settle()
     if sel.time { return benchmark(mut s,sel) }
@@ -203,6 +203,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         for _ in 0..sel.frames {
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
+            if provide { system_fonts.Files } { s.word_scene_step(w,1.0) } { s.word_upload(mut sh); w.invalidate() }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
         if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
@@ -318,6 +319,7 @@ fn fixture(name: str) -> State {
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
     if s.desktop_page_scene(name) { return s }
+    provide { drawing_fonts.FontFiles.Nothing } { if s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -332,7 +334,7 @@ fn fixture(name: str) -> State {
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
         "editor-undo" | "sheet-dirty" => {
-            s.load_office_scene(if name == "sheet-dirty" { "sheet-editor" } else { "word-editor" })
+            s.load_office_scene(if name == "sheet-dirty" { "sheet-editor" } else { "slides-editor" })
             s.edit.set("Studio schedule")
             s.commit_edit()
             if name == "editor-undo" { s.act(.UndoFile) }
@@ -377,8 +379,7 @@ fn fixture(name: str) -> State {
         "quick-compose" => { s.active = ""; s.feed = Feed {}; s.mode = .Quick; s.draft.set("Summarize this project in one paragraph") }
         "thread-compact" => s.mode = .Thread
         "unsaved-before-close" | "discard-edits" => {
-            s.load_office_scene("word-editor")
-            s.edit.set("An unfinished paragraph")
+            provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_scene("word-editor",[],ui.Size { w: 1200.0, h: 800.0 }) }
             if name == "discard-edits" { s.act(.ResetFile) } else { s.act(.Quit) }
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
@@ -455,7 +456,7 @@ fn fixture(name: str) -> State {
                 s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
         }
-        "comparison-csv" | "sheet-editor" | "slides-editor" | "word" | "word-editor" => s.load_office_scene(name)
+        "comparison-csv" | "sheet-editor" | "slides-editor" => s.load_office_scene(name)
         "activity" => { s.running = "turn"; s.screen = .Activity }
         "thread-window" => { s.side = false; s.mode = .Thread }
         "approval" => {
@@ -485,7 +486,7 @@ fn fixture(name: str) -> State {
             s.info = "Choose a file in this project."
         }
         "editor-dirty" => {
-            s.load_office_scene("word-editor")
+            s.load_office_scene("slides-editor")
             s.edit.set("The revised date is Friday.")
             s.commit_edit()
         }
@@ -595,6 +596,7 @@ priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
         let guard = visualization.RunawayGuard.new()
         for job in jobs {
             let value = match job {
+                .Word { stamp, read, is_new } => Completion.Word { stamp, is_new, result: open_word(read.clone(),[]) }
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
                     let result = try inspect_asset(path,bytes.clone())
@@ -656,7 +658,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let host = ui.FakeShell {}
             let settled = for _ in 0..15 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
-                if !state.feed.measured(w) { break true }
+                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) }
+                if !state.feed.measured(w) && !is_moved { break true }
                 w.invalidate()
             } else { false }
             let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)
@@ -674,7 +677,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
                 return 1
             }
             if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
-            if name is "word" | "sheet-editor" | "slides-editor" | "comparison" | "comparison-csv" | "word-editor" {
+            if name is "sheet-editor" | "slides-editor" | "comparison" | "comparison-csv" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
             if name is "genui-card" | "genui" | "genui-toggle" | "genui-svg" {

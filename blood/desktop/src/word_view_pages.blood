@@ -1,0 +1,326 @@
+/// The pages of a document on screen. They are drawn in strips, so that a typed letter draws only the lines that changed,
+/// and the caret, the selection and the marks of comments and searches lie over the pictures and never wait for them.
+namespace desktop
+
+/// Points between two pages, and beside the widest one.
+const PAGE_GAP: f64 = 16.0
+const PAGE_MARGIN: f64 = 18.0
+/// Points on screen for each point of the document at 100 %.
+const FULL_SIZE: f64 = 96.0/72.0
+/// The height of a strip in pixels of the screen.
+priv const STRIP: u64 = 256
+/// Strips that are kept. A window has room for 256 pictures, and other parts of it need some.
+priv const MAX_STRIPS: u64 = 144
+/// The widest strip in pixels.
+priv const MAX_STRIP_WIDTH: f64 = 8192.0
+
+@derive(Copy,Eq)
+enum PageZoom { Width, Percent(u64) }
+
+/// Where the pages are in the pane, in points on the screen.
+@derive(Copy,Eq)
+struct PageView {
+    zoom: PageZoom = .Width
+    /// The size of the pane. Nothing is drawn until it is known.
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// Pixels for each point of the screen.
+    device: f64 = 1.0
+    left: f64 = 0.0
+    top: f64 = 0.0
+}
+
+/// A page, or a part of one, in the pane.
+@derive(Copy,Eq)
+struct PageSpot { index: u64, x: f64, y: f64, w: f64, h: f64 }
+
+fn PageView.scale(v: PageView, pages: doc_layout.Pages) -> f64 {
+    match v.zoom {
+        .Width => std.num.clamp((v.width-2.0*PAGE_MARGIN)/std.num.max(pages.widest(),1.0),0.25,FULL_SIZE*1.3)
+        .Percent(n) => n.to_f64()/100.0*FULL_SIZE
+    }
+}
+
+/// The top of a page, from the top of all of them.
+fn PageView.page_top(v: PageView, pages: doc_layout.Pages, page: u64) -> f64 { pages.above(page)*v.scale(pages)+page.to_f64()*PAGE_GAP+PAGE_GAP/2.0 }
+
+fn PageView.whole_height(v: PageView, pages: doc_layout.Pages) -> f64 {
+    if pages.is_empty() { return PAGE_GAP }
+    let last = pages.len()-1
+    let (_,h) = pages.size(last)
+    v.page_top(pages,last)+h*v.scale(pages)+PAGE_GAP/2.0
+}
+
+fn PageView.whole_width(v: PageView, pages: doc_layout.Pages) -> f64 { std.num.max(v.width,pages.widest()*v.scale(pages)+2.0*PAGE_MARGIN) }
+
+fn PageView.snap(v: PageView, x: f64) -> f64 { std.f64.round(x*v.device)/v.device }
+
+fn PageView.spot(v: PageView, pages: doc_layout.Pages, page: u64) -> PageSpot {
+    let (w,h) = pages.size(page)
+    let scale = v.scale(pages)
+    let x = (v.whole_width(pages)-w*scale)/2.0-v.left
+    PageSpot { index: page, x: v.snap(x), y: v.snap(v.page_top(pages,page)-v.top), w: v.snap(w*scale), h: v.snap(h*scale) }
+}
+
+/// The last page that begins above a place of the whole, with half of the gap before it.
+fn PageView.page_at(v: PageView, pages: doc_layout.Pages, y: f64) -> u64 {
+    let on: u64 = 0
+    let below = pages.len()
+    while on+1 < below {
+        let middle = (on+below)/2
+        if v.page_top(pages,middle)-PAGE_GAP/2.0 <= y { on = middle } else { below = middle }
+    }
+    on
+}
+
+/// The pages in view, or none before the pane has a size.
+fn PageView.shown(v: PageView, pages: doc_layout.Pages) -> Vec<PageSpot> {
+    let out: Vec<PageSpot> = []
+    if v.height <= 0.0 || v.width <= 0.0 { return out }
+    let page = v.page_at(pages,v.top)
+    while page < pages.len() {
+        let spot = v.spot(pages,page)
+        if spot.y >= v.height { break }
+        if spot.y+spot.h > 0.0 { out.push(spot) }
+        page += 1
+    }
+    out
+}
+
+/// The page and the place on it, in its points, for a place in the pane.
+fn PageView.place(v: PageView, pages: doc_layout.Pages, x: f64, y: f64) -> (u64,f64,f64) {
+    let page = v.page_at(pages,v.top+y)
+    let spot = v.spot(pages,page)
+    let scale = v.scale(pages)
+    (page,(x-spot.x)/scale,(y-spot.y)/scale)
+}
+
+/// Keeps the pages in the pane.
+fn PageView.settle(mut v: PageView, pages: doc_layout.Pages) {
+    v.top = std.num.clamp(v.top,0.0,std.num.max(0.0,v.whole_height(pages)-v.height))
+    v.left = std.num.clamp(v.left,0.0,std.num.max(0.0,v.whole_width(pages)-v.width))
+}
+
+/// Scrolls until a place can be seen. One that is far away lands in the upper part of the pane.
+fn PageView.reveal(mut v: PageView, pages: doc_layout.Pages, at: doc_session.PageRect) {
+    if v.height <= 1.0 { return }
+    let pad = std.num.min(28.0,v.height/4.0)
+    let scale = v.scale(pages)
+    let y = v.page_top(pages,at.page)+at.rect.y*scale
+    let tall = at.rect.h*scale
+    if y+tall < v.top-v.height || y > v.top+2.0*v.height { v.top = y-v.height/3.0 }
+    else if y-pad < v.top { v.top = y-pad }
+    else if y+tall+pad > v.top+v.height { v.top = y+tall+pad-v.height }
+    let whole = v.whole_width(pages)
+    if whole <= v.width+1.0 { v.left = 0.0 }
+    else {
+        let (w,_) = pages.size(at.page)
+        let x = (whole-w*scale)/2.0+at.rect.x*scale
+        if x-pad < v.left { v.left = x-pad }
+        else if x+pad > v.left+v.width { v.left = x+pad-v.width }
+    }
+    v.settle(pages)
+}
+
+/// A piece of a page as a picture.
+struct Strip {
+    page: u64
+    row: u64
+    /// Pixels for each point of the page.
+    scale: f64
+    width: u64
+    height: u64
+    background: drawing.Color
+    /// The steps that it shows.
+    ops: Vec<drawing.Op>
+    /// The layout that the steps were last compared with.
+    version: u64
+    /// Whether the page looks different now.
+    is_old: bool
+    picture: Option<drawing.Picture>
+    image: ui.ImageId
+}
+
+/// The drawn strips of a document.
+struct Paper {
+    strips: Vec<Strip>
+    raster: drawing_raster.Raster
+    /// Pictures of the window that nothing shows any more.
+    unused: Vec<ui.ImageId> = []
+}
+
+fn Paper.new() -> Paper { Paper { strips: [], raster: drawing_raster.Raster.new() } }
+
+/// A strip to draw: its place, and its steps by their numbers on the page.
+priv struct StripJob { page: u64, row: u64, steps: Vec<u64> }
+
+priv fn row_height(row: u64, height: u64) -> u64 { std.num.min(STRIP,height-row*STRIP) }
+
+priv fn same_steps(kept: Vec<drawing.Op>, ops: Vec<drawing.Op>, steps: Vec<u64>) -> bool {
+    if kept.len() != steps.len() { return false }
+    for i in 0..steps.len() { if kept[i] != ops[steps[i]] { return false } }
+    true
+}
+
+/// Which steps of a page each of its strips needs. A step in several strips is in each of them.
+priv fn steps_by_row(page: drawing.Page, scale: f64, rows: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..rows { out.push([]) }
+    if rows == 0 { return out }
+    for i in 0..page.ops.len() {
+        let .Some(area) = drawing_raster.op_area(page.ops[i]) else { continue }
+        let from = std.num.clamp(std.f64.floor((area.y*scale-1.0)/STRIP.to_f64()),0.0,rows.to_f64()).to_u64()
+        let to = std.num.clamp(std.f64.floor(((area.y+area.h)*scale+1.0)/STRIP.to_f64()),-1.0,rows.to_f64()-1.0)
+        if to < 0.0 { continue }
+        for row in from..to.to_u64()+1 { out[row].push(i) }
+    }
+    out
+}
+
+fn Paper.find(p: Paper, page: u64, row: u64, scale: f64) -> Option<u64> {
+    for i in 0..p.strips.len() {
+        let s: view Strip = p.strips[i]
+        if s.page == page && s.row == row && s.scale == scale { return .Some(i) }
+    }
+    .None
+}
+
+/// Draws the next strip in view that isn't drawn as the page is now, beginning on the page of the caret. False when all are.
+fn Paper.draw_next(
+    mut p: Paper, mut session: doc_session.Session, mut fonts: drawing_text.TextFonts, v: PageView, first: Option<u64>,
+) -> bool needs { drawing_fonts.FontFiles } {
+    let scale = v.scale(session.pages(mut fonts))*v.device
+    let spots = v.shown(session.pages(mut fonts))
+    if first is .Some(page) { spots.sort_by { a,b => (if a.index == page { 0u64 } else { a.index+1 }).cmp(if b.index == page { 0u64 } else { b.index+1 }) } }
+    let version = session.layout_version()
+    for spot in spots {
+        let index = spot.index
+        let first_row = (std.num.max(0.0,0.0-spot.y)*v.device/STRIP.to_f64()).to_u64()
+        let last_row = (std.num.max(0.0,std.num.min(v.height-spot.y,spot.h))*v.device/STRIP.to_f64()).to_u64()
+        let job: Option<StripJob> = .None
+        // Rows are looked up first. Only when one is missing or its layout is another one, the steps are sorted.
+        let is_done = true
+        for row in first_row..last_row+1 {
+            if row*STRIP >= (spot.h*v.device).to_u64() { break }
+            if p.find(index,row,scale) is .Some(at) && p.strips[at].version == version && !p.strips[at].is_old { continue }
+            is_done = false
+        }
+        if is_done { continue }
+        let .Some(placed) = session.page(mut fonts,index) else { continue }
+        let page: view drawing.Page = placed.page
+        let width = std.num.clamp(std.f64.round(page.width*scale),1.0,MAX_STRIP_WIDTH)
+        let height = std.num.max(std.f64.round(page.height*scale),1.0).to_u64()
+        let rows = (height+STRIP-1)/STRIP
+        let steps = steps_by_row(page,scale,rows)
+        for s in mut p.strips {
+            if s.page != index || s.scale != scale || s.version == version || s.row >= rows { continue }
+            s.version = version
+            s.is_old = s.width != width.to_u64() || s.height != row_height(s.row,height) || s.background != page.background || !same_steps(s.ops,page.ops,steps[s.row])
+        }
+        for row in first_row..std.num.min(last_row+1,rows) {
+            if p.find(index,row,scale) is .Some(at) && !p.strips[at].is_old { continue }
+            job = .Some(StripJob { page: index, row, steps: steps[row].clone() })
+            break
+        }
+        let .Some(todo) = job else { continue }
+        let ops: Vec<drawing.Op> = []
+        for i in todo.steps { ops.push(page.ops[i].clone()) }
+        let strip = Strip {
+            page: index, row: todo.row, scale, width: width.to_u64(), height: row_height(todo.row,height), background: page.background,
+            ops: ops.clone(), version, is_old: false, picture: .None, image: ui.ImageId.none(),
+        }
+        let sheet = drawing.Page {
+            width: width/scale, height: strip.height.to_f64()/scale, background: page.background,
+            ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0,0.0-(todo.row*STRIP).to_f64()/scale), ops: move ops })],
+        }
+        drawing_pictures.read_svg_glyphs(mut fonts,sheet.ops)
+        fonts.read_pictures(sheet.ops)
+        let options = drawing_raster.Options { scale, max_side: MAX_STRIP_WIDTH.to_u64() }
+        strip.picture = .Some(p.raster.draw(sheet,session.pictures(),fonts,options) catch { drawing_raster.Error { .. } => drawing.Picture { width: 0, height: 0, rgba: [] } })
+        p.put(move strip)
+        return true
+    }
+    p.drop_others(scale)
+    false
+}
+
+/// Takes in a strip, in the place of the one before it.
+priv fn Paper.put(mut p: Paper, move strip: Strip) {
+    if p.find(strip.page,strip.row,strip.scale) is .Some(at) {
+        strip.image = p.strips[at].image
+        p.strips[at] = move strip
+        return
+    }
+    let page = strip.page
+    p.strips.push(move strip)
+    if p.strips.len() <= MAX_STRIPS { return }
+    // The one that is farthest from here is the last to be seen again.
+    let far: u64 = 0
+    for i in 0..p.strips.len() { if apart(p.strips[i].page,page) > apart(p.strips[far].page,page) { far = i } }
+    p.drop_at(far)
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { std.num.max(a,b)-std.num.min(a,b) }
+
+priv fn Paper.drop_at(mut p: Paper, at: u64) {
+    let .Ok(old) = try p.strips.remove(at) else { return }
+    if !old.image.is_none() { p.unused.push(old.image) }
+}
+
+/// The pictures of another zoom stay until those of the new one are there.
+priv fn Paper.drop_others(mut p: Paper, scale: f64) {
+    let i: u64 = 0
+    while i < p.strips.len() {
+        if p.strips[i].scale == scale { i += 1; continue }
+        p.drop_at(i)
+    }
+}
+
+/// Everything goes, such as when the document is another one.
+fn Paper.clear(mut p: Paper) {
+    while !p.strips.is_empty() { p.drop_at(p.strips.len()-1) }
+    p.raster = drawing_raster.Raster.new()
+}
+
+/// Hands the finished pictures to the window. True if there were any.
+fn Paper.upload(mut p: Paper, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    let is_changed = false
+    for id in p.unused { win.release_image(id) }
+    p.unused.clear()
+    for s in mut p.strips {
+        let .Some(picture) = std.mem.take(mut s.picture) else { continue }
+        s.image = win.replace_image(s.image,picture.rgba.view_of(),picture.width,picture.height)
+        is_changed = true
+    }
+    is_changed
+}
+
+/// Puts something at a place of the pane, also partly outside of it. The layout knows no negative places, so what lies above or
+/// left of the pane is cut off in a smaller box, which holds it by its other corner.
+@inline
+fn put_at(mut v: ui.View<Msg>, key: str, at: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    let (x,y) = (std.num.min(at.x,0.0),std.num.min(at.y,0.0))
+    v.col(key,ui.Box { h: .Fill, pad: ui.Insets { left: at.x-x, top: at.y-y } }) { mut v =>
+        let cut = v.style(ui.Style { clip_children: true })
+        v.col("cut",ui.Box { w: .Fixed { pt: at.w+x }, h: .Fixed { pt: at.h+y }, justify: .End, align: .End, style: cut }) { mut v =>
+            v.col("at",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, min_w: at.w, min_h: at.h }) { mut v => body(mut v) }
+        }
+    }
+}
+
+/// Draws the strips of a page that are ready. `scale` is points on the screen for a point of the page, and `height` that of the pane.
+fn Paper.strips_of(p: Paper, mut v: ui.View<Msg>, spot: PageSpot, scale: f64, height: f32) {
+    for i in 0..p.strips.len() {
+        let s: view Strip = p.strips[i]
+        if s.page != spot.index || s.image.is_none() { continue }
+        // A strip of another zoom is stretched for the short time until it is replaced.
+        let k = scale/s.scale
+        let top = (spot.y+(s.row*STRIP).to_f64()*k).to_f32()
+        let size = ui.Size { w: (s.width.to_f64()*k).to_f32(), h: (s.height.to_f64()*k).to_f32() }
+        if top >= height || top+size.h <= 0.0 { continue }
+        put_at(mut v,"strip-$i",ui.Rect.new(spot.x.to_f32(),top,size.w,size.h)) { mut v =>
+            v.image("strip",size,s.image)
+            v.decorative()
+        }
+    }
+}

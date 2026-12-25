@@ -10,7 +10,8 @@ fn State.issue(mut s: State, method: str, data: std.json.Value, thread: str, val
     s.serial += 1
     let id = "desktop-${s.serial}"
     let frame = client.request(.Text(id.clone()),method,data)
-    if frame.len() > 2097152 { s.error = "This request is too large."; return false }
+    // A saved document goes along whole.
+    if frame.len() > 2097152 && method != WORD_SAVE { s.error = "This request is too large."; return false }
     s.pending.insert(id,Pending { method: method.clone(), thread: thread.clone(), value: value.clone(), stamp: s.generation })
     s.effects.push(.Send(frame))
     true
@@ -57,6 +58,7 @@ fn State.closed(mut s: State, reason: str) {
     s.cancel_attachment_send()
     s.usage = UsageBook {}
     s.pending.clear()
+    s.word.file.disconnect()
     s.chat_range.seeking = .None
     s.effects.clear()
     s.starting = false
@@ -234,8 +236,8 @@ fn State.switch_model(mut s: State, provider: str) {
 }
 
 fn State.receive(mut s: State, raw: str) {
-    if raw.len() > 16 * 1024 * 1024 {
-        s.error = "The server response is larger than 16 MiB. Reconnect to load a smaller session."
+    if raw.len() > 40 * 1024 * 1024 {
+        s.error = "The server response is larger than 40 MiB. Reconnect to load a smaller session."
         s.reconnect = true
         return
     }
@@ -261,6 +263,7 @@ fn State.receive(mut s: State, raw: str) {
 fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
     if is_backup_rpc(p) { s.backup_failed(p); return }
+    if is_word_rpc(p) { s.word_failed(p,message); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
         if p.thread != s.active || p.stamp != s.generation { return }
         if p.method == BUDGET_METHOD && p.value == s.usage.editor.saving { s.budget_failed() }
@@ -323,6 +326,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
+    if is_word_rpc(p) { s.word_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
     if project_policy(p.method) { s.behavior_result(p,v); return }
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
@@ -467,6 +471,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         s.usage_event(method,p)
         return
     }
+    if method == "cowork/workspace/fileChanged" { s.word_changed_on_disk(p); return }
     if string(p,"threadId") != s.active || s.active == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")

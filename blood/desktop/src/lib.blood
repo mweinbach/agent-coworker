@@ -172,19 +172,22 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let results = std.sync.Channel.new<Completion>(2)
         defer inputs.release()
         defer results.release()
+        let author = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? "Cowork"
+        let places = font_places()
         scope {
-            let processor = fork { background(inputs,results) }
+            let processor = fork { background(inputs,results,author,places) }
             let io = fork { worker.run(options) }
             while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                r.set_idle_wait_ms(if s.word.has_work || s.word_busy() || s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
                 if !r.next(mut s, shell, window, update) { s.quit = true; break }
                 let dirty = s.pump(worker)
                 if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
                 let reflow = false
                 s.feed.settle()
-                if (s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+                if (s.word_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
                     if s.clipboard(mut slot.sh) { dirty = true }
+                    if s.word_in_window(mut slot.sh,slot.session.scene) { dirty = true }
                     s.images(mut slot.sh)
                     s.remote.update_image(mut slot.sh)
                     reflow = s.feed.measured(slot.session.scene)
@@ -252,6 +255,9 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             .Attach => { s.choose(.Files); dirty = true }
             .StarterFiles => { s.choose(.Starters); dirty = true }
             .SaveCopy => { s.save_as(); dirty = true }
+            .WordSaveAs => { s.word_save_as(); dirty = true }
+            .WordPicture => { s.word_choose_picture(); dirty = true }
+            .Reveal(path) => if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not show this file in its folder."; dirty = true }
             .WriteCopy { stamp, prepared } => { s.write_copy(stamp,move prepared); dirty = true }
             .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }

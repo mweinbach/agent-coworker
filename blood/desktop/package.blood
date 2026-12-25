@@ -11,8 +11,11 @@ Package {
         Dep { name: "updater", caps: [.Fs] }
         Dep { name: "svg" }
         Dep { name: "office_previews" }
+        Dep { name: "doc_edit" }
         Dep { name: "doc_files" }
         Dep { name: "doc_layout" }
+        Dep { name: "doc_session" }
+        Dep { name: "documents" }
         Dep { name: "slide_files" }
         Dep { name: "slide_layout" }
         Dep { name: "workbooks" }
@@ -24,6 +27,8 @@ Package {
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_formulas" }
         Dep { name: "office_files" }
+        Dep { name: "office_html" }
+        Dep { name: "system_fonts", caps: [.Fs] }
         Dep { name: "image" }
         Dep { name: "visualization" }
         Dep { name: "js_compile" }

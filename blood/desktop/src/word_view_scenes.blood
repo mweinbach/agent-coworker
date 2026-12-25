@@ -1,0 +1,170 @@
+/// The sample document of the Word scenes, which is the one of the Rust desktop, and their open menus.
+namespace desktop
+
+const WORD_SCENES: str = """
+word
+word-editor
+word-style
+word-color
+word-table
+word-insert
+word-context
+word-find
+word-paste
+word-review
+word-scrolled
+word-link
+word-comment
+word-protected
+word-older
+word-locked
+word-leave
+"""
+
+const WORD_NOW: str = "2026-03-02T09:30:00Z"
+
+/// What a browser puts on the clipboard.
+priv const WEB_PAGE: str = r##"<h1 style="font-family:Arial">Studio visit</h1>
+<p style="font-family:Georgia;font-size:14px;color:#444">Finch Films showed us <b>two rooms</b>, with
+<a href="https://example.com/rooms">photos online</a> and <span style="background:#ffff00">a quote for March</span>.</p>
+<ol><li>Room A<ul><li>Daylight</li><li>Seats four</li></ul></li><li>Room B</li></ol>
+<table border="1"><tr><th>Room</th><th>Day rate</th><th>Notes</th></tr>
+<tr><td>A</td><td style="text-align:right">$900</td><td rowspan="2" style="vertical-align:middle;background:#eef4fa">Both need a deposit</td></tr>
+<tr><td>B</td><td style="text-align:right">$650</td></tr></table>
+<blockquote>We can hold either room for a week.</blockquote>
+<pre>room = "A"
+hold(room, days=7)</pre>"##
+
+priv const REPORT: str = """
+# Event film: two quotes
+
+Alder Studio and Finch Films both quoted for one day of event capture. Each includes a two-person crew, on-site recording, and one edited highlight film.
+
+## Recommendation
+
+Choose **Finch Films**. It costs $700 more, and it delivers the first cut five business days earlier with one more round of revisions.
+
+## Comparison
+
+| | Alder Studio | Finch Films |
+| --- | --- | --- |
+| Fee | $6,500 | $7,200 |
+| First cut | 10 business days | 5 business days |
+| Revisions | 1 round | 2 rounds |
+| Extra revisions | Not quoted | Not quoted |
+
+## Next steps
+
+- Ask both teams for the price of an extra revision.
+- Confirm the crew for the event day.
+- Put the review dates in [the shared calendar](https://example.com/calendar).
+
+The first cut decides the choice. With Finch, the team can review the film in the week after the event. With Alder, the review starts two weeks after it, and a second round costs extra.
+"""
+
+priv fn choose(mut s: doc_session.Session, words: str) {
+    let found = s.matches(words)
+    if !found.is_empty() { s.select(found[0]) }
+}
+
+/// The bytes of the sample as they are on disk.
+priv fn sample_file(mut fonts: drawing_text.TextFonts) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { documents.Error } {
+    documents.create(mut fonts,doc_edit.NewDocument { markdown: .Some("$REPORT") },doc_edit.EditOptions {},office_files.Progress.new())?.bytes
+}
+
+priv fn sample_changes(mut s: doc_session.Session) fails { doc_session.Error } {
+    s.set_date(WORD_NOW)
+    choose(mut s,"$700 more")
+    s.comment("Is that before tax?")?
+    let id = if s.comments().is_empty() { "" } else { s.comments()[0].id.clone() }
+    s.reply(id,"Both fees are before tax.")?
+    s.set_tracking(true)?
+    choose(mut s,"costs extra")
+    s.insert("has no price yet")?
+    s.set_tracking(false)?
+    choose(mut s,"Choose Finch Films")
+}
+
+/// Opens the sample with what the scene is about. `installed` are the fonts to use beside the bundled ones.
+fn State.word_scene(mut s: State, name: str, installed: Vec<drawing_fonts.Installed>, size: ui.Size) -> bool needs { drawing_fonts.FontFiles } {
+    if !WORD_SCENES.lines().any({ line => line == name }) { return false }
+    s.screen = .Preview
+    s.popup = Popup {}
+    if name == "word-locked" {
+        s.preview = Document { path: std.path.join(s.root,"Salaries.docx"), kind: .Word }
+        s.word.file.locked = .Some(WordLocked { path: s.preview.path.clone(), bytes: [], is_wrong: true })
+        return true
+    }
+    s.open_sample(name,installed) catch { doc_session.Error { message, .. } => { s.error = message; return true } }
+    if name == "word" { return true }
+    let w = ui.Scene.open<Msg>(8192,size.w,size.h)
+    let host = ui.FakeShell {}
+    for _ in 0..3 {
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        if !s.word_measure(w,1.0) { break }
+        let _ = s.word_turn(WORD_NOW)
+        w.invalidate()
+    }
+    if name == "word-scrolled" {
+        s.word_action(.Zoom(.Percent(150)))
+        s.word_action(.Scroll { dx: 60.0, dy: 217.0 })
+        let _ = s.word_turn(WORD_NOW)
+    }
+    let button = match name { "word-style" => "style", "word-color" => "ink", "word-insert" | "word-table" => "insert", "word-review" => "review", _ => "" }
+    if button == "" { return true }
+    let rows = word_root(s).child("toolbar")
+    for i in 0..4 {
+        let place = rows.index(i)
+        let key = if button == "style" { place.child("style-gap").child("style") } else { place.child(button) }
+        let .Some(at) = w.rect_of(key) else { continue }
+        if name == "word-table" { s.popup = word_sizes(at); s.word.doc[0].table_size = TableSize { rows: 2, columns: 3 }; break }
+        w.input_with(mut s,.Down { x: at.x+at.w/2.0, y: at.y+at.h/2.0 },draw,on_scene)
+        break
+    }
+    true
+}
+
+priv fn State.open_sample(mut s: State, name: str, installed: Vec<drawing_fonts.Installed>) needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.new(installed.clone()))
+    let bytes = sample_file(mut fonts) catch { documents.Error { message, .. } => fail doc_session.Error { message, kind: .Other } }
+    let session = doc_session.Session.open(bytes.clone(),doc_session.OpenOptions { author: "Dana Reyes", date: WORD_NOW.clone() })?
+    sample_changes(mut session)?
+    if name == "word" { session.mark_saved(session.revision()) }
+    let path = std.path.join(s.root,if name == "word-older" { "Report.doc" } else { "Report.docx" })
+    let file = WordFile { path, hash: sha_name(bytes.view_of()) }
+    if name == "word-older" { file.copy = .Some(.Older); file.has_macros = true; file.notes = ["The WordArt on page 2 is a picture now."] }
+    s.show_word(WordOpened { session: move session, fonts: move fonts, file: move file })
+    let _ = s.word_turn(WORD_NOW)
+    if name == "word" { return }
+    s.word.doc[0].is_editable = true
+    s.word.is_focused = true
+    match name {
+        "word-find" => { s.word_action(.Find(.Open)); s.word_action(.Field { field: .Query, value: "Finch" }) }
+        "word-link" => s.word_action(.Link(.Open))
+        "word-comment" => { s.word_action(.Comment(.New)); s.word_action(.Field { field: .Comment, value: "Does this include travel?" }) }
+        "word-leave" => s.word_action(.File(.Close))
+        "word-context" => s.word_action(.Point { x: 0.0, y: 0.0, at: ui.Rect.new(900.0,420.0,0.0,0.0) })
+        "word-protected" => {
+            s.word.doc[0].session.restrict(doc_edit.RestrictOp { edit: .Some(.ReadOnly) })?
+            s.word_action(.Type("x"))
+        }
+        "word-paste" => s.word.doc[0].paste_sample()?
+        _ => {}
+    }
+    let _ = s.word_turn(WORD_NOW)
+}
+
+priv fn WordDoc.paste_sample(mut d: WordDoc) needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    d.session.go(mut d.fonts,.Document(.Back),.Caret)
+    d.session.enter_key()?
+    d.session.go(mut d.fonts,.Document(.Back),.Caret)
+    let _ = d.session.paste_rich(office_html.read(WEB_PAGE))?
+}
+
+/// Lays out and draws the pages after the first look at the window. True if that has to be drawn again.
+fn State.word_scene_step(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool needs { drawing_fonts.FontFiles } {
+    if !s.word_measure(w,device) && !s.word_work() { return false }
+    let _ = s.word_turn(WORD_NOW)
+    s.word_finish()
+    true
+}

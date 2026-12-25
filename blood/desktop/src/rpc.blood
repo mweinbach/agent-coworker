@@ -10,7 +10,8 @@ fn State.issue(mut s: State, method: str, data: std.json.Value, thread: str, val
     s.serial += 1
     let id = "desktop-${s.serial}"
     let frame = client.request(.Text(id.clone()),method,data)
-    if frame.len() > 2097152 { s.error = "This request is too large."; return false }
+    // A saved document goes along whole.
+    if frame.len() > 2097152 && method != WORD_SAVE { s.error = "This request is too large."; return false }
     s.pending.insert(id,Pending { method: method.clone(), thread: thread.clone(), value: value.clone(), stamp: s.generation })
     s.effects.push(.Send(frame))
     true
@@ -64,6 +65,7 @@ fn State.closed(mut s: State, reason: str) {
     s.usage.switch_chat("")
     s.pending.clear()
     s.slides_offline()
+    s.word.file.disconnect()
     s.chat_range.seeking = .None
     s.effects.clear()
     s.starting = false
@@ -227,7 +229,7 @@ fn State.switch_model(mut s: State, provider: str) {
     let _ = s.issue("cowork/session/model/set",o.finish(),id,model)
 }
 
-/// An Office file of 28 MiB comes as base64.
+/// An edited Office file comes back whole, and 28 MiB of it as base64.
 const MAX_FRAME: u64 = 40 * 1024 * 1024
 
 fn State.receive(mut s: State, raw: str) {
@@ -265,6 +267,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
     if is_chat_change(p) { s.chat_change_reply(p,.Some(message.clone())); return }
     if is_archive_rpc(p) { s.archive_reply(p,.Null,message); return }
     if is_backup_rpc(p) { s.backup_failed(p); return }
+    if is_word_rpc(p) { s.word_failed(p,message); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
         if p.thread != s.active || p.stamp != s.generation { return }
         if p.method == BUDGET_METHOD && p.value == s.usage.editor.saving { s.budget_failed() }
@@ -327,6 +330,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if is_chat_change(p) { s.chat_change_reply(p,.None); return }
     if is_archive_rpc(p) { s.archive_reply(p,v,""); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
+    if is_word_rpc(p) { s.word_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
     if defaults_method(p.method) { s.defaults_result(p,v); return }
     if p.method == ENDPOINT { s.endpoint_said(p,v,""); return }
@@ -473,6 +477,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         s.usage_event(method,p)
         return
     }
+    if method == "cowork/workspace/fileChanged" { s.changed_on_disk(string(p,"path"),string(get(p,"version"),"fingerprint")); return }
     if s.work_notice(method,p) { return }
     let thread = string(p,"threadId")
     if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started" } }

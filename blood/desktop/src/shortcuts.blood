@@ -30,18 +30,28 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     // The presentation editor has keys of its own.
     if s.showing_slides() {}
     else if s.file_shown() {
-        v.key(.Char { ch: 's' },cmd,.SaveCopy)
+        // A PDF has its own keys, see [[pdf_screen]].
+        if !s.pdf_open() { v.key(.Char { ch: 's' },cmd,s.save_message()) }
         v.key(.Char { ch: 's' },shifted,.SaveCopy)
+    }
+    if s.word_open() && s.file_shown() { v.key(.Char { ch: 'f' },cmd,.Word(.Find(.Open))) }
+    if s.file_shown() && !s.word_shows() && !s.pdf_open() && !s.text_open() {
         v.key(.Char { ch: 'z' },cmd,.UndoFile)
         v.key(.Char { ch: 'z' },shifted,.RedoFile)
         v.key(.Char { ch: 'y' },cmd,.RedoFile)
     }
     // A maximized file takes the zoom keys. Everywhere else they size the whole window.
     if s.showing_slides() && s.screen == .Preview {}
-    else if s.screen == .Preview {
-        v.key(.Char { ch: '=' },cmd,.Zoom(20))
-        v.key(.Char { ch: '-' },cmd,.Zoom(-20))
-        v.key(.Char { ch: '0' },cmd,.Zoom(100-s.preview.zoom))
+    else if s.screen == .Preview && s.word_open() {
+        v.key(.Char { ch: '=' },cmd,.Word(.ZoomStep(true)))
+        v.key(.Char { ch: '-' },cmd,.Word(.ZoomStep(false)))
+        v.key(.Char { ch: '0' },cmd,.Word(.Zoom(.Width)))
+    } else if s.screen == .Preview {
+        if !s.pdf_open() && !(s.preview.kind is .Picture) {
+            v.key(.Char { ch: '=' },cmd,.Zoom(20))
+            v.key(.Char { ch: '-' },cmd,.Zoom(-20))
+            v.key(.Char { ch: '0' },cmd,.Zoom(100-s.preview.zoom))
+        }
     } else {
         v.key(.Char { ch: '=' },cmd,.Chrome(.Scale(1)))
         v.key(.Char { ch: '-' },cmd,.Chrome(.Scale(-1)))
@@ -51,6 +61,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     else if f.narrow && s.chrome.rail_over { v.key(.Escape,ui.Mods {},.Rail(.Over(false))) }
     else if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
     else if s.showing_slides() { v.key(.Escape,ui.Mods {},.Slides(.File(.Escape))) }
+    else if s.file_shown() && ((s.pdf_open() && s.pdf.doc[0].has_open()) || (s.text_open() && s.preview.text.has_open())) {}
     else if s.screen == .Preview { v.key(.Escape,ui.Mods {},if s.preview.layout.is_some() { .ReturnToEditor } else { .Rail(.Restore) }) }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
     else if s.widget.source != "" { v.key(.Escape,ui.Mods {},.EndWidget) }

@@ -1,0 +1,111 @@
+/// Where the Word view meets the window: its size, the clipboard, input methods and the system's file panels.
+namespace desktop
+
+/// How long one turn of the event loop may work on pages, in nanoseconds.
+priv const WORD_SLICE: u64 = 10_000_000
+/// The largest picture that can be put in.
+priv const MAX_PICTURE: u64 = 32 * 1024 * 1024
+priv const PICTURE_TYPES: [str; 5] = ["png","jpg","jpeg","gif","bmp"]
+
+/// The time as Word writes it.
+fn word_time(at: std.time.Timestamp) -> str {
+    let text = std.time.format_rfc3339(at)
+    if text.len() < 19 { return "" }
+    "${text[..19]}Z"
+}
+
+/// Reads how large the pane for the pages is. True if it changed.
+fn State.word_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
+    if s.word.doc.is_empty() { return false }
+    s.word.window = w.slab.v.vp().w
+    let root = word_root(s)
+    let .Some(pane) = w.rect_of(root.child("body").child("pages")) else { return false }
+    s.word.corner_x = pane.x
+    s.word.corner_y = pane.y
+    let width = if w.rect_of(root) is .Some(whole) { whole.w } else { pane.w }
+    if s.word.pane.w == pane.w && s.word.pane.h == pane.h && s.word.device == device && s.word.width == width { return false }
+    s.word.pane = ui.Size { w: pane.w, h: pane.h }
+    s.word.device = device
+    s.word.width = width
+    true
+}
+
+/// One turn for the open document. True if the window has to be drawn again.
+fn State.word_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock }
+{
+    for id in std.mem.take(mut s.word.unused) { win.release_image(id) }
+    if s.word.doc.is_empty() && s.word.todo.is_empty() { return false }
+    let began = std.sys.Clock.now()
+    let view = w.slab.v.vp()
+    let wide = win.pixel_size().w
+    let device = if view.w > 0.0 && wide > 0 { wide.to_f64()/view.w.to_f64() } else { 1.0 }
+    let is_changed = s.word_measure(w,device)
+    provide { system_fonts.Files } {
+        if s.word_turn(word_time(std.sys.Clock.wall())) { is_changed = true }
+        if s.word_clipboard(mut win) { let _ = s.word_turn(word_time(std.sys.Clock.wall())); is_changed = true }
+        s.word.has_work = true
+        while std.sys.Clock.now()-began < WORD_SLICE { if !s.word_work() { s.word.has_work = false; break } }
+    }
+    if s.word.doc.is_empty() { return true }
+    if s.word.doc[0].paper.upload(mut win) { is_changed = true }
+    if s.word.is_focused && s.word.doc[0].caret_box() is .Some(caret) && w.rect_of(word_root(s).child("body").child("pages")) is .Some(pane) {
+        win.set_ime_cursor(ui.ImeCursor.at(ui.Rect.new(pane.x+caret.x,pane.y+caret.y,caret.w,caret.h),0,0))
+    }
+    is_changed
+}
+
+fn State.word_upload(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    if !s.word.doc.is_empty() { let _ = s.word.doc[0].paper.upload(mut win) }
+}
+
+/// Copies and pastes what the last turn asked for. True if something was pasted.
+priv fn State.word_clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+    if std.mem.take(mut s.word.to_clipboard) is .Some(text) {
+        if !win.clipboard_write(text) { s.error = "The system clipboard is unavailable." }
+    }
+    let .Some(is_plain) = std.mem.take(mut s.word.paste) else { return false }
+    if win.clipboard_read() is .Some(text) && text != "" { s.word_action(.Pasted { text: text.clone(), is_plain }); return true }
+    if is_plain { return false }
+    let .Ok(picture) = try ui.desktop.clipboard_read_png() else { return false }
+    let .Some(bytes) = move picture else { return false }
+    if bytes.is_empty() || bytes.len() > MAX_PICTURE { return false }
+    s.word_action(.Picture { name: "Pasted picture.png", bytes: move bytes })
+    true
+}
+
+/// Asks where the copy goes. It has to be in the workspace, which writes it.
+fn State.word_save_as(mut s: State) needs { ui.desktop.Host } {
+    if s.word.doc.is_empty() { return }
+    let file = s.word.doc[0].file
+    let suggested = if file.copy.is_some() { file.new_path(1) } else { file.path.clone() }
+    let types: Vec<str> = if file.copy.is_none() || !file.has_macros { [file_extension(suggested)] } else { ["docx","docm"] }
+    let options = ui.desktop.SaveFileOptions {
+        title: .Some("Save a copy in this workspace"), directory: .Some(std.path.parent(suggested) ?? s.root.clone()),
+        default_name: .Some(folder_title(suggested)), allowed_extensions: move types,
+    }
+    let .Ok(chosen) = try ui.desktop.save_file(options) else { s.word.file.error = "The file panel is unavailable here."; return }
+    let .Some(path) = move chosen else { return }
+    if !allowed(s.root,path) { s.word.file.error = "Choose a place inside this workspace."; return }
+    s.word_action(.File(.SaveTo(path)))
+}
+
+fn State.word_choose_picture(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+    if s.word.doc.is_empty() { return }
+    let types: Vec<str> = []
+    for kind in PICTURE_TYPES { types.push("$kind") }
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some("Choose a picture"), can_choose_directories: false, can_choose_files: true, allows_multiple: false,
+        directory: if s.root == "" { .None } else { .Some(s.root.clone()) }, allowed_extensions: move types,
+    }
+    let .Ok(chosen) = try ui.desktop.open_files(options) else { s.word.file.error = "The file panel is unavailable here."; return }
+    let .Some(paths) = move chosen else { return }
+    if paths.is_empty() { return }
+    let .Ok(info) = try std.sys.Fs.stat(paths[0]) else { s.word.file.error = "Could not read this picture."; return }
+    if info.len > MAX_PICTURE { s.word.file.error = "This picture is larger than 32 MB."; return }
+    let .Ok(bytes) = try std.sys.Fs.read(paths[0]) else { s.word.file.error = "Could not read this picture."; return }
+    s.word_action(.Picture { name: folder_title(paths[0]), bytes: move bytes })
+}
+
+/// The fonts of this computer.
+fn installed_fonts() -> Vec<drawing_fonts.Installed> needs { std.sys.Env, std.sys.Fs } { system_fonts.list(font_places()) }

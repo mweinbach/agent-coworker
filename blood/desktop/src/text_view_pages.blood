@@ -1,0 +1,251 @@
+/// Draws the text preview: the lines that show, what is behind them, and the bar to find words.
+namespace desktop
+
+fn text_root(s: State) -> ui.Id { preview_root(s).child("text-view") }
+
+fn text_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let t: view TextPane = s.preview.text
+    v.col("text-view",ui.Box { h: .Fill }) { mut v =>
+        if t.find is .Some(find) {
+            search_bar(mut v,p,(find.words.clone(),find.count()),!find.hits.is_empty(),FindSteps { next: .Reading(.Find(.Next)), previous: .Reading(.Find(.Previous)), close: .Reading(.Find(.Close)) }) { move words => .Reading(.Words(words)) }
+        }
+        v.stack("text",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
+            if t.pane.w > 0.0 {
+                text_notes(s.preview.path,t,mut v,p)
+                text_ground(t,0,(0.0,0.0),mut v,p)
+                text_lines(t,0,(0.0,0.0),mut v,p)
+                for i in 0..t.layout.sways.len() { text_sway(t,i+1,mut v,p) }
+                text_pictures(s,t,mut v)
+                scroll_thumb(t.pane,t.top,t.whole(),mut v,p)
+            }
+        }
+        // What can be read without seeing it. The rest follows on scrolling.
+        v.describe(0u8,t.spoken())
+        text_input(t,mut v)
+        if s.file_shown() { text_keys(t,mut v,s.screen == .Preview) }
+    }
+}
+
+/// What the buttons and keys of a find bar do.
+struct FindSteps { next: Msg, previous: Msg, close: Msg }
+
+/// The bar that finds words in a document. `words` are those in the field and how many hits there are.
+@inline
+fn search_bar(mut v: ui.View<Msg>, p: Paint, words: (str,str), has: bool, move steps: FindSteps, say: |move str| -> Msg) {
+    let (typed,count) = words
+    v.row("find-bar",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        let spec = field_style(mut v,p,typed == "")
+        v.col("box",ui.Box { max_w: 340.0 }) { mut v =>
+            v.field("words","Find in document…",typed,spec) { move value => say(move value) }
+            v.on_key(.Enter,ui.Mods {},steps.next.clone())
+            v.on_key(.Enter,ui.Mods { shift: true },steps.previous.clone())
+            v.on_key(.Escape,ui.Mods {},steps.close.clone())
+        }
+        caption(mut v,"count",count,p.dim,13.0,0,false)
+        glyph_if(mut v,p,has,"previous","chevron-up","Previous match",move steps.previous)
+        glyph_if(mut v,p,has,"next","chevron-down","Next match",move steps.next)
+        glyph(mut v,p,"close","x","Close find bar",false,move steps.close)
+    }
+    hairline(mut v,"find-line",p)
+}
+
+priv fn TextPane.spoken(t: TextPane) -> str {
+    let out = if t.read.is_code { "Source code. " } else { "Document. " }
+    for line in t.lines {
+        if out.len() > 2000 { break }
+        out.push(shorten(t.read.parts[line.row.part].text[line.row.from..line.row.to].clone(),400))
+        out.push(" ")
+    }
+    out
+}
+
+/// The path above the text, and what is missing.
+priv fn text_notes(path: str, t: TextPane, mut v: ui.View<Msg>, p: Paint) {
+    let small = font(12.0,0)
+    let left = TEXT_PAD.to_f32()
+    let w = std.num.max(t.pane.w-2.0*left,20.0)
+    let top = 0.0-t.top.to_f32()
+    if top > -40.0 {
+        // The end of a long path says more than its start.
+        let most = (w/6.4).to_u64()
+        let shown = if path.len() > most && most > 8 { let from = path.floor_char_boundary(path.len()-most+1); "…${path[from..].clone()}" } else { path.clone() }
+        let _ = v.paint_text(shown,ui.PaintText { at: ui.Rect.new(left,top+12.0,w,16.0), font: small, color: p.faint })
+        if t.read.is_short { let _ = v.paint_text("Showing the first 10,000 lines. Open the full file in the default app.",ui.PaintText { at: ui.Rect.new(left,top+32.0,w,16.0), font: small, color: p.warning }) }
+    }
+    if !t.read.is_cut || !t.is_done() { return }
+    let y = (t.layout.height-t.top).to_f32()+8.0
+    if y < t.pane.h { let _ = v.paint_text("Preview truncated. Open in the default app to read the full file.",ui.PaintText { at: ui.Rect.new(left,y,w,16.0), font: small, color: p.warning }) }
+}
+
+/// What is behind the lines of one box, or of the page itself. `corner` is where the box begins in the view.
+priv fn text_ground(t: TextPane, sway: u64, corner: (f32,f32), mut v: ui.View<Msg>, p: Paint) {
+    let (corner_x,corner_y) = corner
+    let left = TEXT_PAD.to_f32()-corner_x-t.pan_of(sway)
+    for shape in t.layout.shapes {
+        if shape.sway != sway { continue }
+        let y = (shape.top-t.top).to_f32()
+        if y > t.pane.h || y+shape.h < 0.0 { continue }
+        let at = ui.Rect.new(left+shape.left,y-corner_y,shape.w,shape.h)
+        match shape.kind {
+            .Bar => { let _ = v.paint_rect(ui.PaintRect { at, fill: p.edge_strong, radius: 1.0 }) }
+            .Rule => { let _ = v.paint_rect(ui.PaintRect { at, fill: p.hairline }) }
+            .Ground => { let _ = v.paint_rect(ui.PaintRect { at, fill: p.well, radius: 8.0, border_w: 1.0, border_color: p.hairline }) }
+            .Head => { let _ = v.paint_rect(ui.PaintRect { at, fill: p.well, radius: 6.0 }) }
+            .Frame => { let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: 6.0, border_w: 1.0, border_color: p.edge }) }
+            .Task(done) => {
+                let _ = v.paint_rect(ui.PaintRect { at, fill: if done { p.soft } else { ui.Color.clear() }, radius: 4.0, border_w: 1.0, border_color: p.edge_strong })
+                if done { let _ = v.paint_text("✓",ui.PaintText { at, font: ui.Font { align: .Center, ..font(12.0,2) }, color: p.text }) }
+            }
+            .Picture(_) => {}
+        }
+    }
+}
+
+/// The washes of the text itself. Those of [[wash_of]] are for white paper.
+priv fn wash_on(kind: MarkKind, p: Paint) -> ui.Color {
+    match kind { .Current => p.tint(p.warning,0.5), .Found => p.tint(p.warning,0.22), _ => p.tint(p.accent,0.28) }
+}
+
+priv fn text_lines(t: TextPane, sway: u64, corner: (f32,f32), mut v: ui.View<Msg>, p: Paint) {
+    let (corner_x,corner_y) = corner
+    let scale = t.zoom.to_f32()/100.0
+    for line in t.lines {
+        if line.row.sway != sway { continue }
+        let part: view TextPart = t.read.parts[line.row.part]
+        let x = TEXT_PAD.to_f32()+line.row.left-t.pan_of(sway)-corner_x
+        let y = (line.row.top-t.top).to_f32()-corner_y
+        let h = line.row.height
+        for wash in line.washes { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x+wash.x,y,wash.w,h), fill: wash_on(wash.kind,p), radius: if wash.kind is .Selected { 0.0 } else { 2.0 } }) }
+        if line.row.from == 0 && part.mark != "" && part.task.is_none() {
+            let _ = v.paint_text(part.mark,ui.PaintText { at: ui.Rect.new(x-LIST_STEP,y,LIST_STEP-8.0,h), font: ui.Font { align: .Right, ..font(15.0*scale,0) }, color: p.dim })
+        }
+        for piece in line.pieces {
+            if x+piece.x > t.pane.w || x+piece.x+piece.w < 0.0 || piece.w <= 0.0 { continue }
+            let words: str = part.text[piece.from..piece.to].clone()
+            if words == "\t" { continue }
+            let (size,face) = text_font(part.kind,piece.bit.cut,scale)
+            let ink = if part.kind is .Picture { p.dim } else { p.text_ink(piece.bit.ink) }
+            if piece.bit.has_ground { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x+piece.x-1.5,y+(h-size-6.0)/2.0,piece.w+3.0,size+6.0), fill: p.tint(p.text,0.08), radius: 4.0 }) }
+            // Wider than measured, so that no letter is cut off.
+            let _ = v.paint_text(words,ui.PaintText { at: ui.Rect.new(x+piece.x,y,piece.w+8.0,h), font: font(size,face), color: ink })
+            if piece.bit.link > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x+piece.x,y+h/2.0+size*0.55,piece.w,1.0), fill: if t.link == piece.bit.link { p.accent } else { p.tint(p.accent,0.4) } }) }
+            if piece.bit.is_struck { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x+piece.x,y+h/2.0+1.0,piece.w,1.0), fill: ink }) }
+        }
+    }
+}
+
+/// A box that goes sideways, cut at its edges. That of a whole file has the numbers of its lines beside it.
+priv fn text_sway(t: TextPane, sway: u64, mut v: ui.View<Msg>, p: Paint) {
+    let box = t.layout.sways[sway-1]
+    let y = (box.top-t.top).to_f32()
+    if y > t.pane.h || y+box.h < 0.0 { return }
+    if t.read.is_code {
+        for line in t.lines {
+            let at = ui.Rect.new(TEXT_PAD.to_f32(),(line.row.top-t.top).to_f32(),t.layout.numbers,line.row.height)
+            let _ = v.paint_text("${line.index+1}",ui.PaintText { at, font: ui.Font { align: .Right, ..font(12.5*t.zoom.to_f32()/100.0,ui.FACE_MONO) }, color: p.faint })
+        }
+    }
+    let top = std.num.max(y,0.0)
+    let bottom = std.num.min(y+box.h,t.pane.h)
+    let left = TEXT_PAD.to_f32()+box.left
+    put_at(mut v,"sway-$sway",ui.Rect.new(left,top,box.w,bottom-top)) { mut v =>
+        v.stack("inside",ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            text_ground(t,sway,(left,top),mut v,p)
+            text_lines(t,sway,(left,top),mut v,p)
+            // How far it went, below it.
+            if box.whole > box.w && !t.read.is_code {
+                let share = box.w/box.whole
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(t.pan_of(sway)*share+4.0,y+box.h-top-5.0,box.w*share-8.0,3.0), fill: p.on(p.well).edge_strong, radius: 1.5 })
+            }
+        }
+    }
+}
+
+priv fn text_pictures(s: State, t: TextPane, mut v: ui.View<Msg>) {
+    for shape in t.layout.shapes {
+        let .Picture(part) = shape.kind else { continue }
+        let y = (shape.top-t.top).to_f32()
+        if y > t.pane.h || y+shape.h < 0.0 { continue }
+        let .Some(shot) = s.shots_of_text.known.get_view(picture_place(t.folder,t.read.parts[part].source)) else { continue }
+        if shot.image.is_none() { continue }
+        let size = ui.Size { w: shape.w, h: shape.h }
+        put_at(mut v,"picture-$part",ui.Rect.new(TEXT_PAD.to_f32()+shape.left,y,shape.w,shape.h)) { mut v =>
+            v.image("image",size,shot.image)
+            v.describe(0u8,t.read.parts[part].text)
+        }
+    }
+}
+
+priv fn text_input(t: TextPane, mut v: ui.View<Msg>) {
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks } => match button {
+            .Left => if e.x > e.rect.w-14.0 && t.whole() > t.pane.h.to_f64() { .Send(.Reading(.ScrollTo(thumb_target(t.pane,t.whole(),e.y)))) } else { .Send(.Reading(.Press { x: e.x, y: e.y, clicks, extends: e.mods.shift })) }
+            .Right => .Send(.Popup(.Open(Popup { key: "context text", at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0), items: text_context(t,e.x,e.y) })))
+            _ => .Pass
+        }
+        .Move => if t.press.is_some() { .Send(.Reading(.Drag { x: e.x, y: e.y })) } else {
+            let over = t.link_at(e.x,e.y)
+            if over != t.link { .Send(.Reading(.Hover(over))) } else { .Pass }
+        }
+        .Up { .. } | .Cancel => .Send(.Reading(.Release))
+        .Wheel { dx, dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Zoom(if dy < 0.0 { 5 } else { -5 })) } else if e.mods.shift && dx == 0.0 { .Send(.Reading(.Scroll { dx: dy, dy: 0.0, sway: t.sway_at(e.y) })) } else { .Send(.Reading(.Scroll { dx, dy, sway: t.sway_at(e.y) })) }
+        .Key { key, .. } => if text_key(t,key,e.mods) is .Some(msg) { .Send(msg) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+fn text_context(t: TextPane, x: f32, y: f32) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = [
+        MenuItem { label: "Copy", icon: "copy", keys: "⌘C", disabled: t.range.is_none(), msg: .Reading(.Copy) },
+        MenuItem { label: "Select all", icon: "text-wrap", keys: "⌘A", msg: .Reading(.All) },
+    ]
+    // The whole block of code under the pointer.
+    let sway = t.sway_block(y)
+    if t.read.is_markdown && sway > 0 { let part = t.layout.sways[sway-1].key; if t.read.parts[part].kind is .Code { items.push(MenuItem { label: "Copy code", icon: "code", msg: .Reading(.CopyPart(part)) }) } }
+    let link = t.link_at(x,y)
+    if link > 0 && link <= t.read.links.len() { items.push(MenuItem { label: "Copy link", icon: "link", msg: .Project(.CopyPath(t.read.links[link-1].clone())) }) }
+    items.push(MenuItem { label: "Find in document", icon: "search", keys: "⌘F", group: .Some(""), msg: .Reading(.Find(.Open)) })
+    items
+}
+
+/// The commands of the window for the text, whatever has the keyboard. Alone in the window, it takes its own keys too.
+priv fn text_keys(t: TextPane, mut v: ui.View<Msg>, is_alone: bool) {
+    let cmd = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    let shifted = if std.os.macos() { ui.Mods { cmd: true, shift: true } } else { ui.Mods { ctrl: true, shift: true } }
+    v.key(.Char { ch: 'f' },cmd,.Reading(.Find(.Open)))
+    if t.find.is_some() { v.key(.Char { ch: 'g' },cmd,.Reading(.Find(.Next))); v.key(.Char { ch: 'g' },shifted,.Reading(.Find(.Previous))) }
+    if t.find.is_some() || t.range.is_some() { v.key(.Escape,ui.Mods {},.Reading(.Escape)) }
+    if !is_alone { return }
+    for letter in "ca".chars() { if text_key(t,.Char { ch: letter },cmd) is .Some(msg) { v.key(.Char { ch: letter },cmd,msg) } }
+    let keys: Vec<ui.KeyIn> = [.PageUp,.PageDown,.Home,.End,.Up,.Down,.Left,.Right,.Space]
+    for key in keys { if text_key(t,key,ui.Mods {}) is .Some(msg) { v.key(key,ui.Mods {},msg) } }
+    if text_key(t,.Space,ui.Mods { shift: true }) is .Some(msg) { v.key(.Space,ui.Mods { shift: true },msg) }
+}
+
+/// What a key does in the text. All others are commands of the window.
+priv fn text_key(t: TextPane, key: ui.KeyIn, m: ui.Mods) -> Option<Msg> {
+    if if std.os.macos() { m.cmd } else { m.ctrl } {
+        let .Char { ch } = key else { return .None }
+        return match if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch } {
+            'c' => if t.range.is_some() { .Some(.Reading(.Copy)) } else { .None }
+            'a' => .Some(.Reading(.All))
+            'f' => .Some(.Reading(.Find(.Open)))
+            'g' => .Some(.Reading(.Find(if m.shift { .Previous } else { .Next })))
+            _ => .None
+        }
+    }
+    match key {
+        .Up => .Some(.Reading(.Scroll { dx: 0.0, dy: -40.0, sway: 0 }))
+        .Down => .Some(.Reading(.Scroll { dx: 0.0, dy: 40.0, sway: 0 }))
+        .Left => if t.read.is_code { .Some(.Reading(.Scroll { dx: -40.0, dy: 0.0, sway: 1 })) } else { .None }
+        .Right => if t.read.is_code { .Some(.Reading(.Scroll { dx: 40.0, dy: 0.0, sway: 1 })) } else { .None }
+        .PageUp => .Some(.Reading(.Turn(-1.0)))
+        .PageDown => .Some(.Reading(.Turn(1.0)))
+        .Space => .Some(.Reading(.Turn(if m.shift { -1.0 } else { 1.0 })))
+        .Home => .Some(.Reading(.Edge(false)))
+        .End => .Some(.Reading(.Edge(true)))
+        .Escape => if t.find.is_some() || t.range.is_some() { .Some(.Reading(.Escape)) } else { .None }
+        _ => .None
+    }
+}

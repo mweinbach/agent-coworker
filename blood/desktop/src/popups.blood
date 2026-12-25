@@ -9,7 +9,7 @@ namespace desktop
 
 /// Cards that draw more than rows. Each reads what it shows from the state.
 @derive(Copy,Eq)
-enum Card { None, Details, Slides(SlidesCard) }
+enum Card { None, Details, WordColor, WordHighlight, WordTable, Slides(SlidesCard) }
 
 /// A row of a menu.
 struct MenuItem {
@@ -261,9 +261,18 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
 }
 
 /// The height that a card wants. It gets less in a small window, so a card scrolls what can be long.
-priv fn card_height(s: State, card: Card) -> f32 { match card { .None => 0.0, .Details => details_height(s), .Slides(own) => swatches_height(s.slides,own) } }
+priv fn card_height(s: State, card: Card) -> f32 {
+    match card { .None => 0.0, .Details => details_height(s), .WordColor | .WordHighlight | .WordTable => word_card_height(card), .Slides(own) => swatches_height(s.slides,own) }
+}
 
-priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) { match card { .None => {}, .Details => details_card(s,mut v,p), .Slides(own) => swatches(s.slides,own,mut v,p) } }
+priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
+    match card {
+        .None => {}
+        .Details => details_card(s,mut v,p)
+        .WordColor | .WordHighlight | .WordTable => word_card(s,card,mut v,p)
+        .Slides(own) => swatches(s.slides,own,mut v,p)
+    }
+}
 
 /// Opens a popup when the control that was just closed is pressed, or gets Enter or Space.
 /// `make` runs only then.
@@ -293,8 +302,25 @@ fn on_context(mut v: ui.View<Msg>, key: str, items: || -> Vec<MenuItem>) {
 /// A square button with an icon that opens a menu.
 @inline
 fn menu_button(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, items: || -> Vec<MenuItem>) {
-    glyph(mut v,p,key,name,label,s.popup.key == key,.Popup(.Close))
-    opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items(), right: true } }
+    glyph_popup(mut v,p,key,name,label,s.popup.key == key) { at => Popup { key: key.clone(), at, items: items(), right: true } }
+}
+
+/// A square button with an icon that opens any popup. The button itself takes the press, so this is part of it.
+@inline
+fn glyph_popup(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, open: bool, make: |ui.Rect| -> Popup) {
+    let style = v.style(ui.Style {
+        bg: .Some(if open { p.select } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
+        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
+        v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+        opens_popup(mut v) { at => make(at) }
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,16.0,if open { p.text } else { p.dim })
+        }
+    }
 }
 
 /// The current choice, which opens the others.

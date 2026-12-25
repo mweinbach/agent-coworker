@@ -131,9 +131,13 @@ fn next_token(data: [u8], mut i: u64) -> Operand fails { tool_core.Error } {
 }
 
 struct Typeface {
+    /// The font in the file, which a [[Program]] is kept under.
+    slot: u64 = 0,
     base: str = "Helvetica",
     composite: bool = false,
     step: u64 = 1,
+    /// Whether the file says which text the codes are.
+    has_map: bool = true,
     unicode: std.BTreeMap<u64, str> = std.BTreeMap.new<u64, str>(),
     advances: std.BTreeMap<u64, f64> = std.BTreeMap.new<u64, f64>(),
     fallback: f64 = 520.0,
@@ -191,18 +195,40 @@ fn Typeface.read_map(mut font: Typeface, data: [u8]) fails { tool_core.Error } {
     }
 }
 
+/// Takes the widths of the characters from the font that stands in for this one, in thousandths of its size.
+priv fn Typeface.borrow_widths(mut f: Typeface, mut book: drawing_fonts.FontBook) {
+    let (family, emphasis) = stand_in(f.base)
+    let face = provide { drawing_fonts.FontFiles.Nothing } { book.face(family, emphasis) }
+    let scale = 1000.0 / std.f64.max(book.units_per_em(face), 1.0) * book.get(face).x_scale
+    for code in 0..256 {
+        let .Some(word) = f.unicode.get_view(code) else { continue }
+        if word.is_empty() { continue }
+        if book.glyph_of(face, std.text.decode_char(word, 0).c) is .Some(g) { f.advances.insert(code, book.advance(face, g) * scale) }
+    }
+}
+
 fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
     let composite = d.tag(id, "Subtype") == "Type0"
-    let f = Typeface { base: d.tag(id, "BaseFont"), composite, step: if composite { 2 } else { 1 } }
+    let f = Typeface { slot: id, base: d.tag(id, "BaseFont"), composite, step: if composite { 2 } else { 1 } }
     let map = d.get(id, "ToUnicode")
     if map != 0 {
         let bytes = d.unpack(map)?
         f.read_map(bytes)?
     }
+    if !composite && id != 0 && f.unicode.is_empty() {
+        let p = d.take_program(id)
+        for code in 0..256 { f.unicode.insert(code, p.text_of(code)) }
+        f.has_map = false
+        d.programs.insert(id, move p)
+    }
     let widths = d.items(id, "Widths")
     let first = d.dim(id, "FirstChar")
     if widths.len > 65536 { fail tool_core.error(TOO_BIG) }
     for i in 0..widths.len { f.advances.insert(first + i, d.number(widths[i], 520.0)) }
+    if !composite && widths.len == 0 && id != 0 {
+        // Such a file counts on the reader to know the font.
+        f.borrow_widths(mut d.standard)
+    }
     if composite {
         let descendants = d.items(id, "DescendantFonts")
         if descendants.len > 0 {
@@ -235,12 +261,18 @@ fn Book.typeface(mut d: Book, id: u64) -> Typeface fails { tool_core.Error } {
     f
 }
 
-fn Typeface.letters(f: Typeface, data: [u8], mut out: std.bytes.Bytes, mut advance: f64, mut budget: u64) fails { tool_core.Error } {
+/// A character code of a run: where its text starts in that of the run, and how far it is from the start, in thousandths of
+/// the size of the font until the run is finished, and then in its own measure.
+@derive(Copy)
+struct Letter { code: u64, at: u64, x: f64 }
+
+fn Typeface.letters(f: Typeface, data: [u8], mut out: std.bytes.Bytes, mut advance: f64, mut budget: u64, mut marks: Vec<Letter>) fails { tool_core.Error } {
     let i: u64 = 0
     while i < data.len {
         if f.step > data.len - i { fail tool_core.error("Incomplete character code in a PDF font.") }
         let code = as_code(data[i..i + f.step])
         i += f.step
+        marks.push(Letter { code, at: out.len(), x: advance })
         if f.unicode.get_view(code) is .Some(word) { out.push_str(word) }
         else if !f.composite && code <= 255 { out.push_scalar(code_pages.from_windows(code.to_u8())) }
         else if code < 0xd800 || code > 0xdfff && code <= 0xffff { out.push_scalar(code.to_u32()) }

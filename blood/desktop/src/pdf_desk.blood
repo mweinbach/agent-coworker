@@ -1,0 +1,182 @@
+/// The open PDF of the document worker. It draws, searches and changes the file, and answers every question once and in order,
+/// so that the window never waits for a page.
+namespace desktop
+
+/// The height of a drawn piece of a page, in pixels.
+const PDF_STRIP: u64 = 512
+/// How long one search may take before the pages it did are shown, in nanoseconds.
+priv const PDF_SEARCH_SLICE: u64 = 25_000_000
+
+/// A place in the text of a document: a page, and the characters before it there.
+@derive(Copy,Eq)
+struct PdfPlace { page: u64, at: u64 }
+
+@derive(Copy,Eq)
+struct PdfRange { from: PdfPlace, to: PdfPlace }
+
+/// A piece of a page. `look` says which page and how it looked.
+@derive(Copy,Eq)
+struct PdfPiece { look: u64, page: u64, row: u64, scale: f64 }
+
+enum PdfAsk {
+    Open { bytes: Vec<u8> }
+    Draw(PdfPiece)
+    Layer { look: u64, page: u64 }
+    /// Searches from this page on, as far as it gets.
+    Find { run: u64, words: str, page: u64 }
+    Edit(pdf_tools.PdfEdit)
+    /// Marks the text of a range, on each of its pages.
+    Mark { range: PdfRange, kind: pdf_tools.TextMark, color: str }
+    Undo
+    Redo
+    Copy(PdfRange)
+    /// Reads the words of a scanned page.
+    Scan { page: u64 }
+    Pack
+    /// So many changes are in the file on disk now.
+    Saved(u64)
+    /// How the document is now, after answers were lost with the connection.
+    Look
+    Close
+}
+
+struct PdfJob { doc: u64, ask: PdfAsk }
+
+struct PdfStatus {
+    pages: Vec<pdf_tools.PageInfo> = [],
+    is_signed: bool = false,
+    can_undo: bool = false,
+    can_redo: bool = false,
+    is_changed: bool = false,
+}
+
+enum PdfAnswer {
+    /// `hash` names the content of the file, as the server does.
+    Opened { status: PdfStatus, hash: str }
+    Unreadable(str)
+    Drawn { piece: PdfPiece, picture: Option<drawing.Picture> }
+    Layer { look: u64, layer: Option<pdf_tools.PageLayer> }
+    /// `next` is the page to go on with, or none after the last.
+    Found { run: u64, matches: Vec<pdf_tools.PageMatch>, next: Option<u64> }
+    Changed(PdfStatus)
+    /// A change that didn't happen, and why.
+    Refused(str)
+    Copied(str)
+    Scanned { words: u64, problem: str, status: PdfStatus }
+    Packed { bytes: Vec<u8>, edits: u64 }
+    NotPacked(str)
+    Done
+}
+
+struct PdfOnDesk { doc: u64, viewer: pdf_tools.Viewer }
+
+struct PdfDesk { open: Vec<PdfOnDesk> = [] }
+
+fn PdfDesk.answer(mut d: PdfDesk, move job: PdfJob, installed: Vec<drawing_fonts.Installed>) -> PdfAnswer
+    needs { drawing_fonts.FontFiles, pdf_tools.Ocr, std.sys.Clock }
+{
+    let PdfJob { doc, ask } = move job
+    if ask is .Open { .. } {
+        let .Open { bytes } = move ask else { return .Done }
+        let hash = sha_name(bytes.view_of())
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.new(installed.clone()))
+        let viewer = pdf_tools.Viewer.open(move bytes,move fonts) catch { tool_core.Error { message, .. } => return .Unreadable(shorten(message,300)) }
+        let status = status_of(viewer)
+        d.open.push(PdfOnDesk { doc, viewer: move viewer })
+        return .Opened { status: move status, hash }
+    }
+    for i in 0..d.open.len() {
+        if d.open[i].doc != doc { continue }
+        if ask is .Close { let _ = d.open.try_remove(i); return .Done }
+        return d.open[i].viewer.reply(move ask) catch { tool_core.Error { message, .. } => .Refused(shorten(message,300)) }
+    }
+    if ask is .Close { .Done } else { .Unreadable("This PDF is no longer open. Open it again.") }
+}
+
+priv fn status_of(v: pdf_tools.Viewer) -> PdfStatus {
+    PdfStatus { pages: v.pages(), is_signed: v.is_signed(), can_undo: v.can_undo(), can_redo: v.can_redo(), is_changed: v.is_changed() }
+}
+
+priv fn pdf_tools.Viewer.reply(mut v: pdf_tools.Viewer, move ask: PdfAsk) -> PdfAnswer
+    needs { drawing_fonts.FontFiles, pdf_tools.Ocr, std.sys.Clock } fails { tool_core.Error }
+{
+    match move ask {
+        .Open { .. } | .Close => .Done
+        .Draw(piece) => .Drawn { piece, picture: v.piece(piece) }
+        .Layer { look, page } => .Layer { look, layer: v.layer(page) }
+        .Find { run, words, page } => {
+            let began = std.sys.Clock.now()
+            let matches: Vec<pdf_tools.PageMatch> = []
+            let at = page
+            while at < v.len() {
+                matches.append_move(v.find(at,words))
+                at += 1
+                if std.sys.Clock.now()-began > PDF_SEARCH_SLICE { break }
+            }
+            .Found { run, matches: move matches, next: if at < v.len() { .Some(at) } else { .None } }
+        }
+        .Edit(step) => {
+            let made: pdf_tools.PdfEdit = if step is .Note { page, x, y, color, .. } {
+                .Note { page, x, y, color: color.clone(), date: pdf_date(std.sys.Clock.wall()) }
+            } else { move step }
+            v.edit([move made])?
+            .Changed(status_of(v))
+        }
+        .Mark { range, kind, color } => {
+            let steps: Vec<pdf_tools.PdfEdit> = []
+            for page in range.from.page..std.num.min(range.to.page+1,v.len()) {
+                let .Some(layer) = v.layer(page) else { continue }
+                let lines = layer.lines(if page == range.from.page { range.from.at } else { 0 },if page == range.to.page { range.to.at } else { std.u64.MAX })
+                if !lines.is_empty() { steps.push(.Mark { page, kind, color: color.clone(), lines: move lines }) }
+            }
+            if steps.is_empty() { return .Refused("There is no text to mark here.") }
+            v.edit(move steps)?
+            .Changed(status_of(v))
+        }
+        .Undo => { v.undo()?; .Changed(status_of(v)) }
+        .Redo => { v.redo()?; .Changed(status_of(v)) }
+        .Copy(range) => {
+            let text = ""
+            for page in range.from.page..std.num.min(range.to.page+1,v.len()) {
+                let .Some(layer) = v.layer(page) else { continue }
+                let words = layer.words(if page == range.from.page { range.from.at } else { 0 },if page == range.to.page { range.to.at } else { std.u64.MAX })
+                if text != "" && words != "" { text.push("\n") }
+                text.push(words)
+            }
+            .Copied(move text)
+        }
+        .Scan { page } => {
+            let made = try v.read_scan(page)
+            let status = status_of(v)
+            match move made {
+                .Ok(words) => .Scanned { words, problem: "", status }
+                .Err(why) => .Scanned { words: 0, problem: shorten(why.message,300), status }
+            }
+        }
+        .Pack => {
+            let made = try v.file()
+            match move made {
+                .Ok(bytes) => .Packed { bytes: move bytes, edits: v.edit_count() }
+                .Err(why) => .NotPacked(shorten(why.message,300))
+            }
+        }
+        .Saved(edits) => { v.is_saved(edits); .Changed(status_of(v)) }
+        .Look => .Changed(status_of(v))
+    }
+}
+
+/// Draws a piece, or none if the page looks different by now or can't be read.
+priv fn pdf_tools.Viewer.piece(mut v: pdf_tools.Viewer, p: PdfPiece) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
+    let page = v.page(p.page)?
+    if page.look != p.look { return .None }
+    let height = std.num.max(std.f64.round(page.height*p.scale),1.0).to_u64()
+    if p.row*PDF_STRIP >= height { return .None }
+    v.draw(p.page,p.scale,p.row*PDF_STRIP,std.num.min(PDF_STRIP,height-p.row*PDF_STRIP))
+}
+
+/// The time as PDF writes it, such as `D:20260405120000Z`.
+priv fn pdf_date(at: std.time.Timestamp) -> str {
+    let digits = ""
+    for c in word_time(at).chars() { if c >= '0' && c <= '9' { digits.push(std.text.from_scalar(c)) } }
+    "D:${digits}Z"
+}

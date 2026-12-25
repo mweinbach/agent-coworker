@@ -237,6 +237,8 @@ priv fn State.issue_backup(mut s: State, op: BackupOp, key: BackupKey) {
             // Invalidate clean previews and old file-worker completions even
             // if the server disconnects after committing the restore.
             s.browser = Browser {}
+            s.close_all_pages()
+            s.chrome.parked.clear()
             s.preview = Document {}
             s.drop_all_slides()
             s.edit.set("")

@@ -115,13 +115,14 @@ test "office Word author restrictions, bad byte ranges, mixed forms and escaped 
         std.sys.Fs.write(path,protected)?
         let protected_open = open_editor(home,mut peer,path,false)?
         let whole = "\"changes\":[],\"file\":\"${std.enc.base64_str(original,.Standard)}\""
-        for change in [WORD_EDIT,whole] {
-            let no = editor_save(home,mut peer,protected_open,change)?
-            assert no is .Failed { error } && error.kind == .WriteError
-            assert std.sys.Fs.read(path)? == protected && peer.changed.is_none()
-        }
+        let no = editor_save(home,mut peer,protected_open,WORD_EDIT)?
+        assert no is .Failed { error } && error.kind == .WriteError
+        assert std.sys.Fs.read(path)? == protected && peer.changed.is_none()
         let typed = r#"{"path":"Draft.docx","overrideRestrictions":true}"#
         assert (try editor_rpc(home,mut peer,"cowork/workspace/office/open",typed)).is_err()
+        // The Word editor asked the person at the screen, and sends the whole file.
+        assert editor_save(home,mut peer,protected_open,whole)? is .Ok(_)
+        assert std.sys.Fs.read(path)? == original
     }
 }
 

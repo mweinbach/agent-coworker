@@ -1,0 +1,222 @@
+/// The text, Markdown and picture previews as a user meets them. Without a window all letters are 0.6 of their size wide.
+namespace desktop
+
+priv fn opened(path: str, body: str) -> State {
+    let s = fixture("scene")
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,path),std.bytes.of_str(body)) })
+    s.screen = .Preview
+    s.preview.text.pane = ui.Size { w: 424.0, h: 300.0 }
+    s
+}
+
+priv fn State.settle_text(mut s: State) needs { ui.WindowHost } {
+    for _ in 0..50 { let _ = s.text_turn(); if !s.preview.text.waits() { return } }
+    assert false
+}
+
+/// The middle of a letter in the view.
+priv fn State.spot(mut s: State, part: u64, at: u64) -> (f32,f32) needs { ui.WindowHost } {
+    let t: view TextPane = s.preview.text
+    let k = TextWidths {}
+    for line in t.lines {
+        if line.row.part != part || at < line.row.from || at >= line.row.to { continue }
+        let p: view TextPart = t.read.parts[part]
+        let x = TEXT_PAD.to_f32()+line.row.left+(p.x_in(mut k,line.pieces,at,1.0)+p.x_in(mut k,line.pieces,at+1,1.0))/2.0-0.5
+        return (x,(line.row.top-t.top).to_f32()+5.0)
+    }
+    assert false
+    (0.0,0.0)
+}
+
+priv fn State.press(mut s: State, place: (f32,f32), clicks: u32) needs { ui.WindowHost } {
+    let (x,y) = place
+    s.act(.Reading(.Press { x, y, clicks, extends: false }))
+    s.act(.Reading(.Release))
+    s.settle_text()
+}
+
+priv fn State.copied(mut s: State) -> str { s.act(.Reading(.Copy)); std.mem.take(mut s.copy_request) ?? "" }
+
+test "markdown becomes parts with their styles, lists, tables and links" {
+    let read = read_markdown("# Title\n\nOne **two** [three](a.md)\n\n- first\n  - second\n- [x] done\n\n| A | B |\n|---|--:|\n| 1 | 2 |\n\n> said\n\n```rust\nlet a = 1;\n```\n")
+    let words: Vec<str> = []
+    for part in read.parts { words.push(part.text.clone()) }
+    assert std.text.join(words,"|") == "Title|One two three|first|second|done|A|B|1|2|said|let a = 1;"
+    assert read.parts[0].kind is .Heading(1)
+    assert read.parts[1].bits.any(|b| b.cut == .Strong && b.from == 4 && b.to == 7)
+    assert read.parts[1].bits.any(|b| b.link == 1) && read.links[0] == "a.md"
+    assert read.parts[2].mark == "•" && read.parts[3].left > read.parts[2].left
+    assert read.parts[4].task == .Some(true)
+    assert read.tables.len() == 1 && read.tables[0].lines == 2 && read.parts[8].line == 1 && read.parts[8].column == 1
+    assert read.parts[9].bars.len() == 1
+    assert read.parts[10].bits.any(|b| b.ink == .Keyword)
+}
+
+test "a mouse selects letters, words and lines across parts, and copying gives their text" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = opened("Notes.md","First words here.\n\nSecond part of it.")
+        s.settle_text()
+        let (x,y) = s.spot(0,6)
+        s.press((x,y),2)
+        assert s.copied() == "words"
+        s.press((x,y),3)
+        assert s.copied() == "First words here."
+        s.press((x,y),1)
+        assert s.copied() == ""
+        let (left,top) = s.spot(0,12)
+        let (right,low) = s.spot(1,6)
+        s.act(.Reading(.Press { x: left-3.0, y: top, clicks: 1, extends: false }))
+        s.act(.Reading(.Drag { x: right+4.0, y: low }))
+        s.act(.Reading(.Drag { x: right-4.0, y: low }))
+        s.act(.Reading(.Release))
+        s.settle_text()
+        assert s.copied() == "here.\n\nSecond"
+        s.act(.Reading(.All))
+        assert s.copied() == "First words here.\n\nSecond part of it."
+    }
+}
+
+test "links open files of the project and headings, ask before the web, and stay inside the project" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let body = "[file](sub/other%20one.txt) [head](#far-away) [web](https://example.com/a) [out](../../../etc/passwd) [bad](javascript:alert)\n\n"
+        for i in 0..200u64 { body.push("Line $i\n\n") }
+        body.push("## Far away\n\nThe end")
+        for i in 0..60u64 { body.push("\n\nMore $i") }
+        let s = opened("Notes.md",body)
+        s.settle_text()
+        let root = s.root.clone()
+        let t: view TextPane = s.preview.text
+        assert document_target(root,t.folder,"sub/other%20one.txt") == .Some(std.path.join(root,"sub/other one.txt"))
+        assert document_target(root,t.folder,"../../../etc/passwd").is_none() && document_target(root,t.folder,"javascript:alert").is_none()
+        assert s.preview.text.top == 0.0
+        s.press(s.spot(0,6),1)
+        let first = s.preview.text.top_place() ?? return
+        assert s.preview.text.top > 1000.0
+        assert s.preview.text.read.parts[first.place.part].text is "Far away" | "Line 199"
+        s.act(.Reading(.Edge(false)))
+        s.settle_text()
+        s.press(s.spot(0,11),1)
+        assert s.chrome.sheet is .Link("https://example.com/a")
+        s.chrome.sheet = .None
+        s.press(s.spot(0,15),1)
+        assert !s.chrome.sheet.is_open() && s.error == ""
+    }
+}
+
+test "searching counts every hit, goes around and brings each into view, also sideways" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let body = "fn needle() {}\n"
+        for i in 0..400u64 { body.push("let line_$i = 0;\n") }
+        body.push("//")
+        for _ in 0..80 { body.push(" far") }
+        body.push(" NEEDLE\n")
+        let s = opened("words.rs",body)
+        s.settle_text()
+        s.act(.Reading(.Find(.Open)))
+        s.act(.Reading(.Words("needle")))
+        s.settle_text()
+        assert s.preview.text.find is .Some(f) && f.count() == "1 / 2"
+        s.act(.Reading(.Find(.Next)))
+        s.settle_text()
+        assert s.preview.text.top > 5000.0 && s.preview.text.pan_of(1) > 1000.0
+        assert s.preview.text.lines.any(|line| line.washes.any(|w| w.kind == .Current))
+        s.act(.Reading(.Find(.Next)))
+        s.settle_text()
+        assert s.preview.text.top < 100.0 && s.preview.text.pan_of(1) == 0.0
+        s.act(.Reading(.Escape))
+        assert s.preview.text.find.is_none()
+    }
+}
+
+test "another width or zoom and a changed file keep the place that was read" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let body = ""
+        for i in 0..300u64 { body.push("Paragraph $i goes on for a while so that it takes several lines in a narrow pane.\n\n") }
+        let s = opened("Notes.md",body)
+        s.settle_text()
+        s.act(.Reading(.Scroll { dx: 0.0, dy: 9000.0, sway: 0 }))
+        s.settle_text()
+        let before = (s.preview.text.top_place() ?? return).place.part
+        assert before > 50
+        s.preview.text.pane = ui.Size { w: 900.0, h: 300.0 }
+        s.settle_text()
+        assert (s.preview.text.top_place() ?? return).place.part == before
+        s.act(.Zoom(50))
+        s.settle_text()
+        assert (s.preview.text.top_place() ?? return).place.part == before
+        body.push("One more.")
+        s.accept_job(.Document { stamp: s.browser.stamp, result: try document(s.preview.path,std.bytes.of_str(body)) })
+        s.settle_text()
+        assert (s.preview.text.top_place() ?? return).place.part == before && s.preview.zoom == 150
+    }
+}
+
+test "a long file lays out only what is near, and hostile text neither hangs nor breaks" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let body = ""
+        for i in 0..20000u64 { body.push("Paragraph $i\n\n") }
+        let s = opened("Long.md",body)
+        let _ = s.text_turn()
+        assert s.preview.text.layout.next < 1000 && s.preview.text.lines.len() < 40
+        let word = ""
+        for _ in 0..20000 { word.push("wé") }
+        let deep = ""
+        for _ in 0..2000 { deep.push("> - ") }
+        for source in [word,deep,"| a\n|-\n| b | c | d","\r\n\t\r\n","```\n","![](data:image/png;base64,####)","[a](<>) ![x](é:é)"] {
+            for name in ["Bad.md","bad.rs","bad.txt"] {
+                let s = opened(name,source)
+                s.settle_text()
+                for x in [0.0f32,200.0,9999.0] { s.press((x,40.0),2); let _ = s.copied() }
+            }
+        }
+    }
+}
+
+test "pictures of a document are asked for once, and those outside the project never" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = opened("Notes.md","![one](one.png)\n\n![again](one.png)\n\n![out](/etc/two.png)\n\n![here](data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2240%22%20height=%2220%22/%3E)")
+        s.link = .Open
+        s.effects = []
+        s.settle_text()
+        let _ = s.text_turn()
+        assert s.effects.len() == 1 && s.effects[0] is .File { .. }
+        s.resolve_fixture_jobs()
+        s.settle_text()
+        assert s.preview.text.layout.shapes.len() == 1 && s.preview.text.layout.shapes[0].h == 20.0
+        let .File { id, .. } = s.effects[0] else { return }
+        s.got_file(id.clone(),404,[])
+        s.effects = []
+        for _ in 0..3 { let _ = s.text_turn() }
+        assert s.effects.is_empty()
+    }
+}
+
+test "a picture fits its pane, zooms around the pointer and stays in reach" {
+    provide { std.sys.Host } {
+        let s = opened("wide.svg","<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"200\"/>")
+        assert s.preview.kind is .Picture && s.preview.width == 1000
+        s.preview.look.pane = ui.Size { w: 532.0, h: 432.0 }
+        assert s.preview.picture_share() == 0.5
+        s.act(.Picture(.Toggle))
+        assert s.preview.picture_share() == 1.0
+        s.act(.Picture(.Move { dx: 9999.0, dy: 9999.0 }))
+        assert s.preview.look.x > -300.0 && s.preview.look.y == 0.0
+        s.act(.Picture(.Fit))
+        assert s.preview.picture_share() == 0.5 && s.preview.look.x == 0.0
+    }
+}
+
+test "a slow file says so after a moment, and stopping it drops what still comes" {
+    let s = fixture("scene")
+    s.link = .Open
+    s.open_file("Slow.md")
+    assert !s.opening_turn(1000) && !s.opening_turn(1300) && s.opening_turn(1400)
+    assert s.opening.is_shown && s.opening.name == "Slow.md"
+    let stamp = s.browser.stamp
+    s.act(.StopOpening)
+    assert !s.browser.busy && !s.opening.is_shown
+    s.accept_job(.Document { stamp, result: try document(std.path.join(s.root,"Slow.md"),std.bytes.of_str("late")) })
+    assert s.preview.path == ""
+    s.open_file("Other.md")
+    assert s.browser.busy && s.error == ""
+}

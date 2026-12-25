@@ -1,0 +1,1026 @@
+/// A PDF on screen. The document worker keeps the file itself, see [[PdfDesk]]. This keeps what shows: the drawn strips of the
+/// pages in view, their text and links, the selection and the search, and it asks for what is missing.
+namespace desktop
+
+/// Points around the pages, and between two of them.
+priv const PDF_PAD: f64 = 20.0
+priv const PDF_GAP: f64 = 16.0
+priv const MIN_ZOOM: f64 = 0.25
+priv const MAX_ZOOM: f64 = 8.0
+priv const ZOOM_STEPS: [f64; 15] = [0.25,0.33,0.5,0.67,0.75,1.0,1.25,1.5,2.0,2.5,3.0,4.0,5.0,6.0,8.0]
+/// Strips and texts of pages that are kept.
+priv const PDF_STRIPS: u64 = 56
+priv const PDF_LAYERS: u64 = 48
+/// Questions that the worker has at the same time, so that it never waits and never gets far behind.
+priv const PDF_ASKED: u64 = 2
+priv const PDF_HITS: u64 = 100_000
+/// The side of the pin that stands for a note.
+const PIN: f64 = 18.0
+/// The colors for marks, with their names.
+const MARK_COLORS: [(str,u32); 4] = [("Yellow",0xffd933),("Green",0x4dc963),("Blue",0x4da3ff),("Rose",0xff6b82)]
+
+/// `Share` is a part of the width that fits.
+@derive(Copy,Eq)
+enum PdfZoom { Width, Page, Share(f64) }
+
+enum PdfAction {
+    Scroll { dx: f32, dy: f32 }
+    ScrollTo(f32)
+    /// Two fingers, or the wheel with the command key, around a place in the pane.
+    Pinch { by: f32, x: f32, y: f32 }
+    Press { x: f32, y: f32, clicks: u32, extends: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    /// Whether the pointer is over a link now.
+    Hover(bool)
+    Turn(i64)
+    Go(u64)
+    Zoom(PdfZoom)
+    /// Fit the width, or the whole page.
+    Fit
+    ZoomStep(bool)
+    Find(PdfFindStep)
+    Words(str)
+    /// Shows or hides the tools for changes.
+    Edit
+    NoteTool
+    Color(u64)
+    Mark(pdf_tools.TextMark)
+    Rotate
+    RemovePage
+    Scan
+    Undo
+    Redo
+    /// The text of the chosen note while it is typed.
+    Comment(str)
+    ApplyComment
+    EraseNote
+    CloseNote
+    Copy
+    All
+    Escape
+    Save { overwrites: bool }
+    Reload
+    Leave { saves: bool }
+    Stay
+    Close
+    CloseProblem
+    Refocus
+}
+
+@derive(Copy,Eq)
+enum PdfFindStep { Toggle, Open, Close, Next, Previous }
+
+@derive(Copy)
+enum PdfLeave { Close, Reload }
+
+struct PdfStrip {
+    piece: PdfPiece
+    /// The page looks different by now, so that this is only shown until the new picture comes.
+    is_old: bool = false
+    /// The question for it that has no answer yet.
+    asked: Option<PdfPiece> = .None
+    width: u64 = 0
+    height: u64 = 0
+    picture: Option<drawing.Picture> = .None
+    image: ui.ImageId = ui.ImageId.none()
+}
+
+struct PdfFind {
+    words: str = ""
+    /// The number of this search. Answers to an older one are dropped.
+    run: u64 = 0
+    /// Sorted by their places.
+    found: Vec<pdf_tools.PageMatch> = []
+    at: u64 = 0
+    /// Where it began. The pages before come last.
+    start: u64 = 0
+    /// How many of the hits are from the pages before the start, once it is there.
+    before: Option<u64> = .None
+    /// The page to go on with, or none when all are searched.
+    next: Option<u64> = .None
+    is_asked: bool = false
+}
+
+/// A chosen note or mark, with the text as it is being written.
+struct PdfPicked { page: u64, id: str, text: str }
+
+/// A press with the left button that isn't over. `grain` is 1 for characters, 2 for words, 3 for lines.
+@derive(Copy)
+struct PdfPress { x: f32, y: f32, grain: u32, anchor: Option<PdfRange>, is_moved: bool = false }
+
+struct PdfDoc {
+    id: u64
+    path: str
+    hash: str
+    status: PdfStatus
+    /// The top of each page from the top of all, and the size of all, in points on the screen.
+    tops: Vec<f64> = []
+    whole_width: f64 = 0.0
+    whole_height: f64 = 0.0
+    /// Points on the screen for a point of a page.
+    scale: f64 = 0.0
+    zoom: PdfZoom = .Width
+    /// The page whose size the zoom goes by, and the one that is being read.
+    base: u64 = 0
+    here: u64 = 0
+    pane: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    device: f64 = 1.0
+    left: f64 = 0.0
+    top: f64 = 0.0
+    strips: Vec<PdfStrip> = []
+    /// Pictures of dropped strips, which only the thread of the window can let go.
+    unused: Vec<ui.ImageId> = []
+    /// By the look of the page. One that was read before a change stays until the new one is there.
+    layers: std.BTreeMap<u64,pdf_tools.PageLayer> = std.BTreeMap.new()
+    asked_layers: Vec<u64> = []
+    /// Pages that can't be drawn, by their looks.
+    failed: Vec<u64> = []
+    range: Option<PdfRange> = .None
+    press: Option<PdfPress> = .None
+    is_over_link: bool = false
+    find: Option<PdfFind> = .None
+    /// A hit has to come into view as soon as the text of its page is there.
+    reveals: bool = false
+    is_editing: bool = false
+    is_noting: bool = false
+    color: u64 = 0
+    picked: Option<PdfPicked> = .None
+    /// A note was put on this page, which had these before. It gets chosen when it is there.
+    new_note: Option<(u64,Vec<str>)> = .None
+    /// Changes on the way to the worker.
+    changing: u64 = 0
+    is_scanning: bool = false
+    is_saving: bool = false
+    /// The file is being read again to replace this one, with its edits.
+    is_reloading: bool = false
+    is_stale: bool = false
+    is_conflict: bool = false
+    /// Why saving failed.
+    error: str = ""
+    /// Why a change was refused, or what reading a scan found.
+    problem: str = ""
+    leave: Option<PdfLeave> = .None
+}
+
+struct PdfOpening { id: u64, path: str }
+
+struct PdfView {
+    /// At most one.
+    doc: Vec<PdfDoc> = []
+    /// Those of other tabs, by their paths. The worker keeps their files too.
+    parked: std.BTreeMap<str,PdfDoc> = std.BTreeMap.new()
+    opening: Option<PdfOpening> = .None
+    jobs: Vec<PdfJob> = []
+    /// How many questions the worker has.
+    asked: u64 = 0
+    /// Pictures of a closed document that the window still has.
+    unused: Vec<ui.ImageId> = []
+}
+
+fn State.pdf_open(s: State) -> bool { !s.pdf.doc.is_empty() }
+
+fn State.pdf_waits(s: State) -> bool { s.pdf_open() || !s.pdf.unused.is_empty() }
+
+/// Whether an answer is on its way.
+fn PdfView.is_busy(w: PdfView) -> bool { w.asked > 0 || !w.jobs.is_empty() || (!w.doc.is_empty() && w.doc[0].find is .Some(f) && f.next.is_some()) }
+
+fn PdfDoc.is_dirty(d: PdfDoc) -> bool { d.status.is_changed || d.changing > 0 }
+
+// Opening and closing
+
+fn State.read_pdf(mut s: State, path: str, move bytes: Vec<u8>) {
+    if s.pdf.opening is .Some(before) { s.pdf.jobs.push(PdfJob { doc: before.id, ask: .Close }) }
+    s.serial += 1
+    s.pdf.opening = .Some(PdfOpening { id: s.serial, path: path.clone() })
+    s.pdf.jobs.push(PdfJob { doc: s.serial, ask: .Open { bytes: move bytes } })
+}
+
+fn State.close_pdf(mut s: State) {
+    if s.pdf.doc.is_empty() { return }
+    s.pdf.release_strips()
+    s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Close })
+    s.pdf.doc.clear()
+}
+
+/// Lets go of the drawn pages and their texts. The window drops the pictures at its next turn.
+fn PdfView.release_strips(mut w: PdfView) {
+    w.unused.append_move(std.mem.take(mut w.doc[0].unused))
+    for strip in std.mem.take(mut w.doc[0].strips) { if !strip.image.is_none() { w.unused.push(strip.image) } }
+    w.doc[0].layers = std.BTreeMap.new()
+    w.doc[0].asked_layers.clear()
+}
+
+priv fn State.show_pdf(mut s: State, path: str, id: u64, move status: PdfStatus, hash: str) {
+    let doc = PdfDoc { id, path: path.clone(), hash: hash.clone(), status: move status }
+    if s.pdf_open() && s.pdf.doc[0].path == path {
+        // The same file again keeps its place, and edits are never replaced without a question.
+        if s.pdf.doc[0].is_saving || (s.pdf.doc[0].is_dirty() && !s.pdf.doc[0].is_reloading) {
+            s.pdf.doc[0].is_stale = true
+            s.pdf.jobs.push(PdfJob { doc: id, ask: .Close })
+            return
+        }
+        doc.keep_place(s.pdf.doc[0])
+    } else if s.is_saving() {
+        s.pdf.jobs.push(PdfJob { doc: id, ask: .Close })
+        s.error = "Finish saving before opening another file."
+        return
+    }
+    s.replace_preview(Document { path: path.clone(), kind: .Pdf })
+    s.pdf.doc.push(move doc)
+}
+
+/// Shows the same page and zoom as an older version of the file.
+priv fn PdfDoc.keep_place(mut d: PdfDoc, old: PdfDoc) {
+    if d.status.pages.is_empty() { return }
+    d.zoom = old.zoom
+    d.here = std.num.min(old.here,d.status.pages.len()-1)
+    d.top = if old.tops.is_empty() { 0.0 } else { old.top-old.tops[old.here] }
+    d.left = old.left
+    d.is_editing = old.is_editing
+}
+
+/// Leaves the document, or asks first when that would drop changes.
+fn State.leave_pdf(mut s: State, next: PdfLeave) {
+    if s.pdf_open() && (s.pdf.doc[0].is_dirty() || s.pdf.doc[0].is_saving) {
+        s.pdf.doc[0].leave = .Some(next)
+        s.file_opened()
+        return
+    }
+    s.finish_leaving_pdf(next)
+}
+
+priv fn State.finish_leaving_pdf(mut s: State, next: PdfLeave) {
+    match next {
+        .Close => s.forget_preview()
+        .Reload => {
+            if s.pdf.doc.is_empty() { return }
+            s.fetch_file(s.pdf.doc[0].path.clone())
+            s.pdf.doc[0].is_reloading = s.browser.busy
+            if !s.browser.busy { s.pdf.doc[0].error = "Reconnect to the workspace to read this file again." }
+        }
+    }
+}
+
+fn State.pdf_changed_on_disk(mut s: State, hash: str) {
+    if hash == s.pdf.doc[0].hash { return }
+    // Another file that is opening goes first.
+    if s.pdf.doc[0].is_dirty() || s.pdf.doc[0].is_saving || s.browser.busy { s.pdf.doc[0].is_stale = true; return }
+    s.finish_leaving_pdf(.Reload)
+}
+
+/// The connection was made anew. The worker still has the document, but what it was asked last may be lost.
+fn State.restart_pdf(mut s: State) {
+    s.pdf.asked = 0
+    if s.pdf.opening is .Some(opening) && !s.pdf.jobs.any({ job => job.doc == opening.id }) {
+        s.pdf.jobs.push(PdfJob { doc: opening.id, ask: .Close })
+        s.pdf.opening = .None
+        s.browser.busy = false
+    }
+    if s.pdf_open() { s.pdf.doc[0].restart(); s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Look }) }
+    for path in s.pdf.parked.keys_cloned() {
+        let .Some(d) = s.pdf.parked.remove(path) else { continue }
+        d.restart()
+        s.pdf.jobs.push(PdfJob { doc: d.id, ask: .Look })
+        s.pdf.parked.insert(path.clone(),move d)
+    }
+}
+
+priv fn PdfDoc.restart(mut d: PdfDoc) {
+    for strip in mut d.strips { strip.asked = .None }
+    d.asked_layers.clear()
+    if std.mem.take(mut d.find) is .Some(find) { let again = find; again.is_asked = false; d.find = .Some(move again) }
+    d.changing = 0
+    d.is_scanning = false
+    d.is_saving = false
+    d.is_reloading = false
+}
+
+// Questions and answers
+
+/// The next question for the worker, or none when it has enough to do or nothing is missing.
+fn State.next_pdf_job(mut s: State) -> Option<PdfJob> {
+    if s.pdf.asked >= PDF_ASKED { return .None }
+    if !s.pdf.jobs.is_empty() {
+        let .Ok(job) = try s.pdf.jobs.remove(0) else { return .None }
+        s.pdf.asked += 1
+        return .Some(move job)
+    }
+    if s.pdf.doc.is_empty() { return .None }
+    let id = s.pdf.doc[0].id
+    let .Some(ask) = s.pdf.doc[0].missing() else { return .None }
+    s.pdf.asked += 1
+    .Some(PdfJob { doc: id, ask: move ask })
+}
+
+priv fn PdfDoc.missing(mut d: PdfDoc) -> Option<PdfAsk> {
+    if d.pane.h <= 0.0 { return .None }
+    if d.missing_strip(0.0) is .Some(piece) { return .Some(.Draw(piece)) }
+    for spot in d.shown(0.0) {
+        let look = d.status.pages[spot.index].look
+        if d.asked_layers.contains(look) || (d.layers.get_view(look) is .Some(layer) && layer.look == look) { continue }
+        d.asked_layers.push(look)
+        return .Some(.Layer { look, page: spot.index })
+    }
+    if d.find is .Some(f) && !f.is_asked && f.next.is_some() {
+        let find = std.mem.take(mut d.find)?
+        find.is_asked = true
+        let ask: PdfAsk = .Find { run: find.run, words: find.words.clone(), page: find.next ?? 0 }
+        d.find = .Some(move find)
+        return .Some(move ask)
+    }
+    if d.missing_strip(d.pane.h.to_f64()*0.6) is .Some(piece) { return .Some(.Draw(piece)) }
+    .None
+}
+
+/// The scale to draw a page at. A strip can only be so wide, and is stretched beyond that.
+priv fn PdfDoc.pixels(d: PdfDoc, page: u64) -> f64 {
+    std.num.min(d.scale*d.device,(pdf_tools.PIECE_LIMIT.to_f64()-1.0)/d.status.pages[page].width)
+}
+
+/// Finds a strip in view, or this far from it, that isn't there yet, and notes that it is asked for.
+priv fn PdfDoc.missing_strip(mut d: PdfDoc, around: f64) -> Option<PdfPiece> {
+    for spot in d.shown(around) {
+        let page = d.status.pages[spot.index]
+        if d.failed.contains(page.look) { continue }
+        let scale = d.pixels(spot.index)
+        let height = std.num.max(std.f64.round(page.height*scale),1.0).to_u64()
+        let points = PDF_STRIP.to_f64()/(scale/d.scale)
+        let first = (std.num.max(0.0,0.0-around-spot.y)/points).to_u64()
+        let last = std.num.min((std.num.max(0.0,d.pane.h.to_f64()+around-spot.y)/points).to_u64(),(height-1)/PDF_STRIP)
+        for row in first..last+1 {
+            let piece = PdfPiece { look: page.look, page: spot.index, row, scale }
+            let known = false
+            for strip in mut d.strips {
+                if strip.piece != piece { continue }
+                known = true
+                if !strip.is_old || strip.asked.is_some() { continue }
+                strip.asked = .Some(piece)
+                return .Some(piece)
+            }
+            if known { continue }
+            d.strips.push(PdfStrip { piece, asked: .Some(piece) })
+            return .Some(piece)
+        }
+    }
+    .None
+}
+
+/// Takes in an answer. `doc` is the number of the document that was asked about.
+fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
+    if s.pdf.asked > 0 { s.pdf.asked -= 1 }
+    if s.pdf.opening is .Some(opening) && opening.id == doc {
+        let path = opening.path.clone()
+        s.pdf.opening = .None
+        s.browser.busy = false
+        match move answer {
+            .Opened { status, hash } => s.show_pdf(path,doc,move status,hash)
+            .Unreadable(why) => { s.stop_reloading(); s.error = move why }
+            _ => {}
+        }
+        return
+    }
+    if !s.pdf_open() || s.pdf.doc[0].id != doc { s.parked_answer(doc,move answer); return }
+    match move answer {
+        .Copied(text) => if text != "" { s.copy_request = .Some(move text) }
+        .Packed { bytes, edits } => {
+            let d: view PdfDoc = s.pdf.doc[0]
+            s.effects.push(.WritePdf(PdfWrite { doc, path: d.path.clone(), hash: d.hash.clone(), bytes: move bytes, edits, overwrites: d.is_conflict }))
+        }
+        other => s.pdf.doc[0].take(move other)
+    }
+    s.pdf_status()
+    // The changes are on the disk now, so that nothing is left to ask.
+    if s.pdf.doc[0].leave is .Some(next) && !s.preview.dirty { s.finish_leaving_pdf(next) }
+}
+
+/// An answer for a document in another tab, that was asked for while it showed.
+priv fn State.parked_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
+    for path in s.pdf.parked.keys_cloned() {
+        if !(s.pdf.parked.get_view(path) is .Some(d) && d.id == doc) { continue }
+        let .Some(d) = s.pdf.parked.remove(path) else { return }
+        d.take(move answer)
+        let is_dirty = d.is_dirty()
+        s.pdf.parked.insert(path.clone(),move d)
+        if s.chrome.parked.remove(path) is .Some(file) { file.dirty = is_dirty; s.chrome.parked.insert(path.clone(),move file) }
+        return
+    }
+}
+
+priv fn PdfDoc.take(mut d: PdfDoc, move answer: PdfAnswer) {
+    match move answer {
+        .Drawn { piece, picture } => {
+            for strip in mut d.strips {
+                if strip.asked != .Some(piece) { continue }
+                strip.asked = .None
+                if strip.piece != piece { return }
+                strip.is_old = false
+                match move picture {
+                    .Some(drawn) => { strip.width = drawn.width; strip.height = drawn.height; strip.picture = .Some(move drawn) }
+                    .None => d.failed.push(piece.look)
+                }
+                break
+            }
+            d.tidy()
+        }
+        .Layer { look, layer } => {
+            for i in 0..d.asked_layers.len() { if d.asked_layers[i] == look { let _ = d.asked_layers.remove(i) ?? return; break } }
+            if d.layers.len() >= PDF_LAYERS { d.drop_layers() }
+            d.layers.insert(look,layer ?? pdf_tools.PageLayer { look, text: "", chars: [], links: [], notes: [], is_scan: false })
+            d.choose_new_note()
+            if d.reveals { d.reveal_hit() }
+        }
+        .Found { run, matches, next } => d.found(run,move matches,next)
+        .Changed(status) => { if d.changing > 0 { d.changing -= 1 }; d.renew(move status) }
+        .Refused(why) => { if d.changing > 0 { d.changing -= 1 }; d.new_note = .None; d.problem = move why }
+        .Scanned { words, problem, status } => {
+            d.is_scanning = false
+            d.renew(move status)
+            d.problem = if problem != "" { move problem } else if words == 0 { "No text was recognized on this page." } else if words == 1 { "One word was recognized. It can be found and copied, and the file stays as it is." }
+                else { "$words words were recognized. They can be found and copied, and the file stays as it is." }
+            d.search_again()
+        }
+        .NotPacked(why) => { d.is_saving = false; d.leave = .None; d.error = move why }
+        .Unreadable(why) => d.problem = move why
+        .Opened { .. } | .Copied(_) | .Packed { .. } | .Done => {}
+    }
+}
+
+/// Only the texts of pages in view, of the selection and of the current hit are needed at once.
+priv fn PdfDoc.drop_layers(mut d: PdfDoc) {
+    let kept: std.BTreeMap<u64,pdf_tools.PageLayer> = std.BTreeMap.new()
+    for spot in d.shown(0.0) {
+        let look = d.status.pages[spot.index].look
+        if d.layers.remove(look) is .Some(layer) { kept.insert(look,move layer) }
+    }
+    d.layers = move kept
+}
+
+/// Takes in how the document is after a change. Pictures and texts of changed pages stay until there are new ones.
+priv fn PdfDoc.renew(mut d: PdfDoc, move status: PdfStatus) {
+    let before = std.mem.replace(mut d.status,move status)
+    let places: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for i in 0..d.status.pages.len() { places.insert(d.status.pages[i].look,i) }
+    let is_same = before.pages.len() == d.status.pages.len()
+    if !is_same {
+        // Characters of other pages have other numbers now.
+        d.range = .None
+        d.press = .None
+        d.picked = .None
+    }
+    let i: u64 = 0
+    while i < d.strips.len() {
+        let piece = d.strips[i].piece
+        if places.get_cloned(piece.look) is .Some(page) { d.strips[i].piece.page = page; i += 1; continue }
+        if is_same && piece.page < d.status.pages.len() && before.pages[piece.page].width == d.status.pages[piece.page].width && before.pages[piece.page].height == d.status.pages[piece.page].height {
+            d.strips[i].piece.look = d.status.pages[piece.page].look
+            d.strips[i].is_old = true
+            i += 1
+            continue
+        }
+        d.drop_strip(i)
+    }
+    if is_same {
+        for i in 0..before.pages.len() {
+            let (old,new) = (before.pages[i],d.status.pages[i])
+            if old.look == new.look { continue }
+            if old.width != new.width || old.height != new.height { if d.range is .Some(r) && i >= r.from.page && i <= r.to.page { d.range = .None }; let _ = d.layers.remove(old.look); continue }
+            if d.layers.remove(old.look) is .Some(layer) { d.layers.insert(new.look,move layer) }
+        }
+    }
+    if d.status.pages.is_empty() { return }
+    d.here = std.num.min(d.here,d.status.pages.len()-1)
+    d.base = std.num.min(d.base,d.status.pages.len()-1)
+    d.arrange()
+    if !is_same { d.search_again() }
+}
+
+priv fn PdfDoc.drop_strip(mut d: PdfDoc, at: u64) {
+    let .Ok(old) = try d.strips.remove(at) else { return }
+    if !old.image.is_none() { d.unused.push(old.image) }
+}
+
+/// Lets go of strips that aren't needed: those of another zoom when the new ones are there, and those that are far away.
+priv fn PdfDoc.tidy(mut d: PdfDoc) {
+    let is_ready = d.missing_view().is_none()
+    let i: u64 = 0
+    while i < d.strips.len() {
+        let strip: view PdfStrip = d.strips[i]
+        if is_ready && strip.asked.is_none() && strip.piece.scale != d.pixels(strip.piece.page) { d.drop_strip(i) } else { i += 1 }
+    }
+    while d.strips.len() > PDF_STRIPS {
+        let far: Option<u64> = .None
+        let most: f64 = d.pane.h.to_f64()
+        for i in 0..d.strips.len() {
+            let strip: view PdfStrip = d.strips[i]
+            if strip.asked.is_some() { continue }
+            let y = d.spot(strip.piece.page).y+(strip.piece.row*PDF_STRIP).to_f64()*d.scale/strip.piece.scale
+            let away = std.f64.abs(y-d.pane.h.to_f64()/2.0)
+            if away > most { most = away; far = .Some(i) }
+        }
+        let .Some(at) = far else { return }
+        d.drop_strip(at)
+    }
+}
+
+/// A page in view that has no picture for this zoom yet.
+priv fn PdfDoc.missing_view(d: PdfDoc) -> Option<u64> {
+    for spot in d.shown(0.0) {
+        let look = d.status.pages[spot.index].look
+        if d.failed.contains(look) { continue }
+        let scale = d.pixels(spot.index)
+        let count = d.strips.count({ strip => strip.piece.look == look && strip.piece.scale == scale && strip.asked.is_none() })
+        let points = PDF_STRIP.to_f64()/(scale/d.scale)
+        let rows = std.f64.ceil(std.num.min(spot.y+spot.h,d.pane.h.to_f64())/points-0.001)-std.f64.floor(std.num.max(0.0,0.0-spot.y)/points)
+        if count.to_f64() < std.num.min(rows,std.f64.ceil(d.pane.h.to_f64()/points)) { return .Some(spot.index) }
+    }
+    .None
+}
+
+/// Keeps the state of the window about unsaved work true.
+fn State.pdf_status(mut s: State) {
+    if s.pdf.doc.is_empty() { return }
+    let d: view PdfDoc = s.pdf.doc[0]
+    s.preview.dirty = d.is_dirty() || d.is_saving
+}
+
+// Where the pages are
+
+/// Lays out the pages for the size of the pane and the zoom.
+priv fn PdfDoc.arrange(mut d: PdfDoc) {
+    if d.pane.w <= 0.0 || d.status.pages.is_empty() { return }
+    let base = d.status.pages[std.num.min(d.base,d.status.pages.len()-1)]
+    let fit = std.num.max(d.pane.w.to_f64()-2.0*PDF_PAD-2.0,160.0)/base.width
+    d.scale = match d.zoom {
+        .Width => fit
+        .Page => std.num.min(fit,std.num.max(d.pane.h.to_f64()-2.0*PDF_PAD-2.0,160.0)/base.height)
+        .Share(z) => fit*z
+    }
+    let widest: f64 = 0.0
+    let y = PDF_PAD
+    let tops: Vec<f64> = Vec.with_capacity(d.status.pages.len())
+    for page in d.status.pages {
+        tops.push(d.snap(y))
+        widest = std.num.max(widest,page.width*d.scale)
+        y += page.height*d.scale+PDF_GAP
+    }
+    d.tops = move tops
+    d.whole_width = std.num.max(d.pane.w.to_f64(),widest+2.0*PDF_PAD)
+    d.whole_height = std.num.max(d.pane.h.to_f64(),y-PDF_GAP+PDF_PAD)
+    d.settle()
+}
+
+priv fn PdfDoc.snap(d: PdfDoc, x: f64) -> f64 { std.f64.round(x*d.device)/d.device }
+
+priv fn PdfDoc.settle(mut d: PdfDoc) {
+    d.top = std.num.clamp(d.top,0.0,std.num.max(0.0,d.whole_height-d.pane.h.to_f64()))
+    d.left = std.num.clamp(d.left,0.0,std.num.max(0.0,d.whole_width-d.pane.w.to_f64()))
+}
+
+/// The pages between two heights of the pane, widened by `around`.
+fn PdfDoc.shown(d: PdfDoc, around: f64) -> Vec<PageSpot> {
+    let out: Vec<PageSpot> = []
+    if d.pane.h <= 0.0 || d.tops.len() != d.status.pages.len() || d.tops.is_empty() { return out }
+    for i in d.page_at(d.top-around)..d.tops.len() {
+        let spot = d.spot(i)
+        if spot.y >= d.pane.h.to_f64()+around { break }
+        if spot.y+spot.h > 0.0-around { out.push(spot) }
+    }
+    out
+}
+
+fn PdfDoc.spot(d: PdfDoc, page: u64) -> PageSpot {
+    let size = d.status.pages[page]
+    let (w,h) = (size.width*d.scale,size.height*d.scale)
+    PageSpot { index: page, x: d.snap((d.whole_width-w)/2.0-d.left), y: d.snap(d.tops[page]-d.top), w: d.snap(w), h: d.snap(h) }
+}
+
+/// The last page that begins above this height of the whole.
+priv fn PdfDoc.page_at(d: PdfDoc, y: f64) -> u64 {
+    let on: u64 = 0
+    let below = d.tops.len()
+    while on+1 < below {
+        let middle = (on+below)/2
+        if d.tops[middle] <= y { on = middle } else { below = middle }
+    }
+    on
+}
+
+/// The page under a place of the pane, and the place on it in its points.
+priv fn PdfDoc.place(d: PdfDoc, x: f32, y: f32) -> (u64,f64,f64) {
+    let spot = d.spot(d.page_at(d.top+y.to_f64()))
+    (spot.index,(x.to_f64()-spot.x)/d.scale,(y.to_f64()-spot.y)/d.scale)
+}
+
+/// The page that is being read is the one in the middle.
+priv fn PdfDoc.scrolled(mut d: PdfDoc) {
+    d.settle()
+    if !d.tops.is_empty() { d.here = d.page_at(d.top+d.pane.h.to_f64()/2.0) }
+}
+
+/// Lays out anew with the same place of a page at a place of the pane.
+priv fn PdfDoc.arrange_around(mut d: PdfDoc, x: f32, y: f32) {
+    if d.tops.is_empty() { d.arrange(); return }
+    let (page,px,py) = d.place(x,y)
+    let here = d.here
+    d.arrange()
+    let spot = d.spot(page)
+    d.top += spot.y+py*d.scale-y.to_f64()
+    d.left += spot.x+px*d.scale-x.to_f64()
+    d.settle()
+    d.here = here
+}
+
+fn PdfDoc.go(mut d: PdfDoc, page: u64, into: Option<f64>) {
+    if d.tops.is_empty() { return }
+    let on = std.num.min(page,d.tops.len()-1)
+    d.top = d.tops[on]-PDF_GAP/2.0+(if into is .Some(y) { std.num.clamp(y,0.0,d.status.pages[on].height)*d.scale } else { 0.0 })
+    d.settle()
+    d.here = on
+}
+
+/// The zoom as a part of the width that fits.
+fn PdfDoc.share(d: PdfDoc) -> f64 {
+    match d.zoom {
+        .Width => 1.0
+        .Share(z) => z
+        .Page => if d.pane.w <= 0.0 { 1.0 } else { d.scale/(std.num.max(d.pane.w.to_f64()-2.0*PDF_PAD-2.0,160.0)/d.status.pages[d.base].width) }
+    }
+}
+
+fn PdfDoc.can_zoom(d: PdfDoc, closer: bool) -> bool { if closer { d.share() < MAX_ZOOM-0.01 } else { d.share() > MIN_ZOOM+0.01 } }
+
+priv fn PdfDoc.set_zoom(mut d: PdfDoc, zoom: PdfZoom, x: f32, y: f32) {
+    d.zoom = if zoom is .Share(z) { .Share(std.num.clamp(z,MIN_ZOOM,MAX_ZOOM)) } else { zoom }
+    // What fits is the page that is read, and stays so while it is zoomed.
+    if !(zoom is .Share(_)) { d.base = d.here }
+    d.arrange_around(x,y)
+}
+
+// What the user does
+
+fn State.pdf_action(mut s: State, move a: PdfAction) {
+    if s.pdf.doc.is_empty() { return }
+    let id = s.pdf.doc[0].id
+    match move a {
+        .Close => s.leave_pdf(.Close)
+        .Reload => s.leave_pdf(.Reload)
+        .Leave { saves } => {
+            if saves { s.save_pdf(false); return }
+            if s.pdf.doc[0].is_saving { return }
+            if std.mem.take(mut s.pdf.doc[0].leave) is .Some(next) { s.finish_leaving_pdf(next) }
+        }
+        .Save { overwrites } => s.save_pdf(overwrites)
+        .Release => if s.pdf.doc[0].release() is .Some(url) { if safe_link(url) { s.effects.push(.OpenUrl(url)) } }
+        other => {
+            let asks = s.pdf.doc[0].step(move other)
+            for ask in asks { s.pdf.jobs.push(PdfJob { doc: id, ask: ask.clone() }) }
+        }
+    }
+    s.pdf_status()
+}
+
+fn State.save_pdf(mut s: State, overwrites: bool) {
+    if s.pdf.doc.is_empty() || s.pdf.doc[0].is_saving || !s.pdf.doc[0].is_dirty() { return }
+    if s.backups.writing() { s.error = "Wait for the backup operation to finish first."; return }
+    s.pdf.doc[0].is_saving = true
+    s.pdf.doc[0].is_conflict = overwrites
+    s.pdf.doc[0].error = ""
+    s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Pack })
+    s.pdf_status()
+}
+
+/// Does an action, and gives what the worker has to do for it.
+priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
+    let (middle_x,middle_y) = (d.pane.w/2.0,d.pane.h/2.0)
+    if !(a is .Hover(_) | .Scroll { .. } | .Drag { .. }) { d.problem = "" }
+    match move a {
+        .Scroll { dx, dy } => { d.left += dx.to_f64(); d.top += dy.to_f64(); d.scrolled() }
+        .ScrollTo(y) => { d.top = y.to_f64(); d.scrolled() }
+        .Pinch { by, x, y } => d.set_zoom(.Share(d.share()*std.f64.exp(std.num.clamp(by.to_f64(),-1.0,1.0))),x,y)
+        .Press { x, y, clicks, extends } => return d.press_at(x,y,clicks,extends)
+        .Drag { x, y } => d.drag(x,y)
+        .Hover(on) => d.is_over_link = on
+        .Turn(by) => d.go(std.num.clamp(d.here.to_i64()+by,0,d.status.pages.len().to_i64()).to_u64(),.None)
+        .Go(page) => d.go(page,.None)
+        .Zoom(zoom) => d.set_zoom(zoom,middle_x,middle_y)
+        .Fit => d.set_zoom(if d.zoom == .Width { .Page } else { .Width },middle_x,middle_y)
+        .ZoomStep(closer) => {
+            let now = d.share()
+            let to = now
+            if closer { for i in 0..ZOOM_STEPS.len { if ZOOM_STEPS[i] > now+0.005 { to = ZOOM_STEPS[i]; break } } }
+            else { for i in 0..ZOOM_STEPS.len { if ZOOM_STEPS[i] < now-0.005 { to = ZOOM_STEPS[i] } } }
+            d.set_zoom(.Share(to),middle_x,middle_y)
+        }
+        .Find(step) => d.find_step(step)
+        .Words(words) => d.search(shorten(words,512))
+        .Edit => { d.is_editing = !d.is_editing; if !d.is_editing { d.is_noting = false } }
+        .NoteTool => d.is_noting = !d.is_noting
+        .Color(i) => d.color = std.num.min(i,MARK_COLORS.len-1)
+        .Mark(kind) => {
+            let .Some(range) = std.mem.take(mut d.range) else { return [] }
+            return d.change(.Mark { range, kind, color: d.mark_color() })
+        }
+        .Rotate => return d.change(.Edit(.Rotate { page: d.here }))
+        .RemovePage => return d.change(.Edit(.RemovePage { page: d.here }))
+        .Scan => { if d.is_scanning { return [] }; d.is_scanning = true; return [.Scan { page: d.here }] }
+        .Undo => if d.status.can_undo || d.changing > 0 { return d.change(.Undo) }
+        .Redo => if d.status.can_redo { return d.change(.Redo) }
+        .Comment(text) => if std.mem.take(mut d.picked) is .Some(p) { d.picked = .Some(PdfPicked { page: p.page, id: p.id.clone(), text: shorten(text,16384) }) }
+        .ApplyComment => {
+            let .Some(picked) = d.picked else { return [] }
+            if d.note(picked) is .Some(note) && note.text == picked.text { return [] }
+            return d.change(.Edit(.Comment { id: picked.id.clone(), text: picked.text.clone() }))
+        }
+        .EraseNote => {
+            let .Some(picked) = std.mem.take(mut d.picked) else { return [] }
+            return d.change(.Edit(.Erase { id: picked.id.clone() }))
+        }
+        .CloseNote => d.picked = .None
+        .Copy => if d.range is .Some(range) { return [.Copy(range)] }
+        .All => d.range = .Some(PdfRange { from: PdfPlace { page: 0, at: 0 }, to: PdfPlace { page: d.status.pages.len()-1, at: std.u64.MAX } })
+        .Escape => {
+            if d.find.is_some() { d.find = .None }
+            else if d.picked.is_some() { d.picked = .None }
+            else if d.is_noting { d.is_noting = false }
+            else { d.range = .None }
+        }
+        .Stay => d.leave = .None
+        .Close | .Reload | .Leave { .. } | .Save { .. } | .Release | .CloseProblem | .Refocus => {}
+    }
+    []
+}
+
+/// Whether Escape has something to close here.
+fn PdfDoc.has_open(d: PdfDoc) -> bool { d.find.is_some() || d.picked.is_some() || d.is_noting || d.range.is_some() }
+
+fn PdfDoc.mark_color(d: PdfDoc) -> str {
+    let (_,rgb) = MARK_COLORS[d.color]
+    let hex = std.enc.hex_str([(rgb >> 16).to_u8(),(rgb >> 8 & 255).to_u8(),(rgb & 255).to_u8()])
+    "#$hex"
+}
+
+priv fn PdfDoc.change(mut d: PdfDoc, move ask: PdfAsk) -> Vec<PdfAsk> {
+    d.changing += 1
+    [move ask]
+}
+
+fn PdfDoc.layer_of(d: PdfDoc, page: u64) -> Option<view pdf_tools.PageLayer> {
+    if page >= d.status.pages.len() { return .None }
+    d.layers.get_view(d.status.pages[page].look)
+}
+
+/// The note or mark that is chosen, or none after it went away.
+fn PdfDoc.note(d: PdfDoc, picked: PdfPicked) -> Option<pdf_tools.PageNote> {
+    let .Some(layer) = d.layer_of(picked.page) else { return .None }
+    for note in layer.notes { if note.id == picked.id { return .Some(note.clone()) } }
+    .None
+}
+
+priv fn PdfDoc.choose_new_note(mut d: PdfDoc) {
+    let .Some((page,before)) = d.new_note else { return }
+    let .Some(layer) = d.layer_of(page) else { return }
+    if layer.look != d.status.pages[page].look { return }
+    for note in layer.notes {
+        if note.kind != "Text" || before.contains(note.id) { continue }
+        d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone() })
+        d.new_note = .None
+        return
+    }
+}
+
+/// Where the pin of a note is in the pane. It stays on its page and doesn't grow with it.
+fn PdfDoc.pin(d: PdfDoc, spot: PageSpot, note: pdf_tools.PageNote) -> ui.Rect {
+    let at = if note.areas.is_empty() { drawing.Rect.new(0.0,0.0,0.0,0.0) } else { note.areas[0] }
+    let x = std.num.clamp(at.x*d.scale,0.0,std.num.max(spot.w-PIN,0.0))
+    let y = std.num.clamp(at.y*d.scale,0.0,std.num.max(spot.h-PIN,0.0))
+    ui.Rect.new((spot.x+x).to_f32(),(spot.y+y).to_f32(),PIN.to_f32(),PIN.to_f32())
+}
+
+priv fn PdfDoc.press_at(mut d: PdfDoc, x: f32, y: f32, clicks: u32, extends: bool) -> Vec<PdfAsk> {
+    if d.tops.is_empty() { return [] }
+    let (page,px,py) = d.place(x,y)
+    if d.is_noting {
+        let size = d.status.pages[page]
+        if px < 0.0 || py < 0.0 || px > size.width || py > size.height { return [] }
+        d.is_noting = false
+        let before: Vec<str> = []
+        if d.layer_of(page) is .Some(layer) { for note in layer.notes { before.push(note.id.clone()) } }
+        d.new_note = .Some((page,before))
+        return d.change(.Edit(.Note { page, x: px, y: py, color: d.mark_color(), date: "" }))
+    }
+    if d.layer_of(page) is .Some(layer) {
+        let spot = d.spot(page)
+        for i in 0..layer.notes.len() {
+            let note: view pdf_tools.PageNote = layer.notes[layer.notes.len()-1-i]
+            if note.kind != "Text" { continue }
+            let at = d.pin(spot,note)
+            if x < at.x || y < at.y || x > at.x+at.w || y > at.y+at.h { continue }
+            d.picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone() })
+            return []
+        }
+    }
+    let grain = std.num.clamp(clicks,1,3)
+    let anchor = d.piece_at(x,y,grain)
+    if extends && d.range is .Some(r) {
+        d.press = .Some(PdfPress { x, y, grain: 1, anchor: .Some(PdfRange { from: r.from, to: r.from }), is_moved: true })
+        d.drag(x,y)
+    } else {
+        d.range = if grain > 1 { anchor } else { .None }
+        d.press = .Some(PdfPress { x, y, grain, anchor, is_moved: grain > 1 })
+    }
+    []
+}
+
+/// What a press at this place chooses: nothing before or after the nearest character, its word or its line.
+priv fn PdfDoc.piece_at(d: PdfDoc, x: f32, y: f32, grain: u32) -> Option<PdfRange> {
+    let (page,px,py) = d.place(x,y)
+    let .Some(layer) = d.layer_of(page) else { return .None }
+    let .Some(i) = layer.near(px,py) else { return .None }
+    let (from,to) = match grain {
+        2 => layer.word_at(i)
+        3 => layer.line_at(i)
+        _ => { let c = layer.chars[i].rect; let at = if (c.w >= c.h*0.1 && px > c.x+c.w/2.0) || py > c.y+c.h { i+1 } else { i }; (at,at) }
+    }
+    .Some(PdfRange { from: PdfPlace { page, at: from }, to: PdfPlace { page, at: to } })
+}
+
+priv fn before(a: PdfPlace, b: PdfPlace) -> bool { a.page < b.page || (a.page == b.page && a.at < b.at) }
+
+priv fn PdfDoc.drag(mut d: PdfDoc, x: f32, y: f32) {
+    let .Some(press) = d.press else { return }
+    if !press.is_moved && std.f32.abs(x-press.x)+std.f32.abs(y-press.y) < 3.0 { return }
+    press.is_moved = true
+    d.press = .Some(press)
+    // Beyond the edge the pages move along.
+    let over = if y < 0.0 { y } else if y > d.pane.h { y-d.pane.h } else { 0.0 }
+    if over != 0.0 { d.top += std.num.clamp(over.to_f64(),-40.0,40.0); d.scrolled() }
+    let .Some(anchor) = press.anchor else { return }
+    let .Some(now) = d.piece_at(x,std.num.clamp(y,0.0,d.pane.h),press.grain) else { return }
+    let from = if before(now.from,anchor.from) { now.from } else { anchor.from }
+    let to = if before(anchor.to,now.to) { now.to } else { anchor.to }
+    d.range = if before(from,to) { .Some(PdfRange { from, to }) } else { .None }
+}
+
+/// The end of a press. One that didn't move follows a link or chooses a mark. Gives an address to open outside.
+priv fn PdfDoc.release(mut d: PdfDoc) -> Option<str> {
+    let .Some(press) = std.mem.take(mut d.press) else { return .None }
+    if press.is_moved { return .None }
+    if d.link_at(press.x,press.y) is .Some(target) {
+        match target {
+            .Page { page, top } => d.go(page,top)
+            .Url(url) => return .Some(url)
+            .Named(name) => match name {
+                "NextPage" => d.go(d.here+1,.None)
+                "PrevPage" => d.go(std.num.max(d.here,1)-1,.None)
+                "FirstPage" => d.go(0,.None)
+                "LastPage" => d.go(d.status.pages.len(),.None)
+                _ => {}
+            }
+        }
+        return .None
+    }
+    let (page,px,py) = d.place(press.x,press.y)
+    let picked: Option<PdfPicked> = .None
+    if d.layer_of(page) is .Some(layer) {
+        for note in layer.notes {
+            if note.kind != "Text" && note.areas.any({ r => px >= r.x && py >= r.y && px <= r.x+r.w && py <= r.y+r.h }) { picked = .Some(PdfPicked { page, id: note.id.clone(), text: note.text.clone() }) }
+        }
+    }
+    d.picked = move picked
+    .None
+}
+
+/// The link at a place of the pane, if it is one that can be followed.
+fn PdfDoc.link_at(d: PdfDoc, x: f32, y: f32) -> Option<pdf_tools.LinkTarget> {
+    if d.tops.is_empty() { return .None }
+    let (page,px,py) = d.place(x,y)
+    let .Some(layer) = d.layer_of(page) else { return .None }
+    for link in layer.links {
+        let r = link.rect
+        if px < r.x || py < r.y || px > r.x+r.w || py > r.y+r.h { continue }
+        let works = match link.target {
+            .Page { .. } => true
+            .Url(url) => safe_link(url)
+            .Named(name) => name is "NextPage" | "PrevPage" | "FirstPage" | "LastPage"
+        }
+        if works { return .Some(link.target.clone()) }
+    }
+    .None
+}
+
+// Searching
+
+priv fn PdfDoc.find_step(mut d: PdfDoc, step: PdfFindStep) {
+    match step {
+        .Toggle => if d.find.is_some() { d.find = .None } else { d.find = .Some(PdfFind {}) }
+        .Open => if d.find.is_none() { d.find = .Some(PdfFind {}) }
+        .Close => d.find = .None
+        .Next | .Previous => {
+            let .Some(find) = std.mem.take(mut d.find) else { return }
+            let count = find.found.len()
+            if count > 0 { find.at = if step == .Next { (find.at+1) % count } else { (find.at+count-1) % count } }
+            d.find = .Some(move find)
+            if count > 0 { d.reveal_hit() }
+        }
+    }
+}
+
+priv fn PdfDoc.search(mut d: PdfDoc, words: str) {
+    let run = if d.find is .Some(f) { f.run+1 } else { 1 }
+    let is_blank = words.trim_view().is_empty()
+    d.find = .Some(PdfFind { words: words.clone(), run, start: d.here, next: if is_blank { .None } else { .Some(d.here) } })
+    d.reveals = false
+}
+
+/// Searches the changed document for the same words.
+priv fn PdfDoc.search_again(mut d: PdfDoc) {
+    let words = if d.find is .Some(f) { f.words.clone() } else { return }
+    d.search(words)
+}
+
+priv fn PdfDoc.found(mut d: PdfDoc, run: u64, move matches: Vec<pdf_tools.PageMatch>, next: Option<u64>) {
+    if !(d.find is .Some(f) && f.run == run) { return }
+    let .Some(find) = std.mem.take(mut d.find) else { return }
+    let had = !find.found.is_empty()
+    find.is_asked = false
+    if find.before is .Some(count) {
+        // These pages come before the others.
+        let front = find.found.slice(0,count)
+        for m in matches { if m.page < find.start { front.push(m) } }
+        let added = front.len()-count
+        front.append_copy(find.found.slice(count,find.found.len()))
+        find.found = move front
+        find.before = .Some(count+added)
+        if had { find.at += added }
+        find.next = if next is .Some(page) && page < find.start { .Some(page) } else { .None }
+    } else {
+        find.found.append_move(move matches)
+        find.next = next
+        if next.is_none() && find.start > 0 { find.next = .Some(0); find.before = .Some(0) }
+    }
+    if find.found.len() >= PDF_HITS { find.next = .None }
+    let is_first = !had && !find.found.is_empty()
+    d.find = .Some(move find)
+    if is_first { d.reveal_hit() }
+}
+
+/// Brings the current hit into view.
+priv fn PdfDoc.reveal_hit(mut d: PdfDoc) {
+    d.reveals = false
+    let .Some(f) = d.find else { return }
+    if f.at >= f.found.len() || d.tops.is_empty() { return }
+    let hit = f.found[f.at]
+    if hit.page >= d.tops.len() { return }
+    let area: Option<drawing.Rect> = .None
+    if d.layer_of(hit.page) is .Some(layer) { let lines = layer.lines(hit.from,hit.to); if !lines.is_empty() { area = .Some(lines[0]) } }
+    let .Some(at) = area else {
+        d.reveals = d.layer_of(hit.page).is_none()
+        if d.shown(0.0).any({ spot => spot.index == hit.page }) { d.here = hit.page } else { d.go(hit.page,.None) }
+        return
+    }
+    let spot = d.spot(hit.page)
+    let (y,h) = (spot.y+at.y*d.scale,at.h*d.scale)
+    let (x,w) = (spot.x+at.x*d.scale,at.w*d.scale)
+    if y < 28.0 || y+h > d.pane.h.to_f64()-28.0 { d.top += y-d.pane.h.to_f64()/3.0 }
+    if x < 12.0 || x+w > d.pane.w.to_f64()-12.0 { d.left += x-d.pane.w.to_f64()/3.0 }
+    d.settle()
+    d.here = hit.page
+}
+
+/// How many there are, and which one this is.
+fn PdfFind.count(f: PdfFind) -> str {
+    if f.words.trim_view().is_empty() { return "" }
+    let n = f.found.len()
+    if n == 0 { return if f.next.is_some() { "…" } else { "0 / 0" } }
+    "${f.at+1} / $n${if f.next.is_some() || n >= PDF_HITS { "+" } else { "" }}"
+}
+
+/// Takes in the size of the pane. True if it is another one.
+fn PdfDoc.place_in(mut d: PdfDoc, pane: ui.Size, device: f64) -> bool {
+    if (d.pane.w == pane.w && d.pane.h == pane.h && d.device == device) || pane.w < 1.0 || pane.h < 1.0 { return false }
+    let is_first = d.tops.is_empty()
+    let into = d.top
+    d.pane = pane
+    d.device = device
+    if !is_first { d.arrange_around(0.0,0.0); return true }
+    let left = d.left
+    d.base = if d.zoom is .Share(_) { 0 } else { d.here }
+    d.arrange()
+    // A document that was opened again goes on where it was.
+    if d.here > 0 || into != 0.0 { let here = d.here; d.top = d.tops[here]+into; d.left = left; d.settle(); d.here = here }
+    true
+}
+
+/// Takes in what the user did. The keyboard goes to a field that opened, or back to the pages.
+fn pdf_update(mut s: State, move a: PdfAction, mut cmds: ui.Cmds<Msg>) {
+    if a is .Refocus {
+        if s.pdf.doc.is_empty() || s.popup.is_open() { return }
+        if s.pdf.doc[0].new_note.is_some() && s.pdf.is_busy() { cmds.after(std.time.millis(40),.Pdf(.Refocus)); return }
+        cmds.focus(s.pdf_target())
+        return
+    }
+    let moves = a is .Find(.Toggle | .Open | .Close) | .Press { .. } | .Release | .Escape | .CloseNote | .EraseNote | .ApplyComment
+    s.act(.Pdf(move a))
+    if moves { cmds.after(std.time.millis(15),.Pdf(.Refocus)) }
+}

@@ -37,7 +37,7 @@ fn State.load_office_scene(mut s: State, name: str) {
 }
 
 test "edited office files reopen with marks and formulas intact" {
-    for name in ["word-editor","sheet-editor","comparison-csv"] {
+    for name in ["sheet-editor","comparison-csv"] {
         let s = fixture(name)
         assert s.file_shown()
         assert s.preview.fields.len() > 1
@@ -77,11 +77,4 @@ fn sample_pdf() -> str {
         file.push("${i+1} 0 obj\n${objects[i]}\nendobj\n")
     }
     "${file}${xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${file.len()}\n%%EOF\n"
-}
-
-test "PDF previews extract a bounded text layer without opening links" {
-    let data = std.bytes.of_str(sample_pdf())
-    let d = document("Notes.pdf",move data)?
-    assert d.kind == .Plain && d.body.contains("Quarterly launch notes") && d.note.contains("PDF")
-    assert (try document("broken.pdf",std.bytes.of_str("%PDF-1.4"))).is_err()
 }

@@ -168,8 +168,9 @@ test "a file takes a new name only after it is checked" {
 }
 
 test "a file with edits waits behind its tab and comes back as it was" {
-    let s = fixture("word-editor")
+    let s = fixture("slides-editor")
     let first = s.preview.path.clone()
+    s.act(.ChangeBlock(1))
     s.edit.set("Keep my paragraph")
     s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
     assert s.preview.path != first && s.chrome.parked.contains(first) && s.pending_file_changes()

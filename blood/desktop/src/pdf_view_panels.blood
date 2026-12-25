@@ -1,0 +1,279 @@
+/// Everything of the PDF view: the head, the toolbar, the bars to find and to change, notices, and the pages.
+namespace desktop
+
+fn pdf_root(s: State) -> ui.Id { preview_root(s).child("pdf") }
+
+fn pdf_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.pdf.doc.is_empty() { return }
+    let d: view PdfDoc = s.pdf.doc[0]
+    v.col("pdf",ui.Box { h: .Fill }) { mut v =>
+        pdf_toolbar(d,mut v,p)
+        hairline(mut v,"bar-line",p)
+        if d.find is .Some(find) { search_bar(mut v,p,(find.words.clone(),find.count()),!find.found.is_empty(),FindSteps { next: .Pdf(.Find(.Next)), previous: .Pdf(.Find(.Previous)), close: .Pdf(.Find(.Close)) }) { move words => .Pdf(.Words(words)) } }
+        if d.is_editing || d.is_dirty() || d.is_stale || d.error != "" { pdf_edit_bar(d,mut v,p); hairline(mut v,"edit-line",p) }
+        pdf_notices(d,mut v,p)
+        if d.picked is .Some(picked) { if d.note(picked) is .Some(note) { pdf_note_bar(picked,note,mut v,p); hairline(mut v,"note-line",p) } }
+        pdf_pages(d,mut v,p)
+        if s.file_shown() { pdf_keys(d,mut v,s.screen == .Preview) }
+    }
+}
+
+/// A button with an icon, or its faint picture when it can't do anything now.
+fn glyph_if(mut v: ui.View<Msg>, p: Paint, works: bool, key: str, name: str, label: str, move msg: Msg) {
+    if works { glyph(mut v,p,key,name,label,false,move msg) } else { glyph_off(mut v,p,key,name) }
+}
+
+priv fn pdf_toolbar(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
+    let count = d.status.pages.len()
+    v.row("toolbar",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        glyph_if(mut v,p,d.here > 0,"previous","arrow-left","Previous page",.Pdf(.Turn(-1)))
+        v.row("place",ui.Box { w: .Hug, min_w: 48.0, h: .Fill, align: .Center, justify: .Center }) { mut v => caption(mut v,"count","${d.here+1} / $count",p.dim,13.0,1,false) }
+        glyph_if(mut v,p,d.here+1 < count,"next","arrow-right","Next page",.Pdf(.Turn(1)))
+        if d.is_scanning { caption(mut v,"scanning","OCR…",p.dim,12.0,0,false) }
+        v.space()
+        glyph(mut v,p,"edit","pencil","Annotate and edit PDF",d.is_editing || d.is_dirty(),.Pdf(.Edit))
+        glyph(mut v,p,"find","search","Find in document",d.find.is_some(),.Pdf(.Find(.Toggle)))
+        glyph_if(mut v,p,d.can_zoom(false),"out","zoom-out","Zoom out",.Pdf(.ZoomStep(false)))
+        let words = match d.zoom { .Width => "Fit", .Page => "Page", .Share(z) => "${std.f64.round(z*100.0).to_u64()}%" }
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text), font: font(13.0,1), text_align: .Some(.Center), text_trim: .Cap, radius: 8.0, pad: ui.Insets.zero() })
+        v.button_box("zoom",words,.Fixed { pt: 50.0 },.Fixed { pt: CONTROL },style,.Pdf(.Fit))
+        glyph_if(mut v,p,d.can_zoom(true),"in","zoom-in","Zoom in",.Pdf(.ZoomStep(true)))
+    }
+}
+
+priv fn pdf_edit_bar(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
+    let narrow = d.pane.w > 0.0 && d.pane.w < 470.0
+    v.row("edit-bar",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: if narrow { 0.0 } else { 2.0 }, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        let chosen = d.range.is_some()
+        glyph_if(mut v,p,chosen,"highlight","highlighter","Highlight selected text",.Pdf(.Mark(.Highlight)))
+        glyph_if(mut v,p,chosen,"underline","underline","Underline selected text",.Pdf(.Mark(.Underline)))
+        glyph_if(mut v,p,chosen,"strike","strikethrough","Strike through selected text",.Pdf(.Mark(.Strike)))
+        glyph(mut v,p,"note","message-square","Add note (click page)",d.is_noting,.Pdf(.NoteTool))
+        v.row("colors",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+            for i in 0..MARK_COLORS.len {
+                let (name,rgb) = MARK_COLORS[i]
+                let ring = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), border: if i == d.color { .Some(p.text) } else { .None }, border_w: if i == d.color { 1.5 } else { 0.0 },
+                    corners: .Circle, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+                })
+                v.stack("color-$i",ui.Box.fixed(20.0,20.0)) { mut v =>
+                    v.button_box("action","Markup color $name",.Fill,.Fill,ring,.Pdf(.Color(i)))
+                    v.describe(if i == d.color { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+                    v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        let dot = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb,1.0)), corners: .Circle })
+                        v.rect("dot",ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: dot })
+                    }
+                }
+            }
+        }
+        glyph(mut v,p,"rotate","rotate-cw","Rotate page 90° clockwise",false,.Pdf(.Rotate))
+        glyph_if(mut v,p,d.status.pages.len() > 1,"remove","trash-2","Delete current page",.Pdf(.RemovePage))
+        if d.is_scanning { caption(mut v,"ocr","OCR…",p.dim,13.0,1,false) } else { action(mut v,p,"ocr","OCR",.Quiet,.Pdf(.Scan)) }
+        v.space()
+        glyph_if(mut v,p,d.status.can_undo,"undo","undo-2","Undo",.Pdf(.Undo))
+        glyph_if(mut v,p,d.status.can_redo,"redo","redo-2","Redo",.Pdf(.Redo))
+        action(mut v,p,"save",if d.is_saving { "Saving…" } else { "Save" },if d.is_dirty() && !d.is_saving { .Primary } else { .Soft },.Pdf(.Save { overwrites: false }))
+    }
+}
+
+priv fn pdf_notices(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
+    if d.leave is .Some(next) && (d.is_dirty() || d.is_saving) {
+        note_box(mut v,p,"leave",if d.is_saving { "Waiting for PDF save to finish…" } else if next is .Reload { "Discard edits and reload from disk?" } else { "Save your PDF edits before leaving?" }) { mut v =>
+            action(mut v,p,"stay","Keep editing",.Quiet,.Pdf(.Stay))
+            if !d.is_saving {
+                action(mut v,p,"drop","Discard",.Danger,.Pdf(.Leave { saves: false }))
+                if !(next is .Reload) { action(mut v,p,"save","Save changes",.Primary,.Pdf(.Leave { saves: true })) }
+            }
+        }
+    }
+    if d.is_stale || d.error != "" {
+        note_box(mut v,p,"stale",if d.error != "" { d.error.clone() } else { "This PDF changed on disk. Reload to see external edits, or save to overwrite." }) { mut v =>
+            if d.is_stale || d.is_conflict { action(mut v,p,"reload","Reload",.Soft,.Pdf(.Reload)) }
+            if d.is_conflict { action(mut v,p,"overwrite","Overwrite",.Primary,.Pdf(.Save { overwrites: true })) }
+        }
+    }
+    if d.problem != "" {
+        v.row("problem",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0,6.0), style: fill(mut v,p.soft) }) { mut v =>
+            paragraph(mut v,"words",d.problem,p.on(p.soft).text,13.0)
+            glyph(mut v,p,"dismiss","x","Dismiss",false,.Pdf(.CloseProblem))
+        }
+    }
+}
+
+priv fn note_name(kind: str) -> str {
+    match kind { "Text" => "Note", "StrikeOut" => "Strikethrough", "FreeText" => "Text box", _ => kind.clone() }
+}
+
+priv fn pdf_note_bar(picked: PdfPicked, note: pdf_tools.PageNote, mut v: ui.View<Msg>, p: Paint) {
+    v.row("note-bar",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        let name = note_name(note.kind)
+        caption(mut v,"kind",if note.author.trim_view().is_empty() { name } else { "$name · ${shorten(note.author,40)}" },p.dim,12.0,0,false)
+        let spec = field_style(mut v,p,picked.text == "")
+        v.col("box",ui.Box {}) { mut v =>
+            v.field("text","Add a comment…",ui.field_single_line(picked.text),spec) { move value => .Pdf(.Comment(move value)) }
+            v.on_key(.Enter,ui.Mods {},.Pdf(.ApplyComment))
+            v.on_key(.Escape,ui.Mods {},.Pdf(.CloseNote))
+        }
+        action(mut v,p,"apply","Apply",.Soft,.Pdf(.ApplyComment))
+        glyph(mut v,p,"erase","trash-2","Delete annotation",false,.Pdf(.EraseNote))
+        glyph(mut v,p,"close","x","Close annotation",false,.Pdf(.CloseNote))
+    }
+}
+
+priv fn pdf_pages(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
+    let spots = d.shown(0.0)
+    v.stack("pages",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.well), clip_children: true }) }) { mut v =>
+        for spot in spots { paper_sheet(mut v,spot,d.pane) }
+        for i in 0..d.strips.len() {
+            let strip: view PdfStrip = d.strips[i]
+            if strip.image.is_none() { continue }
+            for spot in spots {
+                if spot.index != strip.piece.page { continue }
+                let k = d.scale/strip.piece.scale
+                let at = ui.Rect.new(spot.x.to_f32(),(spot.y+(strip.piece.row*PDF_STRIP).to_f64()*k).to_f32(),(strip.width.to_f64()*k).to_f32(),(strip.height.to_f64()*k).to_f32())
+                if at.y >= d.pane.h || at.y+at.h <= 0.0 { continue }
+                put_at(mut v,"strip-$i",at) { mut v => v.image("strip",ui.Size { w: at.w, h: at.h },strip.image); v.decorative() }
+            }
+        }
+        v.stack("marks",ui.Box { h: .Fill }) { mut v => for spot in spots { pdf_marks(d,spot,mut v,p) } }
+        for spot in spots { pdf_pins(d,spot,mut v,p) }
+        scroll_thumb(d.pane,d.top,d.whole_height,mut v,p)
+    }
+    v.describe(0u8,"PDF page ${d.here+1} of ${d.status.pages.len()}")
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks } => match button {
+            .Left => if e.x > e.rect.w-14.0 && d.whole_height > d.pane.h.to_f64() { .Send(.Pdf(.ScrollTo(thumb_target(d.pane,d.whole_height,e.y)))) } else { .Send(.Pdf(.Press { x: e.x, y: e.y, clicks, extends: e.mods.shift })) }
+            .Right => .Send(.Popup(.Open(Popup { key: "context pdf", at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0), items: pdf_context(d) })))
+            _ => .Pass
+        }
+        .Move => if d.press.is_some() { .Send(.Pdf(.Drag { x: e.x, y: e.y })) } else {
+            let over = d.link_at(e.x,e.y).is_some()
+            if over != d.is_over_link { .Send(.Pdf(.Hover(over))) } else { .Pass }
+        }
+        .Up { .. } | .Cancel => if d.press.is_some() { .Send(.Pdf(.Release)) } else { .Pass }
+        .Wheel { dx, dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Pdf(.Pinch { by: 0.0-dy/200.0, x: e.x, y: e.y })) } else { .Send(.Pdf(.Scroll { dx, dy })) }
+        .Key { key, .. } => if pdf_key(d,key,e.mods) is .Some(a) { .Send(.Pdf(a)) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+fn pdf_context(d: PdfDoc) -> Vec<MenuItem> {
+    let off = d.range.is_none()
+    [
+        MenuItem { label: "Copy", icon: "copy", keys: "⌘C", disabled: off, msg: .Pdf(.Copy) },
+        MenuItem { label: "Select all", icon: "text-wrap", keys: "⌘A", msg: .Pdf(.All) },
+        MenuItem { label: "Highlight", icon: "highlighter", group: .Some(""), disabled: off, msg: .Pdf(.Mark(.Highlight)) },
+        MenuItem { label: "Underline", icon: "underline", disabled: off, msg: .Pdf(.Mark(.Underline)) },
+        MenuItem { label: "Strike through", icon: "strikethrough", disabled: off, msg: .Pdf(.Mark(.Strike)) },
+        MenuItem { label: "Add a note", detail: "Then click the page", icon: "message-square", msg: .Pdf(.NoteTool) },
+    ]
+}
+
+priv fn pdf_marks(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
+    let look = d.status.pages[spot.index].look
+    if d.failed.contains(look) {
+        let _ = v.paint_text("This page could not be drawn.",ui.PaintText { at: ui.Rect.new(spot.x.to_f32()+16.0,spot.y.to_f32()+24.0,spot.w.to_f32()-32.0,20.0), font: font(13.0,0), color: ui.Color.from_rgb(0xb3261e,1.0) })
+    }
+    let .Some(layer) = d.layer_of(spot.index) else { return }
+    if d.range is .Some(r) && spot.index >= r.from.page && spot.index <= r.to.page {
+        for line in layer.lines(if spot.index == r.from.page { r.from.at } else { 0 },if spot.index == r.to.page { r.to.at } else { std.u64.MAX }) {
+            let _ = v.paint_rect(ui.PaintRect { at: pdf_place(d,spot,line,0.0), fill: wash_of(.Selected,p) })
+        }
+    }
+    if d.find is .Some(find) {
+        // The hits are sorted, and a document can have many.
+        let lo: u64 = 0
+        let hi = find.found.len()
+        while lo < hi { let mid = (lo+hi)/2; if find.found[mid].page < spot.index { lo = mid+1 } else { hi = mid } }
+        for i in lo..find.found.len() {
+            let hit = find.found[i]
+            if hit.page != spot.index { break }
+            let here = i == find.at
+            for line in layer.lines(hit.from,hit.to) {
+                let at = pdf_place(d,spot,line,1.0)
+                if at.y > d.pane.h || at.y+at.h < 0.0 { continue }
+                let _ = v.paint_rect(ui.PaintRect { at, fill: wash_of(if here { .Current } else { .Found },p), radius: 2.0, border_w: if here { 1.0 } else { 0.0 }, border_color: p.accent })
+            }
+        }
+    }
+    if d.picked is .Some(picked) && picked.page == spot.index && d.note(picked) is .Some(note) && note.kind != "Text" {
+        for line in note.areas { let _ = v.paint_rect(ui.PaintRect { at: pdf_place(d,spot,line,2.0), fill: ui.Color.clear(), radius: 3.0, border_w: 1.5, border_color: p.accent }) }
+    }
+}
+
+priv fn pdf_place(d: PdfDoc, spot: PageSpot, r: drawing.Rect, around: f32) -> ui.Rect {
+    ui.Rect.new((spot.x+r.x*d.scale).to_f32()-around,(spot.y+r.y*d.scale).to_f32()-around,(r.w*d.scale).to_f32()+2.0*around,(r.h*d.scale).to_f32()+2.0*around)
+}
+
+priv fn pdf_pins(d: PdfDoc, spot: PageSpot, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(layer) = d.layer_of(spot.index) else { return }
+    for i in 0..layer.notes.len() {
+        let note: view pdf_tools.PageNote = layer.notes[i]
+        if note.kind != "Text" { continue }
+        let at = d.pin(spot,note)
+        if at.y > d.pane.h || at.y+at.h < 0.0 || at.x > d.pane.w || at.x+at.w < 0.0 { continue }
+        let on = d.picked is .Some(picked) && picked.id == note.id
+        let color = ui.Color.from_rgb((note.color.r.to_u32() << 16) | (note.color.g.to_u32() << 8) | note.color.b.to_u32(),1.0)
+        put_at(mut v,"pin-${spot.index}-$i",at) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(color), radius: 4.0, border: .Some(if on { p.accent } else { ui.Color.over_srgb(color,ui.Color.from_rgb(0,1.0),0.2) }), border_w: if on { 2.0 } else { 1.0 } })
+            v.row("pin",ui.Box { h: .Fill, align: .Center, justify: .Center, style }) { mut v => symbol(mut v,"icon","message-square",11.0,ui.Color.from_rgb(0x262626,1.0)) }
+            v.describe(0u8,if note.text == "" { "PDF note" } else { shorten(note.text,200) })
+        }
+    }
+}
+
+/// The commands of the window for the PDF, whatever has the keyboard. Alone in the window, the PDF takes its own keys too.
+priv fn pdf_keys(d: PdfDoc, mut v: ui.View<Msg>, is_alone: bool) {
+    let cmd = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    let shifted = if std.os.macos() { ui.Mods { cmd: true, shift: true } } else { ui.Mods { ctrl: true, shift: true } }
+    for letter in "sfgzy".chars() { if pdf_key(d,.Char { ch: letter },cmd) is .Some(a) { v.key(.Char { ch: letter },cmd,.Pdf(a)) } }
+    for letter in "gz".chars() { if pdf_key(d,.Char { ch: letter },shifted) is .Some(a) { v.key(.Char { ch: letter },shifted,.Pdf(a)) } }
+    if d.has_open() { v.key(.Escape,ui.Mods {},.Pdf(.Escape)) }
+    if !is_alone { return }
+    for letter in "=-0ca".chars() { if pdf_key(d,.Char { ch: letter },cmd) is .Some(a) { v.key(.Char { ch: letter },cmd,.Pdf(a)) } }
+    let keys: Vec<ui.KeyIn> = [.Left,.Right,.PageUp,.PageDown,.Home,.End,.Up,.Down,.Space,.Delete,.Backspace]
+    for key in keys { if pdf_key(d,key,ui.Mods {}) is .Some(a) { v.key(key,ui.Mods {},.Pdf(a)) } }
+    if pdf_key(d,.Space,ui.Mods { shift: true }) is .Some(a) { v.key(.Space,ui.Mods { shift: true },.Pdf(a)) }
+}
+
+/// What a key does in the pages. All others are commands of the window.
+priv fn pdf_key(d: PdfDoc, key: ui.KeyIn, m: ui.Mods) -> Option<PdfAction> {
+    let screen = std.num.max(d.pane.h-48.0,40.0)
+    if if std.os.macos() { m.cmd } else { m.ctrl } {
+        let .Char { ch } = key else { return .None }
+        return match if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch } {
+            's' => .Some(.Save { overwrites: false })
+            'f' => .Some(.Find(.Open))
+            'g' => .Some(.Find(if m.shift { .Previous } else { .Next }))
+            'z' => .Some(if m.shift { .Redo } else { .Undo })
+            'y' => .Some(.Redo)
+            'c' => .Some(.Copy)
+            'a' => .Some(.All)
+            '=' | '+' => .Some(.ZoomStep(true))
+            '-' => .Some(.ZoomStep(false))
+            '0' => .Some(.Zoom(.Width))
+            _ => .None
+        }
+    }
+    match key {
+        .Left | .PageUp => .Some(.Turn(-1))
+        .Right | .PageDown => .Some(.Turn(1))
+        .Home => .Some(.Go(0))
+        .End => .Some(.Go(d.status.pages.len()))
+        .Up => .Some(.Scroll { dx: 0.0, dy: -56.0 })
+        .Down => .Some(.Scroll { dx: 0.0, dy: 56.0 })
+        .Space => .Some(.Scroll { dx: 0.0, dy: if m.shift { 0.0-screen } else { screen } })
+        .Delete | .Backspace => if d.picked.is_some() { .Some(.EraseNote) } else { .None }
+        .Escape => if d.has_open() { .Some(.Escape) } else { .None }
+        _ => .None
+    }
+}
+
+/// The part of the window that typing goes to.
+fn State.pdf_target(s: State) -> ui.Id {
+    let root = pdf_root(s)
+    if s.pdf.doc[0].find.is_some() { return root.child("find-bar").child("box").child("words") }
+    if s.pdf.doc[0].picked.is_some() { return root.child("note-bar").child("box").child("text") }
+    root.child("pages")
+}

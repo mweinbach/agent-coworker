@@ -1,0 +1,103 @@
+/// The preview of a picture file: it fits the pane, and can be made larger and moved.
+namespace desktop
+
+const PICTURE_PAD: f32 = 16.0
+/// The longer side of the picture in the window's memory.
+const PICTURE_SIDE: u64 = 4096
+priv const PICTURE_STEPS: [f32; 13] = [0.05,0.1,0.25,0.33,0.5,0.67,0.75,1.0,1.5,2.0,3.0,4.0,8.0]
+
+/// `share` is points for a pixel, or nothing to fit. `x` and `y` are how far the middle of the picture is from that of the pane.
+@derive(Copy)
+struct PictureLook { share: Option<f32> = .None, x: f32 = 0.0, y: f32 = 0.0, pane: ui.Size = ui.Size { w: 0.0, h: 0.0 }, held: Option<(f32,f32)> = .None }
+
+@derive(Copy)
+enum PictureAction { Step(bool), Fit, Toggle, Pinch { by: f32, x: f32, y: f32 }, Move { dx: f32, dy: f32 }, Hold(f32,f32), Drag(f32,f32), Release }
+
+fn picture_root(s: State) -> ui.Id { preview_root(s).child("picture-view") }
+
+/// A picture file, read on the worker.
+fn picture_document(path: str, bytes: [u8]) -> Document fails { FileError } {
+    let shown = read_shown_picture(bytes,PICTURE_SIDE)?? fail FileError { message: "Cannot show this picture. Open it in its default app." }
+    let ShownPicture { image, w, h } = move shown
+    Document { path: path.clone(), kind: .Picture, width: w.to_u32(), height: h.to_u32(), image: .Some(move image) }
+}
+
+/// Points for a pixel when the whole picture shows. Small ones aren't blown up.
+priv fn Document.fit_share(d: Document) -> f32 {
+    let w = std.num.max(d.look.pane.w-2.0*PICTURE_PAD,8.0)
+    let h = std.num.max(d.look.pane.h-2.0*PICTURE_PAD,8.0)
+    std.num.min(1.0,std.num.min(w/std.num.max(d.width,1).to_f32(),h/std.num.max(d.height,1).to_f32()))
+}
+
+fn Document.picture_share(d: Document) -> f32 { d.look.share ?? d.fit_share() }
+
+fn State.picture_action(mut s: State, a: PictureAction) {
+    if !(s.preview.kind is .Picture) { return }
+    let now = s.preview.picture_share()
+    let look = s.preview.look
+    match a {
+        .Fit => look = PictureLook { pane: look.pane }
+        .Toggle => look = if look.share.is_some() { PictureLook { pane: look.pane } } else { PictureLook { share: .Some(1.0), pane: look.pane } }
+        .Step(closer) => {
+            let to = now
+            if closer { for step in PICTURE_STEPS { if step > now*1.01 { to = step; break } } }
+            else { for step in PICTURE_STEPS { if step < now*0.99 { to = step } } }
+            look = look.zoomed(now,to,look.pane.w/2.0,look.pane.h/2.0)
+        }
+        .Pinch { by, x, y } => if by.is_finite() { look = look.zoomed(now,std.num.clamp(now*std.f32.exp(std.num.clamp(by,-1.0,1.0)),0.02,16.0),x,y) }
+        .Move { dx, dy } => { look.x -= dx; look.y -= dy }
+        .Hold(x,y) => look.held = .Some((x,y))
+        .Drag(x,y) => if look.held is .Some((from_x,from_y)) { look.x += x-from_x; look.y += y-from_y; look.held = .Some((x,y)) }
+        .Release => look.held = .None
+    }
+    // It stays where some of it shows, and in the middle when all of it does.
+    let share = look.share ?? s.preview.fit_share()
+    let slack_x = std.num.max((s.preview.width.to_f32()*share-look.pane.w)/2.0+PICTURE_PAD,0.0)
+    let slack_y = std.num.max((s.preview.height.to_f32()*share-look.pane.h)/2.0+PICTURE_PAD,0.0)
+    look.x = if slack_x <= PICTURE_PAD { 0.0 } else { std.num.clamp(look.x,0.0-slack_x,slack_x) }
+    look.y = if slack_y <= PICTURE_PAD { 0.0 } else { std.num.clamp(look.y,0.0-slack_y,slack_y) }
+    s.preview.look = look
+}
+
+/// What is at `x` and `y` of the pane stays there.
+priv fn PictureLook.zoomed(l: PictureLook, now: f32, to: f32, x: f32, y: f32) -> PictureLook {
+    let (dx,dy) = (x-l.pane.w/2.0,y-l.pane.h/2.0)
+    PictureLook { share: .Some(to), x: dx-(dx-l.x)*to/now, y: dy-(dy-l.y)*to/now, ..l }
+}
+
+fn picture_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d: view Document = s.preview
+    let share = d.picture_share()
+    v.col("picture-view",ui.Box { h: .Fill }) { mut v =>
+        v.row("toolbar",ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+            v.row("size",ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0,0.0) }) { mut v => caption(mut v,"words","${d.width} × ${d.height}",p.dim,13.0,0,false) }
+            v.space()
+            glyph_if(mut v,p,share > 0.051,"out","zoom-out","Zoom out",.Picture(.Step(false)))
+            let words = if d.look.share.is_none() { "Fit" } else { "${std.f32.round(share*100.0).to_u64()}%" }
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text), font: font(13.0,1), text_align: .Some(.Center), text_trim: .Cap, radius: 8.0, pad: ui.Insets.zero() })
+            v.button_box("zoom",words,.Fixed { pt: 50.0 },.Fixed { pt: CONTROL },style,.Picture(.Fit))
+            glyph_if(mut v,p,share < 7.9,"in","zoom-in","Zoom in",.Picture(.Step(true)))
+        }
+        hairline(mut v,"bar-line",p)
+        v.stack("picture",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
+            if !d.image_id.is_none() && d.look.pane.w > 0.0 {
+                let size = ui.Size { w: d.width.to_f32()*share, h: d.height.to_f32()*share }
+                put_at(mut v,"place",ui.Rect.new((d.look.pane.w-size.w)/2.0+d.look.x,(d.look.pane.h-size.h)/2.0+d.look.y,size.w,size.h)) { mut v => v.image("image",size,d.image_id); v.decorative() }
+            }
+        }
+        v.describe(0u8,"Picture ${std.path.file_name(d.path) ?? ""}, ${d.width} by ${d.height} pixels")
+        v.on_input() { move e => match e.kind {
+            .Down { button, clicks } => if button is .Left { .Send(.Picture(if clicks == 2 { .Toggle } else { .Hold(e.x,e.y) })) } else { .Pass }
+            .Move => if d.look.held.is_some() { .Send(.Picture(.Drag(e.x,e.y))) } else { .Pass }
+            .Up { .. } | .Cancel => if d.look.held.is_some() { .Send(.Picture(.Release)) } else { .Pass }
+            .Wheel { dx, dy, .. } => .Send(.Picture(if e.mods.cmd || e.mods.ctrl { .Pinch { by: 0.0-dy/200.0, x: e.x, y: e.y } } else { .Move { dx, dy } }))
+            _ => .Pass
+        } }
+        if s.screen == .Preview {
+            let cmd = if std.os.macos() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+            v.key(.Char { ch: '=' },cmd,.Picture(.Step(true)))
+            v.key(.Char { ch: '-' },cmd,.Picture(.Step(false)))
+            v.key(.Char { ch: '0' },cmd,.Picture(.Fit))
+        }
+    }
+}

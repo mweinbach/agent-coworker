@@ -1,59 +1,84 @@
 /// A bounded second worker owns Office parsing, image decoding and GenUI evaluation.
 /// Neither the sidecar socket nor the native run loop waits on these operations.
-/// The worker has the clock service only. Its inputs are untrusted bytes.
+/// The worker has the clock, and reads the list of fonts once. Its inputs are untrusted bytes.
 namespace desktop
 
 enum Work {
+    Word { stamp: u64, read: WordRead, is_new: bool },
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
+    TextPicture { place: str, bytes: Vec<u8> },
     Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
 }
 
 /// A page request is a snapshot of the latest view selection. Ordinary jobs
 /// like export still run even if the user switches views before the next pump.
-enum WorkerInput { Job(Work), Page(OfficeRequest) }
+enum WorkerInput { Job(Work), Page(OfficeRequest), Pdf(PdfJob) }
 
 enum Completion {
+    Pdf { doc: u64, answer: PdfAnswer },
+    Word { stamp: u64, is_new: bool, result: WordResult },
     Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
     Generated { stamp: u64, result: Result<Widget,FileError> },
+    TextPicture { place: str, shown: Option<ShownPicture> },
 }
 
 fn Completion.stamp(c: Completion) -> u64 {
-    match c { .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp }
+    match c { .Word { stamp, .. } | .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
 }
 
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
+/// The open PDF waits in `desks` between two connections, for the worker of the next one.
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, author: str, places: system_fonts.Places, desks: std.sync.Channel<PdfDesk>) needs { std.sys.Clock, std.sys.Fs } {
+    let fonts: Option<Vec<drawing_fonts.Installed>> = .None
+    let desk = desks.try_recv().ok() ?? PdfDesk {}
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
         while true {
-            let .Ok(w) = try work.recv() else { return }
+            let .Ok(w) = try work.recv() else { break }
             let task = match move w {
+                .Pdf(job) => {
+                    if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                    let doc = job.doc
+                    let answer = provide { system_fonts.Files, pdf_tools.LocalOcr } { desk.answer(move job,fonts ?? []) }
+                    Completion.Pdf { doc, answer }
+                }
                 .Page(request) => {
                     // Supply the print header's date and time outside the pure renderer.
                     let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
                     finish_page(move request,workbooks.Clock { seconds })
                 }
                 .Job(job) => match move job {
+                    .Word { stamp, read, is_new } => {
+                        if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                        read.author = author.clone()
+                        read.origin = std.sys.Clock.wall().ns.to_u64()
+                        Completion.Word { stamp, is_new, result: open_word(move read,fonts ?? []) }
+                    }
                     .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                     .Inspect { stamp, path, bytes } => {
-                        let result = try inspect_asset(path,move bytes)
+                        let result = try document(path,move bytes)
                         Completion.Document { stamp, result }
                     }
+                    .TextPicture { place, bytes } => Completion.TextPicture { shown: read_shown_picture(bytes.view_of(),SHOT_SIDE), place }
                     .Generate { stamp, source, dark, state, event } => {
                         let result = try evaluate_ui(source,dark,state,event,mut guard)
                         Completion.Generated { stamp, result }
                     }
                 }
             }
-            if results.send(move task).is_err() { return }
+            if results.send(move task).is_err() { break }
         }
     }
+    if desks.try_send(move desk).is_err() { return }
 }
 
 fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
+        .Pdf { doc, answer } => s.pdf_answer(doc,move answer)
+        .Word { stamp, is_new, result } => s.word_ready(stamp,is_new,move result)
+        .TextPicture { place, shown } => s.shot_ready(place,move shown)
         .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }
@@ -90,8 +115,10 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         let .Err(e) = requests.try_send(.Job(move task)) else { continue }
         let .Job(task) = match move e { .Full { item } | .Closed { item } => move item } else { continue }
         match move task {
+            .Word { .. } => { s.browser.busy = false; s.word.file.asked = .None; s.error = "A previous file is still opening. Try again." }
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
+            .TextPicture { place, .. } => s.forget_shot(place)
             .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
         }
     }
@@ -106,12 +133,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
 /// CPU images live on the worker. Only the host thread may upload or drop a
 /// texture. The headless and interactive paths call this same function.
 fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
-    if s.preview.vector is .Some(pic) {
-        let image = win.replace_image(s.texture,pic.rgba.view_of(),pic.width.to_u64(),pic.height.to_u64())
-        if image.is_none() { s.error = "Could not upload the vector preview." }
-        else { s.preview.image_id = image; s.texture = image }
-        s.preview.vector = .None
-    }
     if s.preview.image is .Some(pic) {
         let image = win.replace_image(s.texture,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
         if image.is_none() && s.preview.layout.is_some() { s.preview.page_error("The window couldn't display this page.") }
@@ -132,6 +153,6 @@ fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
 }
 
 fn State.has_images(s: State) -> bool {
-    s.preview.vector.is_some() || s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
+    s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
         || (s.widget.image_id.is_none() && !s.generated_texture.is_none())
 }

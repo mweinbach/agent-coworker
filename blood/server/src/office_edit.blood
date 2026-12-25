@@ -57,11 +57,12 @@ priv fn for_blocks(move bytes: Vec<u8>, kind: protocol.OfficeKind, target: Optio
 priv enum EditorAction {
     Read
     Edit
-    /// Putting a whole edited deck in place of this one.
+    /// Putting a whole edited deck or Word file in place of this one.
     Replace
 }
 
-/// Raw copies and wholesale replacement lack the engine's per-block permission check.
+/// Changes to blocks and raw copies skip the engine's check of what the author allows, so a restricted file refuses them.
+/// The Word editor makes that check itself, with the person at the screen, and sends the whole file.
 priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAction) -> u64 needs {
     std.sys.Clock
 } fails { protocol.OfficeOpenError } {
@@ -69,7 +70,8 @@ priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAc
         let word = documents.open(bytes) catch { documents.Error { message, .. } => fail bad_office(message) }
         let limits = word.docx.restrictions()
         if limits.is_signed { fail bad_office(RESTRICTED_OFFICE) }
-        if !(action is .Read) && (limits.protection.is_restricting() || limits.protection.write_password.is_some()
+        if action is .Replace && limits.protection.write_password.is_some() { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
+        if action is .Edit && (limits.protection.is_restricting() || limits.protection.write_password.is_some()
             || limits.locked_controls > 0 || limits.protection.locks_theme || limits.protection.locks_quick_styles) {
             fail office_problem(.WriteError,RESTRICTED_OFFICE)
         }
@@ -160,7 +162,7 @@ priv fn receive_archive(raw: str, kind: protocol.OfficeKind, destination: str) -
     }
     if decoded.len() > OFFICE_INLINE_LIMIT { fail office_problem(.TooLarge,OFFICE_LARGE) }
     if presentations.is_old(decoded) || documents.is_convertible(decoded) { fail office_problem(.UnsupportedFormat,"Send a modern Office file.") }
-    let content = editor_content(decoded,kind,.Edit)?
+    let content = editor_content(decoded,kind,if kind == .Word { .Read } else { .Edit })?
     let prepared = fit_copy(decoded,kind,destination)?
     if prepared.len() > OFFICE_INLINE_LIMIT { fail office_problem(.TooLarge,OFFICE_LARGE) }
     (prepared,content)

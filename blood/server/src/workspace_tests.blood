@@ -52,6 +52,9 @@ test "workspace explorer lists folders first and serves a bounded text read and 
         std.sys.Fs.write("${home.cwd}/binary",[0,255,42])?
         assert get_file(home,"preview","path=binary&maxBytes=0")?.body == [0]
         assert get_file(home,"preview","path=binary&maxBytes=18446744073709551616")?.body == [0,255,42]
+        std.sys.write_text("${home.cwd}/scan.pdf","x".repeat(15*1024*1024+7))?
+        assert get_file(home,"preview","path=scan.pdf")?.body.len() == 15*1024*1024
+        assert get_file(home,"preview","path=scan.pdf&maxBytes=30000000")?.body.len() == 15*1024*1024+7
         let lossy = get_file(home,"read","path=binary")?
         let result = std.json.Value.parse(std.bytes.to_str(lossy.body)?)?
         assert loose.string_at(result,"content") == .Some("\0�*")

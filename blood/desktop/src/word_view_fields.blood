@@ -1,0 +1,39 @@
+/// The fields of a form in a Word document: a click ticks a checkbox and shows the choices of a list.
+namespace desktop
+
+/// A click that isn't a drag, in a document that is edited.
+fn WordDoc.click_field(mut d: WordDoc, x: f32) -> WordWish needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    let .Some(field) = d.session.field() else { return .None }
+    if !field.is_open && d.session.restraint() == .Respect { return .None }
+    match field.kind {
+        .Checkbox => {
+            // The caret also goes to a box at the end of a line when the click is far beside it.
+            d.caret = d.session.caret(mut d.fonts)
+            let .Some(caret) = d.caret_box() else { return .None }
+            if (x-caret.x).abs() > caret.h { return .None }
+            d.fill(field.id,.Checked(!field.is_checked))?
+            .None
+        }
+        .Choice | .ChoiceOrText => if field.choices.is_empty() { .None } else { .Choose }
+        _ => .None
+    }
+}
+
+fn WordDoc.fill(mut d: WordDoc, field: str, value: doc_edit.FieldValue) fails { doc_session.Error } {
+    let notes = d.session.fill_in(field,value)?
+    if !notes.is_empty() { d.problem = notes[0].clone() }
+}
+
+/// What the field at the caret can be, for a menu.
+fn field_rows(d: WordDoc) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    let .Some(field) = d.session.field() else { return rows }
+    if field.kind == .Checkbox {
+        rows.push(MenuItem { label: "Checked", checked: field.is_checked, msg: .Word(.Fill { field: field.id.clone(), value: .Checked(!field.is_checked) }) })
+        return rows
+    }
+    for choice in field.choices {
+        rows.push(MenuItem { label: choice.clone(), checked: choice == field.value, msg: .Word(.Fill { field: field.id.clone(), value: .Text(choice.clone()) }) })
+    }
+    rows
+}

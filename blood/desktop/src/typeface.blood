@@ -33,6 +33,7 @@ fn keep_file(mut paths: Vec<str>, dir: str, name: str, bytes: [u8]) needs { std.
 fn interface_fonts(home: str) -> ui.app.FontSet needs { std.sys.Fs } {
     let fonts = ui.app.FontSet.new()
     fonts.add(FACE_DISPLAY,display_font())
+    fonts.add(FACE_SLANT,slant_font())
     let files = typeface_files(std.path.join(home,"fonts"))
     for i in 0..files.len() { fonts.add(FACE_INTER+i.to_u8(),files[i]) }
     fonts
@@ -40,7 +41,7 @@ fn interface_fonts(home: str) -> ui.app.FontSet needs { std.sys.Fs } {
 
 test "the typeface is written once, and a damaged file is replaced" {
     provide { std.sys.MemFs } {
-        assert interface_fonts("/home").len() == 4
+        assert interface_fonts("/home").len() == 5
         let path = "/home/fonts/Inter-Medium.ttf"
         std.sys.Fs.write(path,std.bytes.of_str("broken"))?
         assert typeface_files("/home/fonts").len() == 3

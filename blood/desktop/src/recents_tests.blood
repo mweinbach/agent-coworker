@@ -28,7 +28,7 @@ test "older chats show pinned and archived rows past the first page without drop
     s.receive(client.answer(.Text(first.clone()),out))
     assert s.error == ""
     assert s.pending.is_empty() && s.chat_range.seeking.is_none()
-    assert s.chats.len() == HISTORY_PAGE && s.chat_range.after == 200 && s.chat_range.has_more()
+    assert s.chats.len() == HISTORY_PAGE && s.chat_range.after == 200 && s.chat_range.total > 200
     s.act(.HistoryPage(true))
     let second = chat_page_ready(s,200)?
     let n = s.effects.len()
@@ -44,7 +44,9 @@ test "older chats show pinned and archived rows past the first page without drop
     assert s.chat_range.start == 200 && s.chat_range.after == 203 && s.chat_range.total == 203
     assert s.active == "current" && s.draft.value == "Hold this while looking"
     s.query.set("vintage")
-    assert s.search_results() == [2]
+    s.open_sheet(.Search)
+    s.query.set("vintage")
+    assert s.hits().len() == 1
     s.act(.HistoryPage(true))
     assert s.effects.len() == n
     s.act(.HistoryPage(false))
@@ -73,7 +75,7 @@ test "racing chat lists keep the latest page and an invalid response preserves n
     s.receive(page_result(d,.Gone))
     let reset = chat_page_ready(s,0)?
     s.receive(page_result(reset,.Good("last",1)))
-    assert s.chat_range.start == 0 && !s.chat_range.has_more()
+    assert s.chat_range.start == 0 && s.chat_range.after >= s.chat_range.total
     assert s.chats.len() == 1 && s.chats[0].id == "last"
 }
 

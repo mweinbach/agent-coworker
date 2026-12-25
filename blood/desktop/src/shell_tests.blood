@@ -1,0 +1,149 @@
+namespace desktop
+
+priv const RIGHT: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+
+priv fn frame_state() -> State {
+    let s = fixture("sidebar-sections")
+    s.popup = Popup {}
+    s
+}
+
+/// A window of the app without a screen. It takes the events that the system sends.
+priv struct Pane { w: ui.Scene<Msg>, sh: ui.Window }
+
+priv fn Pane.new(s: State) -> Pane needs { ui.WindowHost } {
+    let a = Pane { w: ui.Scene.open<Msg>(4096,1280.0,820.0), sh: ui.Window.headless(.Dark) }
+    a.w.prefer(.Instant)
+    a.show(s)
+    a
+}
+
+priv fn Pane.show(mut a: Pane, s: State) needs { ui.WindowHost } {
+    a.w.invalidate()
+    let _ = a.w.step_with(s,mut a.sh,ui.OutlineText {},draw)
+}
+
+priv fn Pane.press(mut a: Pane, mut s: State, id: ui.Id, mods: u32) -> Option<ui.Rect> needs { ui.WindowHost } {
+    let .Some(r) = a.w.rect_of(id) else { assert false; return .None }
+    for kind in [ui.engine.EV_MOVE,ui.engine.EV_DOWN,ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods: if kind == ui.engine.EV_MOVE { 0u32 } else { mods }, a: ((r.x+r.w/2.0)*16.0).to_i32(), b: ((r.y+r.h/2.0)*16.0).to_i32(), t_ns: 1_000_000 }
+        assert a.sh.route_event_with(ev,mut a.w,mut s,draw,on_scene)
+    }
+    a.show(s)
+    .Some(r)
+}
+
+priv fn last_sent(s: State, method: str) -> std.json.Value {
+    let i = s.effects.len()
+    while i > 0 {
+        i -= 1
+        let .Send(raw) = s.effects[i] else { continue }
+        let v = std.json.Value.parse(raw) ?? .Null
+        if string(v,"method") == method { return v }
+    }
+    assert false
+    .Null
+}
+
+priv fn refuse(mut s: State, sent: std.json.Value, why: str) {
+    s.receive(loose.object([("id",loose.text(string(sent,"id"))),("error",loose.object([("code",number(500)),("message",loose.text(why))]))]).encode())
+}
+
+test "a right click opens the menu of a chat, a project and a section at the pointer and picks nothing" {
+    provide { ui.WindowHost } {
+        let s = frame_state()
+        let a = Pane.new(s)
+        let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
+        let project = list.child("project-${s.root}")
+        let rows = project.child("tree").child("chats")
+        for (id,label) in [(rows.child("chat-research"),"Generate memory from conversation"),(project.child("head").child("open"),"Workspace settings"),(rows.child("section plan").child("head"),"Delete section")] {
+            let .Some(r) = a.press(mut s,id,RIGHT) else { return }
+            assert s.active == "thread" && s.popup.key.starts_with("context ")
+            assert s.popup.items.any({ it => it.label == label })
+            assert (s.popup.at.x-r.x-r.w/2.0).abs() < 1.0 && (s.popup.at.y-r.y-r.h/2.0).abs() < 1.0
+            assert accessibility_tree(a.w).contains(label) && misplaced(a.w) == ""
+            s.act(.Popup(.Close))
+            a.show(s)
+        }
+        let _ = a.press(mut s,rows.child("chat-research"),0u32)
+        assert s.active == "research" && !s.popup.is_open()
+    }
+}
+
+test "a change of a chat shows at once, goes to the server, and a refusal says why" {
+    let s = frame_state()
+    s.act(.Chrome(.Change("brief",.Pinned,"true")))
+    let sent = last_sent(s,"thread/pinned/set")
+    assert s.chats[1].pinned && string(get(sent,"params"),"threadId") == "brief"
+    // A second change waits for the first answer.
+    let before = s.effects.len()
+    s.act(.Chrome(.Change("brief",.Pinned,"false")))
+    assert s.effects.len() == before && !s.chats[1].pinned
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([])))
+    let again = last_sent(s,"thread/pinned/set")
+    assert get(get(again,"params"),"pinned").as_bool() == .Some(false)
+    refuse(mut s,again,"The disk is full.")
+    assert s.chrome.toasts.len() == 1 && s.chrome.toasts[0].about == "The disk is full."
+}
+
+test "archiving can be undone, and a chat with a running turn stays" {
+    let s = frame_state()
+    s.act(.Chrome(.Change("research",.Archived,"true")))
+    assert s.chats[4].archived && s.chrome.toasts[0].undo == "research"
+    s.act(.Chrome(.Undo("research")))
+    assert !s.chats[4].archived && s.chrome.toasts.is_empty()
+    s.running = "turn"
+    let n = s.chats.len()
+    s.act(.Chrome(.Change("thread",.Delete,"")))
+    assert s.chats.len() == n && s.active == "thread" && s.chrome.toasts[0].tone == .Bad
+}
+
+test "a new section takes its chat once the server knows it" {
+    let s = frame_state()
+    s.act(.Chrome(.AskSection("research")))
+    assert s.chrome.sheet is .Section(_)
+    s.rename.set("Quotes")
+    s.act(.Chrome(.MakeSection))
+    let sent = last_sent(s,"thread/section/upsert")
+    let id = string(get(sent,"params"),"sectionId")
+    assert s.chats[4].section == "" && s.chrome.sections.len() == 3
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([])))
+    assert s.chats[4].section == id && string(get(last_sent(s,"thread/section/set"),"params"),"sectionId") == id
+}
+
+test "a link and a chat are only opened or deleted after the question" {
+    let s = frame_state()
+    s.open_sheet(.Link("https://example.com"))
+    s.act(.Chrome(.CloseSheet))
+    s.act(.Chrome(.FollowLink))
+    assert s.effects.is_empty()
+    s.open_sheet(.Link("https://example.com"))
+    s.act(.Chrome(.FollowLink))
+    assert s.effects.len() == 1 && s.effects[0] is .OpenUrl("https://example.com") && !s.chrome.sheet.is_open()
+    s.act(.Chrome(.AskDelete("brief")))
+    assert s.chat_at("brief").is_some()
+    s.act(.Chrome(.Change("brief",.Delete,"")))
+    assert s.chat_at("brief").is_none() && !s.chrome.sheet.is_open()
+    assert string(get(last_sent(s,"cowork/session/delete"),"params"),"targetSessionId") == "brief"
+}
+
+test "the palette finds chats, folders and actions, and Enter takes the row that is lit" {
+    let s = frame_state()
+    s.open_sheet(.Palette)
+    s.query.set("zoom")
+    s.step_hit(true)
+    s.take_hit(s.highlighted)
+    assert s.chrome.scale == 900 && !s.chrome.sheet.is_open()
+    s.open_sheet(.Search)
+    s.query.set("CUSTOMER")
+    assert s.hits().len() == 1
+    s.take_hit(0)
+    assert s.active == "research"
+}
+
+test "going to another chat puts away the column that lies over a narrow window" {
+    let s = frame_state()
+    s.act(.Rail(.Over(true)))
+    s.act(.Select("brief"))
+    assert !s.chrome.rail_over
+}

@@ -147,7 +147,7 @@ priv fn criteria_table(mut v: ui.View<Msg>, p: Paint, h: Handoff, only: bool, wi
     let q = p.on(p.soft)
     v.col("table",ui.Box { style: frame }) { mut v =>
         v.col("legend",ui.Box { style: head }) { mut v =>
-            pair(mut v,width,
+            two_sides(mut v,width,
                 { mut v => passage(mut v,"count","$differences ${if differences == 1 { "difference" } else { "differences" }}",q.small(q.dim)) },
                 { mut v => passage(mut v,"left",left,Type { face: ui.FACE_SEMIBOLD, ..q.body() }) },
                 { mut v => passage(mut v,"right",right,Type { face: ui.FACE_SEMIBOLD, ..q.body() }) })
@@ -162,7 +162,7 @@ priv fn criteria_table(mut v: ui.View<Msg>, p: Paint, h: Handoff, only: bool, wi
                 hairline(mut v,"line",p)
                 let left_ink = if same || r.left == "" { p.dim } else { p.text }
                 let right_ink = if same || r.right == "" { p.dim } else { p.text }
-                pair(mut v,width,
+                two_sides(mut v,width,
                     { mut v => passage(mut v,"name",if r.name == "" { "Unnamed criterion" } else { r.name.clone() },Type { face: ui.FACE_SEMIBOLD, ..p.body() }) },
                     { mut v => passage(mut v,"left",if r.left == "" { "Not provided" } else { r.left.clone() },Type { ink: left_ink, ..p.body() }) },
                     { mut v => passage(mut v,"right",if r.right == "" { "Not provided" } else { r.right.clone() },Type { ink: right_ink, ..p.body() }) })
@@ -176,7 +176,7 @@ priv fn criteria_table(mut v: ui.View<Msg>, p: Paint, h: Handoff, only: bool, wi
     }
 }
 
-priv fn pair(mut v: ui.View<Msg>, width: f32, name: |mut ui.View<Msg>| -> (), left: |mut ui.View<Msg>| -> (), right: |mut ui.View<Msg>| -> ()) {
+priv fn two_sides(mut v: ui.View<Msg>, width: f32, name: |mut ui.View<Msg>| -> (), left: |mut ui.View<Msg>| -> (), right: |mut ui.View<Msg>| -> ()) {
     let room = width-34.0
     let stacked = room < 400.0
     let first = if stacked { room } else { room*0.28 }
@@ -254,8 +254,8 @@ priv fn files_card(mut v: ui.View<Msg>, p: Paint, key: str, title: str, files: V
 
 /// A small box with a tick and its words, one target for the pointer.
 fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, on: bool, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), radius: 6.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
-    let w = v.measure_text(words,ui.Font.sized(14.0,0))+37.0
+    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    let w = v.measure_text(words,font(14.0,0))+37.0
     v.stack(key,ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
         v.button_box("hit",words,.Fill,.Fill,style,move msg)
         v.describe(if on { ui.CHECKED } else { 0 },"")

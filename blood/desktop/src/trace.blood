@@ -227,7 +227,7 @@ priv fn step_cell(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, step: Step,
 
 /// A small button without a face, flush with the text above it.
 fn quiet_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.dim), hover_color: .Some(p.text), font: ui.Font.sized(12.5,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.dim), hover_color: .Some(p.text), font: font(12.5,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
     v.button_box(key,label,.Hug,.Fixed { pt: 24.0 },style,move msg)
 }
 

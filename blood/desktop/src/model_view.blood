@@ -25,7 +25,7 @@ fn models_card(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     v.row("find",ui.Box { h: .Fixed { pt: FIND_HEIGHT }, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
         symbol(mut v,"icon","search",15.0,p.dim)
-        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if s.picker.query.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if s.picker.query.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
         v.field("text","Search providers or models…",s.picker.query.value,ui.FieldSpec { style }) { move value => .Text { input: .FindModel, value: move value } }
         v.on_key(.Down,ui.Mods {},.Model(.Move(true)))
         v.on_key(.Up,ui.Mods {},.Model(.Move(false)))
@@ -151,7 +151,7 @@ fn effort_card(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                 bar(mut c,thumb,thumb+0.1,p.accent,14.0)
                 bar(mut c,thumb,thumb+0.1,ui.Color.from_rgb(0xffffff,1.0),10.0)
             }
-            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero() })
             v.button_box("action","Reasoning effort",.Fill,.Fill,style,.Model(.Step(true)))
             v.describe(0u8,word)
             v.on_drag() { e =>

@@ -143,7 +143,7 @@ fn picture_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
                 v.row("zoom",ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, style: panel, align: .Center, gap: 2.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
                     bar_button(mut v,q,"out","minus","Zoom out",l.zoom > 1.0,.Zoom(1.0/LOOK_STEP),r)
-                    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed), radius: 8.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
                     v.stack("level",ui.Box.fixed(60.0,28.0)) { mut v =>
                         v.button_box("fit","Fit to window",.Fill,.Fill,quiet,.Chat(.Look(.Fit,r)))
                         v.col("words",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); caption(mut v,"level","${std.f32.round(l.zoom*r.fit*100.0).to_u64()}%",q.dim,13.0,0,false) }

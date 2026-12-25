@@ -7,7 +7,7 @@ enum Work {
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
     Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
-    Pictures(Vec<PictureJob>),
+    Pictures { stamp: u64, jobs: Vec<PictureJob> },
 }
 
 /// A page request is a snapshot of the latest view selection. Ordinary jobs
@@ -19,7 +19,11 @@ enum Completion {
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
     Generated { stamp: u64, result: Result<Widget,FileError> },
-    Pictures(Vec<Drawn>),
+    Pictures { stamp: u64, drawn: Vec<Drawn> },
+}
+
+fn Completion.stamp(c: Completion) -> u64 {
+    match c { .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } => stamp }
 }
 
 /// `letters` is a font for equations. The worker reads no files.
@@ -45,7 +49,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                         let result = try evaluate_ui(source,dark,state,event,mut guard)
                         Completion.Generated { stamp, result }
                     }
-                    .Pictures(jobs) => Completion.Pictures(draw_pictures(move jobs,mut kit))
+                    .Pictures { stamp, jobs } => Completion.Pictures { stamp, drawn: draw_pictures(move jobs,mut kit) }
                 }
             }
             if results.send(move task).is_err() { return }
@@ -60,15 +64,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
             if stamp != s.browser.stamp { return }
             s.browser.busy = false
             match move result {
-                .Ok(file) => {
-                    if !s.flush_editor() { return }
-                    if s.preview.dirty { s.error = "Save a copy or discard edits before changing files."; return }
-                    s.preview = move file
-                    s.screen = .Preview
-                    s.answer.set("")
-                    s.query.set("")
-                    s.edit.set("")
-                }
+                .Ok(file) => s.file_arrived(move file)
                 .Err(e) => s.error = shorten(e.message,384)
             }
         }
@@ -87,13 +83,18 @@ fn State.accept_job(mut s: State, move job: Completion) {
                 .Err(e) => s.widget.error = shorten(e.message,320)
             }
         }
-        .Pictures(drawn) => s.shots.receive(move drawn)
+        .Pictures { drawn, .. } => s.shots.receive(move drawn)
     }
 }
 
 fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
+    if !s.chrome.unseen { s.ask_pictures() }
     // One batch of pictures at a time, so that a document never waits behind several.
-    if !s.shots.busy && !s.shots.jobs.is_empty() { s.shots.busy = true; s.work.push(.Pictures(std.mem.take(mut s.shots.jobs))) }
+    if !s.shots.busy && !s.shots.jobs.is_empty() {
+        s.shots.busy = true
+        s.work.push(.Pictures { stamp: s.serial, jobs: std.mem.take(mut s.shots.jobs) })
+    }
+    if s.work.is_empty() && !s.preview.page_requested() { return }
     let queued = std.mem.take(mut s.work)
     // Work entries can own MiB of untrusted document bytes. Move the bounded
     // queue to the worker instead of cloning each file on the event thread.
@@ -104,7 +105,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
             .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
-            .Pictures(jobs) => { s.shots.busy = false; s.shots.jobs = move jobs }
+            .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
         }
     }
     if s.preview.take_page_request() is .Some(request) {
@@ -113,16 +114,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             s.preview.receive_page(stamp,.Err(FileError { message: "The document worker is busy. Try again in a moment." }))
         }
     }
-}
-
-fn State.finish_jobs(mut s: State, replies: std.sync.Channel<Completion>) -> bool {
-    let dirty = false
-    for _ in 0..4 {
-        let .Ok(result) = replies.try_recv() else { break }
-        s.accept_job(move result)
-        dirty = true
-    }
-    dirty
 }
 
 /// CPU images live on the worker. Only the host thread may upload or drop a

@@ -100,7 +100,7 @@ priv fn extra_card(mut v: ui.View<Msg>, p: Paint, key: str, width: f32, what: (s
             caption(mut v,"name",name,p.text,13.0,2,true)
             caption(mut v,"kind",kind,p.dim,13.0,0,true)
         }
-        let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+        let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
         v.stack("remove",ui.Box.fixed(24.0,24.0)) { mut v =>
             v.button_box("action","Remove $name",.Fill,.Fill,quiet,move remove)
             v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); symbol(mut v,"icon","x",13.0,p.dim) }
@@ -135,9 +135,9 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, comp
     }
     let ink = v.style(ui.Style {
         bg: .Some(p.input), color: .Some(if s.draft.value == "" { p.faint } else { p.text }), border_w: 0.0,
-        caret_ink: .Some(p.accent), font: ui.Font.sized(15.0,0), pad: ui.Insets.xy(14.0,0.0),
+        caret_ink: .Some(p.accent), font: font(15.0,0), pad: ui.Insets.xy(14.0,0.0),
     })
-    v.text_field("draft",s.draft_hint(landing,compact || first),s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(ui.Font.sized(15.0,0)) },Msg.Draft)
+    v.text_field("draft",s.draft_hint(landing,compact || first),s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
     v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
     // The field itself would turn the line breaks of the clipboard into spaces.
     v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true },.PasteLines)
@@ -232,7 +232,7 @@ priv fn effort_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, above
 /// A word that is a button.
 priv fn quiet(mut v: ui.View<Msg>, p: Paint, key: str, label: str, move msg: Msg) {
     let style = v.style(ui.Style {
-        color: .Some(p.text), font: ui.Font.sized(13.0,0), text_trim: .Cap, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed),
+        color: .Some(p.text), font: font(13.0,0), text_trim: .Cap, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed),
         radius: 6.0, pad: ui.Insets.xy(6.0,0.0), bg: .Some(ui.Color.clear()),
     })
     v.button_box(key,label,.Hug,.Fixed { pt: 24.0 },style,move msg)
@@ -243,7 +243,7 @@ priv fn round(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, st
     let filled = strong && on
     let base = if filled { p.strong } else { p.tint(p.text,0.07) }
     let hover = if filled { p.strong_hover } else { p.tint(p.text,0.13) }
-    let style = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(hover), pressed_bg: .Some(base), radius: 14.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+    let style = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(hover), pressed_bg: .Some(base), radius: 14.0, font: font(0.0,0), pad: ui.Insets.zero() })
     v.stack(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 28.0 }, pad: ui.Insets { left: 4.0 } }) { mut v =>
         if on { v.button_box("action",label,.Fill,.Fill,style,move msg) }
         else {

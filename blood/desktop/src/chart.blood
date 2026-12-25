@@ -186,8 +186,8 @@ fn chart_view(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, widt
 }
 
 priv fn chart_button(mut v: ui.View<Msg>, p: Paint, key: str, words: str, name: str, on: bool, more: bool, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(if on { p.soft } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
-    let w = v.measure_text(words,ui.Font.sized(13.0,0))+19.0+if more { 16.0 } else { 0.0 }
+    let style = v.style(ui.Style { bg: .Some(if on { p.soft } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    let w = v.measure_text(words,font(13.0,0))+19.0+if more { 16.0 } else { 0.0 }
     v.stack(key,ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 26.0 } }) { mut v =>
         v.button_box("hit",name,.Fill,.Fill,style,move msg)
         v.row("words",ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
@@ -212,19 +212,19 @@ fn wrap_rows(wide: Vec<f32>, room: f32, gap: f32) -> Vec<(u64,u64)> {
 }
 
 priv fn chart_legend(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, index: u64, pinned: bool, hidden: u64, width: f32) {
-    let font = ui.Font.sized(13.0,0)
+    let small = font(13.0,0)
     let status = if pinned { "Pinned · ${f.labels[index]}" } else { f.labels[index].clone() }
     let words: Vec<str> = [status.clone()]
-    let wide: Vec<f32> = [v.measure_text(status,font)+6.0]
+    let wide: Vec<f32> = [v.measure_text(status,small)+6.0]
     let several = f.series.len() > 1
     for j in 0..f.series.len() {
         let text = if is_hidden(hidden,j) { f.series[j].name.clone() } else { "${f.series[j].name}  ${exact_text(f.series[j].values[index])}" }
-        wide.push(v.measure_text(text,font)+16.0+if several { 18.0 } else { 0.0 })
+        wide.push(v.measure_text(text,small)+16.0+if several { 18.0 } else { 0.0 })
         words.push(move text)
     }
     if f.target is .Some(goal) {
         let text = "– –  Target ${exact_text(goal)}"
-        wide.push(v.measure_text(text,font)+13.0)
+        wide.push(v.measure_text(text,small)+13.0)
         words.push(move text)
     }
     let rows = wrap_rows(wide,width,5.0)
@@ -240,7 +240,7 @@ priv fn chart_legend(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, index: 
                     let name = "${if off { "Show" } else { "Hide" }} ${f.series[j].name}"
                     v.stack("series-$j",ui.Box { w: .Fixed { pt: wide[i] }, h: .Fixed { pt: 26.0 } }) { mut v =>
                         if several {
-                            let style = v.style(ui.Style { bg: .Some(if off { p.ground } else { p.soft }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
+                            let style = v.style(ui.Style { bg: .Some(if off { p.ground } else { p.soft }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: font(0.0,0), pad: ui.Insets.zero() })
                             v.button_box("hit",name,.Fill,.Fill,style,.Chat(.Chart(key.clone(),.Toggle(j))))
                         }
                         v.row("words",ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(if several { 9.0 } else { 0.0 },0.0) }) { mut v =>
@@ -339,7 +339,7 @@ priv fn category_labels(mut v: ui.View<Msg>, p: Paint, f: Figure, index: u64, w:
             let len = std.num.min(stride,count-start)
             let i = start+(len-1)/2
             v.row_ix(start,ui.Box { w: .Fixed { pt: w*len.to_f32()/count.to_f32() }, justify: .Center }) { mut v =>
-                caption(mut v,"label",f.labels[i],if i == index { p.text } else { p.dim },12.0,0,v.measure_text(f.labels[i],ui.Font.sized(12.0,0)) > w*len.to_f32()/count.to_f32())
+                caption(mut v,"label",f.labels[i],if i == index { p.text } else { p.dim },12.0,0,v.measure_text(f.labels[i],font(12.0,0)) > w*len.to_f32()/count.to_f32())
             }
             start += stride
         }
@@ -445,7 +445,7 @@ priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: Chart
     let (lo,hi) = f.bounds(.Bar,hidden)
     let count = f.labels.len()
     let most: f32 = 40.0
-    for label in f.labels { most = std.num.max(most,v.measure_text(label,ui.Font.sized(12.0,0))+2.0) }
+    for label in f.labels { most = std.num.max(most,v.measure_text(label,font(12.0,0))+2.0) }
     let side = std.num.clamp(most,40.0,std.num.min(160.0,width*0.35))
     let w = std.num.max(40.0,width-side-10.0)
     let step = height/count.to_f32()
@@ -457,7 +457,7 @@ priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: Chart
         v.col("axis",ui.Box { w: .Fixed { pt: side } }) { mut v =>
             for i in 0..count {
                 v.row_ix(i,ui.Box { h: .Fixed { pt: step }, align: .Center, justify: .End }) { mut v =>
-                    if step >= 11.0 || i%2 == 0 { caption(mut v,"label",f.labels[i],if i == index { p.text } else { p.dim },12.0,0,v.measure_text(f.labels[i],ui.Font.sized(12.0,0)) > side) }
+                    if step >= 11.0 || i%2 == 0 { caption(mut v,"label",f.labels[i],if i == index { p.text } else { p.dim },12.0,0,v.measure_text(f.labels[i],font(12.0,0)) > side) }
                 }
             }
         }

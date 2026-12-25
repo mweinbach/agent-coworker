@@ -434,7 +434,7 @@ priv fn picture(s: State, mut v: ui.View<Msg>, p: Paint, all: Vec<Picture>, i: u
     let items: Vec<Seen> = [Seen { key: picture_key(one.src), label: one.name() } for one in all]
     let frame = v.style(ui.Style { radius: 12.0, clip_children: true })
     v.stack("picture",ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h }, style: frame }) { mut v =>
-        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0,0), pad: ui.Insets.zero(), radius: 12.0 })
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero(), radius: 12.0 })
         v.button_box("open","Enlarge ${shown.name()}",.Fill,.Fill,clear,.Chat(.Look(.Open(move items,i),Stage {})))
         v.col("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()

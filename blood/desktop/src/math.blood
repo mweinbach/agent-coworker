@@ -17,7 +17,7 @@ priv fn reach(shot: Shot, t: Type) -> f32 {
 }
 
 /// A line is as high as the equations in it need.
-fn line_height(line: Vec<Run>, t: Type) -> f32 {
+fn line_height(line: Vec<Piece>, t: Type) -> f32 {
     let half = t.height/2.0
     for run in line { if run.shot is .Some(shot) { half = std.num.max(half,reach(shot,t)) } }
     half*2.0

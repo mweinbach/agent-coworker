@@ -5,141 +5,72 @@ fn in_window(name: str) -> ui.Id { ui.key("window").child(name) }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window",ui.Box.fill()) { mut v =>
+        let p = s.paint()
         draw_page(s,mut v)
-        picture_layer(s,mut v,s.paint())
-        popup_layer(s,mut v,s.paint())
+        if s.screen == .Onboarding { setup_dialog(s,mut v,p) }
+        picture_layer(s,mut v,p)
+        if s.verifying_exit || s.discard_requested { closing_question(s,mut v,p) } else { sheet_layer(s,mut v,p) }
+        toast_layer(s,mut v,p)
+        popup_layer(s,mut v,p)
     }
 }
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
-    if s.verifying_exit || s.discard_requested { closing_question(s,mut v,p); return }
+    if s.mode == .Utility { overview(s,mut v,p); return }
     if s.reading is .Some(book) { full_reply(s,book,mut v,p); return }
-    if s.screen == .Onboarding {
-        v.stack("setup",ui.Box.fill()) { mut v =>
-            workspace_shell(s,mut v,p)
-            setup_dialog(s,mut v,p)
-        }
-        return
-    }
     workspace_shell(s,mut v,p)
 }
 
 priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let vp = v.vp()
-    let collapsed = vp.w < 840.0
-    let show = s.mode == .Main && !(s.screen is .Settings | .Models) && if collapsed { s.drawer } else { s.side }
+    // Reading the width makes a resize draw again.
+    let w = v.width()
+    let f = s.frame(w)
     let pane = fill(mut v,p.bg)
     v.row("shell", ui.Box { h: .Fill, style: pane }) { mut v =>
-        if show {
-            sidebar(s,mut v,p.on(p.well),if collapsed { vp.w } else { 268.0 },collapsed)
-            if !collapsed { divider(mut v,p) }
-        }
-        if !collapsed || !show {
-            v.col("main",ui.Box { h: .Fill }) { mut v =>
-                if !(s.screen is .Settings | .Models) { toolbar(s,mut v,p) }
-                // Settings has no title bar here, so it shows the banner inside its page.
-                if !(s.screen is .Onboarding | .Settings | .Models) { banner(s,mut v,p) }
+        if f.side > 0.0 { sidebar(s,mut v,p.on(p.well),f.side,false) }
+        v.col("main",ui.Box { h: .Fill }) { mut v =>
+            if s.mode is .Quick | .Thread {
+                chat_window_bar(s,mut v,p)
+                if !s.chrome.away { connection_banner(s,mut v,p) }
+            } else if s.has_frame() {
+                topbar(s,mut v,p,f)
+                if s.active != "" || !(s.screen is .Chat | .Onboarding) { hairline(mut v,"under-bar",p) }
+                connection_banner(s,mut v,p)
+            }
+            if s.chat_missing() is .Some(why) { missing_chat(s,why,mut v,p) }
+            else if s.server_failed() && s.screen is .Chat | .Preview { server_card(s,mut v,p) }
+            else {
                 match s.screen {
-                    .Chat | .Onboarding => {
-                        if s.widget.source != "" { widget_screen(s,mut v,p) }
-                        else if s.screen == .Chat && s.project_folder() && s.showing_files(vp.w) {
-                            v.row("chat-files",ui.Box { h: .Fill }) { mut v =>
-                                chat(s,mut v,p)
-                                files_panel(s,mut v,p)
-                            }
-                        } else { chat(s,mut v,p) }
-                    }
-                    .Search | .Palette => search(s,mut v,p)
                     .Projects | .Workspace => projects(s,mut v,p)
                     .Settings | .Models => settings(s,mut v,p)
-                    .Files | .Preview => files(s,mut v,p)
-                    .Activity | .Progress => activity(s,mut v,p)
+                    .Preview => file_pane(s,mut v,p)
+                    _ => if s.widget.source != "" { widget_screen(s,mut v,p) } else if f.file_fills { file_pane(s,mut v,p) } else { chat(s,mut v,p) }
                 }
             }
+        }
+        if f.rail > 0.0 {
+            divider(mut v,p)
+            rail(s,mut v,p,f.rail,false)
         }
     }
-    if s.screen != .Onboarding { shell_keys(s,mut v,show) }
+    drawers(s,mut v,p,f)
+    if s.screen != .Onboarding { shell_keys(s,mut v,f) }
 }
 
-fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, collapsed: bool) {
-    let bg = fill(mut v,p.well)
-    v.col("sidebar",ui.Box { w: .Fixed { pt: width }, h: .Fill, style: bg, gap: 4.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
-        v.row("brand",ui.Box { h: .Fixed { pt: BAR }, align: .Center, pad: ui.Insets { left: controls_gap(8.0) } }) { mut v =>
-            glyph(mut v,p,"show","panel-left","Hide sidebar",false,if collapsed { .Drawer } else { .Sidebar })
-            sidebar_history(s,mut v,p)
-        }
-        v.scroll("navigation",ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-            sidebar_link(mut v,p,"new","plus","New chat",s.active == "" && (s.screen is .Chat | .Onboarding) && !s.project_folder(),.New)
-            sidebar_link(mut v,p,"search","search","Search",s.screen == .Search,.Navigate(.Search))
-            if s.prompt.is_some() || s.chats.any({ row => row.attention }) {
-                sidebar_link(mut v,p,"pending","circle-alert","Needs input",s.screen == .Activity,.Navigate(.Activity))
+/// The columns that lie over a narrow window, below its title bar.
+priv fn drawers(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
+    let left = f.narrow && s.drawer && s.mode == .Main && s.has_frame()
+    let right = f.narrow && s.chrome.rail_over && s.has_rail()
+    if !left && !right { return }
+    let close: Msg = if left { .Drawer } else { .Rail(.Over(false)) }
+    v.col("drawers",ui.Box { h: .Fill, pad: ui.Insets { top: BAR } }) { mut v =>
+        v.stack("over",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+            backdrop(mut v,p.scrim,move close)
+            v.row("place",ui.Box { h: .Fill, justify: if left { .Start } else { .End } }) { mut v =>
+                let room = v.vp().w-44.0
+                if left { sidebar(s,mut v,p.on(p.well),std.num.min(OVERLAY_SIDE,room),true) } else { rail(s,mut v,p,std.num.min(OVERLAY_RAIL,room),true) }
             }
-            sidebar_link(mut v,p,"plugins","plug","Plugins & tools",false,.Settings(.Tools))
-            spacer(mut v,"sections",13.0)
-            sidebar_sections(s,mut v,p)
-        }
-        rule(mut v,"rule",p)
-        sidebar_link(mut v,p,"settings","settings","Settings",s.screen == .Settings,.Settings(.General))
-    }
-}
-
-priv fn toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let width = v.vp().w
-    let small = width < 570.0
-    let empty = s.choosing_first_project || s.root == ""
-    let first = s.mode != .Main || !s.side || width < 840.0
-    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0,
-        pad: ui.Insets { left: 12.0 + if first { controls_gap(12.0) } else { 0.0 }, right: 12.0 } }) { mut v =>
-        if s.mode == .Main && first {
-            glyph(mut v,p,"sidebar","panel-left","Show sidebar",false,if width < 840.0 { .Drawer } else { .Sidebar })
-        }
-        let title = match s.screen {
-            .Files => "Files"
-            .Search => "Search chats"
-            .Palette => "Command palette"
-            .Activity | .Progress => "Activity"
-            .Projects | .Workspace => "Projects"
-            .Models => "Select a model"
-            .Onboarding => if s.active == "" { "New chat" } else { s.title.clone() }
-            .Preview => "Preview"
-            .Chat | .Settings => if empty { "New chat" } else { s.title.clone() }
-        }
-        if s.screen is .Projects | .Workspace {
-            caption(mut v,"title",title,p.text,14.0,1,true)
-        } else {
-            if !empty && s.screen != .Onboarding && (!small || s.screen == .Chat) {
-                let project = shorten(s.workspace_label(),if small { 14 } else { 26 })
-                if small { action_icon(mut v,p,"project","chevron-down",project,.Muted,.Navigate(.Projects),true) }
-                else {
-                    action(mut v,p,"project",project,.Muted,.Navigate(.Projects))
-                    caption(mut v,"slash","/",p.faint,14.0,0,false)
-                }
-            }
-            if small && !empty && s.screen == .Chat { v.space() }
-            else {
-                if s.screen is .Chat | .Onboarding {
-                    let menu: Msg = if s.active != "" { .Navigate(.Palette) } else { .Navigate(.Projects) }
-                    let fits: u64 = if small { 18 } else if width < 1040.0 { 34 } else { 58 }
-                    action_icon(mut v,p,"title","chevron-down",shorten(title,fits),.Quiet,move menu,true)
-                    v.space()
-                } else {
-                    v.spacer("before-title",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
-                    caption(mut v,"title",title,p.text,14.0,1,true)
-                }
-            }
-        }
-        if !(s.screen is .Chat | .Onboarding) { action(mut v,p,"back",if small || empty { "Back" } else { "Back to chat" },.Soft,.Navigate(.Chat)) }
-        if empty {
-            if (!s.side || width < 840.0) && s.screen != .Onboarding { action(mut v,p,"settings","Settings",.Muted,.Settings(.General)) }
-        } else if small && s.screen == .Chat && s.active != "" {
-            glyph(mut v,p,"options","ellipsis","Chat options",false,.Navigate(.Palette))
-        }
-        if (empty || s.one_off) && (s.screen is .Chat | .Onboarding) {
-            glyph(mut v,p,"files","folder","Files",false,.Navigate(.Projects))
-        } else if s.project_folder() && s.screen != .Files && (!small || s.screen == .Chat) {
-            if s.screen == .Preview { action(mut v,p,"files","Back to Files",.Quiet,s.files_intent(width)) }
-            else { glyph(mut v,p,"files","panel-right","Files",s.showing_files(width),s.files_intent(width)) }
         }
     }
 }
@@ -154,90 +85,6 @@ fn banner(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.text_box("summary",text,.Fill,.Hug,id)
         if s.link is .Offline { action(mut v,p,"connect","Reconnect",.Soft,.Reconnect) }
         if s.link is .Open { action(mut v,p,"dismiss","Dismiss",.Muted,.Dismiss) }
-    }
-}
-
-/// Use the same commands as the menu shortcuts and sidebar. Offline windows
-/// have no project-specific actions until the user chooses a folder.
-priv fn project_commands(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let small = v.vp().w < 780.0
-    v.col("file",ui.Box { gap: 6.0 }) { mut v =>
-        line(mut v,"File",p.text,18.0,1)
-        v.row("chat-actions",ui.Box { gap: 6.0 }) { mut v =>
-            action(mut v,p,"new","New chat",.Soft,.New)
-            if s.mode == .Main { action(mut v,p,"quick","Quick chat",.Soft,.QuickSpace) }
-        }
-        v.row("folder-actions",ui.Box { gap: 6.0 }) { mut v =>
-            action(mut v,p,"choose","Add project folder…",.Soft,.ChooseFolder)
-            action(mut v,p,"projects","Projects",.Soft,.Navigate(.Projects))
-        }
-        if s.project_folder() {
-            v.row("project-actions",ui.Box { gap: 6.0 }) { mut v =>
-                action(mut v,p,"files","Project files",.Soft,.Navigate(.Files))
-                action(mut v,p,"workspace",if small { "Defaults" } else { "Workspace settings" },.Soft,.Settings(.Defaults))
-            }
-        }
-        if !small { line(mut v,"⌘ / Ctrl + N   New chat      ⌘ / Ctrl + O   Add folder",p.dim,12.0) }
-    }
-    rule(mut v,"projects-separator",p)
-}
-
-priv fn search(s: State, mut v: ui.View<Msg>, p: Paint) {
-    v.scroll("search",ui.Box { h: .Fill, pad: ui.Insets.all(28.0), gap: 8.0, max_w: 840.0 }) { mut v =>
-        if s.screen is .Palette && s.active != "" {
-            line(mut v,"Chat options",p.text,22.0,1)
-            field(mut v,p,"title","Chat title",s.rename,.Title)
-            v.row("changes",ui.Box { gap: 6.0 }) { mut v =>
-                action(mut v,p,"save","Rename",.Primary,.Rename)
-                action(mut v,p,"branch","Fork chat",.Soft,.Fork)
-            }
-            for c in s.chats {
-                if c.id != s.active { continue }
-                v.row("organize",ui.Box { gap: 6.0 }) { mut v =>
-                    action(mut v,p,"pin",if c.pinned { "Unpin" } else { "Pin" },.Soft,.Pin(!c.pinned))
-                    action(mut v,p,"archive",if c.archived { "Restore" } else { "Archive" },.Soft,.Archive(!c.archived))
-                }
-            }
-            spacer(mut v,"to-search",14.0)
-        }
-        if s.screen == .Palette { project_commands(s,mut v,p) }
-        let scope = shorten(s.workspace_label(),38)
-        line(mut v,"Search chats",p.text,18.0,1)
-        if s.screen == .Search && !s.choosing_first_project {
-            v.row("scope",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                action(mut v,p,"folder",scope,.Soft,.Navigate(.Projects))
-                if s.project_folder() { action(mut v,p,"files","Files",.Muted,.Navigate(.Files)) }
-                v.space()
-                action(mut v,p,"new","New chat",.Muted,.New)
-            }
-        }
-        field(mut v,p,"query","Search by title or message",s.query,.Search)
-        history_links(s,mut v,p)
-        let matches = s.search_results()
-        v.on_key(.Down,ui.Mods {},.StepResult(true))
-        v.on_key(.Up,ui.Mods {},.StepResult(false))
-        v.on_key(.Enter,ui.Mods {},.ChooseResult(s.highlighted))
-        if v.vp().w >= 540.0 { line(mut v,"↑ ↓  Select     Enter  Open     ⌘ / Ctrl + 1–9  Jump     Esc  Back",p.dim,12.0) }
-        for i in 0..matches.len() {
-            let chat = s.chats[matches[i]]
-            let title = if i < 9 { "${i+1}    ${chat.title}" } else { chat.title.clone() }
-            v.col_ix(i,ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0,6.0) }) { mut v =>
-                nav(mut v,p,"open",title,i == s.highlighted,.Select(chat.id.clone()))
-                if chat.preview != "" { paragraph(mut v,"preview",shorten(chat.preview,125),p.dim,13.0) }
-                if chat.archived { line(mut v,"Archived",p.faint,12.0,1) }
-                rule(mut v,"line",p)
-            }
-        }
-        if matches.is_empty() { line(mut v,if s.chat_range.has_more() { "No matches on this page" } else { "No matching chats" },p.dim) }
-        let q = s.query.value.trim().lower()
-        let recent = false
-        for i in 0..s.projects.len() {
-            let path = s.projects[i]
-            if path == s.root || !project_path(path) || (q != "" && !path.lower().contains(q)) { continue }
-            if !recent { line(mut v,"Recent projects",p.text,16.0,1); recent = true }
-            nav(mut v,p,"workspace-$i",s.folder_label(path),false,.Workspace(path.clone()))
-        }
-        action(mut v,p,"projects","Manage projects",.Muted,.Navigate(.Projects))
     }
 }
 
@@ -296,18 +143,6 @@ fn projects(s: State, mut v: ui.View<Msg>, p: Paint) {
         field(mut v,p,"path","Absolute folder path",s.path,.Path)
         v.on_key(.Enter,ui.Mods {},.Workspace(s.path.value.clone()))
         action(mut v,p,"open","Open project",.Soft,.Workspace(s.path.value.clone()))
-    }
-}
-
-fn activity(s: State, mut v: ui.View<Msg>, p: Paint) {
-    v.scroll("activity",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(24.0) }) { mut v =>
-        line(mut v,"Activity",p.text,24.0,1)
-        if s.prompt.is_some() { action(mut v,p,"reply","Awaiting your decision",.Primary,.Navigate(.Chat)) }
-        if s.running != "" { line(mut v,"Working in ${s.title}",p.accent) }
-        for i in 0..s.chats.len() {
-            if s.chats[i].attention { nav(mut v,p,"pending-$i",s.chats[i].title,false,.Select(s.chats[i].id.clone())) }
-        }
-        if s.prompt.is_none() && s.running == "" { line(mut v,"No active turn",p.dim) }
     }
 }
 

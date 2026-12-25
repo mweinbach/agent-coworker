@@ -22,7 +22,7 @@ fn Document.has_layout(d: Document) -> bool {
 }
 
 fn State.open_layout(mut s: State) {
-    if s.screen != .Preview || !s.preview.has_layout() || s.preview.layout.is_some() || !s.flush_editor() { return }
+    if !s.file_shown() || !s.preview.has_layout() || s.preview.layout.is_some() || !s.flush_editor() { return }
     // Slide numbers are shared with the editor. XML block counts and visible
     // tab numbers are not physical page numbers.
     let index = if s.preview.kind == .Deck { s.preview.page } else { 0 }
@@ -119,11 +119,10 @@ fn Document.receive_page(mut d: Document, stamp: u64, move result: Result<Office
 /// A fit or zoom change only places the existing texture. Width never exceeds
 /// the available column. At larger scales the native scroll area owns the rest.
 priv fn page_placement(s: State, view: OfficeView, vp: ui.Size) -> (ui.Size,i32,bool) {
-    let sidebar: f32 = if s.mode == .Main && s.side && vp.w >= 840.0 { 264.0 } else { 0.0 }
-    let w = std.num.max(1.0,vp.w-sidebar-76.0)
+    let w = std.num.max(1.0,s.file_width(vp.w)-76.0)
     // The filename, pagination and shell bars sit above this scroll area.
     let h = vp.h - 182.0
-    if s.error != "" || s.info != "" || !(s.link is .Open) { h -= 46.0 }
+    if !(s.link is .Open) { h -= 46.0 }
     if view.partial { h -= 24.0 }
     if s.preview.kind == .Grid { h -= 24.0 }
     let ratio = std.num.max(1.0,s.preview.width.to_f32())/std.num.max(1.0,s.preview.height.to_f32())
@@ -139,7 +138,7 @@ fn office_page_view(s: State, page: OfficeView, mut v: ui.View<Msg>, p: Paint) {
     let d = s.preview
     let vp = ui.Size { w: v.width(), h: v.height() }
     let (size,percent,more) = page_placement(s,page,vp)
-    let compact = vp.w < 700.0
+    let compact = s.file_width(vp.w) < 520.0
     let limit = std.num.min(page.total,PREVIEW_PAGES)
     let count = if page.total > limit { "$limit+" } else { "$limit" }
     let what = if d.kind == .Deck { "Slide" } else { "Page" }

@@ -5,7 +5,7 @@ namespace desktop
 @derive(Eq)
 struct Mention { kind: str, name: str }
 
-priv fn shortcuts() -> Vec<(str,str)> {
+fn shortcuts() -> Vec<(str,str)> {
     [("/new","New chat"),("/files","Project files"),("/attach","Attach a file"),("/models","Change model"),
      ("/tools","Review tools"),("/usage","Usage and limits"),("/settings","Open settings"),("/search","Find a chat"),("/activity","Pending actions")]
 }
@@ -139,5 +139,5 @@ test "composer references are chosen from the live catalog and stay scoped to a 
     let u = State { root: "/Example", link: .Open }
     u.draft.set("/search")
     u.act(.Command("/search"))
-    assert u.screen == .Search && u.effects.is_empty()
+    assert u.chrome.sheet is .Search && u.effects.is_empty()
 }

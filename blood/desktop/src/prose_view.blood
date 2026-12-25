@@ -19,13 +19,13 @@ fn Paint.body(p: Paint) -> Type { Type { ink: p.text } }
 /// The smaller text of cards and thoughts.
 fn Paint.small(p: Paint, ink: ui.Color) -> Type { Type { size: 14.0, height: 21.0, ink } }
 
-fn Type.font(t: Type) -> ui.Font { ui.Font { line_height: t.height, trim_line_height: false, ..ui.Font.sized(t.size,t.face) } }
+fn Type.font(t: Type) -> ui.Font { ui.Font { line_height: t.height, trim_line_height: false, ..font(t.size,t.face) } }
 
 /// A paragraph in one style. macOS draws wrapped text with the pitch of the font, whatever the line height says, so the
 /// box must not measure with it. Where the width is known, [[set_text]] has the right pitch.
 fn passage(mut v: ui.View<Msg>, key: str, text: str, t: Type) {
     v.col(key,ui.Box { min_h: t.height, justify: .Center }) { mut v =>
-        v.text_box("text",text,.Fill,.Hug,v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(t.size,t.face) }))
+        v.text_box("text",text,.Fill,.Hug,v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face) }))
     }
 }
 
@@ -38,7 +38,7 @@ fn set_text(mut v: ui.View<Msg>, key: str, text: str, t: Type, width: f32) {
     let spans: Vec<Span> = [Span { text: text.clone() }]
     let lines = set_lines(mut v,spans,[],t,width)
     if lines.len() > SET_LINES { passage(mut v,key,text,t); return }
-    let style = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
+    let style = v.style(ui.Style { color: .Some(t.ink), font: font(t.size,t.face), text_trim: .Cap, skip_text_measure: true })
     v.col(key,ui.Box {}) { mut v =>
         for i in 0..lines.len() {
             let words = if lines[i].is_empty() { " " } else { text[lines[i][0].from..lines[i][lines[i].len()-1].to].clone() }
@@ -52,18 +52,18 @@ fn link_action(link: str) -> Msg { if link.starts_with("https://") { .OpenUrl(li
 
 /// The part of span `span` between two places, in a line.
 @derive(Copy)
-priv struct Run { span: u64, from: u64, to: u64, width: f32, shot: Option<Shot> = .None }
+priv struct Piece { span: u64, from: u64, to: u64, width: f32, shot: Option<Shot> = .None }
 
 priv fn Span.font(s: Span, t: Type) -> ui.Font {
-    if s.code || s.math { return ui.Font.sized(t.size*0.9,ui.FACE_MONO) }
-    if s.italic && !s.bold { return ui.Font.sized(t.size,FACE_ITALIC) }
-    ui.Font.sized(t.size,if s.bold { ui.FACE_SEMIBOLD } else { t.face })
+    if s.code || s.math { return font(t.size*0.9,ui.FACE_MONO) }
+    if s.italic && !s.bold { return font(t.size,FACE_ITALIC) }
+    font(t.size,if s.bold { ui.FACE_SEMIBOLD } else { t.face })
 }
 
 /// Breaks spans into lines that are at most `width` wide. `drawn` has the pictures of equations, or nothing when there are none.
-priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>>, t: Type, width: f32) -> Vec<Vec<Run>> {
-    let lines: Vec<Vec<Run>> = []
-    let row: Vec<Run> = []
+priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>>, t: Type, width: f32) -> Vec<Vec<Piece>> {
+    let lines: Vec<Vec<Piece>> = []
+    let row: Vec<Piece> = []
     let x: f32 = 0.0
     // Whether a line can break before the next word.
     let loose = false
@@ -73,7 +73,7 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
         if i < drawn.len() && drawn[i] is .Some(shot) {
             let w = shot.width*t.size/MATH_SIZE
             if x+w > width && x > 0.0 { lines.push(std.mem.take(mut row)); x = 0.0 }
-            row.push(Run { span: i, from: 0, to: text.len(), width: std.num.min(w,width), shot: .Some(shot) })
+            row.push(Piece { span: i, from: 0, to: text.len(), width: std.num.min(w,width), shot: .Some(shot) })
             x += w
             loose = false
             continue
@@ -113,10 +113,10 @@ priv fn set_lines(mut v: ui.View<Msg>, spans: Vec<Span>, drawn: Vec<Option<Shot>
     lines
 }
 
-priv fn extend(mut row: Vec<Run>, span: u64, from: u64, to: u64, width: f32) {
+priv fn extend(mut row: Vec<Piece>, span: u64, from: u64, to: u64, width: f32) {
     let n = row.len()
     if n > 0 && row[n-1].span == span && row[n-1].to == from { row[n-1].to = to; row[n-1].width += width; return }
-    row.push(Run { span, from, to, width })
+    row.push(Piece { span, from, to, width })
 }
 
 /// The end of the longest start of a word that fits, and at least one character.
@@ -153,7 +153,7 @@ fn flow(s: State, mut v: ui.View<Msg>, p: Paint, key: str, spans: Vec<Span>, t: 
     }
 }
 
-priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Run, t: Type) {
+priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: Type) {
     let text = s.text[run.from..run.to]
     let ink = if s.link != "" { p.accent } else if s.tint != .None { p.tinted(s.tint) } else { t.ink }
     if run.shot is .Some(shot) { inline_equation(mut v,p,key,s.text,shot,t,run.width); return }

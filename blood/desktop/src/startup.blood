@@ -51,7 +51,7 @@ fn State.open_first_project(mut s: State, folder: str, quick: bool) {
 /// out of this phase. Opening Settings or editing a draft is purely local.
 fn State.before_worker(mut s: State, msg: Msg) -> bool {
     match msg {
-        .Workspace(_) | .ChooseFolder | .Quit | .Error(_) | .Dismiss | .ConfirmClose | .KeepOpen
+        .Chrome(_) | .Popup(_) | .OpenUrl(_) | .Workspace(_) | .ChooseFolder | .Quit | .Error(_) | .Dismiss | .ConfirmClose | .KeepOpen
         | .Setup(_) | .SetupModel(_) | .Project(_) | .Sidebar | .Drawer | .New | .QuickSpace
         | .Text { .. } | .Draft(_) | .Compose(_) | .InsertLine | .JumpLine(_) | .JoinLine | .ReadDraft | .ExitReader
         | .Navigate(.Chat) | .Navigate(.Workspace) | .Navigate(.Projects) | .Navigate(.Onboarding)

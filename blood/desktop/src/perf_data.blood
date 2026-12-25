@@ -1,0 +1,331 @@
+/// The texts of the speed comparison: what `crates/cowork-desktop/benches/ui_perf.rs` puts in its chats, word for word,
+/// and its providers with their models. Its streamed answer is written out here.
+namespace desktop
+
+/// An answer with code, a list and a table.
+const PERF_CODE: str = r#"### Summary
+
+I traced the slow path through the **session runtime** and the `turn/start` handler. The main costs are:
+
+1. Rebuilding the transcript projection on every notification
+2. Serializing the full feed for persistence
+3. Re-shaping text that did not change
+
+```rust
+fn apply(&mut self, delta: &str) {
+    self.content.push_str(delta);
+    self.revision += 1;
+}
+```
+
+| Phase | Before | After |
+| --- | --- | --- |
+| view | 12 ms | 1 ms |
+| layout | 6 ms | 2 ms |
+
+See [the protocol doc](https://example.invalid/docs) and `crates/cowork-server/src/jsonrpc.rs` for details. Next I will verify the fix against the regression suite and report back with numbers."#
+
+/// An answer with formulas and code.
+const PERF_MATH: str = r#"### Frame Budget Analysis
+
+At 120 Hz, each frame must stay within $\Delta t_{\text{frame}} \le 8.33\,\text{ms}$, while grouping $G$ activity clusters across $N$ rows currently scales as $O(G \times N)$.
+
+$$\text{FPS} = \frac{1000}{\Delta t_{\text{view}} + \Delta t_{\text{layout}} + \Delta t_{\text{gpu}}}$$
+
+Key references: `crates/cowork-desktop/src/views/chat/feed.rs:235`, `crates/cowork-desktop/src/lib.rs:621`, and `src/lib.rs:12`.
+
+```ts
+export function frameHeadroomMs(cpuMs: number, gpuMs: number): number {
+  return Math.max(0, 8.33 - (cpuMs + gpuMs));
+}
+```"#
+
+/// What the user writes.
+const PERF_ASK: str = r#"Can you look at why the transcript lags when a thread gets long? Use @skill-3 to check `crates/cowork-desktop/src/views/chat/feed.rs` and the reducer."#
+
+/// The change of an edit step.
+const PERF_CHANGE: str = r#"--- a/crates/cowork-desktop/src/views/chat/feed.rs
++++ b/crates/cowork-desktop/src/views/chat/feed.rs
+@@ -194,14 +194,11 @@ impl FeedRows {
+     fn build(&self, s: &AppState, k: &Kit, t: &ThemeTokens, row: &RowSpec) -> El {
+         match row {
+             RowSpec::Ready { el, .. } => el.clone(),
+-            RowSpec::Group { group_id, .. } => {
+-                let prepared = prepare_feed(refs.feed, developer_mode);
+-                let render_items = build_chat_render_items(&prepared, thread_busy);
+-                build_activity_group_card(s, k, t, &render_items, group_id)
++            RowSpec::Group { group_id, feed_indices, .. } => {
++                // Direct O(|group|) slice avoids O(G * N_feed) cascade per row mount.
++                build_activity_group_from_indices(s, k, t, refs.feed, feed_indices, group_id)
+             }
+         }
+     }
+ }
+"#
+
+/// The answer that streams in.
+const PERF_STREAM: str = r#"## End-to-End 120 Hz Desktop Render Pipeline Audit
+
+I profiled the full Rune frame lifecycle across `crates/cowork-desktop/src/lib.rs:621`, `crates/cowork-desktop/src/views/chat/feed.rs:235`, and `crates/cowork-server/src/jsonrpc.rs:42`. To sustain smooth 120 Hz motion ($\Delta t \le 8.33\,\text{ms}$) and zero 60 Hz frame drops ($\Delta t \le 16.67\,\text{ms}$), every hot commit must keep view diffing, text shaping, and GPU atlas uploads strictly incremental.
+
+$$\Delta t_{\text{total}} = \Delta t_{\text{poll}} + \Delta t_{\text{view}} + \Delta t_{\text{layout}} + \Delta t_{\text{gpu}} \le 8.33\,\text{ms}$$
+
+### 1. Eliminating O(G × N) Virtual-Row Rebuilds & Full-Payload Hashing
+
+Inspecting `crates/cowork-desktop/src/views/chat/feed.rs:197` shows repeated work on every commit when streaming deltas arrive faster than $\frac{1}{120}\,\text{s}$. By keying memoized subtrees on monotonic revision counters $r_i \in \mathbb{N}$, untouched blocks keep their shaped glyph runs and layout geometry in place.
+
+- Cache canonical workspace roots once per workspace instead of calling `canonicalize_sync` per inline code token.
+- Decouple sidebar open/close transitions from continuous `main-column` text re-wrapping across 60 animation frames.
+- Coalesce WebSocket streaming frames per display tick so background bursts never starve pointer or wheel input.
+
+```rust
+pub struct PreparedFeedCache {
+    pub thread_id: String,
+    pub feed_rev: u64,
+    pub items: Vec<PreparedEntry>,
+}
+
+impl PreparedFeedCache {
+    pub fn refresh(&mut self, rev: u64, feed: &[FeedItem]) -> bool {
+        if self.feed_rev == rev {
+            return false;
+        }
+        self.feed_rev = rev;
+        self.items.clear();
+        self.items.reserve(feed.len());
+        for (idx, item) in feed.iter().enumerate() {
+            self.items.push(PreparedEntry::from_item(idx, item));
+        }
+        true
+    }
+}
+```
+
+### 2. Splitting Streaming Markdown at Stable Block Boundaries
+
+Inspecting `crates/cowork-desktop/src/views/chat/markdown.rs:286` shows repeated work on every commit when streaming deltas arrive faster than $\frac{1}{120}\,\text{s}$. By keying memoized subtrees on monotonic revision counters $r_i \in \mathbb{N}$, untouched blocks keep their shaped glyph runs and layout geometry in place.
+
+- Cache canonical workspace roots once per workspace instead of calling `canonicalize_sync` per inline code token.
+- Decouple sidebar open/close transitions from continuous `main-column` text re-wrapping across 60 animation frames.
+- Coalesce WebSocket streaming frames per display tick so background bursts never starve pointer or wheel input.
+
+```rust
+pub fn split_settled_markdown(src: &str) -> (&str, &str) {
+    let mut in_fence = false;
+    let mut last_safe = 0usize;
+    let mut offset = 0usize;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence && trimmed.is_empty() {
+            last_safe = offset + line.len();
+        }
+        offset += line.len();
+    }
+    src.split_at(last_safe)
+}
+```
+
+### 3. Shell Pane Memoization & Unmounting Settled-Closed Sidebars
+
+Inspecting `crates/cowork-desktop/src/views/chat/split_frame.rs:435` shows repeated work on every commit when streaming deltas arrive faster than $\frac{1}{120}\,\text{s}$. By keying memoized subtrees on monotonic revision counters $r_i \in \mathbb{N}$, untouched blocks keep their shaped glyph runs and layout geometry in place.
+
+- Cache canonical workspace roots once per workspace instead of calling `canonicalize_sync` per inline code token.
+- Decouple sidebar open/close transitions from continuous `main-column` text re-wrapping across 60 animation frames.
+- Coalesce WebSocket streaming frames per display tick so background bursts never starve pointer or wheel input.
+
+```ts
+export interface PaneBudget {
+  readonly paneId: string;
+  readonly mountedWhenClosed: boolean;
+  readonly maxLayoutNodes: number;
+  readonly budgetMs120Hz: number;
+}
+
+export const SHELL_BUDGETS: readonly PaneBudget[] = [
+  { paneId: "sidebar", mountedWhenClosed: false, maxLayoutNodes: 180, budgetMs120Hz: 1.5 },
+  { paneId: "inspector", mountedWhenClosed: false, maxLayoutNodes: 140, budgetMs120Hz: 1.5 },
+  { paneId: "chat-feed", mountedWhenClosed: true, maxLayoutNodes: 320, budgetMs120Hz: 4.0 },
+];
+```
+
+### 4. Async Image Caching, Presentation Slide Reuse & FSEvents Filtering
+
+Inspecting `crates/cowork-desktop/src/views/chat/presentation.rs:431` shows repeated work on every commit when streaming deltas arrive faster than $\frac{1}{120}\,\text{s}$. By keying memoized subtrees on monotonic revision counters $r_i \in \mathbb{N}$, untouched blocks keep their shaped glyph runs and layout geometry in place.
+
+- Cache canonical workspace roots once per workspace instead of calling `canonicalize_sync` per inline code token.
+- Decouple sidebar open/close transitions from continuous `main-column` text re-wrapping across 60 animation frames.
+- Coalesce WebSocket streaming frames per display tick so background bursts never starve pointer or wheel input.
+
+```json
+{
+  "watcher": {
+    "debounceMs": 200,
+    "ignore": [".git", "target", "node_modules", ".cowork"],
+    "visibleDirsOnly": true
+  },
+  "presentationCache": {
+    "decodeOncePerUri": true,
+    "virtualizeGrid": true,
+    "maxSlidesDecodedPerFrame": 4
+  }
+}
+```
+
+### Verification Targets
+
+| Scenario | Target Median | Target p95 (120 Hz) | Target Max (60 Hz) | Notes |
+| --- | --- | --- | --- | --- |
+| `open_thread` | <= 5.0 ms | <= 8.33 ms | <= 16.67 ms | Cold & warm transcript mount |
+| `streaming` | <= 2.0 ms | <= 6.0 ms | <= 8.33 ms | 6 KB response over 150 chunks |
+| `sidebar_toggle` | <= 2.0 ms | <= 6.0 ms | <= 8.33 ms | Full spring collapse/expand |
+| `resize_breakpoints` | <= 2.5 ms | <= 6.5 ms | <= 8.33 ms | 1 commit/step across breakpoints |
+| `idle` | <= 0.25 ms | <= 0.50 ms | <= 1.0 ms | Strictly 0 commits at rest |
+
+$$\sum_{k=1}^{150} \Delta t_k < 150 \times 8.33\,\text{ms} \implies \text{zero dropped frames at 120 Hz}$$
+
+See [the WebSocket protocol spec](https://example.invalid/ws-protocol) and `docs/perf-spec.md` for full traceability.
+"#
+
+/// A finished report, before the rest of the answer.
+const PERF_REPORT: str = r#"```ui
+{
+  "type": "card",
+  "title": "Release checks passed",
+  "subtitle": "Production API · Monday through Sunday",
+  "accent": "success",
+  "body": "The 95th percentile stayed below **250 ms** every day. Error rates were within budget and the team verified rollback."
+}
+```
+
+```ui
+{
+  "type": "stats",
+  "items": [
+    {"label": "P95 latency", "value": "182 ms", "hint": "Down 40 ms since Monday"},
+    {"label": "Error rate", "value": "0.04%", "hint": "0.1% budget"},
+    {"label": "Test coverage", "value": "87%", "hint": "Up 2 points this week"}
+  ]
+}
+```
+
+```ui
+{
+  "type": "chart",
+  "title": "API response time (P95)",
+  "kind": "line",
+  "unit": "ms",
+  "labels": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+  "series": [{"name": "P95 latency", "values": [222, 214, 226, 201, 198, 174, 182]}],
+  "target": 250
+}
+```
+
+```ui
+{
+  "type": "callout",
+  "kind": "warning",
+  "title": "One remaining check",
+  "body": "Test how quickly the cache warms up after **failover** before rolling out to all regions."
+}
+```
+"#
+
+/// Providers and their models: id, name, and whether it is connected or thinks.
+const PERF_PROVIDERS: str = r#"anthropic|Anthropic|on
+  claude-opus-4-6|Claude Opus 4.6|true
+  claude-sonnet-4-5|Claude Sonnet 4.5|true
+  claude-haiku-4-5|Claude Haiku 4.5|false
+  claude-sonnet-4-0|Claude Sonnet 4.0|true
+  claude-3-7-sonnet|Claude 3.7 Sonnet|true
+  claude-3-5-sonnet|Claude 3.5 Sonnet|false
+  claude-3-5-haiku|Claude 3.5 Haiku|false
+openai|OpenAI|on
+  gpt-5.4|GPT-5.4|true
+  gpt-5.4-mini|GPT-5.4 Mini|true
+  gpt-5|GPT-5|true
+  gpt-4.1|GPT-4.1|false
+  gpt-4.1-mini|GPT-4.1 Mini|false
+  o3|o3|true
+  o4-mini|o4-mini|true
+google|Google Gemini|on
+  gemini-2.5-pro|Gemini 2.5 Pro|true
+  gemini-2.5-flash|Gemini 2.5 Flash|true
+  gemini-2.5-flash-lite|Gemini 2.5 Flash Lite|false
+  gemini-2.0-flash|Gemini 2.0 Flash|false
+  gemini-2.0-pro|Gemini 2.0 Pro|true
+  gemini-1.5-pro|Gemini 1.5 Pro|false
+  gemini-1.5-flash|Gemini 1.5 Flash|false
+openrouter|OpenRouter|on
+  anthropic/claude-sonnet-4-5|OR Claude Sonnet 4.5|true
+  openai/gpt-5|OR GPT-5|true
+  google/gemini-2.5-pro|OR Gemini 2.5 Pro|true
+  deepseek/deepseek-r1|OR DeepSeek R1|true
+  qwen/qwen3-coder|OR Qwen3 Coder|false
+  meta-llama/llama-4-maverick|OR Llama 4 Maverick|false
+  mistralai/codestral-2501|OR Codestral|false
+deepseek|DeepSeek|on
+  deepseek-reasoner|DeepSeek Reasoner|true
+  deepseek-chat|DeepSeek Chat|false
+  deepseek-v3.1|DeepSeek V3.1|true
+  deepseek-v3|DeepSeek V3|false
+  deepseek-r1|DeepSeek R1|true
+  deepseek-coder-v2|DeepSeek Coder V2|false
+  deepseek-r1-distill-70b|DeepSeek R1 Distill 70B|true
+xai|xAI|on
+  grok-4|Grok 4|true
+  grok-3|Grok 3|true
+  grok-3-mini|Grok 3 Mini|true
+  grok-3-fast|Grok 3 Fast|false
+  grok-code-fast-1|Grok Code Fast|false
+  grok-2-1212|Grok 2|false
+  grok-2-vision|Grok 2 Vision|false
+mistral|Mistral|on
+  mistral-large-latest|Mistral Large|false
+  mistral-medium-latest|Mistral Medium|false
+  mistral-small-latest|Mistral Small|false
+  codestral-latest|Codestral|false
+  devstral-medium|Devstral Medium|false
+  magistral-medium|Magistral Medium|true
+  pixtral-large|Pixtral Large|false
+groq|Groq|on
+  llama-3.3-70b-versatile|Llama 3.3 70B|false
+  llama-3.1-8b-instant|Llama 3.1 8B Instant|false
+  qwen-qwq-32b|Qwen QwQ 32B|true
+  deepseek-r1-distill-llama-70b|R1 Distill 70B|true
+  mixtral-8x7b-32768|Mixtral 8x7B|false
+  gemma2-9b-it|Gemma 2 9B|false
+  compound-beta|Compound Beta|true
+bedrock|Amazon Bedrock|off
+  anthropic.claude-sonnet-4-5-v1|Bedrock Sonnet 4.5|true
+  anthropic.claude-opus-4-v1|Bedrock Opus 4|true
+  amazon.nova-pro-v1|Amazon Nova Pro|false
+  amazon.nova-lite-v1|Amazon Nova Lite|false
+  meta.llama3-3-70b-instruct|Bedrock Llama 3.3 70B|false
+  mistral.mistral-large-2407|Bedrock Mistral Large|false
+  cohere.command-r-plus|Bedrock Command R+|false
+vertex|Google Vertex AI|off
+  vertex/gemini-2.5-pro|Vertex Gemini 2.5 Pro|true
+  vertex/gemini-2.5-flash|Vertex Gemini 2.5 Flash|true
+  vertex/claude-sonnet-4-5|Vertex Claude Sonnet 4.5|true
+  vertex/claude-haiku-4-5|Vertex Claude Haiku 4.5|false
+  vertex/llama-4-scout|Vertex Llama 4 Scout|false
+  vertex/codestral-2|Vertex Codestral 2|false
+  vertex/mistral-large-2|Vertex Mistral Large 2|false
+ollama|Ollama (Local)|off
+  qwen2.5-coder:32b|Qwen 2.5 Coder 32B|false
+  qwen3:32b|Qwen 3 32B|true
+  deepseek-r1:32b|DeepSeek R1 32B|true
+  llama3.3:70b|Llama 3.3 70B|false
+  codestral:22b|Codestral 22B|false
+  gemma3:27b|Gemma 3 27B|false
+  phi4:14b|Phi-4 14B|false
+lmstudio|LM Studio|off
+  qwen2.5-coder-14b-instruct|Qwen 2.5 Coder 14B|false
+  deepseek-r1-distill-qwen-14b|R1 Distill Qwen 14B|true
+  llama-3.2-3b-instruct|Llama 3.2 3B|false
+  mistral-nemo-instruct|Mistral Nemo 12B|false
+  gemma-3-12b-it|Gemma 3 12B|false
+  phi-4-mini-instruct|Phi-4 Mini|false
+  starcoder2-15b|StarCoder2 15B|false"#

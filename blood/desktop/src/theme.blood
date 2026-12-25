@@ -12,6 +12,10 @@ struct Paint {
     shade: Accent, contrast: bool,
     /// Controls overshoot a little on their way.
     lively: bool = true,
+    /// How far what floats has come: 0 when it appears and 1 in its place.
+    shown: f32 = 1.0,
+    /// The height of the card that keeps its place meanwhile: 0 is its top.
+    anchor: f32 = 0.5,
     bg: ui.Color, well: ui.Color, panel: ui.Color, rim: ui.Color,
     text: ui.Color, dim: ui.Color, faint: ui.Color, accent: ui.Color,
     strong: ui.Color, strong_hover: ui.Color, on_strong: ui.Color, hover: ui.Color, select: ui.Color, green: ui.Color, danger: ui.Color,

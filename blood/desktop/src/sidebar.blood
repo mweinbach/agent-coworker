@@ -8,17 +8,16 @@ const ROW: f32 = 32.0
 /// The chats a project shows before "Show more".
 const FEW_CHATS: u64 = 5
 
-fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, drawer: bool) {
+fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, drawer: bool) {
     let inner = width-if drawer { 0.0 } else { 1.0 }
-    v.stack("side",ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
-        v.row("pane",ui.Box { h: .Fill }) { mut v =>
+    // On its way it is as wide as ever, and its end follows the edge that moves.
+    v.stack("side",ui.Box { w: .Fixed { pt: seen }, h: .Fill, style: sliding(mut v,seen < width) }) { mut v =>
+        v.row("pane",ui.Box { h: .Fill, justify: if seen < width { .End } else { .Start } }) { mut v =>
             let bg = fill(mut v,p.well)
             v.col("sidebar",ui.Box { w: .Fixed { pt: inner }, h: .Fill, style: bg, pad: ui.Insets { left: 8.0, right: if drawer { 8.0 } else { 7.0 }, bottom: 8.0 } }) { mut v =>
                 if !drawer {
-                    v.row("brand",ui.Box { h: .Fixed { pt: BAR }, align: .Center, pad: ui.Insets { left: controls_gap(8.0) } }) { mut v =>
-                        glyph(mut v,p,"show","side-left","Hide sidebar",false,.Sidebar)
-                        sidebar_history(s,mut v,p)
-                    }
+                    // The buttons over it stand in the window.
+                    spacer(mut v,"brand",BAR)
                 }
                 v.scroll("navigation",ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
                     main_links(s,mut v,p)
@@ -33,13 +32,19 @@ fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, drawer: bool) {
             }
             if !drawer { divider(mut v,p) }
         }
-        if !drawer {
+        if !drawer && seen == width {
             v.row("edge",ui.Box { h: .Fill, justify: .End }) { mut v =>
                 v.row("resize",grip(mut v,p)) { mut v => v.decorative(); v.on_drag() { e => .Some(.Chrome(if e.kind is .End | .Cancel { .WidthDone } else { .SideWidth(e.rect.x+e.rect.w+e.dx) })) } }
             }
         }
     }
 }
+
+/// The style of a column. On its way it cuts off what doesn't fit.
+fn sliding(mut v: ui.View<Msg>, moves: bool) -> ui.StyleId { if moves { v.style(ui.Style { clip_children: true }) } else { ui.StyleId.none() } }
+
+/// Where the buttons of the sidebar begin.
+fn corner_start() -> f32 { 8.0+controls_gap(8.0) }
 
 /// The strip that drags the edge of a column.
 fn grip(mut v: ui.View<Msg>, p: Paint) -> ui.Box {
@@ -123,8 +128,10 @@ priv fn group(s: State, mut v: ui.View<Msg>, p: Paint, name: str, folds: bool, a
 priv fn pinned(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !s.chats.any({ c => c.pinned && s.listable(c) }) { return }
     group(s,mut v,p,"Pinned",true,"",.Dismiss)
-    if s.chrome.folded.contains("Pinned") { return }
-    v.col("pins",ui.Box { gap: 1.0 }) { mut v => for c in s.chats { if c.pinned && s.listable(c) { chat_row(s,c,true,mut v,p) } } }
+    let at = openness(mut v,p,"pins-open",!s.chrome.folded.contains("Pinned"),.Fold)
+    if at <= 0.0 { return }
+    let list = fold_box(mut v,at,s.rows_at_most(0),1.0)
+    v.col("pins",list) { mut v => for c in s.chats { if c.pinned && s.listable(c) { chat_row(s,c,true,mut v,p) } } }
 }
 
 /// The chats that belong to no project.
@@ -136,8 +143,11 @@ priv fn loose_chats(s: State, mut v: ui.View<Msg>, p: Paint) {
     // With chats in a project, only the name and its "+" are left of an empty group.
     let bare = !here && known.is_empty() && !later && !s.chats.is_empty()
     group(s,mut v,p,"Chats",!bare,"New chat",if here { .New } else { .QuickSpace })
-    if shut || bare { return }
-    v.col("loose",ui.Box { gap: 1.0 }) { mut v =>
+    if bare { return }
+    let at = openness(mut v,p,"loose-open",!shut,.Fold)
+    if at <= 0.0 { return }
+    let list = fold_box(mut v,at,s.rows_at_most(known.len()),1.0)
+    v.col("loose",list) { mut v =>
         if here { open_chats(s,mut v,p) }
         else if !known.is_empty() { known_chats(s,"",known,mut v,p) }
         else if later { quiet_row(mut v,p,"earlier","Show earlier chats",.QuickSpace) }
@@ -179,8 +189,10 @@ priv fn project_row(s: State, path: str, mut v: ui.View<Msg>, p: Paint) {
             }
             on_context(mut v,"project $path") { project_menu(s,path,here) }
         }
-        if !shut {
-            v.row("tree",ui.Box { pad: ui.Insets { left: 18.0 } }) { mut v =>
+        let at = openness(mut v,p,"open",!shut,.Fold)
+        if at > 0.0 {
+            let list = fold_box(mut v,at,s.rows_at_most(known.len()),0.0)
+            v.row("tree",ui.Box { pad: ui.Insets { left: 18.0 }, ..list }) { mut v =>
                 let guide = fill(mut v,p.edge)
                 v.rect("guide",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: guide })
                 v.col("chats",ui.Box { gap: 1.0, pad: ui.Insets { left: 9.0 } }) { mut v =>
@@ -237,6 +249,9 @@ priv fn open_chats(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     if s.show_archived { quiet_row(mut v,p,"current","Back to current chats",.ToggleArchived) }
 }
+
+/// At least the height of a list of chats, for its way to the end.
+priv fn State.rows_at_most(s: State, others: u64) -> f32 { (ROW+1.0)*(std.num.min(std.num.max(s.chats.len(),others),if s.project_nav.all_chats { 40 } else { FEW_CHATS })+s.chrome.sections.len()+1).to_f32() }
 
 priv fn section_rows(s: State, g: ChatSection, mut v: ui.View<Msg>, p: Paint) {
     let key = "section ${g.id}"

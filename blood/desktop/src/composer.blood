@@ -156,7 +156,8 @@ test "per-thread drafts and close checks include inactive lines and replies" {
 }
 
 priv fn first_chat(s: State, mut v: ui.View<Msg>) {
-    chat(s,mut v,s.paint())
+    let page = s.frame(v.width()).page
+    chat(s,mut v,s.paint(),page)
 }
 
 /// Capture the explicit request at the reducer boundary. The startup owner

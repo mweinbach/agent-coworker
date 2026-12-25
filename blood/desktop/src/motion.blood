@@ -1,0 +1,62 @@
+/// How panels, menus, dialogs and lists come and go, with the springs of `crates/cowork-desktop/src/motion.rs`.
+///
+/// `draw` asks for a number between 0 and 1 for each and draws from it. With reduced motion the numbers jump to their ends.
+namespace desktop
+
+/// A panel beside the page. It never goes past its place.
+priv const PANE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.32, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.32, bounce: 0.0 } }
+priv const PANE_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.30, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.30, bounce: 0.0 } }
+/// A panel over the page of a narrow window.
+priv const DRAWER: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.27, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
+priv const DIALOG: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.20, bounce: 0.10 }, exit: ui.motion.Spring { duration: 0.11, bounce: 0.0 } }
+priv const DIALOG_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.11, bounce: 0.0 } }
+priv const FOLD: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.22, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.22, bounce: 0.0 } }
+priv const FOLD_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
+/// What leaves fades in this time.
+priv const LEAVING: ui.motion.Spring = ui.motion.Spring { duration: 0.10, bounce: 0.0 }
+
+enum Moves { Pane, Drawer, Menu, Dialog, Fold }
+
+priv fn token(kind: Moves, lively: bool) -> ui.motion.Token {
+    match kind {
+        .Pane => if lively { PANE } else { PANE_CALM }
+        .Drawer => DRAWER
+        .Menu => if lively { LIVELY } else { CALM }
+        .Dialog => if lively { DIALOG } else { DIALOG_CALM }
+        .Fold => if lively { FOLD } else { FOLD_CALM }
+    }
+}
+
+/// How far something is open: 0 when it is gone and 1 in its place. Ask also while it is closed, or it opens at once.
+fn openness(mut v: ui.View<Msg>, p: Paint, name: str, on: bool, kind: Moves) -> f32 { v.spring(name,if on { 1.0 } else { 0.0 },token(kind,p.lively)) }
+
+/// The style of a layer that covers the window. It leaves a picture of itself that fades.
+fn layer(mut v: ui.View<Msg>, blocks: bool = true) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, blocks_input: blocks, fade_exit: true, transition: .Curve(LEAVING) })
+}
+
+/// The box of a list that folds. `most` is at least the height of its rows, and only counts on the way.
+fn fold_box(mut v: ui.View<Msg>, at: f32, most: f32, gap: f32) -> ui.Box {
+    if at >= 1.0 { return ui.Box { gap } }
+    ui.Box { gap, max_h: std.num.max(0.5,most*at), style: v.style(ui.Style { clip_children: true }) }
+}
+
+/// The widths of the columns at this moment. [[State.frame]] has those at rest.
+@derive(Copy)
+struct Shown { side: f32, side_full: f32, rail: f32, rail_full: f32, page: f32 }
+
+fn State.shown(s: State, mut v: ui.View<Msg>, p: Paint, w: f32, f: Frame) -> Shown {
+    let out = Shown { side: f.side, side_full: f.side, rail: f.rail, rail_full: f.rail, page: f.page }
+    // Other pages have no columns, and those of a narrow window are drawers. There they change at once.
+    if f.narrow || s.mode != .Main || !s.has_frame() { return out }
+    let at = openness(mut v,p,"side-open",f.side > 0.0,.Pane)
+    if f.side == 0.0 && at > 0.0 { out.side_full = s.side_width(w) }
+    out.side = out.side_full*at
+    if s.has_rail() {
+        let at = openness(mut v,p,"rail-open",f.rail > 0.0,.Pane)
+        if f.rail == 0.0 && at > 0.0 && !f.file_fills { out.rail_full = s.rail_width(w-f.side) }
+        out.rail = out.rail_full*at
+    }
+    if out.side != f.side || out.rail != f.rail { out.page = w-out.side-if out.rail > 0.0 { out.rail+1.0 } else { 0.0 } }
+    out
+}

@@ -32,7 +32,7 @@ fn State.stop_opening(mut s: State) {
 }
 
 fn opening_card(o: Opening, mut v: ui.View<Msg>, p: Paint) {
-    let frame = floating(mut v,p)
+    let frame = rising(mut v,p)
     let q = p.on(p.popup)
     v.row("opening",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon","info",16.0,hue(q,.Info))

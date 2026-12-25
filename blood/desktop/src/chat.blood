@@ -1,8 +1,6 @@
 namespace desktop
 
-fn chat(s: State, mut v: ui.View<Msg>, p: Paint) {
-    // Match the actual chat pane. The sidebar consumes width only when docked.
-    let width = s.frame(v.width()).page
+fn chat(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     if s.feed.rows.is_empty() && s.active == "" && s.prompt.is_none() && !s.loading {
         landing(s,mut v,p,width)
         return

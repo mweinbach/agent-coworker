@@ -165,9 +165,22 @@ fn popup_place(at: ui.Rect, size: ui.Size, window: ui.Size, right: bool) -> ui.R
 fn floating(mut v: ui.View<Msg>, p: Paint, radius: f32 = 12.0) -> ui.StyleId {
     v.style(ui.Style {
         overlay: true, bg: .Some(p.popup), border: .Some(p.edge), border_w: 1.0, radius, clip_children: true,
-        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.45 } else { 0.18 },
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.45 } else { 0.18 }, scale: 1.0-(1.0-p.shown)*0.06, anchor_y: p.anchor,
     })
 }
+
+/// The panel of a message at the bottom. It rises into its place, and leaves alone when others stay.
+fn rising(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
+    let own = floating(mut v,p)
+    let style = v.lookup_style(own)
+    v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(if p.lively { LIVELY.enter } else { CALM.enter }), ..style })
+}
+
+/// The shade behind a card that is on its way.
+fn Paint.veil(p: Paint) -> ui.Color { p.scrim.with_alpha(p.scrim.a*std.num.clamp(p.shown,0.0,1.0)) }
+
+/// The style of what a card stands in: the card gets solid on its way.
+fn coming(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId { if p.shown >= 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: std.num.clamp(p.shown,0.0,1.0) }) } }
 
 /// Covers the window, so that nothing behind takes the click that closes what is open.
 fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
@@ -187,7 +200,11 @@ fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     for item in o.items { tall += item.height() }
     if o.card != .None { tall = card_height(s,o.card) }
     let at = popup_place(o.at,ui.Size { w: wide, h: tall },vp,o.right)
-    v.stack("popup",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+    // It grows out of its control.
+    let up = at.y < o.at.y
+    let from = Paint { anchor: if up { 1.0 } else { 0.0 }, ..p }
+    let off = (1.0-p.shown)*if up { 4.0 } else { -4.0 }
+    v.stack("popup",ui.Box { h: .Fill, style: layer(mut v) }) { mut v =>
         v.key(.Escape,ui.Mods {},.Popup(.Close))
         if o.card == .None {
             v.key(.Down,ui.Mods {},.Popup(.Move(true)))
@@ -198,8 +215,8 @@ fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
             for i in 0..o.items.len() { if o.items[i].keys.len() == 1 { v.key(.Char { ch: o.items[i].keys.lower().byte(0).to_u32() },ui.Mods {},.Popup(.Pick(i))) } }
         }
         backdrop(mut v,ui.Color.clear(),.Popup(.Close))
-        v.col("place",ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
-            let panel = floating(mut v,p)
+        v.col("place",ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: std.num.max(0.0,at.y+off) } }) { mut v =>
+            let panel = floating(mut v,from)
             let inner = p.on(p.popup)
             v.col("panel",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: panel }) { mut v =>
                 if o.card == .None {
@@ -359,10 +376,10 @@ fn choice_box(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, val
 /// A card in the middle of the window that waits for an answer. `body` gets the colours for the card. `close` is for Escape and a click beside it.
 fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close: || -> Msg, body: |mut ui.View<Msg>, Paint| -> ()) {
     let vp = v.vp()
-    v.stack(key,ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+    v.stack(key,ui.Box { h: .Fill, style: layer(mut v) }) { mut v =>
         v.key(.Escape,ui.Mods {},close())
-        backdrop(mut v,p.scrim,close())
-        v.col("place",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        backdrop(mut v,p.veil(),close())
+        v.col("place",ui.Box { h: .Fill, align: .Center, justify: .Center, style: coming(mut v,p) }) { mut v =>
             // Rust gives dialogs the page color and no outline.
             let sheet = Paint { popup: p.bg, edge: if p.contrast { p.edge } else { p.bg }, ..p }
             let panel = floating(mut v,sheet,16.0)

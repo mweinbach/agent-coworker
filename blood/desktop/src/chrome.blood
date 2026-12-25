@@ -237,7 +237,7 @@ fn seconds_of(stamp: str) -> u64 {
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
     if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown { return }
-    v.col("toasts",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
         for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
         if s.opening.is_shown { opening_card(s.opening,mut v,p) }
         if plain { message_card(s,mut v,p) }
@@ -250,7 +250,7 @@ priv fn State.shows_toasts(s: State) -> bool {
 }
 
 priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let frame = floating(mut v,p)
+    let frame = rising(mut v,p)
     let q = p.on(p.popup)
     let bad = s.error != ""
     v.row("message",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
@@ -261,7 +261,7 @@ priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint) {
-    let frame = floating(mut v,p)
+    let frame = rising(mut v,p)
     let q = p.on(p.popup)
     v.row(t.key,ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
         symbol(mut v,"icon",match t.tone { .Good => "circle-check", .Bad | .Warning => "circle-alert", _ => "info" },16.0,hue(q,t.tone))

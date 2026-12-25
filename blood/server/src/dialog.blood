@@ -66,6 +66,10 @@ priv fn read_answer(result: std.json.Value, key: str) -> Option<str> {
     if (try tool_core.check_shape(result)).is_err() { return .None }
     let text = if result is .Object { keys, .. } {
         let count = keys.len()
+        if result.get_view("kind").is_some() {
+            let .Ok(.Ask { .. }) = try wire.decode<protocol.ServerRequestResponse>(result) else { return .None }
+            count -= 1
+        }
         if result.get_view("skipped") is .Some(s) {
             let .Some(skip) = s.as_bool() else { return .None }
             if skip { return .Some(SKIPPED) }

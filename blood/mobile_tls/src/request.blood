@@ -1,0 +1,101 @@
+/// One bounded HTTP/1.1 exchange per connection. HTTP/1 parsing and incremental chunk
+/// decoding come from pkg/http. No upgrade, proxy, pipelined dispatch or cleartext fallback.
+namespace mobile_tls
+
+priv const HEAD_NS: u64 = 15 * SECOND
+priv const BODY_NS: u64 = 30 * SECOND
+priv const MAX_BODY: u64 = 16 * 1024 * 1024
+priv const MAX_FRAMING: u64 = 1024 * 1024
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: Option<str>,
+    pub headers: std.BTreeMap<str, str>,
+    pub body: str,
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    r.headers.get_cloned(std.text.ascii_lower_str(name))
+}
+
+@derive(Copy)
+priv struct Reject { status: u16 = 400 }
+
+fn request(mut c: Connection) -> Option<Request> needs { Socket } {
+    decode(mut c) catch { Reject { status } => {
+        let _ = c.answer(status, "text/plain; charset=utf-8", http.reason(status))
+        .None
+    } }
+}
+
+priv fn decode(mut c: Connection) -> Option<Request> needs { Socket } fails { Reject } {
+    let until = deadline(HEAD_NS)
+    let buf = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    let end = loop {
+        if (try http.scan_head(buf, mut scan)) is .Ok(n) { break n }
+        if buf.len() >= http.MAX_HEAD { fail Reject { status: 431 } }
+        if !receive(mut c.stream, mut buf, until) { return .None }
+    }
+    if end > buf.len() { fail Reject {} }
+    let h = http.parse_head(buf, end) catch { http.Rejected { status, .. } => fail Reject { status } }
+    if h.minor != 1 { fail Reject { status: 505 } }
+    c.head_only = h.method is .Head
+    if h.content_length > MAX_BODY { fail Reject { status: 413 } }
+    let path = http.path(buf, h)
+    if !path.starts_with("/") || h.authority.len != 0 || h.is_upgrade() { fail Reject {} }
+    let headers = fields(buf.view_span(h.headers))?
+    let query: Option<str> = if h.path_len < h.target.len { .Some(http.query_text(buf, h)) } else { .None }
+    buf.consume(end)
+    if h.expect_continue && buf.is_empty() && (h.chunked || h.content_length > 0) {
+        if !transmit(mut c, "HTTP/1.1 100 Continue\r\n\r\n") { return .None }
+    }
+    let body = payload(mut c.stream, move buf, h, deadline(BODY_NS))?
+    .Some(Request { method: http.method_name(h.method), path, query, headers, body })
+}
+
+/// Header names use ASCII case-insensitive comparison. A second spelling never replaces a
+/// device id or an authorization field. Reject ambiguous framing even for equal lengths.
+priv fn fields(raw: [u8]) -> std.BTreeMap<str, str> fails { Reject } {
+    let lines = std.bytes.to_str(raw) catch { _ => fail Reject {} }
+    let fields = std.BTreeMap.new<str, str>()
+    for line in lines.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? fail Reject {}
+        let name = std.text.ascii_lower_str(line[..colon].clone())
+        let value = line[colon + 1..].trim().clone()
+        if fields.contains(name) { fail Reject {} }
+        if name == "content-length" && value.contains(",") { fail Reject {} }
+        fields.insert(name, value)
+    }
+    fields
+}
+
+priv fn payload(mut stream: tls.io.Stream, move input: std.bytes.Bytes, head: http.RequestHead, until: u64) -> str
+    needs { Socket } fails { Reject } {
+    if !head.chunked {
+        while input.len() < head.content_length {
+            if !receive(mut stream, mut input, until) { fail Reject {} }
+        }
+        if input.len() != head.content_length { fail Reject {} }
+        return input.into_str() catch { _ => fail Reject {} }
+    }
+    let out = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    let wire: u64 = 0
+    loop {
+        let used = decoder.feed_bounded(input, mut out, MAX_BODY) catch {
+            http.BodyTooLarge { .. } => fail Reject { status: 413 }
+            http.BadReply { .. } => fail Reject {}
+        }
+        if used > input.len() || used > MAX_BODY + MAX_FRAMING - wire { fail Reject { status: 413 } }
+        wire += used
+        if decoder.is_done() {
+            if used != input.len() { fail Reject {} }
+            return out.into_str() catch { _ => fail Reject {} }
+        }
+        input.consume(used)
+        if input.len() > http.MAX_HEAD || !receive(mut stream, mut input, until) { fail Reject {} }
+    }
+}

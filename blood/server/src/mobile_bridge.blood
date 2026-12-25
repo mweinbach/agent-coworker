@@ -1,0 +1,366 @@
+/// Authenticated mobile transport. The listener checks the device and authorizes the exact
+/// envelope before entry. No device id supplied in params, and no sticky HTTP client, names
+/// this peer. A stream replacement retains the handshake. A close invalidates all old work.
+namespace server
+
+priv const MOBILE_DEVICES: u64 = 64
+priv const MOBILE_REQUESTS: u64 = 16
+priv const MOBILE_THREADS: u64 = 64
+priv const MOBILE_BODY: u64 = 16 * 1024 * 1024
+priv const MOBILE_QUEUED: u64 = 64 * 1024 * 1024
+
+/// Last validated stream capabilities supplied by the authenticated listener. They can
+/// narrow output and challenge delivery, never authorize a new method.
+@derive(Copy, Eq)
+struct MobileGrants {
+    conversations: bool = false,
+    workspace_events: bool = false,
+    server_requests: bool = false,
+}
+
+struct MobileStream { device: str, token: u64 }
+
+struct MobileClaim {
+    device: str,
+    epoch: u64,
+    owner: str,
+    job: harness.Job,
+}
+
+struct MobileReply {
+    status: u16,
+    body: str = "",
+    work: Option<MobileClaim> = .None,
+}
+
+struct MobileDevice {
+    epoch: u64,
+    stream: u64 = 0,
+    grants: MobileGrants,
+    peer: Peer,
+    running: Option<str> = .None,
+    revision: u64 = 0,
+    shown: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    requests: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    out: MobileQueue = MobileQueue {},
+    hello: bool = false,
+    tick: u64 = 0,
+}
+
+struct MobileBridge {
+    next: u64 = 1,
+    devices: std.BTreeMap<str,MobileDevice> = std.BTreeMap.new(),
+    closing: bool = false,
+    buffered: u64 = 0,
+}
+
+/// The registry itself is shared. Take the entry rather than copying its unread output,
+/// open editors or watch list on every event.
+@inline
+fn MobileBridge.change<T>(mut b: MobileBridge, device: str, apply: (mut MobileDevice) -> T) -> Option<T> {
+    let .Some(d) = b.devices.remove(device) else { return .None }
+    b.buffered -= d.out.bytes
+    let result = apply(mut d)
+    b.keep(device,move d)
+    .Some(move result)
+}
+
+/// Reserve room for other devices as well as limiting this one. A producer must never
+/// block behind a socket, even when every device is stalled.
+fn MobileBridge.keep(mut b: MobileBridge, device: str, move d: MobileDevice) {
+    if d.out.bytes > MOBILE_QUEUED-b.buffered { d.out.end() }
+    b.buffered += d.out.bytes
+    b.devices.insert(device.clone(),move d)
+}
+
+priv fn MobileBridge.connect(mut b: MobileBridge, device: str, grants: MobileGrants) -> bool {
+    if b.closing || device.is_empty() || device.len() > 256 || device.trim_view().is_empty() { return false }
+    if b.devices.get_view(device) is .Some(old) {
+        // Only the desktop can update the grant snapshot. An earlier request
+        // may still be arriving while a grant is added or removed.
+        return old.grants == grants && !old.out.closed
+    }
+    if b.devices.len() >= MOBILE_DEVICES { return false }
+    let epoch = b.next
+    b.next += 1
+    let peer = Peer { selected: true, agent_owner: "mobile:$epoch:$device" }
+    b.devices.insert(device.clone(),MobileDevice { epoch, grants, peer })
+    true
+}
+
+/// Make the newest stream the only consumer. A late close carries its original token.
+fn mobile_open(bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str, grants: MobileGrants)
+    -> Option<MobileStream> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    bridge.with_mutex { mut b =>
+        if !b.connect(device,grants) { return .None }
+        let token = b.next
+        b.next += 1
+        let _ = b.change(device) { mut d =>
+            d.stream = token
+            d.hello = true
+            d.tick = now
+            // If the last write didn't reach the old reader, restore a still-live question.
+            d.peer.waiting = .None
+            d.shown.clear()
+            for w in mut d.peer.watches { w.question = .None }
+            d.peer.seen = 0
+        }
+        .Some(MobileStream { device: device.clone(), token })
+    }
+}
+
+struct MobileOwner {
+    name: str,
+    active: Option<str>,
+    turn: Option<str>,
+}
+
+priv fn MobileBridge.forget(mut b: MobileBridge, device: str, token: Option<u64>) -> Option<MobileOwner> {
+    let .Some(found) = b.devices.get_view(device) else { return .None }
+    if token is .Some(key) && found.stream != key { return .None }
+    let .Some(old) = b.devices.remove(device) else { return .None }
+    b.buffered -= old.out.bytes
+    .Some(MobileOwner { name: old.peer.agent_owner.clone(), active: old.peer.active.clone(), turn: old.running.clone() })
+}
+
+/// Stop only the exact claim that belonged to the detached owner. The model runner owns
+/// removal and saving. A disconnect cannot remove the reservation from under a worker.
+fn stop_mobile(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, old: Option<MobileOwner>) needs { AgentPool } {
+    let .Some(owner) = old else { return }
+    agent_disconnect(owner.name)
+    if owner.active is .Some(t) && owner.turn is .Some(id) {
+        let request = protocol.TurnInterruptParams { thread_id: t.clone(), turn_id: .Some(id.clone()), include_subagents: .Some(true) }
+        let interrupted = sticky.with_mutex { mut c => interrupt(mut c,request) }
+        let _ = interrupt_agent_work(request,interrupted)
+    }
+}
+
+fn mobile_disconnect(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
+    stream: MobileStream) needs { AgentPool } {
+    let old = bridge.with_mutex { mut b => b.forget(stream.device,.Some(stream.token)) }
+    stop_mobile(sticky,old)
+}
+
+/// Preserve the initialized RPC peer when a paired phone gains access. Discard
+/// undelivered events and pending questions before acknowledging a reduction.
+fn MobileBridge.apply_grants(mut b: MobileBridge, id: str, next: MobileGrants) -> Option<MobileOwner> {
+    let .Some(d) = b.devices.get_view(id) else { return .None }
+    let old = d.grants
+    if (old.server_requests && !next.server_requests) || (old.conversations && !next.conversations)
+        || (old.workspace_events && !next.workspace_events) { return b.forget(id,.None) }
+    let _ = b.change(id) { mut entry => entry.grants = next }
+    .None
+}
+
+/// Invoke on removal or a change in stream permissions before serving the new grants.
+fn mobile_revoke(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
+    device: str) needs { AgentPool } {
+    let old = bridge.with_mutex { mut b => b.forget(device,.None) }
+    stop_mobile(sticky,old)
+}
+
+/// Terminal listener shutdown. No new registrations can race with the drain.
+fn mobile_close_all(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, shutdown: bool = true)
+    needs { AgentPool } {
+    let owners = bridge.with_mutex { mut b =>
+        b.closing = b.closing || shutdown
+        let closed: Vec<MobileOwner> = []
+        for id in b.devices.keys_cloned() {
+            if b.forget(id,.None) is .Some(old) { closed.push(old.clone()) }
+        }
+        closed
+    }
+    for owner in owners { stop_mobile(sticky,.Some(owner.clone())) }
+}
+
+priv fn unavailable(status: u16, reason: str) -> MobileReply {
+    MobileReply { status, body: loose.object([("error",loose.text(reason))]).encode() }
+}
+
+priv struct MobileAdmission {
+    epoch: u64,
+    owner: str,
+    ready: bool,
+    route: bool = false,
+}
+
+fn MobileBridge.admit(mut b: MobileBridge, device: str, grants: MobileGrants, key: str) -> Option<MobileAdmission> {
+    if !b.connect(device,grants) { return .None }
+    let .Some(d) = b.devices.remove(device) else { return .None }
+    let duplicate = d.requests.contains(key)
+    let ok = key == "" || (!duplicate && d.requests.len() < MOBILE_REQUESTS)
+    if ok && key != "" { d.requests.insert(key.clone(),true) }
+    let request = MobileAdmission { epoch: d.epoch, owner: d.peer.agent_owner.clone(), ready: d.peer.ready, route: ok }
+    b.devices.insert(device.clone(),move d)
+    .Some(request)
+}
+
+fn MobileBridge.release_id(mut b: MobileBridge, device: str, epoch: u64, key: str) {
+    let .Some(d) = b.devices.remove(device) else { return }
+    if d.epoch != epoch { b.devices.insert(device.clone(),move d); return }
+    if key != "" { let _ = d.requests.remove(key) }
+    if d.peer.initialized || d.stream != 0 || !d.requests.is_empty() { b.devices.insert(device.clone(),move d) }
+    else { b.buffered -= d.out.bytes }
+}
+
+/// Reuse the transport-independent acceptor, changing only the negotiated descriptor.
+priv fn mobile_hello(id: protocol.FrameId, frame: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(frame) else { return frame.clone() }
+    let .Some(result) = v.get_view("result") else { return frame.clone() }
+    let .Ok(data) = try wire.decode<protocol.InitializeResult>(result) else { return frame.clone() }
+    data.transport = protocol.ServerTransport { kind: .H3, protocol_mode: .H3 }
+    protocol.answer(id,.Initialize(data))
+}
+
+priv fn too_many_watches(d: MobileDevice, input: protocol.Incoming) -> bool {
+    let .Request { method, params, .. } = input else { return false }
+    if !(method is "thread/start" | "thread/resume" | "thread/fork" | "turn/start" | "command/execute") { return false }
+    if method != "thread/start" && params is .Some(p) && loose.string_at(p,"threadId") is .Some(t) {
+        if t.len() > 512 { return true }
+        if method != "thread/fork" && d.peer.watches.any({ w => w.thread == t }) { return false }
+    }
+    d.peer.watches.len() >= MOBILE_THREADS
+}
+
+priv fn MobileDevice.route(mut d: MobileDevice, home: harness.Home, device: str, input: protocol.Incoming, raw: str,
+    control: Option<Vec<str>>, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> MobileReply needs { LiveEffects } {
+    if input is .Notification { method, params } {
+        let problem: Option<protocol.Fault> = .None
+        if method == "initialize" {
+            problem = .Some(protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,"initialize must be sent as a request"))
+        } else if method == "initialized" && (try protocol.Request.of(method,params)) is .Err(e) {
+            problem = .Some(e.clone())
+        } else if !d.peer.initialized || (!d.peer.ready && method != "initialized") {
+            problem = .Some(protocol.Fault.new(protocol.error_codes.NOT_INITIALIZED,"Not initialized"))
+        }
+        // Notifications have no RPC response body. Rust delivers a handshake fault on SSE.
+        if problem is .Some(e) {
+            let _ = d.out.put(protocol.refuse(.None,e),false)
+            return MobileReply { status: 202 }
+        }
+    }
+    if input is .Request { method, .. } && method is "thread/start" | "thread/unsubscribe" | "thread/resume" | "thread/fork" {
+        d.revision += 1
+        d.peer.seen = 0
+    }
+    let frames = match control {
+        .Some(out) => out.clone()
+        .None if input is .Request { method: "thread/fork", .. } => live_frame(home,mut d.peer,raw,sticky)
+        .None => serve_frame(home,mut d.peer,raw,sticky)
+    }
+    let reply = MobileReply { status: 202 }
+    let start: u64 = 0
+    if input is .Request { id, method, .. } {
+        if frames.is_empty() { return unavailable(503,"No JSON-RPC response.") }
+        reply.status = 200
+        reply.body = if method == "initialize" { mobile_hello(id,frames[0]) } else { frames[0].clone() }
+        start = 1
+    }
+    for i in start..frames.len() { if !d.send(frames[i]) { break } }
+    if std.mem.take(mut d.peer.pending) is .Some(job) {
+        let thread = job.record.session_id
+        d.running = .Some(job.id.clone())
+        d.revision += 1
+        d.peer.active = .Some(thread.clone())
+        // The worker sends the reservation notices directly. Its final commit returns the
+        // active watch to the journal at the sequence containing the completion.
+        d.peer.seen = 0
+        reply.work = .Some(MobileClaim { device: device.clone(), epoch: d.epoch, owner: d.peer.agent_owner.clone(), job: move job })
+    }
+    reply
+}
+
+/// The mobile HTTP wait has a fixed response deadline and owns no deferred WebSocket
+/// reply. A revoke also ends it without holding an AgentPool lock while waiting.
+priv fn mobile_closed(bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str, epoch: u64)
+    -> Option<Vec<str>> needs { std.tasks.Tasks } {
+    loop {
+        let gone = bridge.with_mutex { mut b =>
+            let .Some(d) = b.devices.get_view(device) else { return true }
+            d.epoch != epoch || d.out.closed
+        }
+        if gone { break }
+        std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => break }
+    }
+    .None
+}
+
+/// Slow provider and child controls run outside both registries. Commit the peer and its
+/// reply only to the generation that admitted this id. Removing a stale waiter cannot
+/// release a new request with the same JSON id on a newly authorized connection.
+fn mobile_rpc(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str, grants: MobileGrants, raw: str)
+    -> MobileReply needs { LiveEffects } {
+    if raw.len() > MOBILE_BODY { return unavailable(413,"Payload too large.") }
+    let .Some(data) = http_frame(std.bytes.of_str(raw)) else { return unavailable(400,"Invalid JSON-RPC body.") }
+    let .Ok(message) = try protocol.read(std.bytes.of_str(data)) else { return unavailable(400,"Invalid JSON-RPC body.") }
+    let key = ""
+    let wait = false
+    let decision: Option<str> = .None
+    match message {
+        .Request { id, method, params } => {
+            if params is .Some(v) && (try tool_core.check_shape(v)).is_err() { return unavailable(400,"Invalid RPC parameters.") }
+            if method.len() > 256 || (id is .Text(s) && s.len() > 512) { return unavailable(400,"Invalid method or id.") }
+            key = wire.encode<protocol.FrameId>(id)
+            wait = method == "cowork/session/agent/wait"
+        }
+        .Answer { id, answer } => {
+            if data.len() > 2_097_152 { return unavailable(413,"Decision too large.") }
+            if answer is .Ok(reply) && (try tool_core.check_shape(reply)).is_err() { return unavailable(400,"Invalid decision result.") }
+            if !grants.server_requests { return unavailable(403,"Server requests are disabled.") }
+            let .Text(k) = id else { return MobileReply { status: 202 } }
+            if k.is_empty() || k.len() > 320 { return unavailable(400,"Invalid decision id.") }
+            decision = .Some(k.clone())
+        }
+        .Notification { method, params } => {
+            if method.len() > 256 || (params is .Some(v) && (try tool_core.check_shape(v)).is_err()) {
+                return unavailable(400,"Invalid notification.")
+            }
+        }
+    }
+    let .Some(p) = bridge.with_mutex({ mut b => b.admit(device,grants,key) }) else {
+        return unavailable(503,"Mobile connection unavailable.")
+    }
+    if !p.route { return unavailable(503,"Duplicate pending id or too many concurrent requests.") }
+    defer bridge.with_mutex { mut b => b.release_id(device,p.epoch,key) }
+    if decision is .Some(id) {
+        let delivered = bridge.with_mutex { mut b =>
+            b.change(device,{ mut d => d.epoch == p.epoch && d.shown.remove(id).is_some() }) ?? false
+        }
+        if !delivered { return MobileReply { status: 202 } }
+    }
+    let context = Peer { ready: p.ready, agent_owner: if wait { "" } else { p.owner.clone() } }
+    // Turn reservation is synchronous and yields a listener-owned claim below. The slow
+    // control path is cancellable and must not strand an id or a waiter on timeout.
+    let control: Option<Vec<str>> = .None
+    if p.ready {
+        control = try {
+            with_timeout(std.time.millis(30_000)) {
+                if wait { race { control_frames(sticky,home,context,data), mobile_closed(bridge,device,p.epoch) } }
+                else { control_frames(sticky,home,context,data) }
+            }
+        } catch { std.tasks.Timeout {} => return unavailable(503,"Timed out waiting for JSON-RPC response.") }
+    }
+    let result: Option<MobileReply> = bridge.with_mutex { mut b =>
+        let .Some(d) = b.devices.remove(device) else { return .None }
+        b.buffered -= d.out.bytes
+        let current = d.epoch == p.epoch && !d.out.closed
+        let reply: Option<MobileReply> = .None
+        if current {
+            if message is .Request { id, .. } && too_many_watches(d,message) {
+                let error = protocol.refuse(.Some(id.clone()),harness.invalid("Too many watched threads or invalid thread id."))
+                reply = .Some(MobileReply { status: 200, body: error })
+            } else {
+                reply = .Some(d.route(home,device,message,data,control,sticky))
+            }
+        }
+        b.keep(device,move d)
+        reply
+    }
+    let .Some(ack) = move result else {
+        agent_disconnect(p.owner)
+        return unavailable(503,"HTTP JSON-RPC connection closed.")
+    }
+    move ack
+}

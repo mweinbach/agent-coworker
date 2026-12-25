@@ -57,6 +57,12 @@ fn offline_provider_route(home: harness.Home, request: protocol.Request, id: str
             }
             .Some(.ProviderRuntimeStatus(protocol.ProviderStatusResult { provider: p.provider, status: offline_runtime() }))
         }
+        .ConnectorsOpenaiNativeList(p) => {
+            harness.check_scope(home,p.cwd)?
+            let event = codex_app_server.no_connectors(id)
+            event.message = .Some("OpenAI native connectors are disabled.")
+            .Some(.ConnectorsOpenaiNativeList(protocol.OpenaiNativeConnectorsResult { event }))
+        }
         .ProviderCapabilitiesCheck(p) => .Some(.ProviderCapabilitiesCheck(offline_capabilities(home, p)?))
         _ => .None
     }

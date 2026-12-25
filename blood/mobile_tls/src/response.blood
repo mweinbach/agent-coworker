@@ -1,0 +1,48 @@
+namespace mobile_tls
+
+priv const MAX_ANSWER: u64 = 16 * 1024 * 1024
+priv const MAX_PIECE: u64 = 1024 * 1024
+
+/// Send a complete fixed-length response. Validate each header even when its value came
+/// from the route handler. No body is ever sent for HEAD or a status that forbids one.
+pub fn Connection.answer(mut c: Connection, status: u16, content_type: str, body: str) -> bool needs { Socket } {
+    if !(c.phase is .Fresh) || status < 200 || status > 599 || content_type.len() > 256 || body.len() > MAX_ANSWER { return false }
+    let out = std.bytes.Bytes.new()
+    let r = http.begin_response(mut out, status, http.date_header(std.sys.Clock.wall()))
+    let valid = r.header(mut out, "Content-Type", content_type)
+    let _ = r.header(mut out, "Connection", "close")
+    let _ = r.header(mut out, "Cache-Control", "no-store")
+    let _ = r.header(mut out, "X-Content-Type-Options", "nosniff")
+    let allowed = status != 204 && status != 205 && status != 304
+    if allowed { let _ = r.header(mut out, "Content-Length", "${body.len()}") }
+    r.finish_headers(mut out)
+    if !valid { return false }
+    c.phase = .Done
+    let until = deadline(WRITE_NS)
+    if !write(mut c.stream, out.view_of(), until) { c.phase = .Failed; return false }
+    if allowed && !c.head_only && !write(mut c.stream, body, until) { c.phase = .Failed; return false }
+    true
+}
+
+/// Start a chunked SSE response. The caller supplies complete UTF-8 event or comment text,
+/// including its terminating blank line. Each send flushes before returning.
+pub fn Connection.begin(mut c: Connection) -> bool needs { Socket } {
+    if !(c.phase is .Fresh) || c.head_only { return false }
+    c.phase = .Streaming
+    transmit(mut c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-store\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+}
+
+pub fn Connection.send(mut c: Connection, piece: str) -> bool needs { Socket } {
+    if !(c.phase is .Streaming) { return false }
+    if piece.is_empty() { return !c.disconnected() }
+    if piece.len() > MAX_PIECE { c.phase = .Failed; return false }
+    let out = std.bytes.Bytes.with_capacity(piece.len() + 24)
+    http.encode_chunk(mut out, piece)
+    transmit(mut c, out.view_of())
+}
+
+pub fn Connection.finish(mut c: Connection) -> bool needs { Socket } {
+    if !(c.phase is .Streaming) { return false }
+    c.phase = .Done
+    transmit(mut c, "0\r\n\r\n")
+}

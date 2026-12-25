@@ -120,7 +120,8 @@ test "CLI grants require values and reject public listeners or duplicate argumen
     assert options(["--dir=/workspace","--dir=/elsewhere"]).is_none()
     assert options(["--dir=/workspace","--enable-provider","unknown"]).is_none()
     assert options(["--dir=/workspace","--host","127.0.0.1","-H","localhost"]).is_none()
-    for bad in ["0.0.0.0","10.0.0.1","localhost:0","localhost.","::","http://localhost"] {
+    assert options(["--dir","/workspace","--host","0.0.0.0"]) is .Some(remote) && remote.host is .AllIpv4
+    for bad in ["10.0.0.1","localhost:0","localhost.","::","http://localhost"] {
         assert options(["--dir","/scratch/work","--host",bad.clone()]).is_none()
     }
     for bad in ["-1","65536","18446744073709551616","1_000","12x","é"] {

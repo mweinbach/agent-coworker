@@ -1,0 +1,194 @@
+namespace mobile_pair
+
+priv fn good_state(id: str, identity: str, session: str) -> Records needs { std.sys.Clock } {
+    let records = Records {}
+    let _ = records.remember(id, identity, .None, session)
+    records
+}
+
+priv fn raw_path(base: str) -> str { config.join(base, "mobile-pairing/devices.json") }
+
+test "the previous v1 shape preserves only old explicitly boolean grants and the legacy chat exception" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = secret(12)?
+        let identity = secret(32)?
+        let hash = secret(32)?
+        let db = good_state(id, identity, hash)
+        let current = wire.encode(db)
+        let old_chat = current.replace(",\"conversations\":false", "")
+        assert old_chat != current
+        let legacy = parse_records(old_chat)?
+        assert legacy.trusted_devices[0].permissions == Permissions { conversations: true }
+        let inherited = old_chat.replace("\"turns\":false", "\"turns\":true")
+        let store = Store.open(tmp.path())?
+        config.write_text_atomic(store.path, inherited, .Some(config.PRIVATE_FILE_MODE))?
+        let s = Service.start(tmp.path(), fresh_endpoint()?)?
+        defer Service.stop(move s)
+        let .Some(d) = s.authorize(hash, id) else { fail Error.Store }
+        assert d.permissions == Permissions { turns: true, conversations: true }
+        assert d.last_paired_at == db.trusted_devices[0].last_paired_at
+        assert grant(s, id, r#"{"conversations":false,"backups":true}"#).status == 200
+        let fresh = std.sys.Fs.read_text(store.path)?
+        assert fresh.contains(r#""conversations":false"#) && fresh.contains(r#""backups":true"#)
+        assert s.authorize(hash, id) is .Some(now) && !now.permissions.conversations && now.permissions.backups
+        let bad = current.replace("\"turns\":false", "\"turns\":\"true\"").replace("\"conversations\":false", "\"conversations\":null")
+        assert parse_records(bad)?.trusted_devices[0].permissions == Permissions {}
+        let raw = json_of(db)
+        let row = raw.get("trustedDevices")?.at(0)?
+        let no_grants = loose.object([
+            ("deviceId", row.get("deviceId")?), ("identityPub", row.get("identityPub")?),
+            ("fingerprint", row.get("fingerprint")?), ("sessionTokenHash", row.get("sessionTokenHash")?),
+        ])
+        let root = loose.object([("version", std.json.Value.from_u64(1)), ("trustedDevices", loose.list([no_grants]))])
+        assert parse_records(root.encode())?.trusted_devices[0].permissions == Permissions {}
+    }
+}
+
+test "unreadable, oversized or structurally ambiguous device records refuse every mutation and authorization" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let endpoint = fresh_endpoint()?
+        let s = Service.start(tmp.path(), endpoint)?
+        defer Service.stop(move s)
+        let id = secret(12)?
+        let token = joined(s, id, secret(32)?)?
+        let path = raw_path(tmp.path())
+        let text = std.sys.Fs.read_text(path)?
+        let duplicate = text.replace("]}", ",${wire.encode(s.store.read()?.trusted_devices[0])}]}")
+        s.renew(endpoint)?
+        for corrupt in [
+            "{", "[]", "null", "0", "{}", r#"{"version":1,"trustedDevices":[{}]}"#,
+            r#"{"version":1,"version":1,"trustedDevices":[]}"#, r#"{"version":1,"trustedDevices":null}"#,
+            text.replace("\"version\":1", "\"version\":2"), duplicate,
+        ] {
+            let admin = credential(s.startup(), "adminToken")?
+            std.sys.write_text(path, corrupt)?
+            assert s.authorize(token, id).is_none() && s.connect(token, id).is_none()
+            assert (try s.list()).is_err()
+            assert s.admin(Admin { method: "GET", path: TRUSTED_PATH, token: admin.clone() }).status == 500
+            let fresh = s.startup()
+            let failing = submit(fresh, secret(12)?, secret(32)?)
+            assert s.pair(failing).status == 500
+            assert s.pair(failing).status == 401
+            assert grant(s, id, r#"{"turns":true}"#).status == 500
+            assert s.admin(Admin { method: "DELETE", path: "${TRUSTED_PATH}/${id}", token: admin.clone() }).status == 500
+            assert s.admin(Admin { method: "DELETE", path: TRUSTED_PATH, token: admin.clone() }).status == 500
+            assert std.sys.Fs.read_text(path)? == corrupt
+            s.renew(endpoint)?
+        }
+        std.sys.Fs.write(path, [0xff, 0xfe])?
+        assert s.authorize(token, id).is_none() && (try s.list()).is_err()
+        assert std.sys.Fs.lstat(path)?.len == 2
+        std.sys.write_text(path, " ".repeat(MAX_STORE_BYTES + 1))?
+        assert s.pair(submit(s.startup(), id, secret(32)?)).status == 500
+        assert (try s.list()).is_err()
+        assert std.sys.Fs.lstat(path)?.len == MAX_STORE_BYTES + 1
+        std.sys.write_text(path, text)?
+        assert s.authorize(token, id).is_some()
+    }
+}
+
+test "no user link, dangling device file or lock can redirect the private store" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = config.join(tmp.path(), "home")
+        let outside = config.join(tmp.path(), "isolated-other")
+        config.ensure_private_dir(root)?
+        config.ensure_private_dir(outside)?
+        let dir = config.join(root, "mobile-pairing")
+        let path = raw_path(root)
+        let lock = config.join(dir, "devices.lock")
+        let target = config.join(outside, "other.json")
+        let id = secret(12)?
+        let token = secret(32)?
+        let other = wire.encode(good_state(id, secret(32)?, token))
+        config.write_text_atomic(target, other, .Some(config.PRIVATE_FILE_MODE))?
+        let endpoint = fresh_endpoint()?
+        for bad in ["", ".", "./home", "../home", "${root}/..", "${root}/.", "${root}\0ignored"] {
+            assert (try Store.open(bad)).is_err()
+        }
+        let alias = config.join(tmp.path(), "alias")
+        std.sys.Fs.symlink(outside, alias)?
+        assert (try Store.open(alias)).is_err()
+        std.sys.Fs.symlink(outside, dir)?
+        assert (try Store.open(root)).is_err()
+        assert std.sys.Fs.list(outside)?.len() == 1
+        std.sys.Fs.remove(dir)?
+        let s = Service.start(root, endpoint)?
+        defer Service.stop(move s)
+        let admin = credential(s.startup(), "adminToken")?
+        std.sys.Fs.symlink(target, path)?
+        assert s.authorize(token, id).is_none() && (try s.list()).is_err()
+        assert s.pair(submit(s.startup(), id, secret(32)?)).status == 500
+        assert std.sys.Fs.read_text(target)? == other
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(config.join(outside, "missing"), path)?
+        assert (try s.list()).is_err()
+        std.sys.Fs.remove(path)?
+        let _ = config.removed(lock)
+        std.sys.Fs.symlink(target, lock)?
+        s.renew(endpoint)?
+        assert s.pair(submit(s.startup(), id, secret(32)?)).status == 500
+        assert std.sys.Fs.read_text(target)? == other
+        std.sys.Fs.remove(lock)?
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.symlink(outside, dir)?
+        assert (try s.list()).is_err()
+        assert s.admin(Admin { method: "DELETE", path: TRUSTED_PATH, token: admin }).status == 401
+        assert std.sys.Fs.list(outside)?.len() == 1
+    }
+}
+
+test "two live listeners serialize updates and recheck another listener's grants and revocation" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let one = Service.start(tmp.path(), fresh_endpoint()?)?
+        defer Service.stop(move one)
+        let two = Service.start(tmp.path(), fresh_endpoint()?)?
+        defer Service.stop(move two)
+        let id = secret(12)?
+        let session = joined(one, id, secret(32)?)?
+        let id2 = secret(12)?
+        let session2 = joined(two, id2, secret(32)?)?
+        assert one.list()? == two.list()?
+        assert two.authorize(session, id).is_some() && one.authorize(session2, id2).is_some()
+        assert grant(two, id, r#"{"turns":true}"#).status == 200
+        assert one.authorize(session, id) is .Some(d) && d.permissions.turns
+        let owner = credential(one.startup(), "adminToken")?
+        let request = Admin { method: "DELETE", path: TRUSTED_PATH, token: owner }
+        assert two.admin(request).status == 401
+        assert one.admin(request).close_all
+        assert two.authorize(session, id).is_none() && two.authorize(session2, id2).is_none()
+    }
+}
+
+test "a listener rejects replacement of the directory it originally opened, including a different ordinary directory" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = config.CoworkPaths.of_home(tmp.path())
+        config.ensure_private_dir(home.root)?
+        let service = Service.start(home.root, fresh_endpoint()?)?
+        defer Service.stop(move service)
+        let dir = config.join(home.root, "mobile-pairing")
+        let first = config.join(home.root, "original")
+        let original = submit(service.startup(), secret(12)?, secret(32)?)
+        std.sys.Fs.rename(dir, first)?
+        config.ensure_private_dir(dir)?
+        let substitute = secret(32)?
+        let id = secret(12)?
+        let foreign = good_state(id, secret(32)?, substitute)
+        let dest = raw_path(home.root)
+        config.write_text_atomic(dest, wire.encode(foreign), .Some(config.PRIVATE_FILE_MODE))?
+        assert service.authorize(substitute, id).is_none() && (try service.list()).is_err()
+        assert service.pair(original).status == 500
+        assert std.sys.Fs.read_text(dest)? == wire.encode(foreign)
+        assert std.sys.Fs.list(first)?.is_empty()
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}

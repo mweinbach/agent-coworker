@@ -1,0 +1,222 @@
+/// The caller owns the isolated Cowork root. Never infer a home from cwd, HOME or a request.
+/// Only a token digest goes on disk. Public discovery and admin results use Device exclusively.
+namespace mobile_pair
+
+const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq, wire.Json)
+pub struct Permissions {
+    pub turns: bool = false,
+    pub server_requests: bool = false,
+    pub provider_auth: bool = false,
+    pub mcp_auth: bool = false,
+    pub workspace_settings: bool = false,
+    pub backups: bool = false,
+    pub conversations: bool = false,
+}
+
+@derive(Eq, wire.Json)
+pub struct Device {
+    pub device_id: str,
+    pub fingerprint: str,
+    pub display_name: Option<str>,
+    pub last_paired_at: str,
+    pub last_connected_at: Option<str>,
+    pub permissions: Permissions,
+}
+
+/// Version 1 of Rust's mobile-pairing/devices.json. Never return a Record in a response.
+@derive(wire.Json)
+struct Record {
+    device_id: str,
+    identity_pub: str,
+    display_name: Option<str>,
+    fingerprint: str,
+    session_token_hash: str,
+    last_paired_at: str,
+    last_connected_at: Option<str>,
+    permissions: Permissions,
+}
+
+fn Record.summary(r: Record) -> Device {
+    Device {
+        device_id: r.device_id.clone(), fingerprint: r.fingerprint.clone(),
+        display_name: r.display_name.clone(), last_paired_at: r.last_paired_at.clone(),
+        last_connected_at: r.last_connected_at.clone(), permissions: r.permissions,
+    }
+}
+
+@derive(wire.Json)
+struct Records {
+    version: u64 = 1,
+    trusted_devices: Vec<Record> = [],
+}
+
+fn Records.summaries(records: Records) -> Vec<Device> { [r.summary() for r in records.trusted_devices] }
+
+fn Records.index(records: Records, id: str) -> Option<u64> {
+    for i in 0..records.trusted_devices.len() {
+        if records.trusted_devices[i].device_id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn Records.matches(records: Records, token: str, raw_id: str) -> Option<u64> {
+    let id = raw_id.trim()
+    if id.is_empty() || token.is_empty() { return .None }
+    let .Some(i) = records.index(id) else { return .None }
+    if equal_secret(records.trusted_devices[i].session_token_hash, digest(token)) { .Some(i) } else { .None }
+}
+
+fn Records.remember(mut records: Records, id: str, identity: str, name: Option<str>, token: str) -> Device needs { std.sys.Clock } {
+    let permissions = Permissions {}
+    if records.index(id) is .Some(i) {
+        let old = records.trusted_devices.try_remove(i)
+        if old is .Some(prev) && prev.identity_pub == identity { permissions = prev.permissions }
+    }
+    let now = config.now_iso()
+    let hash = digest(identity)
+    let r = Record {
+        device_id: id.clone(), identity_pub: identity.clone(), display_name: name.clone(),
+        fingerprint: hash[0..16].clone(), session_token_hash: digest(token),
+        last_paired_at: now.clone(), last_connected_at: .Some(now), permissions,
+    }
+    let summary = r.summary()
+    let newest: Vec<Record> = [move r]
+    newest.append_move(move records.trusted_devices)
+    records.trusted_devices = move newest
+    summary
+}
+
+fn trimmed(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(raw) = loose.string_at(v, key) else { return .None }
+    let s = raw.trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+fn Permissions.patch(mut p: Permissions, v: std.json.Value) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        let .Some(on) = values[i].as_bool() else { continue }
+        match keys[i] {
+            "turns" => p.turns = on,
+            "serverRequests" => p.server_requests = on,
+            "providerAuth" => p.provider_auth = on,
+            "mcpAuth" => p.mcp_auth = on,
+            "workspaceSettings" => p.workspace_settings = on,
+            "backups" => p.backups = on,
+            "conversations" => p.conversations = on,
+            _ => {}
+        }
+    }
+}
+
+priv fn record_from(v: std.json.Value) -> Record needs { std.sys.Clock } fails { Error } {
+    if !unique_object(v) { fail Error.Store }
+    let device_id = trimmed(v, "deviceId") ?? { fail Error.Store }
+    let identity_pub = trimmed(v, "identityPub") ?? { fail Error.Store }
+    let fingerprint = trimmed(v, "fingerprint") ?? { fail Error.Store }
+    let session_token_hash = trimmed(v, "sessionTokenHash") ?? { fail Error.Store }
+    let permissions = Permissions {}
+    if v.get_view("permissions") is .Some(p) && p.is_object() {
+        if !unique_object(p) { fail Error.Store }
+        // Only grandfather a v1 record with a permissions object predating this grant.
+        permissions.conversations = p.get_view("conversations").is_none()
+        permissions.patch(p)
+    }
+    Record {
+        device_id, identity_pub, fingerprint, session_token_hash, permissions,
+        display_name: trimmed(v, "displayName"), last_paired_at: trimmed(v, "lastPairedAt") ?? config.now_iso(),
+        last_connected_at: trimmed(v, "lastConnectedAt"),
+    }
+}
+
+priv fn parse_records(text: str) -> Records needs { std.sys.Clock } fails { Error } {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Error.Store }
+    if !unique_object(root) || loose.count_at(root, "version") != .Some(1) { fail Error.Store }
+    let .Some(.List { items }) = root.get_view("trustedDevices") else { fail Error.Store }
+    let devices = std.BTreeMap.new<str, bool>()
+    let records = Records {}
+    for i in 0..items.len() {
+        let r = record_from(items[i])?
+        if devices.contains(r.device_id) { fail Error.Store }
+        devices.insert(r.device_id.clone(), true)
+        records.trusted_devices.push(move r)
+    }
+    records
+}
+
+struct Store {
+    root: str,
+    dir: str,
+    path: str,
+    lock: str,
+    root_id: std.sys.FileId,
+    dir_id: std.sys.FileId,
+}
+
+fn Store.open(root: str) -> Store needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, root) || root.contains("\0") || config.absolute(root) != root {
+        fail Error.Store
+    }
+    let root_stat = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => fail Error.Store }
+    if !(root_stat.kind is .Dir) { fail Error.Store }
+    let dir = config.join(root, "mobile-pairing")
+    if !config.is_confined_below(root, dir) { fail Error.Store }
+    config.ensure_private_dir(dir) catch { std.sys.IoError { .. } => fail Error.Store }
+    let dir_stat = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => fail Error.Store }
+    let store = Store {
+        root: root.clone(), path: config.join(dir, "devices.json"), lock: config.join(dir, "devices.lock"), dir,
+        root_id: root_stat.file_id() ?? { fail Error.Store }, dir_id: dir_stat.file_id() ?? { fail Error.Store },
+    }
+    store.check_dir()?
+    store
+}
+
+/// Bind this listener to the supplied root and its original private directory, including across
+/// directory replacement. The device file itself changes identity on each successful rename.
+priv fn Store.check_dir(store: Store) needs { std.sys.Fs } fails { Error } {
+    let root = std.sys.Fs.lstat(store.root) catch { std.sys.IoError { .. } => fail Error.Store }
+    if !(root.kind is .Dir) || root.file_id() != .Some(store.root_id) { fail Error.Store }
+    let dir = std.sys.Fs.lstat(store.dir) catch { std.sys.IoError { .. } => fail Error.Store }
+    if !(dir.kind is .Dir) || dir.file_id() != .Some(store.dir_id) || dir.mode & 0o077 != 0 { fail Error.Store }
+}
+
+fn Store.read(store: Store) -> Records needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store.check_dir()?
+    let st = std.sys.Fs.lstat(store.path) catch {
+        e => if e.kind is .NotFound { return Records {} } else { fail Error.Store }
+    }
+    if !(st.kind is .File) || st.nlink > 1 { fail Error.Store }
+    let raw = config.read_text_bounded(store.path, MAX_STORE_BYTES) catch { std.sys.IoError { .. } => fail Error.Store }
+    parse_records(raw)?
+}
+
+priv fn Store.save(store: Store, records: Records) needs { std.sys.Fs } fails { Error } {
+    let text = wire.encode(records)
+    if text.len() > MAX_STORE_BYTES { fail Error.Store }
+    store.check_dir()?
+    config.write_text_atomic(store.path, text, .Some(config.PRIVATE_FILE_MODE)) catch {
+        std.sys.IoError { .. } => fail Error.Store
+    }
+}
+
+/// Each mutation reads again under the advisory lock and publishes with an atomic rename.
+/// A corrupt or oversized file fails closed. Only a missing file means "no devices".
+@inline
+fn Store.update<R>(store: Store, f: |mut Records| -> (R, bool) from { f }) -> R from { f } needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store.check_dir()?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(store.lock), .ReadWriteCreateNoFollow, config.PRIVATE_FILE_MODE) catch {
+        std.sys.IoError { .. } => fail Error.Store
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail Error.Store }
+    if !(st.kind is .File) || st.nlink > 1 { fail Error.Store }
+    std.sys.Fs.lock(fd, .Exclusive) catch { std.sys.IoError { .. } => fail Error.Store }
+    defer { let _ = try std.sys.Fs.lock(fd, .Unlock) }
+    let records = store.read()?
+    let (result, changed) = f(mut records)
+    if changed { store.save(records)? }
+    result
+}

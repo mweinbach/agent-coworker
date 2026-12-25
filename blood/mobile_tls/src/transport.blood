@@ -1,0 +1,123 @@
+/// Non-blocking TLS record I/O. Each operation carries one absolute deadline through every
+/// short read, partial send and readiness wait, including the TLS close alert.
+namespace mobile_tls
+
+bundle Socket = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+const READABLE: std.sys.Interest = std.sys.Interest.of(.Readable)
+const WRITABLE: std.sys.Interest = std.sys.Interest.of(.Writable)
+priv const DUPLEX: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+
+const SECOND: u64 = 1_000_000_000
+const HANDSHAKE_NS: u64 = 10 * SECOND
+const WRITE_NS: u64 = 15 * SECOND
+
+fn wait_for(fd: std.os.BorrowedFd, what: std.sys.Interest, until: Option<u64>) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = try std.sys.Poll.open() else { return false }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, what)) is .Err(_) { return false }
+    (try http.poll.wait_until(mut poll, mut events, until)) is .Ok(.Ready)
+}
+
+fn deadline(after: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(after)
+}
+
+fn expired(until: u64) -> bool needs { std.sys.Clock } {
+    std.tasks.scope_cancelled() || std.sys.Clock.now() >= until
+}
+
+fn negotiate(move handshake: tls.io.Handshake, until: u64) -> Option<tls.io.Stream> needs { Socket } {
+    loop (current: tls.io.Handshake = handshake) {
+        if expired(until) { current.close(); break .None }
+        let .Ok(step) = try current.advance() else { return .None }
+        match move step {
+            .Open { stream } => break .Some(stream)
+            .Waiting { hs } => {
+                let interest = if hs.wants_write() { WRITABLE } else { READABLE }
+                if !wait_for(hs.borrow_fd(), interest, .Some(until)) { hs.close(); break .None }
+                continue(hs)
+            }
+        }
+    }
+}
+
+/// A handler borrows the connection. The transport owns and closes it on every path.
+pub struct Connection {
+    stream: tls.io.Stream,
+    phase: Phase = .Fresh,
+    head_only: bool = false,
+}
+
+@derive(Copy)
+enum Phase { Fresh, Streaming, Done, Failed }
+
+fn receive(mut stream: tls.io.Stream, mut plain: std.bytes.Bytes, until: u64) -> bool needs { Socket } {
+    while !expired(until) {
+        let (after, flow) = stream.read(mut plain)
+        stream = after
+        match flow {
+            .Moved { n } => return n != 0
+            .Blocked => if !wait_for(stream.borrow_fd(), if stream.wants_write() { DUPLEX } else { READABLE }, .Some(until)) { return false }
+            .Ended | .Failed { .. } => return false
+        }
+    }
+    false
+}
+
+/// Bounded TLS records and backpressure, including the last record of every SSE chunk.
+fn write(mut stream: tls.io.Stream, data: [u8], until: u64) -> bool needs { Socket } {
+    let at: u64 = 0
+    while at < data.len {
+        if expired(until) { return false }
+        let end = at + std.num.min(16_384, data.len - at)
+        let (after, flow) = stream.write(data[at..end])
+        stream = after
+        match flow {
+            .Moved { n } => if n > 0 && n <= end - at { at += n } else { return false }
+            .Blocked => if !stream.wants_write() { return false }
+            .Ended | .Failed { .. } => return false
+        }
+        while stream.wants_write() {
+            if !wait_for(stream.borrow_fd(), WRITABLE, .Some(until)) || stream.flush() is .Failed { .. } { return false }
+        }
+    }
+    true
+}
+
+fn transmit(mut c: Connection, bytes: [u8]) -> bool needs { Socket } {
+    if c.phase is .Failed { return false }
+    if write(mut c.stream, bytes, deadline(WRITE_NS)) { return true }
+    c.phase = .Failed
+    false
+}
+
+/// A nonblocking disconnect check for idle event producers. There is one request per connection.
+/// Never feed pipelined data into another handler.
+pub fn Connection.disconnected(mut c: Connection) -> bool needs { std.sys.Net } {
+    if std.tasks.scope_cancelled() || c.phase is .Failed || c.phase is .Done { return true }
+    let scratch = std.bytes.Bytes.new()
+    let (next, flow) = c.stream.read(mut scratch)
+    c.stream = next
+    if flow is .Blocked { return false }
+    c.phase = .Failed
+    true
+}
+
+fn Connection.close(move c: Connection) needs { Socket } {
+    // Returning from a handler also ends a stream. A failed or cancelled send cannot be retried.
+    if c.phase is .Streaming { let _ = c.finish() }
+    if c.phase is .Failed { c.stream.close(); return }
+    let until = deadline(SECOND)
+    let shutdown = c.stream.shutdown_write()
+    loop {
+        match move shutdown {
+            .Done | .Failed { .. } => return
+            .Pending { closing } => {
+                if !wait_for(closing.borrow(), WRITABLE, .Some(until)) { closing.close(); return }
+                shutdown = closing.finish()
+            }
+        }
+    }
+}

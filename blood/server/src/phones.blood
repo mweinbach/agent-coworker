@@ -1,0 +1,176 @@
+/// Local administration and the phone transport have different authorities. No token,
+/// certificate, device or method travels from a URL query to the dispatcher.
+namespace server
+
+const PHONE_MIME: str = "application/json; charset=utf-8"
+const PHONE_TEXT: str = "text/plain; charset=utf-8"
+
+shareable service DesktopDevices {
+    fn control(request: mobile_pair.Admin) -> Option<mobile_pair.Reply>;
+}
+
+layer DesktopOnly: DesktopDevices {
+    fn control(_request: mobile_pair.Admin) -> Option<mobile_pair.Reply> { .None }
+}
+
+priv fn drop_pairs(move links: std.sync.Shared<mobile_pair.Service>) {
+    std.sync.Shared.release_with(move links) { move service => mobile_pair.Service.stop(move service) }
+}
+
+priv fn drop_bridge(move bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>) {
+    std.sync.Shared.release_mutex(move bridge)
+}
+
+priv layer PairedDesktop(
+    move links: std.sync.Shared<mobile_pair.Service>, move sessions: std.sync.Shared<std.sync.Mutex<Clients>>,
+    move bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
+): DesktopDevices needs { std.sys.Fs, std.sys.Clock, AgentPool } {
+    defer drop_pairs(move links)
+    defer drop_bridge(move bridge)
+    defer release_mobile_peers(move sessions)
+
+    fn control(request: mobile_pair.Admin) -> Option<mobile_pair.Reply> {
+        let result = links.with { service => service.admin(request) }
+        if result.close_all { mobile_close_all(sessions,bridge,false) }
+        else if result.close_device is .Some(id) { mobile_revoke(sessions,bridge,id) }
+        else if result.changed is .Some(updated) {
+            let current = grants_for(updated)
+            let removed = bridge.with_mutex { mut b => b.apply_grants(updated.device_id,current) }
+            stop_mobile(sessions,removed)
+        }
+        .Some(result)
+    }
+}
+
+/// A desktop workspace grant or browser token cannot change phone permissions.
+fn host_devices(mut c: model_http.Caller, req: model_http.Asked, l: Listener) needs { Socket, DesktopDevices } {
+    let host = one(req,"host") ?? ""
+    if !trusted_authority(host,.Some(l.port)) || one(req,"origin").is_some() || req.headers.any({ h => h.0 == "origin" }) {
+        plain(c,"",403,"Forbidden")
+        return
+    }
+    let method = match req.method {
+        .Get => "GET"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        _ => { plain(c,"",405,"Unsupported method"); return }
+    }
+    let payload = if method == "PATCH" {
+        let bytes = c.body(65_536) catch { model_http.BadRequest { status, .. } => { plain(c,"",status,""); return } }
+        let .Ok(text) = try std.text.from_utf8(bytes) else { plain(c,"",400,"Invalid request."); return }
+        text
+    } else { "" }
+    let admin = mobile_pair.Admin { method, path: req.path.clone(), token: mobile_pair.bearer(one(req,"authorization") ?? ""), body: payload }
+    let .Some(reply) = DesktopDevices.control(admin) else { plain(c,"",404,"Not found."); return }
+    if reply.plain { plain(c,"",reply.status,reply.body) } else { answer(c,"",reply.status,reply.body) }
+}
+
+bundle PhoneIo = { std.sys.Net, std.sys.Clock, std.sys.Poll }
+bundle MobileEffects = { harness.Runtime, Socket, LiveEffects }
+
+priv fn mobile_tls.Connection.send_reply(mut c: mobile_tls.Connection, reply: mobile_pair.Reply) needs { PhoneIo } {
+    let _ = c.answer(reply.status, if reply.plain { PHONE_TEXT } else { PHONE_MIME },reply.body)
+}
+
+priv fn private_call(
+    home: harness.Home, before: mobile_pair.Device, raw: str,
+) -> Option<mobile_pair.Reply> needs { std.sys.Fs } {
+    let .Some(frame) = http_frame(std.bytes.of_str(raw)) else {
+        return .Some(mobile_pair.Reply { status: 400, body: "Malformed request.", plain: true })
+    }
+    let scope = mobile_pair.Scope { root: home.root.clone(), cwd: home.cwd.clone() }
+    let envelope = try protocol.read(std.bytes.of_str(frame))
+    let .Ok(input) = envelope else {
+        return .Some(mobile_pair.Reply { status: 400, body: "Malformed request.", plain: true })
+    }
+    match input {
+        .Request { id, method, params } => {
+            let .Some(denied) = mobile_pair.check_in(before.permissions,method,params ?? loose.object([]),scope) else { return .None }
+            let key = match id {
+                .Text(t) => loose.text(t)
+                .Number(n) => std.json.Value.from_i64(n)
+            }
+            .Some(denied.for_request(key))
+        }
+        .Notification { method, params } => mobile_pair.check_in(before.permissions,method,params ?? loose.object([]),scope)
+        .Answer { .. } => mobile_pair.check_in(before.permissions,"",loose.object([]),scope)
+    }
+}
+
+priv fn mobile_tls.Connection.events(
+    mut c: mobile_tls.Connection, home: harness.Home, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
+    links: std.sync.Shared<mobile_pair.Service>, bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, key: str, user: mobile_pair.Device,
+) needs { PhoneIo, harness.Disk, AgentPool, std.tasks.Tasks } {
+    let .Some(stream) = mobile_open(bridge,user.device_id,grants_for(user)) else {
+        let _ = c.answer(429,PHONE_TEXT,"Too many event connections.")
+        return
+    }
+    defer mobile_disconnect(peers,bridge,stream)
+    if !c.begin() { return }
+    while !std.tasks.scope_cancelled() && !c.disconnected() {
+        let .Some(chunk) = mobile_poll(home,peers,bridge,stream) else { break }
+        if chunk.is_empty() {
+            if (try std.tasks.sleep(std.time.millis(60))).is_err() { break }
+            continue
+        }
+        let .Some(now) = links.with({ service => service.authorize(key,user.device_id) }) else { break }
+        if mobile_pair.revoked_stream(user.permissions,now.permissions).is_some() || !c.send(chunk) { break }
+    }
+    let _ = c.finish()
+}
+
+priv fn grants_for(device: mobile_pair.Device) -> MobileGrants {
+    MobileGrants {
+        conversations: device.permissions.conversations,
+        workspace_events: device.permissions.workspace_settings,
+        server_requests: device.permissions.server_requests,
+    }
+}
+
+/// No ambient browser authentication on this listener. The only public methods are health
+/// and exchanging an unused, unexpired invitation for an unprivileged device session.
+priv fn serve_mobile(
+    mut c: mobile_tls.Connection, req: mobile_tls.Request, home: harness.Home,
+    peers: std.sync.Shared<std.sync.Mutex<Clients>>, links: std.sync.Shared<mobile_pair.Service>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
+) needs { MobileEffects } {
+    let token = mobile_pair.bearer(req.header("authorization") ?? "")
+    let mobile = req.header("x-cowork-mobile-device-id") ?? ""
+    if req.header("origin").is_some() { let _ = c.answer(403,PHONE_TEXT,"No browser access."); return }
+    if req.path == "/health" && req.method == "GET" {
+        c.send_reply(links.with({ s => s.health(false) }))
+        return
+    }
+    if req.path == "/ticket" && req.method == "GET" {
+        c.send_reply(links.with({ s => s.ticket(token) }))
+        return
+    }
+    if req.path == "/pair" && req.method == "POST" {
+        let result = links.with { s => s.pair(req.body) }
+        if result.close_device is .Some(id) { mobile_revoke(peers,bridge,id) }
+        c.send_reply(result)
+        return
+    }
+    let events = req.path == "/events" && req.method == "GET"
+    let principal = links.with { session =>
+        if events { session.connect(token,mobile) } else { session.authorize(token,mobile) }
+    }
+    let .Some(device) = principal else { c.send_reply(mobile_pair.unauthorized()); return }
+    if events {
+        c.events(home,peers,links,bridge,token,device)
+        return
+    }
+    if req.path != "/rpc" || req.method != "POST" {
+        let _ = c.answer(404,PHONE_TEXT,"Not found")
+        return
+    }
+    if private_call(home,device,req.body) is .Some(reply) { c.send_reply(reply); return }
+    let result = mobile_rpc(home,peers,bridge,device.device_id,grants_for(device),req.body)
+    let sent = c.answer(result.status,PHONE_MIME,result.body)
+    if result.work is .Some(work) {
+        if !sent || std.tasks.scope_cancelled() { mobile_abandon(home,peers,bridge,work); return }
+        mobile_run(home,peers,bridge,work)
+    }
+}
+
+priv fn release_mobile_peers(move peers: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move peers) }

@@ -1,17 +1,30 @@
-/// A small HTTP server for a program on this computer. The program that we start for a turn reaches our tools and
-/// its provider through one.
+/// A small HTTP server. A program started for a turn reaches tools and its provider
+/// through a loopback listener. Only the standalone browser server may opt into all IPv4 interfaces.
 namespace model_http
 
-/// Listens on 127.0.0.1. Its socket makes it linear. It isn't declared so, because tasks
-/// can't share a type that is.
+@derive(Copy)
+pub enum ListenHost { Loopback, AllIpv4 }
+
+pub fn ListenHost.address(host: ListenHost, port: u16) -> std.sys.SocketAddr {
+    match host {
+        .Loopback => std.sys.SocketAddr.localhost(port)
+        .AllIpv4 => std.sys.SocketAddr.unspecified(port)
+    }
+}
+
+/// Its socket makes it linear. It isn't declared so, because tasks can't share a type that is.
 pub struct Loopback {
     priv listener: std.os.Fd,
     pub port: u16,
+    priv bound: ListenHost,
+    priv interfaces: Vec<std.sys.Ipv4Addr>,
 }
 
 /// Someone who connected. A connection is for one request.
 pub struct Caller {
     priv fd: std.os.Fd,
+    priv bound: ListenHost,
+    priv interfaces: Vec<std.sys.Ipv4Addr>,
     /// Read, but not used yet.
     priv got: std.bytes.Bytes,
     priv body: AskedBody,
@@ -43,19 +56,33 @@ pub fn Loopback.open() -> Loopback needs { std.sys.Net } fails { inference.CallE
 
 /// Listens on `port`, or on a free one if that is 0.
 pub fn Loopback.open_at(port: u16) -> Loopback needs { std.sys.Net } fails { inference.CallError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch { e => fail cannot_listen(e) }
+    Loopback.open_on(.Loopback, port)?
+}
+
+/// A separate entry point so the tool and provider listeners always stay on loopback.
+pub fn Loopback.open_on(host: ListenHost, port: u16) -> Loopback needs { std.sys.Net } fails { inference.CallError } {
+    let listener = std.sys.Net.listen(host.address(port), std.sys.ListenOptions {}) catch { e => fail cannot_listen(e) }
     let ready = try {
         std.sys.Net.set_nonblocking(listener, true)?
         std.sys.Net.local_port(listener)?
     }
     match ready {
-        .Ok(at) => Loopback { listener, port: at }
+        .Ok(at) => {
+            // The host grant is fixed when listening starts. A later interface change
+            // cannot add another HTTP authority to it.
+            let interfaces = if host is .AllIpv4 { std.sys.Net.local_addrs() ?? [] } else { [] }
+            Loopback { listener, port: at, bound: host, interfaces }
+        }
         .Err(e) => {
             std.sys.Net.close_quiet(move listener)
             fail cannot_listen(e)
         }
     }
 }
+
+pub fn Loopback.listen_host(l: Loopback) -> ListenHost { l.bound }
+
+pub fn Loopback.addresses(l: Loopback) -> [std.sys.Ipv4Addr] { l.interfaces }
 
 priv fn cannot_listen(e: std.sys.IoError) -> inference.CallError { refused("Cannot open a port on this computer: ${std.text.show(e)}") }
 
@@ -68,7 +95,7 @@ pub fn Loopback.close(move l: Loopback) needs { std.sys.Net } {
 pub fn Loopback.next(l: Loopback) -> Option<Caller> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop {
         match (try std.sys.Net.accept_nonblocking(l.listener)) {
-            .Ok(fd) => return .Some(Caller { fd, got: std.bytes.Bytes.new(), body: AskedBody {} })
+            .Ok(fd) => return .Some(Caller { fd, bound: l.bound, interfaces: l.interfaces.clone(), got: std.bytes.Bytes.new(), body: AskedBody {} })
             // Another error is about the one who connected, who is gone already, or we have too many open files. That
             // passes, so we wait a little and go on.
             .Err(e) => if !can_wait(e) { std.sys.Clock.sleep(std.time.millis(50)) }
@@ -123,6 +150,18 @@ pub fn Loopback.serve_pool(l: Loopback, each: |mut Caller| -> ()) needs { std.sy
 pub fn Caller.close(move c: Caller) needs { std.sys.Net } {
     let Caller { fd, .. } = move c
     std.sys.Net.close_quiet(move fd)
+}
+
+/// Taken from the accepting socket, never from an HTTP header.
+pub fn Caller.listen_host(c: Caller) -> ListenHost { c.bound }
+
+pub fn Caller.addresses(c: Caller) -> [std.sys.Ipv4Addr] { c.interfaces }
+
+/// HTTP RPC is local even when the browser listener is shared. The portable peer_addr
+/// wrapper also handles Winsock. A missing or unknown peer carries no local grant.
+pub fn Caller.is_loopback_peer(c: Caller) -> bool needs { std.sys.Net, std.os.Libc } {
+    if std.sys.Net.native_fd(c.fd) is .None { return false }
+    (std.os.peer_addr(c.fd) ?? return false) == std.sys.Ipv4Addr.LOCALHOST.bits()
 }
 
 /// Reads the head of the request. None if the caller left without a word.

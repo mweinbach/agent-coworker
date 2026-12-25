@@ -1,6 +1,24 @@
 /// The small server, against sockets.
 namespace model_http
 
+/// The browser server can opt in to the wildcard address. Never open it here.
+test "default HTTP listeners and their callers stay on numeric IPv4 loopback" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host: ListenHost = .AllIpv4
+        assert host.address(0).text() == "0.0.0.0:0" && host.address(7337).text() == "0.0.0.0:7337"
+        let l = Loopback.open_at(0)?
+        defer l.close()
+        assert l.listen_host() is .Loopback && l.addresses().is_empty()
+        assert l.port != 0 && l.listen_host().address(l.port).text() == "127.0.0.1:${l.port}"
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(c) = l.next() else { assert false; return }
+        defer c.close()
+        assert c.listen_host() is .Loopback && c.addresses().is_empty()
+        assert c.is_loopback_peer()
+    }
+}
+
 /// What a client gets that sends `pieces` one after the other. It hangs up `hold_ms` later, or once the answer ends.
 priv fn heard_after(port: u16, pieces: Vec<str>) -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?

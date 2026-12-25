@@ -1,0 +1,163 @@
+/// Device permissions do not delegate desktop administration or the user's global settings.
+/// The server supplies resolved, registered workspace facts. Never build a Scope from request fields.
+namespace mobile_pair
+
+/// Scope comes from the desktop's registry. root is its isolated .cowork directory.
+/// When available, memory_folder is the memory store's own folder key. Supply project_skill
+/// only after resolving the installation as project-scoped and checking its plugin's workspace scope.
+pub struct Scope {
+    pub root: str,
+    pub cwd: str,
+    pub memory_folder: Option<str> = .None,
+    pub project_skill: Option<Installation> = .None,
+}
+
+pub struct Installation { pub id: str, pub dir: str }
+
+const GLOBAL_SETTINGS: [str; 9] = [
+    "observabilityEnabled", "advancedMemory", "memoryGenerationModel", "clearMemoryGenerationModel",
+    "skillImprovementEnabled", "skillImprovementModel", "clearSkillImprovementModel",
+    "skillImprovementScope", "skillImprovementExcludedSkills",
+]
+
+@derive(Copy)
+priv enum Denial { Mcp, Plugin, Skill, Profile, Memory, Config, Marketplace, Local, Import }
+
+priv fn Denial.detail(d: Denial) -> (str, str) {
+    match d {
+        .Mcp => ("userMcpConfigReadOnly", "Paired mobile devices can only change workspace MCP servers. Edit user (global) MCP servers in Cowork Desktop."),
+        .Plugin => ("userPluginConfigReadOnly", "Paired mobile devices can only change workspace plugins. Install or change user (global) plugins in Cowork Desktop."),
+        .Skill => ("userSkillConfigReadOnly", "Paired mobile devices can only add workspace skills. Install or copy user (global) skills in Cowork Desktop."),
+        .Profile => ("userAgentProfileConfigReadOnly", "Paired mobile devices can only change workspace agent profiles. Change user (global) agent profiles in Cowork Desktop."),
+        .Memory => ("userMemoryReadOnly", "Paired mobile devices can only change workspace memory. Edit user memory in Cowork Desktop."),
+        .Config => ("userConfigReadOnly", "Paired mobile devices can only change workspace and session settings. Edit user (global) settings in Cowork Desktop."),
+        .Marketplace => ("userMarketplaceConfigReadOnly", "Paired mobile devices cannot add or remove marketplaces. Manage user (global) marketplaces in Cowork Desktop."),
+        .Local => ("localExtensionSourceDesktopOnly", "Paired mobile devices cannot preview, install or import skills or plugins from local paths. Use a remote source or install them in Cowork Desktop."),
+        .Import => ("conversationImportDesktopOnly", "Importing conversations can add workspaces, so it is only available in Cowork Desktop."),
+    }
+}
+
+priv fn denied(d: Denial) -> Reply {
+    let (code, message) = d.detail()
+    Reply { status: 403, body: loose.object([("error", loose.text(message)), ("reason", loose.text(code))]).encode() }
+}
+
+/// For a request carrying an id, permanent denials appear inline in chat. Notifications
+/// keep the HTTP 403. A grant refusal is always an HTTP 403, never a protocol error.
+pub fn Reply.for_request(r: Reply, id: std.json.Value) -> Reply {
+    if r.status != 403 { return r.clone() }
+    let value = std.json.Value.parse(r.body) ?? return r.clone()
+    let .Some(reason) = loose.text_at(value, "reason") else { return r.clone() }
+    let err = loose.object([
+        ("code", std.json.Value.from_i64(-32600)), ("message", loose.text(loose.text_at(value, "error") ?? "")),
+        ("data", loose.object([("reason", loose.text(reason))])),
+    ])
+    answer(loose.object([("id", id.clone()), ("error", err)]))
+}
+
+/// Use when the caller has no registered workspace. Refuse requests needing local scope evidence.
+pub fn check(grants: Permissions, method: str, params: std.json.Value) -> Option<Reply> needs { std.sys.Fs } {
+    check_in(grants, method, params, Scope { root: "", cwd: "" })
+}
+
+/// A present reply means stop. Use reply.for_request(id) on requests with an id.
+/// Call after the last session refresh and immediately before dispatch.
+pub fn check_in(grants: Permissions, method: str, params: std.json.Value, scope: Scope) -> Option<Reply> needs { std.sys.Fs } {
+    if missing(grants, method, params) is .Some(reply) { return .Some(reply) }
+    if params.is_object() && !unique_object(params) { return .Some(problem(400, "Invalid request parameters.")) }
+    if refusal(method, params, scope) is .Some(blocked) { return .Some(denied(blocked)) }
+    .None
+}
+
+priv fn workspace(v: std.json.Value, key: str) -> bool { trimmed(v, key) == .Some("workspace") }
+
+priv fn refusal(m: str, p: std.json.Value, scope: Scope) -> Option<Denial> needs { std.sys.Fs } {
+    match m {
+        "cowork/conversationImport/import" => return .Some(.Import),
+        "cowork/marketplaces/add" | "cowork/marketplaces/remove" => return .Some(.Marketplace),
+        "cowork/connectors/openai-native/setEnabled" | "cowork/provider/customModel/add" |
+        "cowork/provider/customModel/delete" | "cowork/provider/model/setEnabled" |
+        "cowork/provider/model/resetEnabled" | "cowork/provider/model/setCompaction" => return .Some(.Config),
+        "cowork/session/config/set" | "cowork/session/defaults/apply" => {
+            if p.get_view("config") is .Some(c) {
+                for key in GLOBAL_SETTINGS { if c.get_view(key).is_some() { return .Some(.Config) } }
+            }
+        }
+        "cowork/plugins/install" | "cowork/import/plugin" => {
+            if !workspace(p, "targetScope") || !scope.allows(p, [".cowork/plugins"]) { return .Some(.Plugin) }
+        }
+        "cowork/plugins/update" | "cowork/plugins/checkUpdate" => {
+            if !workspace(p, "scope") || !scope.allows(p, [".cowork/plugins"]) { return .Some(.Plugin) }
+        }
+        "cowork/plugins/enable" | "cowork/plugins/disable" => {
+            if !workspace(p, "scope") || !scope.allows(p, [".cowork/plugins.json"]) { return .Some(.Plugin) }
+        }
+        "cowork/plugins/delete" => {
+            if !workspace(p, "scope") || !scope.allows(p, [".cowork/plugins", ".agents/plugins", ".cowork/plugins.json"]) {
+                return .Some(.Plugin)
+            }
+        }
+        "cowork/skills/install" | "cowork/skills/installation/copy" | "cowork/import/skill" => {
+            let target = if m == "cowork/import/skill" { "workspace" } else { "project" }
+            if trimmed(p, "targetScope") != .Some(target) || !scope.allows(p, [".cowork/skills"]) { return .Some(.Skill) }
+        }
+        "cowork/skills/installation/checkUpdate" | "cowork/skills/installation/update" => {
+            let .Some(id) = trimmed(p, "installationId") else { return .Some(.Skill) }
+            if id.starts_with("built-in:") || id.starts_with("plugin:user:")
+                || !scope.allows(p, [".cowork/skills", ".agents/skills"]) { return .Some(.Skill) }
+            let .Some(skill) = scope.project_skill else { return .Some(.Skill) }
+            if skill.id != id || !scope.local_skill(skill.dir) { return .Some(.Skill) }
+        }
+        "cowork/memory/upsert" | "cowork/memory/delete" => {
+            if !workspace(p, "scope") || !scope.allows(p, [".cowork/memory.sqlite"]) { return .Some(.Memory) }
+        }
+        "cowork/memory/advanced/upsert" | "cowork/memory/advanced/delete" | "cowork/memory/advanced/generate"
+        | "cowork/memory/advanced/folder/list" | "cowork/memory/advanced/folder/upsert"
+        | "cowork/memory/advanced/folder/delete" | "cowork/memory/advanced/folder/generate" => {
+            let .Some(key) = scope.memory_folder else { return .Some(.Memory) }
+            if key.trim().is_empty() || std.text.ascii_lower_str(key.trim()) is "_global" | "(chats)"
+                || !scope.allows(p, []) { return .Some(.Memory) }
+            if m.starts_with("cowork/memory/advanced/folder/") && trimmed(p, "folder") != .Some(key.clone()) {
+                return .Some(.Memory)
+            }
+        }
+        "cowork/mcp/server/upsert" | "cowork/mcp/server/delete" => {
+            if (loose.value_at(p, "source").is_some() && !workspace(p, "source"))
+                || !scope.allows(p, [".cowork/mcp-servers.json", ".cowork/auth/mcp-credentials.json"]) {
+                return .Some(.Mcp)
+            }
+        }
+        "cowork/mcp/server/setEnabled" => {
+            let local = workspace(p, "pluginScope")
+            let ok = match trimmed(p, "source") ?? "" {
+                "workspace" => (loose.value_at(p, "pluginScope").is_none() || local) && scope.allows(p, [".cowork/mcp-servers.json"]),
+                "plugin" => local && scope.allows(p, [".cowork/plugins.json"]),
+                _ => false
+            }
+            if !ok { return .Some(.Mcp) }
+        }
+        _ => if m.starts_with("cowork/agentProfiles/") && m != "cowork/agentProfiles/catalog/read" {
+            let local = match m {
+                "cowork/agentProfiles/upsert" => p.get_view("profile") is .Some(v) && unique_object(v) && workspace(v, "scope"),
+                "cowork/agentProfiles/delete" => workspace(p, "scope"),
+                "cowork/agentProfiles/copy" => p.get_view("copy") is .Some(v) && unique_object(v) && workspace(v, "targetScope"),
+                "cowork/agentProfiles/workspaceAvailability/set" => true,
+                _ => false,
+            }
+            if !local || !scope.allows(p, [".cowork/agent-profiles"]) { return .Some(.Profile) }
+        }
+    }
+    match m {
+        "cowork/plugins/install" | "cowork/skills/install" | "cowork/plugins/install/preview" | "cowork/skills/install/preview" => {
+            if loose.value_at(p, "sourceInput") is .Some(source) {
+                let .Some(input) = source.as_str() else { return .Some(.Local) }
+                if !scope.remote(p, input.trim()) { return .Some(.Local) }
+            }
+        }
+        "cowork/import/plugin" | "cowork/import/skill" => {
+            if loose.value_at(p, "sourcePath").is_some() { return .Some(.Local) }
+        }
+        _ => {}
+    }
+    .None
+}

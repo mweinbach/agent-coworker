@@ -1,0 +1,116 @@
+/// Installed programs are supervisor grants. Never search the project, PATH, provider
+/// settings or runtime releases. Startup checks metadata only and runs no program.
+namespace server
+
+/// Capture only the development server's switches before guard_server clears its environment.
+/// In particular, never snapshot a user's provider credentials into the server profile.
+fn launcher_env() -> std.sys.EnvMap needs { std.sys.Env } {
+    let env = std.sys.EnvMap.empty()
+    for name in [
+        "COWORK_HOME_OVERRIDE", "COWORK_BROWSER_ACCESS_TOKEN", "OPENAI_BASE_URL", "COWORK_VERSION",
+        "COWORK_WEB_DESKTOP_SERVICE", "COWORK_DESKTOP_PARENT_MANAGED",
+        "COWORK_DISABLE_RUNTIME", "COWORK_RUNTIME_VERSION", "COWORK_RUNTIME_ARCHIVE_SHA256",
+        "COWORK_RUNTIME_FULL_VERIFY", "COWORK_RUNTIME_ALLOW_NETWORK", "COWORK_RUNTIME_ARCHIVE_PATH", "COWORK_RUNTIME_DIR",
+        "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
+    ] {
+        if std.sys.Env.var(name) is .Some(value) { env = runtime_core.with(env, name, value) }
+    }
+    env
+}
+
+/// --provider-program NAME=/absolute/path takes one file, never arguments or shell text.
+/// The separate --enable-provider grant is checked after parsing, in either order.
+fn select_program(mut args: Args, value: str) -> bool {
+    let .Ok(pair) = try value.split_once("=") else { return false }
+    let .Some(id) = protocol.ProviderId.parse(pair.before) else { return false }
+    if !(id is .ClaudeSdk | .CodexCli | .AntigravityAcp | .Lmstudio) || args.programs.contains(id) { return false }
+    let path = pair.after
+    if path.len() > 4096 || path.contains("\0") || !std.path.is_abs(path) { return false }
+    args.programs.insert(id,path.clone())
+    true
+}
+
+/// Check both the launch spelling and the resolved destination against all grants, including
+/// future children of an approved container. Keep the resolved executable for later turns.
+priv fn installed_program(roots: Roots, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let spelling = config.absolute(raw)
+    let parent = std.path.parent(raw) ?? return .None
+    let .Ok(real) = try std.sys.Fs.resolve(raw) else { return .None }
+    let file = config.canonicalize(real)
+    let .Ok(st) = try std.sys.Fs.lstat(file) else { return .None }
+    if st.kind != .File || st.nlink != 1 || (!(std.os.target() is .Windows) && st.mode & 0o111 == 0) { return .None }
+    let off_limits = [w.path.clone() for w in roots.projects]
+    if roots.container is .Some(dir) { off_limits.push(dir.clone()) }
+    off_limits.push(config.CoworkPaths.of_home(roots.base).root.clone())
+    for (alias,_) in roots.aliases { off_limits.push(alias.clone()) }
+    for root in off_limits {
+        if std.path.is_under_in(flavor, spelling, root) || config.is_inside(root, parent) || config.is_inside(root, file) { return .None }
+    }
+    .Some(file)
+}
+
+/// Claude Code alone owns sign-in in its private folder. Blood never supplies a credential.
+/// The runtime layer sets up Cowork's Codex and Gemini homes.
+fn configure_programs(mut listener: harness.Home, args: Args, roots: Roots, dirs: config.CoworkPaths, version: str) -> bool needs { std.sys.Fs } {
+    let profile = harness.Profile {
+        enabled: args.providers.clone(), paths: .Some(dirs.clone()), connectors: args.allow_provider_settings,
+    }
+    let home = dirs.root
+    // Keep the private directory as the default until the listener binds its own workspace.
+    let env = std.sys.EnvMap.from([
+        ("HOME", home.clone()), ("USERPROFILE", home.clone()), ("PATH", "/usr/bin:/bin"),
+    ]) ?? return false
+    // Construct Programs directly. Programs.ready also searches for programs and can install one.
+    for id in args.programs.keys_view() {
+        let .Some(path) = args.programs.get_view(id) else { return false }
+        let command = installed_program(roots,path) ?? return false
+        match id {
+            .ClaudeSdk => {
+                let dir = agent_runtimes.claude_home(home)
+                if !config.is_confined_below(home,dir) { return false }
+                profile.programs.claude = .Some(providers.ClaudeCode {
+                    command, home: home.clone(), cwd: home.clone(), version: version.clone(),
+                    env: runtime_core.with(env,"CLAUDE_CONFIG_DIR",dir),
+                })
+            }
+            .CodexCli => {
+                if !config.is_confined_below(home,agent_runtimes.codex_home(home)) { return false }
+                profile.programs.codex = .Some(providers.Codex {
+                    command, args: ["app-server", "--listen", "stdio://"], profile: .Cowork,
+                    home: home.clone(), version: version.clone(), env: env.clone(), setup: codex_app_server.Setup { cwd: home.clone() },
+                })
+            }
+            .AntigravityAcp => {
+                if !config.is_confined_below(home,agent_runtimes.antigravity_home(home)) { return false }
+                profile.programs.antigravity = .Some(providers.Antigravity {
+                    command, home: home.clone(), cwd: home.clone(), version: version.clone(), env: env.clone(),
+                })
+            }
+            .Lmstudio => profile.lmstudio_cli = .Some(command)
+            _ => return false
+        }
+    }
+    listener.profile = .Some(profile)
+    bind_program_workspace(mut listener)
+    true
+}
+
+/// A sidecar shares the operator's program grants and private store. Each turn must start
+/// in the workspace bound to that listener, never its parent's working directory.
+fn bind_program_workspace(mut home: harness.Home) {
+    let .Some(profile) = std.mem.replace(mut home.profile,.None) else { return }
+    if std.mem.replace(mut profile.programs.claude,.None) is .Some(c) {
+        c.cwd = home.cwd.clone()
+        profile.programs.claude = .Some(c)
+    }
+    if std.mem.replace(mut profile.programs.codex,.None) is .Some(c) {
+        c.setup.cwd = home.cwd.clone()
+        profile.programs.codex = .Some(c)
+    }
+    if std.mem.replace(mut profile.programs.antigravity,.None) is .Some(a) {
+        a.cwd = home.cwd.clone()
+        profile.programs.antigravity = .Some(a)
+    }
+    home.profile = .Some(profile)
+}

@@ -1,0 +1,97 @@
+namespace mobile_tls
+
+test "the DER leaf, SPKI pins and persisted private identity are stable across restart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cowork-mobile-tls")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = private_store(temp.path())?
+        let now = std.sys.Clock.wall()
+        let first = load_identity(dir, false, now)?
+        defer first.close()
+        assert first.pins.cert_sha256.len() == 64 && first.pins.spki_sha256.len() == 43
+        let key_der = std.enc.base64_decode_vec(first.pins.identity_pub, .UrlNoPad)?
+        assert std.enc.base64_str(std.crypto.sha256(key_der.view_of()), .UrlNoPad) == first.pins.spki_sha256
+        let chain = tls.cfg_chain_pem(saved(dir, CERT_FILE, MAX_PEM)?.view_of())?
+        assert chain.len() == 1
+        let cert = tls.Cert.parse(chain[0].view_of())?
+        assert !cert.ca && cert.key_usage is .Some(usage) && usage.digital_signature && !usage.key_cert_sign
+        assert cert.not_after - cert.not_before == 365 * 86400
+        assert std.enc.hex_32(std.crypto.sha256(chain[0].view_of())) == first.pins.cert_sha256
+        let file = std.bytes.Bytes.from_vec(chain[0].clone())
+        assert file.view_span(cert.spki).eq(key_der.view_of())
+        tls.verify_signature(cert.sig_alg, cert.key, file.view_of(), file.view_span(cert.tbs), file.view_span(cert.signature))?
+        let again = load_identity(dir, false, now)?
+        defer again.close()
+        assert again.pins.cert_sha256 == first.pins.cert_sha256
+        let other = load_identity(private_store(temp.join("other")?)?, false, now)?
+        defer other.close()
+        assert other.pins.identity_pub != first.pins.identity_pub
+        let rotated = load_identity(dir, true, now)?
+        defer rotated.close()
+        assert rotated.pins.identity_pub != first.pins.identity_pub
+        let late = std.time.Timestamp { ns: now.ns + YEAR_NS - 300 * 1_000_000_000 }
+        let renewal = load_identity(dir, false, late)?
+        defer renewal.close()
+        assert renewal.pins.identity_pub != rotated.pins.identity_pub
+    }
+}
+
+test "identity load rejects mismatched keys, future leaves and signature corruption, then repairs a torn pair" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mobile-tls-rotate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = private_store(tmp.path())?
+        let now = std.sys.Clock.wall()
+        let a = load_identity(dir, false, now)?
+        let initial = a.pins.clone()
+        a.close()
+        let cert_pem = saved(dir, CERT_FILE, MAX_PEM)?
+        let old_secret = saved(dir, KEY_FILE, MAX_PEM)?
+        defer old_secret.zeroize()
+        let der = std.bytes.Bytes.from_vec(certificate(dir)?)
+        assert der.len() > 128 && der.len() < MAX_PEM
+        for at in [0u64, 2, 7, 14, 32, der.len() - 1] {
+            assert (try fingerprint(der.view_of()[..at], now)).is_err()
+        }
+        assert (try fingerprint(der.view_of(), std.time.Timestamp { ns: now.ns - 2 * 1_000_000_000 })).is_err()
+        let last = der.len() - 1
+        der.set(last, der.view_of()[last] ^ 1)
+        assert (try fingerprint(der.view_of(), now)).is_err()
+        let next = load_identity(dir, true, now)?
+        defer next.close()
+        let _ = store(dir, KEY_FILE, old_secret.view_of())?
+        let repaired = load_identity(dir, false, now)?
+        defer repaired.close()
+        assert repaired.pins.identity_pub != initial.identity_pub && repaired.pins.identity_pub != next.pins.identity_pub
+        store(dir, CERT_FILE, b"not PEM")?
+        let second = load_identity(dir, false, now)?
+        defer second.close()
+        assert second.pins != repaired.pins
+        store(dir, CERT_FILE, cert_pem.view_of())?
+        store(dir, KEY_FILE, old_secret.view_of())?
+        let old = load_identity(dir, false, now)?
+        defer old.close()
+        assert old.pins == initial
+    }
+}
+
+test "the renewal buffer is strict and never accepts a corrupt leaf" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mobile-tls-renewal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = private_store(tmp.path())?
+        let instant = std.time.Timestamp { ns: 1_777_328_400 * 1_000_000_000 }
+        let a = load_identity(dir, false, instant)?
+        defer a.close()
+        let der = certificate(dir)?
+        let soon = instant.ns + YEAR_NS - RENEW_SECONDS * 1_000_000_000
+        assert fingerprint(der.view_of(), std.time.Timestamp { ns: soon - 1 })? == a.pins
+        assert (try fingerprint(der.view_of(), std.time.Timestamp { ns: soon })).is_err()
+        assert (try fingerprint(der.view_of(), std.time.Timestamp { ns: std.i64.MAX })).is_err()
+        assert (try fingerprint([], instant)).is_err()
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(der)
+        bad.push_byte(0)
+        assert (try fingerprint(bad.view_of(), instant)).is_err()
+    }
+}

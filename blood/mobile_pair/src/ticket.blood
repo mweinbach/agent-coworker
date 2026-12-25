@@ -1,0 +1,125 @@
+/// The QR is a Cowork v1 ticket with the listener's public pins. A fresh listener owns one
+/// ten-minute nonce. Decoding a ticket says nothing about whether it is still usable.
+namespace mobile_pair
+
+pub const PREFIX: str = "cowork-pair://"
+pub const LIFETIME_MS: i64 = 10 * 60 * 1000
+
+pub struct Endpoint {
+    pub hosts: Vec<str>,
+    pub port: u16,
+    pub cert_sha256: str,
+    pub spki_sha256: str,
+    pub identity_pub: str,
+}
+
+@derive(Eq, wire.Json)
+pub struct Ticket {
+    pub v: u64 = 1,
+    pub scheme: str = "h3",
+    pub hosts: Vec<str>,
+    pub port: u64,
+    pub cert_sha256: str,
+    pub spki_sha256: str,
+    pub identity_pub: str,
+    pub nonce: str,
+    pub expires_at: i64,
+}
+
+/// Never include a ticket, token, path or a parser error in a failure.
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidTicket, Random, Store }
+
+fn secret(bytes: u64) -> str needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(bytes) catch { std.os.Errno { .. } => fail Error.Random }
+    let raw = std.crypto.Secret.new(move random)
+    defer std.crypto.Secret.wipe(move raw)
+    std.enc.base64_str(raw.expose_bytes(), .UrlNoPad)
+}
+
+fn digest(text: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .UrlNoPad)
+}
+
+fn equal_secret(a: str, b: str) -> bool {
+    a.len() == b.len() && std.crypto.ct_eq(a, b)
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1_000_000) }
+
+fn issue(endpoint: Endpoint) -> Ticket needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    let ticket = Ticket {
+        hosts: if endpoint.hosts.is_empty() { ["127.0.0.1"] } else { endpoint.hosts.clone() },
+        port: endpoint.port.to_u64(), cert_sha256: endpoint.cert_sha256.clone(),
+        spki_sha256: endpoint.spki_sha256.clone(), identity_pub: endpoint.identity_pub.clone(),
+        nonce: secret(24)?, expires_at: now_ms() + LIFETIME_MS,
+    }
+    normalize(move ticket)?
+}
+
+fn base64url(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn normalize(move t: Ticket) -> Ticket fails { Error } {
+    if t.v != 1 || !(t.scheme is "h3" | "opentunnel") || t.hosts.is_empty()
+        || t.port == 0 || t.port > 65535 || t.expires_at <= 0
+        || t.cert_sha256.len() != 64 || t.spki_sha256.len() != 43 || !base64url(t.spki_sha256)
+        || t.nonce.len() < 22 || !base64url(t.nonce) {
+        fail Error.InvalidTicket
+    }
+    for b in std.bytes.of_str(t.cert_sha256) {
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { fail Error.InvalidTicket }
+    }
+    for host in mut t.hosts {
+        host = host.trim()
+        if host.is_empty() { fail Error.InvalidTicket }
+    }
+    t.identity_pub = t.identity_pub.trim()
+    if t.identity_pub.is_empty() { fail Error.InvalidTicket }
+    move t
+}
+
+pub fn encode_ticket(t: Ticket) -> str fails { Error } {
+    let text = wire.encode(normalize(t.clone())?)
+    let encoded = std.enc.base32_str(std.bytes.of_str(text), .StandardNoPad)
+    "${PREFIX}${std.text.ascii_lower_str(encoded)}"
+}
+
+/// Mobile accepts a scan with upper-case base32 and optional trailing padding.
+pub fn decode_ticket(raw: str) -> Ticket fails { Error } {
+    let text = raw.trim()
+    if !text.starts_with(PREFIX) { fail Error.InvalidTicket }
+    let end = text.len()
+    while end > PREFIX.len() && text.byte(end - 1) == '=' { end -= 1 }
+    let payload = std.text.ascii_upper_str(text[PREFIX.len()..end].clone())
+    let bytes = std.enc.base32_decode_vec(std.bytes.of_str(payload), .StandardNoPad) catch {
+        std.Malformed { .. } => fail Error.InvalidTicket
+    }
+    let value = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => fail Error.InvalidTicket }
+    if !unique_object(value) { fail Error.InvalidTicket }
+    let t = wire.decode<Ticket>(value) catch { wire.Invalid { .. } => fail Error.InvalidTicket }
+    normalize(move t)?
+}
+
+/// Multiple JSON members must not give the policy and the handler two interpretations.
+fn unique_object(v: std.json.Value) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    let seen = std.BTreeMap.new<str, bool>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if seen.contains(key) { return false }
+        seen.insert(key.clone(), true)
+    }
+    true
+}
+
+fn matches_ticket(expected: Ticket, presented: Ticket) -> bool {
+    expected.hosts == presented.hosts && expected.scheme == presented.scheme
+        && expected.port == presented.port && expected.cert_sha256 == presented.cert_sha256
+        && expected.spki_sha256 == presented.spki_sha256 && expected.identity_pub == presented.identity_pub
+        && expected.expires_at == presented.expires_at
+}

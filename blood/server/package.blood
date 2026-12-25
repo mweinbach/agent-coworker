@@ -27,6 +27,8 @@ Package {
         Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "memory_tools", caps: [.Clock, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mobile_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mobile_pair", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "office_files" }
         Dep { name: "office_previews" }

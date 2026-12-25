@@ -1,0 +1,316 @@
+namespace server
+
+test "mobile streams coalesce adjacent deltas from one item and retain lifecycle boundaries" {
+    let d = MobileDevice { epoch: 1, grants: MobileGrants { conversations: true }, peer: Peer { ready: true } }
+    let first = r#"{"method":"item/agentMessage/delta","params":{"threadId":"a","turnId":"u","itemId":"one","delta":"hi"}}"#
+    assert d.send(first)
+    assert d.send(first)
+    assert d.out.frames.len() == 1
+    assert d.send(first.replace("one","two"))
+    assert d.send(r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"u","status":"completed"}}}"#)
+    assert d.send(first)
+    assert d.out.frames.len() == 4
+    assert d.next(10) is .Some(raw) && raw.contains("hihi") && raw.starts_with("data: ") && raw.ends_with("\n\n")
+    assert d.next(12) is .Some(raw) && raw.contains("two")
+    assert d.next(13) is .Some(raw) && raw.contains("turn/completed")
+    assert d.next(14) == .Some("data: $first\n\n")
+    assert d.out.bytes == 0
+}
+
+priv fn paired() -> MobileGrants { MobileGrants { conversations: true, server_requests: true } }
+
+priv fn mobile_sample(dir: str) -> harness.Home {
+    // Reservation requires a configured transport. No test sends a model request.
+    harness.Home { cwd: dir.clone(), root: config.join(dir,"scratch"), provider: .Openai, model: "offline",
+        endpoint: .Some("http://127.0.0.1:1") }
+}
+
+priv fn dispose_mobile(move bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>) { std.sync.Shared.release_mutex(move bridge) }
+priv fn dispose_live(move sticky: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sticky) }
+
+test "mobile opening, stream owner changes, grant invalidation and shutdown isolate each device" {
+    provide { std.sys.Host,std.tasks.PoolTasks,KeptAgents } {
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer dispose_live(move sticky)
+        let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer dispose_mobile(move bridge)
+        let temp = std.r#test.TempDir.with_prefix("mobile-sse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = mobile_sample(temp.path())
+        assert mobile_open(bridge,"",paired()).is_none()
+        assert mobile_open(bridge,"  ",paired()).is_none()
+        assert mobile_open(bridge,"x".repeat(257),paired()).is_none()
+        let .Some(old) = mobile_open(bridge,"phone",paired()) else { assert false; return }
+        assert mobile_poll(home,sticky,bridge,old) == .Some(": cowork events\n\n")
+        let .Some(second) = mobile_open(bridge,"phone",paired()) else { assert false; return }
+        assert old.token != second.token
+        assert mobile_poll(home,sticky,bridge,old).is_none()
+        mobile_disconnect(sticky,bridge,old)
+        assert mobile_poll(home,sticky,bridge,second) == .Some(": cowork events\n\n")
+        assert mobile_poll(home,sticky,bridge,second) == .Some("")
+        assert mobile_open(bridge,"phone",MobileGrants {}).is_none()
+        let .Some(tablet) = mobile_open(bridge,"tablet",paired()) else { assert false; return }
+        mobile_revoke(sticky,bridge,"phone")
+        assert mobile_poll(home,sticky,bridge,second).is_none()
+        assert mobile_poll(home,sticky,bridge,tablet).is_some()
+        let .Some(new) = mobile_open(bridge,"phone",MobileGrants {}) else { assert false; return }
+        mobile_disconnect(sticky,bridge,second)
+        assert mobile_poll(home,sticky,bridge,new) == .Some(": cowork events\n\n")
+        mobile_close_all(sticky,bridge)
+        assert mobile_poll(home,sticky,bridge,new).is_none()
+        assert mobile_poll(home,sticky,bridge,tablet).is_none()
+        assert mobile_open(bridge,"other",paired()).is_none()
+    }
+}
+
+test "mobile queues cap frames and bytes, evict only deltas and signal a required reconnect" {
+    let q = MobileQueue {}
+    for i in 0..MOBILE_FRAMES {
+        assert q.put("item-$i",i == 1)
+    }
+    assert q.put("critical",false)
+    assert q.frames.len() == MOBILE_FRAMES && !q.closed
+    assert q.take() == .Some("item-0")
+    assert q.take() == .Some("item-2")
+    assert q.put("important",false) && q.put("last",false)
+    assert q.put("discardable",true) && !q.closed
+    assert !q.put("overflow",false) && q.closed && q.frames.is_empty() && q.bytes == 0
+    assert !q.put("after shutdown",false)
+    let size = MobileQueue {}
+    assert size.put("x".repeat(MOBILE_BYTES),true)
+    assert size.put("close",false)
+    assert size.frames.len() == 1 && size.bytes == 5
+    assert !size.put("x".repeat(MOBILE_BYTES),false)
+    assert size.closed && size.bytes == 0
+}
+
+test "mobile notices honor grants, muted methods, true SSE boundaries and the idle keepalive" {
+    let peer = Peer { initialized: true, ready: true, muted: ["thread/started"] }
+    let d = MobileDevice { epoch: 9, grants: MobileGrants {}, peer }
+    let changed = r#"{"method":"cowork/workspace/fileChanged","params":{"path":"/scratch/a.txt"}}"#
+    let prompt = r#"{"id":"ask","method":"item/tool/requestUserInput","params":{"threadId":"x"}}"#
+    let message = r#"{"method":"thread/closed","params":{"threadId":"cowork/workspace/fileChanged"}}"#
+    let resolved = r#"{"method":"serverRequest/resolved","params":{"threadId":"x","requestId":"ask"}}"#
+    assert d.send(changed) && d.send(message) && d.send(prompt)
+    assert d.out.frames.is_empty()
+    d.grants.workspace_events = true
+    assert d.send(changed) && d.send(message) && d.send(prompt)
+    assert d.out.take() == .Some(changed.clone())
+    assert d.out.frames.is_empty()
+    d.grants = MobileGrants { conversations: true }
+    assert d.send(message) && d.send(prompt) && d.send(resolved) && d.send(changed)
+    assert d.send(r#"{"method":"thread/started","params":{"thread":{}}}"#)
+    assert d.next(100) == .Some("data: $message\n\n")
+    assert d.next(101) == .Some("")
+    assert d.next(15_000_000_100) == .Some(": keepalive\n\n")
+    d.grants = paired()
+    assert d.send(prompt)
+    assert d.next(15_000_000_101) == .Some("data: $prompt\n\n")
+    assert d.send("{\n  \"method\": \"thread/closed\", \"params\":{\"threadId\":\"x\\n\\ndata: forged\"} }")
+    let .Some(text) = d.next(15_000_000_102) else { assert false; return }
+    assert text.split("\n\n").len() == 2 && text.starts_with("data: {")
+}
+
+const FIRST_MOBILE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"cowork-mobile","version":"1.0.0"},"capabilities":{"experimentalApi":true,"toolRetryLineage":true}}}"#
+const MOBILE_READY: str = r#"{"method":"initialized","params":{}}"#
+
+priv fn ready_mobile(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, device: str, grants: MobileGrants) needs { LiveEffects } {
+    let hello = mobile_rpc(home,sticky,bridge,device,grants,FIRST_MOBILE)
+    assert hello.status == 200 && hello.body.contains(r#""protocolVersion":"0.1""#)
+    assert hello.body.contains(r#""type":"h3""#) && hello.body.contains(r#""protocolMode":"h3""#)
+    assert hello.body.contains(r#""subprotocol":"cowork.jsonrpc.v1""#)
+    assert hello.body.contains(r#""toolRetryLineage":true"#) && !hello.body.contains("websocket")
+    let ack = mobile_rpc(home,sticky,bridge,device,grants,MOBILE_READY)
+    assert ack.status == 202 && ack.body == "" && ack.work.is_none()
+}
+
+priv fn mobile_handshake_case(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>) needs { LiveEffects } {
+    let methods = paired()
+    let ping = r#"{"id":1,"method":"ping"}"#
+    let before = mobile_rpc(home,sticky,bridge,"alpha",methods,ping)
+    assert before.status == 200 && before.body.contains("Not initialized")
+    assert bridge.with_mutex({ mut b => b.devices.is_empty() })
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,MOBILE_READY).status == 202
+    let bad = mobile_rpc(home,sticky,bridge,"alpha",methods,FIRST_MOBILE.replace("cowork-mobile","   "))
+    assert bad.status == 200 && bad.body.contains("error")
+    ready_mobile(home,sticky,bridge,"alpha",methods)
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,FIRST_MOBILE).body.contains("Already initialized")
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,ping).body == r#"{"id":1,"result":{}}"#
+    assert mobile_rpc(home,sticky,bridge,"bravo",methods,ping).body.contains("Not initialized")
+    let .Some(first) = mobile_open(bridge,"alpha",methods) else { assert false; return }
+    assert mobile_poll(home,sticky,bridge,first) == .Some(": cowork events\n\n")
+    assert mobile_poll(home,sticky,bridge,first) == .Some("")
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,ping).body.contains("result")
+    mobile_disconnect(sticky,bridge,first)
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,ping).body.contains("Not initialized")
+    assert sticky.with_mutex({ mut c => c.peers.is_empty() })
+    let .Some(notices) = mobile_open(bridge,"no-params",methods) else { assert false; return }
+    assert mobile_poll(home,sticky,bridge,notices) == .Some(": cowork events\n\n")
+    for (payload,reason) in [
+        (MOBILE_READY.clone(),"Not initialized"), (r#"{"method":"initialize"}"#,"must be sent as a request"),
+        (r#"{"method":"initialized","params":{"unknown":1}}"#,"Invalid initialized"),
+    ] {
+        let rpc = mobile_rpc(home,sticky,bridge,"no-params",methods,payload)
+        assert rpc.status == 202 && rpc.body == ""
+        let error = mobile_poll(home,sticky,bridge,notices)
+        assert error is .Some(s) && s.starts_with("data: ") && s.contains("error") && s.contains(reason)
+    }
+    ready_mobile(home,sticky,bridge,"no-params",methods)
+    assert mobile_rpc(home,sticky,bridge,"no-params",methods,r#"{"method":"unknown-after-ready"}"#).status == 202
+    assert mobile_poll(home,sticky,bridge,notices) == .Some("")
+    mobile_disconnect(sticky,bridge,notices)
+    for raw in [
+        r#"{"id":1,"method":"ping","params":{"depth":{"a":1,"a":2}}}"#, "[]", "null", r#"{"id":null,"method":"ping"}"#, r#"{"id":3,"method":"ping","jsonrpc":"1.0"}"#,
+        r#"{"id":3,"method":"ping","id":4}"#, r#"{"id":2,"result":true,"error":{}}"#,
+        r#"{"method":"ping","unexpected":false}"#, r#"{"id":1.2,"method":"ping"}"#,
+    ] {
+        assert mobile_rpc(home,sticky,bridge,"alpha",methods,raw).status == 400
+    }
+    let excessive: Vec<str> = [r#"{"id":""#,"i".repeat(513),r#"","method":"ping"}"#]
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,std.text.join(excessive,"")).status == 400
+    let method = "m".repeat(257)
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,r#"{"method":"ping"}"#.replace("ping",method)).status == 400
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,r#"{"id":"ignored","result":null}"#).status == 202
+    let deep = "[".repeat(70)
+    deep.push("null")
+    deep.push("]".repeat(70))
+    let nested = r#"{"id":1,"method":"ping","params":VALUE}"#.replace("VALUE",deep)
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods,nested).status == 400
+    assert mobile_rpc(home,sticky,bridge,"alpha",methods," ".repeat(16_777_217)).status == 413
+    assert bridge.with_mutex({ mut b => b.devices.is_empty() })
+}
+
+test "mobile handshake matches native capabilities and optional JSON-RPC version with sticky isolated sessions" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys,tool_files.FileSys,KeptAgents } {
+        let dir = std.r#test.TempDir.with_prefix("mobile-handshake")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = mobile_sample(dir.path())
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer dispose_live(move sticky)
+        let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer dispose_mobile(move bridge)
+        let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        provide { RuntimeResources(base),model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,KeptProviderLogins(.None) } {
+            mobile_handshake_case(home,sticky,bridge)
+        }
+    }
+}
+
+test "granting chat keeps the initialized mobile session and revoking access drops queued output" {
+    let b = MobileBridge {}
+    let blocked = MobileGrants {}
+    let .Some(start) = b.admit("phone",blocked,"hello") else { assert false; return }
+    let _ = b.change("phone") { mut d =>
+        d.peer.ready = true
+        d.peer.initialized = true
+    }
+    b.release_id("phone",start.epoch,"hello")
+    let allowed = paired()
+    assert b.apply_grants("phone",allowed).is_none()
+    assert b.admit("phone",blocked,"stale").is_none()
+    let .Some(next) = b.admit("phone",allowed,"start") else { assert false; return }
+    assert next.ready && next.epoch == start.epoch && next.owner == start.owner
+    let _ = b.change("phone") { mut d =>
+        assert d.send(r#"{"method":"thread/closed","params":{"threadId":"chat"}}"#)
+    }
+    assert b.buffered > 0
+    assert b.apply_grants("phone",blocked).is_some()
+    assert b.devices.is_empty() && b.buffered == 0
+    let .Some(new) = b.admit("phone",blocked,"hello") else { assert false; return }
+    assert !new.ready && new.epoch != start.epoch
+}
+
+test "mobile admission bounds devices, duplicate ids, stale completions, method bodies and retained watches" {
+    provide { std.sys.Host,std.tasks.PoolTasks,KeptAgents } {
+        let b = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer dispose_mobile(move b)
+        let peers = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer dispose_live(move peers)
+        let .Some(first) = mobile_open(b,"first",paired()) else { assert false; return }
+        b.with_mutex { mut table =>
+            let .Some(a) = table.admit("first",paired(),"1") else { assert false; return }
+            assert a.route
+            assert table.admit("first",paired(),"1") is .Some(blocked) && !blocked.route
+            assert table.admit("second",paired(),"1") is .Some(other) && other.route
+            assert table.admit("first",paired(),r#""1""#) is .Some(text) && text.route
+            for n in 2..16 { assert table.admit("first",paired(),"$n") is .Some(req) && req.route }
+            assert table.admit("first",paired(),"17") is .Some(limited) && !limited.route
+            assert table.admit("first",paired(),"") is .Some(notification) && notification.route
+            table.release_id("first",a.epoch,"1")
+            assert table.admit("first",paired(),"1") is .Some(next) && next.route
+            for i in 0..62 { assert table.admit("extra-$i",paired(),"$i").is_some() }
+            assert table.devices.len() == 64 && table.admit("excess",paired(),"id").is_none()
+        }
+        mobile_disconnect(peers,b,first)
+        let .Some(second) = mobile_open(b,"first",paired()) else { assert false; return }
+        b.with_mutex { mut table =>
+            let .Some(ticket) = table.admit("first",paired(),"1") else { assert false; return }
+            assert ticket.route && ticket.epoch != 1
+            table.release_id("first",1,"1")
+            assert table.admit("first",paired(),"1") is .Some(duplicate) && !duplicate.route
+            let _ = table.change("first") { mut d =>
+                for i in 0..64 { follow(mut d.peer,"w$i",0) }
+                let .Ok(watch) = try protocol.read(std.bytes.of_str(r#"{"id":2,"method":"thread/resume","params":{"threadId":"new"}}"#)) else {
+                    assert false; return
+                }
+                assert too_many_watches(d,watch)
+                let .Ok(old) = try protocol.read(std.bytes.of_str(r#"{"id":"resub","method":"thread/resume","params":{"threadId":"w20"}}"#)) else {
+                    assert false; return
+                }
+                assert !too_many_watches(d,old)
+                assert d.send(r#"{"method":"turn/started","params":{}}"#)
+                assert d.out.frames.is_empty()
+            }
+        }
+        assert second.token != first.token
+        mobile_close_all(peers,b)
+        assert b.with_mutex({ mut table => table.devices.is_empty() && table.buffered == 0 })
+    }
+}
+
+test "mobile reasoning summaries never absorb private reasoning or another turn's text" {
+    let d = MobileDevice { epoch: 2, grants: paired(), peer: Peer { ready: true } }
+    let summary = r#"{"method":"item/reasoning/delta","params":{"threadId":"a","turnId":"v","itemId":"reason","mode":"summary","delta":"brief"}}"#
+    assert d.send(summary) && d.send(summary)
+    assert d.send(summary.replace("summary","reasoning"))
+    assert d.send(summary.replace(r#""turnId":"v""#,r#""turnId":"other""#))
+    assert d.send(summary.replace(r#""threadId":"a""#,r#""threadId":"b""#))
+    assert d.out.frames.len() == 4
+    assert d.next(4) is .Some(raw) && raw.contains("briefbrief") && raw.contains("summary")
+    assert d.next(5) is .Some(raw) && raw.contains(r#""mode":"reasoning""#) && !raw.contains("briefbrief")
+}
+
+test "a blocked mobile queue cannot hold up a replacement device or free its output budget on stale disconnect" {
+    provide { std.sys.Host,std.tasks.PoolTasks,KeptAgents } {
+        let b = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer dispose_mobile(move b)
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer dispose_live(move sticky)
+        let tmp = std.r#test.TempDir.with_prefix("mobile-backlog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = mobile_sample(tmp.path())
+        let .Some(busy) = mobile_open(b,"blocked",paired()) else { assert false; return }
+        let .Some(healthy) = mobile_open(b,"healthy",paired()) else { assert false; return }
+        let important = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"i","status":"completed"}}}"#
+        b.with_mutex { mut state =>
+            let _ = state.change("blocked") { mut d =>
+                d.peer.ready = true
+                for _i in 0..MOBILE_FRAMES { assert d.send(important) }
+                assert !d.send(important)
+            }
+            let _ = state.change("healthy") { mut d => d.peer.ready = true; assert d.send(important) }
+            assert state.buffered == important.len()
+        }
+        assert mobile_poll(home,sticky,b,busy).is_none()
+        assert b.with_mutex({ mut state => !state.devices.contains("blocked") && state.buffered == important.len() })
+        let .Some(reopened) = mobile_open(b,"blocked",paired()) else { assert false; return }
+        mobile_disconnect(sticky,b,busy)
+        assert mobile_poll(home,sticky,b,reopened).is_some()
+        assert mobile_poll(home,sticky,b,healthy).is_some()
+        assert mobile_poll(home,sticky,b,healthy) == .Some("data: $important\n\n")
+        assert b.with_mutex({ mut state => state.buffered == 0 })
+        mobile_close_all(sticky,b)
+    }
+}

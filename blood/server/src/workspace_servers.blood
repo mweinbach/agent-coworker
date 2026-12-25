@@ -103,7 +103,7 @@ priv fn close_launch(move seed: Launch) {
 }
 
 fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
-    roots: Roots, managed: bool) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    roots: Roots, managed: bool) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
     let queue = std.sync.Channel.new<WorkspaceCommand>(16)
     defer std.sync.Channel.close_drain(move queue) { move cmd => discard_control(move cmd) }
     scope {
@@ -150,6 +150,7 @@ priv fn supervise(state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients
                 let quit = stop.sink()
                 let child = state.home.clone()
                 child.cwd = entry.path.clone()
+                bind_program_workspace(mut child)
                 child.launch_path = .None
                 child.sandboxed_writes = input.yolo ?? false
                 let request = Launch { project: entry.clone(), home: child, stop }
@@ -212,7 +213,9 @@ priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
     let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: [project] })
     defer std.sync.Shared.release_mutex(move peers)
     scope {
-        let serving = fork { serve_project(server,info,peers,queue) }
+        let serving = fork {
+            provide { DesktopOnly, KeptAgents } { serve_project(server,info,peers,queue) }
+        }
         let _ = ready.try_send("ws://127.0.0.1:${server.port}/ws?coworkBrowserToken=$token")
         let _ = stop.recv() ?? ()
         std.tasks.scope_token().cancel()
@@ -271,12 +274,10 @@ priv fn control(action: str, p: Control, state: Listener, roots: Roots, mut acti
 /// Each listener owns its agents. A receiver, cancellation or workspace shutdown ends
 /// only this pool. Joining it before teardown keeps approvals in their original project.
 priv fn serve_project(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
-    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
-    provide { KeptAgents } {
-        scope {
-            let jobs = fork { agent_workers(state.home,peers) }
-            l.serve_pool { mut c => handle(mut c,state,peers,queue) }
-            jobs.cancel()
-        }
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects, DesktopDevices, AgentPool } {
+    scope {
+        let jobs = fork { agent_workers(state.home,peers) }
+        l.serve_pool { mut c => handle(mut c,state,peers,queue) }
+        jobs.cancel()
     }
 }

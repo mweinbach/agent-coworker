@@ -38,6 +38,35 @@ fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> st
     }))
 }
 
+/// The native desktop serializes absent serde Option fields as null. Preserve
+/// strict schema checks everywhere else, including explicit nulls on updates
+/// where they may clear state. Do not rewrite nested model or tool input.
+fn client_request(method: str, params: Option<std.json.Value>) -> protocol.Request fails { protocol.Fault } {
+    let optional: [str] = match method {
+        "thread/list" => ["limit","offset","projectId","cwd"]
+        "thread/start" => ["provider","model","clientThreadId","creationKey","cwd"]
+        "thread/resume" => ["afterSeq"]
+        "thread/read" => ["includeTurns"]
+        "thread/hydrate" => ["afterSeq","includeTurns"]
+        "thread/fork" => ["environment","title","prompt","model","thinking"]
+        "turn/start" => ["clientMessageId","references","retry","tools"]
+        "cowork/creation/preflight" => ["provider","model","cwd"]
+        "cowork/memory/list" => ["cwd","scope"]
+        "cowork/session/defaults/apply" => ["cwd","threadId","provider","model","enableMcp"]
+        "cowork/session/model/set" => ["provider"]
+        "turn/steer" => ["clientMessageId","references"]
+        "turn/interrupt" => ["turnId","includeSubagents"]
+        _ => return protocol.Request.of(method,params)?
+    }
+    let .Some(.Object { keys, values }) = params else { return protocol.Request.of(method,params)? }
+    let cleaned = std.json.object()
+    for i in 0..keys.len() {
+        if values[i].is_null() && optional.any({ key => key == keys[i] }) { continue }
+        cleaned.push(keys[i],values[i])
+    }
+    protocol.Request.of(method,.Some(cleaned.finish()))?
+}
+
 fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) -> Vec<str> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
     let incoming = protocol.read(std.bytes.of_str(raw)) catch {
         protocol.BadFrame { id, fault } => return [protocol.refuse(id,fault)]
@@ -65,7 +94,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             if !init && !peer.ready {
                 return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.NOT_INITIALIZED,"Not initialized"))]
             }
-            let typed = protocol.Request.of(method, params) catch { e => return [protocol.refuse(.Some(id.clone()), e)] }
+            let typed = client_request(method,params) catch { e => return [protocol.refuse(.Some(id.clone()), e)] }
             if init {
                 let reply = accept(mut peer,id,typed) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
                 return [reply]

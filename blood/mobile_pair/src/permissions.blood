@@ -1,0 +1,94 @@
+/// Grant order is observable. The first missing grant is the one the phone can ask for.
+/// Pass only a validated method and its params. An empty method is a validated client response.
+namespace mobile_pair
+
+@derive(Copy, Eq, wire.Json)
+pub enum Grant { Turns, ServerRequests, ProviderAuth, McpAuth, WorkspaceSettings, Backups, Conversations }
+
+pub fn Permissions.allows(p: Permissions, grant: Grant) -> bool {
+    match grant {
+        .Turns => p.turns,
+        .ServerRequests => p.server_requests,
+        .ProviderAuth => p.provider_auth,
+        .McpAuth => p.mcp_auth,
+        .WorkspaceSettings => p.workspace_settings,
+        .Backups => p.backups,
+        .Conversations => p.conversations,
+    }
+}
+
+/// Client responses require serverRequests even when there is no method. The caller already
+/// decoded the envelope and rejected unknown methods and duplicate parameters.
+pub fn required(method: str, params: std.json.Value) -> Vec<Grant> {
+    match method {
+        "" => return [.ServerRequests],
+        "initialize" | "initialized" | "thread/unsubscribe" | "workspace/list" | "workspace/switch"
+        | "cowork/provider/catalog/read" | "cowork/provider/authMethods/read"
+        | "cowork/provider/status/refresh" | "cowork/provider/capabilities/check"
+        | "cowork/provider/codexAppServer/status" | "cowork/provider/runtime/status"
+        | "cowork/agentProfiles/catalog/read" | "cowork/skills/catalog/read" | "cowork/skills/list"
+        | "cowork/skills/read" | "cowork/skills/installation/read"
+        | "cowork/plugins/catalog/read" | "cowork/plugins/read" => return [],
+        "cowork/session/harnessContext/get" | "cowork/session/agent/list" | "cowork/session/agent/inspect"
+        | "cowork/session/agent/wait" | "thread/list" | "thread/read" | "thread/hydrate"
+        | "thread/resume" | "command/list" => return [.Conversations],
+        "cowork/session/delete" | "cowork/session/title/set" | "cowork/session/harnessContext/set"
+        | "cowork/session/model/set" | "cowork/session/usageBudget/set" | "cowork/session/file/upload"
+        | "thread/fork" | "thread/pinned/set" | "thread/archived/set" | "thread/project/set"
+        | "thread/unread/set" | "thread/section/set" | "thread/section/upsert" | "thread/section/delete"
+        | "command/execute" => return [.Conversations, .Turns],
+        "thread/start" => return [.Turns],
+        "cowork/session/config/set" | "cowork/workspace/bootstrap" | "cowork/conversationImport/sources/list"
+        | "cowork/conversationImport/preview" | "cowork/conversationImport/workspaceMappings/validate" =>
+            return [.WorkspaceSettings, .Conversations],
+        "cowork/session/defaults/apply" => {
+            if loose.value_at(params, "threadId").is_some() { return [.WorkspaceSettings, .Conversations] }
+            return [.WorkspaceSettings]
+        }
+        "cowork/memory/advanced/generate" | "cowork/memory/advanced/folder/generate" =>
+            return [.WorkspaceSettings, .Conversations, .Turns],
+        "cowork/provider/lmstudio/local/start" | "cowork/provider/codexAppServer/update"
+        | "cowork/provider/runtime/update" | "cowork/skills/improvement/run" | "cowork/skills/improvement/restore"
+        | "cowork/connectors/openai-native/list" | "cowork/connectors/openai-native/refresh"
+        | "cowork/workspace/presentation/preview" => return [.WorkspaceSettings, .Turns],
+        "cowork/mcp/list" | "cowork/mcp/servers/read" | "cowork/mcp/server/upsert"
+        | "cowork/mcp/server/delete" | "cowork/mcp/server/setEnabled" => return [.WorkspaceSettings],
+        "cowork/mcp/server/auth/authorize" => return [.McpAuth],
+        _ => {}
+    }
+    if method.starts_with("turn/") { return [.Turns] }
+    if method.starts_with("cowork/session/agent/") { return [.Conversations, .Turns] }
+    if method.starts_with("cowork/conversationImport/") { return [.WorkspaceSettings, .Conversations, .Turns] }
+    if method.starts_with("cowork/provider/auth/") { return [.ProviderAuth] }
+    // Any future MCP connection or authenticated callback can also start a server command.
+    if method.starts_with("cowork/mcp/server/auth/") { return [.McpAuth, .WorkspaceSettings, .Turns] }
+    if method.starts_with("cowork/mcp/") { return [.WorkspaceSettings, .Turns] }
+    if method.starts_with("cowork/backups/") { return [.Backups] }
+    [.WorkspaceSettings]
+}
+
+priv fn permission_required(grant: Grant) -> Reply {
+    let key = json_of(grant)
+    let name = key.as_str() ?? ""
+    Reply {
+        status: 403,
+        body: loose.object([
+            ("error", loose.text("Mobile device permission required: ${name}.")), ("permission", key),
+        ]).encode(),
+    }
+}
+
+pub fn missing(p: Permissions, method: str, params: std.json.Value) -> Option<Reply> {
+    for grant in required(method, params) {
+        if !p.allows(grant) { return .Some(permission_required(grant)) }
+    }
+    .None
+}
+
+/// Check after subscribing and before releasing any frames. Newly granted access is safe.
+/// Previously authorized events must not be replayed after a downgrade.
+pub fn revoked_stream(before: Permissions, after: Permissions) -> Option<Reply> {
+    if before.conversations && !after.conversations { return .Some(permission_required(.Conversations)) }
+    if before.workspace_settings && !after.workspace_settings { return .Some(permission_required(.WorkspaceSettings)) }
+    .None
+}

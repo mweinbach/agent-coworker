@@ -1,0 +1,109 @@
+namespace mobile_tls
+
+test "listener remembers the private port, falls back on collision and isolates homes" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("mobile-tls-ports")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let l = Listener.open_at(home.path(), "localhost", 0)?
+        let wanted = l.port
+        let pins = l.pins.clone()
+        l.close()
+        assert wanted != 0
+        let dir = private_store(home.path())?
+        let reused = Listener.open(home.path(), 0)?
+        defer reused.close()
+        assert reused.port == wanted && reused.pins == pins
+        let fallback = Listener.open(home.path(), wanted)?
+        defer fallback.close()
+        assert fallback.port != wanted && fallback.port != 0
+        assert fallback.pins == pins && preferred_port(dir, 0)? == fallback.port
+        assert preferred_port(dir, wanted)? == wanted
+        let other = Listener.open(home.join("separate")?, 0)?
+        defer other.close()
+        assert other.pins.identity_pub != pins.identity_pub
+        assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
+        for file in [KEY_FILE, CERT_FILE, PORT_FILE, ".listener.lock"] {
+            let st = std.sys.Fs.lstat(std.path.join(dir, file))?
+            assert st.kind is .File && st.mode & 0o777 == 0o600 && st.nlink == 1
+        }
+    }
+}
+
+test "stored port needs a known version and a valid u16" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mobile-tls-config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = private_store(t.path())?
+        assert preferred_port(dir, 0)? == 0
+        for bad in ["", "[]", "{\"version\":2,\"port\":111}", "{\"version\":1,\"port\":65536}", "{\"version\":1,\"port\":-1}", "{\"port\":1}"] {
+            store(dir, PORT_FILE, std.bytes.of_str(bad))?
+            assert preferred_port(dir, 0)? == 0
+            assert preferred_port(dir, 4321)? == 4321
+        }
+        remember_port(dir, 54321)?
+        assert preferred_port(dir, 0)? == 54321
+        let ignored = lock_store(dir)?
+        defer std.sys.Fs.close_quiet(move ignored)
+        let second = try lock_store(dir)
+        match move second {
+            .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+            .Err(e) => assert e == .Storage
+        }
+    }
+}
+
+priv fn refused(home: str, rotate: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net } {
+    match move (try Listener.open(home, 0, rotate)) {
+        .Ok(l) => { l.close(); false }
+        .Err(e) => e == .InvalidHome || e == .Storage
+    }
+}
+
+test "a development home refuses aliases, redirected files and unsafe key modes before any rotation" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mobile-tls-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("dev")?
+        let side = tmp.join("other")?
+        let dir = private_store(home)?
+        let outside = private_store(side)?
+        store(outside, KEY_FILE, b"fixture")?
+        let marker = std.path.join(outside, KEY_FILE)
+        assert refused("", false) && refused(".", false)
+        let alias = tmp.join("linked")?
+        std.sys.Fs.symlink(side, alias)?
+        assert refused(alias, false) && refused("$alias/", true)
+        let target = std.path.join(dir, KEY_FILE)
+        std.sys.Fs.symlink(marker, target)?
+        assert refused(home, false) && refused(home, true)
+        assert (try saved(dir, KEY_FILE, 128)).is_err()
+        std.sys.Fs.remove(target)?
+        store(dir, KEY_FILE, "example")?
+        let fd = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644)?
+        assert refused(home, false) && refused(home, true)
+        let another = tmp.join("unused")?
+        std.sys.Fs.create_dir_mode(another, 0o700)?
+        std.sys.Fs.symlink(outside, std.path.join(another, "mobile-pairing"))?
+        assert refused(another, true)
+        assert saved(outside, KEY_FILE, 64)?.to_str()? == "fixture"
+        assert std.sys.Fs.list(outside)?.len() == 1
+    }
+}
+
+test "the store refuses large and nonregular files and cleans its own temporary files on failure" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mobile-tls-bounds")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = private_store(t.path())?
+        store(dir, KEY_FILE, b"1234")?
+        assert (try saved(dir, KEY_FILE, 3)).is_err()
+        assert saved(dir, KEY_FILE, 4)?.len() == 4
+        std.sys.Fs.create_dir_mode(std.path.join(dir, CERT_FILE), 0o700)?
+        assert (try saved(dir, CERT_FILE, MAX_PEM)).is_err()
+        assert (try store(dir, CERT_FILE, b"does not replace a directory")).is_err()
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}

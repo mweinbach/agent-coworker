@@ -1,0 +1,66 @@
+/// Only the launcher can select a network listener. A DNS lookup, environment
+/// setting, forwarded address or request parameter must never make that choice.
+namespace server
+
+fn browser_bind(host: str) -> Option<model_http.ListenHost> {
+    match host {
+        "127.0.0.1" | "localhost" => .Some(.Loopback)
+        "0.0.0.0" => .Some(.AllIpv4)
+        _ => .None
+    }
+}
+
+/// Report the actual bind separately from the URLs. A local client should still
+/// connect to 127.0.0.1, never to an unspecified address.
+fn browser_host(host: model_http.ListenHost) -> str {
+    host.address(0).ip().text()
+}
+
+priv fn usable_interface(ip: std.sys.Ipv4Addr) -> bool {
+    let first = ip.octets()[0]
+    first > 0 && first != 127 && first < 224
+}
+
+/// Rust lists private IPv4 first, then public and link-local addresses. Only
+/// include interfaces covered by this listener. Loopback is always the fallback.
+fn browser_hints(addresses: [std.sys.Ipv4Addr]) -> std.json.Value {
+    let private_v4: Vec<std.json.Value> = []
+    let public_v4: Vec<std.json.Value> = []
+    let link_local: Vec<std.json.Value> = []
+    for ip in addresses {
+        if !usable_interface(ip) { continue }
+        let b = ip.octets()
+        let text = loose.text(ip.text())
+        if b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) {
+            private_v4.push(move text)
+        } else if b[0] == 169 && b[1] == 254 {
+            link_local.push(move text)
+        } else {
+            public_v4.push(move text)
+        }
+    }
+    private_v4.append_move(move public_v4)
+    private_v4.append_move(move link_local)
+    private_v4.push(loose.text("127.0.0.1"))
+    loose.list(private_v4)
+}
+
+/// Never treat the wildcard, arbitrary DNS names or a port chosen by a request
+/// as authorities for this server. No interface hints are granted on loopback.
+fn browser_authority(host: str, port: u16, addresses: [std.sys.Ipv4Addr], local: bool) -> bool {
+    if host.is_empty() || host.len() > 64 { return false }
+    if local && trusted_authority(host,.Some(port)) { return true }
+    for ip in addresses {
+        if !usable_interface(ip) { continue }
+        let name = ip.text()
+        if host == "${name}:$port" || (port == 80 && host == name) { return true }
+    }
+    false
+}
+
+/// Derive grants only from the accepting listener and the actual TCP peer.
+fn browser_gate(c: model_http.Caller, req: model_http.Asked, port: u16, token: str) -> str
+    needs { std.sys.Net, std.os.Libc } fails { AccessDenied } {
+    if c.listen_host() is .Loopback && req.path != "/rpc" { return gate(req,port,token)? }
+    gate_bound(req,port,token,c.addresses(),c.is_loopback_peer())?
+}

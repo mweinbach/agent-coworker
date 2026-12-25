@@ -1,0 +1,112 @@
+namespace mobile_pair
+
+fn grant(s: Service, id: str, permissions_json: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let info = s.startup()
+    let token = loose.text_at(info, "adminToken") ?? ""
+    s.admin(Admin {
+        method: "PATCH", path: "${TRUSTED_PATH}/${id}/permissions", token,
+        body: "{\"permissions\":${permissions_json}}",
+    })
+}
+
+test "desktop admin applies exact boolean patches and revokes one device or all" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let endpoint = fresh_endpoint()?
+        let s = Service.start(tmp.path(), endpoint)?
+        defer Service.stop(move s)
+        let first = secret(12)?
+        let other = secret(12)?
+        let second = "${other}/phone+"
+        let second_path = "${other}%2Fphone%2B"
+        let a = joined(s, first, secret(32)?)?
+        s.renew(endpoint)?
+        let b = joined(s, second, secret(32)?)?
+        let admin = credential(s.startup(), "adminToken")?
+        assert s.list()?.len() == 2 && s.list()?[0].device_id == second
+        assert s.list()?[1].device_id == first
+        assert s.admin(Admin { method: "GET", path: TRUSTED_PATH, token: a.clone() }).status == 401
+        let patch = grant(s, second_path, r#"{"turns":true,"conversations":true,"providerAuth":true,"serverRequests":true,"mcpAuth":true,"workspaceSettings":true,"backups":true}"#)
+        assert patch.status == 200 && patch.close_device.is_none()
+        let .Some(changed) = patch.changed else { fail Error.Store }
+        assert changed.device_id == second && changed.permissions.turns
+        let wire_summary = json(patch)?.get("trustedDevice")?
+        assert loose.same(wire_summary, json_of(changed))
+        let .Some(after) = s.authorize(b, second) else { fail Error.Store }
+        assert after.permissions == Permissions {
+            turns: true, server_requests: true, provider_auth: true, mcp_auth: true,
+            workspace_settings: true, backups: true, conversations: true,
+        }
+        assert s.authorize(a, first) is .Some(one) && one.permissions == Permissions {}
+        let reduced = grant(s, second_path, r#"{"providerAuth":false,"serverRequests":"false","backups":null,"unknown":true}"#)
+        assert reduced.status == 200 && reduced.close_device.is_none()
+        assert reduced.changed is .Some(device) && !device.permissions.provider_auth && device.permissions.server_requests && device.permissions.backups
+        let lower = grant(s, second_path, r#"{"workspaceSettings":false}"#)
+        assert lower.status == 200 && lower.close_device == .Some(second.clone())
+        let chat = grant(s, second_path, r#"{"conversations":false}"#)
+        assert chat.status == 200 && chat.close_device == .Some(second.clone())
+        assert grant(s, second_path, r#"{"conversations":false}"#).close_device == .Some(second.clone())
+        assert s.authorize(b, second) is .Some(fresh) && !fresh.permissions.conversations && !fresh.permissions.workspace_settings
+        for bad in ["{}", "null", "[]", r#"{"permissions":null}"#, r#"{"permissions":{"turns":true,"turns":false}}"#] {
+            let r = s.admin(Admin { method: "PATCH", path: "${TRUSTED_PATH}/${first}/permissions", token: admin.clone(), body: bad.clone() })
+            assert r.status == 400 && !r.body.contains(admin)
+        }
+        let large = s.admin(Admin { method: "PATCH", path: "${TRUSTED_PATH}/${first}/permissions", token: admin.clone(), body: " ".repeat(MAX_ADMIN_BYTES + 1) })
+        assert large.status == 413 && large.plain
+        assert grant(s, secret(12)?, "{}").status == 404
+        for bad in ["%FF", "%20", "%"] {
+            assert grant(s, bad, "{}").status == 400
+        }
+        let revoke = Admin { method: "DELETE", path: "${TRUSTED_PATH}/${second_path}", token: admin.clone() }
+        let one = s.admin(revoke)
+        assert one.status == 200 && one.close_device == .Some(second.clone())
+        assert json(one)?.get("removed")?.as_bool() == .Some(true)
+        assert json(s.admin(revoke))?.get("removed")?.as_bool() == .Some(false)
+        assert s.authorize(b, second).is_none() && s.connect(b, second).is_none()
+        assert s.authorize(a, first).is_some() && s.list()?.len() == 1
+        let all = s.admin(Admin { method: "DELETE", path: TRUSTED_PATH, token: admin })
+        assert all.status == 200 && all.close_all && json(all)?.get("ok")?.as_bool() == .Some(true)
+        assert s.authorize(a, first).is_none() && s.list()?.is_empty()
+    }
+}
+
+test "restart retains only the session digest, rotation honors the identity and clears stale grants" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = secret(12)?
+        let who = secret(32)?
+        let endpoint = fresh_endpoint()?
+        let (first, prev, former) = {
+            let old = Service.start(tmp.path(), endpoint)?
+            defer Service.stop(move old)
+            let first = joined(old, id, who)?
+            let grant_chat = grant(old, id, r#"{"conversations":true,"turns":true}"#)
+            assert grant_chat.status == 200
+            let prev = old.startup()
+            let former = credential(prev, "adminToken")?
+            (first, prev, former)
+        }
+        let s = Service.start(tmp.path(), endpoint)?
+        defer Service.stop(move s)
+        assert s.ticket(former).status == 401
+        assert s.pair(submit(prev, id, who)).status == 401
+        assert s.authorize(first, id) is .Some(d) && d.permissions.turns && d.permissions.conversations
+        assert credential(s.startup().get("trustedDevice")?, "deviceId")? == id
+        let next = joined(s, id, who)?
+        assert next != first && s.authorize(first, id).is_none()
+        assert s.authorize(next, id) is .Some(same) && same.permissions.turns && same.permissions.conversations
+        assert s.list()?.len() == 1
+        s.renew(endpoint)?
+        let replaced = joined(s, id, secret(32)?)?
+        assert s.authorize(next, id).is_none()
+        assert s.authorize(replaced, id) is .Some(reset) && reset.permissions == Permissions {}
+        assert s.list()?.len() == 1
+        s.renew(endpoint)?
+        let other = secret(12)?
+        let other_session = joined(s, other, who)?
+        assert s.authorize(other_session, other) is .Some(d) && d.permissions == Permissions {}
+        assert s.authorize(other_session, id).is_none() && s.authorize(replaced, other).is_none()
+    }
+}

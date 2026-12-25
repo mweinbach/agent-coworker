@@ -82,6 +82,11 @@ priv fn accepts(reply: std.json.Value) -> bool {
     if reply is .Bool { value } { return value }
     let .Object { keys, values } = reply else { return false }
     if keys.len() < 1 || keys.len() > 2 || (try tool_core.check_shape(reply)).is_err() { return false }
+    if reply.get_view("kind").is_some() {
+        // The native desktop returns the same tagged shape as the receipt.
+        let .Ok(.Approval { approved }) = try wire.decode<protocol.ServerRequestResponse>(reply) else { return false }
+        return approved
+    }
     for i in 0..keys.len() {
         match keys[i] {
             "approved" => if values[i].as_bool() != .Some(true) { return false }

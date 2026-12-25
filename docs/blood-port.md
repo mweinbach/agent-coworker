@@ -34,7 +34,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
-| 8 | `cowork-harness`, `cowork-server`. 8d adds session management, provider and tool hosts, subagents and workspace services | 183,400 |
+| 8 | `cowork-harness`, `cowork-server`. 8e adds pairing, device grants and the mobile transport | 183,400 |
 | 9 | `cowork-cli`, `cowork-release`. Standalone binaries and offline update reader | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
@@ -371,6 +371,12 @@ The 61 built-in entries include separate thread operations and both memory confi
 - A socket owns its subscriptions, Office edits, request ids and agent notices. The listener owns the workspace grants. Runtime, provider and MCP calls run outside the live turn registry lock. No project can enable a provider, choose an arbitrary address for a stored key, enable a runtime download or trust its own MCP servers.
 - Authenticated control routes cover workspace files and Office, skills, plugins, marketplaces, MCP, sign-in, provider settings and additional workspaces named by the launcher. A second workspace has its own loopback listener and browser token. Cold startup claims the development home once, recovers orphaned jobs and reopens the journal.
 - Keep the deprecated Task routes out of this milestone. Use the Rust tests and real clients for all other routes. A branch in a dispatcher is not evidence that the client can use it. Track mobile and native distribution separately until the release tests below pass.
+
+**8e. Mobile and native clients.** The desktop and phone use the same initialized thread peer. The Rust desktop serializes some absent query and creation options as JSON null. The server accepts that representation on those calls. Partial settings updates, approval decisions, tool arguments and required values retain their own schema rules.
+
+- `mobile_pair` owns single-use tickets, trusted devices, revocation and the mobile grant checks. Only the local supervisor receives the administration token. Adding a grant preserves the initialized phone session. Reducing access drops unread events and cancels outstanding work for that device.
+- `mobile_tls` owns the certificate, pins and the optional listener. `server` routes authenticated calls through the same harness as the WebSocket transport. It bounds the per-device event queues and joins the listener on shutdown.
+- Run [the pairing fixture](../blood/README.md#pair-a-phone) against both binaries and the [desktop and phone clients](../blood/interop/clients/README.md) against the Blood listener before trying a real phone. It uses the mobile wire protocol over loopback. It does not exercise a physical device, the public tunnel or a release update.
 
 This is where Blood takes over. We build a complete Blood `cowork-server` from the packages in steps 2 to 7 and swap the whole program.
 

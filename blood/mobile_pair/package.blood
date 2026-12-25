@@ -1,0 +1,12 @@
+/// Pairing and device policy for the opt-in mobile listener. No sockets, environment or TLS.
+Package {
+    name: "mobile_pair"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "loose" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Scheduler]
+}

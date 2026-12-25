@@ -24,6 +24,33 @@ test "one HTTP id cannot initialize another client's peer" {
     }
 }
 
+test "native app null query options behave like omitted fields and required values remain required" {
+    let cases = [
+        ("thread/list", r#"{"cwd":"/work","projectId":null,"offset":null,"limit":null}"#),
+        ("thread/hydrate", r#"{"threadId":"t","afterSeq":null,"includeTurns":true}"#),
+        ("thread/resume", r#"{"threadId":"t","afterSeq":null}"#),
+        ("thread/start", r#"{"clientThreadId":"a","provider":null,"model":null,"creationKey":null}"#),
+        ("cowork/creation/preflight", r#"{"kind":"chat","provider":null,"model":null}"#),
+        ("cowork/memory/list", r#"{"cwd":"/work","scope":null}"#),
+        ("cowork/session/defaults/apply", r#"{"cwd":"/work","model":null,"threadId":null,"provider":null,"enableMcp":null,"config":{"backupsEnabled":true,"toolOutputOverflowChars":null}}"#),
+        ("turn/start", r#"{"threadId":"t","input":"hello","tools":null,"retry":null,"references":null}"#),
+    ]
+    for (method,raw) in cases {
+        let body = std.json.Value.parse(raw)?
+        assert (try client_request(method,.Some(body))).is_ok()
+    }
+    for (method,raw) in [
+        ("thread/list", r#"{"limit":false,"offset":null}"#),
+        ("thread/list", r#"{"limit":0}"#),
+        ("thread/start", r#"{"clientThreadId":""}"#),
+        ("thread/resume", r#"{"threadId":null,"afterSeq":null}"#),
+        ("turn/start", r#"{"threadId":"t","input":null,"tools":null}"#),
+        ("turn/start", r#"{"threadId":"t","input":[{"type":"text","text":null}]}"#),
+    ] {
+        assert (try client_request(method,.Some(std.json.Value.parse(raw)?))).is_err()
+    }
+}
+
 test "either RPC transport can acknowledge initialization with a request and ping a ready peer" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
         let peers = Clients {}

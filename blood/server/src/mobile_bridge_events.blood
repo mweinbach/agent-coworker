@@ -1,0 +1,244 @@
+/// The event reader owns a bounded, non-blocking SSE queue. Adjacent fragments are
+/// interchangeable only within a single item, turn and reasoning mode. A completed item
+/// contains its final text. Never silently discard an approval or a lifecycle boundary.
+namespace server
+
+const MOBILE_FRAMES: u64 = 256
+const MOBILE_BYTES: u64 = 8 * 1024 * 1024
+priv const MERGE_BYTES: u64 = 65_536
+priv const KEEPALIVE_NS: u64 = 15_000_000_000
+
+struct MobileEvent { raw: str, delta: bool = false }
+
+struct MobileQueue {
+    frames: Vec<MobileEvent> = [],
+    bytes: u64 = 0,
+    closed: bool = false,
+}
+
+priv fn fragment(raw: str) -> Option<protocol.Notice> {
+    let .Ok(v) = try std.json.Value.parse(raw) else { return .None }
+    let .Some(name) = loose.string_at(v,"method") else { return .None }
+    let .Some(p) = v.get_view("params") else { return .None }
+    let .Ok(.Some(notice)) = try protocol.Notice.decode(name,p) else { return .None }
+    .Some(notice)
+}
+
+priv fn combined(last: str, next: str) -> Option<str> {
+    if last.len() + next.len() > MERGE_BYTES { return .None }
+    let .Some(a) = fragment(last) else { return .None }
+    let .Some(b) = fragment(next) else { return .None }
+    match (a,b) {
+        (.ItemAgentMessageDelta(x),.ItemAgentMessageDelta(y)) => {
+            if x.thread_id != y.thread_id || x.turn_id != y.turn_id || x.item_id != y.item_id { return .None }
+            let text = x.clone()
+            text.delta.push(y.delta)
+            .Some(protocol.announce(.ItemAgentMessageDelta(text)))
+        }
+        (.ItemReasoningDelta(x),.ItemReasoningDelta(y)) => {
+            if x.thread_id != y.thread_id || x.turn_id != y.turn_id || x.item_id != y.item_id || x.mode != y.mode { return .None }
+            let text = x.clone()
+            text.delta.push(y.delta)
+            .Some(protocol.announce(.ItemReasoningDelta(text)))
+        }
+        _ => .None
+    }
+}
+
+fn MobileQueue.end(mut q: MobileQueue) {
+    q.frames.clear()
+    q.bytes = 0
+    q.closed = true
+}
+
+fn MobileQueue.put(mut q: MobileQueue, raw: str, delta: bool) -> bool {
+    if q.closed { return false }
+    if delta && !q.frames.is_empty() {
+        let i = q.frames.len()-1
+        if q.frames[i].delta && combined(q.frames[i].raw,raw) is .Some(merged) &&
+            q.bytes - q.frames[i].raw.len() + merged.len() <= MOBILE_BYTES {
+            q.bytes -= q.frames[i].raw.len()
+            q.bytes += merged.len()
+            q.frames[i].raw = merged.clone()
+            return true
+        }
+    }
+    if raw.len() > MOBILE_BYTES {
+        if delta { return true }
+        q.end()
+        return false
+    }
+    while q.frames.len() >= MOBILE_FRAMES || raw.len() > MOBILE_BYTES - q.bytes {
+        let i: u64 = 0
+        while i < q.frames.len() && !q.frames[i].delta { i += 1 }
+        if i >= q.frames.len() {
+            if delta { return true }
+            q.end()
+            return false
+        }
+        let .Some(removed) = q.frames.try_remove(i) else { q.end(); return false }
+        q.bytes -= removed.raw.len()
+    }
+    q.bytes += raw.len()
+    q.frames.push(MobileEvent { raw: raw.clone(), delta })
+    true
+}
+
+fn MobileQueue.take(mut q: MobileQueue) -> Option<str> {
+    let .Some(entry) = q.frames.try_remove(0) else { return .None }
+    q.bytes -= entry.raw.len()
+    .Some(move entry.raw)
+}
+
+/// All outward traffic crosses this gate, including replay, agent notices, synchronous
+/// follow-ups and direct transient frames. The transport must revoke on a grant change.
+fn MobileDevice.send(mut d: MobileDevice, frame: str) -> bool {
+    if d.out.closed { return false }
+    if !d.peer.ready { return true }
+    let .Ok(v) = try std.json.Value.parse(frame) else { d.out.end(); return false }
+    let method = loose.string_at(v,"method") ?? ""
+    let request = v.get_view("id").is_some()
+    if method.is_empty() { return true }
+    let workspace = method == "workspace/listChanged" || method.starts_with("cowork/workspace/")
+    if workspace && !d.grants.workspace_events { return true }
+    if !workspace && !d.grants.conversations { return true }
+    if method == "serverRequest/resolved" {
+        if !d.grants.server_requests { return true }
+        if loose.member(v,"params") is .Some(p) && loose.string_at(p,"requestId") is .Some(k) { let _ = d.shown.remove(k) }
+    }
+    if request {
+        if !d.grants.server_requests || !d.grants.conversations { return true }
+    } else if suppressed(d.peer,method) { return true }
+    // SSE frames contain exactly one data line, even for externally formatted JSON.
+    let raw = if frame.contains("\n") || frame.contains("\r") { v.encode() } else { frame.clone() }
+    d.out.put(raw,method == "item/agentMessage/delta" || method == "item/reasoning/delta")
+}
+
+fn MobileDevice.next(mut d: MobileDevice, now: u64) -> Option<str> {
+    if d.out.closed { return .None }
+    if d.hello {
+        d.hello = false
+        d.tick = now
+        return .Some(": cowork events\n\n")
+    }
+    if d.out.take() is .Some(text) {
+        // Mark a challenge visible only when its frame leaves this stream. A failed writer
+        // closes the current owner. A reconnect restores any still-open registry offer.
+        if text.contains(r#""id""#) && (try std.json.Value.parse(text)) is .Ok(value) &&
+            loose.string_at(value,"id") is .Some(key) && value.get_view("method").is_some() {
+            if d.shown.len() >= 128 || key.is_empty() || key.len() > 320 { d.out.end(); return .None }
+            d.shown.insert(key.clone(),true)
+            if loose.member(value,"params") is .Some(p) && loose.string_at(p,"threadId") is .Some(thread) {
+                if d.peer.active == .Some(thread.clone()) { d.peer.waiting = .Some(key.clone()) }
+                for w in mut d.peer.watches {
+                    if w.thread == thread { w.question = .Some(key.clone()) }
+                }
+            }
+        }
+        d.tick = now
+        return .Some("data: $text\n\n")
+    }
+    if now >= d.tick && now - d.tick >= KEEPALIVE_NS {
+        d.tick = now
+        return .Some(": keepalive\n\n")
+    }
+    .Some("")
+}
+
+/// Check the owner again at the actual read. Sending the handshake first is useful to a
+/// client which connects the stream before making its first RPC.
+priv fn MobileBridge.read_stream(mut b: MobileBridge, stream: MobileStream, now: u64) -> Option<str> {
+    let value = b.change(stream.device) { mut d =>
+        if d.stream != stream.token { return Option<str>.None }
+        d.next(now)
+    }
+    value ?? .None
+}
+
+priv struct MobileRead { peer: Peer, revision: u64 }
+
+priv fn MobileBridge.reader(b: MobileBridge, stream: MobileStream) -> Option<MobileRead> {
+    let .Some(d) = b.devices.get_view(stream.device) else { return .None }
+    if d.stream != stream.token || d.out.closed || !d.peer.ready || !d.grants.conversations { return .None }
+    // A journal read takes a snapshot of the subscriptions. It never needs this device's
+    // open office editors, response bodies or turn state.
+    let view = Peer {
+        seen: d.peer.seen, watches: d.peer.watches.clone(), active: d.peer.active.clone(), ready: true,
+        muted: d.peer.muted.clone(), agent_owner: d.peer.agent_owner.clone(),
+    }
+    .Some(MobileRead { peer: view, revision: d.revision })
+}
+
+/// Desktop turns and other mobile peers signal the same journal. A reader never holds the
+/// connection registry while opening the database. A resume or unsubscribe between the read
+/// and commit wins over that batch.
+priv fn mobile_catch_up(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, stream: MobileStream, cursor: MobileRead) needs { harness.Disk } {
+    let view = cursor.peer
+    let stamp = sticky.with_mutex { mut registry => registry.generation }
+    if stamp == view.seen { return }
+    for channel in view.watches {
+        let page: Option<harness.Page> = .None
+        if view.active != .Some(channel.thread.clone()) { page = try harness.since(home,channel.thread,channel.after) }
+        let question = sticky.with_mutex { mut registry => pending(registry,channel.thread,channel.question) }
+        let accepted = bridge.with_mutex { mut b =>
+            b.change(stream.device) { mut d =>
+                if d.stream != stream.token || d.out.closed || d.revision != cursor.revision { return false }
+                for i in 0..d.peer.watches.len() {
+                    if d.peer.watches[i].thread != channel.thread { continue }
+                    if d.peer.watches[i].after != channel.after || d.peer.watches[i].question != channel.question { return false }
+                    if view.active != .Some(channel.thread.clone()) {
+                        let .Some(batch) = page else { d.out.end(); return false }
+                        if batch.health.snapshot_required { d.out.end(); return false }
+                        for frame in batch.frames { if !d.send(frame) { return false } }
+                        d.peer.watches[i].after = batch.through
+                    }
+                    if question is .Some(prompt) && d.grants.server_requests {
+                        if !d.send(prompt.frame) { return false }
+                        // The dequeue operation records delivery for this cursor.
+                    }
+                    return true
+                }
+                false
+            } ?? false
+        }
+        if !accepted { return }
+    }
+    bridge.with_mutex { mut b =>
+        let _ = b.change(stream.device) { mut d =>
+            if d.stream == stream.token && d.revision == cursor.revision {
+                d.peer.seen = stamp
+            }
+        }
+    }
+}
+
+/// Poll at the listener's normal idle cadence. None ends this reader, Some("") asks it to
+/// yield, and any other value is one already framed SSE block. There is no socket writer here.
+fn mobile_poll(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, stream: MobileStream)
+    -> Option<str> needs { harness.Disk,AgentPool } {
+    let now = std.sys.Clock.now()
+    let frame = bridge.with_mutex { mut b => b.read_stream(stream,now) }
+    if frame.is_none() {
+        mobile_disconnect(sticky,bridge,stream)
+        return .None
+    }
+    if frame != .Some("") { return frame }
+    let reader = bridge.with_mutex { mut b => b.reader(stream) }
+    let .Some(snapshot) = reader else { return frame }
+    let state = Peer { ready: true, agent_owner: snapshot.peer.agent_owner.clone(), muted: snapshot.peer.muted.clone() }
+    let mail = agent_events(home,mut state,sticky)
+    if !mail.is_empty() {
+        bridge.with_mutex { mut b =>
+            let _ = b.change(stream.device) { mut d =>
+                if d.peer.agent_owner != snapshot.peer.agent_owner { return }
+                for notice in mail { if !d.send(notice) { break } }
+            }
+        }
+    }
+    mobile_catch_up(home,sticky,bridge,stream,snapshot)
+    let next = bridge.with_mutex { mut b => b.read_stream(stream,now) }
+    if next.is_none() { mobile_disconnect(sticky,bridge,stream) }
+    next
+}

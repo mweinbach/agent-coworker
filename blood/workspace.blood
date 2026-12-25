@@ -107,6 +107,8 @@ Workspace {
         "pdf_tools",
         "tools",
         "harness",
+        "mobile_pair",
+        "mobile_tls",
         "server",
         "client",
         "cli",

@@ -14,7 +14,7 @@ priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home:
     }
     let .Request { id, method, params } = input else { return .None }
     provider_params(method,params)?
-    let .Ok(typed) = try protocol.Request.of(method,params) else { return .None }
+    let .Ok(typed) = try client_request(method,params) else { return .None }
     if typed is .TurnInterrupt(p) {
         let root = sticky.with_mutex { mut clients => interrupt(mut clients,p) }
         let stopped = interrupt_agent_work(p,root)
@@ -59,7 +59,7 @@ fn live_post(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>
 fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
     -> Vec<str> needs { LiveEffects } {
     if peer.ready && !peer.http && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { id,method: "thread/fork",params }) &&
-        (try protocol.Request.of("thread/fork",params)) is .Ok(.ThreadFork(p)) && p.prompt is .Some(prompt) {
+        (try client_request("thread/fork",params)) is .Ok(.ThreadFork(p)) && p.prompt is .Some(prompt) {
         let reply = fork_with_turn(home,p,prompt,peer.agent_owner) catch { error =>
             return [protocol.refuse(.Some(id.clone()),error)]
         }

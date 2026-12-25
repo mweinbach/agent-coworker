@@ -1,0 +1,149 @@
+namespace server
+
+/// Exercise the wildcard selection and real accepts without binding a LAN socket
+/// or enumerating the machine's interfaces. All addresses below are fixtures.
+priv layer BrowserLoopback: std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        assert addr.ip().text() == "0.0.0.0"
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(addr.port()), options)?
+    }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        [std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.from_octets([192,0,2,17])]
+    }
+    ..
+}
+
+test "browser listener requires an exact host selection and keeps connect URLs local" {
+    for name in ["localhost","127.0.0.1"] {
+        let .Some(host) = browser_bind(name) else { assert false; return }
+        assert host is .Loopback && browser_host(host) == "127.0.0.1"
+    }
+    for name in ["","*","::","[::]","::1","0","0.0.0","0.0.0.00"," 0.0.0.0","0.0.0.0:443","0.0.0.0.",
+        "127.1","127.0.0.2","localhost.","192.0.2.17","http://0.0.0.0","0.0.0.0/","0.0.0.0\0","example.org"] {
+        assert browser_bind(name).is_none()
+    }
+    let .Some(all) = browser_bind("0.0.0.0") else { assert false; return }
+    assert all is .AllIpv4 && browser_host(all) == "0.0.0.0"
+    assert browser_hints([]).encode() == r#"["127.0.0.1"]"#
+    let ips: Vec<std.sys.Ipv4Addr> = []
+    for name in ["169.254.1.1","192.0.2.17","192.168.1.2","127.0.0.1","10.1.1.2","0.0.0.0","224.0.0.1"] {
+        ips.push(std.sys.Ipv4Addr.parse(name)?)
+    }
+    assert browser_hints(ips).encode() == r#"["192.168.1.2","10.1.1.2","192.0.2.17","169.254.1.1","127.0.0.1"]"#
+}
+
+priv fn received_status(req: model_http.Asked, token: str, addresses: [std.sys.Ipv4Addr], local: bool) -> u16 {
+    match (try gate_bound(req,2222,token,addresses,local)) {
+        .Ok(_) => 200
+        .Err(e) => e.status
+    }
+}
+
+test "browser listener checks the same token and Origin on every route on a shared bind" {
+    provide { std.sys.Host } {
+        let .Some(token) = fresh_token() else { assert false; return }
+        let .Some(other) = fresh_token() else { assert false; return }
+        let ips = [std.sys.Ipv4Addr.from_octets([192,0,2,17])]
+        for path in ["/cowork/health","/cowork/fs/read","/cowork/fs/create-directory","/cowork/workspaces",
+            "/cowork/desktop/state","/cowork/desktop/workspace/start","/ws","/rpc","/unknown"] {
+            let method: http.Method = if path is "/rpc" | "/cowork/desktop/workspace/start" | "/cowork/fs/create-directory" { .Post } else { .Get }
+            let req = model_http.Asked { path: path.clone(), method, headers: [("host","192.0.2.17:2222")], query: .None }
+            assert received_status(req,token,ips,false) == 401
+            req.headers.push(("x-cowork-browser-token",other.clone()))
+            assert received_status(req,token,ips,false) == 401
+            req.headers.push(("x-cowork-browser-token",token.clone()))
+            assert received_status(req,token,ips,false) == 401
+            req.headers = [("host","192.0.2.17:2222"),("x-cowork-browser-token",token.clone())]
+            assert received_status(req,token,ips,false) == (if path == "/rpc" { 403 } else { 200 })
+            assert received_status(req,token,ips,true) == 200
+            assert received_status(req,token,[],true) == 403
+            assert received_status(req,"",ips,false) == 401
+            for bad in ["http://192.0.2.17:2222","https://untrusted.example","https://localhost:443/",
+                "http://localhost@192.0.2.17","http://localhost.evil","http://localhost:0","http://localhost:65536",""] {
+                let x = req.clone()
+                x.headers.push(("origin",bad.clone()))
+                assert received_status(x,token,ips,false) == 403
+                x.method = .Options
+                assert received_status(x,token,ips,false) == 403
+            }
+        }
+    }
+}
+
+test "browser listener preserves a single WebSocket grant and rejects ambiguous or legacy negotiation" {
+    provide { std.sys.Host } {
+        let .Some(token) = fresh_token() else { assert false; return }
+        let .Some(other) = fresh_token() else { assert false; return }
+        let ips = [std.sys.Ipv4Addr.from_octets([192,0,2,17])]
+        let req = model_http.Asked { method: .Get, path: "/ws", query: .Some("coworkBrowserToken=$token"),
+            headers: [("host","192.0.2.17:2222"), ("origin","http://localhost:5173")] }
+        assert received_status(req,token,ips,false) == 200
+        assert received_status(req,other,ips,false) == 401
+        req.headers.push(("x-cowork-browser-token",other.clone()))
+        assert received_status(req,token,ips,false) == 401
+        for field in ["%70rotocol=legacy","coworkBrowserToken=$token","coworkBrowser%54oken=$other","%","a=&".repeat(64)] {
+            req.query = .Some("coworkBrowserToken=$token&$field")
+            assert received_status(req,token,ips,false) == 400
+        }
+        req.query = .None
+        req.headers.push(("origin","http://localhost:5173"))
+        assert received_status(req,token,ips,false) == 403
+    }
+}
+
+test "browser listener ignores forwarded claims and requires the real local peer for HTTP RPC" {
+    provide { std.sys.Host } {
+        let .Some(token) = fresh_token() else { assert false; return }
+        let ips = [std.sys.Ipv4Addr.from_octets([192,0,2,17])]
+        let req = model_http.Asked { method: .Post, path: "/rpc", query: .None, headers: [
+            ("host","192.0.2.17:2222"), ("x-cowork-browser-token",token.clone()), ("x-forwarded-for","127.0.0.1"),
+            ("forwarded","for=127.0.0.1;host=localhost"), ("x-real-ip","127.0.0.1"), ("origin","http://localhost:5173"),
+        ] }
+        assert received_status(req,token,ips,false) == 403
+        assert received_status(req,token,ips,true) == 200
+        req.path = "/cowork/health"
+        assert received_status(req,token,ips,false) == 200
+        req.headers.push(("host","192.0.2.17:2222"))
+        assert received_status(req,token,ips,false) == 403
+        for host in ["192.0.2.18:2222","192.0.2.17:3333","0.0.0.0:2222","127.0.0.1:2222","localhost:2222",
+            "192.0.2.17:02222","192.0.2.17","192.0.2.17.example:2222","192.0.2.17:2222/a","user@192.0.2.17:2222",
+            "192.0.2.17:2222,127.0.0.1:2222","192.0.2.17:2222\t","192.0.2.17:2222#x","192.0.2.17:2222?".repeat(4096)] {
+            req.headers = [("host",host.clone()),("x-cowork-browser-token",token.clone()),("x-forwarded-host","192.0.2.17:2222")]
+            assert received_status(req,token,ips,false) == 403
+        }
+        assert browser_authority("192.0.2.17",80,ips,false)
+        assert !browser_authority("192.0.2.17:80",2222,ips,false)
+    }
+}
+
+priv fn browser_over_socket(l: model_http.Loopback, token: str, host: str, sent: str) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, model_http.BadRequest } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port),.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd,"GET /cowork/health?host=0.0.0.0 HTTP/1.1\r\nHost: ${host}:${l.port}\r\nOrigin: http://localhost:5173\r\nX-Cowork-Browser-Token: $sent\r\n\r\n")?
+    let .Some(c) = l.next() else { return 0 }
+    defer c.close()
+    let .Some(req) = c.head()? else { return 0 }
+    match (try browser_gate(c,req,l.port,token)) {
+        .Ok(origin) => { assert origin == "http://localhost:5173"; 200 }
+        .Err(e) => e.status
+    }
+}
+
+test "browser listener takes its grant from the socket even if HTTP claims another host" {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(token) = fresh_token() else { assert false; return }
+        let exposed = provide { BrowserLoopback } { model_http.Loopback.open_on(.AllIpv4,0)? }
+        defer exposed.close()
+        assert exposed.listen_host() is .AllIpv4
+        assert browser_hints(exposed.addresses()).encode() == r#"["192.0.2.17","127.0.0.1"]"#
+        let local = model_http.Loopback.open()?
+        defer local.close()
+        assert browser_over_socket(local,token,"127.0.0.1",token)? == 200
+        assert browser_over_socket(local,token,"192.0.2.17",token)? == 403
+        assert browser_over_socket(exposed,token,"127.0.0.1",token)? == 200
+        assert browser_over_socket(exposed,token,"192.0.2.17",token)? == 200
+        let .Some(wrong) = fresh_token() else { assert false; return }
+        assert browser_over_socket(exposed,token,"192.0.2.17",wrong)? == 401
+    }
+}

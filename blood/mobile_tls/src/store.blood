@@ -1,0 +1,82 @@
+/// A development server has an explicit home. Never look at HOME, a system keychain, or
+/// the working directory. These three files use the same paths and formats as the Rust server.
+namespace mobile_tls
+
+priv const CERT_FILE: str = "tls-cert.pem"
+priv const KEY_FILE: str = "tls-key.pem"
+priv const PORT_FILE: str = "listener.json"
+
+fn private_store(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let os = std.path.OsPath.from_str(root)
+    if !os.is_absolute() || root.contains("\0") || os.file_name().is_none() ||
+       std.path.normalize_in(std.path.host_flavor(), root) != root { fail .InvalidHome }
+    let dir = std.path.join(root, "mobile-pairing")
+    try {
+        for path in [root.clone(), dir.clone()] {
+            std.sys.Fs.create_dir_mode(path, 0o700) catch { e => if !(e.kind is .Exists) { fail e } }
+            let st = std.sys.Fs.lstat(path)?
+            if !(st.kind is .Dir) || (st.mode & 0o022) != 0 { fail Error.InvalidHome }
+            if path == dir && st.mode & 0o077 != 0 { fail Error.InvalidHome }
+        }
+    } catch { std.sys.IoError { .. } => fail .Storage, e => fail e }
+    dir
+}
+
+/// Serialize the PEM pair and selected port across concurrent starts. The kernel releases this
+/// lock on close or crash. Never remove the file from underneath another initializer.
+fn lock_store(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_str(std.path.join(dir, ".listener.lock"))
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600) catch { _ => fail .Storage }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage }
+    if !(stat.kind is .File) || stat.nlink != 1 || stat.mode & 0o077 != 0 { fail .Storage }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Storage }
+    move fd
+}
+
+/// A missing file can be initialized. Links, pipes, shared inodes and insecure permissions
+/// are errors even during explicit rotation and port selection.
+fn saved(dir: str, name: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => if e.kind is .NotFound { return std.bytes.Bytes.new() } else { fail .Storage }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage }
+    if !(st.kind is .File) || st.nlink != 1 || st.mode & 0o077 != 0 { fail .Storage }
+    std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { _ => fail .Storage }
+}
+
+/// A key never has even a temporary world-readable name. Don't convert its PEM to text.
+fn store(dir: str, name: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    let tmp = std.path.join(dir, ".${name}.${pid}.${nonce}.tmp")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600) catch { _ => fail .Storage }
+    errdefer { let _ = try std.sys.Fs.remove(tmp) }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if wrote is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        fail .Storage
+    }
+    std.sys.Fs.close(move fd) catch { _ => fail .Storage }
+    std.sys.Fs.rename(tmp, std.path.join(dir, name)) catch { _ => fail .Storage }
+}
+
+@derive(std.Json, Copy)
+priv struct PortConfig { version: u8, port: u16 }
+
+fn preferred_port(dir: str, requested: u16) -> u16 needs { std.sys.Fs } fails { Error } {
+    let file = saved(dir, PORT_FILE, 64 * 1024)?
+    if requested != 0 { return requested }
+    let .Ok(text) = try file.to_str() else { return 0 }
+    let .Ok(cfg) = try std.json.decode<PortConfig>(text) else { return 0 }
+    if cfg.version == 1 { cfg.port } else { 0 }
+}
+
+fn remember_port(dir: str, port: u16) needs { std.sys.Fs } fails { Error } {
+    let data = std.json.encode(PortConfig { version: 1, port })
+    store(dir, PORT_FILE, std.bytes.of_str(data))?
+}

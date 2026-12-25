@@ -102,10 +102,12 @@ test "command prompts carry the review reason and optional fields without the ho
 }
 
 test "an approval requires an unambiguous affirmative response" {
-    for raw in ["true", r#"{"approved":true}"#, r#"{"decision":"accept"}"#, r#"{"decision":"approve","approved":true}"#] {
+    for raw in ["true", r#"{"kind":"approval","approved":true}"#, r#"{"approved":true}"#, r#"{"decision":"accept"}"#, r#"{"decision":"approve","approved":true}"#] {
         assert accepts(decision_json(raw))
     }
     for raw in [
+        r#"{"kind":"approval","approved":false}"#, r#"{"kind":"ask","approved":true}"#,
+        r#"{"kind":"approval"}"#, r#"{"kind":"approval","approved":true,"decision":"reject"}"#,
         "false", "null", r#""yes""#, "1", "{}", r#"{"decision":"decline"}"#,
         r#"{"approved":"true"}"#, r#"{"answer":"yes"}"#, r#"{"approved":true,"decision":"reject"}"#,
         r#"{"approved":true,"decision":"unknown"}"#, r#"{"approved":false,"decision":"accept"}"#,
@@ -130,6 +132,14 @@ test "interruption and loss of the client during approval deny even an affirmati
             assert state.asked.len() == state.resolved.len()
         }
     }
+}
+
+test "a tagged desktop question requires one unambiguous answer" {
+    assert read_answer(decision_json(r#"{"kind":"ask","answer":"blue"}"#),"q") == .Some("blue")
+    for body in [
+        r#"{"kind":"approval","answer":"yes"}"#, r#"{"kind":"ask","answer":""}"#,
+        r#"{"kind":"ask","answer":"blue","answers":{"q":"green"}}"#, r#"{"kind":"ask","answer":false}"#,
+    ] { assert read_answer(decision_json(body),"q").is_none() }
 }
 
 test "structured questions round trip one by one and retain their original keys" {

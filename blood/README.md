@@ -137,6 +137,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `memory_tools/` | `memory_tools` | `crates/cowork-tools/` | Persistent memory, daily files and conversation recall |
 | `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
 | `harness/` | `harness` | `crates/cowork-harness/` | Started. Local Responses turns, durable claims, crash recovery, settings and journal projections |
+| `mobile_pair/` | `mobile_pair` | `crates/cowork-server/src/mobile_h3/` | Single-use tickets, device trust, desktop grants and request policy |
+| `mobile_tls/` | `mobile_tls` | Mobile transport and listener identity | Pinned TLS on a separate opt-in port, request framing and event streams |
 | `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP, workspace files, WebSocket replay, subscriptions, tool approvals and offline provider reads |
 | `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
 | `cli/` | `cli` | `crates/cowork-cli` | Native interactive and one-shot CLI |
@@ -225,7 +227,7 @@ The registry test compares 61 built-in entries across the roles, including the n
 
 ## Try the local server
 
-Step 8d is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
+The Blood server is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -260,6 +262,22 @@ The default allows local file tools and questions. `--enable-tools` adds the ful
 Offline catalog and status queries work with a new home. `--allow-provider-settings` opens the private development settings store. `--enable-provider NAME` opts a specific provider into use. A connection by itself cannot activate a provider. These are startup choices. Leave them off for a fixture run. Sign in to Claude Code through its own application. Do not submit a Claude subscription token to Cowork.
 
 The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers. A manually started server remains available until you stop the process.
+
+### Select a listener and provider programs
+
+The desktop listener starts on loopback. Only an explicit `--host 0.0.0.0` binds all IPv4 interfaces. Startup still reports loopback URLs to the local client. Use `hostHints` to choose an address. This requires a browser access token and an eligible Origin. Sticky HTTP RPC and phone administration remain local. A workspace sidecar always uses loopback. The listener provides plain HTTP, so use the wildcard only on a network you control.
+
+An installed provider program needs both `--enable-provider NAME` and `--provider-program NAME=/absolute/path/to/program`. Use the provider id from the catalog. Programs must be outside the launched workspaces. The server does no program discovery in a repository and captures only its startup settings. Claude Code uses its own CLI sign-in. There is no Cowork field for a Claude subscription token.
+
+### Pair a phone
+
+The regular startup has no phone endpoint. Pass `--mobile-h3 --mobile-h3-host 127.0.0.1 --mobile-h3-port 0` for a local test. To pair across your private network you must select a reachable numeric interface explicitly. The phone service speaks TLS over TCP, even though the existing flag says H3. It does not register a public tunnel. A startup failure stops both listeners. The desktop's private startup record contains a one-time invitation and the administration token. Keep these out of logs, browser pages and support reports. A paired phone starts without access to conversations or turns. Only the desktop can change the grants.
+
+Run the existing client fixture with the development binary built above. It checks both certificate pins, pairing, denial, enabling conversations, listing a new chat and revocation in a disposable home.
+
+```sh
+COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" bun run test ./test/rust-server.mobile-h3.integration.test.ts
+```
 
 ### Reconnect to a thread
 

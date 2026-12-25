@@ -1,0 +1,96 @@
+namespace mobile_pair
+
+const TRUSTED_PATH: str = "/mobile-h3/trusted"
+const MAX_ADMIN_BYTES: u64 = 64 * 1024
+
+priv fn no_route() -> Reply { Reply { status: 404, body: "Not found", plain: true } }
+
+priv fn invalid_id() -> Reply { problem(400, "Invalid device identifier.") }
+priv fn invalid_patch() -> Reply { problem(400, "Invalid permissions payload.") }
+
+/// Path segments are already separated before decoding. A '+' is a literal plus here.
+priv fn decoded_id(raw: str) -> Option<str> {
+    if raw.contains("/") { return .None }
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(raw)) ?? return .None
+    let text = std.bytes.to_str(bytes) ?? return .None
+    let id = text.trim()
+    if id.is_empty() { .None } else { .Some(id) }
+}
+
+priv fn Service.patch(s: Service, id: str, body: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if body.len() > MAX_ADMIN_BYTES { return Reply { status: 413, body: "Payload too large", plain: true } }
+    let value = std.json.Value.parse(body) catch { std.json.Bad { .. } => return invalid_patch() }
+    if !unique_object(value) { return invalid_patch() }
+    let .Some(patch) = value.get_view("permissions") else { return invalid_patch() }
+    if !unique_object(patch) { return invalid_patch() }
+    let changed = s.store.update<Option<(Device, bool)>>() { mut records =>
+        let .Some(i) = records.index(id) else { return (.None, false) }
+        let before = records.trusted_devices[i].permissions
+        records.trusted_devices[i].permissions.patch(patch)
+        let updated = records.trusted_devices[i].summary()
+        // Repeated explicit downgrades must close a stream registered against an older grant.
+        let close = (patch.get_view("conversations") is .Some(v) && v.as_bool() == .Some(false))
+            || (patch.get_view("workspaceSettings") is .Some(v) && v.as_bool() == .Some(false))
+        let changed = before != updated.permissions
+        (.Some((updated, close)), changed)
+    } ?? return unavailable()
+    let .Some((d, close)) = changed else { return problem(404, "Trusted device not found.") }
+    Reply {
+        status: 200, body: loose.object([("trustedDevice", json_of(d))]).encode(),
+        close_device: if close { .Some(id.clone()) } else { .None }, changed: .Some(d),
+    }
+}
+
+priv fn Service.revoke(s: Service, id: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let removed = s.store.update<bool>() { mut records =>
+        let .Some(i) = records.index(id) else { return (false, false) }
+        let _ = records.trusted_devices.try_remove(i)
+        (true, true)
+    } ?? return unavailable()
+    Reply {
+        status: 200, body: loose.object([("ok", loose.flag(true)), ("removed", loose.flag(removed))]).encode(),
+        close_device: .Some(id.clone()),
+    }
+}
+
+priv fn Service.revoke_all(s: Service) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    s.store.update<()>() { mut records =>
+        records.trusted_devices.clear()
+        ((), true)
+    } ?? return unavailable()
+    Reply { status: 200, body: r#"{"ok":true}"#, close_all: true }
+}
+
+pub struct Admin {
+    pub method: str,
+    pub path: str,
+    pub token: str,
+    pub body: str = "",
+}
+
+/// Only for the desktop listener. Pass the raw URL path without query, and the output of
+/// [[bearer]]. The caller drops connections named by close_device or close_all before returning.
+pub fn Service.admin(s: Service, request: Admin) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let Admin { method, path, token, body } = request
+    let ok = s.current.with { mut session => session.admin.eq_str(token) }
+    if !ok { return unauthorized() }
+    if path == TRUSTED_PATH {
+        if method == "GET" {
+            let devices = s.list() ?? return unavailable()
+            return answer(loose.object([("trustedDevices", json_of(devices))]))
+        }
+        if method == "DELETE" { return s.revoke_all() }
+    }
+    if !path.starts_with("${TRUSTED_PATH}/") { return no_route() }
+    let rest = path[TRUSTED_PATH.len() + 1..].clone()
+    if method == "PATCH" && rest.ends_with("/permissions") {
+        let encoded = rest[0..rest.len() - "/permissions".len()].clone()
+        let id = decoded_id(encoded) ?? return invalid_id()
+        return s.patch(id, body)
+    }
+    if method == "DELETE" && !rest.contains("/") {
+        let id = decoded_id(rest) ?? return invalid_id()
+        return s.revoke(id)
+    }
+    no_route()
+}

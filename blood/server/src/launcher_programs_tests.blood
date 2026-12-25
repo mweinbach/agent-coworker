@@ -1,0 +1,186 @@
+/// Only disposable homes, workspaces and executable stand-ins. No provider SDK or account.
+namespace server
+
+test "program selection is an explicit per-provider grant with no arguments" {
+    if std.os.target() is .Windows { return }
+    let .Some(defaults) = options(["--dir", "/work", "--allow-provider-settings", "--enable-provider", "claude-sdk"]) else { assert false; return }
+    assert defaults.programs.is_empty()
+    for value in ["claude-sdk", "claude-sdk=", "claude-sdk=claude", "claude-sdk=./bin/claude", "claude-sdk=~/bin/claude",
+                  "claude-sdk=/a\0b", "claude-sdk-args=/bin/a", "other=/a"] {
+        assert options(["--dir","/work","--enable-provider","claude-sdk","--provider-program",value.clone()]).is_none()
+    }
+    assert options(["--dir","/work","--enable-provider","openai","--provider-program","openai=/a"]).is_none()
+    assert options(["--dir","/work","--provider-program","claude-sdk=/a","--allow-provider-settings"]).is_none()
+    assert options(["--dir","/work","--enable-provider","codex-cli","--provider-program","claude-sdk=/a"]).is_none()
+    assert options(["--dir","/work","--enable-provider","claude-sdk","--provider-program","claude-sdk=/a",
+        "--provider-program=claude-sdk=/b"]).is_none()
+    assert options(["--dir","/work","--enable-provider","claude-sdk","--provider-program","claude-sdk=/a","--provider-args","--login"]).is_none()
+    let .Some(args) = options(["--dir","/work","--provider-program=codex-cli=/bin/local apps/fake=codex", "--enable-provider=codex-cli"]) else { assert false; return }
+    assert args.programs.get_cloned(.CodexCli) == .Some("/bin/local apps/fake=codex")
+}
+
+test "provider paths exclude every workspace, aliases, future children and the private store" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("launcher-grants")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let paths = config.CoworkPaths.of_home("$base/private")
+        paths.create()?
+        for dir in ["work","more","container/next","bin"] { std.sys.Fs.make_dir_all(config.join(base,dir))? }
+        std.sys.Fs.symlink("$base/more","$base/alias")?
+        let args = Args { cwd: "$base/work", allowed: ["$base/alias"], container: .Some("$base/container") }
+        let .Some(roots) = launch_roots(args,"$base/private") else { assert false; return }
+        let command = "$base/bin/fixture"
+        std.sys.write_text(command,"#!/bin/sh\nexit 1\n")?
+        assert installed_program(roots,command).is_none()
+        assert config.set_mode(command,0o700)
+        assert installed_program(roots,command) == .Some(command.clone())
+        std.sys.Fs.symlink(command,"$base/bin/alias")?
+        assert installed_program(roots,"$base/bin/alias") == .Some(command.clone())
+        for dir in ["$base/work","$base/more","$base/container/next",paths.root.clone()] {
+            let file = config.join(dir,"program")
+            std.sys.write_text(file,"#!/bin/sh\nexit 1\n")?
+            assert config.set_mode(file,0o700)
+            assert installed_program(roots,file).is_none()
+            std.sys.Fs.symlink(file,"$base/bin/from-project")?
+            assert installed_program(roots,"$base/bin/from-project").is_none()
+            std.sys.Fs.remove("$base/bin/from-project")?
+            std.sys.Fs.symlink(command,config.join(dir,"wrapper"))?
+            assert installed_program(roots,config.join(dir,"wrapper")).is_none()
+        }
+        assert installed_program(roots,"$base/alias/wrapper").is_none()
+        assert installed_program(roots,"$base/bin").is_none()
+        assert installed_program(roots,"$base/missing").is_none()
+        args.providers = [.ClaudeSdk]
+        args.programs.insert(.ClaudeSdk,command.clone())
+        let home = harness.Home { root: paths.root.clone(), cwd: roots.primary.path.clone(), provider: .Openai, model: "fixture" }
+        std.sys.Fs.symlink(home.cwd,agent_runtimes.claude_home(home.root))?
+        assert !configure_programs(mut home,args,roots,paths,"fixture") && home.profile.is_none()
+        std.os.link(command,"$base/more/hardlink")?
+        assert installed_program(roots,command).is_none()
+    }
+}
+
+priv fn launched_fixture(path: str, selected: [protocol.ProviderId], script: str) -> harness.Home
+    needs { std.sys.Fs } fails { std.sys.IoError, protocol.Fault } {
+    let base = config.canonicalize(path)
+    let home = settings_home(base)?
+    let dirs = config.CoworkPaths.of_home("$base/private")
+    let command = "$base/fake installed=cli"
+    std.sys.write_text(command,"#!/bin/sh\n$script")?
+    assert config.set_mode(command,0o700)
+    let argv: Vec<str> = ["--dir",home.cwd.clone()]
+    for id in selected {
+        argv.push("--provider-program=${id.text()}=$command")
+        argv.push("--enable-provider")
+        argv.push(id.text().clone())
+    }
+    let args = options(argv.view_of()) ?? fail harness.invalid("Invalid launcher arguments.")
+    let roots = launch_roots(args,"$base/private") ?? fail harness.invalid("Invalid launcher roots.")
+    if !configure_programs(mut home,args,roots,dirs,"fixture") { fail harness.invalid("Invalid installed fixture.") }
+    home
+}
+
+test "startup wires installed commands without a probe, login, download or inherited environment" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("launcher-profile")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = launched_fixture(tmp.path(),[.ClaudeSdk,.CodexCli,.AntigravityAcp,.Lmstudio],r#"touch "$HOME/ran"; exit 8"#)?
+            let .Some(p) = home.profile else { assert false; return }
+            let .Some(claude) = p.programs.claude else { assert false; return }
+            let .Some(codex) = p.programs.codex else { assert false; return }
+            let .Some(agy) = p.programs.antigravity else { assert false; return }
+            assert !p.connectors && !p.runtime_updates && p.paths is .Some(paths) && paths.root == home.root
+            assert p.lmstudio_cli == .Some(claude.command.clone())
+            assert claude.args.is_empty() && agy.args.is_empty() && !agy.trusts_project
+            assert codex.args == ["app-server","--listen","stdio://"] && codex.profile == .Cowork && codex.setup.rights.is_none()
+            assert claude.home == home.root && codex.home == home.root && agy.home == home.root
+            assert claude.cwd == home.cwd && codex.setup.cwd == home.cwd && agy.cwd == home.cwd
+            assert claude.env.get("CLAUDE_CONFIG_DIR") == .Some(agent_runtimes.claude_home(home.root))
+            assert codex.env.get("CLAUDE_CONFIG_DIR").is_none() && agy.env.get("CLAUDE_CONFIG_DIR").is_none()
+            for env in [claude.env.clone(),codex.env.clone(),agy.env.clone()] {
+                assert env.get("HOME") == .Some(home.root.clone()) && env.get("PATH") == .Some("/usr/bin:/bin")
+                for item in env.entries_bytes() {
+                    assert std.text.from_utf8_lossy(item.key) is "HOME" | "USERPROFILE" | "PATH" | "CLAUDE_CONFIG_DIR"
+                }
+            }
+            for id in ["claude-sdk","codex-cli","antigravity-acp"] {
+                let .ProviderRuntimeStatus(row) = setting(home,"runtime/status","{\"provider\":\"$id\",\"checkLatest\":true}")? else { assert false; return }
+                assert row.status.available && row.status.command.is_none() && row.status.args.is_none()
+            }
+            assert !(std.sys.Fs.exists(config.join(home.root,"ran")) ?? false)
+            let child = home.clone()
+            child.cwd = config.join(config.canonicalize(tmp.path()),"side")
+            bind_program_workspace(mut child)
+            let .Some(side) = child.profile else { assert false; return }
+            assert side.programs.claude is .Some(c) && c.cwd == child.cwd && c.home == home.root
+            assert side.programs.codex is .Some(c) && c.setup.cwd == child.cwd && c.home == home.root
+            assert side.programs.antigravity is .Some(a) && a.cwd == child.cwd && a.home == home.root
+            assert side.lmstudio_cli == p.lmstudio_cli && child.cwd != home.cwd && claude.cwd == home.cwd
+        }
+    }
+}
+
+test "only an explicit request starts the selected Codex app server with Cowork's own profile" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("launcher-codex")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let fake = r#"
+[ "$HOME" = "$PWD" ] && [ "$CODEX_HOME" = "$HOME/auth/codex-cli" ] || exit 3
+[ "$#" = 3 ] && [ "$1" = app-server ] && [ "$2" = --listen ] && [ "$3" = stdio:// ] || exit 4
+printf yes > "$HOME/started"
+"#
+            fake.push(ACCOUNT_SERVER)
+            let home = launched_fixture(tmp.path(),[.CodexCli],fake)?
+            let started = config.join(home.root,"started")
+            assert !std.sys.Fs.exists(started)?
+            let challenge = r#"{"provider":"codex-cli","methodId":"oauth_cli"}"#
+            let .ProviderAuthAuthorize(start) = setting(home,"auth/authorize",challenge)? else { assert false; return }
+            assert start.event is .ProviderAuthChallenge { challenge: row, .. } && row.url.is_some()
+            assert std.sys.Fs.read_text(started)? == "yes"
+            let .ProviderAuthCallback(end) = setting(home,"auth/callback",challenge)? else { assert false; return }
+            assert end.event.ok
+        }
+    }
+}
+
+test "startup-selected Claude Code can answer a turn with its own private profile" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("launcher-turn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fake = r#"
+[ "$CLAUDE_CONFIG_DIR" = "$HOME/auth/claude-sdk" ] && [ "$PATH" = /usr/bin:/bin ] || exit 3
+[ "$1" = --print ] || exit 4
+printf '%s' "$PWD" > "$HOME/ran"
+IFS= read -r init || exit 5
+IFS= read -r request || exit 6
+printf '%s\n' '{"type":"assistant","session_id":"fixture","message":{"id":"one","content":[{"type":"text","text":"Offline result."}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture","result":"","usage":{"input_tokens":2,"output_tokens":1}}'
+"#
+        let home = launched_fixture(tmp.path(),[.ClaudeSdk],fake)?
+        home.provider = .ClaudeSdk
+        home.model = "claude-sonnet-4-6"
+        let job = hosted_job(home)?
+        let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer release_host_frames(move frames)
+        provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()), RuntimeResources(base), HostFrames(frames.share()), harness.NoSteering } {
+            provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
+                        let done = run_with_hosts(home,job)?
+                        assert done.result.success && done.result.text == "Offline result."
+                        assert std.sys.Fs.read_text(config.join(home.root,"ran"))? == home.cwd
+                    }
+                }
+            }
+        }
+        assert !std.sys.Fs.exists(config.join(home.root,"auth/connections.json"))?
+    }
+}

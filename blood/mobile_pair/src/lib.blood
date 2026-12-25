@@ -1,0 +1,178 @@
+/// Lifecycle for the opt-in mobile service. Share one borrowed Service across the listener,
+/// desktop administration and event streams. Stop it after every user of the service has joined.
+/// The caller owns the isolated Cowork root and supplies the pins of its active listener.
+/// There is deliberately no environment, network, TLS, RPC or logging capability here.
+/// Compared with Rust, reject duplicate grant fields and workspace escapes before
+/// routing. The desktop explicitly selects the listener. No directory discovery
+/// or public relay is started while issuing a ticket.
+namespace mobile_pair
+
+/// Explicit outputs only. Never log a listening event, ticket, request or response body.
+/// Only body and status go on the wire. The remaining fields notify the connection owner.
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+    pub plain: bool = false,
+    pub close_device: Option<str> = .None,
+    pub close_all: bool = false,
+    pub changed: Option<Device> = .None,
+}
+
+fn answer(value: std.json.Value) -> Reply { Reply { status: 200, body: value.encode() } }
+
+fn problem(status: u16, error: str) -> Reply {
+    Reply { status, body: loose.object([("error", loose.text(error))]).encode() }
+}
+
+pub fn unauthorized() -> Reply { problem(401, "Unauthorized.") }
+
+fn unavailable() -> Reply { problem(500, "Trusted device store unavailable.") }
+
+/// An absent or malformed Authorization header returns the empty string, never a valid token.
+pub fn bearer(header: str) -> str {
+    let line = header.trim()
+    if line.len() <= 7 || !line.is_char_boundary(7) || !std.text.eq_ignore_ascii_case(line[0..7], "Bearer ") { return "" }
+    line[7..].trim()
+}
+
+priv struct Session {
+    expected: Ticket,
+    admin: std.Redacted<str>,
+    consumed: bool = false,
+    issued_ns: u64,
+}
+
+pub struct Service {
+    priv store: Store,
+    priv current: std.sync.Mutex<Session>,
+}
+
+priv fn new_session(endpoint: Endpoint) -> Session needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    Session {
+        expected: issue(endpoint)?, admin: std.Redacted.new(secret(32)?), issued_ns: std.sys.Clock.now(),
+    }
+}
+
+/// root is the absolute private .cowork directory from config.CoworkPaths.of_home(home).
+/// A failed or corrupt store never silently becomes a new empty trust database.
+pub fn Service.start(root: str, endpoint: Endpoint) -> Service needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = new_session(endpoint)?
+    let store = Store.open(root)?
+    let _ = store.read()?
+    Service { store, current: std.sync.Mutex.new(move session) }
+}
+
+pub fn Service.stop(move service: Service) {
+    let Service { current, .. } = move service
+    let _ = std.sync.Mutex.into_inner(move current)
+}
+
+priv fn url_of(t: Ticket) -> str {
+    let host = t.hosts[0]
+    let shown = if host.contains(":") && !host.starts_with("[") { "[${host}]" } else { host.clone() }
+    "https://${shown}:${t.port}"
+}
+
+/// The private desktop listening event. This is the one place the owner receives the admin token.
+/// Publish only to the owning desktop, never in health checks, device listings or diagnostics.
+pub fn Service.startup(s: Service) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let devices = s.list() ?? []
+    let latest = if devices.is_empty() { std.json.Value.Null } else { json_of(devices[0]) }
+    s.current.with { mut session =>
+        let t = session.expected
+        loose.object([
+            ("url", loose.text(url_of(t))), ("port", std.json.Value.from_u64(t.port)),
+            ("hostHints", json_of(t.hosts)), ("ticket", loose.text(encode_ticket(t) ?? "")),
+            ("adminToken", loose.text(session.admin.expose().to_owned())), ("certSha256", loose.text(t.cert_sha256)),
+            ("spkiSha256", loose.text(t.spki_sha256)), ("identityPub", loose.text(t.identity_pub)),
+            ("nonce", loose.text(t.nonce)), ("expiresAt", std.json.Value.from_i64(t.expires_at)),
+            ("trustedDevice", latest), ("trustedDevices", json_of(devices)),
+        ])
+    }
+}
+
+/// A local desktop can replace its spent or expired ticket without restarting the listener.
+/// The previous ticket and its admin token expire together. Existing sessions are unchanged.
+pub fn Service.renew(s: Service, endpoint: Endpoint) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let next = new_session(endpoint)?
+    s.current.with { mut session => session = next.clone() }
+}
+
+pub fn Service.health(_s: Service, open_tunnel: bool) -> Reply {
+    answer(loose.object([("ok", loose.flag(true)), ("h3", loose.flag(false)), ("openTunnel", loose.flag(open_tunnel))]))
+}
+
+pub fn Service.ticket(s: Service, token: str) -> Reply {
+    s.current.with { mut session =>
+        if !session.admin.eq_str(token) { return unauthorized() }
+        answer(loose.object([("ticket", json_of(session.expected))]))
+    }
+}
+
+fn json_of<T: wire.Json>(value: T) -> std.json.Value {
+    std.json.Value.parse(wire.encode(value)) catch { std.json.Bad { .. } => .Null }
+}
+
+/// The service never returns the stored identity or session hash.
+pub fn Service.list(s: Service) -> Vec<Device> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    s.store.read()?.summaries()
+}
+
+/// Re-read before every dispatch and again after installing a streaming subscription.
+/// Require both the bearer and x-cowork-mobile-device-id, including after a reconnect.
+pub fn Service.authorize(s: Service, token: str, device_id: str) -> Option<Device> needs { std.sys.Fs, std.sys.Clock } {
+    if token.is_empty() || device_id.trim().is_empty() { return .None }
+    let records = s.store.read() ?? return .None
+    let .Some(i) = records.matches(token, device_id) else { return .None }
+    .Some(records.trusted_devices[i].summary())
+}
+
+/// As for /events. Authorization alone never rewrites a device on every request or heartbeat.
+pub fn Service.connect(s: Service, token: str, device_id: str) -> Option<Device> needs { std.sys.Fs, std.sys.Clock } {
+    if token.is_empty() || device_id.trim().is_empty() { return .None }
+    let now = config.now_iso()
+    s.store.update<Option<Device>>() { mut records =>
+        let .Some(i) = records.matches(token, device_id) else { return (.None, false) }
+        records.trusted_devices[i].last_connected_at = .Some(now.clone())
+        (.Some(records.trusted_devices[i].summary()), true)
+    } ?? .None
+}
+
+priv fn invalid_pair() -> Reply { problem(400, "Invalid pairing request.") }
+
+priv fn expired() -> Reply { problem(401, "Pairing session expired.") }
+
+priv fn Session.consume(mut session: Session, t: Ticket, nonce: str) -> Option<Reply> needs { std.sys.Clock } {
+    let expected = session.expected
+    let elapsed = std.sys.Clock.now().checked_sub(session.issued_ns) ?? return .Some(expired())
+    if session.consumed || !equal_secret(expected.nonce, nonce) || !equal_secret(nonce, t.nonce)
+        || now_ms() > expected.expires_at || elapsed > LIFETIME_MS.to_u64() * 1_000_000 {
+        return .Some(expired())
+    }
+    if !matches_ticket(expected, t) { return .Some(invalid_pair()) }
+    // Never reissue a consumed nonce, including when the write or the response later fails.
+    session.consumed = true
+    .None
+}
+
+pub fn Service.pair(s: Service, body: str) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if body.len() > 16 * 1024 * 1024 { return invalid_pair() }
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return invalid_pair() }
+    if !unique_object(v) { return invalid_pair() }
+    let raw = loose.text_at(v, "ticket") ?? return invalid_pair()
+    let nonce = loose.text_at(v, "nonce") ?? return invalid_pair()
+    let id = trimmed(v, "deviceId") ?? return invalid_pair()
+    let identity = trimmed(v, "identityPub") ?? return invalid_pair()
+    let name = trimmed(v, "displayName")
+    let decoded = decode_ticket(raw) ?? return invalid_pair()
+    let result = s.current.with { mut session => session.consume(decoded, nonce) }
+    if result is .Some(refusal) { return refusal }
+    let token = secret(32) ?? return unavailable()
+    let summary = s.store.update<Device>() { mut records =>
+        (records.remember(id, identity, name, token), true)
+    } ?? return problem(500, "Failed to persist trusted device.")
+    Reply {
+        status: 200, body: loose.object([("sessionToken", loose.text(token)), ("trustedDevice", json_of(summary))]).encode(),
+        close_device: .Some(id), changed: .Some(summary),
+    }
+}

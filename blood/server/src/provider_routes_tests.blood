@@ -73,6 +73,22 @@ test "runtime status reports offline availability without checking or downloadin
     }
 }
 
+test "reading native connectors without a launcher grant returns a scoped signed-out catalog" {
+    provide { std.sys.Host } {
+        let home = offline_home()
+        let method = "cowork/connectors/openai-native/list"
+        let request = client_request(method,.Some(loose.object([("cwd",loose.text("/work"))])))?
+        let .Some(.ConnectorsOpenaiNativeList(catalog)) = offline_provider_route(home,request,"desk")? else {
+            assert false
+            return
+        }
+        assert catalog.event.session_id == "desk" && !catalog.event.authenticated
+        assert catalog.event.connectors.is_empty() && catalog.event.enabled_connector_ids.is_empty()
+        let elsewhere = client_request(method,.Some(loose.object([("cwd",loose.text("/elsewhere"))])))?
+        assert (try offline_provider_route(home,elsewhere,"desk")) is .Err(protocol.Fault { code: -32602, .. })
+    }
+}
+
 test "offline capabilities use the loopback workspace and never claim an endpoint check" {
     provide { std.sys.Host } {
         let .ProviderCapabilitiesCheck(own) = provider_read("capabilities/check", r#"{"baseUrl":"  ","refresh":true}"#)? else { assert false; return }

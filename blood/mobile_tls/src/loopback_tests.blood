@@ -1,0 +1,399 @@
+/// No trust store outside the test, DNS or external process. The test client pins the exact
+/// leaf loaded from this temporary home and negotiates TLS over an ephemeral loopback port.
+namespace mobile_tls
+
+@derive(Copy)
+priv struct Unexpected {}
+
+priv fn connect(port: u16, trust: [u8], advertise: bool = true) -> tls.io.Stream needs { Socket, std.sys.Random } fails { Unexpected } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(trust) catch { _ => fail Unexpected {} }
+    let name = tls.ServerName.parse("127.0.0.1") catch { _ => fail Unexpected {} }
+    let protocols: Vec<str> = if advertise { ["h2", "http/1.1"] } else { [] }
+    let cfg = tls.ClientConfig { server_name: name, roots, alpn: protocols }
+    let nonce: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut nonce)
+    random_into(mut nonce) catch { _ => fail Unexpected {} }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => fail Unexpected {} }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail Unexpected {}
+    } }
+    let h = tls.io.Handshake.client_manual(cfg, move fd, nonce, std.sys.Clock.wall())
+    let .Some(stream) = negotiate(move h, deadline(5 * SECOND)) else { fail Unexpected {} }
+    let selected: Option<str> = if advertise { .Some("http/1.1") } else { .None }
+    if stream.alpn() != selected { stream.close(); fail Unexpected {} }
+    stream
+}
+
+priv fn round_trip(port: u16, trust: [u8], parts: [str]) -> str needs { Socket, std.sys.Random } fails { Unexpected } {
+    let stream = connect(port, trust)?
+    defer stream.close()
+    let until = deadline(5 * SECOND)
+    for piece in parts {
+        if !write(mut stream, std.bytes.of_str(piece), until) { fail Unexpected {} }
+    }
+    let out = std.bytes.Bytes.new()
+    while out.len() < 128 * 1024 && receive(mut stream, mut out, until) {}
+    if !stream.peer_closed() { fail Unexpected {} }
+    out.into_str() catch { _ => fail Unexpected {} }
+}
+
+priv fn route(mut c: Connection, req: Request) needs { Socket } {
+    if req.path == "/auto-end" {
+        if c.begin() { let _ = c.send(": end\n\n") }
+        return
+    }
+    if req.path == "/events" {
+        if c.begin() && c.send("data: first\n\n") && c.send(": ping\n\n") { let _ = c.finish() }
+        return
+    }
+    if req.method == "POST" && req.path == "/rpc" && req.query == .Some("n=7") && req.header("X-Test") == .Some("one") {
+        let _ = c.answer(200, "application/json", req.body)
+        return
+    }
+    let _ = c.answer(404, "text/plain", "Not found")
+}
+
+fn certificate(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, tls.ServerConfigError } {
+    let pem = saved(dir, CERT_FILE, MAX_PEM)?
+    let chain = tls.cfg_chain_pem(pem.view_of())?
+    if chain.is_empty() { fail Error.Identity }
+    chain[0].clone()
+}
+
+test "HTTPS loopback advertises HTTP/1.1, dispatches requests and streams chunked events" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.with_prefix("cowork-mobile-loop")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let l = Listener.open(home.path(), 0)?
+        defer l.close()
+        assert l.port > 0
+        let trust = certificate(private_store(home.path())?)?
+        let (reply, events) = scope {
+            let worker = fork { l.serve { mut c, req => route(mut c, req) } }
+            let reply = try round_trip(l.port, trust.view_of(), [
+                "PO", "ST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nx-TEST: one\r\nContent-Length: 7\r\n\r\n{\"n\":", "7}",
+            ])
+            let events = try round_trip(l.port, trust.view_of(), ["GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            (reply, events)
+        }
+        let text = reply?
+        assert text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert text.contains("Content-Type: application/json\r\n") && text.ends_with("\r\n\r\n{\"n\":7}")
+        let output = events?
+        assert output.contains("Content-Type: text/event-stream\r\n")
+        assert output.ends_with("\r\n\r\nd\r\ndata: first\n\n\r\n8\r\n: ping\n\n\r\n0\r\n\r\n")
+    }
+}
+
+priv fn http_cases(cases: [str]) -> Vec<str> needs { Socket, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { std.sys.IoError, Error, tls.ServerConfigError, Unexpected } {
+    let temp = std.r#test.TempDir.with_prefix("mobile-tls-http")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let l = Listener.open(temp.path(), 0)?
+    defer l.close()
+    let trust = certificate(private_store(temp.path())?)?
+    let results: Vec<Result<str, Unexpected>> = []
+    scope {
+        let worker = fork { l.serve { mut c, req => route(mut c, req) } }
+        for text in cases { results.push(try round_trip(l.port, trust.view_of(), [text.clone()])) }
+        std.tasks.scope_token().cancel()
+        worker.join_ok()
+    }
+    let out: Vec<str> = []
+    for result in move results { out.push(result?) }
+    out
+}
+
+test "ambiguous framing and repeated credentials never reach the route" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let line = "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\n"
+        let replies = http_cases([
+            "${line}Authorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n",
+            "${line}X-Cowork-Mobile-Device-Id: a\r\nx-cowork-mobile-device-id: b\r\n\r\n",
+            "${line}Content-Length: 3\r\nContent-Length: 3\r\n\r\nbad",
+            "${line}Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "${line}Content-Length: 0, 0\r\n\r\n",
+            "${line}Transfer-Encoding: chunked\r\n\r\nX\r\n",
+            "${line}Host: other\r\n\r\n",
+            "${line} folded: no\r\n\r\n",
+            "${line}Content-Length: 0\r\n\r\nGET /events HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /events HTTP/1.1\r\n\r\n",
+        ])?
+        assert replies.len() == 10
+        for text in replies { assert text.starts_with("HTTP/1.1 400 ") }
+    }
+}
+
+test "absolute header and body bounds apply to declared sizes and transfer coding before allocation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let prefix = "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\n"
+        let results = http_cases([
+            "${prefix}Content-Length: 16777217\r\nExpect: 100-continue\r\n\r\n",
+            "${prefix}Transfer-Encoding: chunked\r\n\r\n1000001\r\n",
+            "${prefix}X-Long: ${std.text.repeat("v", http.MAX_HEAD)}\r\n\r\n",
+            "${prefix}Content-Length: 18446744073709551616\r\n\r\n",
+            "${prefix}Expect: unsupported\r\n\r\n",
+            "GET /events HTTP/1.0\r\nHost: localhost\r\n\r\n",
+        ])?
+        assert results.len() == 6
+        assert results[0].starts_with("HTTP/1.1 413 ") && !results[0].contains("100 Continue")
+        assert results[1].starts_with("HTTP/1.1 413 ")
+        assert results[2].starts_with("HTTP/1.1 431 ")
+        assert results[3].starts_with("HTTP/1.1 400 ") || results[3].starts_with("HTTP/1.1 413 ")
+        assert results[4].starts_with("HTTP/1.1 417 ")
+        assert results[5].starts_with("HTTP/1.1 505 ")
+    }
+}
+
+test "incremental chunk framing handles fragmented lines, trailers and UTF-8 bodies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-tls-chunks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = Listener.open(temp.path(), 0)?
+        defer l.close()
+        let trust = certificate(private_store(temp.path())?)?
+        let output = scope {
+            let worker = fork { l.serve { mut c, req => route(mut c, req) } }
+            let response = try round_trip(l.port, trust.view_of(), [
+                "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "3\r", "\n{\"n\r\n7;foo=bar\r\n\":\"é\"}\r", "\n0\r\nX-Test: two\r\n\r\n",
+            ])
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            response
+        }
+        let reply = output?
+        assert reply.starts_with("HTTP/1.1 200 OK") && reply.ends_with("{\"n\":\"é\"}")
+        assert reply.contains("Content-Length: 10\r\n")
+    }
+}
+
+test "connection shut down drains pending handshakes and clients waiting in the request head" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-tls-idle")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = Listener.open(temp.path(), 0)?
+        defer l.close()
+        let trust = certificate(private_store(temp.path())?)?
+        let one = std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)?
+        defer std.sys.Net.close_quiet(move one)
+        let another = std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)?
+        defer std.sys.Net.close_quiet(move another)
+        let begin = std.sys.Clock.now()
+        let result = scope {
+            let worker = fork { l.serve { mut c, req => route(mut c, req) } }
+            let client = try round_trip(l.port, trust.view_of(), ["GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+            let hanging = try connect(l.port, trust.view_of())
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            match move hanging {
+                .Ok(stream) => stream.close()
+                .Err(_) => fail Unexpected {}
+            }
+            client
+        }
+        assert result?.ends_with("0\r\n\r\n")
+        assert std.sys.Clock.now() - begin < 5 * SECOND
+    }
+}
+
+test "TLS clients pinned to the old leaf fail after forced rotation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mobile-tls-pin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = private_store(tmp.path())?
+        let l = Listener.open(tmp.path(), 0)?
+        l.close()
+        let old = certificate(dir)?
+        let listener = Listener.open(tmp.path(), 0, true)?
+        defer listener.close()
+        let pinned = certificate(dir)?
+        let (wrong, right) = scope {
+            let worker = fork { listener.serve { mut c, req => route(mut c, req) } }
+            let wrong = try round_trip(listener.port, old.view_of(), ["GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+            let right = try round_trip(listener.port, pinned.view_of(), ["GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            (wrong, right)
+        }
+        assert wrong.is_err()
+        assert right?.starts_with("HTTP/1.1 200 OK\r\n")
+    }
+}
+
+test "response framing forbids a second answer or a content type split across lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-tls-head")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = Listener.open(temp.path(), 0)?
+        defer l.close()
+        let trust = certificate(private_store(temp.path())?)?
+        let (head, accepted) = scope {
+            let worker = fork {
+                l.serve { mut c, req =>
+                    if !c.answer(200, "text/plain\r\nAnother: header", "never") && !c.send("too early") {
+                        if req.method == "HEAD" && !c.begin() {
+                            let _ = c.answer(200, "text/plain", "hidden body")
+                        } else {
+                            let _ = c.answer(202, "application/json", "")
+                        }
+                        let _ = c.answer(200, "text/plain", "again")
+                        let _ = c.begin()
+                    }
+                }
+            }
+            let head = try round_trip(l.port, trust.view_of(), ["HEAD /probe HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+            let accepted = try round_trip(l.port, trust.view_of(), ["POST /probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"])
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            (head, accepted)
+        }
+        let no_body = head?
+        assert no_body.contains("Content-Length: 11\r\n") && no_body.ends_with("\r\n\r\n")
+        assert !no_body.contains("Another:") && !no_body.contains("hidden body") && !no_body.contains("again")
+        let empty = accepted?
+        assert empty.starts_with("HTTP/1.1 202 Accepted\r\n") && empty.contains("Content-Length: 0\r\n")
+        assert empty.ends_with("\r\n\r\n")
+    }
+}
+
+priv fn until_text(mut stream: tls.io.Stream, mut data: std.bytes.Bytes, marker: str, until: u64) -> bool needs { Socket } {
+    while data.len() < 8192 {
+        if (try data.to_str()) is .Ok(text) && text.contains(marker) { return true }
+        if !receive(mut stream, mut data, until) { return false }
+    }
+    false
+}
+
+/// Do not let the route write the second message until the client has seen the first one.
+/// A buffered response masquerading as a stream would hit the deadline here.
+priv fn first_chunk(port: u16, trust: [u8], gate: std.sync.Latch) -> str needs { Socket, std.sys.Random } fails { Unexpected } {
+    let client = connect(port, trust, false)?
+    defer client.close()
+    let until = deadline(5 * SECOND)
+    let events = std.bytes.Bytes.new()
+    if !write(mut client, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n", until) ||
+       !until_text(mut client, mut events, "data: first\n\n", until) { fail Unexpected {} }
+    gate.count_down()
+    if !until_text(mut client, mut events, "data: next\n\n", until) { fail Unexpected {} }
+    while events.len() < 16384 && receive(mut client, mut events, until) {}
+    if !client.peer_closed() { fail Unexpected {} }
+    events.into_str() catch { _ => fail Unexpected {} }
+}
+
+test "SSE delivers before completion, clients without ALPN can negotiate and TLS closes cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mobile-tls-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = Listener.open(tmp.path(), 0)?
+        defer l.close()
+        let der = certificate(private_store(tmp.path())?)?
+        let gate = std.sync.Latch.new(1)
+        let answer = scope {
+            let worker = fork {
+                l.serve { mut c, req =>
+                    if req.path == "/events" && c.begin() && c.send("data: first\n\n") {
+                        if gate.wait_timeout(std.time.millis(4000)) && !c.disconnected() && c.send("data: next\n\n") {
+                            let _ = c.finish()
+                        }
+                    }
+                }
+            }
+            let result = try first_chunk(l.port, der.view_of(), gate)
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            result
+        }
+        let text = answer?
+        assert text.ends_with("c\r\ndata: next\n\n\r\n0\r\n\r\n")
+    }
+}
+
+priv fn continue_body(port: u16, trust: [u8]) -> str needs { Socket, std.sys.Random } fails { Unexpected } {
+    let client = connect(port, trust)?
+    defer client.close()
+    let until = deadline(5 * SECOND)
+    let output = std.bytes.Bytes.new()
+    if !write(mut client, "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n", until) ||
+       !until_text(mut client, mut output, "100 Continue\r\n\r\n", until) ||
+       !write(mut client, "{\"n\":7}", until) { fail Unexpected {} }
+    while output.len() < 8192 && receive(mut client, mut output, until) {}
+    if !client.peer_closed() { fail Unexpected {} }
+    output.into_str() catch { _ => fail Unexpected {} }
+}
+
+test "expect continue sends the interim answer without waiting for a permitted upload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mobile-tls-expect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = Listener.open(tmp.path(), 0)?
+        defer l.close()
+        let der = certificate(private_store(tmp.path())?)?
+        let answer = scope {
+            let worker = fork { l.serve { mut c, req => route(mut c, req) } }
+            let result = try continue_body(l.port, der.view_of())
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            result
+        }
+        let text = answer?
+        assert text.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
+        assert text.ends_with("\r\n\r\n{\"n\":7}")
+    }
+}
+
+test "cancelling the listener interrupts a stalled streaming writer before its own deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-tls-writer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = Listener.open(temp.path(), 0)?
+        defer l.close()
+        let trust = certificate(private_store(temp.path())?)?
+        let started = std.sync.Latch.new(1)
+        let chunk = std.text.repeat("a", 128 * 1024)
+        let since = std.sys.Clock.now()
+        let ok = scope {
+            let worker = fork {
+                l.serve { mut c, req =>
+                    if req.method == "GET" && c.begin() {
+                        started.count_down()
+                        for _ in 0..256 {
+                            if !c.send(chunk) { break }
+                        }
+                    }
+                }
+            }
+            let connected = try connect(l.port, trust.view_of())
+            let okay = match move connected {
+                .Err(_) => { std.tasks.scope_token().cancel(); worker.join_ok(); false }
+                .Ok(s) => {
+                    let sent = write(mut s, "GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n", deadline(3 * SECOND))
+                    let ready = sent && started.wait_timeout(std.time.millis(3000))
+                    std.tasks.scope_token().cancel()
+                    worker.join_ok()
+                    s.close()
+                    ready
+                }
+            }
+            okay
+        }
+        assert ok && std.sys.Clock.now() - since < 6 * SECOND
+    }
+}
+
+test "a multi-record fixed upload is preserved and returning from an SSE route finishes the stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = std.text.repeat("β", 37 * 1024 + 1)
+        let replies = http_cases([
+            "POST /rpc?n=7 HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\nContent-Length: ${text.len()}\r\n\r\n$text",
+            "GET /auto-end HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ])?
+        assert replies.len() == 2
+        assert replies[0].starts_with("HTTP/1.1 200 OK\r\n") && replies[0].ends_with("\r\n\r\n$text")
+        assert replies[1].ends_with("\r\n\r\n7\r\n: end\n\n\r\n0\r\n\r\n")
+    }
+}

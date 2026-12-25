@@ -1,0 +1,54 @@
+namespace mobile_pair
+
+fn release_service(move owner: std.sync.Shared<Service>) {
+    std.sync.Shared.release_with(move owner) { move s => Service.stop(move s) }
+}
+
+test "simultaneous submissions of the same QR have exactly one winner" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let instance = Service.start(tmp.path(), fresh_endpoint()?)?
+        let owner = std.sync.Shared.new(move instance)
+        defer release_service(move owner)
+        let id = secret(12)?
+        let identity = secret(32)?
+        let payload = owner.with { s => submit(s.startup(), id, identity) }
+        scope {
+            let request = payload.clone()
+            let contender = fork {
+                let other = owner.share()
+                defer release_service(move other)
+                other.with { s => s.pair(request).status }
+            }
+            let mine = owner.with { s => s.pair(payload).status }
+            let theirs = contender.join_ok()
+            assert (mine == 200 && theirs == 401) || (mine == 401 && theirs == 200)
+        }
+        assert owner.with({ s => s.authorize("", id).is_none() })
+        assert owner.with({ s => (s.list() ?? []).len() }) == 1
+    }
+}
+
+test "independent listeners can grant different permissions at the same time without losing either patch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let local = Service.start(tmp.path(), fresh_endpoint()?)?
+        defer Service.stop(move local)
+        let id = secret(12)?
+        let token = joined(local, id, secret(32)?)?
+        let other = Service.start(tmp.path(), fresh_endpoint()?)?
+        let owner = std.sync.Shared.new(move other)
+        defer release_service(move owner)
+        scope {
+            let concurrent = fork {
+                owner.with { one => grant(one, id, r#"{"conversations":true}"#).status }
+            }
+            let current = grant(local, id, r#"{"turns":true}"#)
+            assert concurrent.join_ok() == 200 && current.status == 200
+        }
+        let .Some(device) = local.authorize(token, id) else { fail Error.Store }
+        assert device.permissions == Permissions { conversations: true, turns: true }
+    }
+}

@@ -1,0 +1,116 @@
+/// TLS 1.3 over TCP. The mobile pairing scheme is called h3 for historical reasons.
+/// This uses portable Blood TLS and the local certificate store. No system key importer
+/// or external tunnel runs at startup. Use only in an opt-in development build.
+namespace mobile_tls
+
+@derive(Eq, Show, Copy)
+pub enum Error { InvalidHome, Identity, Entropy, Storage, InvalidHost, Listen }
+
+@derive(Eq)
+pub struct Pins {
+    pub cert_sha256: str,
+    pub spki_sha256: str,
+    pub identity_pub: str,
+}
+
+/// Copy the public port and pins before starting a worker. Keep the owned listener alive until
+/// serve has returned, then call close once. A request or a stream never owns the signing key.
+pub struct Listener {
+    priv socket: std.os.Fd,
+    priv server: std.sync.Mutex<tls.TlsServer>,
+    pub pins: Pins,
+    pub port: u16,
+}
+
+/// Bind to IPv4 loopback. Zero requests the last successful port, then an ephemeral port.
+pub fn Listener.open(root: str, port: u16, rotate: bool = false) -> Listener
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net } fails { Error } {
+    Listener.open_at(root, "127.0.0.1", port, rotate)?
+}
+
+/// Only the explicit startup host selects the interface. No discovery, DNS or wildcard fallback.
+pub fn Listener.open_at(root: str, host: str, port: u16, rotate: bool = false) -> Listener
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net } fails { Error } {
+    let ip = std.sys.IpAddr.parse(if host == "localhost" { "127.0.0.1" } else { host }) catch { _ => fail .InvalidHost }
+    let dir = private_store(root)?
+    let lock = lock_store(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let preferred = preferred_port(dir, port)?
+    let fd = bind(ip, preferred)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Listen }
+    let at = std.sys.Net.local_port(fd) catch { _ => fail .Listen }
+    let creds = load_identity(dir, rotate, std.sys.Clock.wall())?
+    errdefer creds.close()
+    remember_port(dir, at)?
+    let Credentials { server, pins } = move creds
+    Listener { socket: move fd, server: std.sync.Mutex.new(move server), pins, port: at }
+}
+
+priv fn bind(ip: std.sys.IpAddr, preferred: u16) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let options = std.sys.ListenOptions {}
+    std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, preferred), options) catch {
+        e => {
+            if preferred == 0 || !(e.kind is .Other { code } && code == std.os.EADDRINUSE) { fail .Listen }
+            std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, 0), options) catch { _ => fail .Listen }
+        }
+    }
+}
+
+/// Call after joining serve. Consumes both owned handles, including the TLS signing key.
+pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { socket, server, .. } = move l
+    std.sys.Net.close_quiet(move socket)
+    std.sync.Mutex.into_inner(move server).close()
+}
+
+/// Fixed acceptors bound simultaneous handshakes, request buffers and long-lived event streams.
+/// The caller cancels its surrounding scope to wake the listening socket and all pending I/O.
+/// Keep long-lived handlers cancellation-aware too. Each handler gets one decoded request
+/// and can respond once with answer(), or stream SSE with begin(), send() and finish().
+pub fn Listener.serve(l: Listener, each: |mut Connection, Request| -> ())
+    needs { Socket, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..16 {
+            tasks.push(fork {
+                while l.next() is .Some(hs) {
+                    if negotiate(move hs, deadline(HANDSHAKE_NS)) is .Some(stream) {
+                        let c = Connection { stream }
+                        if request(mut c) is .Some(req) { each(mut c, req) }
+                        c.close()
+                    }
+                }
+            })
+        }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
+/// TlsServer is linear. Hold the lock for one non-blocking accept and creating a handshake
+/// handle, never for peer I/O. Each handle then owns its own share of the TLS configuration.
+fn Listener.next(l: Listener) -> Option<tls.io.Handshake> needs { Socket, std.sys.Random } {
+    while !std.tasks.scope_cancelled() {
+        let accepted = l.server.with { mut server =>
+            try {
+                let fd = std.sys.Net.accept_nonblocking(l.socket)?
+                let seed: [u8; 32] = [0; 32]
+                defer std.crypto.Wipe.wipe_in_place(mut seed)
+                if (try random_into(mut seed)) is .Err(_) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail std.sys.io(.Invalid, "random")
+                }
+                tls.io.Handshake.server_manual(server, move fd, seed)
+            }
+        }
+        match move accepted {
+            .Ok(hs) => return .Some(hs)
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(50)) }
+            }
+        }
+        if !wait_for(l.socket.borrow(), READABLE, .None) { break }
+    }
+    .None
+}

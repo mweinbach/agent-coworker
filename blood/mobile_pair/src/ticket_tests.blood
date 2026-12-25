@@ -1,0 +1,84 @@
+namespace mobile_pair
+
+fn fresh_endpoint() -> Endpoint needs { std.sys.Random } fails { Error } {
+    Endpoint {
+        hosts: [" 127.0.0.1 ", "::1"], port: 4143,
+        cert_sha256: std.enc.hex_str(std.crypto.sha256(secret(32)?)),
+        spki_sha256: digest(secret(32)?), identity_pub: secret(32)?,
+    }
+}
+
+test "v1 QR matches the mobile pins, names, base32 and ten minute expiry" {
+    provide { std.sys.Host } {
+        let endpoint = fresh_endpoint()?
+        let before = now_ms()
+        let t = issue(endpoint)?
+        assert t.expires_at >= before + LIFETIME_MS && t.expires_at <= now_ms() + LIFETIME_MS
+        assert t.nonce.len() == 32 && base64url(t.nonce)
+        assert t.hosts[0] == "127.0.0.1"
+        let qr = encode_ticket(t)?
+        assert qr.starts_with("cowork-pair://") && !qr.contains("=") && qr == std.text.ascii_lower_str(qr)
+        let value = json_of(t)
+        assert value.len() == 9
+        assert value.get("v")?.as_u64() == .Some(1)
+        assert value.get("scheme")?.as_str() == .Some("h3")
+        assert value.get("port")?.as_u64() == .Some(4143)
+        assert value.get("certSha256")?.as_str() == .Some(endpoint.cert_sha256.clone())
+        assert value.get("spkiSha256")?.as_str() == .Some(endpoint.spki_sha256.clone())
+        assert value.get("identityPub")?.as_str() == .Some(endpoint.identity_pub.clone())
+        assert value.get("expiresAt")?.as_i64() == .Some(t.expires_at)
+        assert value.get("nonce")?.as_str() == .Some(t.nonce.clone())
+        let scanned = decode_ticket(qr)?
+        assert equal_secret(scanned.nonce, t.nonce) && matches_ticket(scanned, t)
+        let upper = std.text.ascii_upper_str(qr[PREFIX.len()..].clone())
+        assert decode_ticket("  ${PREFIX}${upper}=== ")?.hosts == t.hosts
+    }
+}
+
+test "invalid, unknown or repeated QR fields refuse to pair" {
+    provide { std.sys.Host } {
+        for input in ["", PREFIX, "https://example.invalid/", "${PREFIX}***", "${PREFIX}74", "${PREFIX}pnpq"] {
+            assert (try decode_ticket(input)).is_err()
+        }
+        let t = issue(fresh_endpoint()?)?
+        let json = wire.encode(t)
+        for prefix in [r#""other":1,"#, r#""v":1,"#, r#""scheme":"h3","#] {
+            let raw = "{${prefix}${json[1..]}"
+            let body = std.enc.base32_str(std.bytes.of_str(raw), .StandardNoPad)
+            assert (try decode_ticket("${PREFIX}${body}")).is_err()
+        }
+        let copy = t.clone()
+        copy.scheme = "opentunnel"
+        assert decode_ticket(encode_ticket(copy)?)?.scheme == "opentunnel"
+        copy.scheme = "ws"
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.v = 2
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.port = 65_536
+        assert (try encode_ticket(copy)).is_err()
+        copy.port = 0
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.hosts = []
+        assert (try encode_ticket(copy)).is_err()
+        copy.hosts = [" "]
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.cert_sha256 = "A".repeat(64)
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.spki_sha256 = "+".repeat(43)
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.identity_pub = " "
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.nonce = secret(9)?
+        assert (try encode_ticket(copy)).is_err()
+        copy = t.clone()
+        copy.expires_at = 0
+        assert (try encode_ticket(copy)).is_err()
+    }
+}

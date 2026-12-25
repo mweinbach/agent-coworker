@@ -1,5 +1,5 @@
-/// The browser guard runs before filesystem, RPC, sidecar and WebSocket dispatch. Unlike
-/// Rust, do not enable nonlocal hosts or reflect opaque origins in a CORS header.
+/// The browser guard runs before filesystem, RPC, sidecar and WebSocket dispatch.
+/// Sharing a listener never widens the browser Origin or token policy.
 namespace server
 
 fn fresh_token() -> Option<str> needs { std.sys.Random } {
@@ -113,8 +113,12 @@ priv fn browser_query(raw: str) -> Option<BrowserQuery> {
 struct AccessDenied { status: u16, reason: str }
 
 fn gate(req: model_http.Asked, port: u16, token: str) -> str fails { AccessDenied } {
+    gate_bound(req,port,token,[],true)?
+}
+
+fn gate_bound(req: model_http.Asked, port: u16, token: str, addresses: [std.sys.Ipv4Addr], local: bool) -> str fails { AccessDenied } {
     let host = one(req,"host") ?? ""
-    if !trusted_authority(host,.Some(port)) { fail AccessDenied { status: 403, reason: "Forbidden host" } }
+    if !browser_authority(host,port,addresses,local) { fail AccessDenied { status: 403, reason: "Forbidden host" } }
     let origin = one(req,"origin") ?? ""
     if req.headers.any({ h => h.0 == "origin" }) && !browser_origin(origin) &&
         origin != "null" && origin != "file://" {
@@ -130,5 +134,6 @@ fn gate(req: model_http.Asked, port: u16, token: str) -> str fails { AccessDenie
         let browser = origin != "" || req.headers.any({ h => h.0 == "sec-fetch-site" && std.text.ascii_lower_str(h.1) == "cross-site" })
         fail AccessDenied { status: 401, reason: if browser { "Unauthorized browser access" } else { "Unauthorized server access" } }
     }
+    if req.path == "/rpc" && !local { fail AccessDenied { status: 403, reason: "Loopback HTTP RPC is restricted to local clients." } }
     origin
 }

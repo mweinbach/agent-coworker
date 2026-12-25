@@ -1,0 +1,152 @@
+namespace mobile_pair
+
+priv fn decision(s: Scope, method: str, text: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let p = std.json.Value.parse(text)?
+    let .Some(r) = check_in(unrestricted(), method, p, s) else { return "allow" }
+    loose.text_at(json(r)?, "reason") ?? "bad"
+}
+
+priv fn test_scope(dir: str) -> Scope needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = config.join(dir, ".cowork")
+    let cwd = config.join(dir, "project")
+    config.ensure_private_dir(root)?
+    std.sys.Fs.make_dir_all(cwd)?
+    Scope { root, cwd }
+}
+
+test "global, absent or ambiguous destinations are desktop only; workspace destinations require confirmation" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = test_scope(tmp.path())?
+        let workspace_only = r#"{"scope":"workspace"}"#
+        let denied = [
+            ("cowork/plugins/delete", "userPluginConfigReadOnly"),
+            ("cowork/skills/install", "userSkillConfigReadOnly"),
+            ("cowork/agentProfiles/delete", "userAgentProfileConfigReadOnly"),
+            ("cowork/memory/upsert", "userMemoryReadOnly"),
+            ("cowork/mcp/server/setEnabled", "userMcpConfigReadOnly"),
+        ]
+        for (method, why) in denied {
+            assert decision(s, method, "{}")? == why
+            assert decision(s, method, r#"{"scope":"user","targetScope":"user","source":"user"}"#)? == why
+        }
+        for method in ["cowork/plugins/enable", "cowork/plugins/disable", "cowork/plugins/checkUpdate",
+            "cowork/plugins/update", "cowork/plugins/delete", "cowork/memory/upsert", "cowork/memory/delete",
+            "cowork/agentProfiles/delete"] {
+            assert decision(s, method, workspace_only)? == "allow"
+        }
+        for (method, params) in [
+            ("cowork/plugins/install", r#"{"targetScope":"workspace"}"#),
+            ("cowork/skills/install", r#"{"targetScope":"project"}"#),
+            ("cowork/skills/installation/copy", r#"{"targetScope":"project"}"#),
+            ("cowork/import/skill", r#"{"targetScope":"workspace"}"#),
+            ("cowork/import/plugin", r#"{"targetScope":"workspace"}"#),
+            ("cowork/agentProfiles/upsert", r#"{"profile":{"scope":"workspace"}}"#),
+            ("cowork/agentProfiles/copy", r#"{"copy":{"targetScope":"workspace"}}"#),
+            ("cowork/agentProfiles/workspaceAvailability/set", "{}"),
+            ("cowork/mcp/server/delete", "{}"),
+            ("cowork/mcp/server/upsert", r#"{"source":"workspace"}"#),
+            ("cowork/mcp/server/setEnabled", r#"{"source":"workspace"}"#),
+            ("cowork/mcp/server/setEnabled", r#"{"source":"plugin","pluginScope":"workspace"}"#),
+        ] {
+            assert decision(s, method, params)? == "allow"
+            assert check(unrestricted(), method, std.json.Value.parse(params)?).is_some()
+        }
+        let mismatched = loose.object([("scope", loose.text("workspace")), ("cwd", loose.text(tmp.path()))])
+        assert decision(s, "cowork/plugins/delete", mismatched.encode())? == "userPluginConfigReadOnly"
+        let alias = Scope { root: s.root.clone(), cwd: tmp.path() }
+        assert decision(alias, "cowork/memory/upsert", workspace_only)? == "userMemoryReadOnly"
+        assert decision(alias, "cowork/plugins/enable", workspace_only)? == "userPluginConfigReadOnly"
+        assert decision(s, "cowork/mcp/server/delete", r#"{"source":"user"}"#)? == "userMcpConfigReadOnly"
+        assert decision(s, "cowork/mcp/server/setEnabled", r#"{"source":"plugin"}"#)? == "userMcpConfigReadOnly"
+        assert decision(s, "cowork/mcp/server/setEnabled", r#"{"source":"workspace","pluginScope":"user"}"#)? == "userMcpConfigReadOnly"
+        assert decision(s, "cowork/agentProfiles/future", workspace_only)? == "userAgentProfileConfigReadOnly"
+        assert decision(s, "cowork/agentProfiles/catalog/read", "{}")? == "allow"
+        assert decision(s, "cowork/agentProfiles/copy", r#"{"copy":{"targetScope":"global"}}"#)? == "userAgentProfileConfigReadOnly"
+        assert decision(s, "cowork/memory/delete", r#"{"scope":"workspace","scope":"user"}"#)? == "bad"
+        std.sys.Fs.symlink(s.root, config.join(s.cwd, ".cowork"))?
+        for (method, why) in denied { assert decision(s, method, workspace_only)? == why }
+        assert decision(s, "cowork/mcp/server/delete", "{}")? == "userMcpConfigReadOnly"
+    }
+}
+
+test "extension previews, adds and imports refuse local and ambiguous host paths" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = test_scope(tmp.path())?
+        let reason = "localExtensionSourceDesktopOnly"
+        for m in ["cowork/plugins/install/preview", "cowork/skills/install/preview", "cowork/plugins/install", "cowork/skills/install"] {
+            let scope = if m.starts_with("cowork/plugins/") { "workspace" } else { "project" }
+            for source in [
+                "https://example.invalid/team/repo.git", "http://example.invalid/archive.zip", "owner/project",
+                "owner/project.git#main", "owner/project/subfolder#update", "owner-name/repo.v1/a/b",
+            ] {
+                let p = loose.object([("targetScope", loose.text(scope)), ("sourceInput", loose.text(source))])
+                assert decision(s, m, p.encode())? == "allow"
+            }
+            for source in [
+                "./private", "../private", "~/private", "C:\\private", "C:/private", "/local/path",
+                "file:///elsewhere", "ftp://example.invalid/demo", "bad", "owner", "owner/repo/../a",
+                "owner/repo\\file", "owner/%2e%2e", "owner/repo?x=2", ".git", "//example.invalid",
+                "http://", "team/repo\u{0001}", "repo//subdir", "owner/.git", "owner/repo/", "",
+            ] {
+                let p = loose.object([("targetScope", loose.text(scope)), ("sourceInput", loose.text(source))])
+                assert decision(s, m, p.encode())? == reason
+            }
+        }
+        for m in ["cowork/import/skill", "cowork/import/plugin"] {
+            assert decision(s, m, r#"{"sourcePath":"a/b","targetScope":"workspace"}"#)? == reason
+        }
+        std.sys.Fs.make_dir_all(config.join(s.cwd, "owner/project"))?
+        assert decision(s, "cowork/skills/install/preview", r#"{"sourceInput":"owner/project"}"#)? == reason
+        assert decision(s, "cowork/plugins/install/preview", r#"{"sourceInput":false}"#)? == reason
+        assert decision(s, "cowork/plugins/install/preview", r#"{"sourceInput":null}"#)? == "allow"
+    }
+}
+
+test "local policy binds memory folders and resolved skill installations to a registered workspace" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let scope = test_scope(tmp.path())?
+        let key = secret(9)?
+        let folder = loose.object([("folder", loose.text(key))]).encode()
+        for m in ["cowork/memory/advanced/folder/list", "cowork/memory/advanced/folder/upsert",
+            "cowork/memory/advanced/folder/delete", "cowork/memory/advanced/folder/generate"] {
+            assert decision(scope, m, folder)? == "userMemoryReadOnly"
+            scope.memory_folder = .Some(key.clone())
+            assert decision(scope, m, folder)? == "allow"
+            for other in ["", "_GLOBAL", "(chats)", "others", "../test"] {
+                assert decision(scope, m, loose.object([("folder", loose.text(other))]).encode())? == "userMemoryReadOnly"
+            }
+            scope.memory_folder = .None
+        }
+        for m in ["cowork/memory/advanced/upsert", "cowork/memory/advanced/delete", "cowork/memory/advanced/generate"] {
+            for shared in ["_global", "(CHATS)", ""] {
+                scope.memory_folder = .Some(shared.clone())
+                assert decision(scope, m, "{}")? == "userMemoryReadOnly"
+            }
+            scope.memory_folder = .Some(key.clone())
+            assert decision(scope, m, "{}")? == "allow"
+        }
+        let local = config.join(scope.cwd, ".agents/skills/test")
+        std.sys.Fs.make_dir_all(local)?
+        let installation = loose.object([("installationId", loose.text(key))]).encode()
+        for m in ["cowork/skills/installation/checkUpdate", "cowork/skills/installation/update"] {
+            for id in ["built-in:test", "plugin:user:internal", "", "other"] {
+                let raw = loose.object([("installationId", loose.text(id))]).encode()
+                assert decision(scope, m, raw)? == "userSkillConfigReadOnly"
+            }
+            assert decision(scope, m, "{}")? == "userSkillConfigReadOnly"
+            for dir in [scope.root.clone(), scope.cwd.clone(), tmp.path()] {
+                scope.project_skill = .Some(Installation { id: key.clone(), dir: dir.clone() })
+                assert decision(scope, m, installation)? == "userSkillConfigReadOnly"
+            }
+            scope.project_skill = .Some(Installation { id: key.clone(), dir: local.clone() })
+            assert decision(scope, m, installation)? == "allow"
+            scope.project_skill = .None
+        }
+    }
+}

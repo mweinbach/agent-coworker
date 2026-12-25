@@ -1,0 +1,137 @@
+namespace mobile_pair
+
+fn unrestricted() -> Permissions {
+    Permissions {
+        turns: true, conversations: true, server_requests: true, provider_auth: true,
+        workspace_settings: true, mcp_auth: true, backups: true,
+    }
+}
+
+priv fn asks(method: str, grants: [Grant]) {
+    let found = required(method, .Null)
+    assert found.len() == grants.len()
+    for i in 0..grants.len() { assert found[i] == grants[i] }
+    if !grants.is_empty() { assert missing(Permissions {}, method, .Null).is_some() }
+    assert missing(unrestricted(), method, .Null).is_none()
+}
+
+test "method families match the seven desktop grant names and preserve denial order" {
+    for method in [
+        "initialize", "initialized", "thread/unsubscribe", "workspace/list", "workspace/switch",
+        "cowork/provider/catalog/read", "cowork/provider/authMethods/read", "cowork/provider/status/refresh",
+        "cowork/provider/capabilities/check", "cowork/provider/codexAppServer/status", "cowork/provider/runtime/status",
+        "cowork/agentProfiles/catalog/read", "cowork/skills/catalog/read", "cowork/skills/list", "cowork/skills/read",
+        "cowork/skills/installation/read", "cowork/plugins/catalog/read", "cowork/plugins/read",
+    ] { asks(method, []) }
+    for method in [
+        "thread/list", "thread/read", "thread/hydrate", "thread/resume", "command/list",
+        "cowork/session/harnessContext/get", "cowork/session/agent/list", "cowork/session/agent/inspect", "cowork/session/agent/wait",
+    ] { asks(method, [.Conversations]) }
+    for method in [
+        "cowork/session/delete", "cowork/session/title/set", "cowork/session/harnessContext/set",
+        "cowork/session/model/set", "cowork/session/usageBudget/set", "cowork/session/file/upload",
+        "cowork/session/agent/spawn", "cowork/session/agent/input/send", "cowork/session/agent/resume", "cowork/session/agent/close",
+        "cowork/session/agent/future", "thread/fork", "thread/pinned/set", "thread/archived/set", "thread/project/set",
+        "thread/unread/set", "thread/section/set", "thread/section/upsert", "thread/section/delete", "command/execute",
+    ] { asks(method, [.Conversations, .Turns]) }
+    for m in ["thread/start", "turn/start", "turn/interrupt", "turn/steer"] { asks(m, [.Turns]) }
+    for m in ["cowork/session/config/set", "cowork/workspace/bootstrap", "cowork/conversationImport/sources/list",
+        "cowork/conversationImport/preview", "cowork/conversationImport/workspaceMappings/validate"] {
+        asks(m, [.WorkspaceSettings, .Conversations])
+    }
+    for m in ["cowork/session/defaults/apply", "cowork/session/state/read", "cowork/workspace/document/read",
+        "cowork/workspace/spreadsheet/read", "cowork/workspace/office/read", "cowork/skills/install/preview",
+        "cowork/memory/read", "cowork/plugins/install/preview", "cowork/mcp/list", "cowork/mcp/servers/read",
+        "cowork/mcp/server/upsert", "cowork/mcp/server/delete", "cowork/mcp/server/setEnabled", "future"] {
+        asks(m, [.WorkspaceSettings])
+    }
+    for m in [
+        "cowork/provider/lmstudio/local/start", "cowork/provider/codexAppServer/update", "cowork/provider/runtime/update",
+        "cowork/skills/improvement/run", "cowork/skills/improvement/restore", "cowork/connectors/openai-native/list",
+        "cowork/connectors/openai-native/refresh", "cowork/workspace/presentation/preview",
+        "cowork/mcp/server/validate", "cowork/mcp/another",
+    ] { asks(m, [.WorkspaceSettings, .Turns]) }
+    for m in ["cowork/memory/advanced/generate", "cowork/memory/advanced/folder/generate",
+        "cowork/conversationImport/import", "cowork/conversationImport/future"] {
+        asks(m, [.WorkspaceSettings, .Conversations, .Turns])
+    }
+    for m in ["cowork/mcp/server/auth/setApiKey", "cowork/mcp/server/auth/callback", "cowork/mcp/server/auth/future"] {
+        asks(m, [.McpAuth, .WorkspaceSettings, .Turns])
+    }
+    asks("cowork/mcp/server/auth/authorize", [.McpAuth])
+    asks("cowork/provider/auth/logout", [.ProviderAuth])
+    asks("cowork/backups/create", [.Backups])
+    asks("", [.ServerRequests])
+}
+
+test "the server integration lifecycle returns the exact missing grant and stream downgrade" {
+    let no = Permissions {}
+    let both = Permissions { conversations: true, turns: true }
+    let settings = Permissions { workspace_settings: true }
+    let all = unrestricted()
+    assert missing(no, "initialize", .Null).is_none() && missing(no, "initialized", .Null).is_none()
+    let .Some(r) = missing(no, "thread/list", .Null) else { fail Error.Store }
+    assert r.status == 403 && r.for_request(.Null).status == 403
+    assert credential(json(r)?, "permission")? == "conversations"
+    assert credential(json(r)?, "error")? == "Mobile device permission required: conversations."
+    assert missing(both, "thread/start", .Null).is_none()
+    assert missing(both, "cowork/session/title/set", .Null).is_none()
+    assert missing(both, "thread/list", .Null).is_none()
+    let .Some(provider) = missing(both, "cowork/provider/auth/logout", .Null) else { fail Error.Store }
+    assert provider.status == 403 && credential(json(provider)?, "permission")? == "providerAuth"
+    let no_thread = missing(settings, "cowork/session/defaults/apply", loose.object([("threadId", .Null)]))
+    assert no_thread.is_none()
+    let thread = loose.object([("threadId", loose.text("draft"))])
+    assert missing(settings, "cowork/session/defaults/apply", thread).is_some()
+    assert missing(all, "cowork/session/defaults/apply", thread).is_none()
+    assert revoked_stream(no, all).is_none()
+    assert revoked_stream(all, Permissions { conversations: true, workspace_settings: true }).is_none()
+    let .Some(close) = revoked_stream(all, no) else { fail Error.Store }
+    assert credential(json(close)?, "permission")? == "conversations"
+    let .Some(workspace) = revoked_stream(all, both) else { fail Error.Store }
+    assert credential(json(workspace)?, "permission")? == "workspaceSettings"
+    for (method, key) in [
+        ("", "serverRequests"), ("cowork/mcp/server/auth/authorize", "mcpAuth"),
+        ("turn/start", "turns"), ("cowork/backups/list", "backups"),
+    ] {
+        let .Some(reply) = missing(no, method, .Null) else { fail Error.Store }
+        assert credential(json(reply)?, "permission")? == key
+    }
+}
+
+test "desktop-only settings and imports cannot be enabled with a grant; reason codes remain stable" {
+    provide { std.sys.Host } {
+        for (m, why) in [
+            ("cowork/marketplaces/add", "userMarketplaceConfigReadOnly"),
+            ("cowork/marketplaces/remove", "userMarketplaceConfigReadOnly"),
+            ("cowork/conversationImport/import", "conversationImportDesktopOnly"),
+            ("cowork/provider/customModel/add", "userConfigReadOnly"),
+            ("cowork/provider/customModel/delete", "userConfigReadOnly"),
+            ("cowork/provider/model/setEnabled", "userConfigReadOnly"),
+            ("cowork/provider/model/resetEnabled", "userConfigReadOnly"),
+            ("cowork/provider/model/setCompaction", "userConfigReadOnly"),
+            ("cowork/connectors/openai-native/setEnabled", "userConfigReadOnly"),
+        ] {
+            let .Some(refusal) = check(unrestricted(), m, .Null) else { fail Error.Store }
+            assert refusal.status == 403 && credential(json(refusal)?, "reason")? == why
+            let chat = refusal.for_request(std.json.Value.from_i64(151))
+            assert chat.status == 200
+            let raw = json(chat)?
+            assert raw.get("id")?.as_i64() == .Some(151)
+            let err = raw.get("error")?
+            assert err.get("code")?.as_i64() == .Some(-32600)
+            assert err.get("message")? == json(refusal)?.get("error")?
+            assert credential(err.get("data")?, "reason")? == why
+        }
+        for m in ["cowork/session/config/set", "cowork/session/defaults/apply"] {
+            for key in GLOBAL_SETTINGS {
+                let params = loose.object([("config", loose.object([(key.clone(), .Null)]))])
+                let .Some(r) = check(unrestricted(), m, params) else { fail Error.Store }
+                assert credential(json(r)?, "reason")? == "userConfigReadOnly"
+                let .Some(first) = check(Permissions {}, m, params) else { fail Error.Store }
+                assert credential(json(first)?, "permission")? == "workspaceSettings"
+            }
+            assert check(unrestricted(), m, loose.object([("config", loose.object([("maxSteps", std.json.Value.from_u64(3))]))])).is_none()
+        }
+    }
+}

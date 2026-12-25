@@ -36,9 +36,16 @@ fn plain(c: model_http.Caller, origin: str, status: u16, body: str) needs { Sock
 }
 
 fn handle(mut c: model_http.Caller, s: Listener, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-    controls: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, LiveEffects } {
+    controls: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, LiveEffects, DesktopDevices } {
     let .Some(req) = c.head() catch { model_http.BadRequest { status, .. } => { plain(c,"",status,""); return } } else { return }
-    let origin = gate(req,s.port,s.token) catch {
+    // The desktop owns the admin secret. Browser grants and device sessions are
+    // intentionally insufficient here, even for the matching workspace.
+    if req.path.starts_with("/mobile-h3/trusted") {
+        if !c.is_loopback_peer() { plain(c,"",403,"Forbidden"); return }
+        host_devices(mut c,req,s)
+        return
+    }
+    let origin = browser_gate(c,req,s.port,s.token) catch {
         AccessDenied { status, reason } => {
             plain(c, if status == 403 { "" } else { one(req,"origin") ?? "" }, status, reason)
             return

@@ -1,0 +1,191 @@
+namespace mobile_pair
+
+// No fixtures from a live pairing, environment home, TLS listener or remote device.
+fn scratch() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "cowork-mobile")?
+}
+
+fn submit(listening: std.json.Value, id: str, identity: str) -> str {
+    loose.object([
+        ("ticket", loose.text(loose.text_at(listening, "ticket") ?? "")),
+        ("nonce", loose.text(loose.text_at(listening, "nonce") ?? "")),
+        ("deviceId", loose.text(id)), ("identityPub", loose.text(identity)), ("displayName", loose.text("  Test phone  ")),
+    ]).encode()
+}
+
+fn json(reply: Reply) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(reply.body)? }
+
+fn credential(v: std.json.Value, key: str) -> str fails { NotFound } {
+    loose.text_at(v, key) ?? { fail NotFound {} }
+}
+
+fn joined(s: Service, id: str, identity: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.json.Bad, NotFound } {
+    let r = s.pair(submit(s.startup(), id, identity))
+    assert r.status == 200
+    credential(json(r)?, "sessionToken")?
+}
+
+test "listening contract exposes a pinned QR on the private side only" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let endpoint = fresh_endpoint()?
+        endpoint.hosts = ["::1", "127.0.0.1"]
+        let s = Service.start(tmp.path(), endpoint)?
+        defer Service.stop(move s)
+        let start = s.startup()
+        let admin = credential(start, "adminToken")?
+        let ticket = credential(start, "ticket")?
+        let nonce = credential(start, "nonce")?
+        assert credential(start, "url")? == "https://[::1]:4143"
+        assert start.get("port")?.as_u64() == .Some(4143)
+        assert start.get("hostHints")?.len() == 2
+        assert start.get("trustedDevice")?.is_null()
+        assert start.get("trustedDevices")?.len() == 0
+        assert credential(start, "certSha256")? == endpoint.cert_sha256
+        assert credential(start, "identityPub")? == endpoint.identity_pub
+        assert credential(start, "spkiSha256")? == endpoint.spki_sha256
+        assert s.ticket("").status == 401 && s.ticket(secret(32)?).status == 401
+        let private = json(s.ticket(admin))?.get("ticket")?
+        assert loose.same(json_of(decode_ticket(ticket)?), private)
+        assert credential(private, "nonce")? == nonce
+        assert start.get("expiresAt")? == private.get("expiresAt")?
+        assert s.health(false).status == 200
+        assert !s.health(false).body.contains(nonce) && !s.health(false).body.contains(admin)
+        assert s.admin(Admin { method: "GET", path: TRUSTED_PATH, token: "" }).status == 401
+        assert s.admin(Admin { method: "GET", path: TRUSTED_PATH, token: nonce }).status == 401
+        assert s.admin(Admin { method: "GET", path: TRUSTED_PATH, token: admin.clone() }).status == 200
+        assert s.admin(Admin { method: "POST", path: TRUSTED_PATH, token: admin.clone() }).status == 404
+        assert bearer("") == "" && bearer("basic ${admin}") == "" && bearer("bearer   ") == ""
+        assert bearer(" BeAREr ${admin} ") == admin
+    }
+}
+
+test "single-use pairing binds an opaque session to exactly the presented device" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = Service.start(tmp.path(), fresh_endpoint()?)?
+        defer Service.stop(move s)
+        let start = s.startup()
+        let admin = credential(start, "adminToken")?
+        let id = secret(12)?
+        let identity = secret(32)?
+        let payload = submit(start, "  ${id}  ", identity)
+        let paired = s.pair(payload)
+        assert paired.status == 200 && paired.close_device == .Some(id.clone())
+        let token = credential(json(paired)?, "sessionToken")?
+        let summary = json(paired)?.get("trustedDevice")?
+        assert credential(summary, "deviceId")? == id
+        assert credential(summary, "displayName")? == "Test phone"
+        assert credential(summary, "fingerprint")? == digest(identity)[0..16]
+        assert summary.get("lastPairedAt")?.is_str()
+        assert summary.get("lastConnectedAt")?.is_str()
+        let p = summary.get("permissions")?
+        assert p.len() == 7
+        for key in ["turns", "conversations", "serverRequests", "providerAuth", "mcpAuth", "workspaceSettings", "backups"] {
+            assert p.get(key)?.as_bool() == .Some(false)
+        }
+        assert s.pair(payload).status == 401
+        assert s.authorize("", id).is_none()
+        assert s.authorize(admin, id).is_none()
+        assert s.authorize(secret(32)?, id).is_none()
+        assert s.authorize(token, "").is_none()
+        assert s.authorize(token, "   ").is_none()
+        assert s.authorize(token, secret(12)?).is_none()
+        assert s.connect(token, " ").is_none()
+        assert s.authorize(token, " ${id} ") is .Some(device) && device.device_id == id
+        assert s.connect(token, id).is_some()
+        let listed = s.admin(Admin { method: "GET", path: TRUSTED_PATH, token: admin.clone() })
+        assert listed.status == 200 && json(listed)?.get("trustedDevices")?.len() == 1
+        let saved = std.sys.Fs.read_text(config.join(tmp.path(), "mobile-pairing/devices.json"))?
+        assert saved.contains(digest(token)) && saved.contains("sessionTokenHash")
+        assert saved.contains("identityPub") && saved.contains("lastPairedAt")
+        for value in [token.clone(), admin, credential(start, "nonce")?, credential(start, "ticket")?] {
+            assert !saved.contains(value)
+            assert !listed.body.contains(value)
+        }
+        assert !listed.body.contains(identity) && !listed.body.contains(digest(token))
+        assert !paired.body.contains(digest(token)) && !paired.body.contains(identity)
+        let dir = config.join(tmp.path(), "mobile-pairing")
+        assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.lstat(config.join(dir, "devices.json"))?.mode & 0o777 == 0o600
+    }
+}
+
+test "bad ticket, nonce or device input cannot burn a good ticket; expiration cannot be rolled back" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test } {
+            let endpoint = fresh_endpoint()?
+            let s = Service.start(tmp.path(), endpoint)?
+            defer Service.stop(move s)
+            let info = s.startup()
+            let raw = credential(info, "ticket")?
+            let nonce = credential(info, "nonce")?
+            let id = secret(12)?
+            let identity = secret(32)?
+            let good = submit(info, id, identity)
+            for bad in ["", "[]", "null", "{}", "{", submit(info, " ", identity), submit(info, id, ""),
+                good.replace(raw, "broken"), good.replace("deviceId", "other")] {
+                assert s.pair(bad).status == 400
+            }
+            let wrong = s.pair(good.replace(nonce, secret(24)?))
+            assert wrong.status == 401
+            assert !wrong.body.contains(nonce)
+            let forged = decode_ticket(raw)?
+            forged.port += 1
+            assert s.pair(good.replace(raw, encode_ticket(forged)?)).status == 400
+            assert s.list()?.is_empty()
+            assert s.pair(good).status == 200
+            let first_admin = credential(info, "adminToken")?
+            s.renew(endpoint)?
+            assert s.ticket(first_admin).status == 401
+            assert s.pair(good).status == 401
+            let fresh = submit(s.startup(), id, identity)
+            std.sys.Clock.Test.advance(std.time.millis(LIFETIME_MS + 1))
+            assert s.pair(fresh).status == 401
+            assert s.list()?.len() == 1
+        }
+    }
+}
+
+test "integration response sequence for pairing, reading a thread, changing its title, grant refresh and revoke" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = Service.start(tmp.path(), fresh_endpoint()?)?
+        defer Service.stop(move s)
+        let device_id = secret(12)?
+        let identity = secret(32)?
+        let info = s.startup()
+        let request = submit(info, device_id, identity)
+        let response = s.pair(request)
+        let token = credential(json(response)?, "sessionToken")?
+        let header = bearer("Bearer ${token}")
+        let session = s.authorize(header, device_id) ?? { fail Error.Store }
+        assert response.status == 200 && s.pair(request).status == 401
+        for method in ["initialize", "initialized"] {
+            assert check(session.permissions, method, .Null).is_none()
+        }
+        let .Some(blocked) = check(session.permissions, "thread/list", .Null) else { fail Error.Store }
+        assert blocked.status == 403 && credential(json(blocked)?, "permission")? == "conversations"
+        assert grant(s, device_id, r#"{"conversations":true,"turns":true}"#).status == 200
+        let live = s.authorize(header, device_id) ?? { fail Error.Store }
+        for method in ["thread/start", "cowork/session/title/set", "thread/list"] {
+            assert check(live.permissions, method, .Null).is_none()
+        }
+        let .Some(provider) = check(live.permissions, "cowork/provider/auth/logout", .Null) else { fail Error.Store }
+        assert provider.status == 403 && credential(json(provider)?, "permission")? == "providerAuth"
+        let active = s.connect(header, device_id) ?? { fail Error.Store }
+        assert grant(s, device_id, r#"{"conversations":false}"#).close_device == .Some(device_id.clone())
+        let fresh = s.authorize(header, device_id) ?? { fail Error.Store }
+        assert revoked_stream(active.permissions, fresh.permissions).is_some()
+        let admin = credential(info, "adminToken")?
+        let revoked = s.admin(Admin { method: "DELETE", token: admin, path: "${TRUSTED_PATH}/${device_id}" })
+        assert revoked.close_device == .Some(device_id.clone()) && revoked.status == 200
+        assert s.authorize(header, device_id).is_none() && s.connect(header, device_id).is_none()
+        assert unauthorized().status == 401
+    }
+}

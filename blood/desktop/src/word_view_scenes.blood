@@ -16,6 +16,7 @@ word-scrolled
 word-link
 word-comment
 word-protected
+word-form
 word-older
 word-locked
 word-leave
@@ -61,6 +62,19 @@ Choose **Finch Films**. It costs $700 more, and it delivers the first cut five b
 
 The first cut decides the choice. With Finch, the team can review the film in the week after the event. With Alder, the review starts two weeks after it, and a second round costs extra.
 """
+
+priv const FORM: str = r##"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>
+<w:p><w:r><w:t>Order for the event crew</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">Crew size: </w:t></w:r><w:sdt><w:sdtPr><w:alias w:val="Size"/><w:dropDownList><w:listItem w:displayText="Two people" w:value="2"/><w:listItem w:displayText="Four people" w:value="4"/></w:dropDownList></w:sdtPr><w:sdtContent><w:r><w:t>Two people</w:t></w:r></w:sdtContent></w:sdt></w:p>
+<w:p><w:sdt><w:sdtPr><w:alias w:val="Travel"/><w14:checkbox><w14:checked w14:val="0"/><w14:checkedState w14:val="2612"/><w14:uncheckedState w14:val="2610"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t xml:space="preserve"> The crew has to travel</w:t></w:r></w:p>
+</w:body></w:document>"##
+
+/// A form that the author protected: only its fields can be changed.
+fn form_file() -> Vec<u8> fails { office_files.Error } {
+    let relations = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\"/></Relationships>"
+    let settings = "<w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:documentProtection w:edit=\"forms\" w:enforcement=\"1\"/></w:settings>"
+    office_files.build_package([("word/document.xml","$FORM"),("word/_rels/document.xml.rels",relations),("word/settings.xml",settings)])?
+}
 
 priv fn choose(mut s: doc_session.Session, words: str) {
     let found = s.matches(words)
@@ -111,6 +125,7 @@ fn State.word_scene(mut s: State, name: str, installed: Vec<drawing_fonts.Instal
         s.word_action(.Scroll { dx: 60.0, dy: 217.0 })
         let _ = s.word_turn(WORD_NOW)
     }
+    if name == "word-form" { s.click_choice(); return true }
     let button = match name { "word-style" => "style", "word-color" => "ink", "word-insert" | "word-table" => "insert", "word-review" => "review", _ => "" }
     if button == "" { return true }
     let rows = word_root(s).child("toolbar")
@@ -125,11 +140,23 @@ fn State.word_scene(mut s: State, name: str, installed: Vec<drawing_fonts.Instal
     true
 }
 
+/// Clicks on the list of the form.
+priv fn State.click_choice(mut s: State) needs { drawing_fonts.FontFiles } {
+    choose(mut s.word.doc[0].session,"Two people")
+    s.word.doc[0].settle()
+    let .Some(at) = s.word.doc[0].caret_box() else { return }
+    s.word_action(.Press { x: at.x-4.0, y: at.y+at.h/2.0, clicks: 1, mods: ui.Mods {} })
+    s.word_action(.Release)
+    let _ = s.word_turn(WORD_NOW)
+}
+
 priv fn State.open_sample(mut s: State, name: str, installed: Vec<drawing_fonts.Installed>) needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
     let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.new(installed.clone()))
-    let bytes = sample_file(mut fonts) catch { documents.Error { message, .. } => fail doc_session.Error { message, kind: .Other } }
+    let bytes = if name == "word-form" { form_file() catch { office_files.Error { .. } => fail doc_session.Error { message: "The form can't be made.", kind: .Other } } } else {
+        sample_file(mut fonts) catch { documents.Error { message, .. } => fail doc_session.Error { message, kind: .Other } }
+    }
     let session = doc_session.Session.open(bytes.clone(),doc_session.OpenOptions { author: "Dana Reyes", date: WORD_NOW.clone() })?
-    sample_changes(mut session)?
+    if name != "word-form" { sample_changes(mut session)? }
     if name == "word" { session.mark_saved(session.revision()) }
     let path = std.path.join(s.root,if name == "word-older" { "Report.doc" } else { "Report.docx" })
     let file = WordFile { path, hash: sha_name(bytes.view_of()) }

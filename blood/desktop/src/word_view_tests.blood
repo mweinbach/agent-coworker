@@ -179,6 +179,28 @@ test "restrictions of the author hold until the user says otherwise" {
     }
 }
 
+test "in a protected form a click ticks a checkbox and offers the choices of a list, and the rest stays shut" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-form")
+        assert s.popup.is_open() && field_rows(s.word.doc[0]).len() == 2
+        let id = s.word.doc[0].session.form_fields()[0].id.clone()
+        s.word_does(.Fill { field: id, value: .Text("Four people") })
+        assert s.has_words("Crew size: Four people") && !s.has_words("Two people")
+        let (x,y) = s.word_spot("☐")
+        s.word_does(.Press { x, y, clicks: 1, mods: ui.Mods {} })
+        s.word_does(.Release)
+        assert s.word.doc[0].session.form_fields()[1].is_checked && s.preview.dirty
+        // Far beside the box, and in the text of the author.
+        s.word_does(.Press { x: x+300.0, y, clicks: 1, mods: ui.Mods {} })
+        s.word_does(.Release)
+        assert s.word.doc[0].session.form_fields()[1].is_checked
+        s.word_does(.Type("x"))
+        assert s.word.doc[0].is_refused
+        s.word_does(.Undo)
+        assert !s.word.doc[0].session.form_fields()[1].is_checked
+    }
+}
+
 test "a file that changed on disk is read again without edits, and only marked with them" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let s = fixture("word")

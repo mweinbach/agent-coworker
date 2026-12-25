@@ -245,6 +245,10 @@ fn word_context(d: WordDoc) -> Vec<MenuItem> {
         rows.push(MenuItem { label: if link == "" { "Link…" } else { "Edit link…" }, icon: "link", keys: keys("","K"), msg: .Word(.Link(.Open)) })
     }
     if opens_outside(link) { rows.push(MenuItem { label: "Open link", icon: "external-link", msg: .Word(.OpenLink), group: if d.is_editable { .None } else { .Some("") } }) }
+    if d.is_editable {
+        let group: Option<str> = .Some("")
+        for row in field_rows(d) { rows.push(MenuItem { group: std.mem.take(mut group), ..row.clone() }) }
+    }
     if d.is_editable && d.in_table { for row in table_rows(true) { rows.push(row.clone()) } }
     rows
 }

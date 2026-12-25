@@ -46,6 +46,8 @@ enum WordAction {
     /// Accepts or rejects an edit by its number, or all.
     Settle { verdict: doc_session.Verdict, edit: Option<u64> }
     ShowChange(u64)
+    /// Fills in a field of a form.
+    Fill { field: str, value: doc_edit.FieldValue }
     Zoom(PageZoom)
     ZoomStep(bool)
     /// Shows or hides the comments and changes.
@@ -147,7 +149,7 @@ struct WordDoc {
 }
 
 /// What an action needs from the app.
-enum WordWish { None, Clipboard(doc_session.Clip), Paste(bool), Picture, Open(str), Save, SaveAs }
+enum WordWish { None, Clipboard(doc_session.Clip), Paste(bool), Picture, Open(str), Save, SaveAs, Choose }
 
 struct WordView {
     /// At most one.
@@ -158,6 +160,9 @@ struct WordView {
     /// The size of the pane for the pages, and the pixels for a point there.
     pane: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     device: f64 = 1.0
+    /// Where that pane begins in the window.
+    corner_x: f32 = 0.0
+    corner_y: f32 = 0.0
     /// The width of the whole view.
     width: f32 = 0.0
     /// The width of the window.
@@ -284,6 +289,13 @@ fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFil
                     .Open(url) => if safe_link(url) { s.effects.push(.OpenUrl(url)) }
                     .Save => s.word_file(.Save)
                     .SaveAs => s.word_file(.SaveAs)
+                    .Choose => {
+                        s.word.doc[0].settle()
+                        let .Some(caret) = s.word.doc[0].caret_box() else { continue }
+                        let at = ui.Rect.new(s.word.corner_x+caret.x,s.word.corner_y+caret.y,caret.w,caret.h)
+                        let items = field_rows(s.word.doc[0])
+                        let _ = s.popup_action(.Open(Popup { key: "word-choices", at, items: move items }))
+                    }
                 }
             }
         }
@@ -416,7 +428,9 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
         .Release => {
             let .Some(press) = std.mem.take(mut d.press) else { return .None }
             // A link opens with a plain click while reading, and with Command or Ctrl while editing.
-            if press.clicks == 1 && !press.is_dragged && !d.session.has_selection() && (press.is_held || !d.is_editable) { return d.link_here() }
+            if press.clicks > 1 || press.is_dragged || d.session.has_selection() { return .None }
+            if press.is_held || !d.is_editable { return d.link_here() }
+            return d.click_field(press.x)?
         }
         .Scroll { dx, dy } => {
             d.view.left += dx.to_f64()
@@ -452,6 +466,7 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
         .ShowChanges => d.session.set_show_changes(!d.session.shows_changes())
         .Settle { verdict, edit } => { let ids = d.ids_of(edit); d.session.settle_changes(verdict,ids)? }
         .ShowChange(i) => if i < d.changes.len() && d.session.change_spot(d.changes[i]) is .Some(spot) { d.session.select(spot); d.reveals = true }
+        .Fill { field, value } => d.fill(field,value)?
         .Zoom(zoom) => { d.view.zoom = zoom; d.reveals = d.is_editable }
         .ZoomStep(closer) => {
             let now = d.zoom_percent()
@@ -739,7 +754,7 @@ priv fn WordDoc.comment_step(mut d: WordDoc, move step: WordCommentStep) needs {
 }
 
 /// Reads what the view shows, after any change, and keeps the caret in sight.
-priv fn WordDoc.settle(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
+fn WordDoc.settle(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
     let revision = d.session.revision()
     if d.read_at != .Some(revision) {
         d.search()

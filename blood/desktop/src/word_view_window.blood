@@ -20,6 +20,8 @@ fn State.word_measure(mut s: State, w: ui.Scene<Msg>, device: f64) -> bool {
     s.word.window = w.slab.v.vp().w
     let root = word_root(s)
     let .Some(pane) = w.rect_of(root.child("body").child("pages")) else { return false }
+    s.word.corner_x = pane.x
+    s.word.corner_y = pane.y
     let width = if w.rect_of(root) is .Some(whole) { whole.w } else { pane.w }
     if s.word.pane.w == pane.w && s.word.pane.h == pane.h && s.word.device == device && s.word.width == width { return false }
     s.word.pane = ui.Size { w: pane.w, h: pane.h }

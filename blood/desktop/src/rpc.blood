@@ -220,13 +220,19 @@ fn State.switch_model(mut s: State, provider: str) {
     let _ = s.issue("cowork/session/model/set",o.finish(),id,model)
 }
 
+const MAX_FRAME: u64 = 16 * 1024 * 1024
+
 fn State.receive(mut s: State, raw: str) {
-    if raw.len() > 16 * 1024 * 1024 {
+    if raw.len() > MAX_FRAME {
         s.error = "The server response is larger than 16 MiB. Reconnect to load a smaller session."
         s.reconnect = true
         return
     }
     let frame = client.decode(raw) catch { client.Error { .. } => { s.error = "Could not read a server message."; return } }
+    s.take_frame(move frame)
+}
+
+fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
     match move frame {
         .Answer { id: .Text(id), answer } => {
             if id.starts_with("desktop-attachment-") { return }
@@ -458,7 +464,9 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         return
     }
     if s.work_notice(method,p) { return }
-    if string(p,"threadId") != s.active || s.active == "" { return }
+    let thread = string(p,"threadId")
+    if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started" } }
+    if thread != s.active || thread == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")
     match method {

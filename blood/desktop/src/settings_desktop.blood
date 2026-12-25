@@ -12,12 +12,15 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     setting(mut v,p,"contrast","High contrast","Stronger text and edges.",false) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }
     setting(mut v,p,"side","Show sidebar","The same as ⌘ B.",false) { mut v => switch(mut v,p,"side","Show sidebar",s.side,.Sidebar) }
 
-    section_header(mut v,p,"start","Projects","Cowork keeps at most eight folder paths, on this computer only. Drafts stay in memory.")
+    section_header(mut v,p,"start","Projects","Cowork keeps the folder paths on this computer only. Drafts stay in memory.")
     setting(mut v,p,"reopen","Reopen the last project","Otherwise the project picker shows at launch.",true) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
     setting(mut v,p,"remember","Remember recent projects","",false) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
     if !s.projects.is_empty() {
         setting(mut v,p,"forget","Recent projects",counted(s.projects.len(),"folder"),false) { mut v => action(mut v,p,"forget","Clear",.Border,.ClearProjects) }
     }
+
+    section_header(mut v,p,"quick","Quick chat","A small window for a short conversation.")
+    setting(mut v,p,"quick-key","System-wide shortcut",if std.os.macos() { "⌘ ⇧ Space opens it from any app." } else { "Ctrl Shift Space opens it from any app." },true) { mut v => switch(mut v,p,"quick-key","System-wide shortcut",s.chrome.quick_key,.Chrome(.QuickKey)) }
 
     section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes while another screen is open. It leaves out the message, the project and the title.")
     setting(mut v,p,"notify","Turn alerts","",true) { mut v => switch(mut v,p,"notify","Turn alerts",s.notify,.Notifications) }

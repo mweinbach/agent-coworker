@@ -93,7 +93,7 @@ priv fn State.show_change(mut s: State, c: ChatChange) {
         .Unread => s.chats[at].unread = on
         .Archived => s.chats[at].archived = on
         .Section => s.chats[at].section = c.value.clone()
-        .Delete => { let _ = try s.chats.remove(at) }
+        .Delete => { let _ = try s.chats.remove(at); s.chrome.gone.push(c.chat.clone()) }
     }
 }
 

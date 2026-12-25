@@ -67,6 +67,7 @@ fn State.palette_hits(s: State) -> Vec<Hit> {
     let actions: Vec<Hit> = [
         Hit { group: "Actions", icon: "plus", title: "New chat", about: "Start a fresh conversation in the active workspace", msg: .New },
         Hit { group: "Actions", icon: "side-popout", title: "Open Quick Chat", about: "Launch compact floating Quick Chat", msg: .Chrome(.QuickWindow) },
+        Hit { group: "Actions", icon: "side-sparkles", title: "Open overview window", about: "A small window with the project and recent conversations", msg: .Chrome(.Overview) },
         Hit { group: "Actions", icon: "zoom-in", title: "Zoom In", about: "Increase interface scale ($c=)", msg: .Chrome(.Scale(1)) },
         Hit { group: "Actions", icon: "zoom-out", title: "Zoom Out", about: "Decrease interface scale ($c-)", msg: .Chrome(.Scale(-1)) },
         Hit { group: "Actions", icon: "side-refresh", title: "Actual Size", about: "Reset interface zoom scale to 100% (${c}0)", msg: .Chrome(.Scale(0)) },

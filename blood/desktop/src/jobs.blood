@@ -20,6 +20,10 @@ enum Completion {
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
+fn Completion.stamp(c: Completion) -> u64 {
+    match c { .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp }
+}
+
 fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
@@ -96,16 +100,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             s.preview.receive_page(stamp,.Err(FileError { message: "The document worker is busy. Try again in a moment." }))
         }
     }
-}
-
-fn State.finish_jobs(mut s: State, replies: std.sync.Channel<Completion>) -> bool {
-    let dirty = false
-    for _ in 0..4 {
-        let .Ok(result) = replies.try_recv() else { break }
-        s.accept_job(move result)
-        dirty = true
-    }
-    dirty
 }
 
 /// CPU images live on the worker. Only the host thread may upload or drop a

@@ -16,6 +16,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
+    if s.mode == .Utility { overview(s,mut v,p); return }
     if s.reading is .Some(book) { full_reply(book,mut v,p); return }
     workspace_shell(s,mut v,p)
 }
@@ -28,12 +29,16 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("shell", ui.Box { h: .Fill, style: pane }) { mut v =>
         if f.side > 0.0 { sidebar(s,mut v,p.on(p.well),f.side,false) }
         v.col("main",ui.Box { h: .Fill }) { mut v =>
-            if s.has_frame() {
+            if s.mode is .Quick | .Thread {
+                chat_window_bar(s,mut v,p)
+                if !s.chrome.away { connection_banner(s,mut v,p) }
+            } else if s.has_frame() {
                 topbar(s,mut v,p,f)
                 if s.active != "" || !(s.screen is .Chat | .Onboarding) { hairline(mut v,"under-bar",p) }
                 connection_banner(s,mut v,p)
             }
-            if s.server_failed() && s.screen is .Chat | .Preview { server_card(s,mut v,p) }
+            if s.chat_missing() is .Some(why) { missing_chat(s,why,mut v,p) }
+            else if s.server_failed() && s.screen is .Chat | .Preview { server_card(s,mut v,p) }
             else {
                 match s.screen {
                     .Projects | .Workspace => projects(s,mut v,p)

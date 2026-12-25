@@ -701,40 +701,40 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
 /// state, even for the final folder command. An actual OS chooser belongs to
 /// the live loop and should never be presented during verification.
 priv fn verify_first_window() -> bool needs { MainThread } {
-    let s = State {}
-    s.prepare_project("/Example/Not a selected project",false)
-    let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
+    let d = AllWindows { main: State {} }
+    d.main.prepare_project("/Example/Not a selected project",false)
+    let r = ui.app.Runner.open_headless<u64,Msg>(.Scale1x)
     defer r.close()
     r.set_idle_wait_ms(0)
     let dialog = in_window("onboarding").child("guide")
     let footer = dialog.child("footer")
     for button in ["next","back","not-now","skip","choose-project"] {
-        if !r.next(mut s,shell,window,update) || !r.is_open(0) || r.open_error_count() != 0 { return false }
+        if !turn(mut r,mut d) || !r.is_open(0) || r.open_error_count() != 0 { return false }
         let .Some(i) = r.find_slot(0) else { return false }
         let .Some(slot) = r.take_slot(i) else { return false }
         let tree = accessibility_tree(slot.session.scene)
-        if s.root != "" || s.reconnect || !s.pending.is_empty() { return false }
+        if d.main.root != "" || d.main.reconnect || !d.main.pending.is_empty() { return false }
         if button == "choose-project" {
-            if s.screen != .Chat || s.setup.status != .Dismissed || tree.contains("Welcome to Cowork")
-                || !tree.contains("New chat") || !tree.contains("Add project folder") { return false }
-            slot.session.scene.input_with(mut s,.Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+            if d.main.screen != .Chat || d.main.setup.status != .Dismissed || tree.contains("Welcome to Cowork")
+                || !tree.contains("New chat") { return false }
+            slot.session.scene.input_with(mut d.main,.Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } },draw,on_scene)
         } else {
             if !semantic_ids_ok(slot.session.scene) || tree.contains("New chat") || tree.contains("Absolute folder path") { return false }
             let key = footer.child(button)
             let .Some(box) = slot.session.scene.rect_of(key) else { return false }
             let x = box.x + box.w*0.5
             let y = box.y + box.h*0.5
-            slot.session.scene.input_with(mut s,.Move { x,y },draw,on_scene)
-            slot.session.scene.input_with(mut s,.Down { x,y },draw,on_scene)
+            slot.session.scene.input_with(mut d.main,.Move { x,y },draw,on_scene)
+            slot.session.scene.input_with(mut d.main,.Down { x,y },draw,on_scene)
             if slot.session.scene.pressed() != key { return false }
-            slot.session.scene.input_with(mut s,.Up { x,y },draw,on_scene)
+            slot.session.scene.input_with(mut d.main,.Up { x,y },draw,on_scene)
         }
         slot.session.scene.invalidate()
         r.restore_slot(i,move slot)
     }
     r.request_quit()
-    s.choosing_first_project && !s.reconnect && s.root == "" && s.effects.len() == 3
-        && s.effects[0] is .Remember && s.effects[1] is .Remember && s.effects[2] is .Folder
+    d.main.choosing_first_project && !d.main.reconnect && d.main.root == "" && d.main.effects.len() == 3
+        && d.main.effects[0] is .Remember && d.main.effects[1] is .Remember && d.main.effects[2] is .Folder
 }
 
 /// Verify the native runner's shell reconciliation path without creating a
@@ -746,12 +746,12 @@ fn verify_window() -> u8 needs { MainThread } {
         return 1
     }
     std.sys.Stdio.eprintln("First launch, workspace, skip, empty chat and Add project folder passed offscreen.")
-    let state = fixture("chat-demo")
-    state.feed.settle()
-    let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
+    let d = AllWindows { main: fixture("chat-demo") }
+    d.main.feed.settle()
+    let r = ui.app.Runner.open_headless<u64,Msg>(.Scale1x)
     defer r.close()
     r.set_idle_wait_ms(0)
-    if !r.next(mut state, shell, window, update) || !r.is_open(0) || r.open_error_count() != 0 {
+    if !turn(mut r,mut d) || !r.is_open(0) || r.open_error_count() != 0 {
         std.sys.Stdio.eprintln("The native runner could not open its offscreen host.")
         return 1
     }
@@ -760,24 +760,24 @@ fn verify_window() -> u8 needs { MainThread } {
     let names = accessibility_tree(slot.session.scene)
     let nodes = slot.session.scene.node_count()
     let command = ui.Mods { cmd: true }
-    slot.session.scene.input_with(mut state,.Key { key: .Char { ch: 'k' }, mods: command },draw,on_scene)
+    slot.session.scene.input_with(mut d.main,.Key { key: .Char { ch: 'k' }, mods: command },draw,on_scene)
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !r.next(mut state,shell,window,update) || state.screen != .Palette { return 1 }
+    if !turn(mut r,mut d) || !(d.main.chrome.sheet is .Palette) { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
-    slot.session.scene.input_with(mut state,.Key { key: .Down, mods: ui.Mods {} },draw,on_scene)
-    if state.highlighted != 1 { std.sys.Stdio.eprintln("Quick jump did not advance exactly once."); return 1 }
-    slot.session.scene.input_with(mut state,.Key { key: .Escape, mods: ui.Mods {} },draw,on_scene)
-    if state.screen != .Chat { std.sys.Stdio.eprintln("Escape did not leave chat search."); return 1 }
+    slot.session.scene.input_with(mut d.main,.Key { key: .Down, mods: ui.Mods {} },draw,on_scene)
+    if d.main.highlighted != 1 { std.sys.Stdio.eprintln("Quick jump did not advance exactly once."); return 1 }
+    slot.session.scene.input_with(mut d.main,.Key { key: .Escape, mods: ui.Mods {} },draw,on_scene)
+    if d.main.chrome.sheet.is_open() { std.sys.Stdio.eprintln("Escape did not leave chat search."); return 1 }
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !r.next(mut state,shell,window,update) { return 1 }
+    if !turn(mut r,mut d) { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
-    slot.session.scene.input_with(mut state,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+    slot.session.scene.input_with(mut d.main,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !r.next(mut state,shell,window,update) { return 1 }
-    if nodes <= 10 || names == "" || state.active != "" || r.open_count() != 1 || !state.feed.rows.is_empty() {
+    if !turn(mut r,mut d) { return 1 }
+    if nodes <= 10 || names == "" || d.main.active != "" || r.open_count() != 1 || !d.main.feed.rows.is_empty() {
         std.sys.Stdio.eprintln("The native app did not transition from an existing chat to the composer.")
         return 1
     }

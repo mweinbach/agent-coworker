@@ -198,10 +198,11 @@ enum Effect {
     CheckRelease,
     OpenUrl(str),
     SaveCopy,
-    Reveal(str), OpenFile(str), Trash(str), RenameFile(str,str), NewWindow(Mode,str),
+    Reveal(str), OpenFile(str), Trash(str), RenameFile(str,str),
 }
 
 enum Msg {
+    Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
@@ -271,6 +272,7 @@ fn State.act(mut s: State, move msg: Msg) {
     match move msg {
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Chrome(action) => s.chrome_action(move action)
+        .Window(action) => s.window_action(move action)
         .Rail(action) => s.rail_action(move action)
         .File(action) => s.file_action(move action)
         .Project(action) => s.project_action(move action)

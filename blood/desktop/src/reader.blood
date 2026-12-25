@@ -6,7 +6,7 @@ struct RowKey { index: u64, gen: u64, turn: str, item: str }
 
 struct ReadMessage { title: str, text: str, lines: Vec<str> }
 
-priv fn State.same_row(s: State, key: RowKey) -> bool {
+fn State.same_row(s: State, key: RowKey) -> bool {
     if key.gen != s.generation || key.index >= s.feed.rows.len() { return false }
     let row = s.feed.rows[key.index]
     row.turn == key.turn && row.item == key.item

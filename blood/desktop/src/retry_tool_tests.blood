@@ -1,0 +1,132 @@
+namespace desktop
+
+priv fn retry_fixture() -> State {
+    State { active: "T", root: "/project", link: .Open, launch: "proof", tool_lineage: true, tools: true }
+}
+
+priv fn finished_tool(id: str, status: str) -> std.json.Value {
+    let digest = loose.object([("algorithm",loose.text("sha256")),("value",loose.text("a".repeat(64))),("canonicalBytes",number(7))])
+    loose.object([
+        ("id",loose.text(id)),("type",loose.text("toolCall")),("state",loose.text(status)),("toolName",loose.text("write")),
+        ("args",loose.object([("path",loose.text("report.txt")),("content",loose.text("saved private bytes"))])),
+        ("inputDigest",digest),
+    ])
+}
+
+priv fn failed_row(mut s: State) -> RowKey {
+    s.feed.item("previous",finished_tool("step-one","output-error"),true)
+    assert s.feed.rows.len() == 1 && s.feed.rows[0].retryable
+    RowKey { index: 0, turn: "previous", item: "step-one", gen: s.generation }
+}
+
+test "asking for a tool retry preserves a private draft and never replays the original payload or approval" {
+    let s = retry_fixture()
+    let key = failed_row(mut s)
+    s.set_draft("Unsent instructions")
+    s.act(.Attached("/project/other.txt"))
+    s.act(.RetryTool(key.clone()))
+    assert s.waiting && s.effects.len() == 1
+    s.act(.RetryTool(key.clone()))
+    assert s.effects.len() == 1
+    let .Send(raw) = s.effects[0] else { assert false; return }
+    let frame = std.json.Value.parse(raw)?
+    let params = get(frame,"params")
+    assert string(frame,"method") == "turn/start" && string(params,"threadId") == "T"
+    assert get(get(params,"retry"),"toolItemIds") == loose.list([loose.text("step-one")])
+    assert !raw.contains("report.txt") && !raw.contains("saved private") && !raw.contains("Unsent instructions")
+    assert !raw.contains("other.txt") && !raw.contains("approval") && !raw.contains("inputDigest")
+    let call = string(frame,"id")
+    let data = loose.object([("turn",loose.object([("id",loose.text("new")),("status",loose.text("inProgress"))]))])
+    s.receive(client.answer(.Text(call.clone()),data))
+    assert !s.waiting && s.running == "new" && s.feed.rows.len() == 1
+    assert s.draft_text() == "Unsent instructions" && s.attachments.len() == 1
+    let note = loose.object([("type",loose.text("cowork.toolRetryTurn"))])
+    let prompt = loose.object([("id",loose.text("hidden")),("type",loose.text("userMessage")),
+        ("annotations",loose.list([note])),("content",loose.list([loose.object([("text",loose.text(CONTINUE_FAILED))])]))])
+    s.feed.item("new",prompt,true)
+    assert s.feed.rows.len() == 1
+    s.feed.item("new",loose.object([("id",loose.text("fresh")),("type",loose.text("userMessage")),("content",get(prompt,"content"))]),true)
+    assert s.feed.rows.len() == 2 && s.feed.rows[1].text == CONTINUE_FAILED
+}
+
+test "tool retry rejects offline, unsupported, outdated, already resolved and partial calls" {
+    let s = retry_fixture()
+    let key = failed_row(mut s)
+    s.tool_lineage = false
+    s.act(.RetryTool(key.clone()))
+    s.tool_lineage = true
+    s.tools = false
+    s.act(.RetryTool(key.clone()))
+    s.tools = true
+    s.link = .Offline
+    s.act(.RetryTool(key.clone()))
+    s.link = .Open
+    s.tools = true
+    s.running = "busy"
+    s.act(.RetryTool(key.clone()))
+    s.running = ""
+    s.generation += 1
+    s.act(.RetryTool(key.clone()))
+    assert !s.waiting && s.effects.is_empty()
+    let newer = RowKey { gen: s.generation, ..key.clone() }
+    let base = finished_tool("step-two","output-available")
+    let replacement = std.json.object()
+    replacement.push("id",loose.text("step-two"))
+    replacement.push("type",loose.text("toolCall"))
+    replacement.push("toolName",loose.text("write"))
+    replacement.push("inputDigest",get(base,"inputDigest"))
+    replacement.push("state",loose.text("output-available"))
+    replacement.push("retryOf",loose.text("step-one"))
+    s.feed.item("next",replacement.finish(),true)
+    s.act(.RetryTool(move newer))
+    assert !s.feed.rows[0].retryable && !s.feed.rows[1].retryable
+    s.feed.item("open",finished_tool("pending-call","output-error"),false)
+    s.feed.item("older",loose.object([("type",loose.text("toolCall")),("id",loose.text("no-digest")),("state",loose.text("output-error"))]),true)
+    assert !s.feed.rows[2].retryable && !s.feed.rows[3].retryable && s.effects.is_empty()
+}
+
+test "tool retry uses the original message id after a lost reply and never credits the draft" {
+    let s = retry_fixture()
+    let key = failed_row(mut s)
+    s.act(.RetryTool(key.clone()))
+    let .Send(first) = s.effects[0] else { assert false; return }
+    let first_call = std.json.Value.parse(first)?
+    let params = get(first_call,"params")
+    let receipt = string(params,"clientMessageId")
+    assert !receipt.is_empty() && !s.retry_turn.receipt.is_empty()
+    s.closed("lost")
+    assert !s.tool_lineage && !s.waiting && s.pending.is_empty()
+    s.link = .Open
+    s.act(.RetryTool(key.clone()))
+    assert s.effects.is_empty()
+    s.tool_lineage = true
+    s.set_draft("Save for later")
+    s.act(.RetryTool(key.clone()))
+    assert s.effects.len() == 1 && s.waiting
+    let .Send(second) = s.effects[0] else { assert false; return }
+    let again = std.json.Value.parse(second)?
+    assert string(first_call,"id") != string(again,"id") && params == get(again,"params")
+    let completed = loose.object([("turn",loose.object([("id",loose.text("resolved")),("status",loose.text("completed"))])),
+        ("replayed",loose.flag(true))])
+    s.receive(client.answer(.Text(string(again,"id")),completed))
+    assert s.running == "" && s.loading && s.retry_turn.receipt == "" && s.draft_text() == "Save for later"
+    let .Send(load) = s.effects[s.effects.len()-1] else { assert false; return }
+    assert string(std.json.Value.parse(load)?,"method") == "thread/read"
+}
+
+test "only full tool digests can offer to retry a completed error and stale events keep their original role" {
+    let s = retry_fixture()
+    let key = failed_row(mut s)
+    let bad = loose.object([("algorithm",loose.text("sha256")),("value",loose.text("zz".repeat(32))),("canonicalBytes",number(3))])
+    s.feed.item("old",loose.object([
+        ("id",loose.text("bogus")),("type",loose.text("toolCall")),("toolName",loose.text("read")),
+        ("state",loose.text("output-error")),("inputDigest",bad),
+    ]),true)
+    assert !s.feed.rows[1].retryable
+    s.feed.item("old",finished_tool("pending","input-available"),true)
+    assert !s.feed.rows[2].retryable
+    s.feed.item("previous",finished_tool("step-one","output-available"),true)
+    assert !s.feed.rows[key.index].retryable
+    s.act(.RetryTool(move key))
+    assert s.effects.is_empty() && !s.waiting
+}

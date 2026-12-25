@@ -9,7 +9,7 @@ priv fn lifecycle(o: Options) -> str needs { Io } fails { Error } {
         let job = fork { w.run(o) }
         defer job.join_ok()
         defer w.stop()
-        let .Some(.Ready) = w.wait(30_000) else { fail problem("Missing initial handshake.") }
+        let .Some(.Ready(true)) = w.wait(30_000) else { fail problem("Missing initial handshake.") }
         if !w.send(request(.Text("threads"),"thread/list",loose.object([("cwd",loose.text(o.dir))]))) { fail problem("Closed before listing.") }
         for _ in 0..16 {
             let .Some(.Frame(raw)) = w.wait(5_000) else { fail problem("Disconnected while listing.") }

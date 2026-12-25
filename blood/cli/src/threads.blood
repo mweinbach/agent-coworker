@@ -7,7 +7,7 @@ fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error
     loop {
         if std.sys.Clock.now() >= due { fail fatal("Timed out connecting to cowork-server.") }
         match w.wait(500) {
-            .Some(.Ready) => break
+            .Some(.Ready(_)) => break
             .Some(.Closed(why)) => fail fatal(if why == "" { "Server closed before initialization." } else { why.clone() })
             _ => {}
         }
@@ -68,6 +68,7 @@ fn Repl.replay(mut s: Repl, w: client.Worker) needs { Rpc } fails { Error } {
             let item = items[item_i]
             let kind = as_text(item,"type")
             if kind == "userMessage" {
+                if client.retry_prompt(item) { continue }
                 let .Some(.List { items: parts }) = item.get_view("content") else { continue }
                 for j in 0..parts.len() { if loose.text_at(parts[j],"text") is .Some(text) { show_history("you> ",text,mut remaining) } }
             } else if kind == "agentMessage" { show_history("assistant> ",as_text(item,"text"),mut remaining) }

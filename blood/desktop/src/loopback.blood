@@ -87,7 +87,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
         if std.sys.Clock.now() - began > 15_000_000_000 { break }
         let .Some(event) = w.wait(500) else { continue }
         match move event {
-            .Ready => s.ready()
+            .Ready(lineage) => { s.tool_lineage = lineage; s.ready() }
             .Frame(raw) => {
                 if raw.contains("/delta") { streamed = true }
                 if raw.contains("turn/completed") { ended = true }

@@ -15,8 +15,8 @@ fn Worker.communicate(w: Worker, o: Options, peer: Endpoint) needs { Socket } fa
         let socket = http.WsConn.connect_with_roots(peer.ws, authenticated(peer), .Some(protocol.WEBSOCKET_SUBPROTOCOL), config, tls.TrustStore.new()) catch { _ => fail problem("Could not open the local Cowork WebSocket.") }
         defer socket.close(http.WsClose.normal(), 200)
         if socket.protocol_cloned() != .Some(protocol.WEBSOCKET_SUBPROTOCOL) { fail problem("The server selected an incompatible WebSocket protocol.") }
-        w.handshake(mut socket,o)?
-        if !w.deliver(.Ready) { fail stalled() }
+        let lineage = w.handshake(mut socket,o)?
+        if !w.deliver(.Ready(lineage)) { fail stalled() }
         w.exchange(mut socket,peer)?
     }
 }
@@ -27,7 +27,7 @@ priv fn write_frame(mut socket: http.WsConn, raw: str) needs { Socket } fails { 
     socket.send_text(raw,http.read_deadline(std.sys.Clock.now(),5_000)) catch { _ => fail problem("Could not send a frame to cowork-server.") }
 }
 
-priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) needs { Socket } fails { Error } {
+priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) -> bool needs { Socket } fails { Error } {
     let info = loose.object([("name",loose.text(o.name)),("version",loose.text(o.version))])
     let caps = loose.object([("experimentalApi",loose.flag(false)),("toolRetryLineage",loose.flag(true))])
     let hello = loose.object([("clientInfo",info),("capabilities",caps)])
@@ -42,7 +42,7 @@ priv fn Worker.handshake(w: Worker, mut socket: http.WsConn, o: Options) needs {
                     fail problem("cowork-server has an incompatible JSON-RPC protocol version.")
                 }
                 write_frame(mut socket, r#"{"method":"initialized"}"#)?
-                return
+                return supports_tool_retry(v)
             }
             .Answer { id: .Number(0), answer: .Err(_) } => fail problem("cowork-server refused initialization.")
             _ => if !w.deliver(.Frame(text)) { fail stalled() }

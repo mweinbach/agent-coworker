@@ -201,7 +201,7 @@ test "Remote Access uses the real desktop worker and authenticated loopback list
                 let task = fork { worker.run(opts) }
                 defer task.join_ok()
                 defer worker.stop()
-                assert worker.wait(20_000) is .Some(.Ready)
+                assert worker.wait(20_000) is .Some(.Ready(_))
                 if host == "" {
                     assert receive_device(worker,.List) is .Some(.Failed)
                     assert receive_device(worker,.PairingCode) is .Some(.Failed)

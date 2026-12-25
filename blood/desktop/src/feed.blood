@@ -36,6 +36,7 @@ struct Row {
     preview_end: u64 = 0,
     open: bool = false,
     finalized: bool = false,
+    retryable: bool = false,
     version: u64 = 0,
 }
 
@@ -116,6 +117,7 @@ fn Feed.load(mut f: Feed, thread: std.json.Value, snapshot: std.json.Value = .Nu
             if string(history[i],"kind") != "message" || string(history[i],"role") != "user" { continue }
             let id = string(history[i],"id")
             if id.len() > 1024 || id == "" { continue }
+            if client.retry_prompt(history[i]) { continue }
             let text = shorten(string(history[i],"text"),MAX_ROW)
             if bytes + text.len() > MAX_TEXT { f.skipped = true; break }
             bytes += text.len()
@@ -154,6 +156,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
     let kind = string(data,"type")
     match kind {
         "userMessage" => {
+            if client.retry_prompt(data) { return }
             let lines: Vec<str> = []
             let .List { items } = get(data,"content") else { return }
             for i in 0..std.num.min(64, items.len()) {
@@ -171,6 +174,7 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             let params = json_summary(data,"args")
             let output = json_summary(data,"result")
             f.record(turn,id,.Tool,label,params,output,done)
+            if done && (data.get_view("inputDigest").is_some() || data.get_view("retryOf").is_some()) { f.retry_status(turn,id,data,status) }
         }
         "todos" => {
             let .List { items } = get(data,"todos") else { return }

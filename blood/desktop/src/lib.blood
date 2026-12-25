@@ -3,6 +3,9 @@
 /// Scenes share the live draw and event handlers and never start or attach to a server.
 /// Office page preview is a read-only snapshot. The block and cell editors
 /// keep their own selection, navigation, formulas and unsaved changes.
+/// Unlike the Rust desktop, retry actions identify one failed call at a time.
+/// Chat search stays on the visible history page. Paging never replaces the open draft.
+/// They preserve unsent text and attachments and never reuse a tool decision.
 /// Durable Task mode is intentionally absent.
 namespace desktop
 
@@ -171,7 +174,7 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
         let .Some(e) = worker.poll() else { break }
         dirty = true
         match move e {
-            .Ready => { s.ready(); s.remote.opened() }
+            .Ready(lineage) => { s.tool_lineage = lineage; s.ready(); s.remote.opened() }
             .Frame(frame) => s.receive(frame)
             .Closed(reason) => { s.remote.disconnect(); s.closed(reason) }
             .File { id, status, body } => s.got_file(id,status,move body)

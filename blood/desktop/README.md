@@ -57,6 +57,14 @@ For a separate, one-session relay choice, pass `--allow-phone-relay NAME=HOST` a
 
 ## Interaction
 
+If a tool fails, **Ask to retry** on that step starts a new model turn.
+Cowork checks whether the step still makes sense and can ask for permission
+again. This sends the failed step's ID. It leaves your draft and queued
+attachments untouched. The server checks the saved inputs and the outcome
+before it accepts a retry. It can refuse an incomplete, uncertain or already
+resolved attempt. The button requires tools and a server that advertised
+`toolRetryLineage` at connection time. Older servers keep the ordinary feed.
+
 * The sidebar lists projects, pinned and archived chats, search and settings.
   Narrow windows open the sidebar as a drawer. The search screen supports
   keyboard selection and shortcuts to the first nine matching conversations.

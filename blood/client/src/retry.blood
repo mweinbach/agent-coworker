@@ -1,0 +1,29 @@
+/// The peer must confirm the optional capability. Older servers can accept
+/// initialization but ignore the field that the client offered.
+namespace client
+
+fn supports_tool_retry(v: std.json.Value) -> bool {
+    let .Some(caps) = v.get_view("capabilities") else { return false }
+    caps.get_view("toolRetryLineage") is .Some(.Bool { value: true })
+}
+
+/// Hide only the protocol's synthetic user instruction. A real user can type
+/// exactly the same request and must see it in their chat.
+pub fn retry_prompt(v: std.json.Value) -> bool {
+    let snapshot_user = loose.text_at(v,"kind") == .Some("message") && loose.text_at(v,"role") == .Some("user")
+    if !snapshot_user && loose.text_at(v,"type") != .Some("userMessage") { return false }
+    let .Some(.List { items }) = v.get_view("annotations") else { return false }
+    for i in 0..items.len() { if loose.text_at(items[i],"type") == .Some("cowork.toolRetryTurn") { return true } }
+    false
+}
+
+test "tool retries need explicit server support and only typed synthetic prompts are hidden" {
+    assert !supports_tool_retry(.Null)
+    assert !supports_tool_retry(loose.object([("capabilities",loose.object([("toolRetryLineage",loose.text("true"))]))]))
+    assert supports_tool_retry(loose.object([("capabilities",loose.object([("toolRetryLineage",loose.flag(true))]))]))
+    let note = loose.object([("type",loose.text("cowork.toolRetryTurn"))])
+    assert !retry_prompt(loose.object([("type",loose.text("agentMessage")),("annotations",loose.list([note.clone()]))]))
+    assert !retry_prompt(loose.object([("type",loose.text("userMessage")),("annotations",loose.list([]))]))
+    assert retry_prompt(loose.object([("kind",loose.text("message")),("role",loose.text("user")),("annotations",loose.list([note.clone()]))]))
+    assert retry_prompt(loose.object([("type",loose.text("userMessage")),("annotations",loose.list([note.clone()]))]))
+}

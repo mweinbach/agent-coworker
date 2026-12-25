@@ -133,6 +133,7 @@ fn State.restore_failed_attachments(mut s: State) {
 }
 
 fn State.reset_send(mut s: State) {
+    s.retry_turn = ToolRetry {}
     s.cancel_attachment_send()
     s.upload = Attachments {}
     s.sending_files.clear()

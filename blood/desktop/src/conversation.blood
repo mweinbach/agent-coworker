@@ -7,7 +7,12 @@ fn conversation(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.list("transcript",ui.Box { h: .Fill, max_w: 768.0 },at) { mut v =>
         for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
             v.col_ix(i,ui.Box { gap: 5.0, min_h: 44.0, pad: ui.Insets.xy(4.0,10.0) }) { mut v =>
-                message(s.feed.rows[i],i,mut v,p,s.trace,s.generation)
+                let row = s.feed.rows[i]
+                message(row,i,mut v,p,s.trace,s.generation)
+                if row.retryable && s.can_retry_tool() {
+                    let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+                    action(mut v,p,"retry-tool","Ask to retry",.Soft,.RetryTool(move key))
+                }
             }
         }
     }

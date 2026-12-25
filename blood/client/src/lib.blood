@@ -6,6 +6,8 @@
 ///   program in the selected project. The caller decides when and how to reconnect and replay.
 /// - Send and receive have a byte budget as well as a count. Disconnect a stalled reader
 ///   instead of losing decisions or allowing an unbounded notifications backlog.
+/// - Announce tool retry controls only after an explicit server acknowledgement.
+///   Older peers stay readable. Never infer support from a synthetic message.
 /// - Keep the child token inside the worker. Caller-visible errors never include a URL,
 ///   response body, startup line or HTTP header. Only fixed file and device routes get HTTP.
 namespace client
@@ -31,7 +33,8 @@ pub struct Options {
 
 pub enum Event {
     /// The subprotocol, initialize answer and initialized notification all succeeded.
-    Ready,
+    /// The server explicitly opted into tool retry lineage for this connection.
+    Ready(bool),
     /// Includes responses, notifications and requests originating at the server.
     Frame(str),
     /// A workspace HTTP reply. A zero status indicates a transport error.

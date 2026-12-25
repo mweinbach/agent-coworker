@@ -50,6 +50,8 @@ struct State {
     discard_requested: bool = false,
     reconnect: bool = false,
     ready_once: bool = false,
+    tool_lineage: bool = false,
+    retry_turn: ToolRetry = ToolRetry {},
     trace: bool = false,
     tools: bool = true,
     active: str = "",
@@ -175,7 +177,7 @@ enum Effect {
 
 enum Msg {
     Remote(RemoteAction),
-    InspectText(RowKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
+    RetryTool(RowKey), InspectText(RowKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
     UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
     Topics,
     ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
@@ -215,6 +217,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Remote(action) => s.remote_action(move action)
         .Error(error) => s.error = move error
         .Dismiss => { s.error = ""; s.info = "" }
+        .RetryTool(key) => s.retry_tool(key)
         .InspectText(key) => s.inspect_reply(key)
         .CopyText(key) => s.copy_reply(key,.None)
         .CopyCode { key, block } => s.copy_reply(key,.Some(block))

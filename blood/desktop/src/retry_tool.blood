@@ -1,0 +1,76 @@
+/// A request for one new model turn. The peer owns input matching and approval.
+/// Keep the request separate from draft retries, which may include private files.
+namespace desktop
+
+const TOOL_RETRY: str = "tool-retry"
+const CONTINUE_FAILED: str = "Continue from where the previous turn stopped. Retry the failed step only if it is still necessary, then finish the user's request."
+
+struct ToolRetry { item: str = "", receipt: str = "" }
+
+fn State.can_retry_tool(s: State) -> bool {
+    s.tool_lineage && s.link == .Open && s.active != "" && s.tools && !s.loading && !s.starting
+        && !s.waiting && s.running == "" && !s.reconnect && s.prompt.is_none() && s.retry_id == ""
+}
+
+fn State.retry_tool(mut s: State, key: RowKey) {
+    if !s.can_retry_tool() || !s.same_row(key) || !s.feed.rows[key.index].retryable { return }
+    // A reconnect can lose a receipt after the server has committed the retry.
+    // Reuse that one id until we can prove whether the request was accepted.
+    if s.retry_turn.item != key.item || s.retry_turn.receipt == "" {
+        s.retry_turn = ToolRetry { item: key.item.clone(), receipt: "retry-${s.launch}-${s.serial + 1}" }
+    }
+    let retry = loose.object([("toolItemIds",loose.list([loose.text(key.item)]))])
+    let params = loose.object([
+        ("threadId",loose.text(s.active)),("clientMessageId",loose.text(s.retry_turn.receipt)),
+        ("input",loose.text(CONTINUE_FAILED)),("retry",retry),
+    ])
+    let thread = s.active.clone()
+    s.waiting = s.issue("turn/start",params,thread,TOOL_RETRY)
+    if s.waiting { s.error = ""; s.info = "Asked Cowork to reconsider the failed step." }
+}
+
+fn State.confirm_retry(mut s: State, p: Pending, v: std.json.Value) {
+    if p.thread != s.active || s.generation != p.stamp { return }
+    s.waiting = false
+    let turn = get(v,"turn")
+    let id = string(turn,"id")
+    if id.trim().is_empty() || id.len() > 1024 {
+        s.error = "Could not confirm the retry. Refresh the chat to check."
+        return
+    }
+    s.retry_turn = ToolRetry {}
+    if get(v,"replayed").as_bool() == .Some(true) && string(turn,"status") != "inProgress" {
+        s.running = ""
+        s.load(p.thread)
+    } else { s.running = id.clone() }
+}
+
+/// A digest exists only for a call with complete arguments. The server rechecks
+/// the stored input, thread and outcome. Do not copy arguments into the request.
+fn Feed.retry_status(mut f: Feed, turn: str, id: str, data: std.json.Value, status: str) {
+    let .Some(ix) = f.index(turn,id,.Tool) else { return }
+    if f.rows[ix].role != .Tool { return }
+    let failed = status is "output-error" | "output-denied"
+    if status == "output-available" && data.get_view("result") is .Some(value) {
+        if value is .Str { .. } {
+            failed = std.text.ascii_lower_str(string(data,"toolName")) == "skill" && std.text.ascii_lower_str(string(data,"result")).contains("not found")
+        } else {
+            failed = value.get_view("ok") is .Some(.Bool { value: false })
+                || value.get_view("denied") is .Some(.Bool { value: true }) || value.get_view("error").is_some()
+        }
+    }
+    let valid = if data.get_view("inputDigest") is .Some(digest) {
+        (try wire.decode<protocol.InputDigest>(digest)) is .Ok(_)
+    } else { false }
+    f.rows[ix].retryable = failed && valid
+    // A descendant owns its own retry button. Hide the earlier one on success,
+    // denial or another failed attempt, including after a history reload.
+    let parent = string(data,"retryOf")
+    if !valid || parent.is_empty() || parent.len() > 1024 { return }
+    for i in 0..ix {
+        if f.rows[i].role is .Tool && f.rows[i].item == parent {
+            f.rows[i].retryable = false
+            return
+        }
+    }
+}

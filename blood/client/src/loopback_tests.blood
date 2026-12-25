@@ -54,7 +54,7 @@ priv fn sideload(mut c: model_http.Caller) -> bool needs { Network } {
 }
 
 priv fn mock_live(w: Worker) -> bool needs { std.sys.Clock } {
-    if !(w.wait(5_000) is .Some(.Ready)) { return false }
+    if !(w.wait(5_000) is .Some(.Ready(_))) { return false }
     // Leave the socket idle through several read deadlines before sending.
     std.sys.Clock.sleep(std.time.millis(80))
     if !w.send(request(.Number(1),"turn/start",loose.object([]))) { return false }

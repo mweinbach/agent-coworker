@@ -1,0 +1,104 @@
+/// OpenTunnel control messages and routing. No control message can supply a target address.
+/// Inner TLS is accepted, decrypted and dispatched exclusively by the ordinary mobile worker.
+namespace mobile_relay
+
+@derive(Copy, Eq, Show)
+enum Control { Open(u32), End(u32), Reset(u32), Ping(i64), Pong }
+
+fn control(text: str) -> Control fails { Fault } {
+    if text.len() > 4096 { fail .Invalid }
+    let c = object(std.bytes.of_str(text))?
+    let kind = loose.text_at(c, "type") ?? fail .Invalid
+    if kind is "ping" | "pong" {
+        let sent = c.get_view("time_sent")
+        let ms = if sent is .Some(v) { v.as_i64() ?? fail .Invalid } else { 0 }
+        return if kind == "ping" { .Ping(ms) } else { .Pong }
+    }
+    if kind == "attach_error" { fail .Rejected }
+    let id = loose.count_at(c, "conn") ?? fail .Invalid
+    if id > std.u32.MAX_U64 { fail .Invalid }
+    match kind {
+        "open" => {
+            // v1 open has no destination field. Reject unknown or newly added fields
+            // until their meaning has been reviewed against the phone-only contract.
+            let .Object { keys, .. } = c else { fail .Invalid }
+            for i in 0..keys.len() {
+                if !(keys[i] is "type" | "conn" | "route") { fail .Rejected }
+            }
+            if c.get_view("route").is_some() && !(loose.text_at(c, "route") is .Some("@") | .Some("cowork")) { fail .Rejected }
+            .Open(id.to_u32())
+        }
+        "end" => .End(id.to_u32())
+        "reset" => .Reset(id.to_u32())
+        _ => fail .Invalid
+    }
+}
+
+fn binary(raw: [u8]) -> u32 fails { Fault } {
+    if raw.len < 4 || raw.len > FRAME { fail .Invalid }
+    std.bytes.load_u32_be(raw, 0)
+}
+
+priv fn Session.dispatch(mut s: Session, mut phones: Vec<Phone>, listener: mobile_tls.Listener, event: http.WsEvent)
+    needs { BridgeIo } fails { Fault } {
+    match event {
+        .Message(.Text(line)) => match control(line)? {
+            .Open(id) => {
+                if index(phones, id) is .Some(i) { remove(mut phones, i) }
+                if phones.len() >= MAX_PHONES { s.reset(id, "conn_limit")?; return }
+                match move phone(listener, id) {
+                    .Some(p) => phones.push(move p)
+                    .None => s.reset(id, "upstream_error")?
+                }
+            }
+            .End(id) => if index(phones, id) is .Some(i) { phones[i].end = true }
+            .Reset(id) => if index(phones, id) is .Some(i) { remove(mut phones, i) }
+            .Ping(ms) => s.text("{\"type\":\"pong\",\"time_sent\":${ms}}")?
+            .Pong => {}
+        }
+        .Message(.Binary(data)) => {
+            let id = binary(data.view_of())?
+            let .Some(i) = index(phones, id) else { return }
+            if !phones[i].offer(data.view_of()[4..]) {
+                remove(mut phones, i)
+                s.reset(id, "backpressure")?
+            }
+        }
+        .Ping(_) | .Pong(_) => {}
+        .Closed(_) => fail .Closed
+        .Opened { .. } => fail .Invalid
+    }
+}
+
+/// One owner reads the secure bridge and runs short nonblocking visits to the phone sockets.
+/// Close on a missed heartbeat, failed write, disconnected relay, expiry or scope cancellation.
+pub fn Session.serve(move session: Session, listener: mobile_tls.Listener) needs { BridgeIo } fails { Fault } {
+    let s = move session
+    defer s.close()
+    if listener.pins.cert_sha256 != s.cert || listener.relay_port().is_none() { fail .Owner }
+    let phones = Vec.new_linear<Phone>()
+    defer disconnect(move phones)
+    let next = due(s.beat_ns)
+    let lost = due(s.beat_ns * 3)
+    while !std.tasks.scope_cancelled() {
+        if std.time.wall_ns() / 1_000_000 >= s.expiry_ms { fail .Expired }
+        let now = std.sys.Clock.now()
+        if now >= lost { fail .Timeout }
+        if now >= next {
+            let ms = std.time.wall_ns() / 1_000_000
+            s.text("{\"type\":\"ping\",\"time_sent\":${ms}}")?
+            next = due(s.beat_ns)
+        }
+        let batch = std.mem.replace(mut s.pending, [])
+        if batch.len() > 512 { fail .Invalid }
+        for event in batch {
+            s.dispatch(mut phones, listener, event)?
+            if event is .Pong(_) | .Message(.Text(_)) { lost = due(3 * s.beat_ns) }
+        }
+        s.flush(due(10 * SECOND))?
+        let busy = s.pump(mut phones)?
+        let tick: u64 = if busy { 0 } else if phones.is_empty() { 250_000_000 } else { 5_000_000 }
+        s.pending = s.receive(std.num.min(next, due(tick)))?
+    }
+    fail .Cancelled
+}

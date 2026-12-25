@@ -1,0 +1,17 @@
+/// Phone access through an owner-selected OpenTunnel registration. Ported from
+/// crates/cowork-server/src/mobile_h3/opentunnel.rs.
+///
+/// Intentional differences from Rust
+/// - Direct pairing never registers a relay. A supervisor grant names the supported HTTPS
+///   origin, tunnel and exact expected DNS name. The preview has no installed-service default.
+/// - Use a fresh session grant and issuer-validated identity only in memory. A failure at
+///   startup stops both listeners. A detached session closes its phones and ends the sidecar.
+/// - Retire the registration on orderly shutdown. No saved grant or unattended renewal.
+///   The owner starts another session explicitly after expiry.
+/// - The bridge can reach only the issued loopback phone listener. Its peer cannot name
+///   a destination, select a workspace or get the desktop's administrative endpoint.
+/// - Rust's h3 ticket scheme is retained. The phone uses pinned TLS over TCP.
+namespace mobile_relay
+
+@derive(Copy, Eq, Show)
+pub enum Fault { Owner, Transport, Invalid, Rejected, Expired, Timeout, Cancelled, Entropy, Closed }

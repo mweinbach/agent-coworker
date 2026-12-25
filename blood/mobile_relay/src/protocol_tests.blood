@@ -1,0 +1,78 @@
+namespace mobile_relay
+
+test "attach only allows mobile routes and public errors cannot leak a grant" {
+    provide { std.sys.Host } {
+        let token = disposable()?
+        let msg = introduction(token)
+        let info = object(std.bytes.of_str(msg))?
+        assert loose.text_at(info, "type") == .Some("attach")
+        assert loose.text_at(info, "transport") == .Some("ws")
+        assert token.eq_str(loose.text_at(info, "token") ?? "")
+        assert !std.text.show(token).contains(token.expose().to_owned())
+        let client = loose.member(info, "client") ?? fail Fault.Invalid
+        assert loose.count_at(client, "max_conns") == .Some(MAX_PHONES)
+        let routes = loose.member(info, "routes") ?? fail Fault.Invalid
+        assert loose.items_of(routes) == [loose.text("@"), loose.text("cowork")]
+        assert (try attached(object(std.bytes.of_str(r#"{"type":"attached","session":"offline","routes":["shell"]}"#))?)).is_err()
+        assert (try attached(object(std.bytes.of_str(r#"{"type":"attached","session":"offline","routes":[]}"#))?)).is_err()
+        assert (try attached(object(std.bytes.of_str(r#"{"type":"open","conn":1}"#))?)).is_err()
+        assert (try attached(object(std.bytes.of_str(r#"{"type":"attach_error","code":"fixture"}"#))?)).is_err()
+        assert attached(object(std.bytes.of_str(r#"{"type":"attached","session":"fixture","routes":["@"],"heartbeat_ms":5}"#))?)? == 1_000_000_000
+        assert attached(object(std.bytes.of_str(r#"{"type":"attached","session":"fixture","routes":["cowork"],"heartbeat_ms":999999}"#))?)? == 60_000_000_000
+    }
+}
+
+test "no open control chooses a socket, alternate transport, browser, shell or WebSocket" {
+    assert control(r#"{"type":"open","conn":22}"#)? == .Open(22)
+    assert control(r#"{"type":"end","conn":4294967295}"#)? == .End(std.u32.MAX)
+    assert control(r#"{"type":"reset","conn":0}"#)? == .Reset(0)
+    assert control(r#"{"type":"ping","time_sent":1234}"#)? == .Ping(1234)
+    assert control(r#"{"type":"pong","time_sent":1234}"#)? == .Pong
+    for frame in [
+        r#"{"type":"open","conn":1,"host":"localhost","port":80}"#,
+        r#"{"type":"open","conn":1,"route":"browser"}"#,
+        r#"{"type":"open","conn":1,"target":"desktop"}"#,
+        r#"{"type":"open","conn":1,"path":"/ws"}"#,
+        r#"{"type":"open","conn":1,"url":"http://127.0.0.1"}"#,
+        r#"{"type":"open","conn":1,"destination":"shell"}"#,
+        r#"{"type":"open","conn":1,"conn":2}"#,
+        r#"{"type":"open","conn":-1}"#,
+        r#"{"type":"open","conn":4294967296}"#,
+        r#"{"type":"open","conn":"1"}"#,
+        r#"{"type":"open","conn":1.5}"#,
+        r#"{"type":"end"}"#, r#"{"type":"unknown"}"#, "", "[]",
+    ] { assert (try control(frame)).is_err() }
+    assert (try binary([0, 1, 2])).is_err()
+    assert binary([0, 0, 1, 2, 0, 255])? == 258
+    assert binary([255, 255, 255, 255])? == std.u32.MAX
+    assert (try binary(std.bytes.Bytes.zeroed(65_537).view_of())).is_err()
+}
+
+test "control payloads use JSON numbers for stream ids and heartbeat timestamps" {
+    let id = 123u32
+    let control_line = "{\"type\":\"end\",\"conn\":${id}}"
+    assert (try control(control_line)) is .Ok(.End(123))
+}
+
+test "mobile queues cap bytes separately and stream end forbids later data" {
+    provide { std.sys.Host } {
+        let phones = Vec.new_linear<Phone>()
+        defer disconnect(move phones)
+        for conn in 0..2 {
+            // No service or dial here. Only exercise owned buffers and descriptor cleanup.
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            phones.push(Phone { fd, conn: conn.to_u32(), connecting: false, until: 1 })
+        }
+        let block = std.bytes.Bytes.zeroed(MAX_PENDING / 2)
+        assert phones[0].offer(block.view_of())
+        assert phones[0].offer(block.view_of())
+        assert !phones[0].offer([1])
+        assert phones[0].pending.len() == MAX_PENDING
+        assert phones[1].pending.is_empty() && phones[1].offer([1, 2, 3])
+        phones[1].end = true
+        assert !phones[1].offer([4])
+        assert phones[1].pending.len() == 3
+        remove(mut phones, 0)
+        assert phones.len() == 1 && index(phones, 0).is_none() && index(phones, 1) == .Some(0)
+    }
+}

@@ -34,7 +34,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
-| 8 | `cowork-harness`, `cowork-server`. 8e adds pairing, device grants and the mobile transport | 183,400 |
+| 8 | `cowork-harness`, `cowork-server`. 8e adds direct pairing and 8f adds the optional relay | 183,400 |
 | 9 | `cowork-cli`, `cowork-release`. CLI, release tools and [offline delivery rehearsal](../blood/delivery/README.md) | 7,500 |
 | 10 | `cowork-desktop`. [Native preview](../blood/desktop/README.md) runs as a separate app | 257,100 |
 
@@ -376,7 +376,11 @@ The 61 built-in entries include separate thread operations and both memory confi
 
 - `mobile_pair` owns single-use tickets, trusted devices, revocation and the mobile grant checks. Only the local supervisor receives the administration token. Adding a grant preserves the initialized phone session. Reducing access drops unread events and cancels outstanding work for that device.
 - `mobile_tls` owns the certificate, pins and the optional listener. `server` routes authenticated calls through the same harness as the WebSocket transport. It bounds the per-device event queues and joins the listener on shutdown.
-- Run [the pairing fixture](../blood/README.md#pair-a-phone) against both binaries and the [desktop and phone clients](../blood/interop/clients/README.md) against the Blood listener before trying a real phone. It uses the mobile wire protocol over loopback. It does not exercise a physical device, the public tunnel or a release update.
+- Run [the pairing fixture](../blood/README.md#pair-a-phone) against both binaries and the [desktop and phone clients](../blood/interop/clients/README.md) against the Blood listener before trying a real phone. It uses the mobile wire protocol over loopback. It does not exercise a physical device or a release update.
+
+**8f. Public phone pairing by explicit request.** The [relay client](../blood/mobile_relay/README.md) owns one phone listener, the registration and the multiplexed session. The supervisor must grant the service, tunnel name and expected hostname. A public certificate must bind the in-memory key to that name. A successful attach publishes one phone destination on port 443. Disconnect, timeout and shutdown stop forwarding and close the active phone streams.
+
+The [offline rehearsal](../blood/mobile_relay_fixture/README.md) signs a fresh public request with a temporary issuer and exercises the pinned phone through the attached relay on loopback. It covers pairing, grants, revocation, shutdown and cleanup. Live registration still requires the owner's permission. It has not been exercised in this port.
 
 This is where Blood takes over. We build a complete Blood `cowork-server` from the packages in steps 2 to 7 and swap the whole program.
 

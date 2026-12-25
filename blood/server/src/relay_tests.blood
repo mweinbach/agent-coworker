@@ -1,0 +1,29 @@
+namespace server
+
+test "relay activation needs the full startup opt-in and never combines with local phone flags" {
+    let required: Vec<str> = ["--dir", "/project","--mobile-h3","--mobile-relay","https://opentunnel.xyz",
+        "--mobile-relay-name","my_phone","--mobile-relay-host","phone.example.test"]
+    let .Some(args) = options(required.view_of()) else { assert false; return }
+    assert args.mobile && args.relay.is_some()
+    let .Some(local) = options(["--dir","/project","--mobile-h3"]) else { assert false; return }
+    assert local.mobile && local.relay.is_none()
+    for skip in 2..required.len() {
+        let x: Vec<str> = []
+        for i in 0..required.len() { if i != skip { x.push(required[i].clone()) } }
+        assert options(x.view_of()).is_none()
+    }
+    for extra in ["--mobile-h3-host=127.0.0.1","--mobile-h3-port=443","--mobile-h3-rotate-tls",
+        "--mobile-relay-host=phone.example.test","--mobile-relay-name=replacement"] {
+        let x = required.clone()
+        x.push(extra.clone())
+        assert options(x.view_of()).is_none()
+    }
+    let over = required.clone()
+    over[8] = "abcdefghijklmnopqrstuvwxy012345678901234567890.example"
+    assert options(over.view_of()).is_none()
+    for value in ["http://127.0.0.1", "https://example.invalid", "https://127.0.0.1:8888","https://opentunnel.xyz/path"] {
+        let x = required.clone()
+        x[4] = value.clone()
+        assert options(x.view_of()).is_none()
+    }
+}

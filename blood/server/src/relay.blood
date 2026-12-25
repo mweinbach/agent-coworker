@@ -1,0 +1,27 @@
+/// Preserve the direct pairing identity and preferred port. Each opt-in relay run instead uses
+/// a fresh key, the requested DNS name and a private loopback socket. Fail closed at every stage.
+namespace server
+
+priv struct Issued {
+    listener: mobile_tls.Listener,
+    cert: mobile_relay.Certificate,
+}
+
+fn issued_listener(home: str, reg: mobile_relay.Registration) -> Issued
+    needs { mobile_relay.Registry, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.tasks.Tasks, std.sys.TlsRoots }
+    fails { mobile_relay.Fault } {
+    let roots = tls.TrustStore.system() catch { _ => fail .Invalid }
+    let pending = mobile_tls.Pending.new(reg.hostname) catch { _ => fail .Invalid }
+    let cert = reg.issue(pending.csr()) catch { fault => { pending.close(); fail fault } }
+    let id = pending.finish(cert.leaf,cert.chain,roots,std.sys.Clock.wall()) catch { _ => fail .Invalid }
+    let listener = mobile_tls.Listener.open_with_identity(home,"127.0.0.1",0,move id) catch { _ => fail .Transport }
+    Issued { listener, cert }
+}
+
+fn close_session(move unused: Option<mobile_relay.Session>) needs { model_http.Tls } {
+    match move unused { .Some(s) => s.close(), .None => () }
+}
+
+fn retire_mobile(reg: mobile_relay.Registration) needs { mobile_relay.Registry,std.sys.Stdio } {
+    reg.retire() catch { _ => std.sys.Stdio.eprintln("Could not retire the remote phone registration.") }
+}

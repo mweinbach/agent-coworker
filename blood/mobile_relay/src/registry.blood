@@ -1,0 +1,214 @@
+/// The startup owner chooses a single HTTPS authority and a mobile hostname. Nothing from
+/// a response, an environment proxy, a project, or a phone can change either one.
+namespace mobile_relay
+
+pub struct Owner {
+    priv authority: str,
+    priv name: str,
+    priv expected: str,
+}
+
+pub fn Owner.loopback(port: u16, name: str, expected_host: str) -> Owner fails { Fault } {
+    if port == 0 { fail .Owner }
+    owner("127.0.0.1:${port}", name, expected_host)?
+}
+
+/// No service default. Call only after the local supervisor has explicitly opted in.
+pub fn Owner.https(origin: str, name: str, expected_host: str) -> Owner fails { Fault } {
+    if origin != "https://opentunnel.xyz" { fail .Owner }
+    owner("opentunnel.xyz", name, expected_host)?
+}
+
+priv fn owner(authority: str, name: str, expected: str) -> Owner fails { Fault } {
+    if name.is_empty() || name.len() > 63 || !dns_name(expected) { fail .Owner }
+    for b in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(b) && !(b is '-' | '_') { fail .Owner }
+    }
+    Owner { authority: authority.clone(), name: name.clone(), expected: expected.clone() }
+}
+
+priv fn dns_name(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") || host != std.text.ascii_lower_str(host) { return false }
+    if (try std.sys.IpAddr.parse(host)).is_ok() || tls.looks_like_ipv4(std.bytes.of_str(host)) { return false }
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for b in std.bytes.of_str(part) {
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+        }
+    }
+    true
+}
+
+/// The four OpenTunnel v1 operations. No implicit account, redirect, retry, proxy or file.
+pub shareable service Registry {
+    fn call(request: Request) -> Response fails { Fault };
+}
+
+pub struct Request {
+    priv authority: str,
+    priv path: str,
+    priv method: http.Method,
+    priv token: Option<std.Redacted<str>> = .None,
+    priv body: str = "",
+    priv timeout_ms: u64 = 10_000,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub body: std.Redacted<Vec<u8>>,
+}
+
+const MAX_REPLY: u64 = 1_048_576
+
+/// Provide model_http.SystemTls and model_http.KeptConnections at the owner boundary.
+pub layer Https: Registry needs {
+    model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+} {
+    fn call(request: Request) -> Response fails { Fault } {
+        let headers = Map.new<str, str>()
+        if !request.body.is_empty() { headers.insert("Content-Type", "application/json") }
+        if request.token is .Some(token) { headers.insert("Authorization", "Bearer ${token.expose().to_owned()}") }
+        let ask = model_http.Ask {
+            method: request.method, url: "https://${request.authority}${request.path}",
+            headers, body: std.slice.to_vec(std.bytes.of_str(request.body)), headers_timeout_ms: request.timeout_ms,
+            follows: false, resends: false,
+        }
+        let reply = model_http.fetch(ask, MAX_REPLY) catch { _ => fail .Transport }
+        Response { status: reply.status, body: std.Redacted.new(move reply.body) }
+    }
+}
+
+fn object(raw: [u8]) -> std.json.Value fails { Fault } {
+    if raw.len > MAX_REPLY { fail .Invalid }
+    let value = std.json.Value.parse_bytes(raw) catch { _ => fail .Invalid }
+    unique(value)?
+    value
+}
+
+fn unique(value: std.json.Value) fails { Fault } {
+    let .Object { keys, .. } = value else { fail .Invalid }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) { fail .Invalid }
+    }
+}
+
+fn accepted(request: Request) -> Response needs { Registry } fails { Fault } {
+    let response = Registry.call(request)?
+    if response.status < 200 || response.status >= 300 { fail .Rejected }
+    if response.body.expose().len() > MAX_REPLY { fail .Invalid }
+    response
+}
+
+fn response_json(request: Request) -> std.json.Value needs { Registry } fails { Fault } {
+    let r = accepted(request)?
+    object(r.body.expose().view_of())?
+}
+
+/// Owned by this process only. The token stays out of URLs, diagnostics and persistent storage.
+pub struct Registration {
+    pub hostname: str,
+    priv authority: str,
+    priv path: str,
+    priv token: std.Redacted<str>,
+}
+
+priv fn segment(id: str) -> str fails { Fault } {
+    if id == "" || id == "." || id == ".." || id.len() > 256 { fail .Invalid }
+    let encoded = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) {
+        if b < 33 || b > 126 { fail .Invalid }
+        if std.text.is_ascii_alnum(b) { encoded.push_byte(b) }
+        else {
+            encoded.push_byte('%')
+            encoded.push_byte("0123456789ABCDEF".byte((b >> 4).to_u64()))
+            encoded.push_byte("0123456789ABCDEF".byte((b & 15).to_u64()))
+        }
+    }
+    encoded.into_str() catch { _ => fail .Invalid }
+}
+
+pub fn register(owner: Owner) -> Registration needs { Registry } fails { Fault } {
+    let body = loose.object([("name", loose.text(owner.name))]).encode()
+    let info = response_json(Request { authority: owner.authority.clone(), path: "/api/tunnel", method: .Post, body })?
+    let tunnel = loose.member(info, "tunnel") ?? fail .Invalid
+    unique(tunnel)?
+    let id = segment(loose.text_at(tunnel, "id") ?? fail .Invalid)?
+    let host = loose.text_at(tunnel, "hostname") ?? fail .Invalid
+    if host != owner.expected { fail .Rejected }
+    let token = loose.text_at(info, "token") ?? fail .Invalid
+    if token.is_empty() || token.len() > 4096 { fail .Invalid }
+    for b in std.bytes.of_str(token) {
+        if b < 33 || b > 126 { fail .Invalid }
+    }
+    Registration {
+        hostname: host, authority: owner.authority.clone(), path: "/api/tunnel/${id}",
+        token: std.Redacted.new(move token),
+    }
+}
+
+pub struct Certificate {
+    pub leaf: str,
+    pub chain: str,
+    pub expiry_ms: i64,
+}
+
+priv fn Registration.ask(reg: Registration, method: http.Method, suffix: str, body: str, timeout_ms: u64) -> Request {
+    Request {
+        method, authority: reg.authority.clone(), path: "${reg.path}${suffix}", body: body.clone(),
+        token: .Some(reg.token.clone()), timeout_ms,
+    }
+}
+
+/// Restrict the wire field to the PEM envelope produced by mobile_tls.Pending. In particular
+/// a pasted key, compound PEM or arbitrary owner data must not reach the grant endpoint.
+fn public_request(pem: str) -> bool {
+    let begin = "-----BEGIN CERTIFICATE REQUEST-----\n"
+    let end = "-----END CERTIFICATE REQUEST-----\n"
+    if pem.len() <= begin.len() + end.len() || pem.len() > 16_384 ||
+        !pem.starts_with(begin) || !pem.ends_with(end) { return false }
+    let body = pem[begin.len()..pem.len() - end.len()]
+    for b in std.bytes.of_str(body) {
+        if !std.text.is_ascii_alnum(b) && !(b is '+' | '/' | '=' | '\n') { return false }
+    }
+    !body.trim().is_empty()
+}
+
+/// Only the public CSR goes to the issuer. The owner must finish the matching mobile_tls.Pending
+/// against its own trust store before opening a listener. No automatic fallback on failure.
+pub fn Registration.issue(reg: Registration, csr: str) -> Certificate
+    needs { Registry, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    if !public_request(csr) { fail .Invalid }
+    let body = loose.object([("csr", loose.text(csr))]).encode()
+    let until = std.sys.Clock.now().saturating_add(30_000_000_000)
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let status = response_json(reg.ask(.Post, "/certificate", body, 10_000))?
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if std.sys.Clock.now() >= until { fail .Timeout }
+        let state = loose.member(status, "state") ?? fail .Invalid
+        unique(state)?
+        match loose.text_at(state, "type") ?? fail .Invalid {
+            "ready" => {
+                let leaf = loose.text_at(state, "certificate") ?? fail .Invalid
+                let chain = if state.get_view("chain").is_none() { "" } else { loose.string_at(state, "chain") ?? fail .Invalid }
+                let expires = loose.count_at(state, "expiry") ?? fail .Invalid
+                if expires > std.i64.MAX.to_u64() || expires.to_i64() <= std.time.wall_ns() / 1_000_000 + 300_000 { fail .Expired }
+                if leaf.trim().is_empty() { fail .Invalid }
+                return Certificate { leaf, chain, expiry_ms: expires.to_i64() }
+            }
+            "failed" => fail .Rejected
+            "pending" | "issuing" => {}
+            _ => fail .Invalid
+        }
+        std.tasks.sleep(std.time.millis(1_000)) catch { _ => fail .Cancelled }
+        let now = std.sys.Clock.now()
+        if now >= until || until - now < 1_000_000 { fail .Timeout }
+        status = response_json(reg.ask(.Get, "/certificate", "", std.num.min((until - now) / 1_000_000, 10_000)))?
+    }
+}
+
+/// Explicit retirement deletes only this grant at the same owner-selected authority.
+pub fn Registration.retire(reg: Registration) needs { Registry } fails { Fault } {
+    let _ = accepted(reg.ask(.Delete, "", "", 10_000))?
+}

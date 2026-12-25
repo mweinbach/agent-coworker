@@ -45,6 +45,12 @@ state and models. One process opens one window. Switching projects
 restarts its worker. A quick chat, utility or thread window can be launched
 separately. Keep each profile isolated while comparing different builds.
 
+## Phone access
+
+Open Settings and choose Remote Access. Review the selected project, address and device permissions. Registration is off by default. The direct listener can be restricted to this computer or a private network. A phone starts without any project grants. Confirm only the permissions the device needs. Hide a QR when finished and revoke a device to end its active access.
+
+For a separate, one-session relay choice, pass `--allow-phone-relay NAME=HOST` at launch and confirm the specific service and public hostname in Remote Access. The flag alone does not register a tunnel. See [pair a phone through a relay](../mobile_relay/README.md) for lifetime, network disclosure and the offline test.
+
 ## Interaction
 
 * The sidebar lists projects, pinned and archived chats, search and settings.

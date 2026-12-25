@@ -1,0 +1,61 @@
+/// Exercise the production HTTP adapter over a single disposable HTTPS origin. The fixture
+/// has no account, DNS, proxy, credentials on disk, persistent CA, redirect target or SDK.
+namespace mobile_relay_fixture
+
+priv fn request_fixture(mut link: tls.io.Stream) -> (str, std.json.Value) needs { FixtureIo } fails { mobile_relay.Fault } {
+    let got = std.bytes.Bytes.new()
+    defer got.zeroize()
+    let scan: u64 = 0
+    loop {
+        if got.len() > 32_768 { fail .Invalid }
+        if (try http.scan_head(got, mut scan)) is .Ok(end) {
+            let h = http.parse_head(got, end) catch { _ => fail .Invalid }
+            if h.chunked || h.content_length > 16_384 { fail .Invalid }
+            let head = got.to_str_range(0, end) catch { _ => fail .Invalid }
+            while got.len() < end + h.content_length { receive_fixture(mut link, mut got)? }
+            if got.len() != end + h.content_length { fail .Invalid }
+            let body = if h.content_length == 0 { std.json.Value.Null } else { object(got.view_of()[end..])? }
+            return (head, body)
+        }
+        receive_fixture(mut link, mut got)?
+    }
+}
+
+fn https_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>,
+    chain: [u8], issuer: [u8; 32], start_step: u64, end_step: u64) needs { FixtureIo } fails { mobile_relay.Fault } {
+    // Each response closes, requiring the same validated authority on the next dial.
+    for i in start_step..end_step {
+        let stream = peer(socket, server)?
+        defer stream.close()
+        let (head, body) = request_fixture(mut stream)?
+        let auth = "authorization: Bearer ${token.expose().to_owned()}\r\n"
+        if i == 0 {
+            if !head.starts_with("POST /api/tunnel HTTP/1.1\r\n") || std.text.ascii_lower_str(head).contains("authorization:") ||
+                loose.text_at(body, "name") != .Some("offline") { fail .Invalid }
+        } else if !std.text.ascii_lower_str(head).contains(std.text.ascii_lower_str(auth)) { fail .Rejected }
+        let reply = match i {
+            0 => loose.object([
+                ("tunnel", loose.object([("id", loose.text("offline")), ("hostname", loose.text(PHONE_NAME))])),
+                ("token", loose.text(token.expose().to_owned())),
+            ]).encode()
+            1 => {
+                if !head.starts_with("POST /api/tunnel/offline/certificate ") { fail .Invalid }
+                let csr = loose.text_at(body, "csr") ?? fail .Invalid
+                let leaf = issue_test_csr(csr, chain, issuer)?
+                let status = loose.object([
+                    ("type", loose.text("ready")), ("certificate", loose.text(leaf)), ("chain", loose.text("")),
+                    ("expiry", std.json.Value.from_i64(std.time.wall_ns() / 1_000_000 + 3_600_000)),
+                ])
+                loose.object([("state", status)]).encode()
+            }
+            2 => {
+                if !head.starts_with("DELETE /api/tunnel/offline ") { fail .Invalid }
+                "{}"
+            }
+            _ => ""
+        }
+        let start = if i == 3 { "307 Temporary Redirect\r\nLocation: /forbidden" } else { "200 OK" }
+        let header = "HTTP/1.1 ${start}\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n"
+        send_fixture(mut stream, std.bytes.of_str("${header}${reply}"))?
+    }
+}

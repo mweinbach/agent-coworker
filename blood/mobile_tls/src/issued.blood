@@ -1,0 +1,158 @@
+/// In-memory provisioning for the optional, loopback-only relay listener. Only the
+/// public signing request leaves the device. The direct pairing store stays independent.
+namespace mobile_tls
+
+/// Consume with finish or close, including after a provider error or cancellation.
+pub struct Pending {
+    priv host: str,
+    priv request: str,
+    priv key: tls.ServerKey,
+}
+
+/// A validated chain and its signing key. Only Pending.finish can construct it.
+pub struct Identity {
+    priv creds: Credentials,
+    priv not_before: i64,
+    priv not_after: i64,
+}
+
+pub fn Pending.new(hostname: str) -> Pending needs { std.sys.Random } fails { Error } {
+    // ServerName rejects empty/overlong labels, non-ASCII, wildcards and ambiguous IP forms.
+    // Refuse service labels, a trailing root dot and unqualified names as well.
+    if hostname.len() > 253 || !hostname.contains(".") || hostname.ends_with(".") || hostname.contains("_") { fail .InvalidHost }
+    let .Dns { name } = tls.ServerName.parse(hostname) catch { _ => fail .InvalidHost } else { fail .InvalidHost }
+    let raw: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    scalar(mut raw)?
+    let request = signing_request(name, raw)?
+    let key = tls.ServerKey.p256(raw) catch { _ => fail .Identity }
+    Pending { host: name, request, key }
+}
+
+pub fn Pending.csr(p: Pending) -> str { p.request.clone() }
+
+pub fn Pending.close(move p: Pending) {
+    let Pending { key, .. } = move p
+    key.wipe()
+}
+
+pub fn Identity.pins(id: Identity) -> Pins { id.creds.pins.clone() }
+
+pub fn Identity.close(move id: Identity) {
+    let Identity { creds, .. } = move id
+    creds.close()
+}
+
+/// PKCS#10 extensionRequest. An empty subject and a single critical dNSName SAN
+/// avoid a second source of names and the 64-byte commonName bound.
+priv fn signing_request(host: str, raw: [u8; 32]) -> str fails { Error } {
+    let dns = tagged(0x82, host)?
+    let names = sequence(dns.view_of())?
+    let value = tagged(4, names.view_of())?
+    let san = std.bytes.Bytes.new()
+    san.push_bytes([6, 3, 0x55, 0x1d, 0x11, 1, 1, 0xff])
+    san.push_bytes(value.view_of())
+    let extension = sequence(san.view_of())?
+    let extensions = sequence(extension.view_of())?
+    let values = tagged(0x31, extensions.view_of())?
+    let attribute = std.bytes.Bytes.new()
+    // 1.2.840.113549.1.9.14 (extensionRequest), SET OF Extensions.
+    attribute.push_bytes([6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 14])
+    attribute.push_bytes(values.view_of())
+    let request = sequence(attribute.view_of())?
+    let attributes = tagged(0xa0, request.view_of())?
+
+    let info = std.bytes.Bytes.new()
+    info.push_bytes([2, 1, 0, 0x30, 0]) // v1, empty subject
+    // SubjectPublicKeyInfo: id-ecPublicKey, prime256v1 and the uncompressed point.
+    info.push_bytes([0x30, 89, 0x30, 19, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1])
+    info.push_bytes([6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, 3, 66, 0])
+    tls.p256_public(raw, mut info)
+    info.push_bytes(attributes.view_of())
+    let signed = sequence(info.view_of())?
+    let sig = tls.ecdsa_p256_sign(raw, std.crypto.sha256(signed.view_of()))
+    let envelope = std.bytes.Bytes.from_vec(signed)
+    // ecdsa-with-SHA256 has absent parameters. The signature is a DER r,s pair.
+    envelope.push_bytes([0x30, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2])
+    envelope.push_bytes([3, (sig.len() + 1).to_u8(), 0])
+    envelope.push_bytes(sig.view_of())
+    let der = sequence(envelope.view_of())?
+    let base64 = std.enc.base64_str(der.view_of(), .Standard)
+    let pem = "-----BEGIN CERTIFICATE REQUEST-----\n"
+    let pos: u64 = 0
+    while pos < base64.len() {
+        let end = std.num.min(base64.len(), pos + 64)
+        pem.push(base64[pos..end])
+        pem.push("\n")
+        pos = end
+    }
+    pem.push("-----END CERTIFICATE REQUEST-----\n")
+    pem
+}
+
+/// Accept exactly one PEM leaf and zero or more PEM intermediates in wire order.
+/// Anchors come exclusively from the caller. No system import or AIA fetch.
+pub fn Pending.finish(move p: Pending, leaf: str, chain: str, trust: tls.TrustStore, now: std.time.Timestamp)
+    -> Identity fails { Error } {
+    let result = validate_issued(p, leaf, chain, trust, now) catch { e => { p.close(); fail e } }
+    let Pending { key, host, .. } = move p
+    let id = tls.ServerIdentity { chain: result.chain, key, names: [host] }
+    let creds = credentials(move id, move result.pins, .None)?
+    Identity { creds, not_before: result.not_before, not_after: result.not_after }
+}
+
+priv struct Checked {
+    chain: Vec<Vec<u8>>,
+    pins: Pins,
+    not_before: i64,
+    not_after: i64,
+}
+
+priv fn validate_issued(p: Pending, leaf: str, chain: str, trust: tls.TrustStore, now: std.time.Timestamp)
+    -> Checked fails { Error } {
+    if leaf.is_empty() || leaf.len() > MAX_PEM || chain.len() > MAX_PEM - leaf.len() { fail .Identity }
+    let flight = tls.cfg_chain_pem(leaf) catch { _ => fail .Identity }
+    if flight.len() != 1 { fail .Identity }
+    if !chain.is_empty() {
+        let issuers = tls.cfg_chain_pem(chain) catch { _ => fail .Identity }
+        for issuer in move issuers { flight.push(issuer) }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let spans: Vec<std.bytes.Span> = []
+    for cert in flight {
+        spans.push(std.bytes.Span { off: bytes.len().to_u32(), len: cert.len().to_u32() })
+        bytes.push_bytes(cert.view_of())
+    }
+    let name = tls.ServerName.Dns { name: p.host.clone() }
+    let verified = tls.verify_server_chain(trust, bytes.view_of(), spans, name, now) catch { _ => fail .Identity }
+    // Path building can ignore superfluous certificates. Serve only a complete, ordered path
+    // below the caller's anchor. The server config also checks every adjacent signature.
+    if verified.chain_len.to_u64() != flight.len() { fail .Identity }
+    let der = flight[0].view_of()
+    let cert = verified.leaf
+    if !p.key.matches(cert.key, der) || bytes.view_span(cert.subject).eq(bytes.view_span(cert.issuer)) { fail .Identity }
+    let .Some(eku) = cert.eku else { fail .Identity }
+    if !eku.server_auth || eku.any_eku { fail .Identity }
+    // The general verifier permits wildcards and alternative names. This CSR requested
+    // exactly one DNS identity. No other name can be attached to the resulting listener.
+    let .Some(san) = cert.san else { fail .Identity }
+    let names = tls.DerReader.new(der).over(san) catch { _ => fail .Identity }
+    let dns = names.expect(der, 0x82) catch { _ => fail .Identity }
+    let requested = bytes.view_span(dns.body)
+    if !names.done() || !std.bytes.eq_ignore_ascii_case(requested, 0, requested.len, p.host) { fail .Identity }
+    let first = cert.not_before
+    let last = cert.not_after
+    for i in 1..flight.len() {
+        let issuer = tls.Cert.parse(flight[i].view_of()) catch { _ => fail .Identity }
+        first = std.num.max(first, issuer.not_before)
+        last = std.num.min(last, issuer.not_after)
+    }
+    if !usable_window(first, last, now) { fail .Identity }
+    Checked { chain: flight, pins: leaf_pins(der, bytes.view_span(cert.spki)), not_before: first, not_after: last }
+}
+
+fn Identity.take(move id: Identity, now: std.time.Timestamp) -> Credentials fails { Error } {
+    if !usable_window(id.not_before, id.not_after, now) { id.close(); fail .Identity }
+    let Identity { creds, .. } = move id
+    move creds
+}

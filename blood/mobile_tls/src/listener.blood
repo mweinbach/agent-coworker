@@ -18,6 +18,7 @@ pub struct Pins {
 pub struct Listener {
     priv socket: std.os.Fd,
     priv server: std.sync.Mutex<tls.TlsServer>,
+    priv issued_port: Option<u16> = .None,
     pub pins: Pins,
     pub port: u16,
 }
@@ -35,16 +36,45 @@ pub fn Listener.open_at(root: str, host: str, port: u16, rotate: bool = false) -
     let dir = private_store(root)?
     let lock = lock_store(dir)?
     defer std.sys.Fs.close_quiet(move lock)
-    let preferred = preferred_port(dir, port)?
+    let (fd, at) = listen_at(ip, preferred_port(dir, port)?)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let creds = load_identity(dir, rotate, std.sys.Clock.wall())?
+    errdefer creds.close()
+    remember_port(dir, at)?
+    attach(move fd, at, move creds, .None)
+}
+
+/// Only a verified, in-memory identity and an explicit IPv4 loopback bind can
+/// be used as a local relay endpoint. Zero always requests an ephemeral port.
+/// The named identity has no fallback for mismatched SNI. Blood selects the
+/// sole identity for absent SNI, so clients must still verify the DNS name and pins.
+pub fn Listener.open_with_identity(root: str, host: str, port: u16, move id: Identity) -> Listener
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { Error } {
+    if host != "127.0.0.1" { id.close(); fail .InvalidHost }
+    let creds = id.take(std.sys.Clock.wall())?
+    errdefer creds.close()
+    let ip = std.sys.IpAddr.parse(host) catch { _ => fail .InvalidHost }
+    // Check the owner's home without reading or writing the direct PEM or saved port.
+    let _ = private_store(root)?
+    let (fd, at) = listen_at(ip, port)?
+    attach(move fd, at, move creds, .Some(at))
+}
+
+/// Use the bound port captured at construction. A direct listener is never eligible.
+pub fn Listener.relay_port(l: Listener) -> Option<u16> { l.issued_port }
+
+priv fn listen_at(ip: std.sys.IpAddr, preferred: u16) -> (std.os.Fd, u16)
+    needs { std.sys.Net } fails { Error } {
     let fd = bind(ip, preferred)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Listen }
     let at = std.sys.Net.local_port(fd) catch { _ => fail .Listen }
-    let creds = load_identity(dir, rotate, std.sys.Clock.wall())?
-    errdefer creds.close()
-    remember_port(dir, at)?
+    (move fd, at)
+}
+
+priv fn attach(move fd: std.os.Fd, at: u16, move creds: Credentials, issued_port: Option<u16>) -> Listener {
     let Credentials { server, pins } = move creds
-    Listener { socket: move fd, server: std.sync.Mutex.new(move server), pins, port: at }
+    Listener { socket: move fd, server: std.sync.Mutex.new(move server), pins, port: at, issued_port }
 }
 
 priv fn bind(ip: std.sys.IpAddr, preferred: u16) -> std.os.Fd needs { std.sys.Net } fails { Error } {

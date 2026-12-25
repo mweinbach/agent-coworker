@@ -139,6 +139,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `harness/` | `harness` | `crates/cowork-harness/` | Local Responses turns, durable claims, crash recovery, settings and journal projections |
 | `mobile_pair/` | `mobile_pair` | `crates/cowork-server/src/mobile_h3/` | Single-use tickets, device trust, desktop grants and request policy |
 | `mobile_tls/` | `mobile_tls` | Mobile transport and listener identity | Pinned TLS on a separate opt-in port, request framing and event streams |
+| [`mobile_relay/`](mobile_relay/README.md) | `mobile_relay` | `crates/cowork-server/src/mobile_h3/opentunnel.rs` | Session-only phone relay with an explicit launch grant |
+| [`mobile_relay_fixture/`](mobile_relay_fixture/README.md) | `mobile_relay_fixture` | Local integration test only | Disposable loopback issuer, bridge and phone. No server dependency on the fixture |
 | `server/` | `server` | `crates/cowork-server/` | Harness, approved tool and provider programs, browser RPC, workspaces and paired-device events |
 | `client/` | `client` | Shared by the native terminal and desktop clients | Sidecar, loopback transport, initialization and workspace HTTP |
 | `desktop/` | `desktop` | `crates/cowork-desktop/` | [Native Blood desktop preview and scene runner](desktop/README.md) |
@@ -273,7 +275,9 @@ An installed provider program needs both `--enable-provider NAME` and `--provide
 
 ### Pair a phone
 
-The regular startup has no phone endpoint. Pass `--mobile-h3 --mobile-h3-host 127.0.0.1 --mobile-h3-port 0` for a local test. To pair across your private network you must select a reachable numeric interface explicitly. The phone service speaks TLS over TCP, even though the existing flag says H3. It does not register a public tunnel. A startup failure stops both listeners. The desktop's private startup record contains a one-time invitation and the administration token. Keep these out of logs, browser pages and support reports. A paired phone starts without access to conversations or turns. Only the desktop can change the grants.
+The regular startup has no phone endpoint. Pass `--mobile-h3 --mobile-h3-host 127.0.0.1 --mobile-h3-port 0` for a local test. To pair across your private network you must select a reachable numeric interface explicitly. The phone service speaks TLS over TCP, even though the existing flag says H3. It does not register a public tunnel in this mode. A startup failure stops both listeners. The desktop's private startup record contains a one-time invitation and the administration token. Keep these out of logs, browser pages and support reports. A paired phone starts without access to conversations or turns. Only the desktop can change the grants.
+
+For an explicitly authorized relay, see [phone relay setup](mobile_relay/README.md). Use the [standalone test](mobile_relay_fixture/README.md) for a local rehearsal with a temporary authority, a simulated mobile client and no service account. The regular listener and the pairing fixture make no enrollment request.
 
 Run the existing client fixture with the development binary built above. It checks both certificate pins, pairing, denial, enabling conversations, listing a new chat and revocation in a disposable home.
 

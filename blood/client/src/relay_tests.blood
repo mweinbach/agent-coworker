@@ -1,0 +1,52 @@
+namespace client
+
+test "phone relay launch targets have a single owner and cannot be smuggled into a direct listener" {
+    let r = Relay.parse("away=phone.cowork.example")?
+    assert r.host == "phone.cowork.example"
+    let args: Vec<str> = []
+    let o = Options { dir: "/project", name: "cowork-desktop", mobile_host: r.host.clone(), relay: .Some(r) }
+    o.append_mobile(mut args)?
+    assert args == ["--mobile-h3","--mobile-relay",PHONE_RELAY.clone(),"--mobile-relay-name","away","--mobile-relay-host","phone.cowork.example"]
+    for bad in ["", "abc", "=phone.example", "a=PHONE.EXAMPLE", "a=127.0.0.1", "a=0.0.0.0", "a=::1",
+        "a=phone.example:443", "a=phone.example?q", "a=phone.example/a", "a=two..test",
+        "a=phone.example.", "a=*.example", "a:b=phone.example", "a=phone.example@other", "a=phone.\0test"] {
+        assert (try Relay.parse(bad)).is_err()
+    }
+    o.mobile_host = "127.0.0.1"
+    assert (try o.append_mobile(mut args)).is_err()
+    o.mobile_host = "phone.cowork.example"
+    o.url = "ws://127.0.0.1:3000/ws"
+    assert (try o.append_mobile(mut args)).is_err()
+    o.url = ""
+    o.name = "cowork-cli"
+    assert (try o.append_mobile(mut args)).is_err()
+}
+
+test "the startup URL, advertised port, private ticket and pins agree with the one-time grant" {
+    let host = "phone.office.example"
+    let t = mobile_pair.Ticket {
+        hosts: [host.clone()], port: 443, cert_sha256: "a".repeat(64), spki_sha256: "b".repeat(43),
+        identity_pub: "g".repeat(122), nonce: "n".repeat(32), expires_at: 1889999999999,
+    }
+    let qr = mobile_pair.encode_ticket(t)?
+    let line = r#"{"type":"server_listening","wsUrl":"ws://127.0.0.1:2122/ws","browserAccessToken":"test","mobileH3":{"port":443,"url":"https://phone.office.example:443","ticket":""#
+    line.push(qr)
+    line.push(r#"","adminToken":""#)
+    line.push("m".repeat(43))
+    line.push(r#"","expiresAt":1889999999999,"certSha256":""#)
+    line.push(t.cert_sha256)
+    line.push(r#"","spkiSha256":""#)
+    line.push(t.spki_sha256)
+    line.push(r#"","identityPub":""#)
+    line.push(t.identity_pub)
+    line.push(r#""}}"#)
+    let relay = Relay.parse("work=phone.office.example")?
+    assert (try bootstrap(line,host)).is_err()
+    assert bootstrap(line,host,.Some(relay.clone()))?.mobile.is_some()
+    assert (try bootstrap(line,"127.0.0.1",.Some(relay.clone()))).is_err()
+    for altered in [line.replace("phone.office.example","wrong.office.example"),line.replace(qr,"cowork-pair://bad"),
+        line.replace("443","123"),line.replace(t.spki_sha256,"x".repeat(43)),line.replace("1889999999999","1")] {
+        let .Err(e) = try bootstrap(altered,host,.Some(relay.clone())) else { assert false; return }
+        assert !e.message.contains(qr) && !e.message.contains("mmmmm")
+    }
+}

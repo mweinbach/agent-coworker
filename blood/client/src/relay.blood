@@ -1,0 +1,56 @@
+/// An optional desktop launch grant. Only the exact granted DNS name is a relay target.
+/// A settings field, ticket, saved preference or existing WebSocket cannot turn it on.
+namespace client
+
+pub const PHONE_RELAY: str = "https://opentunnel.xyz"
+
+pub struct Relay {
+    priv name: str,
+    pub host: str,
+}
+
+/// The grant describes where the invitation may point. Do not accept an address,
+/// wildcard, authority or path. Keep the single-host invitation within the native QR capacity.
+/// The server also verifies the name at registration.
+pub fn Relay.parse(value: str) -> Relay fails { Error } {
+    let invalid = problem("Use NAME=HOST for --allow-phone-relay, with the exact lowercase hostname.")
+    if value.len() > 191 { fail invalid }
+    let .Ok(parts) = try value.split_once("=") else { fail invalid }
+    let key = parts.before
+    let host = parts.after
+    if key.is_empty() || key.len() > 63 || host.len() > 48 || !host.contains(".")
+        || (try std.sys.IpAddr.parse(host)).is_ok() { fail invalid }
+    for b in std.bytes.of_str(key) {
+        if !std.text.is_ascii_alnum(b) && !(b is '-' | '_') { fail invalid }
+    }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { fail invalid }
+        for b in std.bytes.of_str(label) {
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { fail invalid }
+        }
+    }
+    Relay { name: key.clone(), host: host.clone() }
+}
+
+pub fn Relay.matches(o: Option<Relay>, host: str) -> bool {
+    o is .Some(grant) && grant.host == host
+}
+
+fn Options.append_mobile(o: Options, mut args: Vec<str>) fails { Error } {
+    if o.mobile_host == "" && o.relay.is_none() { return }
+    if o.name != "cowork-desktop" || o.url != "" { fail problem("Remote Access requires a desktop-owned server.") }
+    args.push("--mobile-h3")
+    if o.relay is .Some(grant) {
+        if grant.host != o.mobile_host { fail problem("The requested phone hostname was not granted at launch.") }
+        args.push("--mobile-relay")
+        args.push(PHONE_RELAY.clone())
+        args.push("--mobile-relay-name")
+        args.push(grant.name.clone())
+        args.push("--mobile-relay-host")
+        args.push(grant.host.clone())
+    } else {
+        if !mobile_address(o.mobile_host) { fail problem("Remote Access needs a private IPv4 address.") }
+        args.push("--mobile-h3-host")
+        args.push(o.mobile_host.clone())
+    }
+}

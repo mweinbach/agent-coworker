@@ -1,7 +1,7 @@
 /// Differences from the shipping Rust binary. The desktop defaults to authenticated loopback.
 /// Require an explicit workspace and development home. A launcher can grant additional roots.
 /// The private mobile TLS service needs an explicit opt-in and uses pinned HTTPS and SSE.
-/// No tunnel registration, implicit credential lookup or runtime download at startup.
+/// Only a launch grant can register a relay. No automatic credential lookup or runtime download.
 /// The supervisor gets one JSON event even when it omits --json, as in earlier Blood builds.
 namespace server
 
@@ -21,13 +21,17 @@ struct Args {
     mobile_host: str = "127.0.0.1",
     mobile_port: u16 = 0,
     rotate_mobile: bool = false,
+    relay: Option<mobile_relay.Owner> = .None,
 }
 
-priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--enable-tools] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls]]"
+priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--enable-tools] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
 
 /// The supervisor chooses these grants. A request cannot supply a flag or increase permissions.
 fn options(args: [str]) -> Option<Args> {
     let parsed = Args {}
+    let origin = ""
+    let tunnel = ""
+    let public_name = ""
     let seen: Vec<str> = []
     let i: u64 = 0
     while i < args.len {
@@ -86,6 +90,9 @@ fn options(args: [str]) -> Option<Args> {
         match flag {
             "--dir" => parsed.cwd = value.clone()
             "--host" => parsed.host = browser_bind(value) ?? return .None
+            "--mobile-relay" => origin = value.clone()
+            "--mobile-relay-name" => tunnel = value.clone()
+            "--mobile-relay-host" => public_name = value.clone()
             "--mobile-h3-host" => {
                 if value != "localhost" && (try std.sys.IpAddr.parse(value)).is_err() { return .None }
                 parsed.mobile_host = value.clone()
@@ -114,6 +121,15 @@ fn options(args: [str]) -> Option<Args> {
     for id in parsed.programs.keys_view() { if !parsed.providers.contains(id) { return .None } }
     if parsed.cwd == "" { return .None }
     if !parsed.mobile && (parsed.rotate_mobile || seen.contains("--mobile-h3-host") || seen.contains("--mobile-h3-port")) { return .None }
+    if origin != "" || tunnel != "" || public_name != "" {
+        if !parsed.mobile || parsed.rotate_mobile || seen.contains("--mobile-h3-host") || seen.contains("--mobile-h3-port") {
+            return .None
+        }
+        // The one-host QR has room for 48 ASCII bytes with the P-256 service key.
+        if public_name.len() > 48 { return .None }
+        let .Ok(grant) = try mobile_relay.Owner.https(origin,tunnel,public_name) else { return .None }
+        parsed.relay = .Some(grant)
+    }
     .Some(parsed)
 }
 
@@ -240,19 +256,48 @@ fn announce_ready(listen: Listener, bound: model_http.Loopback, url: str, mobile
 fn listen_for_clients(
     loopback: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
     roots: Roots, managed: bool, args: Args, url: str,
-) -> u8 needs { Socket,harness.Runtime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool } {
+) -> u8 needs { MobileStartup, std.sys.TlsRoots } {
     if !args.mobile {
         if !announce_ready(state,loopback,url,.Null) { return 1 }
         provide { DesktopOnly } { serve_all(loopback,state,peers,roots,managed) }
         return 0
     }
+    if args.relay is .Some(owner) {
+        provide { mobile_relay.Https } {
+            let reg = mobile_relay.register(owner) catch {
+                _ => { std.sys.Stdio.eprintln("Could not register the requested phone relay."); return 1 }
+            }
+            defer retire_mobile(reg)
+            let issued = issued_listener(state.home.root,reg) catch {
+                _ => { std.sys.Stdio.eprintln("Could not verify the issued phone identity."); return 1 }
+            }
+            defer mobile_tls.Listener.close(move issued.listener)
+            let connection = reg.attach(issued.cert,issued.listener) catch {
+                _ => { std.sys.Stdio.eprintln("Could not connect to the requested phone relay."); return 1 }
+            }
+            return paired_clients(loopback,state,peers,roots,managed,url,issued.listener,[reg.hostname.clone()],443,.Some(move connection))
+        }
+    }
     let listener = mobile_tls.Listener.open_at(state.home.root,args.mobile_host,args.mobile_port,args.rotate_mobile) catch {
         _ => { std.sys.Stdio.eprintln("Could not open the mobile TLS listener."); return 1 }
     }
     defer mobile_tls.Listener.close(move listener)
-    let pin = listener.pins
     let addresses: Vec<str> = if args.mobile_host == "localhost" { ["127.0.0.1"] } else { [args.mobile_host.clone()] }
-    let endpoint = mobile_pair.Endpoint { hosts: addresses, port: listener.port, cert_sha256: pin.cert_sha256.clone(),
+    paired_clients(loopback,state,peers,roots,managed,url,listener,move addresses,listener.port,.None)
+}
+
+bundle MobileStartup = { Socket,harness.Runtime,MoveSys,RuntimeSettings,ProviderEffects,AgentPool }
+
+/// The relay handle exists only after the remote attachment succeeds. The ticket describes the
+/// advertised service. Neither the ticket nor any relay packet can choose a local destination.
+fn paired_clients(loopback: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
+    roots: Roots, managed: bool, url: str, listener: mobile_tls.Listener, move addresses: Vec<str>, port: u16,
+    move session: Option<mobile_relay.Session>) -> u8 needs { MobileStartup } {
+    let exposed = session.is_some()
+    let current = move session
+    defer close_session(move current)
+    let pin = listener.pins
+    let endpoint = mobile_pair.Endpoint { hosts: addresses, port, cert_sha256: pin.cert_sha256.clone(),
         spki_sha256: pin.spki_sha256.clone(), identity_pub: pin.identity_pub.clone() }
     let pair = mobile_pair.Service.start(state.home.root,endpoint) catch {
         _ => { std.sys.Stdio.eprintln("Could not open the private mobile trust store."); return 1 }
@@ -266,12 +311,27 @@ fn listen_for_clients(
         scope {
             let companion = fork {
                 listener.serve { mut c, req =>
-                    serve_mobile(mut c,req,state.home,peers,service,bridge)
+                    serve_mobile(mut c,req,state.home,peers,service,bridge,exposed)
                 }
             }
-            serve_all(loopback,state,peers,roots,managed)
-            std.tasks.scope_token().cancel()
+            let cancel = std.tasks.scope_token()
+            let desktop = fork {
+                serve_all(loopback,state,peers,roots,managed)
+                cancel.cancel()
+            }
+            let link = std.mem.replace(mut current,.None)
+            let ok = match move link {
+                .Some(live) => {
+                    let result = try live.serve(listener)
+                    let closed = std.tasks.scope_cancelled()
+                    cancel.cancel()
+                    closed && (result.is_ok() || result is .Err(.Cancelled))
+                }
+                .None => true
+            }
+            desktop.join_ok()
             companion.join_ok()
+            if !ok { std.sys.Stdio.eprintln("The phone relay disconnected."); return 1 }
         }
     }
     0

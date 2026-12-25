@@ -1,0 +1,159 @@
+/// Only WebSocket framing and TLS on the outside. Nothing here terminates phone TLS.
+namespace mobile_relay
+
+priv const SECOND: u64 = 1_000_000_000
+priv const ATTACH_NS: u64 = 10 * SECOND
+priv const FRAME: u64 = 64 * 1024
+const MAX_PHONES: u64 = 16
+pub bundle BridgeIo = { model_http.Tls, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+
+/// Publication comes after the authenticated attach response. An owner that abandons startup
+/// closes the session. Serving consumes it and closes every multiplexed phone on exit.
+pub linear struct Session {
+    priv link: model_http.TlsLink,
+    priv ws: http.WsClient,
+    priv pending: Vec<http.WsEvent> = [],
+    priv beat_ns: u64 = 15_000_000_000,
+    priv cert: str,
+    priv expiry_ms: i64,
+}
+
+pub fn Session.close(move s: Session) needs { model_http.Tls } {
+    let Session { link, .. } = move s
+    model_http.Tls.close(move link)
+}
+
+fn mask() -> [u8; 4] needs { std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(4) catch { _ => fail .Entropy }
+    if bytes.len() != 4 { fail .Entropy }
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+priv fn nonce() -> [u8; 16] needs { std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail .Entropy }
+    if bytes.len() != 16 { fail .Entropy }
+    let key: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut key, bytes.view_of())
+    key
+}
+
+fn due(after: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(after) }
+
+fn Session.flush(mut s: Session, until: u64) needs { model_http.Tls, std.sys.Random, std.sys.Clock } fails { Fault } {
+    while s.ws.has_pending_reply() {
+        if !s.ws.encode_next_reply(mask()?) { fail .Invalid }
+    }
+    if !s.ws.has_tx() { return }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= until { fail .Timeout }
+    let n = s.ws.tx_view().len
+    model_http.Tls.write(mut s.link, s.ws.tx_view(), until) catch { _ => fail .Transport }
+    s.ws.consume_tx(n)
+}
+
+fn Session.receive(mut s: Session, until: u64) -> Vec<http.WsEvent>
+    needs { model_http.Tls, std.sys.Random, std.sys.Clock } fails { Fault } {
+    let input = std.bytes.Bytes.new()
+    match (try model_http.Tls.read(mut s.link, mut input, .Some(until))) {
+        .Ok(true) => {}
+        .Ok(false) => fail .Closed
+        .Err(.TimedOut) => return []
+        .Err(.Cancelled) => fail .Cancelled
+        .Err(_) => fail .Transport
+    }
+    let events: Vec<http.WsEvent> = []
+    s.ws.receive(input.view_of(), mut events) catch { _ => fail .Invalid }
+    s.flush(due(10 * SECOND))?
+    events
+}
+
+fn Session.text(mut s: Session, raw: str) needs { std.sys.Random } fails { Fault } {
+    s.ws.send_text(raw, mask()?) catch { _ => fail .Invalid }
+}
+
+/// The subprotocol must be acknowledged before revealing the ephemeral credential. The
+/// fixed route set and connection limit are local policy, never copied from relay controls.
+fn introduction(token: std.Redacted<str>) -> str {
+    let client = loose.object([("version", loose.text("0.1.0")), ("max_conns", std.json.Value.from_u64(MAX_PHONES))])
+    loose.object([
+        ("type", loose.text("attach")), ("token", loose.text(token.expose().to_owned())),
+        ("transport", loose.text("ws")), ("routes", loose.list([loose.text("@"), loose.text("cowork")])),
+        ("client", client),
+    ]).encode()
+}
+
+priv fn attached(ctrl: std.json.Value) -> u64 fails { Fault } {
+    if loose.text_at(ctrl, "type") != .Some("attached") || loose.text_at(ctrl, "session").is_none() { fail .Rejected }
+    let routes = loose.member(ctrl, "routes") ?? fail .Rejected
+    let items = loose.items_of(routes)
+    if items.is_empty() || items.len() > 2 { fail .Rejected }
+    for route in items {
+        if !(route.as_str() is .Some("@") | .Some("cowork")) { fail .Rejected }
+    }
+    let ms = loose.count_at(ctrl, "heartbeat_ms") ?? 15_000
+    std.num.clamp(ms, 1_000, 60_000) * 1_000_000
+}
+
+priv fn Session.authorize(mut s: Session, token: std.Redacted<str>, until: u64)
+    needs { model_http.Tls, std.sys.Clock, std.sys.Random } fails { Fault } {
+    s.flush(until)?
+    let opened = false
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if std.sys.Clock.now() >= until { fail .Timeout }
+        let sent_before_read = opened
+        let events = s.receive(until)?
+        let i: u64 = 0
+        for event in events {
+            i += 1
+            match event {
+                .Opened { protocol } => {
+                    if opened || protocol != .Some("opentunnel") { fail .Rejected }
+                    opened = true
+                    s.text(introduction(token))?
+                    s.flush(until)?
+                }
+                .Message(.Text(line)) => {
+                    if !sent_before_read { fail .Rejected }
+                    let control = object(std.bytes.of_str(line))?
+                    s.beat_ns = attached(control)?
+                    if events.len() > 512 { fail .Invalid }
+                    // An open and the start of a TLS handshake can share the final read.
+                    s.pending = events.slice(i, events.len())
+                    return
+                }
+                .Ping(_) | .Pong(_) => {}
+                _ => fail .Rejected
+            }
+        }
+    }
+}
+
+/// Certificate validation belongs to mobile_tls. Check that this is the same DER leaf
+/// the listener is actually serving. There is no parameter for a forwarding destination.
+pub fn Registration.attach(reg: Registration, issued: Certificate, listener: mobile_tls.Listener) -> Session
+    needs { BridgeIo } fails { Fault } {
+    if listener.relay_port().is_none() { fail .Owner }
+    let chain = tls.cfg_chain_pem(std.bytes.of_str(issued.leaf)) catch { _ => fail .Invalid }
+    if chain.len() != 1 || std.enc.hex_32(std.crypto.sha256(chain[0].view_of())) != listener.pins.cert_sha256 { fail .Rejected }
+    let der = chain[0].view_of()
+    let cert = tls.Cert.parse(der) catch { _ => fail .Invalid }
+    let .Some(san) = cert.san else { fail .Rejected }
+    let names = tls.DerReader.new(der).over(san) catch { _ => fail .Invalid }
+    let name = names.expect(der, 0x82) catch { _ => fail .Invalid }
+    if !names.done() || !chain[0].view_span(name.body).eq(reg.hostname) { fail .Rejected }
+    let now = std.time.wall_ns() / 1_000_000
+    let expiry_ms = std.num.min(issued.expiry_ms, cert.not_after.saturating_mul(1_000))
+    if cert.not_before > now / 1_000 || expiry_ms <= now { fail .Expired }
+    let target = "${reg.path}/connect"
+    let u = std.url.parse("https://${reg.authority}${target}") catch { _ => fail .Owner }
+    let config = http.WsClientConfig { max_frame_bytes: FRAME, max_message_bytes: FRAME, max_header_bytes: 8192 }
+    let ws = http.WsClient.connect(reg.authority, target, nonce()?, [], .Some("opentunnel"), config) catch { _ => fail .Invalid }
+    let until = due(ATTACH_NS)
+    let timeout = model_http.Deadline { at_ns: until, ms: 10_000 }
+    let link = model_http.Tls.open(u, model_http.ProxySettings.none(), timeout) catch { _ => fail .Transport }
+    let s = Session { link, ws, cert: listener.pins.cert_sha256.clone(), expiry_ms }
+    errdefer s.close()
+    s.authorize(reg.token, until)?
+    move s
+}

@@ -1,0 +1,19 @@
+/// OpenTunnel client for the separately pinned Cowork phone listener.
+Package {
+    name: "mobile_relay"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "loose" }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "mobile_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Env, .Stdio]
+    test_deps: [
+        Dep { name: "mobile_pair", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+}

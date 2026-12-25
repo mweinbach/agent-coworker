@@ -4,7 +4,7 @@ namespace desktop
 
 @derive(Copy)
 enum RemoteAction {
-    Enable, Stop, Renew, Reveal, Hide, Refresh, Select(u64), Toggle(u64), Forget, ForgetAll, Cancel, Confirm,
+    Enable, Relay, Stop, Renew, Reveal, Hide, Refresh, Select(u64), Toggle(u64), Forget, ForgetAll, Cancel, Confirm,
 }
 
 struct RemoteReview { question: str, action: RemoteChange }
@@ -67,7 +67,7 @@ fn State.on_remote_page(s: State) -> bool { s.screen == .Settings && s.settings 
 fn State.take_mobile_host(mut s: State) -> str {
     let requested = std.mem.take(mut s.next_mobile_host)
     s.remote.disconnect()
-    if s.on_remote_page() && client.mobile_address(requested) { s.remote.host = requested.clone() }
+    if s.on_remote_page() && (client.mobile_address(requested) || client.Relay.matches(s.phone_relay,requested)) { s.remote.host = requested.clone() }
     s.remote.host.clone()
 }
 
@@ -98,7 +98,7 @@ fn State.remote_action(mut s: State, move action: RemoteAction) {
         let .Some(review) = std.mem.take(mut s.remote.review) else { return }
         match move review.action {
             .Restart(host) => {
-                if host != "" && (!client.mobile_address(host) || s.running != "" || s.waiting || s.starting
+                if host != "" && ((!client.mobile_address(host) && !client.Relay.matches(s.phone_relay,host)) || s.running != "" || s.waiting || s.starting
                     || s.prompt.is_some() || s.pending_auth || s.saving.is_some() || s.pending_file_changes()) {
                     s.error = "Finish the current turn, account action or file edit before enabling access."
                     return
@@ -112,6 +112,13 @@ fn State.remote_action(mut s: State, move action: RemoteAction) {
         return
     }
     if s.remote.review.is_some() { return }
+    if action is .Relay {
+        let .Some(target) = s.phone_relay else { return }
+        if s.remote.host != "" { return }
+        let question = "Restart the project server and register ${target.host} with ${client.PHONE_RELAY}? Anyone online can reach its pairing endpoint. Only paired phones can access project data. Previously trusted devices keep their grants."
+        s.remote.review = .Some(RemoteReview { question, action: .Restart(target.host.clone()) })
+        return
+    }
     if action is .Enable {
         if s.remote.host != "" { return }
         let host = if s.remote.address.value.is_empty() { "127.0.0.1" } else { s.remote.address.value.clone() }
@@ -134,7 +141,9 @@ fn State.remote_action(mut s: State, move action: RemoteAction) {
             action: .Restart(""),
         })
         .Renew => s.remote.review = .Some(RemoteReview {
-            question: "Restart the project server to issue a new single-use code? The previous code will stop working and paired phones will reconnect.",
+            question: if client.Relay.matches(s.phone_relay,a.host) {
+                "Request a new identity for ${a.host}? Scan the new invitation to reconnect. The previous code will stop working."
+            } else { "Restart the project server to issue a new single-use code? The previous code will stop working and paired phones will reconnect." },
             action: .Restart(a.host.clone()),
         })
         .Refresh => s.remote.request = .Some(.List)
@@ -256,13 +265,18 @@ fn remote_page(s: State, mut v: ui.View<Msg>, p: Paint) {
             paragraph(mut v,"scope","Leave the address blank to test on this computer only. For a phone, enter this computer’s private IPv4 address on a trusted Wi-Fi network.",p.dim)
             field(mut v,p,"local-address","127.0.0.1",a.address,.MobileAddress)
             action(mut v,p,"review","Enable Remote Access…",.Primary,.Remote(.Enable))
+            if s.phone_relay is .Some(target) {
+                paragraph(mut v,"relay-site","Away from this network? Pair through ${target.host}. The relay stays off until you confirm.",p.dim)
+                action(mut v,p,"review-relay","Use OpenTunnel…",.Soft,.Remote(.Relay))
+            }
         }
         return
     }
     let local = a.host == "127.0.0.1"
+    let tunnel = client.Relay.matches(s.phone_relay,a.host)
     let address = if a.port == 0 { a.host.clone() } else { "${a.host}:${a.port}" }
     v.col("listener",ui.Box { style: panel, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
-        line(mut v,if local { "On  ·  This computer only" } else { "On  ·  Private network" },p.green,17.0,1)
+        line(mut v,if local { "On  ·  This computer only" } else if tunnel { "On  ·  OpenTunnel" } else { "On  ·  Private network" },p.green,17.0,1)
         paragraph(mut v,"endpoint","$address  ·  ${s.root}",p.dim)
         action(mut v,p,"stop","Stop Remote Access…",.Danger,.Remote(.Stop))
     }
@@ -271,6 +285,7 @@ fn remote_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.col("invitation",ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
         line(mut v,"Pair a device",p.text,16.0,1)
         if local { paragraph(mut v,"local","A phone on Wi-Fi needs the private address of this computer. Stop access to change the address.",p.dim) }
+        else if tunnel { paragraph(mut v,"scan","Scan with Cowork on your phone. The relay can see connection metadata. New phones start with all permissions off.",p.dim) }
         else { paragraph(mut v,"scan","Scan with Cowork on a phone on the same network. New devices start with all seven permissions off.",p.dim) }
         if a.showing && !a.image.is_none() {
             let size = if v.vp().w < 390.0 { 194.0 } else { QR_SIZE.to_f32() }

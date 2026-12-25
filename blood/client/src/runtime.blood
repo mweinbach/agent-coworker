@@ -34,7 +34,7 @@ fn endpoint(url: str, token: str) -> Endpoint fails { Error } {
     Endpoint { ws: url.clone(), origin: "http://127.0.0.1:$n", token: token.clone() }
 }
 
-fn bootstrap(line: str, mobile_host: str = "") -> Endpoint fails { Error } {
+fn bootstrap(line: str, mobile_host: str = "", relay: Option<Relay> = .None) -> Endpoint fails { Error } {
     let invalid = problem("Invalid startup message from cowork-server.")
     if line.len() > 65_536 { fail invalid }
     let v = std.json.Value.parse(line) catch { _ => fail invalid }
@@ -42,16 +42,25 @@ fn bootstrap(line: str, mobile_host: str = "") -> Endpoint fails { Error } {
     let ws = loose.text_at(v,"wsUrl") ?? fail invalid
     let token = loose.text_at(v,"browserAccessToken") ?? fail invalid
     let peer = endpoint(ws,token)?
-    if mobile_host != "" {
+    if mobile_host != "" || relay.is_some() {
         let invalid = problem("Could not verify the phone listener. Reconnect with Remote Access off.")
         let m = loose.member(v,"mobileH3") ?? fail invalid
         let port = loose.count_at(m,"port") ?? fail invalid
         let expires_ms = loose.count_at(m,"expiresAt") ?? fail invalid
         let admin = loose.text_at(m,"adminToken") ?? fail invalid
         let ticket = loose.text_at(m,"ticket") ?? fail invalid
-        if !mobile_address(mobile_host) || port == 0 || port > 65535 || expires_ms == 0
+        if relay.is_some() {
+            if !Relay.matches(relay,mobile_host) || port != 443 { fail invalid }
+        } else if !mobile_address(mobile_host) { fail invalid }
+        if port == 0 || port > 65535 || expires_ms == 0
             || loose.text_at(m,"url") != .Some("https://${mobile_host}:$port")
             || !ticket.starts_with("cowork-pair://") || ticket.len() > 718 || admin.len() != 43 { fail invalid }
+        let invite = mobile_pair.decode_ticket(ticket) catch { _ => fail invalid }
+        if invite.hosts.len() != 1 || invite.hosts[0] != mobile_host || invite.port != port
+            || invite.expires_at <= 0 || invite.expires_at.to_u64() != expires_ms
+            || loose.text_at(m,"certSha256") != .Some(invite.cert_sha256)
+            || loose.text_at(m,"spkiSha256") != .Some(invite.spki_sha256)
+            || loose.text_at(m,"identityPub") != .Some(invite.identity_pub) { fail invalid }
         for b in std.bytes.of_str(admin) {
             if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { fail invalid }
         }
@@ -120,25 +129,21 @@ fn launch(o: Options, runtime: Runtime) -> agent_program.Program needs { std.sys
         env = env.set("COWORK_DESKTOP_PARENT_MANAGED","1") catch { _ => fail problem("Could not set desktop process ownership.") }
     }
     let args: Vec<str> = ["--dir", dir.clone(), "--host", "127.0.0.1", "--port", "${o.port}", "--json"]
-    if o.mobile_host != "" {
-        args.push("--mobile-h3")
-        args.push("--mobile-h3-host")
-        args.push(o.mobile_host.clone())
-    }
+    o.append_mobile(mut args)?
     o.startup.append_to(mut args)?
     if o.yolo { args.push("--yolo") }
     let sidecar = agent_program.Launch { name: "cowork-server", command: discover(o,runtime)?, cwd: dir, args, env, most_line: 65_536 }
     agent_program.Program.start(sidecar) catch { _ => fail problem("Could not start cowork-server. Check COWORK_SERVER_BINARY.") }
 }
 
-fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_host: str) -> Endpoint needs { std.sys.Clock } fails { Error } {
-    let due = http.read_deadline(std.sys.Clock.now(), 20_000)
+fn Worker.wait_for_server(w: Worker, mut child: agent_program.Program, mobile_host: str, relay: Option<Relay>) -> Endpoint needs { std.sys.Clock } fails { Error } {
+    let due = http.read_deadline(std.sys.Clock.now(), if relay.is_some() { 90_000 } else { 20_000 })
     while !w.stopped() && std.sys.Clock.now() < due {
         match (child.next(20_000_000) catch { _ => fail problem("Could not read the server startup message.") }) {
             .Line { text } => {
                 if text.len() > 65_536 { fail problem("Server startup message too long.") }
                 let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => continue }
-                if loose.text_at(v,"type") == .Some("server_listening") { return bootstrap(text,mobile_host)? }
+                if loose.text_at(v,"type") == .Some("server_listening") { return bootstrap(text,mobile_host,relay)? }
             }
             .Nothing => {}
             .End => fail problem("cowork-server exited before listening. Check the workspace and development home.")

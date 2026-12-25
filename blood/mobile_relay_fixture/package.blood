@@ -1,0 +1,18 @@
+/// Standalone offline proof. This package is never a server dependency.
+Package {
+    name: "mobile_relay_fixture"
+    entry: "mobile_relay_fixture.main"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "loose" }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "mobile_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "mobile_relay", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "mobile_pair", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {}
+}

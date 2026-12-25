@@ -35,6 +35,7 @@ struct State {
     settings: Section = .General,
     remote: RemoteAccess = RemoteAccess {},
     next_mobile_host: str = "",
+    phone_relay: Option<client.Relay> = .None,
     show_topics: bool = false,
     side: bool = true,
     drawer: bool = false,

@@ -26,6 +26,7 @@ pub struct Options {
     pub startup: Startup = Startup {},
     /// Per-launch desktop consent only. Empty leaves the phone listener off.
     pub mobile_host: str = "",
+    pub relay: Option<Relay> = .None,
 }
 
 pub enum Event {
@@ -204,9 +205,7 @@ fn problem(message: str) -> Error { Error { message: message.clone() } }
 
 priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     if w.stopped() { return }
-    if o.mobile_host != "" && (o.name != "cowork-desktop" || o.url != "" || !mobile_address(o.mobile_host)) {
-        fail problem("Remote Access requires a desktop-owned server and a private IPv4 address.")
-    }
+    if o.url != "" && (o.mobile_host != "" || o.relay.is_some()) { fail problem("Remote Access requires a desktop-owned server.") }
     if o.url != "" {
         let peer = endpoint(o.url, o.token)?
         w.communicate(o, peer)?
@@ -215,6 +214,6 @@ priv fn Worker.session(w: Worker, o: Options) needs { Io } fails { Error } {
     let .Ok(runtime) = w.runtime.try_recv() else { fail problem("A connection is already running.") }
     let child = launch(o,runtime)?
     defer child.close()
-    let peer = w.wait_for_server(mut child,o.mobile_host)?
+    let peer = w.wait_for_server(mut child,o.mobile_host,o.relay)?
     if !w.stopped() { w.communicate(o, peer)? }
 }

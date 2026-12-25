@@ -251,3 +251,25 @@ test "Remote Access uploads the synthetic invitation and releases the transient 
         assert a.image.is_none()
     }
 }
+
+test "an explicit relay grant still needs separate review and is consumed on reconnect" {
+    let s = State { link: .Open }
+    s.act(.Settings(.Access))
+    s.act(.Remote(.Relay))
+    assert s.remote.review.is_none() && !s.reconnect
+    let grant = client.Relay.parse("project=phone.project.example")?
+    s.phone_relay = .Some(grant)
+    s.act(.Text { input: .MobileAddress, value: "phone.project.example" })
+    s.act(.Remote(.Enable))
+    assert s.remote.review.is_none() && !s.reconnect
+    s.act(.Remote(.Relay))
+    let .Some(review) = s.remote.review else { assert false; return }
+    assert review.question.contains(client.PHONE_RELAY) && review.question.contains("phone.project.example")
+    assert !s.reconnect && s.next_mobile_host == ""
+    s.act(.Remote(.Cancel))
+    assert !s.reconnect
+    s.act(.Remote(.Relay))
+    s.act(.Remote(.Confirm))
+    assert s.reconnect && s.take_mobile_host() == "phone.project.example"
+    assert s.take_mobile_host() == ""
+}

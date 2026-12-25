@@ -92,6 +92,7 @@ Package {
         Dep { name: "mcp_core" }
         Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mobile_relay_fixture", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "runtime_core" }
         Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

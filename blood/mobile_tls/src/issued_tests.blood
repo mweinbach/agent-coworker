@@ -1,0 +1,386 @@
+/// A synthetic issuer reads just the CSR. No external process, system roots or accounts.
+namespace mobile_tls
+
+priv const DEVICE: str = "pairing.example.test"
+priv const ISSUED_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000 }
+priv const VALID: tls.CertValidity = tls.CertValidity {
+    not_before: ISSUED_NOW, not_after: std.time.Timestamp { ns: ISSUED_NOW.ns + 3600 * 1_000_000_000 }
+}
+
+/// Parse the request independently of its encoder and verify proof of possession using
+/// only the public key sent to the issuer. Require one attribute, one SAN and one dNSName.
+priv fn request_point(p: Pending, expected: str) -> Vec<u8>
+    needs { std.test.Asserts } fails { std.Malformed, tls.BadDer, tls.BadSignature } {
+    let request = p.csr()
+    let begin = "-----BEGIN CERTIFICATE REQUEST-----\n"
+    let end = "-----END CERTIFICATE REQUEST-----\n"
+    assert request.starts_with(begin) && request.ends_with(end)
+    let body = request[begin.len()..request.len() - end.len()].clone().replace("\n", "")
+    let src = std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(body, .Standard)?)
+    let der = src.view_of()
+    assert der.len < 2048
+    let input = tls.DerReader.new(der)
+    let outer = input.expect(der, 0x30)?
+    input.finish()?
+    let envelope = input.enter(outer)?
+    let signed = envelope.expect(der, 0x30)?
+    let alg = envelope.expect(der, 0x30)?
+    assert src.view_span(alg.body).eq([6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2])
+    let sig = tls.der_bits(der, envelope.expect(der, 3)?)?
+    assert sig.unused == 0
+    envelope.finish()?
+    let info = envelope.enter(signed)?
+    assert tls.der_u64(der, info.expect(der, 2)?)? == 0
+    assert info.expect(der, 0x30)?.body.len == 0
+    let spki = info.enter(info.expect(der, 0x30)?)?
+    assert src.view_span(spki.expect(der, 0x30)?.body).eq([
+        6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7,
+    ])
+    let point = tls.der_bits(der, spki.expect(der, 3)?)?
+    spki.finish()?
+    assert point.unused == 0 && point.bytes.len == 65
+    tls.ecdsa_verify(.P256, src.view_span(point.bytes), std.crypto.sha256(src.view_span(signed.whole)), src.view_span(sig.bytes))?
+    let attrs = info.enter(info.expect(der, 0xa0)?)?
+    info.finish()?
+    let attr = attrs.enter(attrs.expect(der, 0x30)?)?
+    attrs.finish()?
+    assert src.view_span(attr.expect(der, 6)?.body).eq([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 14])
+    let values = attr.enter(attr.expect(der, 0x31)?)?
+    attr.finish()?
+    let extensions = values.enter(values.expect(der, 0x30)?)?
+    values.finish()?
+    let san = extensions.enter(extensions.expect(der, 0x30)?)?
+    extensions.finish()?
+    assert src.view_span(san.expect(der, 6)?.body).eq([0x55, 0x1d, 0x11])
+    assert tls.der_bool(der, san.expect(der, 1)?)?
+    let encoded = san.over(san.expect(der, 4)?.body)?
+    san.finish()?
+    let names = encoded.enter(encoded.expect(der, 0x30)?)?
+    encoded.finish()?
+    assert src.view_span(names.expect(der, 0x82)?.body).eq(expected)
+    names.finish()?
+    std.slice.to_vec(src.view_span(point.bytes))
+}
+
+test "P-256 CSR signs only the canonical requested DNS name, also at the DER length boundaries" {
+    provide { std.sys.Host } {
+        let label = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk"
+        let longest = "${label}.${label}.${label}.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghi"
+        assert longest.len() == 253
+        for (host, expected) in [("Pairing.Example.Test", DEVICE), (longest.clone(), longest.clone())] {
+            let p = Pending.new(host)?
+            defer p.close()
+            let first = request_point(p, expected)?
+            let second = Pending.new(host)?
+            defer second.close()
+            assert !first.view_of().eq(request_point(second, expected)?.view_of())
+        }
+        for bad in ["", "localhost", ".", "a..test", "-a.test", "a-.test", "a.test.", "_host.test",
+                    "*.example.test", "a.test/b", "a.test:443", " a.test", "a.test\n", "a\0b.test",
+                    "127.0.0.1", "127.1", "0x7f.0.0.1", "[::1]", "a.123", "à.test", "${label}0.test", "${longest}0"] {
+            match try Pending.new(bad) {
+                .Err(e) => assert e == .InvalidHost
+                .Ok(p) => { p.close(); assert false }
+            }
+        }
+    }
+}
+
+priv fn ca_fixture(name: str, key: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: name.clone(), key, serial: [1; 16], validity: VALID })?
+}
+
+priv fn pem_fixture(der: [u8]) -> str fails { std.Malformed } {
+    std.text.from_utf8(tls.cert_pem(der))?
+}
+
+/// tls.cert_leaf_p256 takes a scalar. Model an issuer that only receives the point
+/// in the request by replacing the template's point, then signing that exact TBS.
+priv fn resign_fixture(der: std.bytes.Bytes, key: [u8; 32]) -> Vec<u8> fails { Error, tls.CertRejected } {
+    let cert = tls.Cert.parse(der.view_of())?
+    let tbs = der.view_span(cert.tbs)
+    let sig = tls.ecdsa_p256_sign(key, std.crypto.sha256(tbs))
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(tbs)
+    out.push_bytes([0x30, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2])
+    out.push_bytes([3, (sig.len() + 1).to_u8(), 0])
+    out.push_bytes(sig.view_of())
+    sequence(out.view_of())?
+}
+
+priv fn leaf_fixture(host: str, point: [u8], ca: [u8], key: [u8; 32]) -> Vec<u8>
+    fails { Error, tls.CertRejected, tls.CertWriteError } {
+    let der = std.bytes.Bytes.from_vec(tls.cert_leaf_p256(host, VALID, ca, key, key, [2; 16])?)
+    let cert = tls.Cert.parse(der.view_of())?
+    let .P256 { point: dst } = cert.key else { fail Error.Identity }
+    let at = dst.off.to_u64()
+    let _ = std.slice.copy_bytes(mut der.slice_mut(at, at + dst.len.to_u64()), point)
+    resign_fixture(der, key)?
+}
+
+priv fn refused_identity(move result: Result<Identity, Error>) needs { std.test.Asserts } {
+    match move result {
+        .Err(e) => assert e == .Identity
+        .Ok(id) => { id.close(); assert false }
+    }
+}
+
+priv fn response_fixture(ca: [u8], key: [u8; 32], host: str = DEVICE) -> (Pending, str, Vec<u8>)
+    needs { std.test.Asserts, std.sys.Random }
+    fails { Error, std.Malformed, tls.BadDer, tls.BadSignature, tls.CertRejected, tls.CertWriteError } {
+    let pending = Pending.new(DEVICE)?
+    errdefer pending.close()
+    let point = request_point(pending, DEVICE)?
+    let der = leaf_fixture(host, point.view_of(), ca, key)?
+    let pem = pem_fixture(der.view_of())?
+    (move pending, pem, der)
+}
+
+test "issued identity binds the requested key, DNS SAN, trust path and time to the served pins" {
+    provide { std.sys.Host } {
+        let issuer: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut issuer)
+        scalar(mut issuer)?
+        let root = ca_fixture("Synthetic root", issuer)?
+        let trust = tls.TrustStore.new()
+        trust.insert_der(root.view_of())?
+        let (pending, pem, der) = response_fixture(root.view_of(), issuer)?
+        let id = pending.finish(pem, "", trust, ISSUED_NOW)?
+        defer id.close()
+        let leaf = tls.Cert.parse(der.view_of())?
+        let bytes = std.bytes.Bytes.from_vec(der)
+        let pins = id.pins()
+        let spki = bytes.view_span(leaf.spki)
+        assert pins.cert_sha256 == std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        assert pins.spki_sha256 == std.enc.base64_str(std.crypto.sha256(spki), .UrlNoPad)
+        assert pins.identity_pub == std.enc.base64_str(spki, .UrlNoPad)
+        // The direct listener accepts self-signed leaves only, even for a matching key.
+        assert (try fingerprint(bytes.view_of(), ISSUED_NOW)).is_err()
+        refused_identity(try Pending.new(DEVICE)?.finish(pem, "", trust, ISSUED_NOW))
+        let (san_mismatch, other, _) = response_fixture(root.view_of(), issuer, "other.example.test")?
+        refused_identity(try san_mismatch.finish(other, "", trust, ISSUED_NOW))
+    }
+}
+
+test "a matching provider response cannot set roots, bypass time or append another leaf" {
+    provide { std.sys.Host } {
+        let key: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        scalar(mut key)?
+        let root = ca_fixture("Test authority", key)?
+        let trust = tls.TrustStore.new()
+        trust.insert_der(root.view_of())?
+        let (p, pem, der) = response_fixture(root.view_of(), key)?
+        defer p.close()
+        let before = std.time.Timestamp { ns: ISSUED_NOW.ns - 1_000_000_000 }
+        let late = std.time.Timestamp { ns: VALID.not_after.ns - RENEW_SECONDS * 1_000_000_000 }
+        let anchor = pem_fixture(root.view_of())?
+        assert (try validate_issued(p, pem, "", tls.TrustStore.new(), ISSUED_NOW)).is_err()
+        assert (try validate_issued(p, pem, anchor, tls.TrustStore.new(), ISSUED_NOW)).is_err()
+        assert (try validate_issued(p, pem, anchor, trust, ISSUED_NOW)).is_err()
+        assert (try validate_issued(p, pem, pem, trust, ISSUED_NOW)).is_err()
+        assert (try validate_issued(p, pem, "", trust, before)).is_err()
+        assert (try validate_issued(p, pem, "", trust, late)).is_err()
+        assert (try validate_issued(p, pem, "", trust, VALID.not_after)).is_err()
+        let denied = trust.clone()
+        denied.insert_denied_der(der.view_of())
+        assert (try validate_issued(p, pem, "", denied, ISSUED_NOW)).is_err()
+        let bad = std.bytes.Bytes.from_vec(der)
+        let last = bad.len() - 1
+        bad.set(last, bad.view_of()[last] ^ 1)
+        assert (try validate_issued(p, pem_fixture(bad.view_of())?, "", trust, ISSUED_NOW)).is_err()
+        for invalid in ["", "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+                        "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n",
+                        "${pem}${pem}", "${pem}garbage", std.text.repeat("x", MAX_PEM + 1)] {
+            assert (try validate_issued(p, invalid, "", trust, ISSUED_NOW)).is_err()
+            if !invalid.is_empty() { assert (try validate_issued(p, pem, invalid, trust, ISSUED_NOW)).is_err() }
+        }
+    }
+}
+
+test "a CA signature without an explicit service serverAuth EKU fails closed" {
+    provide { std.sys.Host } {
+        let key: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        scalar(mut key)?
+        let root = ca_fixture("Test issuer", key)?
+        let trust = tls.TrustStore.new()
+        trust.insert_der(root.view_of())?
+        let (p, _, der) = response_fixture(root.view_of(), key)?
+        defer p.close()
+        let src = std.bytes.Bytes.from_vec(der)
+        let at = std.bytes.find(src.view_of(), 0, src.len(), [6, 3, 0x55, 0x1d, 0x25, 4, 12, 0x30, 10])
+        assert at + 18 < src.len()
+        // Unknown noncritical extension in place of EKU. The base X.509 verifier permits
+        // absent EKU, while a provisioned service must explicitly authorize server TLS.
+        src.set(at + 4, 0x7c)
+        let no_eku = resign_fixture(src, key)?
+        assert tls.Cert.parse(no_eku.view_of())?.eku.is_none()
+        assert (try validate_issued(p, pem_fixture(no_eku.view_of())?, "", trust, ISSUED_NOW)).is_err()
+        src.set(at + 4, 0x25)
+        src.set(at + 18, 2) // id-kp-clientAuth
+        let client = resign_fixture(src, key)?
+        assert tls.Cert.parse(client.view_of())?.eku is .Some(eku) && eku.client_auth && !eku.server_auth
+        assert (try validate_issued(p, pem_fixture(client.view_of())?, "", trust, ISSUED_NOW)).is_err()
+    }
+}
+
+test "a valid wildcard or multi-name path cannot widen the requested DNS identity" {
+    provide { std.sys.Host } {
+        let key: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        scalar(mut key)?
+        let root = ca_fixture("Test authority", key)?
+        let trust = tls.TrustStore.new()
+        trust.insert_der(root.view_of())?
+        let p = Pending.new(DEVICE)?
+        defer p.close()
+        let point = request_point(p, DEVICE)?
+        let cases: Vec<Vec<str>> = [["*.example.test"], [DEVICE, "other.test"]]
+        for alternatives in cases {
+            let names = std.bytes.Bytes.new()
+            for host in alternatives { names.push_bytes(tagged(0x82, host)?.view_of()) }
+            // Keep the template's DER lengths unchanged, replacing only GeneralNames.
+            let prefix = std.text.repeat("a", names.len() - 7)
+            let original = leaf_fixture("${prefix}.test", point.view_of(), root.view_of(), key)?
+            let src = std.bytes.Bytes.from_vec(original)
+            let .Some(san) = tls.Cert.parse(src.view_of())?.san else { assert false; return }
+            assert names.len() == san.len.to_u64()
+            let at = san.off.to_u64()
+            let _ = std.slice.copy_bytes(mut src.slice_mut(at, at + names.len()), names.view_of())
+            let der = resign_fixture(src, key)?
+            let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: der.len().to_u32() }]
+            let name = tls.ServerName.parse(DEVICE)?
+            assert tls.verify_server_chain(trust, der.view_of(), spans, name, ISSUED_NOW)?.chain_len == 1
+            assert (try validate_issued(p, pem_fixture(der.view_of())?, "", trust, ISSUED_NOW)).is_err()
+        }
+    }
+}
+
+/// Drive all four TLS 1.3 flights in memory. The client gets only its own root, so
+/// reaching Established also proves the server actually sent the intermediate.
+priv fn issued_handshake(server: tls.TlsServer, host: str, trust: tls.TrustStore) -> u8
+    needs { std.sys.Random } fails { Error } {
+    let name = tls.ServerName.parse(host) catch { _ => fail .InvalidHost }
+    let cfg = tls.ClientConfig { server_name: name, roots: trust.clone(), alpn: ["http/1.1"] }
+    let c_seed: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut c_seed)
+    let s_seed: [u8; 32] = [0; 32]
+    defer std.crypto.Wipe.wipe_in_place(mut s_seed)
+    random_into(mut c_seed)?
+    random_into(mut s_seed)?
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let c = tls.TlsHandshake.client(cfg, c_seed, ISSUED_NOW)
+    let client = match move (c.step(mut s2c, mut c2s) catch { _ => fail .Identity }) {
+        .NeedMore { hs } => hs
+        .Established { session, .. } => { session.abort(); fail .Identity }
+    }
+    let hello = server.handshake(s_seed)
+    let flight = hello.step(mut c2s, mut s2c) catch { _ => { let _ = client.abort(); fail .InvalidHost } }
+    let waiting = match move flight {
+        .NeedMore { hs } => hs
+        .Established { session, .. } => { session.abort(); let _ = client.abort(); fail .Identity }
+    }
+    let verified = client.step(mut s2c, mut c2s) catch { _ => { let _ = waiting.abort(); fail .Identity } }
+    let depth = match move verified {
+        .Established { session, peer } => {
+            session.abort()
+            if peer.alpn != .Some("http/1.1") { let _ = waiting.abort(); fail .Identity }
+            peer.chain_len
+        }
+        .NeedMore { hs } => { let _ = hs.abort(); let _ = waiting.abort(); fail .Identity }
+    }
+    match move (waiting.step(mut c2s, mut s2c) catch { _ => fail .Identity }) {
+        .Established { session, .. } => { session.abort(); depth }
+        .NeedMore { hs } => { let _ = hs.abort(); fail .Identity }
+    }
+}
+
+test "the server sends its intermediate, refuses wrong SNI and a numeric client rejects the DNS leaf" {
+    provide { std.sys.Host } {
+        let root_key: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut root_key)
+        let issuing_key: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut issuing_key)
+        scalar(mut root_key)?
+        scalar(mut issuing_key)?
+        let root = std.bytes.Bytes.from_vec(ca_fixture("Example root", root_key)?)
+        let ca = std.bytes.Bytes.from_vec(ca_fixture("Example test", issuing_key)?)
+        let name = tls.Cert.parse(root.view_of())?.subject
+        let dst = tls.Cert.parse(ca.view_of())?.issuer
+        assert name.len == dst.len
+        let from = dst.off.to_u64()
+        let _ = std.slice.copy_bytes(mut ca.slice_mut(from, from + dst.len.to_u64()), root.view_span(name))
+        let issuer = resign_fixture(ca, root_key)?
+        let chain = pem_fixture(issuer.view_of())?
+        let roots = tls.TrustStore.new()
+        roots.insert_der(root.view_of())?
+        let (p, leaf, _) = response_fixture(issuer.view_of(), issuing_key)?
+        assert (try validate_issued(p, leaf, "", roots, ISSUED_NOW)).is_err()
+        assert (try validate_issued(p, leaf, "${chain}${chain}", roots, ISSUED_NOW)).is_err()
+        let id = p.finish(leaf, chain, roots, ISSUED_NOW)?
+        let creds = id.take(ISSUED_NOW)?
+        defer creds.close()
+        assert issued_handshake(creds.server, DEVICE, roots)? == 2
+        assert (try issued_handshake(creds.server, "someone.example.test", roots)) is .Err(.InvalidHost)
+        // With no SNI Blood selects identity zero. The client still verifies the
+        // address, and a numeric IP can never verify this DNS-only certificate.
+        assert (try issued_handshake(creds.server, "127.0.0.1", roots)) is .Err(.Identity)
+        assert (try issued_handshake(creds.server, DEVICE, tls.TrustStore.new())) is .Err(.Identity)
+    }
+}
+
+priv layer IssuedClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { ISSUED_NOW }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "only issued IPv4 loopback exposes its actual port and never replaces direct pairing state" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("cowork-issued-listener")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = private_store(home.path())?
+        let direct = Listener.open(home.path(), 0)?
+        defer direct.close()
+        let direct_pins = direct.pins.clone()
+        assert direct.relay_port() is .None
+        let port = direct.port
+        let key: [u8; 32] = [0; 32]
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        scalar(mut key)?
+        let root = ca_fixture("Testing authority", key)?
+        let trust = tls.TrustStore.new()
+        trust.insert_der(root.view_of())?
+        provide { IssuedClock } {
+            let (p, cert, _) = response_fixture(root.view_of(), key)?
+            let id = p.finish(cert, "", trust, ISSUED_NOW)?
+            let pins = id.pins()
+            let l = Listener.open_with_identity(home.path(), "127.0.0.1", port, move id)?
+            defer l.close()
+            assert l.port != port && l.port > 0 && l.relay_port() == .Some(l.port)
+            assert l.pins == pins && l.pins != direct_pins
+            assert preferred_port(dir, 0)? == port
+            for wrong in ["localhost", "::1", "0.0.0.0", "127.0.0.2", DEVICE] {
+                let (pending, pem, _) = response_fixture(root.view_of(), key)?
+                let other = pending.finish(pem, "", trust, ISSUED_NOW)?
+                match move (try Listener.open_with_identity(home.path(), wrong, 0, move other)) {
+                    .Err(e) => assert e == .InvalidHost
+                    .Ok(unexpected) => { unexpected.close(); assert false }
+                }
+            }
+        }
+        let restored = load_identity(dir, false, std.sys.Clock.wall())?
+        defer restored.close()
+        assert restored.pins == direct_pins
+        // A previously verified identity may expire before the listener is opened.
+        let (delayed, leaf, _) = response_fixture(root.view_of(), key)?
+        let stale = delayed.finish(leaf, "", trust, ISSUED_NOW)?
+        match move (try stale.take(VALID.not_after)) {
+            .Err(e) => assert e == .Identity
+            .Ok(creds) => { creds.close(); assert false }
+        }
+    }
+}

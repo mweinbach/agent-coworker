@@ -1,0 +1,142 @@
+namespace mobile_relay
+
+/// Fresh token obtained from the OS for each fixture. Test errors never contain a body.
+fn disposable() -> std.Redacted<str> needs { std.sys.Random } fails { Fault } {
+    let random = std.sys.Random.bytes(32) catch { _ => fail .Entropy }
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    std.Redacted.new(std.enc.base64_str(random.view_of(), .UrlNoPad))
+}
+
+fn ok(body: str, status: u16 = 200) -> Response {
+    Response { status, body: std.Redacted.new(std.slice.to_vec(std.bytes.of_str(body))) }
+}
+
+priv layer LocalRegistry(token: std.Redacted<str>, step: std.sync.Atomic<u64>): Registry {
+    fn call(request: Request) -> Response fails { Fault } {
+        let i = step.fetch_add(1, .AcqRel)
+        if request.authority != "127.0.0.1:4545" { fail .Owner }
+        if i == 0 {
+            if request.token.is_some() || !(request.method is .Post) ||
+                request.path != "/api/tunnel" || request.body != r#"{"name":"fixture"}"# { fail .Invalid }
+            let relay = loose.object([("id", loose.text("a/b?")), ("hostname", loose.text("phone.example.test"))])
+            return ok(loose.object([("tunnel", relay), ("token", loose.text(token.expose().to_owned()))]).encode(), 201)
+        }
+        let .Some(bearer) = request.token else { fail .Invalid }
+        if !bearer.eq_str(token.expose().to_owned()) { fail .Invalid }
+        if i == 3 && request.method is .Delete && request.path == "/api/tunnel/a%2Fb%3F" { return ok("", 204) }
+        if request.path != "/api/tunnel/a%2Fb%3F/certificate" { fail .Invalid }
+        if i == 1 && request.method is .Post {
+            let body = object(std.bytes.of_str(request.body))?
+            if !public_request(loose.text_at(body, "csr") ?? "") { fail .Rejected }
+            return ok(r#"{"state":{"type":"pending"}}"#, 202)
+        }
+        if i == 2 && request.method is .Get && request.body == "" {
+            return ok(r#"{"state":{"type":"ready","certificate":"untrusted leaf","chain":"untrusted chain","expiry":4102444800000}}"#)
+        }
+        fail .Invalid
+    }
+}
+
+test "offline enrollment binds a host, polls the same grant and retires only that grant" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = disposable()?
+        provide { LocalRegistry(token, std.sync.Atomic.new(0u64)) } {
+            let owner = Owner.loopback(4545, "fixture", "phone.example.test")?
+            let reg = register(owner)?
+            let pending = mobile_tls.Pending.new(reg.hostname)?
+            defer pending.close()
+            let issued = reg.issue(pending.csr())?
+            assert reg.hostname == "phone.example.test"
+            assert issued.leaf == "untrusted leaf" && issued.chain == "untrusted chain"
+            assert issued.expiry_ms == 4_102_444_800_000
+            reg.retire()?
+        }
+    }
+}
+
+test "relay setup requires the owner's trusted authority and a single DNS name" {
+    for url in ["", "https://opentunnel.xyz.evil", "ws://127.0.0.1:80", "http://opentunnel.xyz",
+        "https://x@opentunnel.xyz", "https://opentunnel.xyz?query", "https://opentunnel.xyz#x", "https://opentunnel.xyz\\x"] {
+        assert (try Owner.https(url, "fixture", "phone.example.test")).is_err()
+    }
+    assert (try Owner.loopback(0, "fixture", "phone.example.test")).is_err()
+    for h in ["", ".", "127.0.0.1", "localhost", "*.*", "phone.test:123", "user@mobile.test", "mobile.test\r\n", "a..test", "a.-test"] {
+        assert (try Owner.loopback(1000, "fixture", h)).is_err()
+    }
+    assert (try object(b"{\"type\":\"ready\",\"type\":\"failed\"}")).is_err()
+    assert (try segment(".")).is_err() && (try segment("..")).is_err()
+}
+
+priv layer Fixed(mock: Response): Registry {
+    fn call(_request: Request) -> Response fails { Fault } { mock.clone() }
+}
+
+test "issuer errors, redirects, missing fields, oversized bodies and untrusted names fail closed" {
+    provide { std.sys.Host } {
+        let owner = Owner.loopback(4545, "fixture", "phone.example.test")?
+        for status in [100u16, 301, 307, 401, 429, 500, 599] {
+            provide { Fixed(ok("untrusted error", status)) } {
+                assert (try register(owner)) is .Err(.Rejected)
+            }
+        }
+        for body in [
+            "", "[]", "null", "{}", r#"{"tunnel":null}"#,
+            r#"{"tunnel":{"id":".","hostname":"phone.example.test"}}"#,
+            r#"{"tunnel":{"id":"..","hostname":"phone.example.test"}}"#,
+            r#"{"tunnel":{"id":"g","hostname":"another.example.test"}}"#,
+            r#"{"tunnel":{"id":"g","id":"q","hostname":"phone.example.test"}}"#,
+            r#"{"tunnel":{"id":"g","hostname":"phone.example.test"},"token":""}"#,
+            r#"{"tunnel":{"id":"g","hostname":"phone.example.test"},"token":"\r\n"}"#,
+            std.text.repeat("x", MAX_REPLY + 1),
+        ] {
+            provide { Fixed(ok(body)) } { assert (try register(owner)).is_err() }
+        }
+    }
+}
+
+test "issuance rejects an invalid certificate status or non-CSR without surfacing server details" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let token = disposable()?
+        let reg = Registration {
+            hostname: "phone.example.test", authority: "127.0.0.1:4545", path: "/api/tunnel/offline", token,
+        }
+        let pending = mobile_tls.Pending.new(reg.hostname)?
+        defer pending.close()
+        for body in [
+            r#"{"state":{"type":"failed","error":"synthetic"}} "#,
+            r#"{"state":{"type":"ready","certificate":"denied","expiry":1}}"#,
+            r#"{"state":{"type":"ready","type":"failed","certificate":"dummy","expiry":4102444800000}}"#,
+            r#"{"state":{"type":"ready","certificate":"dummy","chain":false,"expiry":4102444800000}}"#,
+            r#"{"state":{"type":"ready","certificate":"","chain":"","expiry":4102444800000}}"#,
+            r#"{"state":{"type":"ready","certificate":"dummy","expiry":"4102444800000"}}"#,
+            r#"{"state":{"type":"other"}}"#, "{}", "<html>", "",
+        ] {
+            provide { Fixed(ok(body)) } { assert (try reg.issue(pending.csr())).is_err() }
+        }
+        provide { Fixed(ok("", 403)) } {
+            assert (try reg.issue("")) is .Err(.Invalid)
+            assert (try reg.issue("unsupported input")) is .Err(.Invalid)
+            assert (try reg.issue("${pending.csr()}\n${pending.csr()}")) is .Err(.Invalid)
+            assert (try reg.issue(pending.csr())) is .Err(.Rejected)
+            assert (try reg.retire()) is .Err(.Rejected)
+        }
+    }
+}
+
+priv layer Late: Registry needs { std.sys.Clock.TestControl } {
+    fn call(_request: Request) -> Response fails { Fault } {
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        ok(r#"{"state":{"type":"pending"}}"#, 202)
+    }
+}
+
+test "issuance deadline also covers a slow first response and never polls after it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, Late } {
+        let reg = Registration {
+            hostname: "phone.example.test", authority: "127.0.0.1:4545", path: "/api/tunnel/offline", token: disposable()?,
+        }
+        let pending = mobile_tls.Pending.new(reg.hostname)?
+        defer pending.close()
+        assert (try reg.issue(pending.csr())) is .Err(.Timeout)
+    }
+}

@@ -109,6 +109,8 @@ Workspace {
         "harness",
         "mobile_pair",
         "mobile_tls",
+        "mobile_relay",
+        "mobile_relay_fixture",
         "server",
         "client",
         "desktop",

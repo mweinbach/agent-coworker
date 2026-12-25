@@ -36,7 +36,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let key = args[i]
         i += 1
         if key is "--help" | "-h" {
-            std.sys.Stdio.eprintln("Usage  cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH]\n       [--allow-provider-settings] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_PATH] [--enable-tools] [--enable-mcp]\n       cowork-desktop --scene NAME [--theme light|dark] [--size WxH] [--snap out.png] [--tree out.json]")
+            std.sys.Stdio.eprintln("Usage  cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH] [--allow-phone-relay NAME=HOST]\n       [--allow-provider-settings] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_PATH] [--enable-tools] [--enable-mcp]\n       cowork-desktop --scene NAME [--theme light|dark] [--size WxH] [--snap out.png] [--tree out.json]")
             return 0
         }
         let next = startup.read(args,i-1) catch { client.Error { message } => { std.sys.Stdio.eprintln(message); return 2 } }
@@ -57,6 +57,13 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             "--dir" => s.root = args[i].clone()
             "--home" => s.home = args[i].clone()
             "--server" => s.server = args[i].clone()
+            "--allow-phone-relay" => {
+                if s.phone_relay.is_some() { std.sys.Stdio.eprintln("Choose only one phone relay per launch."); return 2 }
+                let grant = client.Relay.parse(args[i]) catch {
+                    client.Error { message } => { std.sys.Stdio.eprintln(message); return 2 }
+                }
+                s.phone_relay = .Some(move grant)
+            }
             _ => { std.sys.Stdio.eprintln("Unknown option. Try cowork-desktop --help."); return 2 }
         }
         i += 1
@@ -102,9 +109,11 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         s.link = .Starting
         let worker = client.Worker.new()
         defer worker.release()
+        let phone = s.take_mobile_host()
         let options = client.Options {
             dir: s.root.clone(), name: "cowork-desktop", home: s.home.clone(),
-            server: s.server.clone(), mobile_host: s.take_mobile_host(), startup: startup.clone(),
+            server: s.server.clone(), mobile_host: phone.clone(), startup: startup.clone(),
+            relay: if client.Relay.matches(s.phone_relay,phone) { s.phone_relay.clone() } else { .None },
         }
         let inputs = std.sync.Channel.new<Work>(2)
         let results = std.sync.Channel.new<Completion>(2)

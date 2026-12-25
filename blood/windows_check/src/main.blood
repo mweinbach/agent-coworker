@@ -14,6 +14,7 @@ pub fn main() -> u8 {
             let _ = wire.Format.DateTime.describe()
             let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
             let _ = protocol_schema.run_cli(args.view_of())
+            provide { std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys } { let _ = mobile_relay_fixture.loopback(args.view_of()) }
             check_js()
             provide { spreadsheet_files.FileTraitsSys, spreadsheet_files.SystemTraits } { check_office() }
             check_code_mode()

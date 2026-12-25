@@ -1,0 +1,94 @@
+/// Offline issuer and test roots. No secret constants, key files, accounts or trust-store changes.
+namespace mobile_relay_fixture
+
+const PHONE_NAME: str = "paired.example.test"
+
+layer TestRoots(der: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource {
+        .Der { certs: [der.clone()], ca_only: true, denied: [] }
+    }
+}
+
+fn seed() -> [u8; 32] needs { std.sys.Random } fails { mobile_relay.Fault } {
+    let data = std.sys.Random.bytes(32) catch { _ => fail .Entropy }
+    defer std.crypto.Wipe.wipe_in_place(mut data)
+    if data.len() != 32 { fail .Entropy }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, data.view_of())
+    out
+}
+
+fn trusted(root: [u8]) -> tls.TrustStore fails { mobile_relay.Fault } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(root) catch { _ => fail .Invalid }
+    roots
+}
+
+fn validity() -> tls.CertValidity needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now - 60_000_000_000 },
+        not_after: std.time.Timestamp { ns: now + 7_200_000_000_000 },
+    }
+}
+
+fn authority(key: [u8; 32]) -> Vec<u8> needs { std.sys.Clock } fails { mobile_relay.Fault } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Disposable fixture CA", key, serial: [1; 16], validity: validity() }) catch { _ => fail .Invalid }
+}
+
+fn fixture_server(root: [u8], signing: [u8; 32]) -> tls.TlsServer needs { std.sys.Clock, std.sys.Random } fails { mobile_relay.Fault } {
+    let other = seed()?
+    defer std.crypto.Wipe.wipe_in_place(mut other)
+    let der = tls.cert_leaf_p256("127.0.0.1", validity(), root, signing, other, [3; 16]) catch { _ => fail .Invalid }
+    let key = tls.ServerKey.p256(other) catch { _ => fail .Invalid }
+    let identity = tls.ServerIdentity { chain: [der], key, names: [] }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] }) catch { _ => fail .Invalid }
+}
+
+/// Stock TLS takes the subject's private scalar for issuance. Instead, substitute only
+/// the public point from the CSR before signing the bounded fixture TBS with the test CA.
+priv fn requested(csr: str) -> Vec<u8> fails { std.Malformed, tls.BadDer, mobile_relay.Fault } {
+    let rows = csr.trim().split("\n")
+    if rows.len() < 3 { fail mobile_relay.Fault.Invalid }
+    let raw = std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(std.text.join(rows.slice(1, rows.len() - 1), ""), .Standard)?)
+    let der = raw.view_of()
+    let reader = tls.DerReader.new(der)
+    let envelope = reader.enter(reader.expect(der, 0x30)?)?
+    let fields = envelope.enter(envelope.expect(der, 0x30)?)?
+    let _ = fields.expect(der, 2)?
+    let _ = fields.expect(der, 0x30)?
+    let key = fields.enter(fields.expect(der, 0x30)?)?
+    let _ = key.expect(der, 0x30)?
+    let point = tls.der_bits(der, key.expect(der, 3)?)?
+    if point.unused != 0 || point.bytes.len != 65 { fail mobile_relay.Fault.Invalid }
+    std.slice.to_vec(raw.view_span(point.bytes))
+}
+
+fn issue_test_csr(csr: str, root: [u8], signing: [u8; 32]) -> str needs { std.sys.Clock } fails { mobile_relay.Fault } {
+    let point = requested(csr) catch { _ => fail .Invalid }
+    let template = tls.cert_leaf_p256(PHONE_NAME, validity(), root, signing, signing, [2; 16]) catch { _ => fail .Invalid }
+    let buf = std.bytes.Bytes.from_vec(template)
+    let cert = tls.Cert.parse(buf.view_of()) catch { _ => fail .Invalid }
+    let .P256 { point: slot } = cert.key else { fail .Invalid }
+    let pos = slot.off.to_u64()
+    let _ = std.slice.copy_bytes(mut buf.slice_mut(pos, pos + 65), point.view_of())
+    let tbs = buf.view_span(cert.tbs)
+    let signature = tls.ecdsa_p256_sign(signing, std.crypto.sha256(tbs))
+    let size = tbs.len + 15 + signature.len()
+    if size < 256 || size > 65535 || signature.len() > 72 { fail .Invalid }
+    let leaf = std.bytes.Bytes.new()
+    leaf.push_bytes([0x30, 0x82])
+    leaf.push_u16_be(size.to_u16())
+    leaf.push_bytes(tbs)
+    leaf.push_bytes([0x30, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2])
+    leaf.push_bytes([3, (signature.len() + 1).to_u8(), 0])
+    leaf.push_bytes(signature.view_of())
+    std.text.from_utf8(tls.cert_pem(leaf.view_of())) catch { _ => fail .Invalid }
+}
+
+/// Fresh token obtained from the OS for each fixture. Test errors never contain a body.
+fn disposable() -> std.Redacted<str> needs { std.sys.Random } fails { mobile_relay.Fault } {
+    let random = std.sys.Random.bytes(32) catch { _ => fail .Entropy }
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    std.Redacted.new(std.enc.base64_str(random.view_of(), .UrlNoPad))
+}

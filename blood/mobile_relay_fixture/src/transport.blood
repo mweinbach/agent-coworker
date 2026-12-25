@@ -1,0 +1,127 @@
+/// Disposable OpenTunnel peer. The socket is IPv4 loopback on port zero, the only trust
+/// anchor is freshly generated in memory, and all reads check cancellation and a deadline.
+namespace mobile_relay_fixture
+
+bundle FixtureIo = { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random }
+
+fn readable(fd: std.os.BorrowedFd, writing: bool) needs { std.sys.Clock, std.sys.Poll } fails { mobile_relay.Fault } {
+    let poll = std.sys.Poll.open() catch { _ => fail .Transport }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let interest = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, interest) catch { _ => fail .Transport }
+    let events: Vec<std.sys.PollEvent> = []
+    if !((try http.poll.wait_until(mut poll, mut events, .Some(std.sys.Clock.now() + 5_000_000_000))) is .Ok(.Ready)) { fail .Timeout }
+}
+
+fn peer(socket: std.os.Fd, identity: std.sync.Mutex<tls.TlsServer>) -> tls.io.Stream needs { FixtureIo } fails { mobile_relay.Fault } {
+    let entropy = seed()?
+    defer std.crypto.Wipe.wipe_in_place(mut entropy)
+    readable(socket.borrow(), false)?
+    let fd = std.sys.Net.accept_nonblocking(socket) catch { _ => fail .Transport }
+    let hs = identity.with { mut srv => tls.io.Handshake.server_manual(srv, move fd, entropy) }
+    loop (current: tls.io.Handshake = hs) {
+        let state = current.advance() catch { _ => fail .Transport }
+        match move state {
+            .Open { stream } => break stream
+            .Waiting { hs: next } => {
+                readable(next.borrow_fd(), next.wants_write()) catch { e => { next.close(); fail e } }
+                continue(next)
+            }
+        }
+    }
+}
+
+fn receive_fixture(mut link: tls.io.Stream, mut buf: std.bytes.Bytes) needs { FixtureIo } fails { mobile_relay.Fault } {
+    while buf.len() < 128 * 1024 {
+        let (after, flow) = link.read(mut buf)
+        link = after
+        match flow {
+            .Moved { .. } => return
+            .Blocked => readable(link.borrow_fd(), link.wants_write())?
+            _ => fail .Closed
+        }
+    }
+    fail .Invalid
+}
+
+fn send_fixture(mut link: tls.io.Stream, data: [u8]) needs { FixtureIo } fails { mobile_relay.Fault } {
+    let off: u64 = 0
+    while off < data.len {
+        let end = off + std.num.min(16_384, data.len - off)
+        let (after, flow) = link.write(data[off..end])
+        link = after
+        match flow {
+            .Moved { n } => if n == 0 || n > end - off { fail .Transport } else { off += n }
+            .Blocked => if !link.wants_write() { fail .Transport }
+            _ => fail .Transport
+        }
+        while link.wants_write() {
+            readable(link.borrow_fd(), true)?
+            if link.flush() is .Failed { .. } { fail .Transport }
+        }
+    }
+}
+
+fn request_head(mut link: tls.io.Stream) -> str needs { FixtureIo } fails { mobile_relay.Fault } {
+    let read = std.bytes.Bytes.new()
+    defer read.zeroize()
+    let offset: u64 = 0
+    loop {
+        if read.len() > 8192 { fail .Invalid }
+        if (try http.scan_head(read, mut offset)) is .Ok(end) {
+            return read.to_str_range(0, end) catch { _ => fail .Invalid }
+        }
+        receive_fixture(mut link, mut read)?
+    }
+}
+
+fn frame(mut link: tls.io.Stream, mut bytes: std.bytes.Bytes) -> http.WsFrame needs { FixtureIo } fails { mobile_relay.Fault } {
+    loop {
+        match http.ws_decode_frame(bytes.view_of(), 65_536) {
+            .Frame { frame: f, consumed } => {
+                if !f.masked || !f.fin { fail .Rejected }
+                bytes.consume(consumed)
+                return f
+            }
+            .Incomplete => receive_fixture(mut link, mut bytes)?
+            _ => fail .Invalid
+        }
+    }
+}
+
+fn reply_frame(mut link: tls.io.Stream, opcode: u8, data: [u8]) needs { FixtureIo } fails { mobile_relay.Fault } {
+    let packet = http.ws_encode_frame(true, opcode, data, .None)
+    send_fixture(mut link, packet.view_of())?
+}
+
+fn ctrl(mut link: tls.io.Stream, text: str) needs { FixtureIo } fails { mobile_relay.Fault } {
+    reply_frame(mut link, 1, std.bytes.of_str(text))?
+}
+
+fn upgrade_fixture(mut link: tls.io.Stream, protocol: str = "opentunnel") needs { FixtureIo } fails { mobile_relay.Fault } {
+    let head = request_head(mut link)?
+    if !head.starts_with("GET /api/tunnel/offline/connect HTTP/1.1\r\n") ||
+        !head.contains("\r\nSec-WebSocket-Protocol: opentunnel\r\n") ||
+        head.contains("Authorization:") || head.contains("Cookie:") { fail .Rejected }
+    let key = ""
+    for line in head.split("\r\n") {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..].trim() }
+    }
+    let accept = http.websocket_accept_key(key)
+    if accept.len() != 28 { fail .Invalid }
+    let selected = if protocol.is_empty() { "" } else { "Sec-WebSocket-Protocol: ${protocol}\r\n" }
+    send_fixture(mut link, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${accept}\r\n${selected}\r\n"))?
+}
+
+fn authenticate(mut link: tls.io.Stream, mut incoming: std.bytes.Bytes, token: std.Redacted<str>) needs { FixtureIo } fails { mobile_relay.Fault } {
+    let packet = frame(mut link, mut incoming)?
+    if packet.opcode != 1 { fail .Invalid }
+    let info = object(packet.payload.view_of())?
+    if loose.text_at(info, "type") != .Some("attach") || !token.eq_str(loose.text_at(info, "token") ?? "") { fail .Rejected }
+}
+
+fn object(bytes: [u8]) -> std.json.Value fails { mobile_relay.Fault } {
+    std.json.Value.parse_bytes(bytes) catch { _ => fail .Invalid }
+}
+
+const READY: str = r#"{"type":"attached","session":"loopback","routes":["@","cowork"],"heartbeat_ms":1000}"#

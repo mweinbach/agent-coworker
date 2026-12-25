@@ -132,13 +132,13 @@ priv fn grants_for(device: mobile_pair.Device) -> MobileGrants {
 priv fn serve_mobile(
     mut c: mobile_tls.Connection, req: mobile_tls.Request, home: harness.Home,
     peers: std.sync.Shared<std.sync.Mutex<Clients>>, links: std.sync.Shared<mobile_pair.Service>,
-    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>,
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, relayed: bool,
 ) needs { MobileEffects } {
     let token = mobile_pair.bearer(req.header("authorization") ?? "")
     let mobile = req.header("x-cowork-mobile-device-id") ?? ""
     if req.header("origin").is_some() { let _ = c.answer(403,PHONE_TEXT,"No browser access."); return }
     if req.path == "/health" && req.method == "GET" {
-        c.send_reply(links.with({ s => s.health(false) }))
+        c.send_reply(links.with({ s => s.health(relayed) }))
         return
     }
     if req.path == "/ticket" && req.method == "GET" {

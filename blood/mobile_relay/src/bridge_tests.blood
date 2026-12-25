@@ -1,0 +1,220 @@
+/// A synthetic phone speaks stock TLS inside opaque big-endian streams. Test-only relay
+/// machinery never gets the phone's trust store or a credential from the user's home.
+namespace mobile_relay
+
+priv fn stream_open(mut link: tls.io.Stream, id: u32) needs { FixtureIo } fails { Fault } {
+    ctrl(mut link, "{\"type\":\"open\",\"conn\":${id}}")?
+}
+
+priv fn send_records(mut link: tls.io.Stream, id: u32, mut records: std.bytes.Bytes) needs { FixtureIo } fails { Fault } {
+    let at: u64 = 0
+    while at < records.len() {
+        let limit = std.num.min(records.len(), at + 4096)
+        let frame = std.bytes.Bytes.new()
+        frame.push_u32_be(id)
+        frame.push_bytes(records.view_of()[at..limit])
+        reply_frame(mut link, 2, frame.view_of())?
+        at = limit
+    }
+    records.clear()
+}
+
+priv fn more_records(mut link: tls.io.Stream, mut ws: std.bytes.Bytes, id: u32, mut records: std.bytes.Bytes)
+    needs { FixtureIo } fails { Fault } {
+    let reply = frame(mut link, mut ws)?
+    if reply.opcode != 2 || binary(reply.payload.view_of())? != id { fail .Invalid }
+    records.push_bytes(reply.payload.view_of()[4..])
+}
+
+priv fn phone_handshake(mut link: tls.io.Stream, mut ws: std.bytes.Bytes, id: u32, roots: tls.TrustStore)
+    -> tls.Session needs { FixtureIo } fails { Fault } {
+    let name = tls.ServerName.parse(PHONE_NAME) catch { _ => fail .Invalid }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }
+    let random = seed()?
+    defer std.crypto.Wipe.wipe_in_place(mut random)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let hs = tls.TlsHandshake.client(cfg, random, std.sys.Clock.wall())
+    loop (current: tls.TlsHandshake = hs) {
+        let state = current.step(mut rx, mut tx) catch { _ => fail .Rejected }
+        match move state {
+            .NeedMore { hs: next } => {
+                try {
+                    send_records(mut link, id, mut tx)?
+                    more_records(mut link, mut ws, id, mut rx)?
+                } catch { e => { let _ = next.abort(); fail e } }
+                continue(next)
+            }
+            .Established { session, peer } => {
+                if peer.alpn != .Some("http/1.1") { session.abort(); fail .Invalid }
+                send_records(mut link, id, mut tx) catch { e => { session.abort(); fail e } }
+                break session
+            }
+        }
+    }
+}
+
+priv fn phone_request(mut link: tls.io.Stream, mut ws: std.bytes.Bytes, id: u32, roots: tls.TrustStore, request: str)
+    -> str needs { FixtureIo } fails { Fault } {
+    stream_open(mut link, id)?
+    let session = phone_handshake(mut link, mut ws, id, roots)?
+    defer session.abort()
+    let send = std.bytes.Bytes.with_capacity(tls.sealed_len(request.len()))
+    let wire = std.bytes.Bytes.new()
+    let response = std.bytes.Bytes.new()
+    if session.seal(std.bytes.of_str(request), mut send).is_err() { fail .Rejected }
+    send_records(mut link, id, mut send)?
+    let ended = false
+    while !ended {
+        let reply = frame(mut link, mut ws)?
+        if reply.opcode == 1 {
+            let msg = std.text.from_utf8(reply.payload) catch { _ => fail .Invalid }
+            if control(msg)? != .End(id) { fail .Invalid }
+            break
+        }
+        if reply.opcode != 2 || binary(reply.payload.view_of())? != id { fail .Invalid }
+        wire.push_bytes(reply.payload.view_of()[4..])
+        loop {
+            let opened = session.open(mut wire, mut response, mut send) catch { _ => fail .Rejected }
+            if opened is .NeedMore { break }
+            if opened is .PeerClosed { ended = true; break }
+            if response.len() > 32 * 1024 { fail .Invalid }
+        }
+    }
+    if !ended {
+        let tail = std.text.from_utf8(response.into_vec()) catch { _ => fail .Invalid }
+        if !tail.contains("\r\n\r\n") { fail .Closed }
+        return tail
+    }
+    let after = frame(mut link, mut ws)?
+    if after.opcode != 1 || control(std.text.from_utf8(after.payload) catch { _ => fail .Invalid })? != .End(id) { fail .Invalid }
+    response.into_str() catch { _ => fail .Invalid }
+}
+
+/// Force simultaneous active streams, reject a 17th, and make room for a fresh id by
+/// aborting one stream. None of the test opens can select a host, port or protocol.
+priv fn admission(mut link: tls.io.Stream, mut ws: std.bytes.Bytes) needs { FixtureIo } fails { Fault } {
+    for id in 0..MAX_PHONES { stream_open(mut link, id.to_u32())? }
+    stream_open(mut link, 0)?
+    stream_open(mut link, 35)?
+    let denied = frame(mut link, mut ws)?
+    let c = object(denied.payload.view_of())?
+    if denied.opcode != 1 || loose.text_at(c, "code") != .Some("conn_limit") || loose.count_at(c, "conn") != .Some(35) { fail .Invalid }
+    for i in 0..MAX_PHONES { ctrl(mut link, "{\"type\":\"reset\",\"conn\":${i}}")? }
+}
+
+priv fn mock_relay(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>,
+    roots: tls.TrustStore, phone: PairedFixture, service: mobile_pair.Service) needs { FixtureIo, std.sys.Fs } fails { Fault } {
+    let link = peer(socket, server)?
+    defer link.close()
+    let ws = std.bytes.Bytes.new()
+    defer ws.zeroize()
+    upgrade_fixture(mut link)?
+    authenticate(mut link, mut ws, token)?
+    ctrl(mut link, READY)?
+    ctrl(mut link, r#"{"type":"ping","time_sent":321}"#)?
+    let echo = frame(mut link, mut ws)?
+    if echo.opcode != 1 || control(std.text.from_utf8(echo.payload) catch { _ => fail .Invalid })? != .Pong { fail .Rejected }
+    // A connection to the protected mobile RPC route never inherits the relay credential.
+    let prefix = "GET /events HTTP/1.1\r\nHost: ${PHONE_NAME}\r\n"
+    let unauth = phone_request(mut link, mut ws, 0x10203040, roots, "${prefix}\r\n")?
+    if !unauth.starts_with("HTTP/1.1 401 ") { fail .Rejected }
+    let forbidden = phone_request(mut link, mut ws, 0xff00aa55, roots, "GET /ws HTTP/1.1\r\nHost: ${PHONE_NAME}\r\n\r\n")?
+    if !forbidden.starts_with("HTTP/1.1 404 ") { fail .Rejected }
+    let id = "X-Cowork-Mobile-Device-Id: synthetic-phone\r\n"
+    let grant = "Authorization: Bearer ${phone.grant.expose().to_owned()}\r\n"
+    let wrong = phone_request(mut link, mut ws, 23, roots, "${prefix}${grant}X-Cowork-Mobile-Device-Id: other\r\n\r\n")?
+    if !wrong.starts_with("HTTP/1.1 401 ") { fail .Rejected }
+    let valid = phone_request(mut link, mut ws, 24, roots, "${prefix}${grant}${id}\r\n")?
+    if !valid.starts_with("HTTP/1.1 200 ") { fail .Rejected }
+    let path = "/mobile-h3/trusted/synthetic-phone"
+    let denied = service.admin(mobile_pair.Admin { method: "DELETE", path: path.clone(), token: phone.grant.expose().to_owned() })
+    if denied.status != 401 { fail .Rejected }
+    let removed = service.admin(mobile_pair.Admin { method: "DELETE", path, token: phone.admin.expose().to_owned() })
+    if removed.status != 200 || removed.close_device != .Some("synthetic-phone") { fail .Rejected }
+    let revoked = phone_request(mut link, mut ws, 25, roots, "${prefix}${grant}${id}\r\n")?
+    if !revoked.starts_with("HTTP/1.1 401 ") { fail .Rejected }
+    admission(mut link, mut ws)?
+    reply_frame(mut link, 8, [3, 232])?
+}
+
+priv struct PairedFixture { grant: std.Redacted<str>, admin: std.Redacted<str> }
+
+/// A local owner consumes an in-process invitation. Only a token digest may enter the
+/// disposable trust store; the private startup event and session credential stay in memory.
+priv fn paired_fixture(service: mobile_pair.Service, listener: mobile_tls.Listener) -> PairedFixture
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Fault } {
+    let private = service.startup()
+    let ticket = loose.text_at(private, "ticket") ?? fail .Invalid
+    let parsed = mobile_pair.decode_ticket(ticket) catch { _ => fail .Invalid }
+    if parsed.cert_sha256 != listener.pins.cert_sha256 || parsed.spki_sha256 != listener.pins.spki_sha256 ||
+        parsed.identity_pub != listener.pins.identity_pub { fail .Rejected }
+    let info = loose.object([
+        ("ticket", loose.text(ticket)), ("nonce", loose.text(parsed.nonce)),
+        ("deviceId", loose.text("synthetic-phone")), ("identityPub", loose.text(disposable()?.expose().to_owned())),
+    ]).encode()
+    let reply = service.pair(info)
+    if reply.status != 200 || service.pair(info).status != 401 { fail .Rejected }
+    let body = object(std.bytes.of_str(reply.body))?
+    let grant = loose.text_at(body, "sessionToken") ?? fail .Invalid
+    let admin = loose.text_at(private, "adminToken") ?? fail .Invalid
+    let .Some(device) = service.authorize(grant, "synthetic-phone") else { fail .Rejected }
+    if !(device.permissions == mobile_pair.Permissions {}) { fail .Rejected }
+    PairedFixture { grant: std.Redacted.new(move grant), admin: std.Redacted.new(move admin) }
+}
+
+priv fn mobile_endpoint(l: mobile_tls.Listener) -> mobile_pair.Endpoint {
+    mobile_pair.Endpoint {
+        hosts: [PHONE_NAME], port: 443, cert_sha256: l.pins.cert_sha256.clone(),
+        spki_sha256: l.pins.spki_sha256.clone(), identity_pub: l.pins.identity_pub.clone(),
+    }
+}
+
+priv fn dispatch_phone(mut c: mobile_tls.Connection, req: mobile_tls.Request, service: mobile_pair.Service)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let token = mobile_pair.bearer(req.header("authorization") ?? "")
+    let id = req.header("x-cowork-mobile-device-id") ?? ""
+    let result = if req.path != "/events" { mobile_pair.Reply { status: 404, body: "" } }
+        else if service.authorize(token, id).is_some() { service.health(true) } else { mobile_pair.unauthorized() }
+    let _ = c.answer(result.status, "application/json", result.body)
+}
+
+test "offline nested TLS and wire mux reach only the pinned phone listener and preserve device checks" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-wss-device")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let signing = seed()?
+        defer std.crypto.Wipe.wipe_in_place(mut signing)
+        let root = authority(signing)?
+        let (cert, identity) = issued_identity(root.view_of(), signing)?
+        let mobile = mobile_tls.Listener.open_with_identity(temp.path(), "127.0.0.1", 0, move identity)?
+        defer mobile.close()
+        let service = mobile_pair.Service.start(temp.path(), mobile_endpoint(mobile))?
+        defer service.stop()
+        let phone = paired_fixture(service, mobile)?
+        let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port = std.sys.Net.local_port(socket)?
+        let server = std.sync.Mutex.new(fixture_server(root.view_of(), signing)?)
+        defer std.sync.Mutex.into_inner(move server).close()
+        let token = disposable()?
+        let reg = fixture_grant(port, token)
+        let trust = trusted(root.view_of())?
+        provide { TestRoots(root), model_http.BloodTls } {
+            scope {
+                let worker = fork { mobile.serve { mut c, req => dispatch_phone(mut c, req, service) } }
+                let relay = fork { try mock_relay(socket, server, token, trust, phone, service) }
+                let result = try {
+                    let session = reg.attach(cert, mobile)?
+                    session.serve(mobile)?
+                }
+                let verdict = relay.join_ok()
+                std.tasks.scope_token().cancel()
+                worker.join_ok()
+                assert verdict.is_ok()
+                assert result is .Err(.Closed)
+            }
+        }
+    }
+}

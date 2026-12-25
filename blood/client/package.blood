@@ -8,6 +8,7 @@ Package {
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "loose" }
+        Dep { name: "mobile_pair", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "protocol" }
         Dep { name: "tls", caps: [.Fs] }
     ]

@@ -1,0 +1,188 @@
+namespace mobile_relay_fixture
+
+priv fn issued_identity(root: [u8], signing: [u8; 32]) -> (mobile_relay.Certificate, mobile_tls.Identity)
+    needs { std.sys.Clock, std.sys.Random } fails { mobile_relay.Fault } {
+    let pending = mobile_tls.Pending.new(PHONE_NAME) catch { _ => fail .Entropy }
+    let leaf = issue_test_csr(pending.csr(), root, signing) catch { e => { pending.close(); fail e } }
+    let roots = trusted(root) catch { e => { pending.close(); fail e } }
+    let identity = pending.finish(leaf, "", roots, std.sys.Clock.wall()) catch { _ => fail .Rejected }
+    let expiry_ms = std.time.wall_ns() / 1_000_000 + 3_600_000
+    (mobile_relay.Certificate { leaf, chain: "", expiry_ms }, move identity)
+}
+
+/// Independent fixture layer for rejection cases that should not need HTTP traffic.
+priv layer LocalGrant(token: std.Redacted<str>): mobile_relay.Registry {
+    fn call(_request: mobile_relay.Request) -> mobile_relay.Response fails { mobile_relay.Fault } {
+        let info = loose.object([
+            ("tunnel", loose.object([("id", loose.text("offline")), ("hostname", loose.text(PHONE_NAME))])),
+            ("token", loose.text(token.expose().to_owned())),
+        ]).encode()
+        mobile_relay.Response { status: 201, body: std.Redacted.new(std.slice.to_vec(std.bytes.of_str(info))) }
+    }
+}
+
+priv fn fixture_grant(port: u16, token: std.Redacted<str>) -> mobile_relay.Registration fails { mobile_relay.Fault } {
+    provide { LocalGrant(token) } { mobile_relay.register(mobile_relay.Owner.loopback(port, "offline", PHONE_NAME)?)? }
+}
+
+
+test "in-memory issued identity binds mobile listener pins and a private ephemeral port" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("mobile-relay-id")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let signing = seed()?
+        defer std.crypto.Wipe.wipe_in_place(mut signing)
+        let root = authority(signing)?
+        let (cert, identity) = issued_identity(root.view_of(), signing)?
+        let listener = mobile_tls.Listener.open_with_identity(temp.path(), "127.0.0.1", 0, move identity)?
+        defer listener.close()
+        assert listener.relay_port() == .Some(listener.port) && listener.port != 0
+        let der = tls.cfg_chain_pem(std.bytes.of_str(cert.leaf))?
+        assert std.enc.hex_32(std.crypto.sha256(der[0].view_of())) == listener.pins.cert_sha256
+        assert !std.sys.Fs.exists(temp.join("mobile-pairing/tls-key.pem")?)?
+        let server = fixture_server(root.view_of(), signing)?
+        server.close()
+    }
+}
+
+
+priv fn fixture_attach(socket: std.os.Fd, identity: std.sync.Mutex<tls.TlsServer>, token: std.Redacted<str>, ok: bool)
+    needs { FixtureIo } fails { mobile_relay.Fault } {
+    let incoming = std.bytes.Bytes.new()
+    defer incoming.zeroize()
+    let link = peer(socket, identity)?
+    defer link.close()
+    upgrade_fixture(mut link)?
+    authenticate(mut link, mut incoming, token)?
+    ctrl(mut link, if ok { READY } else { r#"{"type":"attach_error","code":"test-reject"}"# })?
+}
+
+test "verified WSS upgrades, sends its grant only after upgrade and awaits attach before returning" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("cowork-mobile-wss")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let signing = seed()?
+        defer std.crypto.Wipe.wipe_in_place(mut signing)
+        let root = authority(signing)?
+        let (cert, identity) = issued_identity(root.view_of(), signing)?
+        let mobile = mobile_tls.Listener.open_with_identity(temp.path(), "127.0.0.1", 0, move identity)?
+        defer mobile.close()
+        let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true)?
+        let port = std.sys.Net.local_port(socket)?
+        let server = std.sync.Mutex.new(fixture_server(root.view_of(), signing)?)
+        defer std.sync.Mutex.into_inner(move server).close()
+        let token = disposable()?
+        let reg = fixture_grant(port, token)?
+        provide { TestRoots(root.clone()), model_http.BloodTls } {
+            let expired = cert.clone()
+            expired.expiry_ms = 1
+            assert (try probe(reg, expired, mobile)) is .Err(.Expired)
+            let mismatch = cert.clone()
+            mismatch.leaf = std.text.from_utf8(tls.cert_pem(root.view_of()))?
+            assert (try probe(reg, mismatch, mobile)) is .Err(.Rejected)
+            let wrong_name = reg.clone()
+            wrong_name.hostname = "other.example.test"
+            assert (try probe(wrong_name, cert, mobile)) is .Err(.Rejected)
+            scope {
+                let no_protocol = fork { try no_protocol_fixture(socket, server) }
+                let fault = try probe(reg, cert, mobile)
+                assert no_protocol.join_ok().is_ok()
+                assert fault is .Err(.Rejected)
+            }
+        }
+        let other = seed()?
+        defer std.crypto.Wipe.wipe_in_place(mut other)
+        let untrusted = authority(other)?
+        provide { TestRoots(untrusted), model_http.BloodTls } {
+            scope {
+                let refusal = fork { try tls_peer_refused(socket, server) }
+                let result = try probe(reg, cert, mobile)
+                assert refusal.join_ok().is_ok()
+                assert result is .Err(.Transport)
+            }
+        }
+        provide { TestRoots(root), model_http.BloodTls } {
+            for success in [true, false] {
+                scope {
+                    let relay = fork { try fixture_attach(socket, server, token, success) }
+                    let got = try reg.attach(cert, mobile)
+                    let result = match move got {
+                        .Ok(session) => { session.close(); true }
+                        .Err(_) => false
+                    }
+                    let handled = relay.join_ok()
+                    assert handled.is_ok()
+                    assert result == success
+                }
+            }
+        }
+    }
+}
+
+
+priv fn do_https(owner: mobile_relay.Owner, trust: tls.TrustStore) needs { mobile_relay.Registry, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { mobile_relay.Fault } {
+    let reg = mobile_relay.register(owner)?
+    let pending = mobile_tls.Pending.new(reg.hostname) catch { _ => fail .Entropy }
+    let cert = reg.issue(pending.csr()) catch { e => { pending.close(); fail e } }
+    let id = pending.finish(cert.leaf, cert.chain, trust, std.sys.Clock.wall()) catch { _ => fail .Rejected }
+    defer id.close()
+    reg.retire()?
+    if !((try reg.retire()) is .Err(.Rejected)) { fail .Invalid }
+}
+
+test "HTTPS adapter submits only the CSR, trusts a disposable issuer, authenticates deletion and refuses a redirect" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let signing = seed()?
+        defer std.crypto.Wipe.wipe_in_place(mut signing)
+        let root = authority(signing)?
+        let trust = trusted(root.view_of())?
+        let server = std.sync.Mutex.new(fixture_server(root.view_of(), signing)?)
+        defer std.sync.Mutex.into_inner(move server).close()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let owner = mobile_relay.Owner.loopback(std.sys.Net.local_port(listener)?, "offline", PHONE_NAME)?
+        let token = disposable()?
+        provide { TestRoots(root.clone()), model_http.BloodTls, model_http.KeptConnections, mobile_relay.Https } {
+            scope {
+                let fixture = fork { try https_fixture(listener, server, token, root.view_of(), signing, 0, 4) }
+                let transcript = try do_https(owner, trust)
+                if transcript.is_err() { std.tasks.scope_token().cancel() }
+                let observed = fixture.join_ok()
+                assert observed.is_ok()
+                assert transcript.is_ok()
+            }
+        }
+    }
+}
+
+test "standalone transaction includes offline enrollment, attachment, pairing and shutdown" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        assert (try exercise()).is_ok()
+    }
+}
+
+priv fn probe(reg: mobile_relay.Registration, cert: mobile_relay.Certificate, phone: mobile_tls.Listener)
+    needs { mobile_relay.BridgeIo } fails { mobile_relay.Fault } {
+    let session = reg.attach(cert, phone)?
+    session.close()
+}
+
+priv fn no_protocol_fixture(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>) needs { FixtureIo } fails { mobile_relay.Fault } {
+    let stream = peer(socket, server)?
+    defer stream.close()
+    upgrade_fixture(mut stream, "")?
+    let drain = std.bytes.Bytes.new()
+    defer drain.zeroize()
+    if !((try receive_fixture(mut stream, mut drain)) is .Err(.Closed)) || !drain.is_empty() { fail .Rejected }
+}
+
+priv fn tls_peer_refused(socket: std.os.Fd, server: std.sync.Mutex<tls.TlsServer>) needs { FixtureIo } fails { mobile_relay.Fault } {
+    match move (try peer(socket, server)) {
+        .Err(.Transport) | .Err(.Closed) => {}
+        .Ok(link) => { link.close(); fail .Invalid }
+        .Err(e) => fail e
+    }
+}

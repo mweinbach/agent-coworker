@@ -1,0 +1,127 @@
+/// No input other than the explicit switch. No relay origins, keys, authorities, local
+/// destinations or grants can be supplied to this loopback-only development executable.
+namespace mobile_relay_fixture
+
+pub fn main() -> u8 {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        loopback(argv.view_of())
+    }
+}
+
+pub fn loopback(args: [str]) -> u8 needs { LocalIo, std.sys.Stdio } {
+    if args.len != 1 || args[0] != "--loopback" {
+        std.sys.Stdio.eprintln("usage: mobile_relay_fixture --loopback")
+        return 2
+    }
+    match (try exercise()) {
+        .Ok(_) => {
+            std.sys.Stdio.write_out("PASS mobile relay loopback HTTPS WSS pinned-phone authorization revocation shutdown\n") ?? return 1
+            0
+        }
+        .Err(_) => { std.sys.Stdio.eprintln("FAIL mobile relay loopback"); 1 }
+    }
+}
+
+bundle LocalIo = {
+    FixtureIo, std.sys.Env, std.sys.Fs, std.sys.Dns, std.os.Libc, std.tasks.Tasks, model_http.AppleTlsSys,
+}
+
+fn exercise() needs { LocalIo } fails { mobile_relay.Fault } {
+    let temp = std.r#test.TempDir.with_prefix("cowork-mobile-relay") catch { _ => fail .Owner }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let tls_key = seed()?
+    defer std.crypto.Wipe.wipe_in_place(mut tls_key)
+    let issuer = seed()?
+    defer std.crypto.Wipe.wipe_in_place(mut issuer)
+    let outer = authority(tls_key)?
+    let inner = authority(issuer)?
+    let server = std.sync.Mutex.new(fixture_server(outer.view_of(), tls_key)?)
+    defer std.sync.Mutex.into_inner(move server).close()
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => fail .Transport }
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true) catch { _ => fail .Transport }
+    let port = std.sys.Net.local_port(socket) catch { _ => fail .Transport }
+    let origin = mobile_relay.Owner.loopback(port, "offline", PHONE_NAME)?
+    let ephemeral = disposable()?
+    provide { TestRoots(outer), model_http.BloodTls, model_http.KeptConnections, mobile_relay.Https } {
+        // Direct HTTPS control plane. Only the mobile issuer sees a PKCS#10 request.
+        let enrollment = scope {
+            let remote = fork { try https_fixture(socket, server, ephemeral, inner.view_of(), issuer, 0, 2) }
+            let transcript = try enroll(origin)
+            if transcript.is_err() { std.tasks.scope_token().cancel() }
+            let verdict = remote.join_ok()
+            let pair = transcript?
+            if verdict.is_err() { let (_, (_, pending)) = move pair; pending.close(); fail .Rejected }
+            move pair
+        }
+        let (grant, cert) = move enrollment
+        let (sent, pending) = move cert
+        let roots = trusted(inner.view_of()) catch { e => { pending.close(); fail e } }
+        let identity = pending.finish(sent.leaf, sent.chain, roots, std.sys.Clock.wall()) catch { _ => fail .Rejected }
+        let listener = mobile_tls.Listener.open_with_identity(temp.path(), "127.0.0.1", 0, move identity) catch { _ => fail .Owner }
+        defer listener.close()
+        let devices = mobile_pair.Service.start(temp.path(), mobile_endpoint(listener)) catch { _ => fail .Owner }
+        defer devices.stop()
+        let paired = std.sync.Channel.new<PairedFixture>(1)
+        defer std.sync.Channel.release(move paired)
+        let requested = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move requested)
+        let finished = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move finished)
+        scope {
+            let desktop = fork { try revoke_offline(devices, requested, finished) }
+            let mobile = fork { listener.serve { mut c, req => dispatch_phone(mut c, req, devices) } }
+            let bridge = fork { try mock_relay(socket, server, ephemeral, roots, paired, requested, finished) }
+            let outcome = try {
+                let session = grant.attach(sent, listener)?
+                // The tiny loopback supervisor issues the invitation only after attach.
+                deliver(paired, devices, listener) catch { e => { session.close(); fail e } }
+                session.serve(listener)?
+            }
+            paired.close()
+            requested.close()
+            finished.close()
+            let revoked = desktop.join_ok()
+            let peer_done = bridge.join_ok()
+            std.tasks.scope_token().cancel()
+            mobile.join_ok()
+            if !(outcome is .Err(.Closed)) || peer_done.is_err() || revoked.is_err() { fail .Rejected }
+        }
+        scope {
+            let cleanup = fork { try https_fixture(socket, server, ephemeral, inner.view_of(), issuer, 2, 3) }
+            let deleted = try grant.retire()
+            if deleted.is_err() { std.tasks.scope_token().cancel() }
+            cleanup.join_ok()?
+            deleted?
+        }
+    }
+}
+
+priv fn deliver(to: std.sync.Channel<PairedFixture>, devices: mobile_pair.Service, phone: mobile_tls.Listener)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { mobile_relay.Fault } {
+    let device = paired_fixture(devices, phone)?
+    if to.try_send(move device).is_err() { fail .Cancelled }
+}
+
+priv fn enroll(origin: mobile_relay.Owner) -> (mobile_relay.Registration, (mobile_relay.Certificate, mobile_tls.Pending))
+    needs { mobile_relay.Registry, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { mobile_relay.Fault } {
+    let grant = mobile_relay.register(origin)?
+    let pending = mobile_tls.Pending.new(grant.hostname) catch { _ => fail .Entropy }
+    errdefer pending.close()
+    let certificate = grant.issue(pending.csr())?
+    (grant, (certificate, move pending))
+}
+
+/// A supervisor-side actor; the synthetic peer never receives the desktop administration
+/// secret. The only operation this offline proof can ask for is revoking its own fake phone.
+priv fn revoke_offline(service: mobile_pair.Service, requested: std.sync.Channel<bool>, finished: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Clock } fails { mobile_relay.Fault } {
+    if !((try requested.recv()) is .Ok(true)) { fail .Cancelled }
+    let private = service.startup()
+    let admin = loose.text_at(private, "adminToken") ?? fail .Invalid
+    let path = "/mobile-h3/trusted/synthetic-phone"
+    let removed = service.admin(mobile_pair.Admin { method: "DELETE", path, token: move admin })
+    if removed.status != 200 || removed.close_device != .Some("synthetic-phone") { fail .Rejected }
+    if finished.try_send(true).is_err() { fail .Closed }
+}

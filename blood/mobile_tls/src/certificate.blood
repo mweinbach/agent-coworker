@@ -3,20 +3,27 @@
 namespace mobile_tls
 
 priv const YEAR_NS: i64 = 365 * 24 * 60 * 60 * 1_000_000_000
-priv const RENEW_SECONDS: i64 = 5 * 60
-priv const MAX_PEM: u64 = 1024 * 1024
+const RENEW_SECONDS: i64 = 5 * 60
+const MAX_PEM: u64 = 1024 * 1024
+
+fn usable_window(first: i64, last: i64, now: std.time.Timestamp) -> bool {
+    let sec = now.ns / 1_000_000_000
+    first <= sec && last > sec + RENEW_SECONDS
+}
 
 /// Pairing pins cover the full DER leaf and the full SubjectPublicKeyInfo respectively.
 fn fingerprint(der: [u8], now: std.time.Timestamp) -> Pins fails { Error } {
     if der.len == 0 || der.len > MAX_PEM { fail .Identity }
     let cert = tls.Cert.parse(der) catch { _ => fail .Identity }
-    let sec = now.ns / 1_000_000_000
-    if cert.ca || !(cert.key is .P256 { .. }) || cert.not_before > sec || cert.not_after <= sec + RENEW_SECONDS { fail .Identity }
+    if cert.ca || !(cert.key is .P256 { .. }) || !usable_window(cert.not_before, cert.not_after, now) { fail .Identity }
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(der)
     if !bytes.view_span(cert.subject).eq(bytes.view_span(cert.issuer)) { fail .Identity }
     tls.verify_signature(cert.sig_alg, cert.key, der, bytes.view_span(cert.tbs), bytes.view_span(cert.signature)) catch { _ => fail .Identity }
-    let spki = bytes.view_span(cert.spki)
+    leaf_pins(der, bytes.view_span(cert.spki))
+}
+
+fn leaf_pins(der: [u8], spki: [u8]) -> Pins {
     Pins {
         cert_sha256: std.enc.hex_32(std.crypto.sha256(der)),
         spki_sha256: std.enc.base64_str(std.crypto.sha256(spki), .UrlNoPad),
@@ -31,7 +38,7 @@ fn random_into(mut dst: [u8]) needs { std.sys.Random } fails { Error } {
     let _ = std.slice.copy_bytes(mut dst, v.view_of())
 }
 
-priv fn scalar(mut key: [u8; 32]) needs { std.sys.Random } fails { Error } {
+fn scalar(mut key: [u8; 32]) needs { std.sys.Random } fails { Error } {
     for _ in 0..8 {
         random_into(mut key)?
         if tls.p256_scalar_valid(key) { return }
@@ -78,11 +85,13 @@ priv fn self_signed(key: [u8; 32], serial: [u8; 16], validity: tls.CertValidity)
     sequence(envelope.view_of())?
 }
 
-/// Only called on the two bounded, locally generated DER sequences above.
-priv fn sequence(body: [u8]) -> Vec<u8> fails { Error } {
+fn sequence(body: [u8]) -> Vec<u8> fails { Error } { tagged(0x30, body)? }
+
+/// Locally generated DER for the pairing certificate and signing request.
+fn tagged(tag: u8, body: [u8]) -> Vec<u8> fails { Error } {
     if body.len > 65535 { fail .Identity }
     let out = std.bytes.Bytes.with_capacity(body.len + 4)
-    out.push_byte(0x30)
+    out.push_byte(tag)
     if body.len < 128 { out.push_byte(body.len.to_u8()) }
     else if body.len < 256 { out.push_bytes([0x81, body.len.to_u8()]) }
     else {
@@ -106,8 +115,12 @@ fn from_pem(cert: [u8], key: [u8], now: std.time.Timestamp) -> Credentials fails
     let id = tls.ServerIdentity.from_pem(cert, key, []) catch { _ => fail .Identity }
     if id.chain.len() != 1 { id.wipe(); fail .Identity }
     let pins = fingerprint(id.chain[0].view_of(), now) catch { e => { id.wipe(); fail e } }
+    credentials(move id, move pins, .Some(0))?
+}
+
+fn credentials(move id: tls.ServerIdentity, move pins: Pins, fallback: Option<u64>) -> Credentials fails { Error } {
     let server = tls.TlsServer.from_config(tls.ServerConfig {
-        identities: [id], fallback: .Some(0), alpn: ["http/1.1"]
+        identities: [id], fallback, alpn: ["http/1.1"]
     }) catch { _ => fail .Identity }
     Credentials { server, pins }
 }

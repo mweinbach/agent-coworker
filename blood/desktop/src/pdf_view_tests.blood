@@ -124,3 +124,16 @@ priv fn PdfTry.write(mut t: PdfTry) needs { std.sys.Clock, std.sys.Fs } {
     for e in std.mem.take(mut t.s.effects) { if e is .WritePdf(w) { t.s.write_pdf(w) } }
     t.work()
 }
+
+test "a long scan opens, and other files stop at their own size" {
+    let s = fixture("chat")
+    for (name,size,opens) in [("Scan.pdf",40u64,true),("Report.docx",40,true),("Scan.pdf",101,false),("notes.txt",13,false)] {
+        s.error = ""
+        s.work.clear()
+        s.fetch_file(std.path.join(s.root,name))
+        let .File { id, path } = s.effects[s.effects.len()-1] else { assert false; return }
+        assert path.contains("maxBytes=${if name == "notes.txt" { MAX_FILE+1 } else { client.FILE_BYTES+1 }}")
+        s.got_file(id.clone(),200,std.bytes.of_str(std.text.repeat("a",size*1024*1024)))
+        assert (s.error == "") == opens
+    }
+}

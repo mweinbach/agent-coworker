@@ -9,6 +9,10 @@ priv fn sideload(mut c: model_http.Caller) -> bool needs { Network } {
         c.answer(200, [], b"file")
         return true
     }
+    if req.query == .Some("path=large") {
+        c.answer(200,[],std.bytes.of_str(std.text.repeat("a",FILE_BYTES)))
+        return true
+    }
     if req.path == "/cowork/fs/preview" {
         let encoded = ""
         for name in ["chosen & crop.png","truncated","wrong file","wrong size","false type"] {
@@ -69,6 +73,9 @@ priv fn mock_live(w: Worker) -> bool needs { std.sys.Clock } {
     if !done.contains("turn/completed") { return false }
     if !w.fetch("f1","/cowork/fs/read?path=foo") { return false }
     let .Some(.File { id, status, body }) = w.wait(6_000) else { return false }
+    if !w.fetch("large","/cowork/fs/preview?path=large") { return false }
+    let .Some(.File { body: large, .. }) = w.wait(20_000) else { return false }
+    if large.len() != FILE_BYTES { return false }
     if id != "f1" || status != 200 || std.text.from_utf8_lossy(body) != "file" { return false }
     for (name,want) in [("chosen & crop.png",200u16),("truncated",413),("wrong file",409),("wrong size",409),("false type",409),("missing",404)] {
         if !w.fetch("attachment",attachment_path("/Example/$name")) { return false }

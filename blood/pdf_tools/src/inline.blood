@@ -91,6 +91,6 @@ fn Interpreter.inline_picture(m: Interpreter, data: [u8], mut i: u64, mut d: Boo
     if invert { d.put_numbers(id,"Decode",[1.0,0.0]) }
     let t = m.state.matrix
     let r = t.box(area([0.0, 0.0, 1.0, 1.0]))
-    s.steps.push(.Picture(s.images.len()))
-    s.images.push(ImageUse { slot: id, name: "", rect: r, matrix: t, start: m.start, end: i, form: m.depth != 0 })
+    s.step(.Picture(s.images.len()), m.state.clip)
+    s.images.push(ImageUse { slot: id, name: "", rect: r, matrix: t, start: m.start, end: i, form: m.depth != 0, color: m.state.fill })
 }

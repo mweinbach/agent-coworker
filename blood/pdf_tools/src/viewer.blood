@@ -1,0 +1,400 @@
+/// An open PDF for a window: its pages as pictures, their text with a place for each character, and changes that can be
+/// undone. A page is drawn as far as it can be read, unlike for the tools, which refuse what they are not sure about.
+namespace pdf_tools
+
+/// Pages that stay ready to be drawn at another place or size.
+const KEPT_SHEETS: u64 = 4
+const KEPT_LAYERS: u64 = 64
+/// The longest side of a drawn piece in pixels.
+pub const PIECE_LIMIT: u64 = 8192
+
+@derive(Copy, Eq)
+pub enum TextMark { Highlight, Underline, Strike }
+
+/// A change to the file. Places are in points from the top left of the page as it is shown.
+pub enum PdfEdit {
+    Mark { page: u64, kind: TextMark, color: str, lines: Vec<drawing.Rect> }
+    Note { page: u64, x: f64, y: f64, color: str, date: str }
+    /// Changes the text of an annotation.
+    Comment { id: str, text: str }
+    Erase { id: str }
+    /// A quarter turn to the right.
+    Rotate { page: u64 }
+    RemovePage { page: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct PageInfo {
+    pub width: f64
+    pub height: f64
+    /// Another number whenever the page looks different.
+    pub look: u64
+}
+
+@derive(Eq)
+pub enum LinkTarget { Page { page: u64, top: Option<f64> }, Url(str), Named(str) }
+
+pub struct PageLink { pub rect: drawing.Rect, pub target: LinkTarget }
+
+@derive(Eq)
+pub struct PageNote {
+    pub id: str
+    pub kind: str
+    pub author: str
+    pub text: str
+    pub color: drawing.Color
+    /// The lines or the box that it covers.
+    pub areas: Vec<drawing.Rect>
+}
+
+/// A character of a page: where its text begins in that of the page, up to that of the next one, and where it is.
+@derive(Copy, Eq)
+pub struct PageChar { pub at: u64, pub rect: drawing.Rect }
+
+/// What lies over the picture of a page.
+pub struct PageLayer {
+    pub look: u64
+    pub text: str
+    pub chars: Vec<PageChar>
+    pub links: Vec<PageLink>
+    pub notes: Vec<PageNote>
+    /// Whether it shows pictures and has no text, as a scan does.
+    pub is_scan: bool
+}
+
+/// A found piece of a page: its first character, and the one after its last.
+@derive(Copy, Eq)
+pub struct PageMatch { pub page: u64, pub from: u64, pub to: u64 }
+
+struct ReadySheet { look: u64, sheet: Sheet, areas: Vec<Option<drawing.Rect>> }
+
+pub struct Viewer {
+    book: Book
+    /// The file as it was opened. Undoing reads it again and repeats the changes before.
+    source: Vec<u8>
+    /// The changes, each step with all that is undone at once.
+    edits: Vec<Vec<PdfEdit>>
+    undone: Vec<Vec<PdfEdit>>
+    /// How many changes the saved file has, or none when undoing left it behind.
+    saved: Option<u64>
+    fonts: drawing_text.TextFonts
+    raster: drawing_raster.Raster
+    looks: std.BTreeMap<u64, u64>
+    next_look: u64
+    sheets: Vec<ReadySheet>
+    layers: std.BTreeMap<u64, PageLayer>
+    /// The words that were read from scanned pages.
+    scans: std.BTreeMap<u64, Vec<Word>>
+}
+
+pub fn Viewer.open(move bytes: Vec<u8>, move fonts: drawing_text.TextFonts) -> Viewer fails { tool_core.Error } {
+    let book = open_view(bytes)?
+    Viewer {
+        book, source: move bytes, edits: [], undone: [], saved: .Some(0), fonts: move fonts, raster: drawing_raster.Raster.new(),
+        looks: std.BTreeMap.new<u64, u64>(), next_look: 1, sheets: [],
+        layers: std.BTreeMap.new<u64, PageLayer>(), scans: std.BTreeMap.new<u64, Vec<Word>>(),
+    }
+}
+
+fn open_view(bytes: [u8]) -> Book fails { tool_core.Error } {
+    let d = open_pdf(bytes)?
+    d.lenient = true
+    // Annotations are known by their numbers, which some files leave out.
+    for i in 0..d.pages.len() {
+        let page = d.pages[i]
+        for id in d.annots(page)? { let _ = d.indirect(id) }
+    }
+    d
+}
+
+pub fn Viewer.len(v: Viewer) -> u64 { v.book.pages.len() }
+
+pub fn Viewer.is_signed(v: Viewer) -> bool { signed_doc(v.book) }
+
+pub fn Viewer.pages(v: Viewer) -> Vec<PageInfo> {
+    let out: Vec<PageInfo> = []
+    for page in v.book.pages {
+        let (w, h) = if (try v.book.geometry(page)) is .Ok(g) { (std.f64.clamp(g.w, 1.0, 14400.0), std.f64.clamp(g.h, 1.0, 14400.0)) } else { (612.0f64, 792.0f64) }
+        out.push(PageInfo { width: w, height: h, look: v.look(page) })
+    }
+    out
+}
+
+/// Looks begin with the object of a page, and a changed page gets a number above all of these.
+fn Viewer.look(v: Viewer, page: u64) -> u64 { v.looks.get_cloned(page) ?? page }
+
+fn Viewer.changed(mut v: Viewer, page: u64) {
+    v.next_look += 1
+    v.looks.insert(page, OBJECT_LIMIT * 4 + v.next_look)
+}
+
+/// Draws a page from the row of pixels `top` on. None if the page can't be read.
+pub fn Viewer.draw(mut v: Viewer, index: u64, scale: f64, top: u64, height: u64) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
+    if index >= v.book.pages.len() || !(scale > 0.0) || height == 0 || height > PIECE_LIMIT { return .None }
+    let page = v.book.pages[index]
+    let look = v.look(page)
+    let at = v.ready(page, look)?
+    let whole: view drawing.Page = v.sheets[at].sheet.page
+    let width = std.f64.round(whole.width * scale)
+    if width < 1.0 || width > PIECE_LIMIT.to_f64() { return .None }
+    let ops: Vec<drawing.Op> = []
+    let (from, to) = ((top.to_f64() - 1.0) / scale, ((top + height).to_f64() + 1.0) / scale)
+    for i in 0..whole.ops.len() {
+        let .Some(area) = v.sheets[at].areas[i] else { continue }
+        if area.y <= to && area.y + area.h >= from { ops.push(whole.ops[i].clone()) }
+    }
+    let piece = drawing.Page {
+        width: width / scale, height: height.to_f64() / scale, background: drawing.WHITE,
+        ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0, -(top.to_f64()) / scale), ops: move ops })],
+    }
+    let options = drawing_raster.Options { scale, max_side: PIECE_LIMIT }
+    (try v.raster.draw(piece, v.sheets[at].sheet.pictures, v.fonts, options)).ok()
+}
+
+/// The place of a page in [[Viewer.sheets]], which is read now if it isn't there.
+fn Viewer.ready(mut v: Viewer, page: u64, look: u64) -> Option<u64> needs { drawing_fonts.FontFiles } {
+    for i in 0..v.sheets.len() { if v.sheets[i].look == look { return .Some(i) } }
+    v.book.decoded = 0
+    let sheet = (try {
+        let scene = v.book.scene(page)?
+        v.book.sheet(scene, mut v.fonts, true)?
+    }).ok()?
+    v.fonts.read_pictures(sheet.page.ops)
+    let areas = [drawing_raster.op_area(op) for op in sheet.page.ops]
+    if v.sheets.len() >= KEPT_SHEETS { let _ = v.sheets.remove(0) ?? return .None }
+    v.sheets.push(ReadySheet { look, sheet, areas })
+    .Some(v.sheets.len() - 1)
+}
+
+/// The text, the links and the notes of a page.
+pub fn Viewer.layer(mut v: Viewer, index: u64) -> Option<PageLayer> {
+    if index >= v.book.pages.len() { return .None }
+    let page = v.book.pages[index]
+    let look = v.look(page)
+    if v.layers.get_cloned(look) is .Some(layer) { return .Some(layer) }
+    v.book.decoded = 0
+    let layer = PageLayer { look, text: "", chars: [], links: [], notes: [], is_scan: false }
+    let .Ok(g) = try v.book.geometry(page) else { return .None }
+    if (try v.book.scene(page)) is .Ok(scene) {
+        layer.text = scene.text.clone()
+        for r in scene.runs {
+            for i in 0..r.letters.len() {
+                let (from, to) = (r.letters[i].x, if i + 1 < r.letters.len() { r.letters[i + 1].x } else { r.advance })
+                let b = r.matrix.box(area([from, -r.em * 0.22, to, 0.81 * r.em]))
+                layer.chars.push(PageChar { at: r.lo + r.letters[i].at, rect: b.drawing_rect() })
+            }
+        }
+        layer.is_scan = scene.text.trim().is_empty() && !scene.images.is_empty()
+    }
+    if v.scans.get_cloned(page) is .Some(words) { layer.add_words(words) }
+    v.book.add_marks(page, g, mut layer)
+    if v.layers.len() >= KEPT_LAYERS { v.layers.clear() }
+    v.layers.insert(look, layer.clone())
+    .Some(layer)
+}
+
+fn PageLayer.add_words(mut p: PageLayer, words: [Word]) {
+    if !words.is_empty() { p.is_scan = false }
+    let last: f64 = 0.0
+    for w in words {
+        if !p.text.is_empty() { p.text.push(if w.top - last > (w.bottom - w.top) / 2.0 || last - w.top > (w.bottom - w.top) / 2.0 { "\n" } else { " " }) }
+        last = w.top
+        let start = p.text.len()
+        p.text.push(w.text)
+        let count = std.f64.max(w.text.char_count().to_f64(), 1.0)
+        let step = (w.right - w.left) / count
+        let i: f64 = 0.0
+        for (at, _) in w.text.char_indices() {
+            p.chars.push(PageChar { at: start + at, rect: drawing.Rect.new(w.left + i * step, w.top, step, w.bottom - w.top) })
+            i += 1.0
+        }
+    }
+}
+
+fn Book.add_marks(d: Book, page: u64, g: Geometry, mut layer: PageLayer) {
+    let .Ok(list) = try d.annots(page) else { return }
+    for id in list {
+        if d.dim(id, "F") & 35 != 0 { continue }
+        let kind = d.tag(id, "Subtype")
+        let .Ok(own) = try d.rect(d.get(id, "Rect")) else { continue }
+        let b = g.top.box(own)
+        if kind == "Link" {
+            if d.link_target(id) is .Some(target) { layer.links.push(PageLink { rect: b.drawing_rect(), target }) }
+            continue
+        }
+        if kind is "Widget" | "Popup" || layer.notes.len() >= 5000 { continue }
+        let areas: Vec<drawing.Rect> = [line.drawing_rect() for line in d.marked_lines(g, id, b)]
+        layer.notes.push(PageNote { id: d.id(id), kind, author: d.text(id, "T"), text: d.text(id, "Contents"), color: d.annotation_color(id), areas })
+    }
+}
+
+fn Book.link_target(d: Book, id: u64) -> Option<LinkTarget> {
+    let action = d.get(id, "A")
+    if action != 0 {
+        match d.tag(action, "S") {
+            "URI" => return .Some(.Url(d.text(action, "URI")))
+            "Named" => return .Some(.Named(d.tag(action, "N")))
+            "GoTo" => {}
+            _ => return .None
+        }
+    }
+    let dest = if action != 0 { d.get(action, "D") } else { d.get(id, "Dest") }
+    if d.objects[dest].kind is .Name | .String {
+        let key = if d.objects[dest].kind == .Name { d.name_of(dest) } else { d.value(dest) }
+        let old = d.get(d.get(d.root, "Dests"), key)
+        dest = if old != 0 { old } else { ((try d.named_objects("Dests")).ok()?).get_cloned(key)? }
+    }
+    if d.objects[dest].kind == .Dict { dest = d.get(dest, "D") }
+    let parts = d.objects[dest].values.view_of()
+    if parts.is_empty() { return .None }
+    let page = d.index_of_page(parts[0])?
+    let g = (try d.geometry(d.pages[page])).ok()?
+    let place = match if parts.len() > 1 { d.name_of(parts[1]) } else { "" } {
+        "XYZ" => 3u64
+        "FitH" | "FitBH" => 2u64
+        "FitR" => 5u64
+        _ => 0u64
+    }
+    let top: Option<f64> = if place == 0 || place >= parts.len() || d.objects[parts[place]].kind != .Token { .None } else {
+        .Some(g.top.point(0.0, d.number(parts[place], 0.0)).y)
+    }
+    .Some(.Page { page, top })
+}
+
+/// The places where a page has the words, in any case.
+pub fn Viewer.find(mut v: Viewer, index: u64, words: str) -> Vec<PageMatch> {
+    let out: Vec<PageMatch> = []
+    let .Ok(q) = try query_of(loose.object([("query", jt(words))])) else { return out }
+    let .Some(layer) = v.layer(index) else { return out }
+    let at: u64 = 0
+    while at < layer.text.len() && out.len() < MAX_HITS {
+        let .Some(span) = regex.find_at(q.matcher, layer.text, at) else { break }
+        if span.hi <= at || span.hi <= span.lo { break }
+        at = span.hi
+        let (from, to) = (layer.char_at(span.lo), layer.char_at(span.hi))
+        if to > from { out.push(PageMatch { page: index, from, to }) }
+    }
+    out
+}
+
+/// The first character whose text begins at this byte or later.
+pub fn PageLayer.char_at(p: PageLayer, byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.chars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.chars[mid].at < byte { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Reads the words of a scanned page. They can be found and copied, and the file stays as it is.
+pub fn Viewer.read_scan(mut v: Viewer, index: u64) -> u64 needs { Ocr } fails { tool_core.Error } {
+    if index >= v.book.pages.len() { return 0 }
+    let page = v.book.pages[index]
+    v.book.decoded = 0
+    let words = provide { tool_core.NoHost } {
+        let scene = v.book.scene(page)?
+        v.book.ocr_page(scene, [])?
+    }
+    let count = words.len()
+    v.scans.insert(page, move words)
+    v.changed(page)
+    count
+}
+
+/// Makes changes that are undone in one step.
+pub fn Viewer.edit(mut v: Viewer, move step: Vec<PdfEdit>) fails { tool_core.Error } {
+    if v.is_signed() { fail tool_core.error("This PDF is digitally signed. Changing it would break its signatures.") }
+    v.apply_step(step)?
+    v.undone.clear()
+    if v.saved is .Some(n) && n > v.edits.len() { v.saved = .None }
+    v.edits.push(move step)
+}
+
+fn Viewer.apply_step(mut v: Viewer, step: [PdfEdit]) fails { tool_core.Error } {
+    for e in step {
+        let made = try v.apply(e)
+        if move made is .Err(why) {
+            // What came before the failed one goes too.
+            v.repeat()?
+            fail why
+        }
+    }
+}
+
+fn Viewer.apply(mut v: Viewer, e: PdfEdit) fails { tool_core.Error } {
+    v.book.decoded = 0
+    provide { tool_core.NoHost } {
+        match e {
+            .Mark { page, kind, color, lines } => {
+                let rects = loose.list([Box { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h }.json() for r in lines])
+                let (name, opacity) = match kind { .Highlight => ("highlight", 0.4f64), .Underline => ("underline", 1.0f64), .Strike => ("strike", 1.0f64) }
+                let _ = v.book.mark(loose.object([("page", jn(page + 1)), ("kind", jt(name)), ("color", jt(color)), ("opacity", real(opacity)), ("rects", rects)]))?
+                v.changed(v.book.pages[page])
+            }
+            .Note { page, x, y, color, date } => {
+                let _ = v.book.mark(loose.object([("page", jn(page + 1)), ("kind", jt("note")), ("color", jt(color)), ("text", jt("")), ("date", jt(date)),
+                    ("at", loose.list([real(x), real(y)]))]))?
+                v.changed(v.book.pages[page])
+            }
+            .Comment { id, text } => {
+                let (page, slot) = v.book.known_annot(loose.object([("id", jt(id))]), false)?
+                v.book.put_text(slot, "Contents", text)
+                v.changed(v.book.pages[page])
+            }
+            .Erase { id } => {
+                let (page, slot) = v.book.known_annot(loose.object([("id", jt(id))]), false)?
+                let own = v.book.pages[page]
+                v.book.unlink(own, "Annots", slot)
+                v.changed(own)
+            }
+            .Rotate { page } => {
+                let _ = v.book.page_ops("rotate", loose.object([("pages", jt("${page + 1}")), ("degrees", jn(90))]), Inputs {})?
+                v.changed(v.book.pages[page])
+            }
+            .RemovePage { page } => { let _ = v.book.page_ops("delete", loose.object([("pages", jt("${page + 1}"))]), Inputs {})? }
+        }
+    }
+}
+
+/// Reads the file again and makes all changes of the list.
+fn Viewer.repeat(mut v: Viewer) fails { tool_core.Error } {
+    v.book = open_view(v.source)?
+    let touched = v.looks.keys_cloned()
+    for page in touched { v.changed(page) }
+    v.sheets.clear()
+    v.layers.clear()
+    for step in v.edits.clone() { for e in step { v.apply(e)? } }
+}
+
+pub fn Viewer.can_undo(v: Viewer) -> bool { !v.edits.is_empty() }
+pub fn Viewer.can_redo(v: Viewer) -> bool { !v.undone.is_empty() }
+
+/// Whether there are changes that the saved file doesn't have.
+pub fn Viewer.is_changed(v: Viewer) -> bool { v.saved != .Some(v.edits.len()) }
+
+pub fn Viewer.undo(mut v: Viewer) fails { tool_core.Error } {
+    let .Ok(last) = try v.edits.pop() else { return }
+    v.undone.push(move last)
+    v.repeat()?
+}
+
+pub fn Viewer.redo(mut v: Viewer) fails { tool_core.Error } {
+    let .Ok(next) = try v.undone.pop() else { return }
+    v.apply_step(next)?
+    v.edits.push(move next)
+}
+
+/// The file with the changes, which was read again to be sure of it. Call [[Viewer.is_saved]] when it is written.
+pub fn Viewer.file(v: Viewer) -> Vec<u8> fails { tool_core.Error } {
+    let bytes = v.book.write()?
+    let again = open_pdf(bytes)?
+    if again.pages.len() != v.book.pages.len() { fail tool_core.error("The changed PDF could not be read again. Nothing was saved.") }
+    bytes
+}
+
+pub fn Viewer.edit_count(v: Viewer) -> u64 { v.edits.len() }
+
+/// The first so many changes are in the file now.
+pub fn Viewer.is_saved(mut v: Viewer, edits: u64) { v.saved = .Some(edits) }

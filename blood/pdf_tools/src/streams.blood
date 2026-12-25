@@ -1,0 +1,162 @@
+/// The filters of a stream, one after the other, and the predictors that some of them have. Every step stays inside a limit.
+namespace pdf_tools
+
+/// The bytes of a stream, and the filter that is left when it is one for pictures only.
+fn Book.decode(mut d: Book, slot: u64) -> (Vec<u8>, str) fails { tool_core.Error } {
+    if d.objects[slot].kind != .Stream { fail tool_core.error("This PDF object is not a stream.") }
+    if d.get(slot, "F") != 0 { fail tool_core.error("External PDF streams are refused.") }
+    let filters = d.one_or_more(slot, "Filter")
+    let params = d.one_or_more(slot, "DecodeParms")
+    if filters.len() > 8 { fail tool_core.error(TOO_BIG) }
+    let cap = std.num.min(STREAM_LIMIT, OUTPUT_LIMIT - d.decoded)
+    let data = d.objects[slot].bytes.clone()
+    let left = ""
+    for i in 0..filters.len() {
+        let name = d.name_of(filters[i])
+        if one_of(name, ["DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"]) { left = name; break }
+        let how = if i < params.len() { params[i] } else { 0 }
+        data = match name {
+            "FlateDecode" | "Fl" => std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: cap, max_blocks: 1000000 }) catch {
+                _ => fail tool_core.error("Invalid or oversized compressed PDF stream.")
+            }
+            "LZWDecode" | "LZW" => unpack_lzw(data, cap, d.at(how, "EarlyChange", 1.0) != 0.0)?
+            "ASCII85Decode" | "A85" => unpack_ascii85(data)?
+            "ASCIIHexDecode" | "AHx" => { data.push('>'); let at: u64 = 0; hex_bytes(data, mut at)? }
+            "RunLengthDecode" | "RL" => unpack_runs(data, cap)?
+            _ => fail tool_core.error("Unsupported PDF stream filter /$name.")
+        }
+        let predictor = d.dim(how, "Predictor")
+        if predictor > 1 {
+            let n = std.num.clamp(d.at(how, "Colors", 1.0).to_u64(), 1u64, 32u64)
+            let bits = std.num.clamp(d.at(how, "BitsPerComponent", 8.0).to_u64(), 1u64, 16u64)
+            let columns = std.num.clamp(d.at(how, "Columns", 1.0).to_u64(), 1u64, 1000000u64)
+            data = unpredict(data, predictor, (columns * n * bits + 7) / 8, std.num.max(n * bits / 8, 1), bits)?
+        }
+    }
+    if data.len() > cap { fail tool_core.error(TOO_BIG) }
+    d.decoded += data.len()
+    (data, left)
+}
+
+fn Book.one_or_more(d: Book, slot: u64, key: str) -> Vec<u64> {
+    let id = d.get(slot, key)
+    if d.objects[id].kind == .Array { d.objects[id].values.clone() } else if d.objects[id].kind == .Nil { [] } else { [id] }
+}
+
+/// Decode only the bytes actually consumed by a call, charging repeated references too.
+fn Book.unpack(mut d: Book, slot: u64) -> Vec<u8> fails { tool_core.Error } {
+    let (data, left) = d.decode(slot)?
+    if !left.is_empty() { fail tool_core.error("Unsupported PDF stream filter /$left.") }
+    data
+}
+
+fn unpredict(data: [u8], predictor: u64, row: u64, step: u64, bits: u64) -> Vec<u8> fails { tool_core.Error } {
+    if predictor == 2 {
+        if bits != 8 { fail tool_core.error("Unsupported PDF predictor.") }
+        let out = data.to_vec()
+        for i in 0..out.len() { if i % row >= step { out[i] = ((out[i].to_u64() + out[i - step].to_u64()) & 255).to_u8() } }
+        return out
+    }
+    if predictor < 10 || predictor > 15 { fail tool_core.error("Unsupported PDF predictor.") }
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    let from: u64 = 0
+    while from + 1 < data.len {
+        let start = out.len()
+        let kind = data[from]
+        for x in 0..std.num.min(row, data.len - from - 1) {
+            let i = start + x
+            let a: i64 = if x < step { 0 } else { out[i - step].to_i64() }
+            let b: i64 = if start == 0 { 0 } else { out[i - row].to_i64() }
+            let c: i64 = if x < step || start == 0 { 0 } else { out[i - row - step].to_i64() }
+            let v = match kind {
+                0 => 0i64, 1 => a, 2 => b, 3 => (a + b) / 2,
+                4 => {
+                    let p = a + b - c
+                    let (l, t, u) = (std.i64.abs(p - a), std.i64.abs(p - b), std.i64.abs(p - c))
+                    if l <= t && l <= u { a } else if t <= u { b } else { c }
+                },
+                _ => fail tool_core.error("Invalid PNG predictor in PDF image."),
+            }
+            out.push(((v + data[from + x + 1].to_i64()) & 255).to_u8())
+        }
+        from += row + 1
+    }
+    out
+}
+
+fn unpack_ascii85(data: [u8]) -> Vec<u8> fails { tool_core.Error } {
+    let out: Vec<u8> = []
+    let word: u64 = 0
+    let count: u64 = 0
+    for c in data {
+        if c == '~' { break }
+        if c == 'z' && count == 0 { for _ in 0..4 { out.push(0) }; continue }
+        if c < '!' || c > 'u' { if white(c) { continue }; fail tool_core.error("Invalid ASCII85 data in this PDF.") }
+        word = word * 85 + (c - '!').to_u64()
+        count += 1
+        if count < 5 { continue }
+        for k in 0u64..4 { out.push(((word >> (24 - 8 * k)) & 255).to_u8()) }
+        word = 0
+        count = 0
+    }
+    if count > 1 {
+        for _ in count..5 { word = word * 85 + 84 }
+        for k in 0..count - 1 { out.push(((word >> (24 - 8 * k)) & 255).to_u8()) }
+    }
+    out
+}
+
+fn unpack_runs(data: [u8], cap: u64) -> Vec<u8> fails { tool_core.Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len && data[i] != 128 {
+        let n = data[i].to_u64()
+        i += 1
+        if n < 128 {
+            let end = std.num.min(i + n + 1, data.len)
+            for k in i..end { out.push(data[k]) }
+            i = end
+        } else {
+            if i >= data.len { break }
+            for _ in 0..257 - n { out.push(data[i]) }
+            i += 1
+        }
+        if out.len() > cap { fail tool_core.error(TOO_BIG) }
+    }
+    out
+}
+
+/// Every code after the first 258 stands for an earlier piece of the output, which is kept by its place there.
+fn unpack_lzw(data: [u8], cap: u64, early: bool) -> Vec<u8> fails { tool_core.Error } {
+    let out: Vec<u8> = []
+    let pieces: Vec<(u64, u64)> = []
+    let width: u64 = 9
+    let held: u64 = 0
+    let bits: u64 = 0
+    let last: Option<(u64, u64)> = .None
+    for byte in data {
+        held = ((held << 8) | byte.to_u64()) & 0xffffffff
+        bits += 8
+        if bits < width { continue }
+        bits -= width
+        let code = (held >> bits) & ((1u64 << width) - 1)
+        if code == 257 { break }
+        if code == 256 { pieces.clear(); width = 9; last = .None; continue }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else {
+            let i = code - 258
+            let (at, len) = if i < pieces.len() { pieces[i] } else if i == pieces.len() && last is .Some((a, n)) { (a, n + 1) } else {
+                fail tool_core.error("Invalid LZW data in this PDF.")
+            }
+            if out.len() + len > cap { fail tool_core.error(TOO_BIG) }
+            for k in at..at + len { out.push(out[k]) }
+        }
+        // The new piece is the last one and the first byte of this one, which follows it in the output.
+        if last is .Some((a, n)) && pieces.len() < 3838 { pieces.push((a, n + 1)) }
+        last = .Some((start, out.len() - start))
+        let known = pieces.len() + if early { 259u64 } else { 258u64 }
+        width = if known >= 2048 { 12 } else if known >= 1024 { 11 } else if known >= 512 { 10 } else { 9 }
+    }
+    out
+}

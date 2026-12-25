@@ -1,0 +1,163 @@
+/// The fonts inside a PDF. A page looks right only with the shapes of its own fonts, which are found by character codes.
+namespace pdf_tools
+
+/// The most memory that the fonts of one file take.
+const FONT_BYTES: u64 = 64 * 1024 * 1024
+
+/// What the character codes of a font mean that have no name in the file.
+@derive(Copy, Eq)
+enum BaseCodes { Own, Windows, Mac }
+
+struct Program {
+    font: Option<drawing_fonts.Font> = .None,
+    old: Option<drawing_fonts.Type1Font> = .None,
+    /// How many units of the font make its size.
+    units: f64 = 1000.0,
+    composite: bool = false,
+    /// Glyphs for the characters of a composite font, two bytes each. Empty when they have the same numbers.
+    glyph_map: Vec<u8> = [],
+    /// Glyph names that the file gives for character codes.
+    names: std.BTreeMap<u64, str> = std.BTreeMap.new<u64, str>(),
+    base: BaseCodes = .Own,
+    /// The outlines that were used, by character codes.
+    paths: std.BTreeMap<u64, drawing.Path> = std.BTreeMap.new<u64, drawing.Path>(),
+}
+
+/// The program of a font, or one without shapes when the file has none that can be read.
+fn Book.program(mut d: Book, slot: u64) -> Program {
+    let p = Program { composite: d.tag(slot, "Subtype") == "Type0" }
+    let own = slot
+    if p.composite {
+        let below = d.items(slot, "DescendantFonts")
+        if below.len == 0 || !d.tag(slot, "Encoding").starts_with("Identity") { return p }
+        own = below[0]
+        let map = d.get(own, "CIDToGIDMap")
+        if d.objects[map].kind == .Stream { p.glyph_map = d.unpack(map) catch { tool_core.Error { .. } => return p } }
+    } else {
+        let encoding = d.get(slot, "Encoding")
+        let base = if d.objects[encoding].kind == .Name { d.name_of(encoding) } else { d.tag(encoding, "BaseEncoding") }
+        p.base = if base == "MacRomanEncoding" { .Mac } else if base == "WinAnsiEncoding" { .Windows } else { .Own }
+        let code: u64 = 0
+        for id in d.items(d.get(slot, "Encoding"), "Differences") {
+            if d.objects[id].kind == .Name { p.names.insert(code, d.name_of(id)); code += 1 } else { code = std.f64.clamp(d.number(id, 0.0), 0.0, 65535.0).to_u64() }
+        }
+    }
+    let about = d.get(own, "FontDescriptor")
+    let plain = d.get(about, "FontFile")
+    if plain != 0 && d.font_bytes <= FONT_BYTES {
+        let bytes = d.unpack(plain) catch { tool_core.Error { .. } => return p }
+        d.font_bytes += bytes.len()
+        p.old = drawing_fonts.Type1Font.open(bytes)
+        return p
+    }
+    let outlines = d.get(about, "FontFile3")
+    let file = if outlines != 0 { outlines } else { d.get(about, "FontFile2") }
+    if file == 0 { return p }
+    if d.font_bytes > FONT_BYTES { return p }
+    let bytes = d.unpack(file) catch { tool_core.Error { .. } => return p }
+    d.font_bytes += bytes.len()
+    p.font = if bytes.len() > 4 && bytes[0] == 1 && outlines != 0 { drawing_fonts.Font.open_outlines(bytes) } else { drawing_fonts.Font.open(move bytes, 0) }
+    if p.font is .Some(f) { p.units = std.f64.max(f.units_per_em.to_f64(), 1.0) }
+    p
+}
+
+fn Program.glyph(p: Program, f: drawing_fonts.Font, code: u64) -> Option<u32> {
+    if p.composite {
+        if p.glyph_map.is_empty() { return f.glyph_numbered(code) }
+        let at = code * 2
+        if at + 1 >= p.glyph_map.len() { return .None }
+        return .Some((p.glyph_map[at].to_u32() << 8) | p.glyph_map[at + 1].to_u32())
+    }
+    if p.names.get_view(code) is .Some(name) {
+        if f.glyph_named(name) is .Some(g) { return .Some(g) }
+        if drawing_fonts.char_named(name) is .Some(c) && f.glyph_of(c) is .Some(g) { return .Some(g) }
+    }
+    if code > 255 { return .None }
+    if p.base == .Own && f.glyph_coded(code) is .Some(g) { return .Some(g) }
+    if f.glyph_of(p.char_of(code)) is .Some(g) { return .Some(g) }
+    if f.glyph_coded(code) is .Some(g) { return .Some(g) }
+    if f.glyph_of(0xf000 + code.to_u32()) is .Some(g) { return .Some(g) }
+    f.glyph_of(code.to_u32())
+}
+
+/// The character of a code up to 255 that has no name.
+fn Program.char_of(p: Program, code: u64) -> u32 {
+    if p.base != .Mac { return code_pages.from_windows(code.to_u8()) }
+    for c in code_pages.decode([code.to_u8()], .Macintosh).chars() { return c }
+    code.to_u32()
+}
+
+/// The name of the glyph of a code, in the file or the font.
+fn Program.name_of(p: Program, code: u64) -> str {
+    if p.names.get_cloned(code) is .Some(name) { return name }
+    if p.base == .Own && p.old is .Some(f) { f.name_of(code) } else { "" }
+}
+
+/// The text of a character code of a simple font. Joined letters are given one by one, so that words with them are found.
+fn Program.text_of(p: Program, code: u64) -> str {
+    let name = p.name_of(code)
+    match name {
+        "" => {}
+        "ff" | "fi" | "fl" | "ffi" | "ffl" => return name
+        _ => if drawing_fonts.char_named(name) is .Some(c) { return std.text.from_scalar(c) }
+    }
+    if code < 32 { "\u{fffd}" } else { std.text.from_scalar(p.char_of(code)) }
+}
+
+/// Does something with the program of a font, which is read when it is needed for the first time.
+fn Book.take_program(mut d: Book, slot: u64) -> Program { d.programs.remove(slot) ?? d.program(slot) }
+
+/// The outlines of a run in one path, or none when its font isn't in the file.
+fn Book.run_outline(mut d: Book, slot: u64, run: Run) -> Option<drawing.Path> {
+    if slot == 0 { return .None }
+    let p = d.take_program(slot)
+    let path = p.run_outline(run)
+    d.programs.insert(slot, move p)
+    path
+}
+
+fn Program.run_outline(mut p: Program, run: Run) -> Option<drawing.Path> {
+    let whole = drawing.Path {}
+    if p.font is .None && p.old is .None { return .None }
+    for letter in run.letters {
+        let path = p.letter(letter.code)
+        let k = run.em / p.units
+        let place = Matrix { a: k * run.stretch, d: k, e: letter.x }.then(run.matrix) catch { tool_core.Error { .. } => continue }
+        whole.segments.append_copy(path.transformed(place.transform()).segments)
+    }
+    .Some(move whole)
+}
+
+/// The outline of a character code, from the ones that were used before when it is there.
+fn Program.letter(mut p: Program, code: u64) -> drawing.Path {
+    if p.paths.get_cloned(code) is .Some(path) { return path }
+    if p.old is .Some(f) {
+        let name = p.name_of(code)
+        if name.is_empty() && code < 256 { name = drawing_fonts.name_of_char(p.char_of(code)) }
+        let path = f.outline(name) ?? drawing.Path {}
+        p.paths.insert(code, path.clone())
+        return path
+    }
+    let .Some(f) = p.font else { return drawing.Path {} }
+    let glyph = p.glyph(f, code) ?? 0
+    let path = f.outline(f.look([]), glyph) ?? drawing.Path {}
+    p.paths.insert(code, path.clone())
+    path
+}
+
+/// How to write text of a font that isn't in the file, by its name: `ABCDEF+Times-BoldItalic`.
+fn stand_in(base: str) -> (str, drawing_fonts.Emphasis) {
+    let name = if base.len() > 7 && base.byte(6) == '+' { base[7..].clone() } else { base.clone() }
+    let low = std.text.lower(name)
+    let emphasis = drawing_fonts.Emphasis { bold: low.contains("bold") || low.contains("black") || low.contains("heavy"), italic: low.contains("italic") || low.contains("oblique") }
+    let family = name.split(",")[0].split("-")[0].clone()
+    for end in ["PSMT", "MT", "PS"] {
+        if family.len() > end.len() && family.ends_with(end) { family = family[..family.len() - end.len()].clone() }
+    }
+    match family {
+        "Times" | "TimesNewRoman" => ("Times New Roman", emphasis)
+        "CourierNew" => ("Courier New", emphasis)
+        "" => ("Helvetica", emphasis)
+        _ => (family.clone(), emphasis)
+    }
+}

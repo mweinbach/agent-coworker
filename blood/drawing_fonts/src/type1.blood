@@ -1,0 +1,290 @@
+/// Fonts of the oldest PostScript kind, which PDF files from LaTeX have. Their glyphs are little encrypted programs with names.
+namespace drawing_fonts
+
+const EEXEC_KEY: u64 = 55665
+const CHARSTRING_KEY: u64 = 4330
+
+pub struct Type1Font {
+    /// The part with the glyphs, in the clear.
+    data: Vec<u8>
+    subrs: std.BTreeMap<u64, Span>
+    glyphs: std.BTreeMap<str, Span>
+    /// The names of the glyphs of the character codes, when the font has its own.
+    codes: Vec<str>
+    /// From the font to a size of 1000.
+    matrix: drawing.Transform
+    /// Bytes without meaning that every program begins with.
+    skip: u64
+}
+
+@overflow(wrap)
+fn decrypted(data: [u8], key: u64, skip: u64) -> Vec<u8> {
+    let r = key
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        let c = data[i].to_u64()
+        if i >= skip { out.push((c ^ (r >> 8)).to_u8()) }
+        r = ((c + r) * 52845 + 22719) & 0xffff
+    }
+    out
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) || c == 0 }
+
+/// The next word of a PostScript program. A name begins with its slash.
+fn next_word(d: [u8], mut at: u64) -> [u8] from { d } {
+    while at < d.len() && is_space(d[at]) { at += 1 }
+    let from = at
+    if at < d.len() { at += 1 }
+    if from < d.len() && (d[from] is '[' | ']' | '{' | '}') { return d[from..at] }
+    while at < d.len() && !is_space(d[at]) && !(d[at] is '/' | '[' | ']' | '{' | '}' | '(' | '%') { at += 1 }
+    d[from..at]
+}
+
+fn next_number(d: [u8], mut at: u64) -> Option<f64> {
+    let text = std.text.from_utf8_slice(next_word(d, mut at)) catch { std.Malformed { .. } => return .None }
+    let n = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if drawing.is_finite(n) { .Some(n) } else { .None }
+}
+
+fn after(d: [u8], word: str, from: u64) -> Option<u64> {
+    let w = std.bytes.of_str(word)
+    let i = from
+    while i + w.len() <= d.len() {
+        if d[i] == w[0] && d[i..i + w.len()] == w.view_of() { return .Some(i + w.len()) }
+        i += 1
+    }
+    .None
+}
+
+/// The bytes of a program: how many, a word for reading them, a space, and then these.
+fn program_span(d: [u8], mut at: u64) -> Option<Span> {
+    let len = whole(next_number(d, mut at)?)?
+    let _ = next_word(d, mut at)
+    let from = at + 1
+    if from > d.len() || len > d.len() - from { return .None }
+    at = from + len
+    .Some(Span { at: from, len })
+}
+
+pub fn Type1Font.open(file: [u8]) -> Option<Type1Font> {
+    let start = after(file, "eexec", 0)?
+    let clear: [u8] = file[..start]
+    while start < file.len() && is_space(file[start]) { start += 1 }
+    // Files on a disk have a head of six bytes in front of each part.
+    if start + 6 < file.len() && file[start] == 128 { start += 6 }
+    let hidden = file[start..].to_vec()
+    if hidden.len() >= 4 && std.enc.hex_nibble(hidden[0]).is_some() && std.enc.hex_nibble(hidden[1]).is_some() && std.enc.hex_nibble(hidden[2]).is_some() && std.enc.hex_nibble(hidden[3]).is_some() {
+        let raw: Vec<u8> = []
+        let high: Option<u8> = .None
+        for c in hidden {
+            let .Some(n) = std.enc.hex_nibble(c) else { continue }
+            if high is .Some(h) { raw.push(h * 16 + n); high = .None } else { high = .Some(n) }
+        }
+        hidden = move raw
+    }
+    let d = decrypted(hidden, EEXEC_KEY, 4)
+    let f = Type1Font { data: [], subrs: std.BTreeMap.new<u64, Span>(), glyphs: std.BTreeMap.new<str, Span>(), codes: [], matrix: drawing.Transform {}, skip: 4 }
+    if after(d, "/lenIV", 0) is .Some(found) { let at = found; f.skip = whole(next_number(d, mut at) ?? 4.0) ?? 0 }
+    if after(clear, "/FontMatrix", 0) is .Some(found) {
+        let at = found
+        let _ = next_word(clear, mut at)
+        let m: Vec<f64> = []
+        for _ in 0..6 { m.push(next_number(clear, mut at) ?? 0.0) }
+        if m[0] != 0.0 && m[3] != 0.0 { f.matrix = drawing.Transform { sx: m[0] * 1000.0, ky: m[1] * 1000.0, kx: m[2] * 1000.0, sy: m[3] * 1000.0, tx: m[4] * 1000.0, ty: m[5] * 1000.0 } }
+    }
+    f.read_codes(clear)
+    let programs = after(d, "/CharStrings", 0)?
+    if after(d, "/Subrs", 0) is .Some(found) && found < programs {
+        let at = found
+        let count = whole(next_number(d, mut at) ?? 0.0) ?? 0
+        for _ in 0..std.num.min(count, 65536) {
+            let .Some(entry) = after(d, "dup", at) else { break }
+            if entry > programs { break }
+            at = entry
+            let .Some(index) = whole(next_number(d, mut at) ?? -1.0) else { break }
+            let .Some(span) = program_span(d, mut at) else { break }
+            if index >= 65536 { break }
+            f.subrs.insert(index, span)
+        }
+    }
+    let at = after(d, "begin", programs)?
+    while at < d.len() && f.glyphs.len() < 65536 {
+        let word = next_word(d, mut at)
+        if word.is_empty() || word == b"end" { break }
+        if word[0] != '/' { continue }
+        let name = std.text.from_utf8_slice(word[1..]) catch { std.Malformed { .. } => continue }
+        let .Some(span) = program_span(d, mut at) else { break }
+        f.glyphs.insert(move name, span)
+    }
+    if f.glyphs.is_empty() { return .None }
+    f.data = move d
+    .Some(f)
+}
+
+fn Type1Font.read_codes(mut f: Type1Font, clear: [u8]) {
+    let .Some(at) = after(clear, "/Encoding", 0) else { return }
+    if next_word(clear, mut at) == b"StandardEncoding" { return }
+    f.codes = Vec.filled(256, "")
+    let end = after(clear, "readonly", at) ?? after(clear, " def", at) ?? clear.len()
+    while at < end {
+        if next_word(clear, mut at) != b"dup" { continue }
+        let code = whole(next_number(clear, mut at) ?? -1.0) ?? 256
+        let name = next_word(clear, mut at)
+        if code < 256 && name.len() > 1 && name[0] == '/' { f.codes[code] = std.text.from_utf8_lossy(name[1..]) }
+    }
+}
+
+/// The glyph name of a character code by the font's own table.
+pub fn Type1Font.name_of(f: Type1Font, code: u64) -> str {
+    if code > 255 { return "" }
+    if f.codes.is_empty() { standard_name(code) } else { f.codes[code].clone() }
+}
+
+fn standard_name(code: u64) -> str {
+    let i = STANDARD_NAMES[code].to_u64()
+    if i == 0 || i > NAMES.len() { return "" }
+    let (name, _) = NAMES[i - 1]
+    "$name"
+}
+
+/// The outline of a glyph, at 1000 units for the size of the font.
+pub fn Type1Font.outline(f: Type1Font, name: str) -> Option<drawing.Path> {
+    let t = OldPen { pen: Pen { path: drawing.Path {}, width_seen: true, set: 0 } }
+    t.run(f, f.glyphs.get_cloned(name)?, 0)?
+    t.pen.finish()
+    let path = t.pen.path.transformed(f.matrix)
+    if all_finite(path) { .Some(path) } else { .None }
+}
+
+struct OldPen {
+    pen: Pen
+    /// What the programs of PostScript leave for the glyph.
+    left: Vec<f64> = []
+    /// The points of a curve that is so flat that it may be a line, while they are collected.
+    flex: Vec<drawing.Point> = []
+    in_flex: bool = false
+    accents: bool = true
+    done: bool = false
+}
+
+fn OldPen.go(mut t: OldPen, x: f64, y: f64) {
+    if !t.in_flex { t.pen.move_by(x, y); return }
+    t.pen.x += x
+    t.pen.y += y
+    if t.flex.len() < 7 { t.flex.push(t.pen.here()) }
+}
+
+fn OldPen.run(mut t: OldPen, f: Type1Font, program: Span, depth: u64) -> Option<()> {
+    if depth > MAX_CALLS { return .None }
+    let d = decrypted(f.data[program.at..program.end()], CHARSTRING_KEY, f.skip)
+    let i: u64 = 0
+    while i < d.len() && !t.done {
+        t.pen.steps += 1
+        if t.pen.steps > MAX_STEPS { return .None }
+        let b = d[i].to_u64()
+        i += 1
+        if b >= 32 {
+            if b == 255 {
+                let n = be32(d, i)?
+                i += 4
+                t.pen.push(if n >= 0x8000_0000 { n.to_f64() - 4294967296.0 } else { n.to_f64() })?
+            } else if b < 247 { t.pen.push(b.to_f64() - 139.0)? }
+            else {
+                let low = be8(d, i)?.to_f64()
+                i += 1
+                t.pen.push(if b < 251 { (b - 247).to_f64() * 256.0 + low + 108.0 } else { -((b - 251).to_f64() * 256.0) - low - 108.0 })?
+            }
+            continue
+        }
+        if b == 10 {
+            let index = whole(t.pen.pop()?)?
+            t.run(f, f.subrs.get_cloned(index)?, depth + 1)?
+            continue
+        }
+        if b == 11 { return .Some(()) }
+        if b == 12 {
+            let more = be8(d, i)?
+            i += 1
+            if t.escaped(f, more, depth)? { continue }
+        } else { t.draw(b)? }
+        t.pen.stack.clear()
+    }
+    .Some(())
+}
+
+fn OldPen.arg(t: OldPen, i: u64) -> f64 { if i < t.pen.stack.len() { t.pen.stack[i] } else { 0.0 } }
+
+fn OldPen.draw(mut t: OldPen, op: u64) -> Option<()> {
+    let a: [f64; 6] = [t.arg(0), t.arg(1), t.arg(2), t.arg(3), t.arg(4), t.arg(5)]
+    match op {
+        4 => t.go(0.0, a[0])
+        5 => t.pen.line_by(a[0], a[1])
+        6 => t.pen.line_by(a[0], 0.0)
+        7 => t.pen.line_by(0.0, a[0])
+        8 => t.pen.curve_by(a[0], a[1], a[2], a[3], a[4], a[5])
+        9 => t.pen.finish()
+        13 => { t.pen.x += a[0] }
+        14 => t.done = true
+        21 => t.go(a[0], a[1])
+        22 => t.go(a[0], 0.0)
+        30 => t.pen.curve_by(0.0, a[0], a[1], a[2], a[3], 0.0)
+        31 => t.pen.curve_by(a[0], 0.0, a[1], a[2], 0.0, a[3])
+        _ => {}
+    }
+    .Some(())
+}
+
+/// The operators of two bytes. True when the numbers stay for the next one.
+fn OldPen.escaped(mut t: OldPen, f: Type1Font, op: u64, depth: u64) -> Option<bool> {
+    match op {
+        6 => {
+            // An accent on a letter, both by their codes.
+            if !t.accents { return .None }
+            t.accents = false
+            let (side, x, y, base, accent) = (t.arg(0), t.arg(1), t.arg(2), whole(t.arg(3))?, whole(t.arg(4))?)
+            if base > 255 || accent > 255 { return .None }
+            let left = t.pen.x
+            t.pen.stack.clear()
+            for (code, dx, dy) in [(base, 0.0f64, 0.0f64), (accent, left - side + x, y)] {
+                t.pen.finish()
+                t.pen.x = dx
+                t.pen.y = dy
+                t.run(f, f.glyphs.get_cloned(standard_name(code))?, depth + 1)?
+                t.pen.stack.clear()
+                t.done = false
+            }
+            t.done = true
+        }
+        7 => { t.pen.x += t.arg(0); t.pen.y += t.arg(1) }
+        12 => {
+            let b = t.pen.pop()?
+            let a = t.pen.pop()?
+            t.pen.push(if b == 0.0 { 0.0 } else { a / b })?
+            return .Some(true)
+        }
+        16 => {
+            let which = whole(t.pen.pop()?)?
+            let count = whole(t.pen.pop()?)?
+            t.left.clear()
+            for _ in 0..count { t.left.push(t.pen.pop()?) }
+            if which == 1 { t.flex.clear(); t.in_flex = true }
+            if which == 0 { t.end_flex() }
+            return .Some(true)
+        }
+        17 => { t.pen.push(t.left.try_pop() ?? 0.0)?; return .Some(true) }
+        _ => {}
+    }
+    .Some(false)
+}
+
+/// Draws the two curves of the collected points. The first point is only what the others were measured from.
+fn OldPen.end_flex(mut t: OldPen) {
+    let p = std.mem.take(mut t.flex)
+    t.in_flex = false
+    t.left = [t.pen.y, t.pen.x]
+    if p.len() < 7 { return }
+    t.pen.flush(false)
+    t.pen.path.segments.push(.Cubic(p[1], p[2], p[3]))
+    t.pen.waiting = .Some(.Cubic(p[4], p[5], p[6]))
+}

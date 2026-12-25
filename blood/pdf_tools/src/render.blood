@@ -2,64 +2,89 @@
 /// action, load a font by a filename in a document, or open a linked image.
 namespace pdf_tools
 
-const IMAGE_PIXELS: u64 = 10000000
+const PAGE_PIXELS: u64 = 60000000
+const IMAGE_PIXELS: u64 = 40000000
 
 fn Book.image_bytes(d: Book, id: u64) -> [u8] from { d } { d.objects[id].bytes.view_of() }
 
-fn Book.color_components(d: Book, id: u64) -> u64 fails { tool_core.Error } {
-    let space = d.get(id, "ColorSpace")
-    let name = d.name_of(space)
-    if name == "DeviceRGB" || name == "RGB" { return 3 }
-    if name == "DeviceGray" || name == "G" || d.text(id, "ImageMask") == "true" { return 1 }
-    if name == "DeviceCMYK" || name == "CMYK" { return 4 }
-    let list = d.objects[space].values
-    if list.len() > 1 && d.name_of(list[0]) == "ICCBased" {
-        let n = d.dim(list[1], "N")
-        if n == 1 || n == 3 || n == 4 { return n }
+/// How the numbers of a pixel make a color.
+struct Space {
+    /// How many numbers a pixel has.
+    parts: u64 = 1,
+    /// The colors by number, three bytes each.
+    table: Vec<u8> = [],
+    /// What all of the ink looks like, when the number says how much there is of it.
+    ink: Option<drawing.Color> = .None,
+}
+
+fn Book.space(mut d: Book, id: u64) -> Space fails { tool_core.Error } {
+    match d.name_of(id) {
+        "DeviceRGB" | "RGB" => return Space { parts: 3 }
+        "DeviceGray" | "G" => return Space {}
+        "DeviceCMYK" | "CMYK" => return Space { parts: 4 }
+        _ => {}
+    }
+    let list = d.objects[id].values.clone()
+    if list.is_empty() { fail tool_core.error("Unsupported color space for PDF image.") }
+    match d.name_of(list[0]) {
+        "CalRGB" => return Space { parts: 3 }
+        "CalGray" => return Space {}
+        "ICCBased" => if list.len() > 1 {
+            let n = d.dim(list[1], "N")
+            if n == 1 || n == 3 || n == 4 { return Space { parts: n } }
+        }
+        "Separation" => if list.len() > 3 { return Space { ink: .Some(d.end_color(list[3], "C1") ?? drawing.BLACK) } }
+        "Indexed" | "I" => if list.len() > 3 {
+            let base = d.space(list[1])?
+            let raw: Vec<u8> = if d.objects[list[3]].kind == .Stream { d.unpack(list[3])? } else { d.objects[list[3]].bytes.clone() }
+            let table: Vec<u8> = []
+            if base.table.is_empty() {
+                for i in 0..std.num.min(raw.len() / base.parts, 256) {
+                    let at = i * base.parts
+                    for part in base.rgb(raw[at..at + base.parts]) { table.push(part) }
+                }
+            }
+            return Space { table }
+        }
+        _ => {}
     }
     fail tool_core.error("Unsupported color space for PDF image.")
 }
 
-fn Book.sample_bytes(mut d: Book, id: u64, w: u64, h: u64, n: u64) -> Vec<u8> fails { tool_core.Error } {
-    let params = d.get(id, "DecodeParms")
-    let predictor = d.dim(params, "Predictor")
-    let budget = std.num.min(STREAM_LIMIT, OUTPUT_LIMIT - d.decoded)
-    if w * h * n > budget { fail tool_core.error(TOO_BIG) }
-    if predictor <= 1 { return d.unpack(id)? }
-    if predictor < 10 || predictor > 15 || d.dim(params, "Columns") != w || d.tag(id, "Filter") != "FlateDecode" {
-        fail tool_core.error("Unsupported PDF image predictor.")
+fn Space.rgb(s: Space, p: [u8]) -> [u8; 3] {
+    if !s.table.is_empty() {
+        let at = p[0].to_u64() * 3
+        return if at + 2 < s.table.len() { [s.table[at], s.table[at + 1], s.table[at + 2]] } else { [0, 0, 0] }
     }
-    let row = w * n
-    let size = (row + 1) * h
-    if size > budget { fail tool_core.error(TOO_BIG) }
-    let data = std.compress.deflate.inflate_zlib(d.image_bytes(id), std.compress.deflate.Options { max_out: size, max_blocks: 100000 }) catch {
-        _ => fail tool_core.error("Damaged image pixels.")
+    if s.ink is .Some(c) {
+        let much = p[0].to_f64() / 255.0
+        return [channel(faded(c.r, much)), channel(faded(c.g, much)), channel(faded(c.b, much))]
     }
-    if data.len() != size { fail tool_core.error("Wrong PDF image row count.") }
-    d.decoded += size
-    let pixels: Vec<u8> = Vec.with_capacity(w * h * n)
+    match s.parts {
+        1 => [p[0], p[0], p[0]]
+        3 => [p[0], p[1], p[2]]
+        _ => [without(p[0], p[3]), without(p[1], p[3]), without(p[2], p[3])]
+    }
+}
+
+fn without(ink: u8, black: u8) -> u8 { ((255 - ink.to_u64()) * (255 - black.to_u64()) / 255).to_u8() }
+
+/// The numbers of the pixels of a picture as bytes, stretched to 0 to 255 unless they are places in a table.
+fn samples(data: [u8], w: u64, h: u64, parts: u64, bits: u64, stretch: bool) -> Vec<u8> fails { tool_core.Error } {
+    let row = (w * parts * bits + 7) / 8
+    if data.len < row * h { fail tool_core.error("Truncated PDF image.") }
+    if bits == 8 { return data[..row * h].to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(w * h * parts)
+    let top = (1u64 << bits) - 1
     for y in 0..h {
-        let from = y * (row + 1)
-        for x in 0..row {
-            let i = pixels.len()
-            let a: i64 = if x < n { 0 } else { pixels[i - n].to_i64() }
-            let b: i64 = if y == 0 { 0 } else { pixels[i - row].to_i64() }
-            let c: i64 = if x < n || y == 0 { 0 } else { pixels[i - row - n].to_i64() }
-            let v = match data[from] {
-                0 => 0i64, 1 => a, 2 => b, 3 => (a + b) / 2,
-                4 => {
-                    let p = a + b - c
-                    let l = std.i64.abs(p - a)
-                    let t = std.i64.abs(p - b)
-                    let u = std.i64.abs(p - c)
-                    if l <= t && l <= u { a } else if t <= u { b } else { c }
-                },
-                _ => fail tool_core.error("Invalid PNG predictor in PDF image."),
-            }
-            pixels.push(((v + data[from + x + 1].to_i64()) & 255).to_u8())
+        for x in 0..w * parts {
+            if bits == 16 { out.push(data[y * row + 2 * x]); continue }
+            let at = x * bits
+            let v = (data[y * row + at / 8].to_u64() >> (8 - bits - at % 8)) & top
+            out.push((if stretch { v * 255 / top } else { v }).to_u8())
         }
     }
-    pixels
+    out
 }
 
 fn Book.picture(mut d: Book, id: u64) -> drawing.Picture fails { tool_core.Error } {
@@ -68,54 +93,79 @@ fn Book.picture(mut d: Book, id: u64) -> drawing.Picture fails { tool_core.Error
     if w == 0 || h == 0 || w > 30000 || h > 30000 || w * h > IMAGE_PIXELS { fail tool_core.error("Invalid or oversized PDF image.") }
     let pixels = w * h
     let rgba: Vec<u8> = []
-    let filter = d.tag(id, "Filter")
-    if filter == "DCTDecode" || filter == "DCT" {
-        let header = image.decode_into(d.image_bytes(id), image.Caps { max_pixels: IMAGE_PIXELS }, mut rgba) catch {
+    let is_mask = d.is_stencil(id)
+    let (data, left) = d.decode(id)?
+    if left == "DCTDecode" || left == "DCT" {
+        let header = image.decode_into(data, image.Caps { max_pixels: IMAGE_PIXELS }, mut rgba) catch {
             _ => fail tool_core.error("Could not decode a JPEG in this PDF.")
         }
         if header.w.to_u64() != w || header.h.to_u64() != h { fail tool_core.error("JPEG dimensions do not match the PDF.") }
     } else {
-        let n = d.color_components(id)?
-        let bits = d.dim(id, "BitsPerComponent")
-        if bits != 8 && !(bits == 1 && n == 1) { fail tool_core.error("Expected 8-bit color or monochrome PDF pixels.") }
-        let raw = d.sample_bytes(id, w, h, n)?
-        let row = (w * n * bits + 7) / 8
-        if raw.len() != row * h { fail tool_core.error("Truncated PDF image.") }
-        let invert = d.items(id, "Decode")
+        if !left.is_empty() { fail tool_core.error("Unsupported PDF stream filter /$left.") }
+        let space = if is_mask { Space {} } else { d.space(d.get(id, "ColorSpace"))? }
+        let bits = if is_mask { 1u64 } else { d.dim(id, "BitsPerComponent") }
+        if !(bits is 1 | 2 | 4 | 8 | 16) { fail tool_core.error("Unsupported bit depth in a PDF image.") }
+        if pixels * space.parts > OUTPUT_LIMIT { fail tool_core.error(TOO_BIG) }
+        let raw = samples(data, w, h, space.parts, bits, space.table.is_empty())?
+        let decode = d.items(id, "Decode")
+        for j in 0..space.parts {
+            if !space.table.is_empty() || decode.len < 2 * j + 2 || d.number(decode[2 * j], 0.0) <= d.number(decode[2 * j + 1], 1.0) { continue }
+            for i in 0..pixels { raw[i * space.parts + j] = 255 - raw[i * space.parts + j] }
+        }
         rgba.reserve(pixels * 4)
         for i in 0..pixels {
-            for j in 0..3 {
-                let pos = if n == 1 { 0u64 } else { j }
-                let b = if bits == 1 {
-                    let col = i % w
-                    if ((raw[(i / w) * row + col / 8] >> (7 - col % 8).to_u8()) & 1) == 0 { 0u8 } else { 255u8 }
-                } else { raw[i * n + pos] }
-                if invert.len >= 2 * pos + 2 && d.number(invert[2 * pos], 0.0) > 0.5 { b = 255 - b }
-                if n == 4 { b = ((255 - b.to_u64()) * (255 - raw[i * 4 + 3].to_u64()) / 255).to_u8() }
-                rgba.push(b)
-            }
+            let c = space.rgb(raw[i * space.parts..(i + 1) * space.parts])
+            for part in c { rgba.push(part) }
             rgba.push(255)
         }
     }
     let mask = d.get(id, "SMask")
-    if mask != 0 && d.objects[mask].kind != .Nil {
-        if d.dim(mask, "Width") != w || d.dim(mask, "Height") != h || d.dim(mask, "BitsPerComponent") != 8 {
+    let hard = mask == 0 || d.objects[mask].kind == .Nil
+    if hard { mask = d.get(id, "Mask") }
+    if d.objects[mask].kind == .Stream {
+        let (mw, mh) = (d.dim(mask, "Width"), d.dim(mask, "Height"))
+        if mw == 0 || mh == 0 || mw > 30000 || mh > 30000 || mw * mh > IMAGE_PIXELS || d.get(mask, "SMask") != 0 || d.objects[d.get(mask, "Mask")].kind == .Stream {
             fail tool_core.error("Invalid PDF image alpha mask.")
         }
-        let alpha = d.sample_bytes(mask, w, h, 1)?
-        if alpha.len() != pixels { fail tool_core.error("Wrong alpha mask length.") }
-        for i in 0..pixels { rgba[i * 4 + 3] = alpha[i] }
+        let alpha = d.picture(mask)?
+        for y in 0..h {
+            for x in 0..w {
+                let v = alpha.rgba[4 * (y * mh / h * mw + x * mw / w)]
+                rgba[4 * (y * w + x) + 3] = if hard { 255 - v } else { v }
+            }
+        }
     }
     drawing.Picture { width: w, height: h, rgba }
+}
+
+/// Whether a picture only says where to put the color of the page.
+fn Book.is_stencil(d: Book, id: u64) -> bool { d.value(d.get(id, "ImageMask")) == "true" }
+
+/// A picture that only says where to put a color.
+fn Book.stencil(mut d: Book, id: u64, c: drawing.Color) -> drawing.Picture fails { tool_core.Error } {
+    let p = d.picture(id)?
+    for i in 0..p.width * p.height {
+        let shown = p.rgba[4 * i] < 128
+        p.rgba[4 * i] = c.r
+        p.rgba[4 * i + 1] = c.g
+        p.rgba[4 * i + 2] = c.b
+        p.rgba[4 * i + 3] = if shown { c.a } else { 0 }
+    }
+    p
 }
 
 fn png(p: drawing.Picture) -> Vec<u8> fails { tool_core.Error } {
     drawing_raster.encode_png(p) catch { _ => fail tool_core.error("Failed to encode PDF image as PNG.") }
 }
 
-fn paint_run(mut fonts: drawing_text.TextFonts, run: Run, mut ops: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+fn Book.paint_run(mut d: Book, mut fonts: drawing_text.TextFonts, slot: u64, run: Run, mut ops: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
     if run.hidden || run.size < 0.1 || run.size > 2000.0 { return }
-    let style = drawing_text.TextStyle { size: run.size, color: run.color }
+    if d.run_outline(slot, run) is .Some(path) {
+        if !path.is_empty() { ops.push(.Path(drawing.PathOp { path, fill: .Some(.Solid(run.color)) })) }
+        return
+    }
+    let (family, emphasis) = stand_in(run.font)
+    let style = drawing_text.TextStyle { family, emphasis, size: run.size, color: run.color }
     let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: run.text.clone(), style }], drawing_text.ParagraphOptions {})
     if layout.lines.is_empty() { return }
     let baseline = layout.lines[0].baseline
@@ -133,40 +183,115 @@ fn paint_run(mut fonts: drawing_text.TextFonts, run: Run, mut ops: Vec<drawing.O
 
 fn Box.drawing_rect(r: Box) -> drawing.Rect { drawing.Rect.new(r.x0, r.y0, r.w(), r.h()) }
 
-fn Book.page_picture(mut d: Book, scene: Scene, dpi: f64, annotations: bool) -> drawing.Picture fails { tool_core.Error } {
+/// A page as steps, which can be drawn at any size.
+struct Sheet { page: drawing.Page, pictures: drawing.Pictures }
+
+/// Draws a page. Pictures that can't be read are left out when the book is lenient.
+fn Book.sheet(mut d: Book, scene: Scene, mut fonts: drawing_text.TextFonts, annotations: bool) -> Sheet needs { drawing_fonts.FontFiles } fails { tool_core.Error } {
     let g = scene.geometry
     let page = drawing.Page { width: g.w, height: g.h }
     let pictures = drawing.Pictures.new()
-    let drawn = std.BTreeMap.new<u64, drawing.PictureId>()
     let pixels: u64 = 0
-    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
-    provide { drawing_fonts.FontFiles.Nothing } {
-        for op in scene.steps {
-            match op {
-                .Text(index) => paint_run(mut fonts, scene.runs[index], mut page.ops),
-                .Picture(index) => {
-                    let entry = scene.images[index]
-                    let id = if drawn.get_cloned(entry.slot) is .Some(id) { id } else {
-                        let pic = d.picture(entry.slot)?
-                        pixels += pic.width * pic.height
-                        if pixels > 20000000 { fail tool_core.error(TOO_BIG) }
-                        let id = pictures.add(drawing.StoredPicture { picture: pic })
-                        drawn.insert(entry.slot, id)
-                        id
+    d.paint_scene(scene, mut fonts, mut pictures, mut pixels, mut page.ops)?
+    if annotations {
+        let looks = d.appearances(scene.page, g)?
+        d.paint_scene(looks, mut fonts, mut pictures, mut pixels, mut page.ops)?
+        d.paint_annotations(scene.page, g, mut fonts, mut pictures, mut pixels, mut page.ops)?
+    }
+    Sheet { page, pictures }
+}
+
+fn Book.paint_scene(mut d: Book, scene: Scene, mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures, mut pixels: u64, mut out: Vec<drawing.Op>)
+    needs { drawing_fonts.FontFiles } fails { tool_core.Error } {
+    let drawn = std.BTreeMap.new<(u64, u64), Option<drawing.PictureId>>()
+    let ops: Vec<drawing.Op> = []
+    for i in 0..scene.steps.len() {
+        match scene.steps[i] {
+            .Text(index) => d.paint_run(mut fonts, scene.faces[scene.runs[index].face].slot, scene.runs[index], mut ops)
+            .Picture(index) => {
+                let entry = scene.images[index]
+                let c = entry.color
+                let key = (entry.slot, if d.is_stencil(entry.slot) { ((c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()) + 1 } else { 0 })
+                if !drawn.contains(key) {
+                    let made = try { if key.1 > 0 { d.stencil(entry.slot, c)? } else { d.picture(entry.slot)? } }
+                    let id: Option<drawing.PictureId> = match move made {
+                        .Ok(pic) => {
+                            pixels += pic.width * pic.height
+                            if pixels > PAGE_PIXELS { fail tool_core.error(TOO_BIG) }
+                            .Some(pictures.add(drawing.StoredPicture { picture: pic }))
+                        }
+                        .Err(e) => if d.lenient { .None } else { fail e }
                     }
+                    drawn.insert(key, id)
+                }
+                if drawn.get_cloned(key) is .Some(.None) {
+                    // A quiet area says that there is a picture that can't be read.
+                    if key.1 == 0 { fill_box(mut ops, entry.rect, drawing.Color.rgb(233, 233, 236)) }
+                } else if drawn.get_cloned(key) is .Some(.Some(id)) {
                     let unit = drawing.Rect.new(0.0, 0.0, 1.0, 1.0)
                     let transform = drawing.Transform { sy: -1.0, ty: 1.0 }.then(entry.matrix.transform())
-                    page.ops.push(.Group(drawing.GroupOp { transform, ops: [.Picture(drawing.PictureOp { picture: id, rect: unit })] }))
-                },
-                .Shape(mark) => {
-                    let fill: Option<drawing.Fill> = if mark.fill is .Some(c) { .Some(.Solid(c)) } else { .None }
-                    page.ops.push(.Path(drawing.PathOp { path: mark.path.clone(), fill, even_odd: mark.even, stroke: mark.pen.clone() }))
-                },
+                    ops.push(.Group(drawing.GroupOp { transform, ops: [.Picture(drawing.PictureOp { picture: id, rect: unit })] }))
+                }
+            }
+            .Shape(mark) => {
+                let fill: Option<drawing.Fill> = if mark.fill is .Some(c) { .Some(.Solid(c)) } else { .None }
+                ops.push(.Path(drawing.PathOp { path: mark.path.clone(), fill, even_odd: mark.even, stroke: mark.pen.clone() }))
             }
         }
-        if annotations { d.paint_annotations(scene.page, g, mut fonts, mut pictures, mut pixels, mut page.ops)? }
+        // Steps with the same limits are in one group.
+        let clip = scene.limits[i]
+        if i + 1 < scene.steps.len() && scene.limits[i + 1] == clip { continue }
+        let done = std.mem.take(mut ops)
+        for _ in 0..8 {
+            if clip == 0 || done.is_empty() { break }
+            let limit = scene.clips[clip - 1]
+            done = [.Group(drawing.GroupOp { clip: .Some(limit.path.clone()), ops: move done })]
+            clip = limit.within
+        }
+        out.append_move(move done)
+    }
+}
+
+/// The form that draws an annotation, or 0.
+fn Book.look_of(d: Book, id: u64) -> u64 {
+    let kind = d.tag(id, "Subtype")
+    if one_of(kind, ["Highlight", "Underline", "StrikeOut", "Squiggly", "Text", "Link", "Popup"]) { return 0 }
+    let look = d.get(d.get(id, "AP"), "N")
+    if d.objects[look].kind == .Dict { look = d.get(look, d.tag(id, "AS")) }
+    if d.objects[look].kind == .Stream { look } else { 0 }
+}
+
+/// The annotations of a page that bring their own drawing.
+fn Book.appearances(mut d: Book, page: u64, g: Geometry) -> Scene fails { tool_core.Error } {
+    let scene = Scene { page, geometry: g.clone(), resources: 0 }
+    for id in d.annots(page)? {
+        let form = d.look_of(id)
+        if form == 0 || d.dim(id, "F") & 35 != 0 { continue }
+        let made = try d.appearance_of(id, form, g, mut scene)
+        if !d.lenient { let _ = made? }
+    }
+    scene
+}
+
+fn Book.appearance_of(mut d: Book, id: u64, form: u64, g: Geometry, mut scene: Scene) fails { tool_core.Error } {
+    let to = d.rect(d.get(id, "Rect"))?
+    let own = d.transform(form)
+    let from = own.box(d.rect(d.get(form, "BBox"))?)
+    if from.w() < 0.001 || from.h() < 0.001 { return }
+    let (sx, sy) = (to.w() / from.w(), to.h() / from.h())
+    let fit = Matrix { a: sx, d: sy, e: to.x0 - from.x0 * sx, f: to.y0 - from.y0 * sy }
+    let resources = d.get(form, "Resources")
+    let data = d.unpack(form)?
+    let m = Interpreter { state: Graphics { matrix: own.then(fit)?.then(g.top)? }, resources, depth: 1 }
+    m.scan(data, mut d, mut scene)?
+}
+
+fn Book.page_picture(mut d: Book, scene: Scene, dpi: f64, annotations: bool) -> drawing.Picture fails { tool_core.Error } {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let sheet = d.sheet(scene, mut fonts, annotations)?
         let scale = std.f64.clamp(dpi, 36.0, 200.0) / 72.0
-        drawing_text.page_to_picture(mut fonts, page, pictures, drawing_raster.Options { scale, max_side: 2400 }) catch {
+        drawing_text.page_to_picture(mut fonts, sheet.page, sheet.pictures, drawing_raster.Options { scale, max_side: 2400 }) catch {
             _ => fail tool_core.error("PDF rendering failed.")
         }
     }
@@ -182,6 +307,22 @@ fn Book.annotation_color(d: Book, id: u64) -> drawing.Color {
     else { drawing.Color.rgb(255, 213, 78) }
 }
 
+/// The lines of text that a mark covers, or all of its box when it doesn't say.
+fn Book.marked_lines(d: Book, g: Geometry, id: u64, whole: Box) -> Vec<Box> {
+    let n = [d.number(v, 0.0) for v in d.items(id, "QuadPoints")]
+    let out: Vec<Box> = []
+    for i in 0..std.num.min(n.len() / 8, 2000) {
+        let q = n[i * 8..i * 8 + 8]
+        let box = Box { x0: q[0], y0: q[1], x1: q[0], y1: q[1] }
+        for k in 1..4 {
+            box.x0 = std.f64.min(box.x0, q[2 * k]); box.x1 = std.f64.max(box.x1, q[2 * k])
+            box.y0 = std.f64.min(box.y0, q[2 * k + 1]); box.y1 = std.f64.max(box.y1, q[2 * k + 1])
+        }
+        out.push(g.top.box(box))
+    }
+    if out.is_empty() { [whole] } else { out }
+}
+
 fn Book.paint_annotations(mut d: Book, page: u64, g: Geometry, mut fonts: drawing_text.TextFonts,
     mut pictures: drawing.Pictures, mut pixels: u64, mut ops: Vec<drawing.Op>)
     needs { drawing_fonts.FontFiles } fails { tool_core.Error } {
@@ -189,7 +330,7 @@ fn Book.paint_annotations(mut d: Book, page: u64, g: Geometry, mut fonts: drawin
     if list.len() > 10000 { fail tool_core.error(TOO_BIG) }
     for id in list {
         let bits = d.dim(id, "F")
-        if bits & 35 != 0 { continue }
+        if bits & 35 != 0 || d.look_of(id) != 0 { continue }
         let slot = d.get(id, "Rect")
         if slot == 0 { continue }
         let b = g.top.box(d.rect(slot)?)
@@ -201,7 +342,7 @@ fn Book.paint_annotations(mut d: Book, page: u64, g: Geometry, mut fonts: drawin
             if picture > 0 && d.tag(picture,"Subtype") == "Image" {
                 let bitmap = d.picture(picture)?
                 pixels += bitmap.width * bitmap.height
-                if pixels > 20000000 { fail tool_core.error(TOO_BIG) }
+                if pixels > PAGE_PIXELS { fail tool_core.error(TOO_BIG) }
                 let r = button_fit(b.w(), b.h(), bitmap.width.to_f64(), bitmap.height.to_f64())
                 let dst = drawing.Rect.new(b.x0 + r.x0, b.y0 + r.y0, r.w(), r.h())
                 let index = pictures.add(drawing.StoredPicture { picture: bitmap })
@@ -209,11 +350,14 @@ fn Book.paint_annotations(mut d: Book, page: u64, g: Geometry, mut fonts: drawin
                 continue
             }
         }
+        if name == "Popup" { continue }
         if name == "Text" { fill_box(mut ops, b, c); continue }
-        if name == "Highlight" { fill_box(mut ops, b, c.with_alpha(0.40)); continue }
-        if name == "Underline" || name == "StrikeOut" || name == "Squiggly" {
-            let y = if name == "StrikeOut" { (b.y0 + b.y1) / 2.0 } else { b.y1 }
-            ops.push(drawing.Op.line(drawing.Point.at(b.x0, y), drawing.Point.at(b.x1, y), drawing.Stroke { width: 1.0, color: c }))
+        if name == "Highlight" || name == "Underline" || name == "StrikeOut" || name == "Squiggly" {
+            for line in d.marked_lines(g, id, b) {
+                if name == "Highlight" { fill_box(mut ops, line, c.with_alpha(0.40)); continue }
+                let y = if name == "StrikeOut" { (line.y0 + line.y1) / 2.0 } else { line.y1 }
+                ops.push(drawing.Op.line(drawing.Point.at(line.x0, y), drawing.Point.at(line.x1, y), drawing.Stroke { width: 1.0, color: c }))
+            }
             continue
         }
         if name == "Link" && d.at(d.get(id, "BS"), "W", 0.0) == 0.0 { continue }

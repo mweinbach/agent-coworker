@@ -1,0 +1,70 @@
+namespace pdf_tools
+
+fn small_view() -> Viewer fails { tool_core.Error } {
+    let program = "BT /F1 12 Tf 10 70 Td (Hello Darkline MCP) Tj 0 -20 Td (Second line) Tj ET\n"
+    Viewer.open(rust_report(program, "", "0 0 200 100"), drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
+}
+
+test "the characters of a page are found and lie where they are drawn" {
+    let v = small_view()?
+    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+    assert layer.text == "Hello Darkline MCP\nSecond line" && layer.chars.len() == 29
+    let found = v.find(0, "darkLINE")
+    assert found.len() == 1 && found[0].from == 6 && found[0].to == 14
+    let (first, second) = (layer.chars[0].rect, layer.chars[18].rect)
+    assert std.f64.abs(first.x - 10.0) < 0.01 && std.f64.abs(second.y - first.y - 20.0) < 0.01
+    for i in 1..18 { assert layer.chars[i].rect.x > layer.chars[i - 1].rect.x }
+    assert v.find(0, "missing").is_empty() && v.find(4, "hello").is_empty()
+}
+
+test "changes are undone, repeated and saved" {
+    let v = small_view()?
+    let before = v.pages()[0]
+    v.edit([.Mark { page: 0, kind: .Highlight, color: "#ffd933", lines: [drawing.Rect.new(10.0, 20.0, 60.0, 12.0), drawing.Rect.new(10.0, 40.0, 30.0, 12.0)] }])?
+    v.edit([.Note { page: 0, x: 40.0, y: 30.0, color: "#4dc963", date: "D:20260101000000Z" }])?
+    let .Some(layer) = v.layer(0) else { fail tool_core.error("no layer") }
+    assert layer.notes.len() == 2 && layer.notes[0].areas.len() == 2 && v.pages()[0].look != before.look
+    let note = layer.notes[1].id.clone()
+    v.edit([.Comment { id: note.clone(), text: "Check this" }])?
+    v.edit([.Rotate { page: 0 }])?
+    assert v.pages()[0].width == 100.0 && v.is_changed()
+    v.undo()?
+    assert v.pages()[0].width == 200.0
+    let again = Viewer.open(v.file()?, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))?
+    v.is_saved(v.edit_count())
+    let .Some(saved) = again.layer(0) else { fail tool_core.error("no layer") }
+    assert !v.is_changed() && saved.notes.len() == 2 && saved.notes[1].text == "Check this"
+    v.redo()?
+    assert v.is_changed() && !v.can_redo()
+    v.undo()?
+    assert !v.is_changed()
+    // Another change instead of the undone one can't lead back to the saved file by counting.
+    v.undo()?
+    v.edit([.Erase { id: note }])?
+    let .Some(left) = v.layer(0) else { fail tool_core.error("no layer") }
+    assert v.is_changed() && left.notes.len() == 1
+    assert (try v.edit([.RemovePage { page: 0 }])).is_err() && v.pages().len() == 1
+}
+
+test "strips of a page make the whole page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let v = small_view()?
+        let .Some(whole) = v.draw(0, 2.0, 0, 200) else { fail tool_core.error("not drawn") }
+        assert whole.width == 400 && whole.height == 200
+        let rows: Vec<u8> = []
+        for top in [0u64, 64, 128, 192] {
+            let .Some(part) = v.draw(0, 2.0, top, std.num.min(64, 200 - top)) else { fail tool_core.error("not drawn") }
+            rows.append_copy(part.rgba)
+        }
+        assert rows == whole.rgba && rows.any({ b => b < 100 })
+        assert v.draw(0, 0.0, 0, 64).is_none() && v.draw(9, 1.0, 0, 64).is_none() && v.draw(0, 1000.0, 0, 64).is_none()
+    }
+}
+
+test "streams with older filters are read" {
+    assert unpack_ascii85(b"87cURD]i,\"Ebo80~>")? == b"Hello World!".to_vec()
+    assert unpack_runs([2, 'a', 'b', 'c', 254, 'x', 128, 'z'], 100)? == b"abcxxx".to_vec()
+    // The example of the PDF format.
+    assert unpack_lzw([0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01], 100, true)? == [45u8, 45, 45, 45, 45, 65, 45, 45, 45, 66].to_vec()
+    assert unpredict([2, 1, 2, 3, 2, 1, 1, 1], 12, 3, 1, 8)? == [1u8, 2, 3, 2, 3, 4].to_vec()
+}

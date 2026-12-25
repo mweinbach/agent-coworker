@@ -1,0 +1,578 @@
+/// Puts the pieces of a slide on screen as they are at a moment of a show. The pictures are finished, so a frame only places,
+/// turns, fades and cuts them. A frame is drawn in bands, several at the same time.
+namespace desktop
+
+/// The soft end of a wipe, as a share of the way.
+const SOFT_END: f64 = 0.08
+/// How far a slide drifts while it is revealed.
+const DRIFT: f64 = 0.06
+/// Rows of a band.
+const BAND_ROWS: u64 = 48
+
+/// A picture with its opacity multiplied in. `left` and `top` say where it is on a larger one.
+struct Canvas { left: u64 = 0, top: u64 = 0, width: u64, height: u64, rgba: Vec<u8> }
+
+/// A finished picture and its place on the slide, in points. Its movement is measured by `frame`.
+struct Sprite {
+    rect: drawing.Rect,
+    frame: drawing.Rect,
+    picture: Canvas,
+    /// The same in other colors and forms of letters.
+    looks: Vec<(drawing.Rect,Canvas)> = [],
+    /// Its words or letters, when they move by themselves. Then it has no picture of its own.
+    bits: Vec<Sprite> = [],
+}
+
+struct SlideActor {
+    shape: str,
+    rotation: f64,
+    /// The box of the shape before it is turned.
+    body: drawing.Rect,
+    frame: drawing.Rect,
+    /// The box around all of its pictures.
+    area: drawing.Rect,
+    layers: Vec<Sprite>,
+}
+
+/// A slide in pieces, from back to front.
+struct SlidePieces {
+    width: f64, height: f64,
+    order: Vec<slide_shows.Piece>,
+    stills: Vec<Sprite>,
+    actors: Vec<SlideActor>,
+    poses: slide_shows.Poses,
+    timeline: slide_motion.Timeline,
+}
+
+fn Canvas.clear(left: u64, top: u64, width: u64, height: u64) -> Canvas { Canvas { left, top, width, height, rgba: Vec.filled(width*height*4,0) } }
+
+/// Takes a picture and multiplies its opacity in.
+fn Canvas.of(move p: drawing.Picture) -> Canvas {
+    let (width,height) = (p.width,p.height)
+    let rgba = move p.rgba
+    for i in 0..rgba.len()/4 {
+        let a = rgba[i*4+3].to_u32()
+        if a == 255 { continue }
+        for c in i*4..i*4+3 { rgba[c] = ((rgba[c].to_u32()*a+127)/255).to_u8() }
+    }
+    Canvas { width, height, rgba }
+}
+
+/// The color at a place, in shares of the picture. Outside it goes on as at the edge.
+fn Canvas.color_at(c: Canvas, u: f32, v: f32) -> V4 {
+    if c.width == 0 || c.height == 0 { return V4.all(0.0) }
+    let x = std.f32.min(std.f32.max(u*c.width.to_f32()-0.5,0.0),(c.width-1).to_f32())
+    let y = std.f32.min(std.f32.max(v*c.height.to_f32()-0.5,0.0),(c.height-1).to_f32())
+    let (px,py) = (x.to_u64(),y.to_u64())
+    let (fx,fy) = (x-px.to_f32(),y-py.to_f32())
+    let right: u64 = if px+1 < c.width { 4 } else { 0 }
+    let below: u64 = if py+1 < c.height { c.width*4 } else { 0 }
+    let at = (py*c.width+px)*4
+    let top = c.texel(at).times(1.0-fx).plus(c.texel(at+right).times(fx))
+    let bottom = c.texel(at+below).times(1.0-fx).plus(c.texel(at+below+right).times(fx))
+    top.times(1.0-fy).plus(bottom.times(fy))
+}
+
+@inline
+priv fn Canvas.texel(c: Canvas, at: u64) -> V4 {
+    let px = c.rgba[at..at+4]
+    v4(px[0].to_f32(),px[1].to_f32(),px[2].to_f32(),px[3].to_f32()).times(1.0/255.0)
+}
+
+const EVEN_BYTES: u32 = 0x00ff_00ff
+
+/// All four parts of a pixel multiplied by `by / 255`.
+@inline(always)
+@overflow(wrap)
+priv fn scaled(pixel: u32, by: u32) -> u32 {
+    let low = (pixel & EVEN_BYTES)*by + 0x0080_0080
+    let high = ((pixel >> 8) & EVEN_BYTES)*by + 0x0080_0080
+    (((low + ((low >> 8) & EVEN_BYTES)) >> 8) & EVEN_BYTES) | ((high + ((high >> 8) & EVEN_BYTES)) & 0xff00_ff00)
+}
+
+/// A pixel between two others. `f` goes from 0 to 256.
+@inline(always)
+@overflow(wrap)
+priv fn blended(a: u32, b: u32, f: u32) -> u32 {
+    let low = (((a & EVEN_BYTES)*(256-f) + (b & EVEN_BYTES)*f) >> 8) & EVEN_BYTES
+    let high = (((a >> 8) & EVEN_BYTES)*(256-f) + ((b >> 8) & EVEN_BYTES)*f) & 0xff00_ff00
+    low | high
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_pixel(mut pixels: [u8], at: u64, pixel: u32) {
+    let a = pixel >> 24
+    if a == 255 { std.bytes.store_u32_le_slice(mut pixels,at,pixel) }
+    else if pixel != 0 { std.bytes.store_u32_le_slice(mut pixels,at,pixel + scaled(std.bytes.load_u32_le(pixels,at),255-a)) }
+}
+
+priv fn byte_of(share: f64) -> u32 { if share > 0.0 { std.f64.round(std.f64.min(share,1.0)*255.0).to_u32() } else { 0 } }
+
+priv fn within(v: f64, lo: u64, hi: u64) -> u64 { if v > lo.to_f64() { if v < hi.to_f64() { v.to_u64() } else { hi } } else { lo } }
+
+/// The pixels of a canvas that a box touches: left, top, right and bottom.
+priv fn Canvas.room(c: Canvas, box: drawing.Rect) -> (u64,u64,u64,u64) {
+    let (right,bottom) = (c.left+c.width,c.top+c.height)
+    (within(std.f64.floor(box.x),c.left,right),within(std.f64.floor(box.y),c.top,bottom),within(std.f64.ceil(box.x+box.w),c.left,right),within(std.f64.ceil(box.y+box.h),c.top,bottom))
+}
+
+/// The upright box around a rectangle that was moved.
+priv fn box_of(r: drawing.Rect, m: drawing.Transform) -> drawing.Rect {
+    let corners: [drawing.Point; 4] = [
+        m.apply(drawing.Point.at(r.x,r.y)), m.apply(drawing.Point.at(r.x+r.w,r.y)), m.apply(drawing.Point.at(r.x,r.y+r.h)), m.apply(drawing.Point.at(r.x+r.w,r.y+r.h)),
+    ]
+    let (x0,y0,x1,y1) = (corners[0].x,corners[0].y,corners[0].x,corners[0].y)
+    for p in corners { x0 = std.f64.min(x0,p.x); y0 = std.f64.min(y0,p.y); x1 = std.f64.max(x1,p.x); y1 = std.f64.max(y1,p.y) }
+    drawing.Rect.new(x0,y0,x1-x0,y1-y0)
+}
+
+/// Draws a picture. `m` leads from its pixels to those of the frame.
+fn Canvas.put(mut c: Canvas, p: Canvas, m: drawing.Transform, opacity: f64) {
+    let alpha = byte_of(opacity)
+    if alpha == 0 || p.width == 0 || p.height == 0 { return }
+    let whole = std.f64.abs(m.sx-1.0)*p.width.to_f64() < 0.02 && std.f64.abs(m.sy-1.0)*p.height.to_f64() < 0.02 && std.f64.abs(m.kx) < 0.00001 && std.f64.abs(m.ky) < 0.00001
+    let (x,y) = (std.f64.round(m.tx),std.f64.round(m.ty))
+    if whole && std.f64.abs(m.tx-x) < 0.02 && std.f64.abs(m.ty-y) < 0.02 { c.lay_flat(p,x,y,alpha); return }
+    let .Some(back) = m.inverse() else { return }
+    let size = drawing.Rect.new(0.0,0.0,p.width.to_f64(),p.height.to_f64())
+    let (left,top,right,bottom) = c.room(box_of(size,m))
+    // How far one pixel of the frame is on the picture.
+    let (far_x,far_y) = (std.f64.hypot(back.sx,back.kx),std.f64.hypot(back.ky,back.sy))
+    if !(far_x > 0.0 && far_y > 0.0 && far_x < 1000000.0 && far_y < 1000000.0) { return }
+    let (half_x,half_y) = (far_x*0.5,far_y*0.5)
+    for row in top..bottom {
+        let py = row.to_f64()+0.5
+        let (u0,v0) = (back.kx*py+back.tx,back.sy*py+back.ty)
+        // Only the part of the row that is on the picture.
+        let (from,to) = (left.to_f64()+0.5,right.to_f64()+0.5)
+        let (a0,a1) = crossing(u0,back.sx,-half_x,size.w+half_x,from,to)
+        let (b0,b1) = crossing(v0,back.ky,-half_y,size.h+half_y,from,to)
+        let first = within(std.f64.floor(std.f64.max(a0,b0)-0.5),left,right)
+        let end = within(std.f64.ceil(std.f64.min(a1,b1)+0.5),left,right)
+        let at = ((row-c.top)*c.width+first-c.left)*4
+        for col in first..end {
+            let px = col.to_f64()+0.5
+            let (u,v) = (u0+back.sx*px,v0+back.ky*px)
+            let edge = std.f64.min(std.f64.min(u,size.w-u)/far_x,std.f64.min(v,size.h-v)/far_y)+0.5
+            if edge > 0.0 {
+                let pixel = p.sample(u-0.5,v-0.5)
+                let on = if edge >= 1.0 { alpha } else { (alpha.to_f64()*edge).to_u32() }
+                if pixel != 0 { put_pixel(mut c.rgba,at,if on == 255 { pixel } else { scaled(pixel,on) }) }
+            }
+            at += 4
+        }
+    }
+}
+
+/// Where `start + slope * x` is between two limits, for x in a range.
+priv fn crossing(start: f64, slope: f64, low: f64, high: f64, from: f64, to: f64) -> (f64,f64) {
+    if std.f64.abs(slope) < 0.0000001 { return if start >= low && start <= high { (from,to) } else { (to,from) } }
+    let (a,b) = ((low-start)/slope,(high-start)/slope)
+    (std.f64.max(std.f64.min(a,b),from),std.f64.min(std.f64.max(a,b),to))
+}
+
+@inline
+@overflow(wrap)
+priv fn Canvas.sample(p: Canvas, u: f64, v: f64) -> u32 {
+    let x = (std.f64.max(u,0.0)*256.0).to_u64()
+    let y = (std.f64.max(v,0.0)*256.0).to_u64()
+    let (px,py) = (std.num.min(x >> 8,p.width-1),std.num.min(y >> 8,p.height-1))
+    let (fx,fy) = ((x & 255).to_u32(),(y & 255).to_u32())
+    let at = (py*p.width+px)*4
+    let right: u64 = if px+1 < p.width { 4 } else { 0 }
+    let below: u64 = if py+1 < p.height { p.width*4 } else { 0 }
+    let top = blended(std.bytes.load_u32_le(p.rgba,at),std.bytes.load_u32_le(p.rgba,at+right),fx)
+    let bottom = blended(std.bytes.load_u32_le(p.rgba,at+below),std.bytes.load_u32_le(p.rgba,at+below+right),fx)
+    blended(top,bottom,fy)
+}
+
+/// Draws a picture that has the pixels of the frame.
+priv fn Canvas.lay_flat(mut c: Canvas, p: Canvas, x: f64, y: f64, alpha: u32) {
+    let (left,top,right,bottom) = c.room(drawing.Rect.new(x,y,p.width.to_f64(),p.height.to_f64()))
+    if left >= right { return }
+    for row in top..bottom {
+        let from = (((row.to_f64()-y).to_u64())*p.width+(left.to_f64()-x).to_u64())*4
+        let at = ((row-c.top)*c.width+left-c.left)*4
+        for _ in left..right {
+            let pixel = std.bytes.load_u32_le(p.rgba,from)
+            if pixel != 0 { put_pixel(mut c.rgba,at,if alpha == 255 { pixel } else { scaled(pixel,alpha) }) }
+            from += 4
+            at += 4
+        }
+    }
+}
+
+/// How much of a place shows in a region. All is in shares of the whole, which is `w` by `h` pixels large.
+priv fn seen_in(r: slide_motion.Region, x: f64, y: f64, w: f64, h: f64) -> f64 {
+    match r {
+        .Whole(opacity) => opacity
+        .Soft(edge,share) => {
+            let far = match edge { .Left => x, .Right => 1.0-x, .Top => y, .Bottom => 1.0-y }
+            std.f64.clamp((share*(1.0+SOFT_END)-far)/SOFT_END,0.0,1.0)
+        }
+        .Rect(own) => if x >= own.x && y >= own.y && x < own.x+own.w && y < own.y+own.h { 1.0 } else { 0.0 }
+        .Ellipse(own) => in_ellipse(own,x,y,w,h)
+        .AroundEllipse(own) => 1.0-in_ellipse(own,x,y,w,h)
+        .Cut { rect, cuts, count } => {
+            if !(x >= rect.x && y >= rect.y && x < rect.x+rect.w && y < rect.y+rect.h) { return 0.0 }
+            let on: f64 = 1.0
+            for i in 0..count {
+                let length = std.f64.hypot(cuts[i].x/w,cuts[i].y/h)
+                if length > 0.0 { on = std.f64.min(on,std.f64.clamp((cuts[i].limit-cuts[i].x*x-cuts[i].y*y)/length+0.5,0.0,1.0)) }
+            }
+            on
+        }
+    }
+}
+
+priv fn in_ellipse(r: drawing.Rect, x: f64, y: f64, w: f64, h: f64) -> f64 {
+    if !(r.w > 0.0 && r.h > 0.0) { return 0.0 }
+    let (dx,dy) = ((x-r.x)/r.w*2.0-1.0,(y-r.y)/r.h*2.0-1.0)
+    let small = std.f64.min(r.w*w,r.h*h)/2.0
+    std.f64.clamp((1.0-std.f64.hypot(dx,dy))*small+0.5,0.0,1.0)
+}
+
+priv fn region_box(r: slide_motion.Region) -> drawing.Rect {
+    match r { .Rect(own) => own, .Ellipse(own) => own, .Cut { rect, .. } => rect, _ => drawing.Rect.new(0.0,0.0,1.0,1.0) }
+}
+
+/// Puts a picture that has the pixels of the frame over what is there, but only its regions. Those are measured by `area`, which `m`
+/// leads to the frame.
+fn Canvas.reveal(mut c: Canvas, p: Canvas, regions: [slide_motion.Region], area: drawing.Rect, m: drawing.Transform, opacity: f64) {
+    if !(area.w > 0.0 && area.h > 0.0) { return }
+    // From shares of the area to pixels, and back.
+    let on = drawing.Transform.scale(area.w,area.h).then(drawing.Transform.translate(area.x,area.y)).then(m)
+    let .Some(back) = on.inverse() else { return }
+    let (w,h) = (std.f64.hypot(on.sx,on.ky),std.f64.hypot(on.kx,on.sy))
+    let both = Canvas { left: std.num.max(c.left,p.left), top: std.num.max(c.top,p.top), width: 0, height: 0, rgba: [] }
+    let (right,bottom) = (std.num.min(c.left+c.width,p.left+p.width),std.num.min(c.top+c.height,p.top+p.height))
+    if right <= both.left || bottom <= both.top { return }
+    both.width = right-both.left
+    both.height = bottom-both.top
+    for own in regions {
+        let (x0,y0,x1,y1) = both.room(box_of(region_box(own),on))
+        for row in y0..y1 {
+            let py = row.to_f64()+0.5
+            for col in x0..x1 {
+                let pixel = std.bytes.load_u32_le(p.rgba,((row-p.top)*p.width+col-p.left)*4)
+                if pixel == 0 { continue }
+                let px = col.to_f64()+0.5
+                let seen = byte_of(seen_in(own,back.sx*px+back.kx*py+back.tx,back.ky*px+back.sy*py+back.ty,w,h)*opacity)
+                if seen > 0 { put_pixel(mut c.rgba,((row-c.top)*c.width+col-c.left)*4,if seen == 255 { pixel } else { scaled(pixel,seen) }) }
+            }
+        }
+    }
+}
+
+/// An empty canvas for the part of this one that a box covers.
+priv fn Canvas.part(c: Canvas, box: drawing.Rect) -> Canvas {
+    let (left,top,right,bottom) = c.room(box)
+    if left >= right || top >= bottom { return Canvas.clear(c.left,c.top,0,0) }
+    Canvas.clear(left,top,right-left,bottom-top)
+}
+
+/// Puts a part back.
+priv fn Canvas.join(mut c: Canvas, part: Canvas, opacity: f64) { c.lay_flat(part,part.left.to_f64(),part.top.to_f64(),byte_of(opacity)) }
+
+// Slides
+
+/// Leads the pixels of a picture to its place.
+fn onto(p: Canvas, r: drawing.Rect, m: drawing.Transform) -> drawing.Transform {
+    drawing.Transform.scale(r.w/std.num.max(p.width,1).to_f64(),r.h/std.num.max(p.height,1).to_f64()).then(drawing.Transform.translate(r.x,r.y)).then(m)
+}
+
+priv fn Canvas.wear(mut c: Canvas, s: Sprite, worn: [slide_shows.Worn], m: drawing.Transform, opacity: f64) {
+    if opacity < 1.0 && worn.len() > 1 {
+        let part = c.part(box_of(s.rect,m))
+        part.wear(s,worn,m,1.0)
+        c.join(part,opacity)
+        return
+    }
+    for own in worn {
+        match own.look {
+            .Some(i) => if i < s.looks.len() { c.put(s.looks[i].1,onto(s.looks[i].1,s.looks[i].0,m),own.opacity*opacity) }
+            .None => c.put(s.picture,onto(s.picture,s.rect,m),own.opacity*opacity)
+        }
+    }
+}
+
+priv fn Canvas.sprite(mut c: Canvas, s: Sprite, look: slide_shows.Outfit, m: drawing.Transform, opacity: f64) {
+    let split = std.num.min(look.split,look.worn.len())
+    if split == 0 { c.wear(s,look.worn,m,opacity); return }
+    if opacity < 1.0 {
+        let part = c.part(box_of(s.rect,m))
+        part.sprite(s,look,m,1.0)
+        c.join(part,opacity)
+        return
+    }
+    // New letters come as the old ones go.
+    c.wear(s,look.worn[..split],m,1.0-look.share)
+    c.wear(s,look.worn[split..],m,look.share)
+}
+
+/// Where a pose brings what moves with `frame`, or nothing while it can't be seen. Sizes are those of the slide.
+fn moved(pose: slide_motion.Pose, frame: drawing.Rect, w: f64, h: f64) -> Option<drawing.Transform> {
+    let s = pose.scale
+    if !pose.is_visible || !(pose.opacity > 0.0) || s.x == 0.0 || s.y == 0.0 { return .None }
+    let (x,y) = (frame.x+frame.w/2.0,frame.y+frame.h/2.0)
+    let m = drawing.Transform.translate(-x,-y).then(drawing.Transform.scale(std.f64.abs(s.x),std.f64.abs(s.y)))
+    if pose.lean.x != 0.0 || pose.lean.y != 0.0 { m = m.then(drawing.Transform { kx: pose.lean.x, ky: pose.lean.y }) }
+    m = m.then(drawing.Transform.scale(if s.x < 0.0 { -1.0 } else { 1.0 },if s.y < 0.0 { -1.0 } else { 1.0 }))
+    if pose.turn != 0.0 { m = m.then(drawing.Transform.rotate(pose.turn)) }
+    .Some(m.then(drawing.Transform.translate(x+pose.shift.x*w,y+pose.shift.y*h)))
+}
+
+/// One picture with its own movement: a paragraph, a word or a letter.
+priv fn SlidePieces.sprite(p: SlidePieces, mut c: Canvas, s: Sprite, own: slide_shows.Player, m: drawing.Transform, opacity: f64) {
+    let .Some(to) = moved(own.pose,s.frame,p.width,p.height) else { return }
+    let to = to.then(m)
+    let opacity = opacity*own.pose.opacity
+    if !own.pose.is_cut { c.sprite(s,own.outfit,to,opacity); return }
+    let part = c.part(box_of(s.rect,to))
+    part.sprite(s,own.outfit,to,1.0)
+    c.reveal(part,own.pose.regions,s.rect,to,opacity)
+}
+
+priv fn SlidePieces.layer(p: SlidePieces, mut c: Canvas, s: Sprite, own: slide_shows.LayerPlayer, m: drawing.Transform) {
+    if s.bits.is_empty() { p.sprite(mut c,s,own.own,m,1.0); return }
+    let pose: view slide_motion.Pose = own.own.pose
+    let .Some(to) = moved(pose,s.frame,p.width,p.height) else { return }
+    let to = to.then(m)
+    if !pose.is_cut && pose.opacity >= 1.0 {
+        for i in 0..std.num.min(s.bits.len(),own.bits.len()) { p.sprite(mut c,s.bits[i],own.bits[i],to,1.0) }
+        return
+    }
+    let part = c.part(box_of(s.rect,to))
+    for i in 0..std.num.min(s.bits.len(),own.bits.len()) { p.sprite(mut part,s.bits[i],own.bits[i],to,1.0) }
+    if pose.is_cut { c.reveal(part,pose.regions,s.rect,to,pose.opacity) } else { c.join(part,pose.opacity) }
+}
+
+/// The pictures of a shape without the movement of the whole.
+fn SlidePieces.layers(p: SlidePieces, mut c: Canvas, i: u64, m: drawing.Transform) {
+    let own: view slide_shows.ActorPlayer = p.poses.actors[i]
+    let actor: view SlideActor = p.actors[i]
+    for l in 0..std.num.min(actor.layers.len(),own.layers.len()) { p.layer(mut c,actor.layers[l],own.layers[l],m) }
+}
+
+/// A shape in its pose.
+fn SlidePieces.actor(p: SlidePieces, mut c: Canvas, i: u64, m: drawing.Transform, opacity: f64) {
+    let actor: view SlideActor = p.actors[i]
+    let pose: view slide_motion.Pose = p.poses.actors[i].own.pose
+    let .Some(to) = moved(pose,actor.frame,p.width,p.height) else { return }
+    let to = to.then(m)
+    let opacity = opacity*pose.opacity
+    if !pose.is_cut && opacity >= 1.0 { p.layers(mut c,i,to); return }
+    let part = c.part(box_of(actor.area,to))
+    if part.width == 0 { return }
+    p.layers(mut part,i,to)
+    if pose.is_cut { c.reveal(part,pose.regions,actor.area,to,opacity) } else { c.join(part,opacity) }
+}
+
+/// The slide at the moment that its poses were worked out for, without the pieces before `first`.
+fn SlidePieces.draw(p: SlidePieces, mut c: Canvas, first: u64, m: drawing.Transform) {
+    for n in first..p.order.len() {
+        match p.order[n] {
+            .Still(i) => c.put(p.stills[i].picture,onto(p.stills[i].picture,p.stills[i].rect,m),1.0)
+            .Moves(i) => p.actor(mut c,i,m,1.0)
+        }
+    }
+}
+
+// Whole frames
+
+/// The bytes of a band.
+priv fn band_len(width: u64) -> u64 { std.num.max(width,1)*BAND_ROWS*4 }
+
+/// A canvas for one band of a frame, dark or clear.
+priv fn Canvas.band(i: u64, width: u64, bytes: u64, dark: bool) -> Canvas {
+    let c = Canvas.clear(0,i*BAND_ROWS,width,bytes/(width*4))
+    if dark { for n in 0..bytes/4 { c.rgba[n*4+3] = 255 } }
+    c
+}
+
+/// The whole slide, or only what is on it.
+fn SlidePieces.frame(p: SlidePieces, width: u64, height: u64, content: bool) -> Canvas needs { std.tasks.Tasks } {
+    let z = width.to_f64()/std.f64.max(p.width,1.0)
+    let out = Canvas.clear(0,0,width,height)
+    std.tasks.par_for_chunks_mut(mut out.rgba,band_len(width)) { i, mut rows =>
+        let c = Canvas.band(i,width,rows.len(),!content)
+        p.draw(mut c,if content { 1 } else { 0 },drawing.Transform.scale(z,z))
+        let _ = std.slice.copy_bytes(mut rows,c.rgba)
+    }
+    out
+}
+
+/// One slide turning into the next, from pictures of both that have the pixels of the frame. Before the first slide it is dark.
+fn turn_slides(kind: slide_motion.TransitionKind, share: f64, old: Option<Canvas>, new: Canvas) -> Canvas needs { std.tasks.Tasks } {
+    let (width,height) = (new.width,new.height)
+    let (w,h) = (width.to_f64(),height.to_f64())
+    let step = slide_shows.smooth(share)
+    let rest = 1.0-step
+    let regions: Vec<slide_motion.Region> = if kind is .Mask(filter) { filter.regions(share,.Opens) } else { [] }
+    let out = Canvas.clear(0,0,width,height)
+    std.tasks.par_for_chunks_mut(mut out.rgba,band_len(width)) { i, mut rows =>
+        let c = Canvas.band(i,width,rows.len(),true)
+        match kind {
+            // Nothing in between, or a moment of darkness.
+            .Cut { .. } => if share >= 0.5 { c.lay(new,0.0,0.0,1.0) }
+            .Fade { through_black: true } => {
+                if share < 0.5 { c.lay_if(old,0.0,0.0,1.0-share*2.0) }
+                c.lay(new,0.0,0.0,share*2.0-1.0)
+            }
+            .Mask(_) => {
+                c.lay_if(old,0.0,0.0,1.0)
+                c.reveal(new,regions,drawing.Rect.new(0.0,0.0,w,h),drawing.Transform.identity(),1.0)
+            }
+            .Push(edge) => {
+                let (x,y) = away(edge,w,h)
+                c.lay_if(old,-x*step,-y*step,1.0)
+                c.lay(new,x*rest,y*rest,1.0)
+            }
+            .Cover(way) => {
+                c.lay_if(old,0.0,0.0,1.0)
+                c.lay(new,-way.x.to_f64()*rest*w,-way.y.to_f64()*rest*h,1.0)
+            }
+            .Uncover(way) => {
+                c.lay(new,0.0,0.0,1.0)
+                c.lay_if(old,way.x.to_f64()*step*w,way.y.to_f64()*step*h,1.0)
+            }
+            .Reveal { from, through_black } => {
+                // Through black, one is gone before the other comes.
+                let (x,y) = away(from,w,h)
+                c.lay_if(old,-x*step*DRIFT,-y*step*DRIFT,if through_black { 1.0-share*2.0 } else { 1.0 })
+                c.lay(new,x*rest*DRIFT,y*rest*DRIFT,if through_black { share*2.0-1.0 } else { share })
+            }
+            .Zoom { inward: true } => {
+                c.lay_if(old,0.0,0.0,1.0)
+                c.put(new,around_middle(w,h,std.f64.max(step,0.01)),share*3.0)
+            }
+            .Zoom { inward: false } => {
+                c.lay(new,0.0,0.0,1.0)
+                if old is .Some(own) && rest > 0.01 { c.put(own,around_middle(w,h,rest),3.0-share*3.0) }
+            }
+            _ => {
+                c.lay_if(old,0.0,0.0,1.0)
+                c.lay(new,0.0,0.0,share)
+            }
+        }
+        let _ = std.slice.copy_bytes(mut rows,c.rgba)
+    }
+    out
+}
+
+priv fn Canvas.lay(mut c: Canvas, p: Canvas, x: f64, y: f64, opacity: f64) { c.put(p,drawing.Transform.translate(x,y),opacity) }
+
+priv fn Canvas.lay_if(mut c: Canvas, p: Option<Canvas>, x: f64, y: f64, opacity: f64) { if p is .Some(own) { c.lay(own,x,y,opacity) } }
+
+/// How far from its place something is that comes from an edge.
+priv fn away(edge: slide_motion.Edge, w: f64, h: f64) -> (f64,f64) {
+    match edge { .Left => (-w,0.0), .Right => (w,0.0), .Top => (0.0,-h), .Bottom => (0.0,h) }
+}
+
+priv fn around_middle(w: f64, h: f64, size: f64) -> drawing.Transform {
+    drawing.Transform.scale(size,size).then(drawing.Transform.translate(w*(1.0-size)/2.0,h*(1.0-size)/2.0))
+}
+
+/// A moment of a transition that bends the picture.
+fn bent(kind: slide_motion.ShadeKind, m: Bend) -> Canvas needs { std.tasks.Tasks } {
+    let (width,height) = (m.old.width,m.old.height)
+    let out = Canvas.clear(0,0,width,height)
+    std.tasks.par_for_chunks_mut(mut out.rgba,band_len(width)) { i, mut rows =>
+        let c = Canvas.band(i,width,rows.len(),true)
+        for y in 0..c.height {
+            for x in 0..width {
+                let color = bend(m,kind,v2((x.to_f32()+0.5)/width.to_f32(),((y+c.top).to_f32()+0.5)/height.to_f32()))
+                let at = (y*width+x)*4
+                c.rgba[at] = tone(color.r)
+                c.rgba[at+1] = tone(color.g)
+                c.rgba[at+2] = tone(color.b)
+            }
+        }
+        let _ = std.slice.copy_bytes(mut rows,c.rgba)
+    }
+    out
+}
+
+@inline
+priv fn tone(x: f32) -> u8 { (std.f32.min(std.f32.max(x,0.0),1.0)*255.0+0.5).to_u8() }
+
+// A morph
+
+struct MorphPassage { way: slide_shows.Passage, pictures: Vec<Canvas> }
+
+/// A shape that both slides have, by its numbers there, and its looks on the way.
+struct MorphPair { from: u64, to: u64, passages: Vec<MorphPassage> }
+
+/// Every shape on both slides goes from its old place to the new one, and its look changes over.
+fn morphed(old: SlidePieces, new: SlidePieces, pairs: Vec<MorphPair>, share: f64, width: u64, height: u64) -> Canvas needs { std.tasks.Tasks } {
+    let (old_z,new_z) = (width.to_f64()/std.f64.max(old.width,1.0),width.to_f64()/std.f64.max(new.width,1.0))
+    let (from,to) = (drawing.Transform.scale(old_z,old_z),drawing.Transform.scale(new_z,new_z))
+    let out = Canvas.clear(0,0,width,height)
+    std.tasks.par_for_chunks_mut(mut out.rgba,band_len(width)) { i, mut rows =>
+        let c = Canvas.band(i,width,rows.len(),true)
+        for s in old.stills { c.put(s.picture,onto(s.picture,s.rect,from),1.0) }
+        for s in new.stills { c.put(s.picture,onto(s.picture,s.rect,to),share) }
+        for i in 0..old.actors.len() { if (pairs.find_index { p => p.from == i }).is_none() { old.actor(mut c,i,from,1.0-share) } }
+        for i in 0..new.actors.len() {
+            let at = pairs.find_index { p => p.to == i } ?? pairs.len()
+            // A shape that was hidden on the old slide appears where it belongs.
+            if at == pairs.len() || !old.poses.actors[pairs[at].from].own.pose.is_visible { new.actor(mut c,i,to,share); continue }
+            morph_shape(mut c,old,new,pairs[at],share,old_z,new_z)
+        }
+        let _ = std.slice.copy_bytes(mut rows,c.rgba)
+    }
+    out
+}
+
+/// A point of the slide in pixels, after a pose.
+priv fn middle_of(p: SlidePieces, pose: slide_motion.Pose, frame: drawing.Rect, z: f64) -> (f64,f64) {
+    ((frame.x+frame.w/2.0+pose.shift.x*p.width)*z,(frame.y+frame.h/2.0+pose.shift.y*p.height)*z)
+}
+
+priv fn morph_shape(mut c: Canvas, old: SlidePieces, new: SlidePieces, pair: MorphPair, share: f64, old_z: f64, new_z: f64) {
+    let (a,b): (view SlideActor,view SlideActor) = (old.actors[pair.from],new.actors[pair.to])
+    let (start,end): (view slide_shows.ActorPlayer,view slide_shows.ActorPlayer) = (old.poses.actors[pair.from],new.poses.actors[pair.to])
+    if !end.own.pose.is_visible { return }
+    let step = slide_shows.smooth(share)
+    let (ax,ay) = middle_of(old,start.own.pose,a.frame,old_z)
+    let (bx,by) = middle_of(new,end.own.pose,b.frame,new_z)
+    let to = drawing.Transform.translate(ax+(bx-ax)*step,ay+(by-ay)*step)
+    // The short way around.
+    let turn = std.f64.rem_euclid(end.own.pose.turn+b.rotation-start.own.pose.turn-a.rotation+180.0,360.0)-180.0
+    // What the slides draw is enough when no animation has changed it.
+    if !pair.passages.is_empty() && start.is_at_rest() && end.is_at_rest() {
+        let m = drawing.Transform.scale(new_z,new_z).then(drawing.Transform.rotate(start.own.pose.turn+a.rotation+turn*step)).then(to)
+        for own in pair.passages {
+            let seen = own.way.at(share)
+            for shown in [seen.first,seen.second] {
+                if shown is .Some(look) && look.look < own.pictures.len() { c.put(own.pictures[look.look],onto(own.pictures[look.look],look.rect,m),look.opacity) }
+            }
+        }
+        return
+    }
+    let (sa,sb) = (start.own.pose.scale,end.own.pose.scale)
+    let (w0,h0,w1,h1) = (a.body.w*sa.x*old_z,a.body.h*sa.y*old_z,b.body.w*sb.x*new_z,b.body.h*sb.y*new_z)
+    let (w,h) = (w0+(w1-w0)*step,h0+(h1-h0)*step)
+    // Each look stays whole until the other one covers it.
+    morph_look(mut c,old,pair.from,old_z,w,h,start.own.pose.turn+turn*step,to,2.0-share*2.0)
+    morph_look(mut c,new,pair.to,new_z,w,h,end.own.pose.turn+turn*(step-1.0),to,share*2.0)
+}
+
+/// The look of a shape on one of the slides, stretched to a size in pixels.
+priv fn morph_look(mut c: Canvas, p: SlidePieces, i: u64, z: f64, w: f64, h: f64, turn: f64, to: drawing.Transform, opacity: f64) {
+    let actor: view SlideActor = p.actors[i]
+    let on = std.f64.clamp(opacity,0.0,1.0)*p.poses.actors[i].own.pose.opacity
+    if on <= 0.0 { return }
+    let f = actor.frame
+    // The sides that are stretched are those of the shape, which may be turned.
+    let m = drawing.Transform.translate(-f.x-f.w/2.0,-f.y-f.h/2.0).then(drawing.Transform.rotate(-actor.rotation))
+        .then(drawing.Transform.scale(stretch(w,actor.body.w,z),stretch(h,actor.body.h,z))).then(drawing.Transform.rotate(actor.rotation+turn)).then(to)
+    if on >= 1.0 { p.layers(mut c,i,m); return }
+    let part = c.part(box_of(actor.area,m))
+    p.layers(mut part,i,m)
+    c.join(part,on)
+}
+
+/// Pixels for a point. A line has no height to stretch.
+priv fn stretch(to: f64, own: f64, z: f64) -> f64 { if own*z > 0.5 { to/own } else { z } }

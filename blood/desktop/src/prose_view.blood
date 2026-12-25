@@ -218,7 +218,7 @@ fn prose(s: State, mut v: ui.View<Msg>, p: Paint, blocks: Vec<Block>, from: u64,
 }
 
 fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: Prose, plain: Type) {
-    let indent = if b.kind is .Heading { 0.0 } else { std.num.min(b.level,8).to_f32()*26.0 }
+    let indent = if b.kind is .Heading { 0.0 } else { std.num.min(b.level,8).to_f32()*32.0 }
     let room = std.num.max(40.0,how.width-indent-if b.quoted { 14.5 } else { 0.0 })
     let t = if b.quoted { Type { ink: p.dim, ..plain } } else { plain }
     if b.quoted {
@@ -230,8 +230,8 @@ fn prose_block(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: 
     }
     if b.mark == "" && !(b.kind is .Check) && indent == 0.0 { block_body(s,mut v,p,b,at,how,t); return }
     v.row("item",ui.Box {}) { mut v =>
-        v.row("mark",ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: t.height }, align: .Center, justify: .End, pad: ui.Insets { right: 10.0 } }) { mut v =>
-            if b.kind is .Check { check_mark(mut v,p,b.done) }
+        v.row("mark",ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: t.height }, align: .Center, justify: .End, pad: ui.Insets { right: if b.mark == "•" { 15.0 } else { 6.0 } } }) { mut v =>
+            if b.kind is .Check { tick(mut v,p,b.done) }
             else if b.mark == "•" { v.rect("dot",ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(p.dim), corners: .Circle }) }) }
             else if b.mark != "" { caption(mut v,"number",b.mark,p.dim,t.size,0,false) }
         }
@@ -245,13 +245,6 @@ priv fn preparing(mut v: ui.View<Msg>, p: Paint) {
     v.row("preparing",ui.Box { style, h: .Fixed { pt: 64.0 }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
         symbol(mut v,"icon","sparkles",15.0,p.dim)
         caption(mut v,"words","Creating visual…",p.dim,14.0,0,false)
-    }
-}
-
-fn check_mark(mut v: ui.View<Msg>, p: Paint, done: bool) {
-    let style = v.style(ui.Style { bg: .Some(if done { p.strong } else { p.soft }), radius: 4.0, border: .Some(if done { p.strong } else { p.edge_strong }), border_w: 1.0 })
-    v.row("box",ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style, align: .Center, justify: .Center }) { mut v =>
-        if done { symbol(mut v,"tick","check",11.0,p.on_strong) }
     }
 }
 

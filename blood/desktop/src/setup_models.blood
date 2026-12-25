@@ -340,7 +340,7 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
             v.row("local-actions",ui.Box { gap: 6.0 }) { mut v =>
                 action(mut v,p,"check","Check server",.Soft,.SetupModel(.CheckStudio))
                 if s.setup_models.studio == .Startable {
-                    action(mut v,p,"start","Start server",.Soft,.SetupModel(.StartStudio))
+                    action(mut v,p,"start","Start server",.Soft,.SetupModel(.StartStudio),.Small)
                 }
             }
         }

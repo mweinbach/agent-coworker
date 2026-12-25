@@ -70,17 +70,18 @@ fn limited_switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Fl
 priv fn faded(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId { v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.4 } }) }
 
 /// A button with an optional icon, which can be out of reach for now.
-fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
+fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, enabled: bool, move msg: Msg, size: Size = .Regular) {
+    let small = size is .Small
     let (bg,ink) = tone_colors(p,tone)
     let style = v.style(ui.Style {
-        bg: .Some(bg), radius: 8.0, opacity: if enabled { 1.0 } else { 0.4 },
-        hover_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.strong_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }) },
-        pressed_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.strong } else { p.pressed }) },
+        bg: .Some(bg), radius: if small { 7.0 } else { 8.0 }, opacity: if enabled { 1.0 } else { 0.4 },
+        hover_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.send_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }) },
+        pressed_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.send } else { p.pressed }) },
     })
-    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: size.height() }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(if small { 10.0 } else { 12.0 },0.0) }) { mut v =>
         if enabled { v.on_click(move msg) }
-        if name != "" { symbol(mut v,"icon",name,15.0,ink) }
-        caption(mut v,"label",label,ink,13.0,1,false)
+        if name != "" { symbol(mut v,"icon",name,if small { 14.0 } else { 16.0 },ink) }
+        caption(mut v,"label",label,ink,if small { 12.0 } else { 14.0 },if tone is .Muted { 0 } else { 1 },false)
     }
 }
 
@@ -88,7 +89,7 @@ fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: T
 fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { p.soft }), radius: 9.0 })
     let wide: f32 = 0.0
-    for l in labels { wide = std.num.max(wide,v.measure_text(l,font(13.0,1))+28.0) }
+    for l in labels { wide = std.num.max(wide,v.measure_text(l,font(14.0,0))+28.0) }
     let even = wide*labels.len().to_f32() < std.num.min(560.0,page_width(v))
     v.stack(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, pad: ui.Insets.all(3.0) }) { mut v =>
         let chosen = ui.Style { bg: .Some(p.input), border: .Some(p.edge), border_w: 1.0, radius: 6.0 }
@@ -105,7 +106,7 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
                 let on = i == at
                 let style = if on && !even { chosen } else { ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if on { .None } else { .Some(ui.Color.over_srgb(if p.dark { p.well } else { p.soft },p.text,0.06)) }, radius: 6.0 } }
                 style.color = .Some(if on { p.text } else { p.dim })
-                style.font = font(13.0,1)
+                style.font = font(14.0,0)
                 style.text_trim = .Cap
                 style.text_align = .Some(.Center)
                 style.pad = ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0)

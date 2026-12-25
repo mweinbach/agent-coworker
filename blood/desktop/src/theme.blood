@@ -25,7 +25,7 @@ struct Paint {
     soft: ui.Color, pressed: ui.Color,
     /// Hairlines between rows, the edge of a card and a stronger edge.
     hairline: ui.Color, edge: ui.Color, edge_strong: ui.Color,
-    accent_soft: ui.Color, focus: ui.Color, send: ui.Color,
+    accent_soft: ui.Color, focus: ui.Color, send: ui.Color, send_hover: ui.Color,
     warning: ui.Color, info: ui.Color,
     scrim: ui.Color, code: ui.Color, marked: ui.Color,
 }
@@ -93,7 +93,7 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
     let shared = Paint {
         dark, ground: ui.Color.clear(), shade: accent, contrast, accent: ink, strong, strong_hover: ui.Color.over_srgb(strong,color(0),0.08), on_strong: color(0xffffff),
         accent_soft: ink.with_alpha(if dark { if contrast { 0.17 } else { 0.12 } } else if contrast { 0.14 } else { 0.10 }),
-        marked: ink.with_alpha(if dark { 0.28 } else { 0.24 }), focus: color(focus), send: color(send),
+        marked: ink.with_alpha(if dark { 0.28 } else { 0.24 }), focus: color(focus), send: color(send), send_hover: ui.Color.over_srgb(color(send),color(0),0.08),
         bg: color(0x262624), well: color(0x1f1e1d), panel: color(0x2a2927), rim: color(0x454340),
         text: color(0xf5f4ef), dim: color(0xb5b3ab), faint: color(0xa9a79f), hover: wash(0xffffff,veil), select: wash(0xffffff,0.08),
         green: color(0x5ecc7e), danger: color(0xf99e9a), warning: color(0xf3b01d), info: color(0x6aacfa),
@@ -232,7 +232,7 @@ enum Tone { Quiet, Soft, Primary, Danger, Border, Accent, Muted }
 
 fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
     match tone {
-        .Primary => (p.strong,p.on_strong)
+        .Primary => (p.send,p.on_strong)
         .Danger => (p.soft,p.danger)
         .Accent => (ui.Color.clear(),p.accent)
         .Quiet => (ui.Color.clear(),p.text)
@@ -242,38 +242,48 @@ fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
     }
 }
 
-fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
+@derive(Copy,Eq)
+enum Size { Small, Regular }
+
+fn Size.height(s: Size) -> f32 { if s is .Small { 26.0 } else { CONTROL } }
+
+/// The letters of a button. Those of quiet ones are lighter.
+fn button_font(tone: Tone, small: bool) -> ui.Font { font(if small { 12.0 } else { 14.0 },if tone is .Muted { 0 } else { 1 }) }
+
+fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone, size: Size = .Regular) -> ui.StyleId {
+    let small = size is .Small
     let (bg,fg) = tone_colors(p,tone)
     v.style(ui.Style {
-        bg: .Some(bg), color: .Some(fg), font: font(13.0,1), text_trim: .Cap,
-        hover_bg: .Some(if tone == .Primary { p.strong_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }),
-        pressed_bg: .Some(if tone == .Primary { p.strong } else { p.pressed }),
+        bg: .Some(bg), color: .Some(fg), font: button_font(tone,small), text_trim: .Cap,
+        hover_bg: .Some(if tone == .Primary { p.send_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }),
+        pressed_bg: .Some(if tone == .Primary { p.send } else { p.pressed }),
         border: .Some(p.rim), border_w: if tone == .Border { 1.0 } else { 0.0 },
-        radius: 8.0, pad: ui.Insets.xy(12.0,0.0),
+        radius: if small { 7.0 } else { 8.0 }, pad: ui.Insets.xy(if small { 10.0 } else { 12.0 },0.0),
     })
 }
 
-fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move msg: Msg) {
-    let style = tone_style(mut v,p,tone)
-    v.button_box(key,label,.Hug,.Fixed { pt: CONTROL },style,move msg)
+fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move msg: Msg, size: Size = .Regular) {
+    let style = tone_style(mut v,p,tone,size)
+    v.button_box(key,label,.Hug,.Fixed { pt: size.height() },style,move msg)
 }
 
 /// The same button while it does nothing.
 fn action_off(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone = .Primary) {
     let (bg,fg) = tone_colors(p,tone)
     let style = v.style(ui.Style { bg: .Some(bg), radius: 8.0, opacity: 0.45 })
-    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"label",label,fg,13.0,1,false) }
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"label",label,fg,14.0,1,false) }
     v.describe(ui.DISABLED,"")
 }
 
 /// A labelled button with an icon before or after its text.
-fn action_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, move msg: Msg, trailing: bool = false) {
-    let style = tone_style(mut v,p,tone)
+fn action_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, move msg: Msg, size: Size = .Regular, trailing: bool = false) {
+    let style = tone_style(mut v,p,tone,size)
     let (_,ink) = tone_colors(p,tone)
-    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+    let small = size is .Small
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: size.height() }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(if small { 10.0 } else { 12.0 },0.0) }) { mut v =>
         v.on_click(move msg)
-        if !trailing { symbol(mut v,"icon",name,15.0,ink) }
-        caption(mut v,"label",label,ink,13.0,1,false)
+        if !trailing { symbol(mut v,"icon",name,if small { 14.0 } else { 16.0 },ink) }
+        caption(mut v,"label",label,ink,if small { 12.0 } else { 14.0 },if tone is .Muted { 0 } else { 1 },false)
         if trailing { symbol(mut v,"icon",name,14.0,ink) }
     }
 }

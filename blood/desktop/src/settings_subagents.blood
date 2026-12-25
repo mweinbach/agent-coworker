@@ -218,10 +218,10 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"limits","Multi-agent limits","Applies to every workflow run in this workspace.",0.0) { mut v => nothing(mut v) }
     setting(mut v,p,"limit",Setting { title: "Concurrent workflow agents", first: true, wide: 260.0, about: "How many child agents one workflow run may have in flight (1–16). Lower this for local models to avoid exhausting request pools." }) { mut v =>
         v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            press(mut v,p,"less","","-",.Soft,open && limit > 1,.Set(.Agents(.Limit(limit-std.num.min(limit,1)))))
+            press(mut v,p,"less","","-",.Soft,open && limit > 1,.Set(.Agents(.Limit(limit-std.num.min(limit,1)))),.Small)
             form_field(s,mut v,p,"concurrent","Concurrent workflow agents",68.0)
-            press(mut v,p,"more","","+",.Soft,open && limit < 16,.Set(.Agents(.Limit(limit+1))))
-            press(mut v,p,"apply","","Apply",.Soft,open && s.pages.changed("concurrent"),.Set(.Agents(.ApplyLimit)))
+            press(mut v,p,"more","","+",.Soft,open && limit < 16,.Set(.Agents(.Limit(limit+1))),.Small)
+            press(mut v,p,"apply","","Apply",.Soft,open && s.pages.changed("concurrent"),.Set(.Agents(.ApplyLimit)),.Small)
         }
     }
     spacer(mut v,"above-scope",20.0)
@@ -269,10 +269,10 @@ priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: SavedHelper, i: u
     let open = s.link == .Open
     item_row(mut v,p,h.key(),(h.name.clone(),about),marks,if h.fixed() { 200.0 } else { 330.0 }) { mut v =>
         if !h.folder && !h.fixed() { limited_switch(mut v,p,"here","Enable ${h.name} in workspace",Flip { on: !h.off_here, can: open },.Set(.Agents(.Here(h.id.clone(),h.off_here)))) }
-        if !h.fixed() { press(mut v,p,"edit","","Edit",.Soft,open,.Set(.Agents(.Edit(i)))) }
-        press(mut v,p,"copy","copy",if h.folder { "Copy global" } else { "Copy local" },.Quiet,open,.Set(.Agents(.Copy(i))))
+        if !h.fixed() { press(mut v,p,"edit","","Edit",.Soft,open,.Set(.Agents(.Edit(i))),.Small) }
+        press(mut v,p,"copy","copy",if h.folder { "Copy global" } else { "Copy local" },.Quiet,open,.Set(.Agents(.Copy(i))),.Small)
         press(mut v,p,"delete","trash-2","Delete",.Quiet,open && !h.fixed() && !h.built_in,
-            ask_first("Delete subagent","Delete the \"${h.name}\" subagent? This subagent will be permanently removed.","Delete",true,.Set(.Agents(.Delete(h.id.clone(),h.folder)))))
+            ask_first("Delete subagent","Delete the \"${h.name}\" subagent? This subagent will be permanently removed.","Delete",true,.Set(.Agents(.Delete(h.id.clone(),h.folder)))),.Small)
     }
 }
 

@@ -83,15 +83,15 @@ priv fn approval_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room
     if d.sent { receipt(mut v,p); return }
     let sandboxed = d.sandboxed()
     let (no,yes) = if sandboxed { ("Keep blocked","Run with full access") } else { ("Deny","Approve") }
-    let words = v.measure_text(no,font(13.0,1))+v.measure_text(yes,font(13.0,1))+70.0
+    let words = v.measure_text(no,font(12.0,1))+v.measure_text(yes,font(12.0,1))+62.0
     // Beside the buttons when there is room to read.
     let beside = room-words >= 156.0
     if why != "" && !beside { set_text(mut v,"why-above",why,p.small(p.dim),room) }
     v.row("actions",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
         if why != "" && beside { v.col("why",ui.Box { pad: ui.Insets { right: 6.0 } }) { mut v => set_text(mut v,"text",why,p.small(p.dim),room-words) } }
         else { v.space() }
-        action(mut v,p,"deny",no,.Soft,.Approve(d.ticket,false))
-        action(mut v,p,"allow",yes,if sandboxed || d.risky() { .Danger } else { .Primary },.Approve(d.ticket,true))
+        action(mut v,p,"deny",no,.Soft,.Approve(d.ticket,false),.Small)
+        action(mut v,p,"allow",yes,if sandboxed || d.risky() { .Danger } else { .Primary },.Approve(d.ticket,true),.Small)
     }
 }
 
@@ -143,11 +143,11 @@ priv fn ask_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32
     v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,ui.FieldSpec { style: look },answer_field)
     if ready { v.on_key(.Enter,ui.Mods {},.Answer(d.ticket,if last { .Send } else { .Next })) }
     v.row("actions",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        if d.step > 0 { action(mut v,p,"back","Back",.Muted,.Answer(d.ticket,.Back)) }
+        if d.step > 0 { action(mut v,p,"back","Back",.Muted,.Answer(d.ticket,.Back),.Small) }
         v.space()
-        action(mut v,p,"skip","Skip",.Soft,.Answer(d.ticket,.Skip))
+        action(mut v,p,"skip","Skip",.Soft,.Answer(d.ticket,.Skip),.Small)
         let word = if last { "Send" } else { "Next" }
-        if ready { action(mut v,p,"next",word,.Primary,.Answer(d.ticket,if last { .Send } else { .Next })) } else { action_off(mut v,p,"next",word) }
+        if ready { action(mut v,p,"next",word,.Primary,.Answer(d.ticket,if last { .Send } else { .Next }),.Small) } else { action_off(mut v,p,"next",word) }
     }
 }
 

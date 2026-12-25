@@ -426,7 +426,7 @@ fn chat_window_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
         caption(mut v,"title",if s.active == "" { "Chat unavailable" } else { s.page_title() },q.text,14.0,1,true)
         if project != "" && room >= 400.0 { caption(mut v,"project",shorten(project,(room*0.28/6.6).to_u64()),q.dim,13.0,0,false) }
         if room < 250.0 { glyph(mut v,q,"main","side-popout","Open in main window",false,.Window(.ToMain)) }
-        else { action(mut v,q,"main","Open in main",.Quiet,.Window(.ToMain)) }
+        else { action(mut v,q,"main","Open in main",.Quiet,.Window(.ToMain),.Small) }
     }
 }
 

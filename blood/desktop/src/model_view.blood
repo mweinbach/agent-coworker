@@ -62,7 +62,7 @@ priv fn provider_rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, narro
             }
         }
         hairline(mut v,"over-manage",p)
-        v.col("foot",ui.Box { pad: ui.Insets.all(8.0) }) { mut v => action_icon(mut v,p,"manage","settings","Manage…",.Muted,.Settings(.Models)) }
+        v.col("foot",ui.Box { pad: ui.Insets.all(8.0) }) { mut v => action_icon(mut v,p,"manage","settings","Manage…",.Muted,.Settings(.Models),.Small) }
     }
 }
 

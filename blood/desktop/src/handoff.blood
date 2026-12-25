@@ -261,7 +261,7 @@ fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, on: bool, move
         v.describe(if on { ui.CHECKED } else { 0 },"")
         v.row("look",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
             v.decorative()
-            check_mark(mut v,p,on)
+            tick(mut v,p,on)
             caption(mut v,"words",words,p.dim,14.0,0,false)
         }
     }

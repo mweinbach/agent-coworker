@@ -595,13 +595,13 @@ priv fn slides_footer(d: Slides, mut v: ui.View<Msg>, p: Paint, width: f32) {
         action(mut v,p,"save-as","Save As…",.Quiet,.Slides(.File(.SaveAs)))
         let label = if busy { "Saving…" } else if d.file.saves_copy() { "Save as new file" } else { "Save" }
         if busy || !dirty && !d.file.saves_copy() {
-            let style = v.style(ui.Style { bg: .Some(p.tint(p.strong,0.45)), radius: 8.0 })
+            let style = v.style(ui.Style { bg: .Some(p.tint(p.send,0.45)), radius: 8.0 })
             v.row("save",ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-                caption(mut v,"word",label,ui.Color.over_srgb(p.tint(p.strong,0.45),p.on_strong,0.45),13.0,1,false)
+                caption(mut v,"word",label,ui.Color.over_srgb(p.tint(p.send,0.45),p.on_strong,0.45),13.0,1,false)
             }
         } else {
             let style = v.style(ui.Style {
-                bg: .Some(p.strong), hover_bg: .Some(p.strong_hover), pressed_bg: .Some(p.strong), color: .Some(p.on_strong),
+                bg: .Some(p.send), hover_bg: .Some(p.send_hover), pressed_bg: .Some(p.send), color: .Some(p.on_strong),
                 font: font(13.0,1), text_trim: .Cap, radius: 8.0, pad: ui.Insets.xy(10.0,0.0),
             })
             v.button_box("save",label,.Hug,.Fixed { pt: TOOL },style,.Slides(.File(.Save)))

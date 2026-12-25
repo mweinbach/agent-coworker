@@ -206,7 +206,7 @@ priv fn context_usage(s: State, c: UsageCount, mut v: ui.View<Msg>, p: Paint) {
 fn cap_reached(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("capped",ui.Box { align: .Center, h: .Fixed { pt: 32.0 } }) { mut v =>
         caption(mut v,"words","Hard cap reached",p.danger,14.0,0,true)
-        if s.can_edit_budget() { action(mut v,p,"clear","Clear cap",.Danger,.Usage(.DropStop(s.generation))) }
+        if s.can_edit_budget() { action(mut v,p,"clear","Clear cap",.Danger,.Usage(.DropStop(s.generation)),.Small) }
     }
 }
 

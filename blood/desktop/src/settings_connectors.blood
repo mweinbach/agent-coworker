@@ -16,7 +16,7 @@ fn connectors_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     let o = s.pages.servers
     let open = s.link == .Open
     section_header(mut v,p,"servers","Custom connectors","Connect remote HTTP/SSE MCP servers or run local stdio tools.",0.0) { mut v =>
-        if !o.list.is_empty() { press(mut v,p,"add","plus","Add connector",.Primary,open,.Set(.Server(.New))) }
+        if !o.list.is_empty() { press(mut v,p,"add","plus","Add connector",.Primary,open,.Set(.Server(.New)),.Small) }
     }
     if s.link == .Open && !(s.defaults.mcp && s.has_mcp()) {
         spacer(mut v,"above-off",8.0)
@@ -63,9 +63,9 @@ priv fn connector_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
             v.col("names",ui.Box {}) { mut v => name_flow(mut v,p,c.name,marks,whole-74.0-if below { 0.0 } else { needs+12.0 }) }
         }
         v.row("controls",ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: if below { 70.0 } else { 0.0 } } }) { mut v =>
-            if c.wants_sign_in() { press(mut v,p,"sign-in","","Authenticate",.Soft,can,.Set(.Server(.SignIn(i)))) }
+            if c.wants_sign_in() { press(mut v,p,"sign-in","","Authenticate",.Soft,can,.Set(.Server(.SignIn(i))),.Small) }
             limited_switch(mut v,p,"on","Enable ${c.name}",Flip { on: c.enabled, can },.Set(.Server(.Switch(i))))
-            if c.editable() { press(mut v,p,"edit","","Edit",.Quiet,can,.Set(.Server(.Edit(i)))) }
+            if c.editable() { press(mut v,p,"edit","","Edit",.Quiet,can,.Set(.Server(.Edit(i))),.Small) }
         }
         v.end(move row)
         if open { connector_body(s,mut v,p,i,can,said) }
@@ -102,20 +102,20 @@ priv fn connector_body(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, can: boo
             if o.about != "" { page_text(mut v,"how",o.about,p.dim) }
             if o.url != "" {
                 v.row("page",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    if safe_link(o.url) { press(mut v,p,"open","external-link","Open sign-in page",.Primary,true,.OpenUrl(o.url.clone())) }
-                    press(mut v,p,"copy","copy","Copy link",.Soft,true,.Set(.Server(.CopyPage)))
+                    if safe_link(o.url) { press(mut v,p,"open","external-link","Open sign-in page",.Primary,true,.OpenUrl(o.url.clone()),.Small) }
+                    press(mut v,p,"copy","copy","Copy link",.Soft,true,.Set(.Server(.CopyPage)),.Small)
                 }
             }
             v.row("code",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 form_field(s,mut v,p,"secret connector code","Paste OAuth callback URL or code...",std.num.min(280.0,room-90.0))
-                press(mut v,p,"send","","Continue",.Soft,can && s.pages.text("secret connector code").trim() != "",.Set(.Server(.SendCode(i))))
+                press(mut v,p,"send","","Continue",.Soft,can && s.pages.text("secret connector code").trim() != "",.Set(.Server(.SendCode(i))),.Small)
             }
         }
         if c.auth == "api_key" || c.mode == "api_key" {
             let form = "secret connector $key"
             v.row("key",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 secret_field(s,mut v,p,form,"Paste API key...",std.num.min(292.0,room-90.0))
-                press(mut v,p,"save","","Save key",.Soft,can && s.pages.text(form).trim() != "",.Set(.Server(.SaveKey(i))))
+                press(mut v,p,"save","","Save key",.Soft,can && s.pages.text(form).trim() != "",.Set(.Server(.SaveKey(i))),.Small)
             }
         }
     }
@@ -216,7 +216,7 @@ fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         marks.push(if x.reachable { ("Connected",.Good) } else { ("Directory",.Plain) })
         let link = safe_link(x.url)
         item_row(mut v,p,"app ${x.id}",(x.name.clone(),if x.about == "" { x.id.clone() } else { "${x.id}\n${x.about}" }),marks,44.0+if link { buttons_width(mut v,["Manage in ChatGPT"]) } else { 0.0 }) { mut v =>
-            if link { press(mut v,p,"manage","","Manage in ChatGPT",.Quiet,true,.OpenUrl(x.url.clone())) }
+            if link { press(mut v,p,"manage","","Manage in ChatGPT",.Quiet,true,.OpenUrl(x.url.clone()),.Small) }
             limited_switch(mut v,p,"on","Enable ${x.name}",Flip { on: x.enabled, can: s.link == .Open && x.reachable && !s.busy_with(x.id) },.Set(.Server(.App(x.id.clone(),!x.enabled))))
         }
     }

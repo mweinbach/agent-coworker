@@ -46,14 +46,14 @@ test "a menu that opens or leaves takes no press from the page once it is closed
         a.show(s)
         let list = in_window("shell").child("side").child("pane").child("sidebar").child("navigation")
         let row = list.child("project-${s.root}").child("tree").child("chats").child("chat-research")
-        let .Some(_) = a.press(mut s,row,RIGHT) else { return }
+        assert a.press(mut s,row,RIGHT) is .Some(_)
         assert s.popup.is_open()
         for i in 1..=60 { a.at(mut s,i*8) }
         s.act(.Popup(.Close))
         a.show(s)
         a.at(mut s,488)
         // The picture of the menu still fades here, above the row.
-        let .Some(_) = a.press(mut s,row,0u32) else { return }
+        assert a.press(mut s,row,0u32) is .Some(_)
         assert s.active == "research" && !s.popup.is_open()
     }
 }

@@ -110,8 +110,8 @@ fn State.sheet_do(mut s: State, what: SheetDo) needs { drawing_fonts.FontFiles }
     let place = v.place(v.area())
     let look = v.style_at(v.picked.at)
     match what {
-        .CloseNotice => { s.sheet.notice = ""; return }
-        .Find => { s.sheet.find.open = true; s.sheet.find.focus = true; s.sheet.find.text.select_all(); return }
+        .CloseNotice => { s.sheet.notice = ""; s.sheet.pivots.blocked.clear(); return }
+        .Find => { s.sheet.find.open = true; s.sheet.find.text.select_all(); s.sheet.focus_on = .Some(sheet_key_of("find").child("first").child("what").child("text")); return }
         .FindNext | .FindBack => { s.sheet.next_hit(what == .FindBack); return }
         .FindClose => { s.sheet.find.open = false; return }
         .HideBanner => { s.sheet.hide_banner = true; return }
@@ -645,7 +645,7 @@ fn tab_wide(name: str) -> f32 { std.num.min(26.0+7.6*name.len().to_f32(),190.0) 
 /// Brings the tab of the shown sheet into sight.
 priv fn SheetView.reveal_tab(mut v: SheetView) {
     if v.sheet < v.first_tab { v.first_tab = v.sheet; return }
-    let room = v.size.w-130.0
+    let room = v.wide-130.0
     let wide: f32 = 0.0
     let at = v.sheet
     while true {

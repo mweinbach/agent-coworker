@@ -1,0 +1,460 @@
+/// Forms of the pivot table panel for settings that need more than one answer: filters, sorting by one column, groups,
+/// comparisons, and calculations.
+namespace desktop
+
+@derive(Copy,Eq)
+enum PivotAsk {
+    Filter,
+    /// The order by the values of one column or row.
+    Sort,
+    Group,
+    /// What one of the values is compared with.
+    Compare { at: u64 },
+    /// A calculated field.
+    Field,
+    /// A calculated item.
+    Item,
+}
+
+/// The questions that are answered by typing.
+const PIVOT_TEXTS: [str; 8] = ["value","and","count","by","start","end","name","formula"]
+
+/// An answer to choose, in the words of people and of the operations.
+struct PivotChoice { label: str, value: str }
+
+enum PivotReply {
+    Pick(Vec<PivotChoice>),
+    /// Typed text by its place in `PIVOT_TEXTS`, with an example.
+    Typed { at: u64, example: str },
+    Tick,
+}
+
+struct PivotQuestion { name: str, label: str, reply: PivotReply }
+
+priv fn choice(label: str, value: str) -> PivotChoice { PivotChoice { label: label.clone(), value: value.clone() } }
+
+priv fn pick(name: str, label: str, move choices: Vec<PivotChoice>) -> PivotQuestion { PivotQuestion { name: name.clone(), label: label.clone(), reply: .Pick(choices) } }
+
+priv fn text_place(name: str) -> u64 {
+    for i in 0..PIVOT_TEXTS.len() { if PIVOT_TEXTS[i] == name { return i } }
+    0
+}
+
+priv fn typed(name: str, label: str, example: str) -> PivotQuestion { PivotQuestion { name: name.clone(), label: label.clone(), reply: .Typed { at: text_place(name), example: example.clone() } } }
+
+/// How people read a comparison of dates.
+priv fn date_words(compare: sheet_model.FilterCompare) -> str {
+    match compare {
+        .Less => "is before"
+        .LessOrEqual => "is on or before"
+        .Greater => "is after"
+        .GreaterOrEqual => "is on or after"
+        other => sheet_pivots.compare_words(other)
+    }
+}
+
+priv const COMPARES: [sheet_model.FilterCompare; 14] = [.Equal,.NotEqual,.Greater,.GreaterOrEqual,.Less,.LessOrEqual,.Between,.NotBetween,.BeginsWith,.NotBeginsWith,.EndsWith,.NotEndsWith,.Contains,.NotContains]
+
+priv fn is_about_text(compare: sheet_model.FilterCompare) -> bool { compare is .BeginsWith | .NotBeginsWith | .EndsWith | .NotEndsWith | .Contains | .NotContains }
+
+/// The items of a field that the pivot table shows. The agent can choose among more.
+priv fn item_choices(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) -> Vec<PivotChoice> {
+    let list: Vec<PivotChoice> = []
+    let formats = Option.Some(sheet_model.LabelFormats.new(cache.fields[field.to_u64()].format))
+    for item in pivot.fields[field.to_u64()].items {
+        if item.gone || item.hidden { continue }
+        if list.len() == PIVOT_ITEMS { break }
+        let name = pivot.item_name(cache,field,item,formats)
+        list.push(choice(name,name))
+    }
+    list
+}
+
+priv fn item_named(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, wanted: u32) -> Option<str> {
+    if field.to_u64() >= pivot.fields.len() { return .None }
+    for item in pivot.fields[field.to_u64()].items { if item.item == wanted { return .Some(pivot.item_name(cache,field,item,.None)) } }
+    .None
+}
+
+/// The field with the values that a field groups, or itself.
+priv fn base_field(cache: sheet_model.PivotCache, field: u64) -> u64 { if cache.fields[field].group is .Some(group) { group.base.to_u64() } else { field } }
+
+// Opening a form
+
+fn SheetView.ask_pivot(mut v: SheetView, kind: PivotAsk, field: u32) {
+    let .Some(i) = v.pivot() else { return }
+    if field.to_u64() >= v.page().pivots[i].fields.len() { return }
+    let (picks,texts) = pivot_start(v.page().pivots[i],cache_at(v.book(),v.page().pivots[i]),kind,field)
+    v.pivots.picks = move picks
+    v.pivots.texts.clear()
+    for text in texts {
+        let field_text = ui.TextField {}
+        field_text.set(text)
+        v.pivots.texts.push(move field_text)
+    }
+    v.start_pivot_task(.Ask { kind, field },"","")
+    let focus = ""
+    for question in v.pivot_questions() { if focus == "" && question.reply is .Typed { .. } { focus = question.name.clone() } }
+    if focus != "" { v.focus_on = .Some(pivot_text_key().child(focus)) }
+}
+
+/// The answers that say how things are now.
+priv fn pivot_start(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, kind: PivotAsk, field: u32) -> (std.BTreeMap<str,str>,Vec<str>) {
+    let picks: std.BTreeMap<str,str> = std.BTreeMap.new()
+    let texts: Vec<str> = []
+    for _ in 0..PIVOT_TEXTS.len() { texts.push("") }
+    match kind {
+        .Filter => {
+            picks.insert("kind",if sheet_pivots.has_dates(cache,field) { "date" } else { "label" })
+            for filter in pivot.filters {
+                if filter.field != field { continue }
+                let own = sheet_pivots.FilterWish.of(pivot,filter)
+                picks.insert("kind",own.by.clone())
+                if own.is is .Some(is) { picks.insert("is",is.clone()) }
+                if own.of is .Some(of) { picks.insert("of",of.clone()) }
+                if own.value is .Some(value) { texts[text_place("value")] = value.text() }
+                if own.and is .Some(and) { texts[text_place("and")] = and.text() }
+                let ranks: [(str,Option<f64>); 3] = [("count",own.count),("percent",own.percent),("sum",own.sum)]
+                for rank in ranks { if rank.1 is .Some(size) { picks.insert("unit",rank.0.clone()); texts[text_place("count")] = sheet_model.full_precision(size) } }
+                break
+            }
+        }
+        .Sort => {
+            let own = pivot.fields[field.to_u64()]
+            picks.insert("order",if own.order == .Ascending && own.order_by.is_some() { "ascending" } else { "descending" })
+            if own.order_by is .Some(by) && by.to_u64() < pivot.data.len() { picks.insert("of",pivot.data[by.to_u64()].name.clone()) }
+            for within in own.order_in { if item_named(pivot,cache,within.field,within.item) is .Some(name) { picks.insert("in-${within.field}",name) } }
+        }
+        .Group => for other in 0..pivot.fields.len() {
+            let axis = sheet_model.PivotAxis.Field(other.to_u32())
+            if !(pivot.rows.contains(axis) || pivot.columns.contains(axis) || pivot.page_of(other.to_u32()).is_some()) || base_field(cache,other) != base_field(cache,field.to_u64()) { continue }
+            let .Some(group) = cache.fields[other].group else { continue }
+            let .Steps(steps) = group.kind else { continue }
+            picks.insert(steps.by.name(),"yes")
+            let dates = !(steps.by is .Range)
+            if steps.interval > 1.0 || !dates { texts[text_place("by")] = sheet_model.full_precision(steps.interval) }
+            if !steps.auto_start { texts[text_place("start")] = if dates { sheet_pivots.date_text(steps.start,pivot.date1904).text() } else { sheet_model.full_precision(steps.start) } }
+            if !steps.auto_end { texts[text_place("end")] = if dates { sheet_pivots.date_text(steps.end,pivot.date1904).text() } else { sheet_model.full_precision(steps.end) } }
+        }
+        .Compare { at } => if at < pivot.data.len() {
+            let own = pivot.data[at]
+            picks.insert("show_as",own.show_as.op_name())
+            if own.show_as.needs_field() && own.base_field.to_u64() < pivot.fields.len() { picks.insert("base_field",pivot.field_name(cache,own.base_field)) }
+            match own.base_item {
+                .Previous => picks.insert("base_item","previous")
+                .Next => picks.insert("base_item","next")
+                .Item(item) => if item_named(pivot,cache,own.base_field,item) is .Some(name) { picks.insert("base_item",name) }
+            }
+        }
+        .Field | .Item => {}
+    }
+    (move picks,move texts)
+}
+
+// Questions
+
+/// The answer to a question with fixed answers: the chosen one, or else the first.
+priv fn PivotPanel.answer(p: PivotPanel, name: str, choices: Vec<PivotChoice>) -> str {
+    if p.picks.get_cloned(name) is .Some(own) && choices.any({ c => c.value == own }) { return own }
+    if choices.is_empty() { "" } else { choices[0].value.clone() }
+}
+
+/// The answer to one of the questions, as text.
+priv fn PivotPanel.picked(p: PivotPanel, questions: Vec<PivotQuestion>, name: str) -> str {
+    for question in questions { if question.name == name && question.reply is .Pick(choices) { return p.answer(name,choices) } }
+    ""
+}
+
+priv fn PivotPanel.typed(p: PivotPanel, name: str) -> str {
+    let at = text_place(name)
+    if at < p.texts.len() { p.texts[at].value.trim() } else { "" }
+}
+
+/// The units of time that are ticked, from the smallest to the largest.
+priv fn PivotPanel.units(p: PivotPanel) -> Vec<str> {
+    let list: Vec<str> = []
+    for by in sheet_model.GROUP_STEPS { if !(by is .Range) && p.picks.get_cloned(by.name()) == .Some("yes") { list.push(by.name()) } }
+    list
+}
+
+/// The calculated fields or items that are there, with their formulas.
+priv fn known_formulas(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, kind: PivotAsk, field: u32) -> Vec<PivotChoice> {
+    let list: Vec<PivotChoice> = []
+    if kind is .Field {
+        for own in cache.fields { if own.formula is .Some(formula) { list.push(choice(own.name,formula)) } }
+        return list
+    }
+    for own in cache.calculated { if own.field == field && item_named(pivot,cache,field,own.item) is .Some(name) { list.push(choice(name,own.formula)) } }
+    list
+}
+
+/// The questions of the form that is open. Which ones there are follows from the answers so far.
+fn SheetView.pivot_questions(v: SheetView) -> Vec<PivotQuestion> {
+    let .Ask { kind, field } = v.pivot_task() else { return [] }
+    let .Some(i) = v.pivot() else { return [] }
+    let pivot = v.page().pivots[i]
+    let cache = cache_at(v.book(),pivot)
+    let own = v.pivots
+    let all: Vec<PivotQuestion> = []
+    let values: Vec<PivotChoice> = []
+    for data in pivot.data { values.push(choice(data.name,data.name)) }
+    match kind {
+        .Filter => {
+            let kinds: Vec<PivotChoice> = [choice("Name","label")]
+            if sheet_pivots.has_dates(cache,field) { kinds.push(choice("Date","date")) }
+            if !values.is_empty() { for k in [("Value","value"),("Largest","top"),("Smallest","bottom")] { kinds.push(choice(k.0,k.1)) } }
+            let by = own.answer("kind",kinds)
+            all.push(pick("kind","Filter by",move kinds))
+            if by is "value" | "top" | "bottom" && values.len() > 1 { all.push(pick("of","Value",move values)) }
+            if by is "top" | "bottom" {
+                all.push(pick("unit","How many",[choice("Number of items","count"),choice("Percent of the total","percent"),choice("Items that add up to","sum")]))
+                all.push(typed("count","Number","10"))
+                return all
+            }
+            let ways: Vec<PivotChoice> = []
+            for c in COMPARES { if by == "label" || !is_about_text(c) { ways.push(PivotChoice { label: if by == "date" { date_words(c) } else { sheet_pivots.compare_words(c) }, value: sheet_pivots.compare_op_name(c) }) } }
+            if by == "date" { for at in 0..sheet_model.PERIOD_COUNT {
+                let period = sheet_model.Period.at(at)
+                ways.push(PivotChoice { label: if period is .Today | .Yesterday | .Tomorrow { "is ${period.words()}" } else { "is in ${period.words()}" }, value: period.op_name() })
+            } }
+            let way = own.answer("is",ways)
+            all.push(pick("is","Condition",move ways))
+            let (label,example) = if by == "date" { ("Date","2026-01-31") } else if by == "value" { ("Number","100") } else { ("Text","A") }
+            for c in COMPARES {
+                if sheet_pivots.compare_op_name(c) != way { continue }
+                all.push(typed("value",label,example))
+                if c is .Between | .NotBetween { all.push(typed("and","And",example)) }
+            }
+        }
+        .Sort => {
+            all.push(pick("order","Order",[choice("Largest first","descending"),choice("Smallest first","ascending")]))
+            if values.len() > 1 { all.push(pick("of","Value",move values)) }
+            let across = fields_across(pivot,field)
+            for level in 0..across.len() {
+                let choices: Vec<PivotChoice> = if level > 0 { [choice("Total","")] } else { [] }
+                for item in item_choices(pivot,cache,across[level]) { choices.push(choice(item.label,item.value)) }
+                let name = "in-${across[level]}"
+                let total = own.answer(name,choices) == ""
+                all.push(pick(name,pivot.field_name(cache,across[level]),move choices))
+                // Inside a total there is nothing more to choose.
+                if total { break }
+            }
+        }
+        .Group => if sheet_pivots.has_dates(cache,field) {
+            for n in 0..sheet_model.GROUP_STEPS.len()-1 {
+                let name = sheet_model.GROUP_STEPS[sheet_model.GROUP_STEPS.len()-1-n].name()
+                all.push(PivotQuestion { name: name.clone(), label: "${name[..1].upper()}${name[1..]}", reply: .Tick })
+            }
+            let units = own.units()
+            if units.len() == 1 && units[0] == "days" { all.push(typed("by","Days in a group","1")) }
+            all.push(typed("start","From this day","The first one"))
+            all.push(typed("end","Before this day","After the last one"))
+        } else {
+            all.push(typed("by","Size of each step","10"))
+            all.push(typed("start","From","The smallest one"))
+            all.push(typed("end","To","The largest one"))
+        }
+        .Compare { .. } => {
+            let ways: Vec<PivotChoice> = []
+            for s in PIVOT_SHOWN { ways.push(PivotChoice { label: s.1.clone(), value: s.0.op_name() }) }
+            let way = own.answer("show_as",ways)
+            all.push(pick("show_as","Show as",move ways))
+            for s in PIVOT_SHOWN {
+                if s.0.op_name() != way || !s.0.needs_field() { continue }
+                let fields = fields_on(pivot.rows)
+                for more in fields_on(pivot.columns) { fields.push(more) }
+                let choices: Vec<PivotChoice> = []
+                for f in fields { let name = pivot.field_name(cache,f); choices.push(choice(name,name)) }
+                let along = own.answer("base_field",choices)
+                all.push(pick("base_field","Along",move choices))
+                if !s.0.needs_item() { continue }
+                for f in fields {
+                    if pivot.field_name(cache,f) != along { continue }
+                    let items: Vec<PivotChoice> = [choice("The one before","previous"),choice("The one after","next")]
+                    for item in item_choices(pivot,cache,f) { items.push(choice(item.label,item.value)) }
+                    all.push(pick("base_item","Compared with",move items))
+                    break
+                }
+            }
+        }
+        .Field | .Item => {
+            let known = known_formulas(pivot,cache,kind,field)
+            if !known.is_empty() {
+                let choices: Vec<PivotChoice> = [choice("New","")]
+                for k in known { choices.push(choice(k.label,k.label)) }
+                all.push(pick("which","Change",move choices))
+            }
+            if own.picked(all,"which") == "" { all.push(typed("name","Name","Margin")) }
+            all.push(if kind is .Field { typed("formula","Formula with other fields","=Sales-Costs") } else { typed("formula","Formula with other items","=North+South") })
+        }
+    }
+    all
+}
+
+fn SheetView.answer_pivot(mut v: SheetView, name: str, value: str) {
+    // The formula that is there is what gets changed.
+    if name == "which" && v.pivot_task() is .Ask { kind, field } && v.pivot() is .Some(i) {
+        let text = ""
+        for k in known_formulas(v.page().pivots[i],cache_at(v.book(),v.page().pivots[i]),kind,field) { if k.label == value { text = "=${k.value}" } }
+        let at = text_place("formula")
+        if at < v.pivots.texts.len() { v.pivots.texts[at].set(text) }
+    }
+    v.pivots.picks.insert(name.clone(),value.clone())
+}
+
+// What the answers ask for
+
+struct PivotFormError { message: str }
+
+priv fn PivotPanel.number(p: PivotPanel, name: str) -> str fails { PivotFormError } {
+    let text = p.typed(name)
+    if text == "" { fail PivotFormError { message: "Type a number." } }
+    let number = std.num.parse_f64(text) catch { std.Malformed { .. } => fail PivotFormError { message: "\"${shorten(text,60)}\" is not a number." } }
+    if !std.f64.is_finite(number) { fail PivotFormError { message: "\"${shorten(text,60)}\" is not a number." } }
+    sheet_model.full_precision(number)
+}
+
+/// The members of the operation that the answers ask for.
+fn SheetView.pivot_answers(v: SheetView) -> str fails { PivotFormError } {
+    let .Ask { kind, field } = v.pivot_task() else { return "" }
+    let .Some(i) = v.pivot() else { return "" }
+    let pivot = v.page().pivots[i]
+    let cache = cache_at(v.book(),pivot)
+    let own = v.pivots
+    let questions = v.pivot_questions()
+    let name = pivot.field_name(cache,field)
+    let of = if pivot.data.len() == 1 { pivot.data[0].name.clone() } else { own.picked(questions,"of") }
+    match kind {
+        .Filter => {
+            let by = own.picked(questions,"kind")
+            let filter = "{\"by\":${quoted(by)}"
+            if by is "top" | "bottom" { filter.push(",\"${own.picked(questions,"unit")}\":${own.number("count")?}") }
+            else {
+                filter.push(",\"is\":${quoted(own.picked(questions,"is"))}")
+                for end in ["value","and"] {
+                    if !questions.any({ q => q.name == end }) { continue }
+                    if own.typed(end) == "" && by != "label" { fail PivotFormError { message: "Type a ${if by == "date" { "date" } else { "number" }} to compare with." } }
+                    filter.push(",\"$end\":${quoted(own.typed(end))}")
+                }
+            }
+            let by_value = !(by is "label" | "date")
+            if by_value { filter.push(",\"of\":${quoted(of)}") }
+            filter.push("}")
+            // A field can have a filter of each kind, and this form is about one of them.
+            let all = std.bytes.Bytes.new()
+            for other in pivot.filters {
+                if other.field != field || other.kind.needs_value() == by_value { continue }
+                sheet_pivots.FilterWish.of(pivot,other).push_json(mut all)
+                all.push_str(",")
+            }
+            field_settings(name,"\"filter\":[${all.to_str() ?? ""}$filter]")
+        }
+        .Sort => {
+            let within: Vec<str> = []
+            for other in fields_across(pivot,field) {
+                let item = own.picked(questions,"in-$other")
+                if item == "" { break }
+                within.push("${quoted(pivot.field_name(cache,other))}:${quoted(item)}")
+            }
+            field_settings(name,"\"sort\":${quoted(own.picked(questions,"order"))},\"sort_by\":${quoted(of)},\"sort_in\":{${std.text.join(within,",")}}")
+        }
+        .Group => {
+            let by = ""
+            if sheet_pivots.has_dates(cache,field) {
+                let units = own.units()
+                if units.is_empty() { fail PivotFormError { message: "Choose at least one unit of time." } }
+                by = std.json.encode<Vec<str>>(units)
+                if units.len() == 1 && units[0] == "days" && own.typed("by") != "" { let days = own.number("by")?; if (std.num.parse_f64(days) ?? 1.0) > 1.0 { by = days } }
+            } else { by = own.number("by")? }
+            for end in ["start","end"] { if own.typed(end) != "" { by.push(",\"$end\":${quoted(own.typed(end))}") } }
+            field_settings(name,"\"group\":{\"by\":$by}")
+        }
+        .Compare { at } => {
+            if at >= pivot.data.len() { return "" }
+            let settings = "\"show_as\":${quoted(own.picked(questions,"show_as"))}"
+            for part in ["base_field","base_item"] { if questions.any({ q => q.name == part }) { settings.push(",\"$part\":${quoted(own.picked(questions,part))}") } }
+            value_settings(pivot,cache,at,settings)
+        }
+        .Field | .Item => {
+            let known = own.picked(questions,"which")
+            let new = known == ""
+            if new { known = own.typed("name") }
+            if known == "" { fail PivotFormError { message: "Type a name." } }
+            let calculated = "\"calculated\":{${quoted(known)}:${quoted(own.typed("formula"))}}"
+            if kind is .Item { return field_settings(name,calculated) }
+            // A new one is there to be seen.
+            if new {
+                let values = pivot_names(pivot,cache,.Values)
+                values.push(known)
+                calculated.push(",\"values\":${std.json.encode<Vec<str>>(values)}")
+            }
+            calculated
+        }
+    }
+}
+
+/// The button that takes away what the form is about, when it is there, with the members of its operation.
+priv fn SheetView.pivot_removal(v: SheetView, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, questions: Vec<PivotQuestion>, kind: PivotAsk, field: u32) -> Option<(str,str)> {
+    let name = pivot.field_name(cache,field)
+    match kind {
+        .Filter => if pivot.filters.any({ f => f.field == field }) { .Some(("Remove filter",field_settings(name,"\"filter\":null"))) } else { .None }
+        .Group => if cache.fields[field.to_u64()].group.is_some() { .Some(("Ungroup",field_settings(name,"\"group\":null"))) } else { .None }
+        .Field | .Item => {
+            let which = v.pivots.picked(questions,"which")
+            if which == "" { return .None }
+            let gone = "\"calculated\":{${quoted(which)}:null}"
+            .Some(("Remove",if kind is .Field { gone } else { field_settings(name,gone) }))
+        }
+        _ => .None
+    }
+}
+
+fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u32) {
+    let g = s.sheet
+    let .Some(i) = g.pivot() else { return }
+    let pivot = g.page().pivots[i]
+    let cache = cache_at(g.book(),pivot)
+    let name = pivot.field_name(cache,field)
+    pivot_header(mut v,p,match kind {
+        .Filter => "Filter $name"
+        .Sort => "Sort $name"
+        .Group => "Group $name"
+        .Compare { at } => if at < pivot.data.len() { pivot.data[at].name.clone() } else { "" }
+        .Field => "Calculated field"
+        .Item => "Calculated item of $name"
+    })
+    let questions = g.pivot_questions()
+    pivot_body(mut v) { mut v =>
+        let now: Vec<str> = []
+        if kind is .Filter { for filter in pivot.filters { if filter.field == field { now.push(sheet_pivots.filter_words(pivot,filter)) } } }
+        if !now.is_empty() { paragraph(mut v,"note","Now each item ${std.text.join(now," and ")}.",p.dim,13.0) }
+        for question in questions {
+            match question.reply {
+                .Tick => check_line(mut v,p,question.name,question.label,g.pivots.picks.get_cloned(question.name) == .Some("yes"),.Sheet(.Pivot(.Check(question.name.clone()))))
+                .Typed { at, example } => if at < g.pivots.texts.len() {
+                    labeled(mut v,p,question.name,question.label) { mut v =>
+                        filled_field(mut v,p,question.label,example,g.pivots.texts[at],false) { move change => .Pivot(.Text { at, change }) }
+                        v.on_key(.Enter,ui.Mods {},.Sheet(.Pivot(.Submit)))
+                        v.on_key(.Escape,ui.Mods {},.Sheet(.Pivot(.Cancel)))
+                    }
+                }
+                .Pick(choices) => labeled(mut v,p,question.name,question.label) { mut v =>
+                    let key = "sheet-pivot-ask-${question.name}"
+                    let own = g.pivots.answer(question.name,choices)
+                    let shown = ""
+                    for c in choices { if c.value == own { shown = c.label.clone() } }
+                    filled_choice(mut v,p,key,question.label,shown,s.popup.key == key,true)
+                    opens_popup(mut v) { at =>
+                        let items: Vec<MenuItem> = []
+                        for c in choices { items.push(MenuItem { label: c.label.clone(), checked: c.value == own, msg: .Sheet(.Pivot(.Answer { name: question.name.clone(), value: c.value.clone() })) }) }
+                        Popup { key: key.clone(), at, items, width: PIVOT_PANEL-32.0 }
+                    }
+                }
+            }
+        }
+        v.row("done",ui.Box { gap: 8.0 }) { mut v =>
+            small_primary(mut v,p,"apply","Apply",true,.Sheet(.Pivot(.Submit)))
+            if g.pivot_removal(pivot,cache,questions,kind,field) is .Some(gone) { small_button(mut v,p,"remove",gone.0,true,.Sheet(.Pivot(.Finish(g.pivot_op("change_pivot",gone.1))))) }
+        }
+    }
+}

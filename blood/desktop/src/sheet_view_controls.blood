@@ -73,3 +73,36 @@ fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.
     })
     v.text_field("text",if empty { hint } else { label },field,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(ui.Font.sized(14.0,0)) }) { move change => .Sheet(send(move change)) }
 }
+
+fn small_primary(mut v: ui.View<Msg>, p: Paint, key: str, word: str, usable: bool, move msg: Msg) {
+    if !usable { small_button(mut v,p,key,word,false,move msg); return }
+    let style = v.style(ui.Style { bg: .Some(p.strong), hover_bg: .Some(p.strong_hover), pressed_bg: .Some(p.strong_hover), radius: 8.0, color: .Some(p.on_strong), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
+    v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
+}
+
+fn small_quiet(mut v: ui.View<Msg>, p: Paint, key: str, word: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.dim), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
+    v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
+}
+
+/// A wide field that shows an answer and opens a menu with others.
+fn filled_choice(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, open: bool, usable: bool) {
+    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.soft }), hover_bg: if usable { .Some(p.pressed) } else { .None }, radius: 8.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: FILLED_FIELD }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        if usable { v.on_click(.Popup(.Close)) }
+        caption(mut v,"value",value,p.text,14.0,0,true)
+        if usable { symbol(mut v,"arrow","chevron-down",14.0,p.dim) }
+    }
+    v.describe(if open { ui.EXPANDED } else { 0u8 },label)
+}
+
+/// A box to tick, with its words.
+fn check_line(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        symbol(mut v,"box",if on { "square-check" } else { "square" },16.0,if on { p.accent } else { p.dim })
+        caption(mut v,"text",label,p.dim,14.0,0,true)
+    }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },label)
+}

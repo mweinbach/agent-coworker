@@ -181,6 +181,7 @@ struct Pending { method: str, thread: str = "", value: str = "", stamp: u64 = 0 
 enum Effect {
     WriteCopy { stamp: u64, prepared: Document },
     ReadSheet { path: str, stamp: u64 }, WriteSheet,
+    PivotFile { path: str, source: str },
     Send(str),
     File { id: str, path: str },
     Folder, QuickHome, StarterFiles,
@@ -237,8 +238,14 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_f
     let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     if msg is .Sheet(_) {
         let .Sheet(action) = move msg else { return }
-        if !(action is .Focused(_)) { s.popup = Popup {} }
+        let now = action is .FocusNow
+        if !(action is .Focused(_) | .FocusNow | .FocusSoon) { s.popup = Popup {} }
         s.sheet_action(move action)
+        if s.sheet.focus_on is .Some(key) {
+            // A field that only now appears can't take the focus before it is drawn.
+            if now { s.sheet.focus_on = .None; cmds.focus(key) } else { cmds.after(std.time.millis(30),.Sheet(.FocusNow)) }
+            return
+        }
         if s.sheet.refocus && s.sheet.is_open() && s.screen == .Preview && !s.popup.is_open() { cmds.focus(sheet_field_key()) }
         return
     }

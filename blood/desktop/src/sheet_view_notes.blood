@@ -13,6 +13,7 @@ fn State.ask_sheet(mut s: State, what: SheetAsk, text: str) {
     s.sheet.answer.set(text)
     s.sheet.answer.select_all()
     s.sheet.refocus = false
+    s.sheet.focus_on = .Some(in_window("sheet-question").child("place").child("card").child("answer"))
 }
 
 /// The answer to the open question. Escape and Cancel give no.

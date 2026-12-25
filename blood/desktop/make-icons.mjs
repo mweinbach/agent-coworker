@@ -20,7 +20,7 @@ layout-grid layout-template lightbulb link list list-checks list-filter list-ord
 log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon
 mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip
 pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2
-refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes
+refresh-ccw rotate-ccw rotate-cw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes
 share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check
 square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2
 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock

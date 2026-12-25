@@ -155,10 +155,12 @@ priv fn how_many(n: u32, one: str) -> str { if n == 1 { one.clone() } else { "$n
 
 /// The rows of the menu for the selected cells.
 fn SheetView.cell_items(v: SheetView) -> Vec<MenuItem> {
-    let items: Vec<MenuItem> = []
+    let items = v.pivot_rows()
+    let first = items.len()
     let can = !v.read_only
     if can { items.push(does("Cut",.Cut,"","⌘X")) }
     items.push(does("Copy",.Copy,"","⌘C"))
+    if first > 0 { items[first].group = .Some("") }
     if v.link_at(v.picked.at).is_some() { items.push(does("Open link",.OpenLink)) }
     if !can { items.push(MenuItem { group: .Some(""), ..does("Ask agent about this",.Ask) }); return items }
     items.push(does("Paste",.Paste,"","⌘V"))
@@ -166,7 +168,7 @@ fn SheetView.cell_items(v: SheetView) -> Vec<MenuItem> {
     let a = v.area()
     let whole_rows = a.is_all_cols()
     let whole_cols = a.is_all_rows()
-    let first = items.len()
+    first = items.len()
     if !whole_cols {
         items.push(does("Insert ${how_many(a.rows(),"row")} above",.InsertAbove))
         items.push(does("Insert ${how_many(a.rows(),"row")} below",.InsertBelow))

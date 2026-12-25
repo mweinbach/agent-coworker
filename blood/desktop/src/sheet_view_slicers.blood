@@ -316,10 +316,6 @@ priv fn slicer_tiles(g: SheetView, mut v: ui.View<Msg>, i: u64, slicer: sheet_mo
     let right = ((body.w+1.0)*u).to_f32()
     let arrow = if g.read_only { 0.0 } else { 13.0*u.to_f32() }
     cut_text(mut v,level,ui.Rect.new(right-arrow-level_wide,u.to_f32(),level_wide+1.0,line),small,ink)
-    if arrow > 0.0 {
-        let size = 12.0*u.to_f32()
-        place_at(mut v,"level-$i",ui.Rect.new(right-size,(line-size)/2.0+u.to_f32(),size,size)) { mut v => symbol(mut v,"arrow","chevron-down",size,ink) }
-    }
     let base = 1.0+sheet_layout.SLICER_SUMMARY
     let first = (scroll/sheet_layout.TILE_WIDTH).to_u64()
     let last = std.num.min(std.f64.ceil((scroll+shown)/sheet_layout.TILE_WIDTH).to_u64(),tiles.len())
@@ -339,6 +335,11 @@ priv fn slicer_tiles(g: SheetView, mut v: ui.View<Msg>, i: u64, slicer: sheet_mo
         let length = std.num.max(shown*shown/content,12.0)
         let at = scroll/(content-shown)*(shown-length)+1.0
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((at*u).to_f32(),((base+body.h-SLICER_BAR)*u).to_f32(),(length*u).to_f32(),(SLICER_BAR*u).to_f32()), radius: (SLICER_BAR/2.0*u).to_f32(), fill: paper_ink(colors.faint) })
+    }
+    // Nothing that is painted after a child shows, so this comes last.
+    if arrow > 0.0 {
+        let size = 12.0*u.to_f32()
+        place_at(mut v,"level-$i",ui.Rect.new(right-size,(line-size)/2.0+u.to_f32(),size,size)) { mut v => symbol(mut v,"arrow","chevron-down",size,ink) }
     }
 }
 

@@ -190,8 +190,9 @@ fn SheetView.thumbs(v: SheetView) -> (Option<ui.Rect>,Option<ui.Rect>) {
 }
 
 /// The key of the grid in the window.
-priv fn grid_key() -> ui.Id { in_window("shell").child("main").child("sheet").child("middle").child("cells").child("grid") }
-fn sheet_field_key() -> ui.Id { in_window("shell").child("main").child("sheet").child("formula").child("text") }
+fn sheet_key_of(part: str) -> ui.Id { in_window("shell").child("main").child("sheet").child(part) }
+priv fn grid_key() -> ui.Id { sheet_key_of("middle").child("cells").child("grid") }
+fn sheet_field_key() -> ui.Id { sheet_key_of("formula").child("text") }
 
 /// Takes the size of the grid from the last frame. Gives whether it changed.
 fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
@@ -199,7 +200,13 @@ fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let .Some(r) = scene.rect_of(grid_key()) else { return false }
     s.sheet.corner = (r.x,r.y)
     s.sheet.field_at = scene.rect_of(sheet_field_key())
-    if !(r.w > 1.0 && r.h > 1.0 && r.w < 16384.0 && r.h < 16384.0) || (r.w == s.sheet.size.w && r.h == s.sheet.size.h) { return false }
+    let changed = false
+    if scene.rect_of(sheet_key_of("middle")) is .Some(m) {
+        changed = m.w != s.sheet.wide
+        s.sheet.wide = m.w
+        s.sheet.narrow = m.w < PIVOT_BESIDE
+    }
+    if !(r.w > 1.0 && r.h > 1.0 && r.w < 16384.0 && r.h < 16384.0) || (r.w == s.sheet.size.w && r.h == s.sheet.size.h) { return changed }
     let first = s.sheet.size.w <= 0.0
     s.sheet.size = ui.Size { w: r.w, h: r.h }
     s.sheet.scroll_by(0.0,0.0)

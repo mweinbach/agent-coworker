@@ -23,15 +23,20 @@ fn sheet_view(s: State, mut v: ui.View<Msg>, p: Paint) {
             hairline(mut v,"under-find",p)
         }
         sheet_notices(s,mut v,p)
-        v.row("middle",ui.Box { h: .Fill }) { mut v =>
-            v.stack("cells",ui.Box { h: .Fill }) { mut v =>
-                if g.text_file && g.raw { raw_lines(g,mut v,p) } else { sheet_grid(s,mut v,p) }
-            }
-        }
+        if g.narrow { v.col("middle",ui.Box { h: .Fill }) { mut v => sheet_middle(s,mut v,p) } } else { v.row("middle",ui.Box { h: .Fill }) { mut v => sheet_middle(s,mut v,p) } }
         hairline(mut v,"over-tabs",p)
         sheet_footer(s,mut v,p.on(p.well))
     }
     if !(g.entry is .None) { completion_list(s,mut v,p) }
+}
+
+/// The cells, with the panel of a pivot table beside or below them.
+priv fn sheet_middle(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    v.stack("cells",ui.Box { h: .Fill }) { mut v => if g.text_file && g.raw { raw_lines(g,mut v,p) } else { sheet_grid(s,mut v,p) } }
+    if !g.shows_pivots() { return }
+    if g.narrow { hairline(mut v,"edge",p) } else { v.rect("edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.hairline) }) }) }
+    pivot_panel(s,mut v,p,g.narrow)
 }
 
 priv fn sheet_name_row(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -75,10 +80,10 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
     let cells = g.drawing.is_none()
     let look = if cells { g.style_at(g.picked.at) } else { sheet_model.Style {} }
     let macros = g.has_macros() || g.can_hold_macros()
-    let room = (if g.size.w > 0.0 { g.size.w } else { v.vp().w })-16.0-70.0-104.0-34.0-(if macros { 30.0 } else { 0.0 })
+    let room = (if g.wide > 0.0 { g.wide } else { v.vp().w })-16.0-70.0-104.0-34.0-(if macros { 30.0 } else { 0.0 })
     let shown: u64 = 0
     if can {
-        for wide in [160.0f32,160.0,130.0,130.0] { if room >= wide { room -= wide; shown += 1 } else { break } }
+        for wide in [160.0f32,160.0,130.0,160.0] { if room >= wide { room -= wide; shown += 1 } else { break } }
     }
     v.row("tools",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         if !g.read_only {
@@ -111,6 +116,7 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         if shown > 3 || (g.text_file && !g.read_only) { tool(mut v,p,"sum","sigma","Sum",false,cells && !g.raw,.Sheet(.Do(.Sum))) }
         if shown > 3 {
             tool_menu(mut v,p,s,"chart","chart-column","Insert chart",true) { chart_items() }
+            tool(mut v,p,"sheet-pivot","sheet-pivot",pivot_label(g),g.shows_pivots(),cells,.Sheet(.Pivot(.Toggle)))
             tool_menu(mut v,p,s,"table","table","Table, filter and rules",cells) { table_items(g) }
         }
         if can && shown < 4 { tool_menu(mut v,p,s,"others","ellipsis","More tools",cells) { more_tools(g,look,shown) } }
@@ -124,6 +130,8 @@ priv fn sheet_toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.button_box("ask","Ask agent",.Hug,.Fixed { pt: SMALL_BUTTON },ask,.Sheet(.Do(.Ask)))
     }
 }
+
+priv fn pivot_label(g: SheetView) -> str { if g.pivot().is_none() { "Insert pivot table" } else if g.shows_pivots() { "Hide pivot table fields" } else { "Show pivot table fields" } }
 
 /// The tools that don't fit, as a menu.
 priv fn more_tools(g: SheetView, look: sheet_model.Style, shown: u64) -> Vec<MenuItem> {
@@ -151,6 +159,7 @@ priv fn more_tools(g: SheetView, look: sheet_model.Style, shown: u64) -> Vec<Men
     }
     let first = items.len()
     items.push(MenuItem { label: "Sum", icon: "sigma", msg: .Sheet(.Do(.Sum)) })
+    items.push(MenuItem { label: pivot_label(g), icon: "sheet-pivot", msg: .Sheet(.Pivot(.Toggle)) })
     for item in table_items(g) { items.push(item.clone()) }
     items[first].group = .Some("Insert")
     first = items.len()
@@ -242,31 +251,38 @@ priv fn find_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
+/// A line about the file over the whole width, with buttons at its end.
+@inline
+fn sheet_note(mut v: ui.View<Msg>, p: Paint, key: str, ink: ui.Color, words: str, buttons: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(p.tint(ink,0.12)) })
+    v.row(key,ui.Box { style, align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, right: 8.0, top: 6.0, bottom: 6.0 } }) { mut v =>
+        symbol(mut v,"icon","circle-alert",16.0,ink)
+        paragraph(mut v,"words",words,p.text,13.0)
+        buttons(mut v)
+    }
+}
+
 priv fn sheet_notices(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     if g.notice != "" {
-        v.col("notice",ui.Box { h: .Hug, pad: ui.Insets.xy(12.0,6.0) }) { mut v =>
-            notice(mut v,p,"bar",if g.save.stuck { .Bad } else { .Warning },g.notice) { mut v =>
-                if g.save.stuck {
-                    action(mut v,p,"retry","Try again",.Soft,.Sheet(.Do(.Retry)))
-                    action(mut v,p,"reload","Load the file",.Soft,.Sheet(.Do(.Reload)))
-                } else { glyph(mut v,p,"close","x","Close",false,.Sheet(.Do(.CloseNotice))) }
-            }
+        sheet_note(mut v,p,"notice",p.danger,g.notice) { mut v =>
+            if !g.pivots.blocked.is_empty() { small_button(mut v,p,"replace","Replace",true,.Sheet(.Pivot(.Replace))) }
+            if g.save.stuck {
+                small_button(mut v,p,"retry","Try again",true,.Sheet(.Do(.Retry)))
+                small_button(mut v,p,"reload","Load the file",true,.Sheet(.Do(.Reload)))
+            } else { small_button(mut v,p,"close","Close",true,.Sheet(.Do(.CloseNotice))) }
         }
+        return
     }
-    let notes = g.left_out
-    if !notes.is_empty() && !g.hide_banner {
-        v.col("notes",ui.Box { h: .Hug, pad: ui.Insets.xy(12.0,6.0) }) { mut v =>
-            notice(mut v,p,"bar",.Info,std.text.join(notes," ")) { mut v => action(mut v,p,"close","Got it",.Soft,.Sheet(.Do(.HideBanner))) }
-        }
-    }
+    if g.left_out.is_empty() || g.hide_banner { return }
+    sheet_note(mut v,p,"notes",p.warning,std.text.join(g.left_out," ")) { mut v => small_button(mut v,p,"close","Close",true,.Sheet(.Do(.HideBanner))) }
 }
 
 priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     let bg = v.style(ui.Style { bg: .Some(p.well) })
     let status = s.sheet_status()
-    let full = if g.size.w > 0.0 { g.size.w } else { v.vp().w }
+    let full = if g.wide > 0.0 { g.wide } else { v.vp().w }
     let small = ui.Font.sized(12.0,0)
     let totals = if g.totals != "" && full > 560.0 { v.measure_text(g.totals,small)+12.0 } else { 0.0 }
     let room = full-34.0-60.0-totals-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })

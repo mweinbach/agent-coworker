@@ -1,0 +1,127 @@
+/// What people do in the spreadsheet editor, from the keys and clicks to the workbook and the request that saves it.
+namespace desktop
+
+priv fn sample() -> State {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.show_sample_sheet([]) }
+    s
+}
+
+priv fn State.press(mut s: State, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.act(.Sheet(.Key { key, mods })) }
+
+priv fn State.write(mut s: State, at: str, text: str) {
+    let area = sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)
+    let to = Spot { row: area.top, col: area.left }
+    s.sheet.choose(to,to)
+    s.act(.Sheet(.Type(text.clone())))
+    s.press(.Enter)
+}
+
+/// What a cell of the shown sheet has in it.
+priv fn State.shown(s: State, at: str) -> str {
+    s.sheet.cells_text(sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)) ?? ""
+}
+
+priv fn State.pivot(mut s: State, move what: PivotDo) { s.act(.Sheet(.Pivot(move what))) }
+
+/// The pivot table of the sample, with its sheet in view.
+priv fn in_pivot() -> State {
+    let s = sample()
+    s.act(.Sheet(.Tab(2)))
+    s.sheet.choose(Spot { row: 4, col: 6 },Spot { row: 4, col: 6 })
+    s
+}
+
+test "typing changes the cell, moves on, and can be undone" {
+    let s = sample()
+    let before = s.shown("B2")
+    s.write("B2","1500")
+    assert s.shown("B2") != before
+    assert s.sheet.picked.at == Spot { row: 2, col: 1 }
+    assert s.sheet.undo.len() == 1
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.shown("B2") == before
+    s.act(.Sheet(.Do(.Redo)))
+    assert s.shown("B2") != before
+}
+
+test "a pivot table is made from the filled cells around the chosen one" {
+    let s = sample()
+    s.act(.Sheet(.Tab(2)))
+    s.sheet.choose(Spot { row: 3, col: 1 },Spot { row: 3, col: 1 })
+    s.pivot(.Toggle)
+    assert s.sheet.pivot_task() is .New
+    assert s.sheet.pivots.text.value == "Orders!A1:D49"
+    s.pivot(.Submit)
+    assert s.sheet.notice == ""
+    assert s.sheet.page().name == "Pivot1"
+    assert s.sheet.pivot().is_some() && s.sheet.shows_pivots()
+    assert s.sheet.pivot_task() is .None
+}
+
+test "the panel of a pivot table hides, comes back, and leaves with the cells" {
+    let s = in_pivot()
+    assert s.sheet.shows_pivots()
+    s.pivot(.Toggle)
+    assert !s.sheet.shows_pivots()
+    s.pivot(.Toggle)
+    assert s.sheet.shows_pivots()
+    s.sheet.choose(Spot {},Spot {})
+    assert !s.sheet.shows_pivots()
+}
+
+test "fields move between the lists of a pivot table" {
+    let s = in_pivot()
+    let items = chip_items(s.sheet,.Rows,1,"",ui.Rect.zero())
+    for item in items { if item.label == "Move to filters" { s.act(item.msg.clone()) } }
+    assert s.sheet.notice == ""
+    // It has moved down to make room for the filter, and stays in use.
+    assert s.sheet.pivot().is_some()
+    let i = s.sheet.pivot() ?? 0
+    let pivot = s.sheet.page().pivots[i]
+    let cache = cache_at(s.sheet.book(),pivot)
+    assert pivot_names(pivot,cache,.Rows) == ["Region"]
+    assert pivot_names(pivot,cache,.Filters) == ["Item"]
+}
+
+test "only the items that are ticked stay" {
+    let s = in_pivot()
+    s.pivot(.Items(0))
+    s.sheet.pivots.text.set("no")
+    s.sheet.pivots.search()
+    assert s.sheet.pivots.found.len() == 1
+    let north = s.sheet.pivots.found[0]
+    s.pivot(.MarkAll(false))
+    s.pivot(.Mark(north))
+    s.pivot(.Apply)
+    assert s.sheet.notice == ""
+    assert s.shown("F3") == "North"
+    assert s.sheet.pivot_task() is .None
+}
+
+test "a filter asks for what it needs before it changes anything" {
+    let s = in_pivot()
+    s.pivot(.Ask { kind: .Filter, field: 0 })
+    s.pivot(.Answer { name: "kind", value: "top" })
+    s.pivot(.Submit)
+    assert s.sheet.notice == "Type a number."
+    s.sheet.pivots.texts[2].set("1")
+    s.pivot(.Submit)
+    assert s.sheet.notice == ""
+    assert s.shown("F3") == "North"
+    s.pivot(.Ask { kind: .Filter, field: 0 })
+    assert s.sheet.pivots.picks.get_cloned("kind") == .Some("top")
+}
+
+test "a pivot table replaces cells in its way only when asked" {
+    let s = in_pivot()
+    s.write("M1","mine")
+    s.sheet.choose(Spot { row: 4, col: 6 },Spot { row: 4, col: 6 })
+    // Items in the columns too make it wider.
+    s.act(s.sheet.pivot_wish("\"columns\":[\"Quarter\",\"Item\"],\"rows\":[\"Region\"]"))
+    assert !s.sheet.pivots.blocked.is_empty()
+    assert s.shown("M1") == "mine"
+    s.pivot(.Replace)
+    assert s.sheet.notice == ""
+    assert s.shown("M1") != "mine"
+}

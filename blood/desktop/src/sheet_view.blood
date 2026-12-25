@@ -51,7 +51,7 @@ struct SheetTile { x: i64, y: i64, stamp: u64, image: ui.ImageId, used: u64 }
 /// Cells that were copied.
 struct SheetCopied { area: sheet_model.Area, sheet: str, cut: bool, text: str, path: str, picture: str = "" }
 
-struct SheetFind { open: bool = false, focus: bool = false, text: ui.TextField = ui.TextField {}, with: ui.TextField = ui.TextField {}, hits: Vec<Spot> = [], at: u64 = 0, stamp: u64 = 0, more: bool = false }
+struct SheetFind { open: bool = false, text: ui.TextField = ui.TextField {}, with: ui.TextField = ui.TextField {}, hits: Vec<Spot> = [], at: u64 = 0, stamp: u64 = 0, more: bool = false }
 
 /// A question over the grid that has to be answered first.
 @derive(Copy,Eq)
@@ -108,6 +108,8 @@ struct SheetView {
     /// Whether to paste, and then whether only values.
     paste_wanted: Option<bool> = .None,
     refocus: bool = false,
+    /// A field that gets the focus once it is drawn.
+    focus_on: Option<ui.Id> = .None,
     /// Whether keys go to the cells and the formula bar.
     focused: bool = true,
 
@@ -132,6 +134,11 @@ struct SheetView {
     chart: ChartFields = ChartFields {},
     slicers: SlicerState = SlicerState {},
     look_open: bool = false,
+    pivots: PivotPanel = PivotPanel {},
+    /// Whether the window is too narrow for a panel beside the cells.
+    narrow: bool = false,
+    /// The width of the whole editor.
+    wide: f32 = 0.0,
     totals: str = "",
     facts: u64 = 0,
 
@@ -171,7 +178,7 @@ fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock, mut f
 fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, move fonts: drawing_text.TextFonts, clock: workbooks.Clock) needs { drawing_fonts.FontFiles } {
     let again = s.sheet.path == path && s.sheet.is_open()
     let old = std.mem.replace(mut s.sheet,SheetView {})
-    let v = SheetView { path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, zoom: if again { old.zoom } else { 1.0 } }
+    let v = SheetView { path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, narrow: old.narrow, wide: old.wide, zoom: if again { old.zoom } else { 1.0 } }
     v.text_file = file.kind() is .Csv
     v.left_out = file.notes()
     v.sheet = file.book().active.to_u64()
@@ -190,7 +197,8 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
         s.sheet.scroll_x = old.scroll_x
         s.sheet.scroll_y = old.scroll_y
         s.sheet.find = move old.find
-    }
+        s.sheet.pivots.closed = old.pivots.closed
+    } else { s.sheet.focus_on = .Some(sheet_field_key()) }
     s.sheet.settle()
     s.sheet.read_field()
     s.sheet.refocus = true
@@ -285,7 +293,7 @@ fn SheetOp.done(move o: SheetOp) -> str {
 
 /// An area with the name of its sheet, for operations.
 fn SheetView.place(v: SheetView, area: sheet_model.Area) -> str { on_sheet(v.page().name,area) }
-fn on_sheet(name: str, area: sheet_model.Area) -> str { "'${name.replace("'","''")}'!$area" }
+fn on_sheet(name: str, area: sheet_model.Area) -> str { "${sheet_formulas.quote_sheet(name)}!$area" }
 
 fn State.sheet_change(mut s: State, op: str) -> bool needs { drawing_fonts.FontFiles } { s.sheet_changes([op.clone()]) }
 
@@ -301,10 +309,11 @@ fn State.sheet_changes(mut s: State, ops: Vec<str>) -> bool needs { drawing_font
             s.sheet.refused = ops.clone()
             s.sheet.ask = .Restricted
         }
-        s.sheet.notice = shorten(for_person(e.message),400)
+        s.sheet.notice = shorten(for_person(s.sheet.pivot_refusal(ops,e.message)),400)
         return false
     }
     s.sheet.notice = ""
+    s.sheet.pivots.blocked.clear()
     s.sheet.undo.push(move step)
     s.sheet.redo.clear()
     s.sheet.trim_history()

@@ -20,6 +20,11 @@ sheet-view-slicer
 sheet-view-slicer-style
 sheet-view-slicer-pivots
 sheet-view-slicer-level
+sheet-view-pivot
+sheet-view-pivot-field
+sheet-view-pivot-value
+sheet-view-pivot-filter
+sheet-view-pivot-new
 sheet-view-note
 sheet-view-link
 sheet-view-protect
@@ -164,6 +169,18 @@ priv fn State.pose_sheet(mut s: State, pose: str) needs { drawing_fonts.FontFile
                 "slicer-style" => s.popup = Popup { key: "sheet-slicer-style", at, card: .SheetSlicer, width: SLICER_STYLES_WIDE }
                 "slicer-pivots" => { if s.sheet.slicer(1) is .Some(slicer) { s.popup = Popup { key: "sheet-slicer-pivots", at, items: s.sheet.shared_items(slicer.view()) } } }
                 "slicer-level" => { if s.sheet.slicer(2) is .Some(slicer) { s.popup = Popup { key: "sheet-slicer-level", at, items: level_items(slicer.view()) } } }
+                _ => {}
+            }
+        }
+        "pivot-new" => { s.sheet_action(.Tab(2)); s.sheet_action(.Pivot(.Toggle)) }
+        "pivot" | "pivot-field" | "pivot-value" | "pivot-filter" => {
+            s.sheet_action(.Tab(2))
+            s.sheet.choose(Spot { row: 4, col: 6 },Spot { row: 4, col: 6 })
+            let at = ui.Rect.new(960.0,340.0,220.0,32.0)
+            match pose {
+                "pivot-field" => s.popup = Popup { key: "sheet-pivot-rows-0", at, items: chip_items(s.sheet,.Rows,0,"sheet-pivot-rows-0",at), width: PIVOT_MENU, right: true }
+                "pivot-value" => s.popup = Popup { key: "sheet-pivot-values-0", at, items: s.sheet.pivot_menu(.ShowAs { at: 0 }), width: PIVOT_MENU, right: true }
+                "pivot-filter" => s.sheet_action(.Pivot(.Ask { kind: .Filter, field: 0 }))
                 _ => {}
             }
         }

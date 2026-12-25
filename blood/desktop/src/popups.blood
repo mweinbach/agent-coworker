@@ -23,6 +23,8 @@ struct MenuItem {
     checked: bool = false,
     danger: bool = false,
     disabled: bool = false,
+    /// Opens another menu, which an arrow at its end says.
+    leads: bool = false,
     /// Begins a new group. Its name can be empty, which draws only the line.
     group: Option<str> = .None,
 }
@@ -187,6 +189,7 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
         }
         if m.keys != "" { caption(mut v,"keys",m.keys,p.faint,12.0,0,false) }
         if m.checked { symbol(mut v,"check","check",16.0,p.text) }
+        if m.leads { symbol(mut v,"leads","chevron-right",14.0,p.dim) }
     }
 }
 

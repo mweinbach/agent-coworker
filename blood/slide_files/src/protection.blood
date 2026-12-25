@@ -53,6 +53,24 @@ pub fn Deck.guard(deck: Deck) -> Guard {
     out
 }
 
+/// Takes out what the author wants others not to do, because the user decided to change the file anyway. A signature goes too, as
+/// it would be broken.
+pub fn Deck.unguard(mut deck: Deck) fails { office_files.Error } {
+    let root = deck.package.trees[deck.main_tree].root()
+    deck.package.trees[deck.main_tree].remove_all(root, ["modifyVerifier"])
+    for link in deck.package.relations("")? {
+        if link.path == "" || !link.is("custom-properties") { continue }
+        let tree = deck.package.open_xml(link.path)?
+        let top = deck.package.trees[tree].root()
+        for one in deck.package.trees[tree].elements(top) {
+            if deck.package.trees[tree].attr_is(one, "name", "_MarkAsFinal") { deck.package.trees[tree].detach(one) }
+        }
+    }
+    if !deck.package.is_signed() { return }
+    let _ = deck.package.remove_relations("", ["origin"])?
+    for name in deck.package.names() { if name.starts_with("_xmlsignatures/") { deck.package.remove(name)? } }
+}
+
 fn is_true(text: str) -> bool { text == "1" || std.text.ascii_lower_str(text) == "true" }
 
 fn base64_in(x: office_files.Xml, node: office_files.NodeId, name: str) -> Vec<u8> {

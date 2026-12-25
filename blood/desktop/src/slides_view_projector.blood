@@ -1,0 +1,179 @@
+/// Keeps the slides of a show in pictures, and makes its frames on a thread of its own.
+namespace desktop
+
+/// How much smaller frames get, step by step, when the computer can't keep up.
+const COARSE: [f64; 5] = [1.0,0.75,0.5,0.35,0.25]
+/// Nanoseconds that a frame may take before the next one gets smaller, and those that allow larger ones.
+const SLOW_FRAME: u64 = 15_000_000
+const QUICK_FRAME: u64 = 4_000_000
+
+/// A slide that turns into another one.
+struct FrameChange {
+    /// Tells one change from the next.
+    id: u64,
+    /// The scene of the slide before, and how far it was played. The first slide comes out of the dark.
+    from: Option<(u64,slide_motion.Playing)>,
+    kind: slide_motion.TransitionKind,
+    share: f64,
+}
+
+struct FrameWant {
+    scene: u64,
+    playing: slide_motion.Playing,
+    now: f64,
+    /// Pixels.
+    width: u64,
+    change: Option<FrameChange> = .None,
+    /// Whether another frame follows at once, so that this one may be less sharp.
+    is_moving: bool = false,
+}
+
+/// Where a shape is that takes clicks, in shares of the slide.
+struct FrameSpot { shape: str, name: str, area: drawing.Rect }
+
+struct ShowFrame { scene: u64, picture: Option<Canvas>, spots: Vec<FrameSpot> = [] }
+
+enum ShowAsk { Keep(SceneParts), Forget(u64), Frame(FrameWant) }
+
+/// Slides in a change that don't move by themselves.
+struct HeldSlides { scene: u64, change: u64, width: u64, old: Option<Canvas> = .None, new: Option<Canvas> = .None }
+
+struct Projector {
+    scenes: std.BTreeMap<u64,SceneParts>,
+    held: HeldSlides = HeldSlides { scene: 0, change: 0, width: 0 },
+    /// Steps into [[COARSE]] for transitions that bend the picture, and for all else. The first ones are always more work.
+    bends: u64 = 1,
+    moves: u64 = 0,
+}
+
+fn Projector.new() -> Projector { Projector { scenes: std.BTreeMap.new() } }
+
+/// Pixels of a frame.
+priv fn frame_size(pieces: SlidePieces, width: u64, share: f64) -> (u64,u64) {
+    let wide = std.num.max((width.to_f64()*share).to_u64(),16)
+    (wide,std.num.max(std.f64.round(wide.to_f64()*pieces.height/std.f64.max(pieces.width,1.0)).to_u64(),1))
+}
+
+fn SlidePieces.play(mut p: SlidePieces, playing: slide_motion.Playing, now: f64) { p.poses.play(p.timeline,playing,now) }
+
+fn Projector.frame(mut d: Projector, want: FrameWant) -> ShowFrame needs { std.tasks.Tasks } {
+    let .Some(scene) = d.scenes.remove(want.scene) else { return ShowFrame { scene: want.scene, picture: .None } }
+    let out = d.draw(mut scene,want)
+    d.scenes.insert(want.scene,scene)
+    out
+}
+
+priv fn is_bend(want: FrameWant) -> bool { want.change is .Some(own) && own.kind is .Shade(_) }
+
+priv fn Projector.draw(mut d: Projector, mut scene: SceneParts, want: FrameWant) -> ShowFrame needs { std.tasks.Tasks } {
+    let coarse = if !want.is_moving { 1.0 } else { COARSE[if is_bend(want) { d.bends } else { d.moves }] }
+    let (width,height) = frame_size(scene.pieces,want.width,coarse)
+    scene.pieces.play(want.playing,want.now)
+    let .Some(change) = want.change else {
+        d.held = HeldSlides { scene: 0, change: 0, width: 0 }
+        return ShowFrame { scene: want.scene, picture: .Some(scene.pieces.frame(width,height,false)), spots: scene.places() }
+    }
+    if change.kind is .Morph(_) && scene.from is .Some(_) && change.from is .Some((_,playing)) {
+        let .Some(old) = std.mem.take(mut scene.from) else { return ShowFrame { scene: want.scene, picture: .None } }
+        old.play(playing,want.now)
+        let made = morphed(old,scene.pieces,scene.pairs,change.share,width,height)
+        scene.from = .Some(old)
+        return ShowFrame { scene: want.scene, picture: .Some(made) }
+    }
+    if d.held.scene != want.scene || d.held.change != change.id || d.held.width != width { d.held = HeldSlides { scene: want.scene, change: change.id, width } }
+    if change.kind is .Shade(shade) && scene.split is .Some(_) { return ShowFrame { scene: want.scene, picture: .Some(d.split(mut scene,want,change,shade,width,height)) } }
+    let old = d.old_slide(change,want.now,width,height)
+    let new = std.mem.take(mut d.held.new) ?? scene.pieces.frame(width,height,false)
+    if change.kind is .Shade(shade) {
+        // Before the first slide it is dark.
+        let m = Bend.of(shade,change.share,old ?? dark(width,height),new)
+        let made = bent(shade.kind,m)
+        let Bend { old, new, .. } = m
+        d.held.old = .Some(old)
+        d.held.new = .Some(new)
+        return ShowFrame { scene: want.scene, picture: .Some(made) }
+    }
+    let made = turn_slides(change.kind,change.share,old,new)
+    d.held.old = old
+    d.held.new = .Some(new)
+    ShowFrame { scene: want.scene, picture: .Some(made) }
+}
+
+priv fn dark(width: u64, height: u64) -> Canvas {
+    let c = Canvas.clear(0,0,width,height)
+    for i in 0..width*height { c.rgba[i*4+3] = 255 }
+    c
+}
+
+/// The slide that leaves, as it is now.
+priv fn Projector.old_slide(mut d: Projector, change: FrameChange, now: f64, width: u64, height: u64) -> Option<Canvas> needs { std.tasks.Tasks } {
+    let .Some((id,playing)) = change.from else { return .None }
+    let held = std.mem.take(mut d.held.old)
+    let .Some(from) = d.scenes.remove(id) else { return held }
+    let out = if held.is_some() && !playing.is_moving(now) { held } else { from.pieces.play(playing,now); .Some(from.pieces.frame(width,height,false)) }
+    d.scenes.insert(id,from)
+    out
+}
+
+/// A transition that moves what is on the slides over their backgrounds.
+priv fn Projector.split(mut d: Projector, mut scene: SceneParts, want: FrameWant, change: FrameChange, shade: slide_motion.Shade, width: u64, height: u64) -> Canvas needs { std.tasks.Tasks } {
+    let .Some(split) = std.mem.take(mut scene.split) else { return dark(width,height) }
+    let old = std.mem.take(mut d.held.old)
+    if change.from is .Some((_,playing)) && scene.from is .Some(_) {
+        let .Some(from) = std.mem.take(mut scene.from) else { return dark(width,height) }
+        if old.is_none() || playing.is_moving(want.now) { from.play(playing,want.now); old = .Some(from.frame(width,height,true)) }
+        scene.from = .Some(from)
+    }
+    let SplitScene { new, new_ground, old_ground } = split
+    let m = Bend.of(shade,change.share,old ?? Canvas.clear(0,0,width,height),new)
+    m.new_ground = .Some(new_ground)
+    m.old_ground = old_ground
+    let made = bent(shade.kind,m)
+    let Bend { old, new, new_ground, old_ground, .. } = m
+    d.held.old = .Some(old)
+    scene.split = .Some(SplitScene { new, new_ground: new_ground ?? no_canvas(), old_ground })
+    made
+}
+
+/// Where the shapes are that take clicks. Those that can't be seen don't take any.
+priv fn SceneParts.places(scene: SceneParts) -> Vec<FrameSpot> {
+    let p: view SlidePieces = scene.pieces
+    let out: Vec<FrameSpot> = []
+    for spot in scene.spots {
+        let frame = p.actors[spot.actor].frame
+        let .Some(m) = moved(p.poses.actors[spot.actor].own.pose,frame,p.width,p.height) else { continue }
+        let r = box_of(frame,m)
+        out.push(FrameSpot { shape: spot.shape.clone(), name: spot.name.clone(), area: drawing.Rect.new(r.x/p.width,r.y/p.height,r.w/p.width,r.h/p.height) })
+    }
+    out
+}
+
+/// Takes note of how long a frame took.
+priv fn paced(coarse: u64, took: u64) -> u64 {
+    if took > SLOW_FRAME { return std.num.min(coarse+1,COARSE.len()-1) }
+    if took < QUICK_FRAME && coarse > 0 { return coarse-1 }
+    coarse
+}
+
+fn Projector.answer(mut d: Projector, move ask: ShowAsk) -> Option<ShowFrame> needs { std.tasks.Tasks } {
+    match move ask {
+        .Keep(scene) => { let id = scene.id; d.scenes.insert(id,scene); .None }
+        .Forget(id) => { let _ = d.scenes.remove(id); .None }
+        .Frame(want) => .Some(d.frame(want))
+    }
+}
+
+/// Makes frames until the window closes.
+fn show_worker(asks: std.sync.Channel<ShowAsk>, frames: std.sync.Channel<ShowFrame>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let d = Projector.new()
+    while true {
+        let .Ok(ask) = try asks.recv() else { return }
+        // How often a frame of this sort has to be smaller.
+        let (moving,bend) = if ask is .Frame(want) { (want.is_moving,is_bend(want)) } else { (false,false) }
+        let began = std.sys.Clock.now()
+        let .Some(frame) = d.answer(move ask) else { continue }
+        let took = std.sys.Clock.now()-began
+        if moving { if bend { d.bends = paced(d.bends,took) } else { d.moves = paced(d.moves,took) } }
+        if frames.send(move frame).is_err() { return }
+    }
+}

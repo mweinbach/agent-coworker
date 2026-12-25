@@ -1,0 +1,199 @@
+/// Where the letters of a text are on its slide, so that it can be edited in its place. This comes from the drawing itself, so the
+/// caret stands between the letters that are seen, also in text that is turned, shrunk or in columns.
+namespace desktop
+
+/// A line as it is drawn. Bytes count in the text that is edited.
+struct SlideLine {
+    from: u64, to: u64,
+    /// The start of the baseline, and the directions of reading and of the tops of the letters.
+    x: f64, y: f64,
+    across: (f64,f64), up: (f64,f64),
+    size: f64,
+    /// Where a caret can stand, with its distance from the start.
+    stops: Vec<(u64,f64)>,
+}
+
+/// A letter that was drawn.
+struct SlideInk { c: std.text.Char, x: f64, y: f64, across: (f64,f64), up: (f64,f64), size: f64, from: f64, to: f64, run: u64 }
+
+/// A letter that stands in an empty line, so that the drawing tells where that line is.
+const STAND_IN: str = "x"
+
+/// The text with a letter in each empty line, and the places of those in it.
+fn stand_ins(text: str) -> (str,Vec<u64>) {
+    let out = ""
+    let at: Vec<u64> = []
+    for part in text.split("\n") {
+        if !out.is_empty() || !at.is_empty() { out.push("\n") }
+        if part == "" { at.push(out.len()); out.push(STAND_IN) } else { out.push(part) }
+    }
+    (out,at)
+}
+
+priv fn turned(t: drawing.Transform, x: f64, y: f64) -> (f64,f64) { (t.sx*x + t.kx*y, t.ky*x + t.sy*y) }
+
+fn inks_of(ops: [drawing.Op], t: drawing.Transform, depth: u64, mut runs: u64, mut out: Vec<SlideInk>) {
+    if depth > 32 { return }
+    for op in ops {
+        match op {
+            .Group(g) => inks_of(g.ops,g.transform.then(t),depth+1,mut runs,mut out)
+            .Glyphs(run) => {
+                runs += 1
+                for i in 0..run.glyphs.len() {
+                    let g = run.glyphs[i]
+                    if g.text >= run.text.len() { continue }
+                    // One glyph can draw several characters, which then share its width.
+                    let end = run.text.len()
+                    for other in run.glyphs { if other.text > g.text && other.text < end { end = other.text } }
+                    if i > 0 && run.glyphs[i-1].text == g.text { continue }
+                    let chars: Vec<std.text.Char> = []
+                    let own = run.text[g.text..end].clone()
+                    for c in own.chars() { chars.push(c) }
+                    if chars.is_empty() { continue }
+                    let p = t.apply(drawing.Point.at(run.x+g.x,run.y+g.y))
+                    let step = g.advance / chars.len().to_f64()
+                    for n in 0..chars.len() {
+                        let k = n.to_f64()
+                        out.push(SlideInk { c: chars[n], x: p.x, y: p.y, across: turned(t,1.0,0.0), up: turned(t,0.0,-1.0), size: run.size, from: k*step, to: (k+1.0)*step, run: runs })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn same_letter(a: std.text.Char, b: std.text.Char) -> bool {
+    if a == b { return true }
+    let (x,y) = ("","")
+    x.push_char(a)
+    y.push_char(b)
+    x.lower() == y.lower()
+}
+
+priv fn is_blank(c: u32) -> bool { c == ' ' || c == '\t' || c == 0xa0 }
+
+/// How far a caret stands from the start of a line.
+priv fn SlideLine.distance(l: SlideLine, x: f64, y: f64) -> (f64,f64) {
+    let (dx,dy) = (x-l.x,y-l.y)
+    let w = l.across.0*l.across.0 + l.across.1*l.across.1
+    let h = l.up.0*l.up.0 + l.up.1*l.up.1
+    ((dx*l.across.0 + dy*l.across.1)/std.f64.max(w,1.0e-9), (dx*l.up.0 + dy*l.up.1)/std.f64.max(h,1.0e-9))
+}
+
+/// Finds the letters of `text` among those that were drawn. `bullets` says which paragraphs start with a mark of their own, by the
+/// byte they start at. `fake` are the places of [[stand_ins]].
+fn slide_lines(inks: [SlideInk], text: str, bullets: Vec<u64>, fake: Vec<u64>) -> Vec<SlideLine> {
+    let out: Vec<SlideLine> = []
+    let next: u64 = 0
+    let at: u64 = 0
+    let is_start = true
+    while at < text.len() {
+        let c = std.text.decode_char(text,at)
+        let end = at + c.len
+        if c.c == '\n' { is_start = true; at = end; continue }
+        if is_start && bullets.contains(at) && next < inks.len() {
+            let mark = inks[next].run
+            let after = next
+            while after < inks.len() && inks[after].run == mark { after += 1 }
+            if after < inks.len() { next = after }
+        }
+        let found: Option<u64> = .None
+        for i in next..std.num.min(inks.len(),next+24) { if same_letter(inks[i].c,c.c) { found = .Some(i); break } }
+        // A space where a line wraps may not be drawn. It doesn't use up the letters after it.
+        if found is .Some(i) && is_blank(c.c) && i != next { found = .None }
+        let line = if out.is_empty() { 0 } else { out.len()-1 }
+        if found is .Some(i) {
+            let ink = inks[i]
+            next = i+1
+            let starts = is_start || out.is_empty()
+            let (from,to) = (ink.from,ink.to)
+            if !starts {
+                let (along,off) = out[line].distance(ink.x,ink.y)
+                if std.f64.abs(off) > ink.size*0.6 || along + ink.to < out[line].stops[out[line].stops.len()-1].1 - ink.size { starts = true }
+                else { from += along; to += along }
+            }
+            if starts {
+                out.push(SlideLine { from: at, to: end, x: ink.x, y: ink.y, across: ink.across, up: ink.up, size: ink.size, stops: [(at,from),(end,to)] })
+            } else {
+                out[line].to = end
+                out[line].size = std.f64.max(out[line].size,ink.size)
+                out[line].stops.push((end,to))
+            }
+            is_start = false
+        } else if !is_start && !out.is_empty() {
+            let last = out[line].stops[out[line].stops.len()-1].1
+            let wide = if is_blank(c.c) { out[line].size*0.25 } else { 0.0 }
+            out[line].to = end
+            out[line].stops.push((end,last+wide))
+        }
+        at = end
+    }
+    for l in mut out { l.leave_out(fake) }
+    out
+}
+
+/// Takes the letters that stood in for an empty line away again.
+priv fn SlideLine.leave_out(mut l: SlideLine, fake: Vec<u64>) {
+    let before: u64 = 0
+    for at in fake { if at < l.from { before += 1 } }
+    if fake.contains(l.from) && l.stops.len() == 2 {
+        l.from -= before
+        l.to = l.from
+        l.stops = [(l.from,l.stops[0].1)]
+        return
+    }
+    l.from -= before
+    l.to -= before
+    for s in mut l.stops { s.0 -= before }
+}
+
+/// Where the caret stands: its line and the distance from the start of that line.
+fn caret_place(lines: [SlideLine], at: u64) -> Option<(u64,f64)> {
+    if lines.is_empty() { return .None }
+    let best: (u64,f64) = (0,lines[0].stops[0].1)
+    for i in 0..lines.len() {
+        if at < lines[i].from { break }
+        // At a wrap the caret belongs to the line that it starts.
+        for (byte,x) in lines[i].stops { if byte <= at { best = (i,x) } }
+    }
+    .Some(best)
+}
+
+/// The byte that is closest to a point of the slide.
+fn text_at_point(lines: [SlideLine], x: f64, y: f64) -> Option<u64> {
+    let best: Option<(f64,u64)> = .None
+    for i in 0..lines.len() {
+        let (along,off) = lines[i].distance(x,y)
+        // The middle of small letters.
+        let reach = std.f64.abs(off-lines[i].size*0.35)
+        let last = lines[i].stops[lines[i].stops.len()-1].1
+        let beside = std.f64.max(std.f64.max(lines[i].stops[0].1-along,along-last),0.0)
+        let far = reach*4.0 + beside
+        if best is .Some((least,_)) && least <= far { continue }
+        best = .Some((far,i))
+    }
+    let (_,i) = best?
+    let (along,_) = lines[i].distance(x,y)
+    lines[i].nearest(along)
+}
+
+fn SlideLine.nearest(l: SlideLine, along: f64) -> Option<u64> {
+    let best: Option<(f64,u64)> = .None
+    for (byte,x) in l.stops {
+        let far = std.f64.abs(x-along)
+        if best is .Some((least,_)) && least <= far { continue }
+        best = .Some((far,byte))
+    }
+    .Some(best?.1)
+}
+
+/// The corners of a part of a line, from the top left clockwise.
+fn SlideLine.band(l: SlideLine, from: f64, to: f64) -> [(f64,f64); 4] {
+    let (top,low) = (l.size*0.95,l.size*-0.25)
+    [l.point(from,top),l.point(to,top),l.point(to,low),l.point(from,low)]
+}
+
+fn SlideLine.point(l: SlideLine, along: f64, up: f64) -> (f64,f64) {
+    (l.x + l.across.0*along + l.up.0*up, l.y + l.across.1*along + l.up.1*up)
+}

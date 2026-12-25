@@ -193,7 +193,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
 /// Use scratch paths only. No file panel appears. Exercise the actual preview
 /// completion, off-thread packer and create-new save path for each document.
 priv fn verify_editor_save(dir: str) -> bool needs { std.sys.Fs } {
-    for key in ["word-editor","sheet-editor","slides-editor","comparison-csv"] {
+    for key in ["word-editor","sheet-editor","comparison-csv"] {
         let s = fixture(key)
         if s.preview.fields.len() < 2 { return false }
         let ext = std.path.extension(s.preview.path) ?? return false

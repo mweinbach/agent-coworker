@@ -31,7 +31,6 @@ comparison-csv
 word
 word-editor
 sheet-editor
-slides-editor
 updates
 archived
 handoff
@@ -111,7 +110,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SLIDES_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -171,16 +170,24 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
     .Some(select)
 }
 
-fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, std.tasks.Tasks } {
     if args.len == 1 && args[0] == "--list-scenes" {
         if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(scene_names(),"\n")}\n"))).is_err() { return 2 }
         return 0
     }
     if args.len == 1 && args[0] == "--scene-test" { return exercise_scenes() }
     let .Some(sel) = scene_args(args) else { std.sys.Stdio.eprintln("Use --list-scenes or --scene NAME --tree PATH --snap PATH."); return 2 }
+    provide { system_fonts.Files } { show_scene(sel) }
+}
+
+priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, drawing_fonts.FontFiles, std.tasks.Tasks } {
     let s = fixture(sel.scene)
     if sel.scene != "light" { s.dark = sel.dark }
     s.resolve_fixture_jobs()
+    let desk = SlideStand.new(if s.slides.is_open() { drawing_fonts.FontBook.new(system_fonts.list(font_places())) } else { drawing_fonts.FontBook.bundled_only() })
+    desk.transitions = std.sys.Env.var("COWORK_SCENE_TRANSITIONS") ?? ""
+    if sel.retina { s.slides.scale = 2.0 }
+    s.fill_slides_scene(sel.scene,mut desk)
     s.feed.settle()
     if sel.time { return benchmark(mut s,sel) }
     let width = sel.width.to_f32()
@@ -198,6 +205,8 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         for _ in 0..sel.frames {
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
+            if s.slides.measured(w) { s.answer_slides(mut desk); w.invalidate() }
+            if s.slides.textures(mut sh) { w.invalidate() }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
         if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
@@ -316,7 +325,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.slides_scene(name) { return s }
     match name {
         "commands" => s.draft.set("/")
         "mentions" => {
@@ -421,7 +430,7 @@ fn fixture(name: str) -> State {
                 s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
         }
-        "comparison-csv" | "sheet-editor" | "slides-editor" | "word" | "word-editor" => s.load_office_scene(name)
+        "comparison-csv" | "sheet-editor" | "word" | "word-editor" => s.load_office_scene(name)
         "activity" => { s.running = "turn"; s.act(.Rail(.Show(.Context))); s.effects.clear(); s.pending.clear() }
         "thread-window" => { s.side = false; s.mode = .Thread }
         "approval" => {
@@ -611,7 +620,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
 
 /// Sample both responsive breakpoints offline. Each stage goes through the
 /// production renderer, native semantic projection and ordinary draw function.
-priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let count: u64 = 0
     let faults: u64 = 0
     for name in scene_names() {
@@ -619,14 +628,20 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let state = fixture(name)
             state.resolve_fixture_jobs()
             state.feed.settle()
+            let desk = SlideStand.new(drawing_fonts.FontBook.bundled_only())
+            desk.transitions = "fade, wheel, pan"
+            provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.fill_slides_scene(name,mut desk) }
             let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
             let host = ui.FakeShell {}
             let settled = for _ in 0..15 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
-                if !state.feed.measured(w) { break true }
+                let moved = state.slides.measured(w)
+                if moved { provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.answer_slides(mut desk) } }
+                if !state.feed.measured(w) && !moved { break true }
                 w.invalidate()
             } else { false }
-            let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)
+            // A slide show is one picture.
+            let valid = (state.slides.is_showing() || w.node_count() > 8 && w.a11y_count() > 4) && w.node_count() < 8192 && semantic_ids_ok(w)
             if !settled || !valid || !state.work.is_empty() {
                 std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}. ${bad_node(w)}")
                 return 1
@@ -641,7 +656,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
                 return 1
             }
             if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
-            if name is "word" | "sheet-editor" | "slides-editor" | "comparison" | "comparison-csv" | "word-editor" {
+            if name is "word" | "sheet-editor" | "comparison" | "comparison-csv" | "word-editor" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
             if name is "genui-card" | "genui" | "genui-toggle" | "genui-svg" {

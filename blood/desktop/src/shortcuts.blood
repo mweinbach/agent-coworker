@@ -15,7 +15,8 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     v.key(.Char { ch: 'r' },cmd,.Refresh)
     v.key(.Char { ch: 'w' },cmd,.Quit)
     v.key(.Char { ch: 'q' },cmd,.Window(.QuitAll))
-    if s.mode == .Main && s.has_frame() { v.key(.Char { ch: 'b' },cmd,if f.narrow { .Drawer } else { .Sidebar }) }
+    // In the presentation editor this makes text bold.
+    if s.mode == .Main && s.has_frame() && !s.showing_slides() { v.key(.Char { ch: 'b' },cmd,if f.narrow { .Drawer } else { .Sidebar }) }
     if s.running != "" { v.key(.Char { ch: '.' },cmd,.Interrupt) }
     if s.mode == .Main && !s.choosing_first_project && s.has_frame() {
         v.key(.Char { ch: '[' },cmd,.Project(.Back))
@@ -26,7 +27,9 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
         v.key(.Char { ch: 'b' },shifted,s.rail_toggle(f))
     }
     if s.screen is .Chat && s.widget.source == "" { v.key(.Char { ch: 'o' },shifted,.Attach) }
-    if s.file_shown() {
+    // The presentation editor has keys of its own.
+    if s.showing_slides() {}
+    else if s.file_shown() {
         v.key(.Char { ch: 's' },cmd,.SaveCopy)
         v.key(.Char { ch: 's' },shifted,.SaveCopy)
         v.key(.Char { ch: 'z' },cmd,.UndoFile)
@@ -34,7 +37,8 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
         v.key(.Char { ch: 'y' },cmd,.RedoFile)
     }
     // A maximized file takes the zoom keys. Everywhere else they size the whole window.
-    if s.screen == .Preview {
+    if s.showing_slides() && s.screen == .Preview {}
+    else if s.screen == .Preview {
         v.key(.Char { ch: '=' },cmd,.Zoom(20))
         v.key(.Char { ch: '-' },cmd,.Zoom(-20))
         v.key(.Char { ch: '0' },cmd,.Zoom(100-s.preview.zoom))
@@ -46,6 +50,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     if f.narrow && s.drawer { v.key(.Escape,ui.Mods {},.Drawer) }
     else if f.narrow && s.chrome.rail_over { v.key(.Escape,ui.Mods {},.Rail(.Over(false))) }
     else if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
+    else if s.showing_slides() { v.key(.Escape,ui.Mods {},.Slides(.File(.Escape))) }
     else if s.screen == .Preview { v.key(.Escape,ui.Mods {},if s.preview.layout.is_some() { .ReturnToEditor } else { .Rail(.Restore) }) }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
     else if s.widget.source != "" { v.key(.Escape,ui.Mods {},.EndWidget) }

@@ -9,7 +9,7 @@ namespace desktop
 
 /// Cards that draw more than rows. Each reads what it shows from the state.
 @derive(Copy,Eq)
-enum Card { None, Details }
+enum Card { None, Details, Slides(SlidesCard) }
 
 /// A row of a menu.
 struct MenuItem {
@@ -261,9 +261,9 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
 }
 
 /// The height that a card wants. It gets less in a small window, so a card scrolls what can be long.
-priv fn card_height(s: State, card: Card) -> f32 { match card { .None => 0.0, .Details => details_height(s) } }
+priv fn card_height(s: State, card: Card) -> f32 { match card { .None => 0.0, .Details => details_height(s), .Slides(own) => swatches_height(s.slides,own) } }
 
-priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) { match card { .None => {}, .Details => details_card(s,mut v,p) } }
+priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) { match card { .None => {}, .Details => details_card(s,mut v,p), .Slides(own) => swatches(s.slides,own,mut v,p) } }
 
 /// Opens a popup when the control that was just closed is pressed, or gets Enter or Space.
 /// `make` runs only then.

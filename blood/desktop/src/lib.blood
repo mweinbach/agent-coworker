@@ -160,51 +160,73 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     if d.main.root.is_empty() { return 0 }
     d.main.reconnect = true
-    while !d.main.quit && d.main.reconnect {
-        d.main.reconnect = false
-        d.main.link = .Starting
-        let worker = client.Worker.new()
-        defer worker.release()
-        let phone = d.main.take_mobile_host()
-        let options = client.Options {
-            dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
-            server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(), yolo: d.main.pages.options.yolo,
-            relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
-        }
-        let inputs = std.sync.Channel.new<WorkerInput>(2)
-        let results = std.sync.Channel.new<Completion>(2)
-        defer inputs.release()
-        defer results.release()
-        scope {
-            let processor = fork { background(inputs,results) }
-            let io = fork { worker.run(options) }
-            while !d.main.quit && !d.main.reconnect {
-                r.set_idle_wait_ms(d.pause())
-                if !turn(mut r,mut d) { d.main.quit = true; break }
-                let dirty = d.pump(worker)
-                d.start_jobs(inputs)
-                if d.finish_jobs(results) { dirty = true }
-                if d.look_after(mut r) { dirty = true }
-                if dirty { r.invalidate_all() }
+    let slide_asks = std.sync.Channel.new<SlideTask>(32)
+    let slide_answers = std.sync.Channel.new<SlideReply>(32)
+    defer slide_asks.release()
+    defer slide_answers.release()
+    let show_asks = std.sync.Channel.new<ShowAsk>(32)
+    let show_frames = std.sync.Channel.new<ShowFrame>(4)
+    defer show_asks.release()
+    defer show_frames.release()
+    let places = font_places()
+    scope {
+        // Open presentations live on this thread, so they last longer than a connection.
+        let desk = fork { slides_worker(places,slide_asks,slide_answers) }
+        let projector = fork { show_worker(show_asks,show_frames) }
+        while !d.main.quit && d.main.reconnect {
+            d.main.reconnect = false
+            d.main.link = .Starting
+            let worker = client.Worker.new()
+            defer worker.release()
+            let phone = d.main.take_mobile_host()
+            let options = client.Options {
+                dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
+                server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(), yolo: d.main.pages.options.yolo,
+                relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
             }
-            worker.stop()
-            inputs.close()
-            results.close()
-            io.join_ok()
-            processor.join_ok()
+            let inputs = std.sync.Channel.new<WorkerInput>(2)
+            let results = std.sync.Channel.new<Completion>(2)
+            defer inputs.release()
+            defer results.release()
+            scope {
+                let processor = fork { background(inputs,results) }
+                let io = fork { worker.run(options) }
+                while !d.main.quit && !d.main.reconnect {
+                    r.set_idle_wait_ms(d.pause())
+                    if !turn(mut r,mut d) { d.main.quit = true; break }
+                    let dirty = d.pump(worker)
+                    d.start_jobs(inputs)
+                    if d.finish_jobs(results) { dirty = true }
+                    if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
+                    if d.main.show_turn(show_asks,show_frames) { dirty = true }
+                    if d.look_after(mut r) { dirty = true }
+                    if dirty { r.invalidate_all() }
+                }
+                worker.stop()
+                inputs.close()
+                results.close()
+                io.join_ok()
+                processor.join_ok()
+            }
+            if d.main.reconnect {
+                d.main.closed("")
+                d.main.error = ""
+                for s in mut d.small { s.closed(""); s.error = "" }
+                r.invalidate_all()
+            }
         }
-        if d.main.reconnect {
-            d.main.closed("")
-            d.main.error = ""
-            for s in mut d.small { s.closed(""); s.error = "" }
-            r.invalidate_all()
-        }
+        slide_asks.close()
+        slide_answers.close()
+        show_asks.close()
+        show_frames.close()
+        desk.join_ok()
+        projector.join_ok()
     }
     if r.open_error_count() == 0 { 0 } else { 2 }
 }
 
 /// What every window needs between two turns. Says whether something on the screen changed.
-priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock } {
     let dirty = d.settle()
     let now = unix_now()
     if d.main.look_after(0,now,mut r) { dirty = true }
@@ -212,10 +234,10 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
     dirty
 }
 
-priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost } {
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host } {
     let dirty = s.tick(now)
     s.feed.settle()
-    let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
@@ -233,6 +255,8 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         s.chrome.still = s.pages.options.still
         slot.session.set_motion(if s.chrome.still { .Reduced } else { .Full })
     }
+    if s.slides_window(mut slot.sh) { dirty = true }
+    if s.showing_slides() && s.slides.measured(slot.session.scene) { dirty = true }
     r.restore_slot(i,move slot)
     dirty
 }

@@ -1,0 +1,643 @@
+/// The presentation editor: the list of slides, the slide itself, its notes, and the bars around them. What the actions do is in
+/// [[Slides.act]], and the menus are in `slides_view_menus.blood`.
+namespace desktop
+
+const SLIDE_LIST: f32 = 142.0
+const THUMB_WIDTH: f32 = 104.0
+const TOOL: f32 = 26.0
+
+fn Slides.key(d: Slides) -> ui.Id {
+    let shell = in_window("shell")
+    (if d.in_rail { shell.child("rail").child("body") } else { shell.child("main") }).child("file").child("slides")
+}
+fn Slides.stage_key(d: Slides) -> ui.Id { d.key().child("body").child("middle").child("stage") }
+
+/// The editor, below the bar with the name of the file.
+fn slides_view(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let width = s.file_width(v.vp().w)
+    let d: view Slides = s.slides
+    v.col("slides",ui.Box { h: .Fill, style: fill(mut v,p.bg) }) { mut v =>
+        if d.facts.mark == 0 { slides_waiting(d,mut v,p); return }
+        slides_toolbar(s,mut v,p,width)
+        hairline(mut v,"below-toolbar",p)
+        slides_notices(d,mut v,p,width < 700.0)
+        let under = d.motion.open && width < 760.0
+        v.row("body",ui.Box { h: .Fill }) { mut v =>
+            slide_list(s,mut v,p)
+            v.rect("list-edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
+            v.col("middle",ui.Box { h: .Fill }) { mut v =>
+                slide_stage(d,mut v,p)
+                hairline(mut v,"below-stage",p)
+                notes_view(s,mut v,p,width-SLIDE_LIST-1.0-(if d.motion.open && !under { MOTION_WIDTH+1.0 } else { 0.0 }))
+            }
+            if d.motion.open && !under {
+                v.rect("panel-edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
+                motion_panel(s,mut v,p,MOTION_WIDTH,false)
+            }
+        }
+        if under {
+            hairline(mut v,"above-panel",p)
+            motion_panel(s,mut v,p,width,true)
+        }
+        hairline(mut v,"above-footer",p)
+        slides_footer(d,mut v,p,width)
+    }
+    slides_keys(d,s.screen == .Preview,mut v)
+}
+
+/// Keys that work wherever the focus is.
+priv fn slides_keys(d: Slides, full: bool, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let shifted = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 's' },cmd,.Slides(.File(.Save)))
+    v.key(.Char { ch: 's' },shifted,.Slides(.File(.SaveAs)))
+    if d.notes.focused { return }
+    v.key(.Char { ch: 'z' },cmd,.Slides(.Undo))
+    v.key(.Char { ch: 'z' },shifted,.Slides(.Redo))
+    v.key(.Char { ch: 'y' },cmd,.Slides(.Redo))
+    // Beside the chat, these size the whole window.
+    if !full { return }
+    v.key(.Char { ch: '=' },cmd,.Slides(.Zoom(1)))
+    v.key(.Char { ch: '-' },cmd,.Slides(.Zoom(-1)))
+    v.key(.Char { ch: '0' },cmd,.Slides(.Zoom(0)))
+}
+
+/// What stands in place of the editor until there is a deck.
+priv fn slides_waiting(d: Slides, mut v: ui.View<Msg>, p: Paint) {
+    v.col("waiting",ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        if d.file.locked {
+            v.row("centre",ui.Box { justify: .Center }) { mut v =>
+                v.col("ask",ui.Box { w: .Fixed { pt: 320.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    symbol(mut v,"icon","lock",24.0,p.faint)
+                    caption(mut v,"title","This presentation needs a password",p.text,15.0,1,false)
+                    password_field(d,mut v,p)
+                    if d.file.wrong { line(mut v,"That password does not fit.",p.danger,13.0) }
+                    action(mut v,p,"open",if d.file.loading { "Opening…" } else { "Open" },.Primary,.Slides(.File(.Unlock)))
+                }
+            }
+            return
+        }
+        if d.file.problem != "" && !d.file.loading {
+            empty_state(mut v,p,"problem","type-slides",("This presentation can't be opened",d.file.problem.clone())) { mut v =>
+                v.row("choices",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    action(mut v,p,"again","Try again",.Soft,.Slides(.File(.Reload)))
+                    action(mut v,p,"outside","Open in another app",.Soft,.Chrome(.OpenOutside(d.file.path.clone())))
+                }
+            }
+            return
+        }
+        v.row("loading",ui.Box { justify: .Center }) { mut v => caption(mut v,"words","Opening the presentation…",p.dim,14.0,0,false) }
+    }
+}
+
+/// The library's fields show what is typed, so the password has one of its own.
+priv fn password_field(d: Slides, mut v: ui.View<Msg>, p: Paint) {
+    let word = d.file.password
+    let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.edge_strong), border_w: 1.0, clip_children: true })
+    v.row("password",ui.Box { h: .Fixed { pt: 34.0 }, style: frame, align: .Center, gap: 1.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        let dots = ""
+        for _ in 0..std.num.min(chars_in(word),34) { dots.push("•") }
+        if word == "" { caption(mut v,"hint","Password",p.faint,14.0,0,false) } else { caption(mut v,"dots",dots,p.text,14.0,0,false) }
+        v.rect("caret",ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 16.0 }, style: fill(mut v,p.accent) })
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { .. } => .Take
+            .Text { text } => .Send(.Slides(.File(.Password(text))))
+            .Key { key, .. } => {
+                if key is .Enter { return .Send(.Slides(.File(.Unlock))) }
+                if key is .Space { return .Send(.Slides(.File(.Password(" ")))) }
+                if key is .Backspace { return .Send(.Slides(.File(.PasswordBack(e.mods.cmd || e.mods.opt)))) }
+                if (e.mods.cmd || e.mods.ctrl) && is_char(key,'v') { return .Send(.Slides(.Paste(true))) }
+                .Pass
+            }
+            _ => .Pass
+        }
+    }
+    v.describe(0u8,"${chars_in(word)} characters")
+}
+
+// The bar with the tools
+
+priv fn off_ink(p: Paint) -> ui.Color { p.tint(p.dim,0.42) }
+
+priv fn tool_rule(mut v: ui.View<Msg>, p: Paint, key: str) {
+    v.row(key,ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: TOOL }, align: .Center, justify: .Center }) { mut v =>
+        v.rect("line",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: fill(mut v,p.edge) })
+    }
+}
+
+/// A word that opens a menu.
+@inline
+fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, words: str, ready: bool, items: || -> Vec<MenuItem>) {
+    if !ready {
+        v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"word",words,off_ink(p),13.0,1,false) }
+        return
+    }
+    let style = v.style(ui.Style {
+        bg: .Some(if s.popup.key == key { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
+        font: font(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
+    })
+    v.button_box(key,words,.Hug,.Fixed { pt: TOOL },style,.Popup(.Close))
+    v.describe(if s.popup.key == key { ui.EXPANDED } else { 0u8 },label)
+    opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } }
+}
+
+/// A square tool. Without a message, it waits for [[opens_popup]].
+fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0,
+        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        v.describe(if on { ui.SELECTED } else { 0u8 },"")
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,16.0,p.text)
+        }
+    }
+}
+
+fn tool_off(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
+    v.row(key,ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: TOOL }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",name,16.0,off_ink(p))
+    }
+}
+
+priv fn tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, ready: bool, move msg: Msg) {
+    if ready { tool_glyph(mut v,p,key,name,label,on,move msg) } else { tool_off(mut v,p,key,name) }
+}
+
+/// A square tool for [[opens_popup]]. Returns whether it is ready for that.
+priv fn tool_opens(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, ready: bool) -> bool {
+    tool(mut v,p,key,name,label,s.popup.key == key,ready,.Popup(.Close))
+    ready
+}
+
+priv fn swatch_popup(key: str, at: ui.Rect, card: SlidesCard) -> Popup { Popup { key: key.clone(), at, card: .Slides(card), width: 234.0 } }
+
+priv fn slides_toolbar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let d: view Slides = s.slides
+    let look = d.look()
+    let family = if look is .Some((own,_)) && own.font != "" { shorten(own.font,18) } else { "Font" }
+    let size = if look is .Some((own,_)) && own.size > 0.0 { size_words(own.size) } else { "Size" }
+    // What does not fit goes to a second row.
+    let need = 486.0+v.measure_text(family,font(13.0,1))+v.measure_text(size,font(13.0,1))
+    let short: u64 = if width >= need { 0 } else if width >= need-90.0 { 1 } else { 3 }
+    v.col("toolbar",ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0,6.0) }) { mut v =>
+        v.row("tools",ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 2.0 }) { mut v =>
+            let slide = d.has_slide()
+            let words = d.typing.is_some() || !d.text_shapes().is_empty()
+            tool(mut v,p,"undo","undo-2","Undo",false,d.facts.can_undo || d.is_dirty() && d.typing.is_some(),.Slides(.Undo))
+            tool(mut v,p,"redo","redo-2","Redo",false,d.facts.can_redo,.Slides(.Redo))
+            tool_rule(mut v,p,"rule-1")
+            tool_menu(mut v,p,s,"slide","Slides and layouts","Slide",true) { d.layout_menu() }
+            tool_menu(mut v,p,s,"insert","Insert","Insert",slide) { d.insert_menu() }
+            tool_rule(mut v,p,"rule-2")
+            tool_menu(mut v,p,s,"font","Font",family,words) { d.font_menu() }
+            tool_menu(mut v,p,s,"size","Text size",size,words) { d.size_menu() }
+            tool(mut v,p,"bold","bold","Bold",words && d.is_on("bold"),words,.Slides(.Toggle("bold")))
+            tool(mut v,p,"italic","italic","Italic",words && d.is_on("italic"),words,.Slides(.Toggle("italic")))
+            tool(mut v,p,"underline","underline","Underline",words && d.is_on("underline"),words,.Slides(.Toggle("underline")))
+            if tool_opens(mut v,p,s,"text-color","slides-text-color","Text color",words) { opens_popup(mut v) { at => swatch_popup("text-color",at,.Text) } }
+            if tool_opens(mut v,p,s,"align",d.align_icon(),"Paragraph",words) { opens_popup(mut v) { at => Popup { key: "align", at, items: d.align_menu() } } }
+            if short < 3 { tool_rule(mut v,p,"rule-3"); shape_tools(s,mut v,p,if short == 1 { 2 } else { 3 }) }
+            if short == 0 { v.space(); show_tools(d,mut v,p) }
+        }
+        if short > 0 {
+            v.row("more-tools",ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 2.0 }) { mut v =>
+                if short == 1 { arrange_tool(s,mut v,p) } else { shape_tools(s,mut v,p,3) }
+                v.space()
+                show_tools(d,mut v,p)
+            }
+        }
+    }
+}
+
+priv fn shape_tools(s: State, mut v: ui.View<Msg>, p: Paint, count: u64) {
+    let d: view Slides = s.slides
+    let shapes = !d.selected.is_empty()
+    if tool_opens(mut v,p,s,"fill","slides-fill",if shapes { "Fill" } else { "Slide background" },d.has_slide()) { opens_popup(mut v) { at => swatch_popup("fill",at,.Fill) } }
+    if tool_opens(mut v,p,s,"line","slides-outline","Outline",shapes) { opens_popup(mut v) { at => swatch_popup("line",at,.Line) } }
+    if count > 2 { arrange_tool(s,mut v,p) }
+}
+
+priv fn arrange_tool(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d: view Slides = s.slides
+    if tool_opens(mut v,p,s,"arrange","slides-layers","Arrange",!d.selected.is_empty()) { opens_popup(mut v) { at => Popup { key: "arrange", at, items: d.arrange_menu() } } }
+}
+
+priv fn show_tools(d: Slides, mut v: ui.View<Msg>, p: Paint) {
+    tool(mut v,p,"motion","slides-motion","Animations and transitions",d.motion.open,d.has_slide(),.Slides(.MotionPanel))
+    tool(mut v,p,"present","slides-play","Present from this slide",false,d.has_slide(),.Slides(.Present))
+}
+
+fn size_words(pt: f64) -> str {
+    let tenths = std.f64.round(pt*10.0).to_i64()
+    if tenths % 10 == 0 { "${tenths/10}" } else { "${tenths/10}.${tenths%10}" }
+}
+
+// What the user has to know or decide
+
+priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
+    let f: view SlidesFile = d.file
+    if f.old is .Some(old) && old.asking {
+        slides_question(mut v,p,narrow,"macros","This file has macros. Should the new file keep them? Cowork does not run macros in documents and presentations, but Office can.") { mut v =>
+            action(mut v,p,"cancel","Cancel",.Quiet,.Slides(.File(.NoMacros)))
+            action(mut v,p,"without","Leave out macros (.pptx)",.Soft,.Slides(.File(.Macros(false))))
+            action(mut v,p,"with","Keep macros (.pptm)",.Soft,.Slides(.File(.Macros(true))))
+        }
+    } else if f.leave is .Some(leave) {
+        let reload = leave is .Reload
+        slides_question(mut v,p,narrow,"leave",if reload { "Discard edits and reload from disk?" } else { "Save your changes before leaving?" }) { mut v =>
+            action(mut v,p,"keep","Keep editing",.Quiet,.Slides(.File(.KeepEditing)))
+            action(mut v,p,"discard",if reload { "Discard and reload" } else { "Discard" },.Danger,.Slides(.File(.Discard)))
+            if !reload { action(mut v,p,"save",if f.saving.is_some() { "Saving…" } else { "Save changes" },.Primary,.Slides(.File(.SaveFirst))) }
+        }
+    }
+    if f.failed != "" {
+        slides_question(mut v,p,narrow,"failed",f.failed) { mut v =>
+            action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.File(.Dismiss)))
+            if f.stale { action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload))); action(mut v,p,"copy","Save a copy",.Primary,.Slides(.File(.SaveAs))) }
+            else { action(mut v,p,"again","Retry",.Soft,.Slides(.File(.Save))) }
+        }
+    }
+    if f.newer {
+        slides_question(mut v,p,narrow,"newer","Another program changed this file. Your unsaved changes are still here.") { mut v =>
+            action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.File(.Dismiss)))
+            action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload)))
+        }
+    }
+    if d.is_guarded() {
+        slides_question(mut v,p,narrow,"guard",std.text.join(f.guard," ")) { mut v => action(mut v,p,"anyway","Edit anyway",.Soft,.Slides(.File(.EditAnyway))) }
+    }
+    if f.old is .Some(old) && !old.explained {
+        let new = last_name(slides_beside(f.path,1,false))
+        let words = "This file has an older format. Save puts your changes into a new file next to it, such as $new. The old file stays as it is."
+        if old.has_macros { words.push(" When you save, you can choose to leave out its macros.") }
+        for note in old.notes { words.push(" $note") }
+        slides_question(mut v,p,narrow,"old",words) { mut v => action(mut v,p,"ok","Got it",.Soft,.Slides(.File(.Explained))) }
+    }
+    if d.error != "" {
+        v.row("error",ui.Box { style: fill(mut v,p.soft), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,4.0) }) { mut v =>
+            paragraph(mut v,"words",d.error,p.danger,13.0)
+            action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.DismissError))
+        }
+    }
+}
+
+@inline
+priv fn slides_question(mut v: ui.View<Msg>, p: Paint, narrow: bool, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
+    v.col(key,ui.Box { style: fill(mut v,p.soft) }) { mut v =>
+        let on = p.on(p.soft)
+        if narrow { v.col("words",ui.Box { pad: ui.Insets { left: 14.0, top: 9.0, right: 14.0 } }) { mut v => paragraph(mut v,"text",words,on.text,13.0) } }
+        v.row("row",ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { left: 14.0, top: 6.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+            if narrow { v.space() } else { paragraph(mut v,"text",words,on.text,13.0) }
+            controls(mut v)
+        }
+    }
+    hairline(mut v,"below-$key",p)
+}
+
+// The list of slides
+
+priv fn slide_list(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d: view Slides = s.slides
+    let row = d.thumb_row().to_f32()
+    let high = row-12.0
+    let at = if d.list is .Some(list) { list.shown() } else { ui.VList.from(1,0,[],[],1.0,0.0).shown() }
+    v.col("list",ui.Box { w: .Fixed { pt: SLIDE_LIST }, h: .Fill, pad: ui.Insets.xy(0.0,4.0) }) { mut v =>
+        v.list("thumbs",ui.Box { h: .Fill },at) { mut v =>
+            for i in at.first..std.num.min(at.end,d.facts.slides.len()) {
+                let slide: view SlideFact = d.facts.slides[i]
+                let open = slide.id == d.current
+                let picked = d.is_picked(slide.id)
+                v.col_ix(i,ui.Box { h: .Fixed { pt: row } }) { mut v =>
+                    v.stack("place",ui.Box { h: .Fill }) { mut v =>
+                        let back = if picked && d.picked.len() > 1 { p.soft } else { p.bg }
+                        v.row("row",ui.Box { h: .Fill, style: fill(mut v,back), gap: 5.0, pad: ui.Insets { left: 6.0, top: 5.0, right: 4.0 } }) { mut v =>
+                            let ink = if open { p.accent } else { p.dim }
+                            let number = v.style(ui.Style { color: .Some(ink), font: font(12.0,0), text_align: .Some(.Right) })
+                            v.text_box("number","${d.facts.first+i}",.Fixed { pt: 16.0 },.Fixed { pt: 17.0 },number)
+                            thumb_frame(mut v,p,d.thumb(slide.id),high,open || picked,slide.hidden)
+                        }
+                        v.on_input() { move e => thumb_event(d,i,e,row) }
+                        v.describe(if open { ui.SELECTED } else { 0u8 },"Slide ${i+1} of ${d.facts.slides.len()}${if picked { ", selected" } else { "" }}${if slide.hidden { ", hidden" } else { "" }}")
+                        if d.drop_at is .Some(gap) && (gap == i || gap == i+1 && gap == d.facts.slides.len()) {
+                            v.col("drop",ui.Box { h: .Fill, justify: if gap == i { .Start } else { .End }, pad: ui.Insets { left: 27.0, right: 6.0 } }) { mut v =>
+                                v.rect("line",ui.Box { h: .Fixed { pt: 2.0 }, style: fill(mut v,p.accent) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.on_input() { move e => if e.kind is .Wheel { dy, .. } { .Send(.Slides(.ListWheel(dy))) } else { .Pass } }
+    }
+}
+
+priv fn thumb_frame(mut v: ui.View<Msg>, p: Paint, image: ui.ImageId, high: f32, framed: bool, hidden: bool) {
+    let edge: f32 = if framed { 2.0 } else { 1.0 }
+    let style = v.style(ui.Style { bg: if image.is_none() { .Some(ui.Color.from_rgb(0xffffff,1.0)) } else { .None }, border: .Some(if framed { p.accent } else { p.edge_strong }), border_w: edge, radius: 3.0 })
+    v.stack("frame",ui.Box { w: .Fixed { pt: THUMB_WIDTH+4.0 }, h: .Fixed { pt: high+4.0 }, style, pad: ui.Insets.all(2.0) }) { mut v =>
+        if image.is_none() { v.space() }
+        else { v.image_styled("picture",ui.Size { w: THUMB_WIDTH, h: high },image,v.style(ui.Style { opacity: if hidden { 0.4 } else { 1.0 } })) }
+    }
+}
+
+priv fn thumb_event(d: Slides, i: u64, move e: ui.InputEvent, row: f32) -> ui.Reply<Msg> {
+    let multi = e.mods.shift || e.mods.cmd || e.mods.ctrl
+    let many = d.picked.len() > 1 && d.is_picked(d.facts.slides[i].id)
+    match e.kind {
+        .Down { button, .. } => {
+            if button is .Right { return .Send(.Slides(.SlideMenu { index: i, x: e.rect.x+e.x, y: e.rect.y+e.y })) }
+            if !(button is .Left) { return .Pass }
+            if multi { return .Send(.Slides(.Pick { index: i, through: e.mods.shift })) }
+            // Several slides stay chosen, as the press may start to drag them.
+            if many { .Take } else { .Send(.Slides(.Choose(i))) }
+        }
+        .Move => {
+            let gap = std.f32.floor((e.y+row/2.0)/row).to_i64()+i.to_i64()
+            let to: Option<u64> = if e.y > -6.0 && e.y < row+6.0 { .None } else { .Some(std.num.clamp(gap,0,d.facts.slides.len().to_i64()).to_u64()) }
+            if to == d.drop_at { .Take } else { .Send(.Slides(.DragSlides { from: i, to, done: false })) }
+        }
+        .Up { button } => {
+            if d.drop_at is .Some(_) { return .Send(.Slides(.DragSlides { from: i, to: d.drop_at, done: true })) }
+            if button is .Left && many && !multi { .Send(.Slides(.Choose(i))) } else { .Pass }
+        }
+        .Cancel => .Send(.Slides(.DragSlides { from: i, to: .None, done: true }))
+        _ => .Pass
+    }
+}
+
+// The slide
+
+/// Puts something at a place in a stack.
+@inline
+fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key,ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v => body(mut v) }
+}
+
+priv fn slide_stage(d: Slides, mut v: ui.View<Msg>, p: Paint) {
+    let (w,h) = d.stage
+    let (ox,oy,z) = d.fit(w.to_f64(),h.to_f64())
+    let size = ui.Size { w: (d.facts.w*z).to_f32(), h: (d.facts.h*z).to_f32() }
+    v.stack("stage",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.well), clip_children: true }) }) { mut v =>
+        if !d.has_slide() {
+            v.col("empty",ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                line(mut v,"This presentation has no slides yet.",p.dim,14.0)
+                action(mut v,p.on(p.well),"new","New slide",.Soft,.Slides(.NewSlide))
+            }
+            return
+        }
+        let paper = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.18 })
+        placed(mut v,"slide",ox.to_f32(),oy.to_f32()) { mut v =>
+            v.stack("paper",ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: paper }) { mut v =>
+                let image = if d.image_slide == d.current { d.image } else { d.thumb(d.current) }
+                if d.show.kind == .Rehearsal && !d.show.image.is_none() { v.image("rehearsal",size,d.show.image); return }
+                if image.is_none() { v.space() } else { v.image("picture",size,image) }
+            }
+        }
+        let place = StagePlace { ox, oy, z, w, h }
+        if d.show.kind == .Rehearsal {} else if d.typing.is_some() { typing_marks(d,mut v,p,place) } else { selection_marks(d,mut v,p,place) }
+    }
+    v.on_input() { move e =>
+        // A click on a rehearsal only ends it.
+        if d.show.kind == .Rehearsal { return if e.kind is .Down { .. } { .Send(.Slides(.Show(.End))) } else { .Pass } }
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(.Slides(.ShapeMenu(e)))
+            // Without a drag, a move only matters when it changes the cursor.
+            .Move if d.gesture.is_none() && d.pointer == d.pointer_for(e) => .Take
+            .Move | .Down { .. } | .Up { .. } | .Cancel | .Leave | .Wheel { .. } | .Text { .. } | .Composing { .. } => .Send(.Slides(.Stage(e)))
+            .Key { key, .. } => if d.takes_key(key,e.mods) { .Send(.Slides(.Stage(e))) } else { .Pass }
+            _ => .Pass
+        }
+    }
+    v.describe(0u8,"Slide ${d.index()+1}")
+}
+
+/// Whether the slide does something with a key. The others go on to the window.
+priv fn Slides.takes_key(d: Slides, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.cmd || m.ctrl {
+        if !(key is .Char { .. }) { return d.typing.is_some() }
+        let own: Vec<u32> = ['c','x','v','d','a','g','z','y','b','i','u','=','-','0',']','[','}','{','+']
+        for ch in own { if is_char(key,ch) { return true } }
+        return false
+    }
+    if key is .Escape { return d.typing.is_some() || !d.selected.is_empty() }
+    !(key is .Char { .. } | .F { .. } | .Hotkey { .. })
+}
+
+@derive(Copy)
+struct StagePlace { ox: f64, oy: f64, z: f64, w: f32, h: f32 }
+
+priv fn StagePlace.at(c: StagePlace, x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new((c.ox+x*c.z).to_f32(),(c.oy+y*c.z).to_f32()) }
+
+priv fn corners(f: SlideFrame) -> [(f64,f64); 4] {
+    let (cx,cy) = center_of(f.rect)
+    let (w,h) = (f.rect.w/2.0,f.rect.h/2.0)
+    let a = turned_about(-w,-h,f.rotation)
+    let b = turned_about(w,-h,f.rotation)
+    let c = turned_about(w,h,f.rotation)
+    let e = turned_about(-w,h,f.rotation)
+    [(cx+a.0,cy+a.1),(cx+b.0,cy+b.1),(cx+c.0,cy+c.1),(cx+e.0,cy+e.1)]
+}
+
+priv fn outline_of(mut c: ui.canvas.Ctx, place: StagePlace, f: SlideFrame, ink: ui.Color, width: f32) {
+    let k = corners(f)
+    let stroke = ui.canvas.StrokeStyle { ink, width, caps: ui.CAP_ROUND }
+    for i in 0..4 { c.line(place.at(k[i].0,k[i].1),place.at(k[(i+1)%4].0,k[(i+1)%4].1),stroke) }
+}
+
+/// A small square or disc with an edge, turned like its shape.
+priv fn handle_at(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, degrees: f64, round: bool, ink: ui.Color) {
+    let white = ui.Color.from_rgb(0xffffff,1.0)
+    let layers: [(f32,ui.Color); 2] = [(9.0,ink),(6.0,white)]
+    for (side,own) in layers {
+        if round {
+            c.line(ui.canvas.Pt.new(at.x-0.05,at.y),ui.canvas.Pt.new(at.x+0.05,at.y),ui.canvas.StrokeStyle { ink: own, width: side, caps: ui.CAP_ROUND })
+            continue
+        }
+        let (dx,dy) = turned_about(side.to_f64()/2.0,0.0,degrees)
+        c.line(ui.canvas.Pt.new(at.x-dx.to_f32(),at.y-dy.to_f32()),ui.canvas.Pt.new(at.x+dx.to_f32(),at.y+dy.to_f32()),ui.canvas.StrokeStyle { ink: own, width: side })
+    }
+}
+
+priv fn selection_marks(d: Slides, mut v: ui.View<Msg>, p: Paint, place: StagePlace) {
+    let size = ui.Size { w: place.w, h: place.h }
+    let frames = if d.gesture is .Some(g) && g.moved && !g.now.is_empty() { g.now.clone() } else { d.frames() }
+    if d.gesture is .Some(g) && g.moved && (g.guide_x.is_some() || g.guide_y.is_some()) {
+        v.canvas_static("guides",size) { mut c =>
+            let stroke = ui.canvas.StrokeStyle { ink: p.accent, width: 1.0 }
+            if g.guide_x is .Some(x) { let at = place.at(x,0.0); c.line(ui.canvas.Pt.new(at.x,0.0),ui.canvas.Pt.new(at.x,place.h),stroke) }
+            if g.guide_y is .Some(y) { let at = place.at(0.0,y); c.line(ui.canvas.Pt.new(0.0,at.y),ui.canvas.Pt.new(place.w,at.y),stroke) }
+        }
+        v.decorative()
+    }
+    // A canvas holds 256 strokes.
+    for part in 0..(frames.len()+59)/60 {
+        v.canvas_static("frames-$part",size) { mut c =>
+            for i in part*60..std.num.min((part+1)*60,frames.len()) { outline_of(mut c,place,frames[i],p.accent,1.5) }
+        }
+        v.decorative()
+    }
+    if frames.len() == 1 && !d.is_guarded() {
+        let f: view SlideFrame = frames[0]
+        v.canvas_static("handles",size) { mut c =>
+            let (cx,cy) = center_of(f.rect)
+            let (hw,hh) = (f.rect.w/2.0,f.rect.h/2.0)
+            let spots: [(f64,f64); 8] = [(-1.0,-1.0),(0.0,-1.0),(1.0,-1.0),(1.0,0.0),(1.0,1.0),(0.0,1.0),(-1.0,1.0),(-1.0,0.0)]
+            for (h,s) in spots {
+                if h == 0.0 && hw*place.z <= HANDLE*1.5 || s == 0.0 && hh*place.z <= HANDLE*1.5 { continue }
+                let (x,y) = turned_about(h*hw,s*hh,f.rotation)
+                handle_at(mut c,place.at(cx+x,cy+y),f.rotation,false,p.accent)
+            }
+            let (x,y) = turned_about(0.0,-hh-TURN_REACH/place.z,f.rotation)
+            handle_at(mut c,place.at(cx+x,cy+y),0.0,true,p.accent)
+        }
+        v.decorative()
+    }
+    if d.gesture is .Some(g) && g.grip is .Choose && g.moved {
+        let r = g.area()
+        let at = place.at(r.x,r.y)
+        let style = v.style(ui.Style { bg: .Some(p.accent.with_alpha(0.12)), border: .Some(p.accent), border_w: 1.0 })
+        placed(mut v,"marquee",at.x,at.y) { mut v =>
+            v.rect("box",ui.Box { w: .Fixed { pt: std.num.max((r.w*place.z).to_f32(),1.0) }, h: .Fixed { pt: std.num.max((r.h*place.z).to_f32(),1.0) }, style })
+        }
+    }
+}
+
+/// The frame around the typed text, what is selected of it, and the caret.
+priv fn typing_marks(d: Slides, mut v: ui.View<Msg>, p: Paint, place: StagePlace) {
+    let .Some(t) = d.typing else { return }
+    let size = ui.Size { w: place.w, h: place.h }
+    let shapes = d.shapes()
+    if shape_of(shapes,t.of.shape) is .Some(shape) {
+        let f = frame_of(shape)
+        if t.of.cell is .Some(cell) && shape.grid is .Some(grid) { f = cell_frame(f,grid.columns,grid.rows,cell,merged_size(shape,cell)) }
+        v.canvas_static("typing",size) { mut c => outline_of(mut c,place,f,p.accent.with_alpha(0.5),1.0) }
+        v.decorative()
+    }
+    let (from,to) = t.span()
+    if from < to {
+        let bands: Vec<[(f64,f64); 4]> = []
+        for l in t.lines {
+            if l.to <= from || l.from >= to { continue }
+            bands.push(l.band(l.along_at(std.num.max(from,l.from)),l.along_at(std.num.min(to,l.to))))
+        }
+        for part in 0..(bands.len()+59)/60 {
+            v.canvas_static("marked-$part",size) { mut c =>
+                for i in part*60..std.num.min((part+1)*60,bands.len()) {
+                    let q = bands[i]
+                    let k = [place.at(q[0].0,q[0].1),place.at(q[1].0,q[1].1),place.at(q[2].0,q[2].1),place.at(q[3].0,q[3].1)]
+                    let ink = p.accent.with_alpha(0.28)
+                    c.tri_solid(k[0],k[1],k[2],ink,0)
+                    c.tri_solid(k[0],k[2],k[3],ink,0)
+                }
+            }
+            v.decorative()
+        }
+        return
+    }
+    if caret_place(t.lines.view_of(),t.focus) is .Some((i,x)) {
+        let l: view SlideLine = t.lines[i]
+        let a = l.point(x,l.size*0.92)
+        let b = l.point(x,l.size*-0.22)
+        v.canvas_static("caret",size) { mut c => c.line(place.at(a.0,a.1),place.at(b.0,b.1),ui.canvas.StrokeStyle { ink: p.accent, width: 1.5 }) }
+        v.decorative()
+    }
+}
+
+priv fn cell_frame(f: SlideFrame, columns: Vec<f64>, rows: Vec<f64>, cell: slide_files.CellPlace, span: (u64,u64)) -> SlideFrame {
+    let (left,width) = part_of(columns,cell.column,span.0)
+    let (top,height) = part_of(rows,cell.row,span.1)
+    let (cx,cy) = center_of(f.rect)
+    let (dx,dy) = turned_about((left+width/2.0-0.5)*f.rect.w,(top+height/2.0-0.5)*f.rect.h,f.rotation)
+    let (w,h) = (width*f.rect.w,height*f.rect.h)
+    SlideFrame { rect: drawing.Rect { x: cx+dx-w/2.0, y: cy+dy-h/2.0, w, h }, ..f.clone() }
+}
+
+/// How many columns and rows a cell covers.
+priv fn merged_size(s: slide_layout.ShapeBox, cell: slide_files.CellPlace) -> (u64,u64) {
+    for m in s.merged { if m.at == cell { return (m.columns,m.rows) } }
+    (1,1)
+}
+
+/// Where a cell starts and how large it is, as shares of all.
+priv fn part_of(sizes: Vec<f64>, at: u64, count: u64) -> (f64,f64) {
+    let (all,start,own): (f64,f64,f64) = (0.0,0.0,0.0)
+    for i in 0..sizes.len() {
+        if i < at { start += sizes[i] } else if i < at+count { own += sizes[i] }
+        all += sizes[i]
+    }
+    if all <= 0.0 { (0.0,1.0) } else { (start/all,own/all) }
+}
+
+/// How far along the line a byte is.
+priv fn SlideLine.along_at(l: SlideLine, at: u64) -> f64 {
+    let x = l.stops[0].1
+    for (byte,own) in l.stops { if byte <= at { x = own } }
+    x
+}
+
+// The bar at the bottom
+
+priv fn slides_footer(d: Slides, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    v.row("footer",ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
+        caption(mut v,"place",d.place_words(),p.dim,13.0,0,true)
+        let dirty = d.is_dirty()
+        let busy = d.file.saving.is_some()
+        let words = if busy { "" } else if dirty { "Unsaved changes" } else { d.file.outcome.clone() }
+        if words != "" { caption(mut v,"state",shorten(words,if width < 560.0 { 24 } else { 60 }),if dirty { p.accent } else { p.dim },13.0,if dirty { 1 } else { 0 },false) }
+        if d.zoom > 1.0 { action(mut v,p,"zoom","${std.f64.round(d.zoom*100.0).to_u64()}%",.Muted,.Slides(.Zoom(0))) }
+        action(mut v,p,"save-as","Save As…",.Quiet,.Slides(.File(.SaveAs)))
+        let label = if busy { "Saving…" } else if d.file.saves_copy() { "Save as new file" } else { "Save" }
+        if busy || !dirty && !d.file.saves_copy() {
+            let style = v.style(ui.Style { bg: .Some(p.tint(p.strong,0.45)), radius: 8.0 })
+            v.row("save",ui.Box { w: .Hug, h: .Fixed { pt: TOOL }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+                caption(mut v,"word",label,ui.Color.over_srgb(p.tint(p.strong,0.45),p.on_strong,0.45),13.0,1,false)
+            }
+        } else {
+            let style = v.style(ui.Style {
+                bg: .Some(p.strong), hover_bg: .Some(p.strong_hover), pressed_bg: .Some(p.strong), color: .Some(p.on_strong),
+                font: font(13.0,1), text_trim: .Cap, radius: 8.0, pad: ui.Insets.xy(10.0,0.0),
+            })
+            v.button_box("save",label,.Hug,.Fixed { pt: TOOL },style,.Slides(.File(.Save)))
+        }
+    }
+}
+
+fn Slides.place_words(d: Slides) -> str {
+    let n = d.facts.slides.len()
+    if n == 0 { return "No slides" }
+    let words = "Slide ${d.index()+1} of $n"
+    let chosen = d.chosen().len()
+    if d.selected.len() > 1 { words.push(" · ${d.selected.len()} shapes") }
+    else if d.selected.len() == 1 {
+        let shapes = d.shapes()
+        if shape_of(shapes,d.selected[0]) is .Some(s) { words.push(" · ${shorten(s.name,40)}") }
+    } else if chosen > 1 { words.push(" · $chosen slides selected") }
+    words
+}
+
+/// Takes the sizes of the canvas and the list from what was laid out. Returns whether they changed.
+fn Slides.measured(mut d: Slides, scene: ui.Scene<Msg>) -> bool {
+    let changed = false
+    if d.is_showing() && scene.rect_of(in_window("slides-show")) is .Some(r) && r.w >= 1.0 && r.h >= 1.0 {
+        let wide = std.f64.min(r.w.to_f64(),r.h.to_f64()*d.facts.w/d.facts.h)
+        if std.f64.abs(wide-d.show.width) >= 0.5 { d.show.width = wide; changed = true }
+        return changed
+    }
+    if scene.rect_of(d.stage_key()).is_none() { d.in_rail = !d.in_rail }
+    if scene.rect_of(d.stage_key()) is .Some(r) && r.w >= 1.0 && r.h >= 1.0 && r.w < 16384.0 && r.h < 16384.0 {
+        if std.f32.abs(r.w-d.stage.0) >= 0.5 || std.f32.abs(r.h-d.stage.1) >= 0.5 { d.stage = (r.w,r.h); d.keep_in_sight(); changed = true }
+    }
+    if scene.rect_of(d.key().child("body").child("list").child("thumbs")) is .Some(r) && r.h >= 1.0 && r.h < 16384.0 && std.f32.abs(r.h-d.list_h) >= 0.5 {
+        d.list_h = r.h
+        d.lay_out_list()
+        changed = true
+    }
+    changed
+}

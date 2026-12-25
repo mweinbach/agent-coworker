@@ -110,7 +110,7 @@ fn State.shows_in_frame(mut s: State, page: Page) -> bool {
         .Search => { s.open_sheet(.Search); true }
         .Palette => { s.open_sheet(.Palette); true }
         .Files => { if !s.project_folder() { return false }; s.screen = .Chat; s.act(.Rail(.Show(.Files))); true }
-        .Preview => { if s.preview.path != "" { s.file_opened() }; true }
+        .Preview => { if s.open_path() != "" { s.file_opened() }; true }
         .Activity | .Progress => { s.screen = .Chat; if s.asks() > 0 { s.side = true; s.chrome.asks_only = true } else { s.act(.Rail(.Show(.Context))) }; true }
         _ => false
     }

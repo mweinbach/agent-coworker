@@ -66,11 +66,12 @@ fn State.open_file(mut s: State, path: str) {
     if !s.can_read_files(false) { return }
     let full = s.full_path(path)
     if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
-    if full == s.preview.path { s.file_opened(); return }
-    if s.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
+    if full == s.open_path() { s.file_opened(); return }
+    if s.saving.is_some() || s.slides.file.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
     if !s.flush_editor() { return }
     if s.unpark(full) { return }
     if s.browser.busy { s.error = "Wait for the previous file to open."; return }
+    if is_slides_path(full) { s.error = ""; s.open_slides(full); return }
     s.error = ""
     s.info = ""
     s.fetch_file(full)
@@ -90,6 +91,7 @@ fn State.fetch_file(mut s: State, full: str) {
 
 fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     let .Some(q) = s.pending.remove(id) else { return }
+    if q.method == SLIDES_RAW { s.got_slides(q,status,move body); return }
     if q.method == "fs/attachment" {
         if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
         return
@@ -192,6 +194,7 @@ fn name_problem(name: str) -> str {
 /// A file or folder has a new name on the disk.
 fn State.file_renamed(mut s: State, old: str, new: str) {
     if s.preview.path == old { s.preview.path = new.clone() }
+    if s.slides.file.path == old { s.slides.file.path = new.clone() }
     s.move_file_tab(old,new)
     let _ = s.browser.open.remove(old)
     s.list_folder(std.path.parent(old) ?? "",true)

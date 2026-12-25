@@ -311,7 +311,7 @@ priv fn tree_row(s: State, e: Entry, depth: u64, open: bool, mut v: ui.View<Msg>
 }
 
 priv fn entry_icons(mut v: ui.View<Msg>, p: Paint, e: Entry, open: bool) {
-    if e.folder { symbol(mut v,"chevron",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim) } else { v.spacer("indent",.Fixed { pt: 14.0 },.Fixed { pt: 1.0 }) }
+    if e.folder { fold_mark(mut v,p,"chevron",open,14.0,p.dim) } else { v.spacer("indent",.Fixed { pt: 14.0 },.Fixed { pt: 1.0 }) }
     let (name,h) = if e.folder { ("side-folder",Hue.Plain) } else { file_icon(e.name) }
     symbol(mut v,"icon",name,16.0,hue(p,h))
 }

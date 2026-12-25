@@ -176,7 +176,7 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Memor
             v.row("open",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, style, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
                 v.on_click(.Set(.Memory(.Open(key.clone()))))
                 v.describe(if open { ui.EXPANDED } else { 0u8 },"")
-                symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+                fold_mark(mut v,p,"arrow",open,14.0,p.dim)
                 caption(mut v,"words",name,p.text,13.0,1,true)
             }
             badge(mut v,p,"mark",row.mark)

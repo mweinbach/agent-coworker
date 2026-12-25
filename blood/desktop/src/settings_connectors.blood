@@ -58,7 +58,7 @@ priv fn connector_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
         v.row("head",ui.Box { style, gap: 10.0, align: .Center, pad: ui.Insets.all(4.0) }) { mut v =>
             v.on_click(.Set(.Server(.Open(key.clone()))))
             v.describe(if open { ui.EXPANDED } else { 0u8 },"")
-            symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+            fold_mark(mut v,p,"arrow",open,14.0,p.dim)
             monogram(mut v,p,"mark",c.name)
             v.col("names",ui.Box {}) { mut v => name_flow(mut v,p,c.name,marks,whole-74.0-if below { 0.0 } else { needs+12.0 }) }
         }
@@ -68,7 +68,10 @@ priv fn connector_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
             if c.editable() { press(mut v,p,"edit","","Edit",.Quiet,can,.Set(.Server(.Edit(i))),.Small) }
         }
         v.end(move row)
-        if open { connector_body(s,mut v,p,i,can,said) }
+        let at = openness(mut v,p,"open",open,.Fold)
+        if at <= 0.0 { return }
+        let list = fold_box(mut v,at,170.0,10.0)
+        connector_body(s,mut v,p,i,can,said,list)
     }
 }
 
@@ -79,13 +82,13 @@ priv fn fact(mut v: ui.View<Msg>, p: Paint, name: str, value: str) {
     v.end(move whole)
 }
 
-priv fn connector_body(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, can: bool, said: Option<(bool,str)>) {
+priv fn connector_body(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, can: bool, said: Option<(bool,str)>, list: ui.Box) {
     let o = s.pages.servers
     let c = o.list[i]
     let key = c.key()
     let side: f32 = if page_width(v) < 480.0 { 12.0 } else { 42.0 }
     let room = page_width(v)-2.0*side
-    v.col("body",ui.Box { gap: 10.0, pad: ui.Insets { left: side, right: side, bottom: 14.0 } }) { mut v =>
+    v.col("body",ui.Box { pad: ui.Insets { left: side, right: side, bottom: 14.0 }, ..list }) { mut v =>
         fact(mut v,p,"Connection",c.line)
         fact(mut v,p,"Authentication",auth_name(c))
         if said is .Some((ok,words)) { notice(mut v,p,"said",if ok { .Good } else { .Bad },words) { mut v => nothing(mut v) } }

@@ -426,12 +426,12 @@ fn disclosure_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, wi
     v.col("disclosure",ui.Box { gap: if grouped { 0.0 } else { 8.0 } }) { mut v =>
         v.row("head",ui.Box { w: if grouped { .Fill } else { .Hug }, min_h: if grouped { 40.0 } else { 30.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,if grouped { 10.0 } else { 0.0 }) }) { mut v =>
             if handler != "" { v.on_click(b.does(handler,.Bool { value: !open })) }
-            if !grouped { symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },12.0,p.text) }
+            if !grouped { fold_mark(mut v,p,"arrow",open,12.0,p.text) }
             v.col("words",ui.Box { gap: 1.0, w: if grouped { .Fill } else { .Hug } }) { mut v =>
                 if grouped { set_text(mut v,"title",title,Type { face: ui.FACE_MEDIUM, ..p.plain_text(p.text) },width-60.0) } else { caption(mut v,"title",title,p.text,13.0,ui.FACE_SEMIBOLD,false) }
                 if grouped && n.word("subtitle") != "" { set_text(mut v,"about",n.word("subtitle"),p.caption_text(p.dim),width-60.0) }
             }
-            if grouped { tag(mut v,p,n); symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,p.dim) }
+            if grouped { tag(mut v,p,n); fold_mark(mut v,p,"arrow",open,16.0,p.dim) }
         }
         v.describe(if open { ui.EXPANDED } else { 0u8 },"")
         if !open { return }

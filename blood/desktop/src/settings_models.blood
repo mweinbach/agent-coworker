@@ -113,7 +113,7 @@ fn fold_row(mut v: ui.View<Msg>, p: Paint, key: str, name: str, words: (str,str)
             caption(mut v,"about",about,p.dim,14.0,0,true)
         }
         badge(mut v,p,"state",state.0,state.1)
-        symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,p.dim)
+        fold_mark(mut v,p,"arrow",open,16.0,p.dim)
     }
 }
 
@@ -121,9 +121,11 @@ priv fn provider_card(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
     let open = s.pages.models.open == x.id
     v.col("provider ${x.id}",ui.Box {}) { mut v =>
         fold_row(mut v,p,"head",x.title(),(x.title(),provider_about(s,x)),provider_badge(x),open,.Set(.Models(.Open(x.id.clone()))))
-        if !open { return }
+        let at = openness(mut v,p,"open",open,.Fold)
+        if at <= 0.0 { return }
         hairline(mut v,"edge",p)
-        v.col("body",ui.Box { gap: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 16.0 } }) { mut v => provider_body(s,mut v,p,x) }
+        let list = fold_box(mut v,at,320.0,14.0)
+        v.col("body",ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 16.0 }, ..list }) { mut v => provider_body(s,mut v,p,x) }
     }
 }
 

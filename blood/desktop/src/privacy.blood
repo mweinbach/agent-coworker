@@ -1,7 +1,6 @@
 namespace desktop
 
 fn privacy_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,"Privacy",p.text,27.0,1)
     let bg = surface(mut v,p,p.panel)
     v.col("paths",ui.Box { style: bg, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
         line(mut v,"Project history",p.text,17.0,1)

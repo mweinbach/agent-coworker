@@ -43,7 +43,7 @@ test "setup defaults Continue waits until a workspace read confirms the chosen m
 }
 
 priv fn draw_setup_fixture(s: State, mut v: ui.View<Msg>) {
-    let p = palette(s.dark)
+    let p = s.paint()
     v.scroll("setup",ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
         if s.setup.step == 2 { setup_providers(s,mut v,p) }
         else { setup_defaults(s,mut v,p) }
@@ -405,7 +405,7 @@ test "the integrated setup screen walks live reducer frames all the way to a dra
     let s = onboarding_project()
     let tree = ui.Scene.open<Msg>(8192,1160.0,748.0)
     let host = ui.FakeShell {}
-    let guide = ui.key("setup").child("onboarding").child("guide")
+    let guide = in_window("setup").child("onboarding").child("guide")
     let next = guide.child("footer").child("next")
     s.setup.step = 0
     for i in 0..5 {

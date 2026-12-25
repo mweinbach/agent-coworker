@@ -126,7 +126,6 @@ fn extension_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 fn diagnostics(s: State, mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,"Connection",p.text,27.0,1)
     line(mut v,match s.link { .Open => "Connected", .Starting => "Connecting…", .Offline => "Disconnected" },p.dim,16.0,1)
     if s.error != "" { paragraph(mut v,"error",s.error,p.danger) }
     paragraph(mut v,"description","Cowork runs a local project server. Reconnecting reloads the current chat from the server. Drafts stay in this window.",p.dim)

@@ -4,7 +4,6 @@ fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let b = s.backups
     let slim = v.vp().w < 560.0
     v.row("backup-header",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        line(mut v,"Backups",p.text,27.0,1)
         v.space()
         if s.link == .Open && !b.writing() {
             action(mut v,p,"reload","Refresh",.Soft,.Backup(.Refresh))

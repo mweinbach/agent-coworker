@@ -2,7 +2,128 @@
 /// ordinary reducer, native renderer and accessibility projection are used.
 namespace desktop
 
-priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nchart-reader\nchart-long-labels\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit\nsettings-chats\nconversation-import\nconversation-import-review\nconversation-import-complete\nsettings-backups\nbackup-restore\nsettings-usage\nusage-models\nusage-limit\nusage-error\nproject-picker\nsettings-defaults\nfirst-launch\nsetup-project\nsetup-workspace-ready\nsetup-provider\nsetup-provider-permission\nsetup-provider-expanded\nsetup-defaults\nsetup-starters\nproject-files\nproject-home\nchat-files-pane\nsetup-dismiss\nhome-no-project\nguided-setup"
+/// The scenes of this file. An area of the app adds its own list to [[scene_names]] and its states to [[fixture]].
+priv const SCENES: str = """
+default
+light
+dark
+chat
+chat-demo
+release-check
+chart-reader
+chart-long-labels
+settings
+models
+onboarding
+search
+history
+needs-input
+approval
+activity
+streaming
+insights
+genui
+quick-chat
+thread-window
+utility
+files
+comparison-csv
+word
+word-editor
+sheet-editor
+slides-editor
+updates
+plugins
+archived
+handoff
+comparison
+file-starters
+diagnostics
+settings-general
+settings-models
+settings-tools
+settings-updates
+markdown
+genui-card
+reconnecting
+genui-toggle
+genui-svg
+preview-error
+editor-dirty
+sign-in
+provider-status
+extensions
+mcp-servers
+connectors
+memory
+agent-profiles
+settings-privacy
+settings-memory
+settings-mcp
+settings-connectors
+settings-agents
+vector-preview
+pdf-preview
+workspace-markdown
+commands
+mentions
+settings-project
+unsaved-before-close
+quit-draft
+discard-edits
+thread-compact
+quick-compose
+settings-account
+credential-error
+editor-undo
+sheet-dirty
+account-switch
+composer-attachments
+smoke-compact
+message-reader
+command-palette
+compact-drawer
+queued-decisions
+awaiting-receipt
+file-approval
+long-question
+multiline-composer
+draft-reader
+formula-bar
+formula-edit
+settings-chats
+conversation-import
+conversation-import-review
+conversation-import-complete
+settings-backups
+backup-restore
+settings-usage
+usage-models
+usage-limit
+usage-error
+project-picker
+settings-defaults
+first-launch
+setup-project
+setup-workspace-ready
+setup-provider
+setup-provider-permission
+setup-provider-expanded
+setup-defaults
+setup-starters
+project-files
+project-home
+chat-files-pane
+setup-dismiss
+home-no-project
+guided-setup
+"""
+
+fn scene_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for list in [SCENES,DESKTOP_PAGE_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    names
+}
 
 priv struct Selection {
     scene: str = "default",
@@ -29,7 +150,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
         let value = args[i]
         match key {
             "--scene" | "--bench" | "--scene-test" => {
-                if !(SCENES.split("\n").contains(value)) { return .None }
+                if !scene_names().contains(value) { return .None }
                 select.scene = value.clone()
             }
             "--size" => {
@@ -60,7 +181,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
 
 fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     if args.len == 1 && args[0] == "--list-scenes" {
-        if (try std.sys.Stdio.write_out(std.bytes.of_str("$SCENES\n"))).is_err() { return 2 }
+        if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(scene_names(),"\n")}\n"))).is_err() { return 2 }
         return 0
     }
     if args.len == 1 && args[0] == "--scene-test" { return exercise_scenes() }
@@ -196,6 +317,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
+    if s.desktop_page_scene(name) { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -260,7 +382,6 @@ fn fixture(name: str) -> State {
             if name == "discard-edits" { s.act(.ResetFile) } else { s.act(.Quit) }
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
-        "settings-desktop" => { s.screen = .Settings; s.settings = .Desktop }
         "settings-tools" => { s.screen = .Settings; s.settings = .Tools }
         "settings-models" => { s.screen = .Settings; s.settings = .Models }
         "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
@@ -507,7 +628,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
     assert w.node_count() < 512
     assert s.feed.list.shown().first > 900
     assert s.feed.list.shown().end == s.feed.rows.len()
-    let key = ui.key("shell").child("main").child("chat").child("transcript")
+    let key = in_window("shell").child("main").child("chat").child("transcript")
     let .Some(rect) = w.rect_of(key) else { assert false; return }
     assert rect.w > 0.0 && rect.h > 0.0
     let start = s.feed.list.offset()
@@ -526,7 +647,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
 priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let count: u64 = 0
     let faults: u64 = 0
-    for name in SCENES.split("\n") {
+    for name in scene_names() {
         for narrow in [false,true] {
             let state = fixture(name)
             state.resolve_fixture_jobs()
@@ -587,7 +708,7 @@ priv fn verify_first_window() -> bool needs { MainThread } {
     let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
     defer r.close()
     r.set_idle_wait_ms(0)
-    let dialog = ui.key("setup").child("onboarding").child("guide")
+    let dialog = in_window("setup").child("onboarding").child("guide")
     let footer = dialog.child("footer")
     for button in ["next","back","not-now","skip","choose-project"] {
         if !r.next(mut s,shell,window,update) || !r.is_open(0) || r.open_error_count() != 0 { return false }
@@ -677,6 +798,7 @@ fn misplaced(w: ui.Scene<Msg>) -> str {
     let d = w.slab.v.decl
     let shown = w.slab.shown
     let reserved = window_controls()
+    let vp = w.slab.v.vp()
     for c in d.canvases {
         if c.from == c.to { return "An icon or drawing has no outline. Check its name" }
     }
@@ -702,7 +824,9 @@ fn misplaced(w: ui.Scene<Msg>) -> str {
                 return "The label \"$name\" is not centred in its button"
             }
         }
-        if reserved > 0.0 && (d.msg[i].is_some() || d.text_len[i] > 0 || field) {
+        // What takes the clicks beside an open popup covers the window, controls included.
+        let covers = r.w >= vp.w && r.h >= vp.h
+        if reserved > 0.0 && !covers && (d.msg[i].is_some() || d.text_len[i] > 0 || field) {
             let clip = shown.clip[i]
             let free = ui.engine.is_no_clip(clip)
             let x = if free { r.x } else { std.num.max(r.x,clip.x) }

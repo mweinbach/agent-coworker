@@ -56,7 +56,7 @@ fn State.before_worker(mut s: State, msg: Msg) -> bool {
         | .Text { .. } | .Draft(_) | .Compose(_) | .InsertLine | .JumpLine(_) | .JoinLine | .ReadDraft | .ExitReader
         | .Navigate(.Chat) | .Navigate(.Workspace) | .Navigate(.Projects) | .Navigate(.Onboarding)
         | .Navigate(.Search) | .Navigate(.Palette) | .Navigate(.Settings) | .Command(_) | .PasteLines
-        | .Settings(_) | .Topics | .SettingsSave | .Theme(_) | .Notifications | .KeepProjects | .ClearProjects
+        | .Settings(_) | .Topics | .SettingsSave | .Theme(_) | .Accent(_) | .Contrast | .Notifications | .KeepProjects | .ClearProjects
         | .Startup | .ToggleTools | .Trace | .Select(_) | .StepResult(_) | .ChooseResult(_) => true
         .Attach | .PickStarterFiles | .Navigate(.Files) | .Inspector => {
             s.info = "Choose a project to work with its files."

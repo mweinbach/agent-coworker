@@ -21,6 +21,8 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     s.persist_projects = get(data,"projectsEnabled").as_bool() ?? true
     s.auto_start = get(data,"autoStart").as_bool() ?? true
     s.dark = get(data,"dark").as_bool() ?? true
+    s.contrast = get(data,"contrast").as_bool() ?? false
+    for accent in ACCENTS { if string(data,"accent") == accent.id() { s.accent = accent } }
     s.notify = get(data,"notify").as_bool() ?? false
     s.tools = get(data,"tools").as_bool() ?? true
     s.trace = get(data,"trace").as_bool() ?? false
@@ -50,7 +52,7 @@ priv fn State.preference_body(s: State) -> str {
     loose.object([
         ("setup",s.setup.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
-        ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("tools",loose.flag(s.tools)),
+        ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
@@ -107,7 +109,7 @@ fn State.review_release(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
 }
 
 test "settings stay scoped, small and free of conversation or authentication data" {
-    let s = State { dark: false, tools: false, next_provider: "mock", next_model: "test", trace: true }
+    let s = State { dark: false, tools: false, next_provider: "mock", next_model: "test", trace: true, accent: .KhakiSand, contrast: true }
     s.draft.set("Do not persist this private draft")
     s.answer.set("or this response")
     s.track_project("/home/example/Projects")
@@ -119,6 +121,7 @@ test "settings stay scoped, small and free of conversation or authentication dat
     let restored = State {}
     assert restored.read_preferences(data)
     assert restored.projects == ["/home/example/Design","/home/example/Projects"]
+    assert restored.accent == .KhakiSand && restored.contrast
     assert !restored.dark && !restored.tools && restored.trace && restored.model == "test"
     assert !restored.read_preferences("[1]")
     assert !restored.read_preferences(r#"{"format":"unknown"}"#)

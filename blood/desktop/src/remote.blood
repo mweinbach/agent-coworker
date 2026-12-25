@@ -241,7 +241,6 @@ fn RemoteAccess.update_image(mut a: RemoteAccess, mut win: ui.Window) needs { ui
 fn remote_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let a = s.remote
     let panel = surface(mut v,p,p.panel)
-    line(mut v,"Remote Access",p.text,28.0,1)
     if a.review is .Some(review) {
         v.col("review-access",ui.Box { style: panel, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
             line(mut v,"Confirm change",p.text,17.0,1)

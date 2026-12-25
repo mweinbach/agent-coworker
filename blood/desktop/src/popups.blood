@@ -1,0 +1,260 @@
+/// What floats over the window: menus, choices and small cards beside a control, and dialogs in the middle.
+///
+/// One is open at a time. [[State.popup]] says which, and the window draws it above everything else, so no scrolled list cuts
+/// it off. A click outside, Escape, and any choice in it close it.
+///
+/// - A menu brings its rows along: [[menu_button]], [[select_box]], and [[on_context]] for the right mouse button.
+/// - Anything else has a name in [[Card]] and a branch in [[card_body]].
+namespace desktop
+
+/// Cards that draw more than rows. Each reads what it shows from the state.
+@derive(Copy,Eq)
+enum Card { None }
+
+/// A row of a menu.
+struct MenuItem {
+    label: str,
+    msg: Msg,
+    icon: str = "",
+    /// A second line.
+    detail: str = "",
+    /// The keys that do the same.
+    keys: str = "",
+    checked: bool = false,
+    danger: bool = false,
+    disabled: bool = false,
+    /// Begins a new group. Its name can be empty, which draws only the line.
+    group: Option<str> = .None,
+}
+
+/// How to open a popup. `at` is where the control is in the window.
+struct Popup {
+    /// The control that it belongs to, which looks pressed meanwhile.
+    key: str = "",
+    at: ui.Rect = ui.Rect.zero(),
+    items: Vec<MenuItem> = [],
+    card: Card = .None,
+    width: f32 = 0.0,
+    /// Lines its right edge up with that of the control.
+    right: bool = false,
+    /// The row that Enter takes.
+    chosen: u64 = 0,
+}
+
+fn Popup.is_open(o: Popup) -> bool { o.key != "" }
+
+enum PopupAction { Open(Popup), Close, Pick(u64), Move(bool), Take }
+
+/// Does the action. A row that was picked gives its message.
+fn State.popup_action(mut s: State, move action: PopupAction) -> Option<Msg> {
+    match move action {
+        .Open(popup) => {
+            // A second press on the control closes it again.
+            if s.popup.key == popup.key && popup.key != "" { s.popup = Popup {}; return .None }
+            s.popup = move popup
+            s.popup.chosen = s.popup.first_row()
+            .None
+        }
+        .Close => { s.popup = Popup {}; .None }
+        .Move(down) => { s.popup.step(down); .None }
+        .Take => s.pick_row(s.popup.chosen)
+        .Pick(row) => s.pick_row(row)
+    }
+}
+
+priv fn State.pick_row(mut s: State, row: u64) -> Option<Msg> {
+    if row >= s.popup.items.len() || s.popup.items[row].disabled { return .None }
+    let popup = std.mem.replace(mut s.popup,Popup {})
+    let at: u64 = 0
+    for item in move popup.items {
+        if at == row { return .Some(move item.msg) }
+        at += 1
+    }
+    .None
+}
+
+priv fn Popup.first_row(o: Popup) -> u64 {
+    for i in 0..o.items.len() { if o.items[i].checked && !o.items[i].disabled { return i } }
+    for i in 0..o.items.len() { if !o.items[i].disabled { return i } }
+    0
+}
+
+priv fn Popup.step(mut o: Popup, down: bool) {
+    let n = o.items.len()
+    let at = o.chosen
+    for _ in 0..n {
+        at = if down { (at+1) % n } else { (at+n-1) % n }
+        if !o.items[at].disabled { o.chosen = at; return }
+    }
+}
+
+const MENU_ROW: f32 = 32.0
+const MENU_TALL_ROW: f32 = 44.0
+const MENU_PAD: f32 = 6.0
+const MENU_WIDTH: f32 = 220.0
+const POPUP_GAP: f32 = 6.0
+const POPUP_EDGE: f32 = 8.0
+
+priv fn MenuItem.height(m: MenuItem) -> f32 {
+    let own = if m.detail == "" { MENU_ROW } else { MENU_TALL_ROW }
+    let above: f32 = if m.group is .Some(name) { if name == "" { 13.0 } else { 28.0 } } else { 0.0 }
+    own+above
+}
+
+/// Where a popup of this size goes in a window: below its control, or above when there is more room.
+fn popup_place(at: ui.Rect, size: ui.Size, window: ui.Size, right: bool) -> ui.Rect {
+    let x = if right { at.x+at.w-size.w } else { at.x }
+    let below = window.h-POPUP_EDGE-(at.y+at.h+POPUP_GAP)
+    let above = at.y-POPUP_GAP-POPUP_EDGE
+    let up = size.h > below && above > below
+    let h = std.num.max(40.0,std.num.min(size.h,if up { above } else { below }))
+    ui.Rect.new(
+        std.num.max(POPUP_EDGE,std.num.min(x,window.w-POPUP_EDGE-size.w)),
+        if up { at.y-POPUP_GAP-h } else { at.y+at.h+POPUP_GAP },
+        size.w,h)
+}
+
+/// A floating panel: a solid fill, one thin edge and a soft shadow.
+fn floating(mut v: ui.View<Msg>, p: Paint, radius: f32 = 12.0) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true, bg: .Some(p.popup), border: .Some(p.edge), border_w: 1.0, radius, clip_children: true,
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if p.dark { 0.45 } else { 0.18 },
+    })
+}
+
+/// Covers the window, so that nothing behind takes the click that closes what is open.
+priv fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(scrim), pad: ui.Insets.zero() })
+    v.rect("backdrop",ui.Box { w: .Fill, h: .Fill, style })
+    v.on_click(move msg)
+    v.decorative()
+}
+
+/// Draws what is open. The window calls it last.
+fn popup_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if !s.popup.is_open() { return }
+    let o = s.popup
+    let vp = v.vp()
+    let wide = std.num.min(std.num.max(o.width,MENU_WIDTH),vp.w-2.0*POPUP_EDGE)
+    let tall = 2.0*MENU_PAD+2.0
+    for item in o.items { tall += item.height() }
+    if o.card != .None { tall = card_height(s,o.card) }
+    let at = popup_place(o.at,ui.Size { w: wide, h: tall },vp,o.right)
+    v.stack("popup",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape,ui.Mods {},.Popup(.Close))
+        if o.card == .None {
+            v.key(.Down,ui.Mods {},.Popup(.Move(true)))
+            v.key(.Up,ui.Mods {},.Popup(.Move(false)))
+            v.key(.Enter,ui.Mods {},.Popup(.Take))
+        }
+        backdrop(mut v,ui.Color.clear(),.Popup(.Close))
+        v.col("place",ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
+            let panel = floating(mut v,p)
+            let inner = p.on(p.popup)
+            v.col("panel",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: panel }) { mut v =>
+                if o.card == .None {
+                    v.scroll("rows",ui.Box { h: .Fill, pad: ui.Insets.all(MENU_PAD) }) { mut v =>
+                        for i in 0..o.items.len() { menu_row(mut v,inner,i,o.items[i],i == o.chosen) }
+                    }
+                } else { card_body(s,o.card,mut v,inner) }
+            }
+        }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: bool) {
+    if m.group is .Some(name) {
+        if name == "" { v.col("rule-$i",ui.Box { h: .Fixed { pt: 13.0 }, justify: .Center }) { mut v => hairline(mut v,"line",p) } }
+        else { v.col("group-$i",ui.Box { h: .Fixed { pt: 28.0 }, justify: .End, pad: ui.Insets { left: 10.0, bottom: 5.0 } }) { mut v => caption(mut v,"name",name,p.faint,12.0,1,true) } }
+    }
+    let ink = if m.disabled { p.faint } else if m.danger { p.danger } else { p.text }
+    let style = v.style(ui.Style {
+        bg: .Some(if chosen && !m.disabled { p.hover } else { ui.Color.clear() }), radius: 8.0,
+        hover_bg: if m.disabled { .None } else { .Some(p.hover) }, pressed_bg: if m.disabled { .None } else { .Some(p.pressed) },
+        opacity: if m.disabled { 0.6 } else { 1.0 },
+    })
+    v.row("row-$i",ui.Box { h: .Fixed { pt: if m.detail == "" { MENU_ROW } else { MENU_TALL_ROW } }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        if !m.disabled { v.on_click(.Popup(.Pick(i))) }
+        if m.icon != "" { symbol(mut v,"icon",m.icon,16.0,if m.danger { p.danger } else { p.dim }) }
+        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+            caption(mut v,"label",m.label,ink,14.0,0,true)
+            if m.detail != "" { caption(mut v,"detail",m.detail,p.dim,12.0,0,true) }
+        }
+        if m.keys != "" { caption(mut v,"keys",m.keys,p.faint,12.0,0,false) }
+        if m.checked { symbol(mut v,"check","check",16.0,p.text) }
+    }
+}
+
+/// The height that a card wants. It gets less in a small window, so a card scrolls what can be long.
+priv fn card_height(_s: State, card: Card) -> f32 { match card { .None => 0.0 } }
+
+priv fn card_body(_s: State, card: Card, mut _v: ui.View<Msg>, _p: Paint) { match card { .None => {} } }
+
+/// Opens a popup when the control that was just closed is pressed, or gets Enter or Space.
+/// `make` runs only then.
+@inline
+fn opens_popup(mut v: ui.View<Msg>, make: |ui.Rect| -> Popup) {
+    v.on_input() { move e =>
+        let presses = match e.kind {
+            .Down { button, .. } => button == .Left
+            .Key { key, repeat } => !repeat && (key is .Enter | .Space | .Down)
+            _ => false
+        }
+        if presses { .Send(.Popup(.Open(make(e.rect)))) } else { .Pass }
+    }
+}
+
+/// Opens a menu at the pointer for the right mouse button.
+@inline
+fn on_context(mut v: ui.View<Msg>, key: str, items: || -> Vec<MenuItem>) {
+    v.on_input() { move e =>
+        if e.kind is .Down { button, .. } { if button == .Right {
+            return .Send(.Popup(.Open(Popup { key: "context $key", at: ui.Rect.new(e.rect.x+e.x,e.rect.y+e.y,0.0,0.0), items: items() })))
+        } }
+        .Pass
+    }
+}
+
+/// A square button with an icon that opens a menu.
+@inline
+fn menu_button(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, items: || -> Vec<MenuItem>) {
+    glyph(mut v,p,key,name,label,s.popup.key == key,.Popup(.Close))
+    opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items(), right: true } }
+}
+
+/// The current choice, which opens the others.
+@inline
+fn choice_box(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: || -> Vec<MenuItem>) {
+    let open = s.popup.key == key
+    let style = v.style(ui.Style {
+        bg: .Some(p.input), hover_bg: .Some(ui.Color.over_srgb(p.input,p.text,0.05)), pressed_bg: .Some(ui.Color.over_srgb(p.input,p.text,0.09)), radius: 8.0,
+        border: .Some(if open { p.focus } else { p.edge }), border_w: 1.0, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))
+        v.describe(if open { ui.EXPANDED } else { 0u8 },value)
+        opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items(), width: at.w } }
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 8.0 } }) { mut v =>
+            v.decorative()
+            caption(mut v,"value",value,p.text,14.0,0,true)
+            symbol(mut v,"arrow","chevron-down",14.0,p.dim)
+        }
+    }
+}
+
+/// A card in the middle of the window that waits for an answer. `body` gets the colours for the card. `close` is for Escape and a click beside it.
+fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close: || -> Msg, body: |mut ui.View<Msg>, Paint| -> ()) {
+    let vp = v.vp()
+    v.stack(key,ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape,ui.Mods {},close())
+        backdrop(mut v,p.scrim,close())
+        v.col("place",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = floating(mut v,p,16.0)
+            let inner = p.on(p.popup)
+            v.col("card",ui.Box { w: .Fixed { pt: std.num.min(width,vp.w-32.0) }, h: .Hug, max_h: vp.h-48.0, style: panel, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                v.row("title",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v => caption(mut v,"text",title,p.text,16.0,1,true) }
+                body(mut v,inner)
+            }
+        }
+    }
+}

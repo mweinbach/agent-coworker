@@ -52,6 +52,9 @@ struct State {
     drawer: bool = false,
     highlighted: u64 = 0,
     dark: bool = true,
+    accent: Accent = .BurntOrange,
+    contrast: bool = false,
+    popup: Popup = Popup {},
     files_open: bool = false,
     show_archived: bool = false,
     error: str = "",
@@ -191,6 +194,7 @@ enum Effect {
 }
 
 enum Msg {
+    Popup(PopupAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
@@ -213,7 +217,7 @@ enum Msg {
     Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
     Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Reply(u64,str), PickAnswer(u64,u64),
-    Theme(bool), CheckRelease, More, Quit, Dismiss,
+    Theme(bool), Accent(Accent), Contrast, CheckRelease, More, Quit, Dismiss,
     Expand(u64), Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Browse(str), ViewFile(str), FilePage(i32), Sheet(u64), ChangeBlock(u64), GridMove(i32,i32), WalkCells(i32,i32), EditEmpty(u64,u64), CommitEdit, SaveCopy, Zoom(i32), CloseFile,
     FileRange(u64), ResetFile, SearchText, EndWidget,
@@ -221,6 +225,12 @@ enum Msg {
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Popup(_) {
+        let .Popup(action) = move msg else { return }
+        let .Some(picked) = s.popup_action(move action) else { return }
+        update(mut s,move picked,mut cmds)
+        return
+    }
     let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     s.act(move msg)
     if compose && s.screen == .Chat && s.widget.source == "" {
@@ -229,6 +239,8 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn State.act(mut s: State, move msg: Msg) {
+    // Text goes to the fields of a popup too.
+    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. }) { s.popup = Popup {} }
     if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."
         return
@@ -245,6 +257,7 @@ fn State.act(mut s: State, move msg: Msg) {
         s.drawer = false
     }
     match move msg {
+        .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Project(action) => s.project_action(move action)
         .Setup(action) => s.setup_action(move action)
         .SetupModel(action) => s.setup_model_action(move action)
@@ -434,6 +447,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .CreateMemory => s.create_memory()
         .RefreshModels => s.study_models()
         .Theme(dark) => { s.dark = dark; s.effects.push(.Remember) }
+        .Accent(accent) => { s.accent = accent; s.effects.push(.Remember) }
+        .Contrast => { s.contrast = !s.contrast; s.effects.push(.Remember) }
         .SettingsSave => s.effects.push(.Remember)
         .CheckRelease => s.effects.push(.CheckRelease)
         .Attach => s.effects.push(.Attach)

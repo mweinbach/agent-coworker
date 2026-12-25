@@ -1,0 +1,147 @@
+/// The controls that every page shares, with the sizes and colours of `crates/cowork-desktop/src/views/base`.
+namespace desktop
+
+fn hairline(mut v: ui.View<Msg>, key: str, p: Paint) {
+    let style = fill(mut v,p.hairline)
+    v.rect(key,ui.Box { h: .Fixed { pt: 1.0 }, style })
+}
+
+/// The colour of a state.
+@derive(Copy,Eq)
+enum Hue { Plain, Accent, Good, Warning, Bad, Info }
+
+fn hue(p: Paint, h: Hue) -> ui.Color {
+    match h { .Plain => p.dim, .Accent => p.accent, .Good => p.green, .Warning => p.warning, .Bad => p.danger, .Info => p.info }
+}
+
+/// A word in a tinted pill.
+fn badge(mut v: ui.View<Msg>, p: Paint, key: str, word: str, h: Hue = .Plain) {
+    let ink = hue(p,h)
+    let style = v.style(ui.Style { bg: .Some(if h == .Plain { p.soft } else { p.tint(ink,0.12) }), radius: 6.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, style, align: .Center, pad: ui.Insets.xy(7.0,0.0) }) { mut v => caption(mut v,"word",word,ink,12.0,1,false) }
+}
+
+fn dot(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue) {
+    let style = v.style(ui.Style { bg: .Some(hue(p,h)), corners: .Circle })
+    v.rect(key,ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style })
+}
+
+/// A square with an icon, for the start of a list row.
+fn tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+    v.row(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",name,16.0,p.dim)
+    }
+}
+
+fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style {
+        bg: .Some(if on { p.strong } else { p.edge_strong }), hover_bg: .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }),
+        corners: .Capsule, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+    })
+    v.stack(key,ui.Box.fixed(36.0,20.0)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,track,move msg)
+        v.describe_switch(on)
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0,0.0) }) { mut v =>
+            v.decorative()
+            let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), corners: .Circle })
+            v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+        }
+    }
+}
+
+/// One of a few choices, all visible.
+fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
+    let frame = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { p.soft }), radius: 9.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, align: .Center, gap: 2.0, pad: ui.Insets.all(3.0) }) { mut v =>
+        for i in 0..labels.len() {
+            let on = i == at
+            let rest = if p.dark { p.well } else { p.soft }
+            let style = v.style(ui.Style {
+                bg: .Some(if on { p.input } else { rest }), hover_bg: .Some(if on { p.input } else { ui.Color.over_srgb(rest,p.text,0.06) }),
+                border: if on { .Some(p.edge) } else { .None }, border_w: if on { 1.0 } else { 0.0 },
+                color: .Some(if on { p.text } else { p.dim }), font: ui.Font.sized(13.0,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(14.0,0.0),
+            })
+            v.button_box("part-$i",labels[i],.Hug,.Fill,style,pick(i))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+        }
+    }
+}
+
+/// The name of a group of settings, with a line below about all of them.
+fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str = "") {
+    v.col(key,ui.Box { gap: 3.0, pad: ui.Insets { top: 16.0, bottom: 4.0 } }) { mut v =>
+        line(mut v,title,p.text,15.0,1)
+        v.describe_heading()
+        if about != "" { paragraph(mut v,"about",about,p.dim,13.0) }
+    }
+}
+
+/// A setting: its name and what it does, and the control at the right. A line above parts it from the one before.
+@inline
+fn setting(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, first: bool, control: |mut ui.View<Msg>| -> ()) {
+    if !first { hairline(mut v,"$key-line",p) }
+    let narrow = v.vp().w < 560.0
+    v.row(key,ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0,if narrow { 12.0 } else { 16.0 }) }) { mut v =>
+        v.col("text",ui.Box { gap: 3.0, max_w: 580.0 }) { mut v =>
+            paragraph(mut v,"title",title,p.text,14.0,1)
+            if about != "" { paragraph(mut v,"about",about,p.dim,13.0) }
+        }
+        v.space()
+        control(mut v)
+    }
+}
+
+/// A thing in a list: a tile, its name and a line about it in `words`, and its controls at the right.
+@inline
+fn list_row(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
+    let (title,about) = words
+    v.row(key,ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
+        if picture != "" { tile(mut v,p,"tile",picture) }
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            caption(mut v,"title",title,p.text,14.0,1,true)
+            if about != "" { paragraph(mut v,"about",about,p.dim,13.0) }
+        }
+        controls(mut v)
+    }
+}
+
+/// Something to know, washed in the colour of its state.
+@inline
+fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls: |mut ui.View<Msg>| -> ()) {
+    let ink = hue(p,h)
+    let style = v.style(ui.Style { bg: .Some(p.tint(ink,0.10)), radius: 10.0 })
+    v.row(key,ui.Box { style, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,9.0) }) { mut v =>
+        symbol(mut v,"icon",match h { .Good => "check", .Warning | .Bad => "circle-alert", _ => "info" },16.0,ink)
+        paragraph(mut v,"words",words,p.text,13.0)
+        controls(mut v)
+    }
+}
+
+/// What a page shows when it has nothing: a title and a line about it in `words`.
+@inline
+fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
+    let (title,about) = words
+    v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,40.0) }) { mut v =>
+        symbol(mut v,"icon",picture,24.0,p.faint)
+        caption(mut v,"title",title,p.text,15.0,1,false)
+        if about != "" {
+            let style = v.style(ui.Style { color: .Some(p.dim), font: ui.Font.sized(13.0,0), text_align: .Some(.Center) })
+            v.row("words",ui.Box { max_w: 420.0 }) { mut v => v.text_box("about",about,.Fill,.Hug,style) }
+        }
+        controls(mut v)
+    }
+}
+
+/// A field with a magnifier.
+fn search_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, f: ui.TextField, input: Input) {
+    let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.edge), border_w: 1.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
+        symbol(mut v,"icon","search",15.0,p.dim)
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if f.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        v.field("text",hint,f.value,ui.FieldSpec { style }) { move value => .Text { input, value: move value } }
+    }
+}
+
+fn nothing(mut _v: ui.View<Msg>) {}

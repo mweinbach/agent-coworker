@@ -280,11 +280,11 @@ test "landing presents a centered composer and four pressable suggestions across
         assert semantic_ids_ok(scene)
         let tree = accessibility_tree(scene)
         assert tree.contains("What should we work on?")
-        let id = ui.key("shell").child("main").child("chat").child("home")
+        let id = in_window("shell").child("main").child("chat").child("home")
         let .Some(rect) = scene.rect_of(composer_key(true)) else { assert false; return }
         assert rect.x >= 0.0 && rect.y >= 0.0 && rect.x+rect.w <= width && rect.y+rect.h <= height
         assert rect.h >= 30.0 && rect.w <= 696.0
-        let .Some(chat) = scene.rect_of(ui.key("shell").child("main").child("chat")) else { assert false; return }
+        let .Some(chat) = scene.rect_of(in_window("shell").child("main").child("chat")) else { assert false; return }
         assert std.f32.abs((rect.x+rect.w*0.5) - (chat.x+chat.w*0.5)) < 1.0
         if width > 900.0 { assert rect.y > height/4.0 }
         assert tree.contains("Choose files for starters") && tree.contains("Attach files")
@@ -315,7 +315,7 @@ test "landing workspace, native picker and file suggestions use separate actions
     let s = fixture("default")
     let window = ui.Scene.open<Msg>(4096,1040.0,760.0)
     let sh = ui.FakeShell {}
-    let home = ui.key("shell").child("main").child("chat").child("home")
+    let home = in_window("shell").child("main").child("chat").child("home")
     let target = home.child("hello").child("target")
     let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
     let .Some(add) = window.rect_of(target.child("choose-folder")) else { assert false; return }

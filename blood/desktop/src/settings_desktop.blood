@@ -1,0 +1,47 @@
+/// Settings, Desktop. A page is a run of sections, each a [[section_header]] and its [[setting]] rows.
+namespace desktop
+
+fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    section_header(mut v,p,"look","Appearance","Colors for every window. Changes apply at once.")
+    setting(mut v,p,"theme","Theme","",true) { mut v =>
+        segments(mut v,p,"theme",["Light","Dark"],if s.dark { 1 } else { 0 }) { i => .Theme(i == 1) }
+    }
+    setting(mut v,p,"accent","Accent color","Links, selections and charts use it.",false) { mut v =>
+        choice_box(mut v,p,s,"accent","Accent color",s.accent.label(),180.0) { accent_rows(s) }
+    }
+    setting(mut v,p,"contrast","High contrast","Stronger text and edges.",false) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }
+    setting(mut v,p,"side","Show sidebar","The same as ⌘ B.",false) { mut v => switch(mut v,p,"side","Show sidebar",s.side,.Sidebar) }
+
+    section_header(mut v,p,"start","Projects","Cowork keeps at most eight folder paths, on this computer only. Drafts stay in memory.")
+    setting(mut v,p,"reopen","Reopen the last project","Otherwise the project picker shows at launch.",true) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
+    setting(mut v,p,"remember","Remember recent projects","",false) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
+    if !s.projects.is_empty() {
+        setting(mut v,p,"forget","Recent projects",counted(s.projects.len(),"folder"),false) { mut v => action(mut v,p,"forget","Clear",.Border,.ClearProjects) }
+    }
+
+    section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes while another screen is open. It leaves out the message, the project and the title.")
+    setting(mut v,p,"notify","Turn alerts","",true) { mut v => switch(mut v,p,"notify","Turn alerts",s.notify,.Notifications) }
+    if s.notify { setting(mut v,p,"test","Try it","",false) { mut v => action(mut v,p,"test","Send a test",.Border,.TestNotification) } }
+}
+
+priv fn accent_rows(s: State) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = []
+    for accent in ACCENTS { rows.push(MenuItem { label: accent.label(), msg: .Accent(accent), checked: accent == s.accent }) }
+    rows
+}
+
+priv fn counted(n: u64, thing: str) -> str { "$n $thing${if n == 1 { "" } else { "s" }}" }
+
+const DESKTOP_PAGE_SCENES: str = """
+settings-desktop
+settings-desktop-menu
+"""
+
+/// Sets up a scene of this page.
+fn State.desktop_page_scene(mut s: State, name: str) -> bool {
+    if !(name is "settings-desktop" | "settings-desktop-menu") { return false }
+    s.screen = .Settings
+    s.settings = .Desktop
+    if name == "settings-desktop-menu" { s.popup = Popup { key: "accent", at: ui.Rect.new(900.0,190.0,180.0,32.0), width: 180.0, items: accent_rows(s), chosen: 2 } }
+    true
+}

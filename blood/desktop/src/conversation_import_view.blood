@@ -2,7 +2,6 @@ namespace desktop
 
 fn conversation_import_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let i = s.importer
-    line(mut v,"Chats",p.text,28.0,1)
     line(mut v,"Import conversations",p.text,18.0,1)
     if s.link != .Open || s.reconnect || s.root.is_empty() {
         paragraph(mut v,"offline","Connect to a project to import conversations.",p.dim)

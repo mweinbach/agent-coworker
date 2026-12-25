@@ -55,7 +55,6 @@ fn usage_link(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn usage_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("usage-title",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        line(mut v,"Usage",p.text,28.0,1)
         v.space()
         if s.active != "" && s.link == .Open {
             if s.usage.reading != "" || s.loading { line(mut v,"Refreshing…",p.dim,13.0) }

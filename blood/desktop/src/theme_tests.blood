@@ -9,7 +9,7 @@ priv fn first_fault(view: (State, mut ui.View<Msg>) -> ()) -> str {
 
 test "the layout check reports a label that hangs from the top, a tinted button, an unknown icon and a control under the window buttons" {
     let hanging = first_fault({ s, mut v =>
-        let p = palette(s.dark)
+        let p = s.paint()
         let style = v.style(ui.Style { bg: .Some(p.hover), font: ui.Font.sized(13.0,1) })
         v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => v.button_box("add","Choose folder",.Hug,.Fixed { pt: 30.0 },style,.New) }
     })
@@ -20,10 +20,12 @@ test "the layout check reports a label that hangs from the top, a tinted button,
     })
     assert tinted.contains("no background")
     let blank = first_fault({ s, mut v =>
-        v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => glyph(mut v,palette(s.dark),"show","panel-lfet","Hide sidebar",false,.Sidebar) }
+        v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => glyph(mut v,s.paint(),"show","panel-lfet","Hide sidebar",false,.Sidebar) }
     })
     assert blank.contains("no outline")
-    let covered = first_fault({ s, mut v => glyph(mut v,palette(s.dark),"show","panel-left","Hide sidebar",false,.Sidebar) })
+    let covered = first_fault({ s, mut v =>
+        v.col("page",ui.Box { h: .Fill }) { mut v => glyph(mut v,s.paint(),"show","panel-left","Hide sidebar",false,.Sidebar) }
+    })
     assert covered.contains("window controls") == std.os.macos()
 }
 
@@ -31,7 +33,7 @@ test "shared buttons keep their labels centred and expose one named control" {
     let w = ui.Scene.open<Msg>(256,400.0,300.0)
     let host = ui.FakeShell {}
     let _ = w.step_with(State {},mut host,ui.OutlineText {},{ s: State, mut v =>
-        let p = palette(s.dark)
+        let p = s.paint()
         v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v =>
             action(mut v,p,"add","Choose folder",.Primary,.ChooseFolder)
             action_icon(mut v,p,"back","arrow-left","Back",.Soft,.New)
@@ -49,7 +51,7 @@ test "shared buttons keep their labels centred and expose one named control" {
 }
 
 test "every icon in the generated list draws inside its square and an unknown name draws nothing" {
-    let ink = palette(true).text
+    let ink = State {}.paint().text
     for name in ICON_NAMES.split(" ") {
         let c = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,24.0,24.0),0)
         trace_icon(name,mut c,24.0,ink)

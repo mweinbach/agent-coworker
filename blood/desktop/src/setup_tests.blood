@@ -100,7 +100,7 @@ test "the welcome and skip dialogs use real pointer controls, ignore clicks unde
         let s = first_window()
         let scene = ui.Scene.open<Msg>(4096,width,height)
         let host = ui.FakeShell {}
-        let ui_modal = ui.key("setup").child("onboarding").child("guide")
+        let ui_modal = in_window("setup").child("onboarding").child("guide")
         let footer = ui_modal.child("footer")
         let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
         let tree = accessibility_tree(scene)
@@ -212,7 +212,7 @@ test "a visited step dot has a native hit target and never skips an unvisited st
     s.act(.Setup(.Next))
     let scene = ui.Scene.open<Msg>(4096,960.0,760.0)
     let host = ui.FakeShell {}
-    let steps = ui.key("setup").child("onboarding").child("guide").child("progress").child("steps")
+    let steps = in_window("setup").child("onboarding").child("guide").child("progress").child("steps")
     for i in [3u64,0u64,1u64] {
         scene.invalidate()
         let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)

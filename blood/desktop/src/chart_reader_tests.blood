@@ -132,7 +132,7 @@ test "Click the chart from a rendered, streaming report then read and return wit
         assert s.reading.is_none() && semantic_ids_ok(w)
         assert accessibility_tree(w).contains("Enlarge visualization")
         let at = s.feed.list.offset()
-        let transcript = ui.key("shell").child("main").child("chat").child("transcript")
+        let transcript = in_window("shell").child("main").child("chat").child("transcript")
         let button = transcript.index(0).index(2).child("enlarge")
         click_figure_button(mut w,mut s,button,width,height)
         assert s.reading.is_some()
@@ -142,7 +142,7 @@ test "Click the chart from a rendered, streaming report then read and return wit
         assert tree.contains("API response time (P95)") && !tree.contains("Enlarge visualization")
         assert tree.contains("P95 latency") && tree.contains("250 ms") && tree.contains("222 ms")
         assert semantic_ids_ok(w) && !tree.contains("Open interactive preview")
-        let toolbar = ui.key("figure-reader").child("toolbar")
+        let toolbar = in_window("figure-reader").child("toolbar")
         click_figure_button(mut w,mut s,toolbar.child("back"),width,height)
         assert s.reading.is_none() && s.feed.list.offset()==at
         assert s.effects.is_empty() && s.copy_request.is_none() && s.widget.source == ""

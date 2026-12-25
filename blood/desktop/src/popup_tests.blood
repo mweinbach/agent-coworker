@@ -1,0 +1,121 @@
+namespace desktop
+
+priv fn popup_view(s: State, mut v: ui.View<Msg>) {
+    let p = s.paint()
+    v.stack("window",ui.Box.fill()) { mut v =>
+        v.col("page",ui.Box { h: .Fill, pad: ui.Insets.all(90.0), gap: 8.0 }) { mut v =>
+            choice_box(mut v,p,s,"accent","Accent color",s.accent.label(),180.0) {
+                [MenuItem { label: "Khaki Sand", msg: .Accent(.KhakiSand) },
+                    MenuItem { label: "Not here", msg: .New, disabled: true },
+                    MenuItem { label: "Burnt Orange", msg: .Accent(.BurntOrange), checked: true, group: .Some("Warm") }]
+            }
+            switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast)
+            segments(mut v,p,"theme",["Light","Dark"],if s.dark { 1 } else { 0 }) { i => .Theme(i == 1) }
+        }
+        popup_layer(s,mut v,p)
+    }
+}
+
+priv struct Desk { w: ui.Scene<Msg>, host: ui.FakeShell }
+
+priv fn Desk.new(s: State) -> Desk {
+    let d = Desk { w: ui.Scene.open<Msg>(512,600.0,400.0), host: ui.FakeShell {} }
+    d.show(s)
+    d
+}
+
+priv fn Desk.show(mut d: Desk, s: State) {
+    d.w.invalidate()
+    let _ = d.w.step_with(s,mut d.host,ui.OutlineText {},popup_view)
+}
+
+priv fn Desk.click(mut d: Desk, mut s: State, x: f32, y: f32) {
+    d.w.input_with(mut s,.Move { x,y },popup_view,on_scene)
+    d.w.input_with(mut s,.Down { x,y },popup_view,on_scene)
+    d.w.input_with(mut s,.Up { x,y },popup_view,on_scene)
+    d.show(s)
+}
+
+priv fn Desk.click_on(mut d: Desk, mut s: State, key: ui.Id) {
+    let .Some(r) = d.w.rect_of(key) else { assert false; return }
+    d.click(mut s,r.x+r.w/2.0,r.y+r.h/2.0)
+}
+
+priv fn Desk.key(mut d: Desk, mut s: State, key: ui.KeyIn) {
+    d.w.input_with(mut s,.Key { key, mods: ui.Mods {} },popup_view,on_scene)
+    d.show(s)
+}
+
+test "a popup stays in the window and opens upwards when there is more room above" {
+    let window = ui.Size { w: 600.0, h: 400.0 }
+    let size = ui.Size { w: 220.0, h: 150.0 }
+    let below = popup_place(ui.Rect.new(100.0,50.0,80.0,32.0),size,window,false)
+    assert below.x == 100.0 && below.y == 88.0 && below.h == 150.0
+    let right = popup_place(ui.Rect.new(400.0,50.0,80.0,32.0),size,window,true)
+    assert right.x+right.w == 480.0
+    let above = popup_place(ui.Rect.new(500.0,350.0,80.0,32.0),size,window,false)
+    assert above.y+above.h == 344.0 && above.x+above.w == 592.0
+    let tall = popup_place(ui.Rect.new(0.0,100.0,80.0,32.0),ui.Size { w: 220.0, h: 4000.0 },window,false)
+    assert tall.x == 8.0 && tall.y == 138.0 && tall.y+tall.h == 392.0
+}
+
+test "a choice opens its rows with a click, takes one, and closes for Escape, a click outside and a second click" {
+    let s = State {}
+    let d = Desk.new(s)
+    let choice = ui.key("window").child("page").child("accent").child("action")
+    let rows = ui.key("window").child("popup").child("place").child("panel").child("rows")
+    d.click_on(mut s,choice)
+    assert s.popup.key == "accent" && s.popup.chosen == 2 && s.popup.width == 180.0
+    let tree = accessibility_tree(d.w)
+    assert tree.contains("Khaki Sand") && tree.contains("Warm")
+    assert misplaced(d.w) == "" && semantic_ids_ok(d.w)
+    d.click_on(mut s,rows.child("row-1"))
+    assert s.popup.is_open() && s.accent == .BurntOrange
+    d.click_on(mut s,rows.child("row-0"))
+    assert !s.popup.is_open() && s.accent == .KhakiSand && s.effects.len() == 1
+    for how in ["escape","outside","again"] {
+        d.click_on(mut s,choice)
+        assert s.popup.is_open()
+        if how == "escape" { d.key(mut s,.Escape) } else if how == "outside" { d.click(mut s,590.0,390.0) } else { d.click_on(mut s,choice) }
+        assert !s.popup.is_open()
+    }
+    assert s.accent == .KhakiSand
+}
+
+test "arrow keys pass over rows that are off, go round, and Enter takes the row" {
+    let s = State {}
+    let d = Desk.new(s)
+    d.click_on(mut s,ui.key("window").child("page").child("accent").child("action"))
+    d.key(mut s,.Down)
+    assert s.popup.chosen == 0
+    d.key(mut s,.Down)
+    assert s.popup.chosen == 2
+    d.key(mut s,.Up)
+    assert s.popup.chosen == 0
+    d.key(mut s,.Enter)
+    assert !s.popup.is_open() && s.accent == .KhakiSand
+}
+
+test "nothing behind an open popup takes a click, and switches and segments send their message" {
+    let s = State {}
+    let d = Desk.new(s)
+    let page = ui.key("window").child("page")
+    d.click_on(mut s,page.child("contrast").child("action"))
+    assert s.contrast
+    d.click_on(mut s,page.child("theme").child("part-0"))
+    assert !s.dark
+    let .Some(switch) = d.w.rect_of(page.child("contrast").child("action")) else { assert false; return }
+    d.click_on(mut s,page.child("accent").child("action"))
+    d.click(mut s,switch.x+30.0,switch.y+10.0)
+    assert !s.popup.is_open() && s.contrast
+}
+
+test "an action closes the popup, and a stale row does nothing" {
+    let s = State { popup: Popup { key: "x", items: [MenuItem { label: "One", msg: .Contrast }] } }
+    s.act(.Popup(.Pick(9)))
+    assert s.popup.is_open() && !s.contrast
+    s.act(.Theme(false))
+    assert !s.popup.is_open()
+    s.act(.Popup(.Take))
+    assert !s.contrast && s.effects.len() == 1
+}

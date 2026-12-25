@@ -17,7 +17,7 @@ fn chat(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 fn composer_key(landing: bool) -> ui.Id {
-    let chat = ui.key("shell").child("main").child("chat")
+    let chat = in_window("shell").child("main").child("chat")
     let host = if landing { chat.child("home") } else { chat }
     host.child("composer").child("draft")
 }

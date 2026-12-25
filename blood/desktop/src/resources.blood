@@ -20,16 +20,6 @@ fn resource_method(method: str) -> bool {
         || method.starts_with("cowork/agentProfiles/") || method.starts_with("cowork/memory/")
 }
 
-priv fn resource_title(tab: Section) -> str {
-    match tab {
-        .Connectors => "Connectors"
-        .ProtocolServers => "MCP servers"
-        .Agents => "Agent profiles"
-        .Memory => "Project memory"
-        _ => ""
-    }
-}
-
 fn State.read_resources(mut s: State) {
     if s.link != .Open || s.resources.changing { return }
     if s.resources.tab == s.settings && s.resources.loading { return }
@@ -181,7 +171,6 @@ fn State.create_memory(mut s: State) {
 }
 
 fn resource_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,resource_title(s.settings),p.text,27.0,1)
     let r = s.resources
     let note = match s.settings {
         .ProtocolServers => "View the local tool servers and their scopes. Enabling an entry lets this project request its tools."

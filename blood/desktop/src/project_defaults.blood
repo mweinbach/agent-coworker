@@ -120,7 +120,6 @@ priv fn flag_label(value: Option<bool>) -> str {
 
 fn behavior_section(s: State, mut v: ui.View<Msg>, p: Paint) {
     let b = s.behavior
-    line(mut v,"Project defaults",p.text,27.0,1)
     paragraph(mut v,"location",s.root,p.dim)
     paragraph(mut v,"scope","These changes apply to new chats in this folder. Open chats keep their settings. This page cannot grant tool or account permissions.",p.dim)
     if b.report != "" { paragraph(mut v,"result",b.report,if b.loaded { p.green } else { p.danger }) }

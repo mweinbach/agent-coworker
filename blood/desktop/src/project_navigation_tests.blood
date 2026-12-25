@@ -167,7 +167,7 @@ test "compact and wide project routes show the current folder, Files, and the ad
         assert semantic_ids_ok(w) && tree.contains("Projects") && tree.contains("Add project folder")
         assert tree.contains(s.root) && tree.contains("New chat") && tree.contains("Files")
         assert tree.contains(s.projects[1]) && s.effects.is_empty()
-        let .Some(rect) = w.rect_of(ui.key("shell").child("main").child("folders").child("heading").child("choose")) else {
+        let .Some(rect) = w.rect_of(in_window("shell").child("main").child("folders").child("heading").child("choose")) else {
             assert false
             return
         }
@@ -186,7 +186,7 @@ test "Files command and shortcut choose the inspector or full page using the rea
         let w = ui.Scene.open<Msg>(4096,width,720.0)
         let shell = ui.FakeShell {}
         let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
-        let .Some(rect) = w.rect_of(ui.key("shell").child("main").child("bar").child("files")) else { assert false; return }
+        let .Some(rect) = w.rect_of(in_window("shell").child("main").child("bar").child("files")) else { assert false; return }
         let x = rect.x + rect.w * 0.5
         let y = rect.y + rect.h * 0.5
         assert x > 0.0 && x < width && y > 0.0 && y < 720.0
@@ -206,7 +206,7 @@ test "Files command and shortcut choose the inspector or full page using the rea
 /// Exercise the two navigation surfaces that also render behind onboarding.
 /// The parent owns the launch overlay and the empty-state composer.
 priv fn navigation_home(s: State, mut v: ui.View<Msg>) {
-    let p = palette(s.dark)
+    let p = s.paint()
     let width = v.vp().w
     let compact = width < 840.0
     v.row("nav-home",ui.Box { h: .Fill }) { mut v =>
@@ -255,7 +255,7 @@ test "a wide inspector can remain next to a preview and closing it preserves the
     let _ = w.step_with(s,mut host,font,draw)
     let tree = accessibility_tree(w)
     assert semantic_ids_ok(w) && tree.contains("Filter this folder") && tree.contains("Notes.md")
-    let id = ui.key("shell").child("main").child("reader-files").child("files-panel").child("head").child("hide")
+    let id = in_window("shell").child("main").child("reader-files").child("files-panel").child("head").child("hide")
     let .Some(rect) = w.rect_of(id) else { assert false; return }
     let x = rect.x + rect.w * 0.5
     let y = rect.y + rect.h * 0.5
@@ -301,7 +301,7 @@ test "the File commands open projects and Files from the palette without sending
             let scene = ui.Scene.open<Msg>(4096,width,810.0)
             let host = ui.FakeShell {}
             let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
-            let path = ui.key("shell").child("main").child("search").child("file")
+            let path = in_window("shell").child("main").child("search").child("file")
             assert semantic_ids_ok(scene)
             let tree = accessibility_tree(scene)
             assert tree.contains("Add project folder") && tree.contains("Quick chat")

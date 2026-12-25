@@ -293,7 +293,7 @@ fn Feed.settle(mut f: Feed) {
 
 fn Feed.measured(mut f: Feed, scene: ui.Scene<Msg>) -> bool {
     if f.rows.is_empty() || f.rows.len() != f.list.len() { return false }
-    let key = ui.key("shell").child("main").child("chat").child("transcript")
+    let key = in_window("shell").child("main").child("chat").child("transcript")
     let .Some(box) = scene.rect_of(key) else { return false }
     if !box.h.is_finite() || !box.w.is_finite() || box.h <= 0.0 || box.w <= 0.0 { return false }
     let at = f.list.shown()

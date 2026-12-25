@@ -6,12 +6,27 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const NAMES =
-  `activity archive archive-restore arrow-down arrow-left arrow-right arrow-up blocks book-open bot
-cable chart-column check chevron-down chevron-left chevron-right chevron-up circle-alert circle-check circle-x
-clipboard-paste compass copy ellipsis file-text folder folder-plus grid-2x2 history lightbulb list-todo
-message-square minus monitor panel-left panel-right paperclip pencil plug plus refresh-ccw scan-search search
-server settings shield-check sliders-horizontal smartphone sparkles square square-check square-terminal
-user-round-cog users-round wrench x`.split(/\s+/);
+  `activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left
+arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug
+cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down
+chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help
+circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy
+corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis
+ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json
+file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open
+folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading
+highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers
+layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock
+log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon
+mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip
+pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2
+refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes
+share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check
+square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2
+table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock
+upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out`.split(
+    /\s+/,
+  );
 
 const here = dirname(fileURLToPath(import.meta.url));
 const lucide = join(here, "../../node_modules/lucide-react");
@@ -28,6 +43,11 @@ function outline(d) {
   const line = (a, b) => {
     if (a !== x || b !== y) out.push([x, y, x, y, a, b]);
     [x, y] = [a, b];
+  };
+  const quadratic = (ax, ay, ex, ey) => {
+    out.push([x, y, ax, ay, ex, ey]);
+    [px, py] = [ax, ay];
+    [x, y] = [ex, ey];
   };
   const cubic = (ax, ay, bx, by, ex, ey) => {
     const at = (t) => {
@@ -92,7 +112,7 @@ function outline(d) {
     // Flags may be written without a separator ("0 01-2").
     const flag = () => {
       const t = tokens[i];
-      if (t.length > 1 && (t[0] === "0" || t[0] === "1") && t[1] !== ".") {
+      if (t.length > 1 && (t[0] === "0" || t[0] === "1")) {
         tokens[i] = t.slice(1);
         return t[0] === "1";
       }
@@ -112,6 +132,10 @@ function outline(d) {
     else if (now === "s") {
       const smooth = before === "c" || before === "s";
       cubic(smooth ? 2 * x - px : x, smooth ? 2 * y - py : y, X(), Y(), X(), Y());
+    } else if (now === "q") quadratic(X(), Y(), X(), Y());
+    else if (now === "t") {
+      const smooth = before === "q" || before === "t";
+      quadratic(smooth ? 2 * x - px : x, smooth ? 2 * y - py : y, X(), Y());
     } else if (now === "a") arc(num(), num(), num(), flag(), flag(), X(), Y());
     else throw new Error(`Unsupported path command ${cmd} in ${d}`);
     before = now;

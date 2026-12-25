@@ -1,7 +1,17 @@
 namespace desktop
 
+/// The key of something directly in the window. The window is a stack, so that popups can lie over the page.
+fn in_window(name: str) -> ui.Id { ui.key("window").child(name) }
+
 fn draw(s: State, mut v: ui.View<Msg>) {
-    let p = palette(s.dark)
+    v.stack("window",ui.Box.fill()) { mut v =>
+        draw_page(s,mut v)
+        popup_layer(s,mut v,s.paint())
+    }
+}
+
+priv fn draw_page(s: State, mut v: ui.View<Msg>) {
+    let p = s.paint()
     if s.verifying_exit || s.discard_requested { closing_question(s,mut v,p); return }
     if s.reading is .Some(book) { full_reply(book,mut v,p); return }
     if s.screen == .Onboarding {
@@ -21,7 +31,7 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
     let pane = fill(mut v,p.bg)
     v.row("shell", ui.Box { h: .Fill, style: pane }) { mut v =>
         if show {
-            sidebar(s,mut v,p,if collapsed { vp.w } else { 268.0 },collapsed)
+            sidebar(s,mut v,p.on(p.well),if collapsed { vp.w } else { 268.0 },collapsed)
             if !collapsed { divider(mut v,p) }
         }
         if !collapsed || !show {

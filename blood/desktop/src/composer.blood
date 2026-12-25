@@ -269,7 +269,7 @@ priv fn chat_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str
 }
 
 priv fn first_chat(s: State, mut v: ui.View<Msg>) {
-    chat(s,mut v,palette(s.dark))
+    chat(s,mut v,s.paint())
 }
 
 /// Capture the explicit request at the reducer boundary. The startup owner

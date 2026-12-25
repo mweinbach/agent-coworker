@@ -117,7 +117,8 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, comp
     let end = std.num.min(total,from+DRAFT_LINES)
     let least: u64 = if landing { 2 } else { 1 }
     let tall = std.num.max(end-from,least).to_f32()*DRAFT_LINE+14.0+if total > DRAFT_LINES { 24.0 } else { 0.0 }
-    let inset = ui.Insets.xy(14.0,0.0)
+    let side: f32 = if landing { 19.0 } else { 14.0 }
+    let inset = ui.Insets.xy(side,0.0)
     v.spacer("top",.Fill,.Fixed { pt: 6.0 })
     if total > DRAFT_LINES {
         v.row("long",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
@@ -129,13 +130,13 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, comp
         let at = line_start(s.previous_lines,from)
         for n in from..before {
             let stop = std.text.find_from(s.previous_lines,"\n",at) ?? s.previous_lines.len()
-            other_line(mut v,p,n,s.previous_lines[at..stop])
+            other_line(mut v,p,n,s.previous_lines[at..stop],inset)
             at = stop+1
         }
     }
     let ink = v.style(ui.Style {
         bg: .Some(p.input), color: .Some(if s.draft.value == "" { p.faint } else { p.text }), border_w: 0.0,
-        caret_ink: .Some(p.accent), font: font(15.0,0), pad: ui.Insets.xy(14.0,0.0),
+        caret_ink: .Some(p.accent), font: font(15.0,0), pad: inset,
     })
     v.text_field("draft",s.draft_hint(landing,compact || first),s.draft,ui.FieldSpec { h: .Fixed { pt: DRAFT_LINE }, style: ink, font: .Some(font(15.0,0)) },Msg.Draft)
     v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
@@ -159,7 +160,7 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, comp
     let at: u64 = 1
     for n in before+1..end {
         let stop = std.text.find_from(s.following_lines,"\n",at) ?? s.following_lines.len()
-        other_line(mut v,p,n,s.following_lines[at..stop])
+        other_line(mut v,p,n,s.following_lines[at..stop],inset)
         at = stop+1
     }
     for k in end-from..std.num.max(end-from,least) {
@@ -177,8 +178,8 @@ priv fn line_start(text: str, n: u64) -> u64 {
 }
 
 /// A line that is not in the field now. A click edits it.
-priv fn other_line(mut v: ui.View<Msg>, p: Paint, n: u64, text: str) {
-    v.row("line-$n",ui.Box { h: .Fixed { pt: DRAFT_LINE }, align: .Center, pad: ui.Insets.xy(14.0,0.0) }) { mut v =>
+priv fn other_line(mut v: ui.View<Msg>, p: Paint, n: u64, text: str, inset: ui.Insets) {
+    v.row("line-$n",ui.Box { h: .Fixed { pt: DRAFT_LINE }, align: .Center, pad: inset }) { mut v =>
         v.on_click(.Chat(.EditLine(n)))
         caption(mut v,"text",shorten(text,400),p.text,15.0,0,true)
     }

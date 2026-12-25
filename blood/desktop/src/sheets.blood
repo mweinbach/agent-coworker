@@ -215,15 +215,15 @@ priv fn finder(s: State, mut v: ui.View<Msg>, p: Paint) {
     let vp = v.vp()
     let hits = s.hits()
     let chosen = std.num.min(s.highlighted,hits.len().saturating_sub(1))
-    v.stack("sheet",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+    v.stack("sheet",ui.Box { h: .Fill, style: layer(mut v) }) { mut v =>
         v.key(.Escape,ui.Mods {},.Chrome(.CloseSheet))
         v.key(.Down,ui.Mods {},.StepResult(true))
         v.key(.Up,ui.Mods {},.StepResult(false))
         v.key(.Enter,ui.Mods {},.ChooseResult(chosen))
         if search { for i in 0..std.num.min(hits.len(),9) { v.key(.Char { ch: '1'+i.to_u32() },ui.Mods { cmd: true },.ChooseResult(i)) } }
-        backdrop(mut v,p.scrim,.Chrome(.CloseSheet))
-        v.col("place",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: BAR, bottom: 16.0 } }) { mut v =>
-            let panel = floating(mut v,p,16.0)
+        backdrop(mut v,p.veil(),.Chrome(.CloseSheet))
+        v.col("place",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: BAR, bottom: 16.0 }, style: coming(mut v,p) }) { mut v =>
+            let panel = floating(mut v,Paint { anchor: 0.35, ..p },16.0)
             let q = p.on(p.popup)
             let wide = std.num.min(if search { 600.0 } else { 580.0 },vp.w-32.0)
             v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Hug, max_h: std.num.min(520.0,vp.h-BAR-16.0), style: panel }) { mut v =>

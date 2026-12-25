@@ -24,16 +24,24 @@ fn State.has_frame(s: State) -> bool { !(s.screen is .Settings | .Models) }
 
 fn State.frame(s: State, w: f32) -> Frame {
     let narrow = w < NARROW
-    let side = if s.mode == .Main && s.side && !narrow && s.has_frame() { std.num.min(s.chrome.side_width,std.num.max(SIDE_MIN,w-CHAT_MIN)) } else { 0.0 }
+    let side = if s.mode == .Main && s.side && !narrow && s.has_frame() { s.side_width(w) } else { 0.0 }
     let left = w-side
     let file = s.chrome.tab is .File(_)
     let shows = s.files_open && s.has_rail() && (s.screen == .Chat || (s.screen == .Preview && !file))
     if !shows { return Frame { narrow, side, rail: 0.0, page: left, file_fills: false } }
     if narrow || (file && left < CHAT_MIN+FILE_MIN+1.0) { return Frame { narrow, side, rail: 0.0, page: left, file_fills: file } }
-    let least = if s.chrome.tab is .Agent { .. } { std.num.max(HELPER_WIDTH,s.chrome.rail_width) } else { s.chrome.rail_width }
-    let rail = if file { std.num.clamp(if s.chrome.file_width > 0.0 { s.chrome.file_width } else { left*0.623 },FILE_MIN,left-CHAT_MIN-1.0) }
-        else { std.num.clamp(least,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,left-CHAT_MIN-20.0))) }
+    let rail = s.rail_width(left)
     Frame { narrow, side, rail, page: left-rail-1.0, file_fills: false }
+}
+
+/// The width of the sidebar while it is open.
+fn State.side_width(s: State, w: f32) -> f32 { std.num.min(s.chrome.side_width,std.num.max(SIDE_MIN,w-CHAT_MIN)) }
+
+/// The width of the right column while it is open. `left` is what the sidebar leaves.
+fn State.rail_width(s: State, left: f32) -> f32 {
+    if s.chrome.tab is .File(_) { return std.num.clamp(if s.chrome.file_width > 0.0 { s.chrome.file_width } else { left*0.623 },FILE_MIN,std.num.max(FILE_MIN,left-CHAT_MIN-1.0)) }
+    let least = if s.chrome.tab is .Agent { .. } { std.num.max(HELPER_WIDTH,s.chrome.rail_width) } else { s.chrome.rail_width }
+    std.num.clamp(least,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,left-CHAT_MIN-20.0)))
 }
 
 /// Whether there is anything for the right column. The small windows only show a helper in it.
@@ -235,11 +243,11 @@ fn State.reread_open_files(mut s: State) {
     else if s.file_shown() && !s.file_edited() && s.preview.layout.is_none() && !s.browser.busy { s.fetch_file(s.preview.path.clone()) }
 }
 
-fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, over: bool) {
-    v.stack("rail",ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bool) {
+    v.stack("rail",ui.Box { w: .Fixed { pt: seen }, h: .Fill, style: sliding(mut v,seen < width) }) { mut v =>
         let q = p.on(p.panel)
         let bg = fill(mut v,p.panel)
-        v.col("body",ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.col("body",ui.Box { w: .Fixed { pt: width }, h: .Fill, style: bg }) { mut v =>
             v.row("tabs",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: 12.0 } }) { mut v =>
                 // Tabs get narrower together. The menu lists all open files too, for when even that is not enough.
                 let room = std.num.clamp((width-88.0)/s.chrome.rail.len().to_f32()-4.0,28.0,220.0)
@@ -258,7 +266,7 @@ fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, over: bool) {
                 } else { file_pane(s,mut v,p) }
             }
         }
-        if !over {
+        if !over && seen == width {
             v.row("edge",ui.Box { h: .Fill }) { mut v =>
                 v.row("resize",grip(mut v,p)) { mut v => v.decorative(); v.on_drag() { e => .Some(if e.kind is .End | .Cancel { .Chrome(.WidthDone) } else { .Rail(.Width(width-e.dx)) }) } }
             }

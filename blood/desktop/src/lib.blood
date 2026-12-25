@@ -241,29 +241,14 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
 }
 
 priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
-    let dirty = s.tick(now)
-    if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
-    if s.feed.tick(now,s.running) { dirty = true }
-    if s.feed.date_rows() { dirty = true }
-    s.feed.settle()
-    for h in mut s.helper {
-        let running = h.running.clone()
-        if h.feed.tick(now,running) { dirty = true }
-        if h.feed.date_rows() { dirty = true }
-        h.feed.settle()
-    }
+    let dirty = s.look_around(now)
     let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
     if s.clipboard(mut slot.sh) { dirty = true }
     if s.tend_window(mut slot.sh) { dirty = true }
-    if s.word_in_window(mut slot.sh,slot.session.scene) { dirty = true }
-    if s.pdf_in_window(mut slot.sh,slot.session.scene) { dirty = true }
-    if s.text_in_window(mut slot.sh,slot.session.scene) { dirty = true }
-    s.images(mut slot.sh)
-    s.remote.update_image(mut slot.sh)
-    if s.measured(slot.session.scene) { dirty = true }
+    if s.keep_window(mut slot.sh,slot.session.scene) { dirty = true }
     if s.chrome.scale != s.chrome.scale_now {
         s.chrome.scale_now = s.chrome.scale
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
@@ -273,9 +258,37 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         s.chrome.still = s.pages.options.still
         slot.session.set_motion(if s.chrome.still { .Reduced } else { .Full })
     }
-    if s.slides_window(mut slot.sh) { dirty = true }
-    if s.showing_slides() && s.slides.measured(slot.session.scene) { dirty = true }
     r.restore_slot(i,move slot)
+    dirty
+}
+
+/// What time changes: notices that go away, ages, and the days between messages.
+fn State.look_around(mut s: State, now: u64) -> bool needs { std.sys.Clock } {
+    let dirty = s.tick(now)
+    if s.opening_turn((std.num.max(0,std.time.wall_ns())/1_000_000).to_u64()) { dirty = true }
+    let running = s.running.clone()
+    if s.feed.tick(now,running) { dirty = true }
+    if s.feed.date_rows() { dirty = true }
+    s.feed.settle()
+    for h in mut s.helper {
+        let running = h.running.clone()
+        if h.feed.tick(now,running) { dirty = true }
+        if h.feed.date_rows() { dirty = true }
+        h.feed.settle()
+    }
+    dirty
+}
+
+/// Pictures for the window, and the sizes of what it drew.
+fn State.keep_window(mut s: State, mut win: ui.Window, scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    let dirty = s.word_in_window(mut win,scene)
+    if s.pdf_in_window(mut win,scene) { dirty = true }
+    if s.text_in_window(mut win,scene) { dirty = true }
+    s.images(mut win)
+    s.remote.update_image(mut win)
+    if s.measured(scene) { dirty = true }
+    if s.slides_window(mut win) { dirty = true }
+    if s.showing_slides() && s.slides.measured(scene) { dirty = true }
     dirty
 }
 

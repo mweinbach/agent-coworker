@@ -171,25 +171,35 @@ fn State.window_action(mut s: State, move action: WindowAction) {
 }
 
 /// Gives a frame of the server to the window that it is for.
-fn AllWindows.receive(mut d: AllWindows, raw: str) {
-    if d.small.is_empty() || raw.len() > MAX_FRAME { d.main.receive(raw); return }
-    let frame = client.decode(raw) catch { client.Error { .. } => { d.main.receive(raw); return } }
+/// Says whether something on the screen can have changed.
+fn AllWindows.receive(mut d: AllWindows, raw: str) -> bool {
+    if raw.len() > MAX_FRAME { d.main.receive(raw); return true }
+    let frame = client.decode(raw) catch { client.Error { .. } => { d.main.receive(raw); return true } }
+    if frame is .Notification { method, params } && method.ends_with("/delta") && !d.shows_chat(string(params ?? .Null,"threadId")) { return false }
     if frame is .Answer { id: .Text(id), .. } {
         if window_of(id) is .Some(n) {
             if n == 0 { d.main.take_frame(move frame) } else if d.at(n) is .Some(i) { d.small[i].take_frame(move frame) }
-            return
+            return true
         }
     }
     if frame is .Request { params, .. } {
         let thread = string(params ?? .Null,"threadId")
         let found = false
         for s in mut d.small { if s.mode != .Utility && s.active == thread && thread != "" { s.take_frame(frame.clone()); found = true } }
-        if found && d.main.active != thread { return }
+        if found && d.main.active != thread { return true }
     } else {
         for s in mut d.small { if s.mode != .Utility { s.take_frame(frame.clone()) } }
     }
     d.main.take_frame(move frame)
+    true
 }
+
+/// Whether a window shows the chat, or the work of a helper with that name.
+priv fn AllWindows.shows_chat(d: AllWindows, id: str) -> bool {
+    d.main.shows_chat(id) || d.small.any({ s => s.shows_chat(id) })
+}
+
+priv fn State.shows_chat(s: State, id: str) -> bool { s.active == id || s.helper.any({ h => h.active == id }) }
 
 /// Runs what the windows asked for, and gives them what the server and the document worker have.
 fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
@@ -197,7 +207,7 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
     let began = std.sys.Clock.now()
     for _ in 0..48 {
         let .Some(e) = worker.poll() else { break }
-        dirty = true
+        if !(e is .Frame(_)) { dirty = true }
         match move e {
             .Ready(lineage) => {
                 d.main.tool_lineage = lineage
@@ -210,7 +220,7 @@ fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.
                 }
                 if d.main.chrome.then_quick { d.main.chrome.then_quick = false; d.open(.Quick,"") }
             }
-            .Frame(frame) => d.receive(frame)
+            .Frame(frame) => if d.receive(frame) { dirty = true }
             .Closed(reason) => {
                 d.main.remote.disconnect()
                 d.main.closed(reason)

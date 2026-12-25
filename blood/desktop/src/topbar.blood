@@ -19,17 +19,16 @@ fn State.page_title(s: State) -> str {
     }
 }
 
-fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
+fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown) {
     let w = v.vp().w
-    let docked = f.side > 0.0
     let small = w < 420.0
     let chat = !(s.screen is .Projects | .Workspace)
-    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if docked { 6.0 } else { controls_gap(0.0) + 4.0 }, right: 12.0 } }) { mut v =>
-        if !docked {
-            glyph(mut v,p,"sidebar","side-left",if f.narrow { "Toggle navigation drawer" } else { "Show sidebar" },f.narrow && s.drawer,if f.narrow { .Drawer } else { .Sidebar })
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: if f.narrow { controls_gap(0.0) + 4.0 } else { std.num.max(6.0,corner_start()+3.0*CONTROL+4.0-now.side) }, right: 12.0 } }) { mut v =>
+        if f.narrow {
+            glyph(mut v,p,"sidebar","side-left","Toggle navigation drawer",s.drawer,.Drawer)
             if !small { sidebar_history(s,mut v,p) }
         }
-        if chat && !small { title_button(s,mut v,p,f,w) } else if !chat { v.spacer("before",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 }); caption(mut v,"title",s.page_title(),p.text,14.0,1,false) }
+        if chat && !small { title_button(s,mut v,p,f,now,w) } else if !chat { v.spacer("before",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 }); caption(mut v,"title",s.page_title(),p.text,14.0,1,false) }
         if s.busy() && w >= NARROW {
             let style = v.style(ui.Style { bg: .Some(p.tint(p.accent,0.12)), radius: 6.0 })
             v.row("busy",ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
@@ -43,7 +42,7 @@ fn topbar(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame) {
         if chat && small { menu_button(mut v,p,s,"chat-actions","ellipsis","Chat actions") { small_menu(s,f) } }
         else if chat && s.has_rail() {
             let open = if f.narrow { s.chrome.rail_over || f.file_fills } else { f.rail > 0.0 || f.file_fills }
-            if f.rail == 0.0 { glyph(mut v,p,"files","side-right",if open { "Hide sidebar" } else { "Show sidebar" },open,s.rail_toggle(f)) }
+            if now.rail == 0.0 { glyph(mut v,p,"files","side-right",if open { "Hide sidebar" } else { "Show sidebar" },open,s.rail_toggle(f)) }
         }
     }
 }
@@ -54,12 +53,12 @@ fn State.rail_toggle(s: State, f: Frame) -> Msg {
     .Inspector
 }
 
-priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, w: f32) {
+priv fn title_button(s: State, mut v: ui.View<Msg>, p: Paint, f: Frame, now: Shown, w: f32) {
     let title = s.page_title()
     let open = s.popup.card == .Details
     let project = s.project_folder() && w >= COMPACT
     let name = shorten(folder_title(s.root),24)
-    let room = f.page-if f.side > 0.0 { 150.0 } else { 270.0 }-if project { 7.0*name.len().to_f32()+20.0 } else { 0.0 }
+    let room = now.page-if f.side > 0.0 { 150.0 } else { 270.0 }-if project { 7.0*name.len().to_f32()+20.0 } else { 0.0 }
     let letters = std.num.clamp(room/7.6,6.0,120.0).to_u64()
     let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
     v.row("title",ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>

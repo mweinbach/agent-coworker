@@ -7,7 +7,7 @@ struct Mention { kind: str, name: str }
 
 priv fn shortcuts() -> Vec<(str,str)> {
     [("/new","New chat"),("/files","Project files"),("/attach","Attach a file"),("/models","Change model"),
-     ("/tools","Review tools"),("/settings","Open settings"),("/search","Find a chat"),("/activity","Pending actions")]
+     ("/tools","Review tools"),("/usage","Usage and limits"),("/settings","Open settings"),("/search","Find a chat"),("/activity","Pending actions")]
 }
 
 fn is_command(raw: str) -> bool { shortcuts().any(|entry| entry.0 == raw) }
@@ -24,6 +24,7 @@ fn State.run_command(mut s: State, name: str) {
         "/attach" => s.act(.Attach)
         "/models" => s.act(.Navigate(.Models))
         "/tools" => s.act(.Settings(.Tools))
+        "/usage" => s.act(.Settings(.Usage))
         "/settings" => s.act(.Settings(.General))
         "/search" => s.act(.Navigate(.Search))
         "/activity" => s.act(.Navigate(.Activity))
@@ -46,46 +47,70 @@ fn State.pin_mention(mut s: State, kind: str, id: str, revision: u64) {
     s.draft.set("")
 }
 
-fn composer_options(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if !s.references.is_empty() {
-        v.scroll("included",ui.Box { max_h: 74.0, gap: 3.0 }) { mut v =>
-            for i in 0..s.references.len() {
-                let r = s.references[i]
-                nav_icon(mut v,p,"reference-$i","x","${r.kind}   ·   ${shorten(r.name,68)}",false,.Unmention(i))
-            }
-        }
-    }
+/// A row of the menu that opens while the message is one word with @ or /.
+struct Suggestion { icon: str, label: str, about: str, badge: str, msg: Msg }
+
+const MAX_SUGGESTIONS: u64 = 40
+
+fn State.suggestions(s: State) -> Vec<Suggestion> {
+    let found: Vec<Suggestion> = []
     let d = s.draft.value
-    if d.len() > 100 || !(d.starts_with("@") || d.starts_with("/")) { return }
+    if s.has_draft_lines() || d.len() > 100 || d.contains(" ") || !(d.starts_with("@") || d.starts_with("/")) || s.chat.unwanted == d { return move found }
     let query = std.text.ascii_lower_str(d)
-    let mention = d.starts_with("@")
-    if !mention && d.contains(" ") { return }
-    v.scroll("suggestions",ui.Box { max_h: 142.0, gap: 3.0 }) { mut v =>
-        let count: u64 = 0
-        if !mention {
-            for (cmd,help) in shortcuts() {
-                if cmd.starts_with(query) {
-                    nav(mut v,p,cmd,"$cmd    ·    $help",false,.Command(cmd.clone()))
-                    count += 1
-                }
-            }
-        } else if s.tools {
-            let a = s.extensions.skills
-            let b = s.extensions.plugins
-            for i in 0..a.len()+b.len() {
-                if count >= 10 { break }
-                let row = if i < a.len() { a[i].clone() } else { b[i-a.len()].clone() }
-                if !row.enabled || !std.text.ascii_lower_str("@${row.title}").starts_with(query) { continue }
-                let kind = if i < a.len() { "skill" } else { "plugin" }
-                nav(mut v,p,"mention-$i","@${shorten(row.title,48)}    ·    $kind",false,
-                    .Mention(kind,row.id.clone(),s.extensions.revision))
-                count += 1
-            }
+    if d.starts_with("/") {
+        for (cmd,help) in shortcuts() {
+            if cmd.starts_with(query) { found.push(Suggestion { icon: "terminal", label: cmd.clone(), about: help.clone(), badge: "", msg: .Command(cmd.clone()) }) }
         }
-        if count == 0 {
-            if mention && s.extensions.loading { line(mut v,"Looking up installed skills…",p.dim,13.0) }
-            else if mention { action(mut v,p,"access","Manage plugins and skills",.Soft,.Settings(.Tools)) }
-            else { line(mut v,"No matching commands. Use the arrow button to send as text.",p.dim,13.0) }
+        return move found
+    }
+    if !s.tools { return move found }
+    let a = s.extensions.skills
+    let b = s.extensions.plugins
+    for i in 0..a.len()+b.len() {
+        if found.len() >= MAX_SUGGESTIONS { break }
+        let row = if i < a.len() { a[i].clone() } else { b[i-a.len()].clone() }
+        if !row.enabled || !std.text.ascii_lower_str(row.title).contains(query[1..]) { continue }
+        let skill = i < a.len()
+        let kind = if skill { "skill" } else { "plugin" }
+        found.push(Suggestion {
+            icon: if skill { "sparkles" } else { "plug" }, label: shorten(row.title,64), about: shorten(row.description,160),
+            badge: if skill { "Skill" } else { "Plugin" }, msg: .Mention(kind,row.id.clone(),s.extensions.revision),
+        })
+    }
+    if found.is_empty() {
+        if s.extensions.loading { found.push(Suggestion { icon: "loader-circle", label: "Looking up installed skills…", about: "", badge: "", msg: .Chat(.Focus) }) }
+        else { found.push(Suggestion { icon: "settings", label: "Manage plugins and skills", about: "Nothing installed has this name", badge: "", msg: .Settings(.Tools) }) }
+    }
+    move found
+}
+
+fn State.take_suggestion(mut s: State) {
+    let found = s.suggestions()
+    let at: u64 = 0
+    for one in move found {
+        if at == s.chat.suggested { s.act(move one.msg); return }
+        at += 1
+    }
+}
+
+fn suggestion_list(s: State, found: Vec<Suggestion>, mut v: ui.View<Msg>, p: Paint) {
+    let frame = v.style(ui.Style { bg: .Some(p.popup), border: .Some(p.edge), border_w: 1.0, radius: 12.0, clip_children: true })
+    let inner = p.on(p.popup)
+    let chosen = std.num.min(s.chat.suggested,found.len()-1)
+    v.scroll("suggestions",ui.Box { max_w: 768.0, max_h: 224.0, gap: 1.0, pad: ui.Insets.all(6.0), style: frame }) { mut v =>
+        // The list follows the arrow keys: the rows before the chosen one scroll away.
+        let from = if chosen < 6 { 0 } else { chosen-5 }
+        for i in from..found.len() {
+            let one = found[i]
+            let style = v.style(ui.Style { bg: .Some(if i == chosen { inner.pressed } else { ui.Color.clear() }), hover_bg: .Some(inner.hover), pressed_bg: .Some(inner.pressed), radius: 8.0 })
+            v.row("suggest-$i",ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0), style }) { mut v =>
+                v.on_click(.Chat(.PickSuggestion(i)))
+                symbol(mut v,"icon",one.icon,15.0,inner.dim)
+                caption(mut v,"label",one.label,inner.text,14.0,1,false)
+                caption(mut v,"about",one.about,inner.dim,13.0,0,true)
+                if one.badge != "" { badge(mut v,inner,"kind",one.badge) }
+            }
+            v.describe(if i == chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
         }
     }
 }

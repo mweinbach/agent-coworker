@@ -16,6 +16,15 @@ chat-failed
 chat-approval
 approval-risky
 ask-steps
+popup-model
+popup-model-search
+popup-effort
+composer-offline
+composer-reconnecting
+composer-steer
+composer-lost
+composer-commands
+composer-long
 """
 
 fn State.chat_scene(mut s: State, name: str) -> bool {
@@ -54,7 +63,7 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             s.feed.record("a","p",.Checklist,"Plan","✓  Read the log\n›  Fix the import\n○  Build again\n","",true)
             s.feed.record("a","e",.Failure,"Error","The model stopped answering. The provider returned status 529 with the text \"overloaded\" three times in a row, and the request was not sent again because the turn had already changed files in the project. Try again in a minute, or choose another model for this chat. See https://example.com/status for the current state.","overloaded",true)
         }
-        _ => return false
+        _ => return s.composer_scene(name)
     }
     true
 }
@@ -205,3 +214,45 @@ priv const CHART_KINDS: str = r#"```ui
 {"type":"chart","title":"Empty","labels":[],"series":[]}
 ```
 "#
+
+/// The composer in its states, with the catalogue that Rust's scenes have.
+priv fn State.composer_scene(mut s: State, name: str) -> bool {
+    if !(name.starts_with("composer-") || name.starts_with("popup-")) { return false }
+    s.trace_scene("chat-demo")
+    let demo = std.json.Value.parse(DEMO_MODELS) ?? .Null
+    s.models(demo)
+    s.provider = "anthropic"
+    s.model = "claude-opus-4-8"
+    s.running = ""
+    match name {
+        "popup-model" => { s.popup = Popup { key: "composer-model", at: ui.Rect.new(980.0,730.0,178.0,79.0), card: .Models, width: MODELS_WIDTH, right: true }; s.act(.Model(.Open)) }
+        "popup-model-search" => { s.popup = Popup { key: "composer-model", at: ui.Rect.new(980.0,730.0,178.0,79.0), card: .Models, width: MODELS_WIDTH, right: true }; s.act(.Model(.Open)); s.act(.Text { input: .FindModel, value: "claude 4.5" }) }
+        "popup-effort" => s.popup = Popup { key: "composer-effort", at: ui.Rect.new(980.0,730.0,178.0,79.0), card: .Effort, width: EFFORT_WIDTH, right: true }
+        "composer-offline" => { s.link = .Offline; s.set_draft("First line\nSecond line\nThird"); s.attachments.push("/Example/Launch notes/release-notes.md") }
+        "composer-reconnecting" => s.link = .Starting
+        "composer-steer" => {
+            s.running = "turn"
+            s.chat.steers.push(Steer { tag: "a", turn: "turn", text: "Check the tests too" })
+            s.chat.steers.push(Steer { tag: "b", turn: "turn", text: "And look at the release notes\nbefore you change them", accepted: true })
+            s.set_draft("Leave the old page for now")
+        }
+        "composer-lost" => s.chat.unsent = .Some(Unsent { text: "And the docs", refs: [], reason: "Steer was not applied before the turn ended." })
+        "composer-commands" => s.set_draft("/")
+        "composer-long" => {
+            let text = "1. Look at the plan"
+            for i in 2..30 { text.push("\n$i. Another point that belongs to the same message") }
+            s.set_draft(text)
+            for _ in 0..12 { s.act(.JumpLine(false)) }
+            s.references.push(Mention { kind: "skill", name: "release-review" })
+            for i in 0..4 { s.attachments.push("/Example/Launch notes/a-file-with-a-rather-long-name-$i.pdf") }
+        }
+        _ => return false
+    }
+    true
+}
+
+const DEMO_MODELS: str = r#"{"connected":["anthropic","openai","google","bedrock"],"all":[
+{"id":"anthropic","name":"Anthropic","models":[{"id":"claude-opus-4-8","displayName":"Claude Opus 4.8","reasoning":{"defaultEffort":"high","availableEfforts":["low","medium","high","max"]}},{"id":"claude-sonnet-4-5","displayName":"Claude Sonnet 4.5","reasoning":{"defaultEffort":"medium","availableEfforts":["low","medium","high"]}},{"id":"claude-haiku-4-5","displayName":"Claude Haiku 4.5"}]},
+{"id":"openai","name":"OpenAI","models":[{"id":"gpt-5.4","displayName":"GPT-5.4","reasoning":{"defaultEffort":"medium","availableEfforts":["none","low","medium","high","xhigh"]}},{"id":"gpt-4.1","displayName":"GPT-4.1"}]},
+{"id":"google","name":"Google","models":[{"id":"gemini-2.5-pro","displayName":"Gemini 2.5 Pro"}]},
+{"id":"bedrock","name":"Amazon Bedrock","models":[{"id":"claude-sonnet-4-6","displayName":"Claude Sonnet 4.6"}]}]}"#

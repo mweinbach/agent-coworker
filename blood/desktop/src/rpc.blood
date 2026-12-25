@@ -32,12 +32,14 @@ fn State.ready(mut s: State) {
     s.complete_quick_launch()
     if s.backup_page() { s.read_backups() }
     if s.screen == .Settings && !(s.settings is .Models | .Backups) { s.load_section() }
-    if s.active != "" { let id = s.active.clone(); s.load(id) }
+    if s.active != "" { let id = s.active.clone(); s.load(id) } else { s.send_waiting() }
 }
 
 fn State.closed(mut s: State, reason: str) {
     s.reset_setup_models()
     s.link = .Offline
+    if reason != "" { s.chat.send_next = false }
+    s.steers_ended("The connection was lost before the model took it.")
     s.quick_send = .None
     if s.importer.stage == .Applying { s.info = "Import status unknown. Reconnect and check your chats before scanning again." }
     s.importer = ConversationImport {}
@@ -87,7 +89,20 @@ fn State.load(mut s: State, id: str) {
     if !s.issue("thread/read",params,id,"${s.usage.revision}") { s.loading = false }
 }
 
+/// Sends what was written while there was no connection.
+priv fn State.send_waiting(mut s: State) {
+    if !s.chat.send_next || s.link != .Open || s.loading { return }
+    s.chat.send_next = false
+    s.send()
+}
+
 fn State.send(mut s: State) {
+    if s.link is .Offline && s.root != "" && !s.reconnect && (s.has_draft_content() || !s.attachments.is_empty()) && s.prompt.is_none() {
+        s.chat.send_next = true
+        s.reconnect = true
+        return
+    }
+    if s.running != "" { s.steer(); return }
     if !s.has_draft_content() && s.attachments.is_empty() { return }
     if s.usage.stopped() { s.error = "This chat reached its spending limit. Review Usage to continue."; return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
@@ -284,10 +299,17 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         s.loading = false
         s.usage.unavailable()
     }
+    if p.method == "turn/steer" { s.steer_failed(p.value,message); return }
     if p.method == "thread/start" {
         s.starting = false
         s.upload.request = ""
         if !s.sending_files.is_empty() { s.error = "Could not create the chat. Your draft is still here."; return }
+    }
+    if p.method == "cowork/session/config/set" {
+        let _ = s.picker.efforts.remove(p.thread)
+        s.error = "The reasoning effort was not changed. ${shorten(message,300)}"
+        if p.value == FIRST_TURN { s.starting = false; s.start_turn() }
+        return
     }
     if p.method == "turn/start" && p.value == TOOL_RETRY {
         if p.stamp != s.generation { return }
@@ -354,7 +376,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.screen = .Chat
             if p.method == "thread/start" {
                 s.upload.scope = s.draft_key()
-                s.start_turn()
+                if !s.start_with_effort() { s.start_turn() }
             } else {
                 s.reset_send()
                 s.restore_draft()
@@ -383,7 +405,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 if s.watch > 0 { s.error = "Chat changed during replay. Refresh to retry."; return }
                 s.watch = 1
                 s.load(p.thread)
-            } else { s.watch = 0 }
+            } else { s.watch = 0; s.send_waiting() }
         }
         "turn/start" => {
             if p.value == TOOL_RETRY { s.confirm_retry(p,v); return }
@@ -416,6 +438,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
                 s.feed.settle()
             }
         }
+        "turn/steer" => s.steer_accepted(p.value)
         "turn/interrupt" => if get(v,"interrupted").as_bool() == .Some(false) { s.info = "That turn has already ended." }
         "cowork/session/title/set" => { s.title = p.value.clone(); s.screen = .Chat; s.refresh() }
         "thread/pinned/set" | "thread/archived/set" => { s.screen = .Chat; s.refresh() }
@@ -428,13 +451,17 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             let cfg = get(get(v,"event"),"config")
             let confirmed = string(cfg,"provider")
             let model = string(cfg,"model")
-            if confirmed != "" && confirmed.len() <= 128 { s.provider = confirmed }
+            if confirmed != "" && confirmed.len() <= 128 {
+                // The efforts are settings of a provider.
+                if confirmed != s.provider { let _ = s.picker.efforts.remove(p.thread) }
+                s.provider = confirmed
+            }
             s.model = if model != "" && model.len() <= 256 { model } else { p.value.clone() }
             s.model_input.set(s.model)
             s.screen = .Chat
             s.refresh()
         }
-        "cowork/session/config/set" => s.info = "Updated the session."
+        "cowork/session/config/set" => if p.value == FIRST_TURN { s.starting = false; s.start_turn() }
         _ => {}
     }
 }
@@ -479,6 +506,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
             s.running = ""
             if s.notify && s.screen != .Chat { s.effects.push(.Notify) }
             s.waiting = false
+            s.steers_ended("Steer was not applied before the turn ended.")
             s.clear_decisions()
             let status = string(result,"status")
             if status == "failed" { s.error = "Turn failed. You can edit and try again." }
@@ -493,6 +521,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         "item/started" | "item/completed" => {
             let data = get(p,"item")
             let tag = string(data,"clientMessageId")
+            s.steer_arrived(tag)
             if tag != "" && string(data,"type") == "userMessage"
                 && s.feed.rows.any({ row => row.turn == turn && row.item == tag && row.role is .User }) { return }
             s.feed.item(turn,data,method == "item/completed")
@@ -525,10 +554,7 @@ fn State.models(mut s: State, event: std.json.Value) {
         let .List { items: models } = get(value,"models") else { continue }
         for j in 0..std.num.min(96,models.len()) {
             let entry = models[j]
-            if get(entry,"enabled").as_bool() == .Some(false) { continue }
-            let model = string(entry,"id")
-            if model == "" || model.len() > 200 || s.choices.len() >= 512 { continue }
-            s.choices.push(Model { id: model.clone(), label: shorten(loose.text_at(entry,"displayName") ?? model.clone(),100), provider: id.clone() })
+            if s.choices.len() < 512 && model_from(entry,id) is .Some(model) { s.choices.push(move model) }
         }
     }
 }

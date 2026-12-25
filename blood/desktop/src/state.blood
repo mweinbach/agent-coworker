@@ -12,7 +12,7 @@ enum Section { Connectors, ProtocolServers, General, Models, Tools, Defaults, Me
 enum Link { Offline, Starting, Open }
 
 @derive(Copy, Eq)
-enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter }
+enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter, FindModel }
 
 @derive(Copy,Eq)
 enum Mode { Main, Quick, Utility, Thread }
@@ -83,6 +83,7 @@ struct State {
     reading: Option<ReadMessage> = .None,
     copy_request: Option<str> = .None,
     chat: ChatView = ChatView {},
+    picker: Picker = Picker {},
     saving: Option<SaveRequest> = .None,
     texture: ui.ImageId = ui.ImageId.none(),
     generated_texture: ui.ImageId = ui.ImageId.none(),
@@ -156,7 +157,15 @@ struct Draft { text: str, files: Vec<str>, mentions: Vec<Mention> = [] }
 
 struct Provider { id: str, name: str, model: str, status: str, ready: bool }
 
-struct Model { id: str, label: str, provider: str }
+struct Model {
+    id: str,
+    label: str,
+    provider: str,
+    /// Whether it can think longer, the steps that it offers, and the usual one.
+    reasons: bool = false,
+    efforts: Vec<str> = [],
+    effort: str = "",
+}
 
 struct Decision {
     id: protocol.FrameId,
@@ -213,7 +222,7 @@ enum Effect {
 
 enum Msg {
     Popup(PopupAction),
-    Chat(ChatAction),
+    Chat(ChatAction), Model(ModelAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
@@ -246,12 +255,15 @@ enum Msg {
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if msg is .Popup(_) {
         let .Popup(action) = move msg else { return }
-        let .Some(picked) = s.popup_action(move action) else { return }
+        let .Some(picked) = s.popup_action(move action) else {
+            if s.popup.card == .Models { s.act(.Model(.Open)); cmds.focus(model_find_key()) }
+            return
+        }
         update(mut s,move picked,mut cmds)
         return
     }
     let copied = s.chat.copied.clone()
-    let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
+    let compose = msg is .Chat(.Focus | .EditLine(_) | .PickSuggestion(_)) | .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     s.act(move msg)
     if s.chat.copied != copied && s.chat.copied != "" { cmds.after(std.time.millis(1600),.Chat(.CopySeen(s.chat.copied.clone()))) }
     if compose && s.screen == .Chat && s.widget.source == "" {
@@ -260,8 +272,8 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn State.act(mut s: State, move msg: Msg) {
-    // Text goes to the fields of a popup too.
-    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. }) { s.popup = Popup {} }
+    // Text goes to the fields of a popup too, and the model pop-up closes itself.
+    if s.popup.is_open() && !(msg is .Popup(_) | .Text { .. } | .Model(_)) { s.popup = Popup {} }
     if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."
         return
@@ -281,6 +293,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Project(action) => s.project_action(move action)
         .Chat(action) => s.chat_action(move action)
+        .Model(action) => s.model_action(move action)
         .Setup(action) => s.setup_action(move action)
         .SetupModel(action) => s.setup_model_action(move action)
         .QuickSpace => s.request_quick_chat(false)
@@ -382,6 +395,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .Draft(change) => {
             if change.text.len() > 262144 { s.error = "Keep your message under 256 KiB."; return }
             let _ = s.draft.apply_change(change)
+            s.chat.suggested = 0
+            s.chat.send_next = false
             if s.message_length() > MAX_DRAFT_BYTES {
                 s.error = "Drafts can contain up to 256 KiB."
                 s.draft.set(shorten(s.draft.value,MAX_DRAFT_BYTES - s.previous_lines.len() - s.following_lines.len()))
@@ -399,6 +414,7 @@ fn State.act(mut s: State, move msg: Msg) {
                 .Title | .Name => s.rename.set(value)
                 .Preview | .Formula => s.edit.set(value)
                 .Model => s.model_input.set(value)
+                .FindModel => { s.picker.query.set(value); s.first_model() }
                 .MobileAddress => { s.remote.review = .None; s.remote.address.set(shorten(value,32)) }
                 .Compose => s.set_draft(value)
                 .Secret => {}
@@ -612,6 +628,9 @@ fn State.select(mut s: State, id: str) {
         s.widget = Widget {}
     }
     s.generation += 1
+    s.chat.steers.clear()
+    s.chat.unsent = .None
+    s.chat.send_next = false
     s.reading = .None
     s.usage.switch_chat(id)
     s.running = ""

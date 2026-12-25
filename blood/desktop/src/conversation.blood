@@ -7,6 +7,13 @@ struct ChatView {
     copied: str = "",
     charts: Vec<(str,ChartLook)> = [],
     comparison: Option<Comparison> = .None,
+    /// The row of the menu for @ and /, and the word for which the user closed it.
+    suggested: u64 = 0,
+    unwanted: str = "",
+    steers: Vec<Steer> = [],
+    unsent: Option<Unsent> = .None,
+    /// The message goes out when the connection is back.
+    send_next: bool = false,
 }
 
 /// What only the conversation does.
@@ -19,6 +26,9 @@ enum ChatAction {
     Group(u64), Step(u64), Raw(u64), Split(u64,bool),
     CopyStep { key: RowKey, raw: bool },
     RetryTurn(u64),
+    Focus, EditLine(u64),
+    Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions,
+    Resend, DropUnsent,
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -35,6 +45,17 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
             s.chat.copied = copy_name(key,.Some(if raw { 1 } else { 0 }))
         }
         .RetryTurn(at) => s.retry_turn_at(at)
+        .Focus => {}
+        .EditLine(at) => s.edit_line(at)
+        .Suggest(down) => {
+            let n = s.suggestions().len()
+            if n > 0 { s.chat.suggested = if down { (s.chat.suggested+1) % n } else { (s.chat.suggested+n-1) % n } }
+        }
+        .PickSuggestion(at) => { s.chat.suggested = at; s.take_suggestion() }
+        .TakeSuggestion => s.take_suggestion()
+        .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
+        .Resend => s.resend()
+        .DropUnsent => s.chat.unsent = .None
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }

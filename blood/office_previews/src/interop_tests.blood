@@ -41,12 +41,17 @@ fn compare(made: Result<str, Error>, wanted: std.json.Value) -> str {
     }
 }
 
-/// What the grid of the app reads, as Rust wrote it: with the names in the order of the alphabet.
+/// What the grid of the app reads, with the names in the order Rust writes them.
 fn describe_book(book: Workbook) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(if book.dates == .From1904 { "{\"date1904\":true,\"sheets\":" } else { "{\"date1904\":false,\"sheets\":" })
     push_list(mut out, book.sheets) { mut out, sheet =>
-        out.push_str("{\"cells\":")
+        out.push_str("{\"part\":")
+        std.json.push_str(mut out, sheet.part)
+        out.push_str(",\"size\":")
+        let size: Option<str> = if sheet.stated_size is .Some(range) { .Some(range_name(range)) } else { .None }
+        push_text_or_null(mut out, size)
+        out.push_str(",\"cells\":")
         push_list(mut out, sheet.cells) { mut out, cell =>
             out.push_byte('[')
             let name = cell_name(cell.at)
@@ -77,11 +82,6 @@ fn describe_book(book: Workbook) -> str {
             let name = range_name(range)
             std.json.push_str(mut out, name)
         }
-        out.push_str(",\"part\":")
-        std.json.push_str(mut out, sheet.part)
-        out.push_str(",\"size\":")
-        let size: Option<str> = if sheet.stated_size is .Some(range) { .Some(range_name(range)) } else { .None }
-        push_text_or_null(mut out, size)
         out.push_str(",\"widths\":")
         push_list(mut out, sheet.widths) { mut out, column =>
             out.push_byte('[')

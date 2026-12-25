@@ -97,11 +97,13 @@ priv fn sheet_io_problem(e: protocol.OfficeOpenError) -> protocol.SpreadsheetPat
     sheet_error(kind,e.message)
 }
 
-/// The app can ask for an ordinary operation. No wire operation supplies a write password,
-/// disables the author's rules or lets the sheet engine open arbitrary photos or workbooks.
-priv fn check_sheet_operations(ops: [protocol.SpreadsheetOperation]) fails { protocol.Fault } {
-    if ops.len > spreadsheet_files.MAX_OPERATIONS { fail harness.invalid("Too many spreadsheet operations.") }
-    for i in 0..ops.len {
+/// The app can ask for an ordinary operation. Only a request that the person decided on changes the
+/// author's rules or has a password. None lets the sheet engine open arbitrary photos or workbooks.
+priv fn check_sheet_operations(p: protocol.SpreadsheetPatchParams) fails { protocol.Fault } {
+    let ops = p.operations
+    let by_person = p.user_override == .Some(true)
+    if ops.len() > spreadsheet_files.MAX_OPERATIONS { fail harness.invalid("Too many spreadsheet operations.") }
+    for i in 0..ops.len() {
         match ops[i] {
             .Cell { sheet_name, address, .. } => {
                 if address.trim().is_empty() || address.len() > 64 || (sheet_name is .Some(s) && s.trim().is_empty()) {
@@ -122,13 +124,13 @@ priv fn check_sheet_operations(ops: [protocol.SpreadsheetOperation]) fails { pro
             .Edit { operation } => {
                 let op = operation.op
                 if op.len() > 128 || op.trim().is_empty() || operation.args.len() > 128 { fail harness.invalid("Invalid spreadsheet edit.") }
-                if op is "unprotect_sheet" | "unprotect_workbook" | "allow_edits" | "remove_edit_range" || operation.args.contains("password")
-                    || operation.args.contains("override") || operation.args.contains("overrideRestrictions") {
+                let restricts = op is "unprotect_sheet" | "unprotect_workbook" | "allow_edits" | "remove_edit_range" || operation.args.contains("password")
+                if (restricts && !by_person) || operation.args.contains("override") || operation.args.contains("overrideRestrictions") {
                     fail harness.invalid("Only the user can authorize changes to workbook restrictions.")
                 }
             }
-            .Restore { content } => if ops.len != 1 || content.len() > OFFICE_WIRE_LIMIT { fail harness.invalid("Invalid spreadsheet restore.") }
-            .Replace { path, size } => if ops.len != 1 || path.len() > 4096 || size > spreadsheet_files.MAX_CSV_BYTES {
+            .Restore { content } => if ops.len() != 1 || content.len() > OFFICE_WIRE_LIMIT { fail harness.invalid("Invalid spreadsheet restore.") }
+            .Replace { path, size } => if ops.len() != 1 || path.len() > 4096 || size > spreadsheet_files.MAX_CSV_BYTES {
                 fail harness.invalid("Invalid spreadsheet replacement.")
             }
         }
@@ -176,7 +178,8 @@ priv fn patch_bytes(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, 
     harness.Disk, OfficeIo
 } fails { protocol.SpreadsheetPatchError } {
     let name = std.path.file_name(path) catch { NotFound => fail sheet_error(.ParseError,"Missing filename.") }
-    if p.operations[0] is .Restore { .. } || p.operations[0] is .Replace { .. } { allow_sheet_restore(bytes,name)? }
+    let by_person = p.user_override == .Some(true)
+    if !by_person && (p.operations[0] is .Restore { .. } || p.operations[0] is .Replace { .. }) { allow_sheet_restore(bytes,name)? }
     let write = sheet_error(.WriteError,OFFICE_WRITE)
     let unique = harness.fresh_id() catch { _ => fail write }
     let folder = config.join(ctx.cowork_home,"sheet-edit-$unique")
@@ -198,7 +201,7 @@ priv fn patch_bytes(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, 
     }
     let request = spreadsheet_files.PatchRequest {
         cwd: workspace, cowork_home: folder.clone(), path: input.clone(), operations, save_as: p.save_as.clone(),
-        permission: workbooks.Permission {},
+        permission: workbooks.Permission { restrictions: if by_person { .Override } else { .Respect } },
     }
     let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
     let result = provide { SheetScratch, drawing_fonts.FontFiles.Nothing } {
@@ -240,7 +243,7 @@ priv fn patch_sheet(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, 
 fn office_patch(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, mut state: OfficeState) -> protocol.SpreadsheetPatchResult needs {
     harness.Disk, OfficeIo
 } fails { protocol.Fault } {
-    check_sheet_operations(p.operations)?
+    check_sheet_operations(p)?
     match (try patch_sheet(ctx,p,mut state)) {
         .Ok(version) => .Ok { version: version.clone() }
         .Err(error) => .Failed { error: error.clone() }

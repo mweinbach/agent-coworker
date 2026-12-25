@@ -136,7 +136,7 @@ struct SheetMacros {
 
 /// A text that a person can paste into.
 @derive(Copy)
-enum PanePlace { Code, Password, Form { form: u32, control: u32 } }
+enum PanePlace { Code, Form { form: u32, control: u32 } }
 
 /// What the tasks of macros get from the window. The loop takes the orders.
 struct MacroDesk {
@@ -752,6 +752,7 @@ fn State.macro_do(mut s: State, move what: MacroDo) needs { drawing_fonts.FontFi
 }
 
 fn State.show_macros(mut s: State, move shown: MacroShown, focus: str) {
+    s.pages.put(MACRO_PASSWORD,"")
     s.sheet.macros.shown = move shown
     s.sheet.focus_on = macro_focus(focus)
 }
@@ -760,6 +761,7 @@ fn State.show_macros(mut s: State, move shown: MacroShown, focus: str) {
 priv fn State.close_macros(mut s: State) {
     let goes_back = match s.sheet.macros.shown { .Confirm { back, .. } => back, _ => false }
     if goes_back { s.show_macros(.Code,"close"); return }
+    s.pages.put(MACRO_PASSWORD,"")
     s.sheet.macros.shown = .None
     s.sheet.focus_on = ["formula","text"]
     // The workbook closes after a report about the code that was asked.

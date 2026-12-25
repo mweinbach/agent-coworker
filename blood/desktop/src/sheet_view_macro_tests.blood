@@ -554,3 +554,19 @@ test "closing the workbook ends its macros" {
         }
     }
 }
+
+test "the password of the code opens it and is not kept in the form" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let s = State {}
+        assert s.show_macro_sample([],.Locked)
+        s.macro_do(.Code { module: "Module1", line: 1 })
+        s.macro_do(.Coder(.Unlock))
+        assert s.sheet.macros.shown is .Locked && s.sheet.macros.coder.wrong == ""
+        s.act(.Set(.Type { name: MACRO_PASSWORD, value: "Example" }))
+        s.macro_do(.Coder(.Unlock))
+        assert s.sheet.macros.shown is .Locked && s.sheet.macros.coder.wrong == "Example"
+        s.act(.Set(.Type { name: MACRO_PASSWORD, value: "example" }))
+        s.macro_do(.Coder(.Unlock))
+        assert s.sheet.macros.shown is .Code && s.sheet.macros.coder.known == "example" && s.pages.text(MACRO_PASSWORD) == ""
+    }
+}

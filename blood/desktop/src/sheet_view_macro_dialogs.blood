@@ -62,16 +62,6 @@ fn close_button(mut v: ui.View<Msg>, p: Paint, move msg: Msg, size: f32 = CONTRO
     }
 }
 
-/// A field that shows a dot for each character, as the library's own fields can't.
-fn sheet_secret_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, wide: f32, pane: EditPane, move enter: Msg, send: |move PaneDo| -> Msg) {
-    let style = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(if pane.away { p.edge } else { p.accent }), border_w: 1.5, clip_children: true })
-    v.stack(key,ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: FILLED_FIELD }, style }) { mut v =>
-        if pane.text == "" { v.row("hint",ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => v.decorative(); caption(mut v,"words",label,p.dim,14.0,0,true) } }
-        edit_pane(mut v,p,"text",pane,PaneLook { label: label.clone(), w: wide, h: FILLED_FIELD, size: 14.0, face: 0, ink: p.text, is_hidden: true, one_line: true },send)
-        v.on_key(.Enter,ui.Mods {},move enter)
-    }
-}
-
 /// The buttons at the end of a dialog.
 @inline
 fn macro_actions(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
@@ -117,7 +107,7 @@ fn sheet_macro_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         .None => {}
         .List => macro_list(g,name,mut v,p)
         .Code => code_window(g,name,mut v,p)
-        .Locked => locked_window(g,name,mut v,p)
+        .Locked => locked_window(s,name,mut v,p)
         .First => copy_window(g,name,mut v,p)
         .Confirm { name: own, back } => macro_window(mut v,p,"Run $own in $name?","A macro is code that someone put in this file. Run it only if you trust them.",MACRO_WIDE,.Some(.Close),!back) { mut v, p =>
             lines_of(mut v,"limits",MACRO_LIMITS,p.dim,14.0,20.0,macro_room(mut v))
@@ -251,19 +241,20 @@ priv fn macro_running(g: SheetView, run: MacroRun, name: str, mut v: ui.View<Msg
 }
 
 /// The question for the password of the code.
-priv fn locked_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
-    let .Some(found) = g.macros.found else { return }
-    let c = g.macros.coder
+priv fn locked_window(s: State, name: str, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(found) = s.sheet.macros.found else { return }
+    let given = s.pages.text(MACRO_PASSWORD)
     let asks = found.lock is .Password(_)
     let about = if asks { "Enter the password that was set for the macros. You can run them without it." } else { found.lock.refusal(.None) ?? "" }
     macro_window(mut v,p,"The code in $name is protected",about,MACRO_WIDE,.Some(.Close),true) { mut v, p =>
         if asks {
-            sheet_secret_field(mut v,p,"password","Password",std.num.min(MACRO_WIDE,v.vp().w-32.0)-32.0,c.password,macro_msg(.Coder(.Unlock))) { move what => macro_msg(.Coder(.Password(move what))) }
-            if c.is_wrong { paragraph(mut v,"wrong","That is not the password. Capital letters count.",p.danger,13.0) }
+            text_area(s,mut v,p,MACRO_PASSWORD,"Password","Password",Area { rows: 1, width: macro_room(mut v), secret: true })
+            v.on_key(.Enter,ui.Mods {},macro_msg(.Coder(.Unlock)))
+            if given != "" && given == s.sheet.macros.coder.wrong { paragraph(mut v,"wrong","That is not the password. Capital letters count.",p.danger,13.0) }
         }
         macro_actions(mut v) { mut v =>
             dialog_button(mut v,p,"back","Back to the list",.Soft,true,macro_msg(.Open))
-            if asks { dialog_button(mut v,p,"unlock","Show the code",.Primary,c.password.text != "",macro_msg(.Coder(.Unlock))) }
+            if asks { dialog_button(mut v,p,"unlock","Show the code",.Primary,given != "",macro_msg(.Coder(.Unlock))) }
             else { dialog_button(mut v,p,"close","Close",.Soft,true,macro_msg(.Close)) }
         }
     }

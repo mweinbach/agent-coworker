@@ -180,6 +180,7 @@ fn State.send_macro_copy(mut s: State, name: str, op: str) -> bool {
     o.push("operations",ops)
     if !(s.sheet.save.version is .Null) { o.push("expectedFileVersion",s.sheet.save.version) }
     o.push("saveAs",loose.text(name))
+    if s.sheet.override_lock { o.push("userOverride",loose.flag(true)) }
     s.link == .Open && s.issue(PATCH_METHOD,o.finish(),"","copy-${s.sheet.id}")
 }
 

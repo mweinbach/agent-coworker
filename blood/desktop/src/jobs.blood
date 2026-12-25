@@ -46,7 +46,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
             .Job(job) => match move job {
                 .Sheet { stamp, file } => {
                     let now = std.sys.Clock.wall().ns
-                    let clock = workbooks.Clock { seconds: now.div_floor(1_000_000_000), seed: std.num.max(now,0).to_u64() }
+                    let clock = workbooks.Clock { seconds: now.div_floor(1_000_000_000)+(std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0), seed: std.num.max(now,0).to_u64() }
                     if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
                     let list = fonts ?? []
                     let one: Vec<SheetBytes> = [move file]

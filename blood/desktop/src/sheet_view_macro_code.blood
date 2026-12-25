@@ -17,6 +17,9 @@ enum CodeNaming { Module, Class, Rename }
 /// What has to be answered before the person goes on with the code.
 enum CodeAsk { None, Leave(CodeThen), Delete, Name(CodeNaming) }
 
+/// The name of the field for the password of the code. What starts with "secret" is never kept.
+const MACRO_PASSWORD: str = "secret macro password"
+
 struct Coder {
     module: str = "",
     /// What was opened, by the names of the modules.
@@ -32,8 +35,8 @@ struct Coder {
     /// The person agreed to lose the signature.
     may_unsign: bool = false,
 
-    password: EditPane = EditPane {},
-    is_wrong: bool = false,
+    /// The password that didn't open the code.
+    wrong: str = "",
     /// The password that opened the code.
     known: str = "",
     /// The line to show once the password was given.
@@ -51,7 +54,7 @@ enum CoderDo {
     Find(bool), Query(ui.FieldChange), Step(bool),
     AllowUnsigned, Save, SaveAnd(CodeThen), GiveUp(CodeThen), Leave(CodeThen), StopAsking, Run,
     Name(CodeNaming), NameText(ui.FieldChange), GiveName, AskDelete, Delete,
-    AddFirst, Password(PaneDo), Unlock,
+    AddFirst, Unlock,
     AskCopy, MakeCopy,
 }
 
@@ -270,7 +273,7 @@ fn State.show_code(mut s: State, module: str, line: u32) {
     if refused {
         let asks = s.sheet.macros.found is .Some(f) && f.lock is .Password(_)
         s.show_macros(.Locked,"close")
-        if asks { s.sheet.focus_on = ["window","sheet-macros","place","card","password","text"] }
+        if asks { s.sheet.focus_on = ["window","sheet-macros","place","card",MACRO_PASSWORD,"input"] }
         return
     }
     s.sheet.macros.open_module(module)
@@ -383,21 +386,17 @@ fn State.coder_do(mut s: State, move what: CoderDo) needs { drawing_fonts.FontFi
             s.sheet.macros.coder = Coder {}
             if s.sheet_changes([first_macro()]) { s.show_code("Module1",2) }
         }
-        .Password(own) => {
-            if own is .Paste { .. } { s.sheet.macros.paste = .Some(.Password) }
-            if own is .Type { .. } { s.sheet.macros.coder.is_wrong = false }
-            // A password never goes to the clipboard.
-            if !(own is .Copy | .Cut) { let _ = s.sheet.macros.coder.password.act(move own) }
-        }
         .Unlock => {
-            let given = s.sheet.macros.coder.password.text.clone()
+            let given = s.pages.text(MACRO_PASSWORD)
+            if given == "" { return }
             let opens = if s.sheet.macros.found is .Some(f) { f.lock.opens_with(.Some(given.clone())) } else { false }
             if !opens {
-                s.sheet.macros.coder.is_wrong = true
-                s.sheet.macros.coder.password.select(0,given.len())
+                s.pages.typing = Typing { name: MACRO_PASSWORD, at: given.len(), from: 0 }
+                s.sheet.macros.coder.wrong = move given
                 return
             }
             s.sheet.macros.coder.known = given
+            s.pages.put(MACRO_PASSWORD,"")
             let (module,line) = (s.sheet.macros.coder.module.clone(),s.sheet.macros.coder.line)
             s.show_code(module,line)
         }
@@ -517,11 +516,6 @@ fn State.paste_text(mut s: State, place: PanePlace, move text: str) needs { draw
         .Code => {
             let room = if s.sheet.macros.coder.text() is .Some(pane) { pane.room.clone() } else { return }
             s.coder_do(.Pane(.Type { text, room }))
-        }
-        .Password => {
-            // A password has one line, and a copied one often ends with a break.
-            let room = s.sheet.macros.coder.password.room.clone()
-            s.coder_do(.Password(.Type { text: text.lines().get_cloned(0) ?? "", room }))
         }
         .Form { form, control } => {
             let .Some(at) = s.sheet.macros.forms.at(form) else { return }

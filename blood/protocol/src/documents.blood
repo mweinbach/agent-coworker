@@ -66,6 +66,8 @@ pub struct SpreadsheetPatchParams {
     @wire.Json(max_items: 50000) pub operations: Vec<SpreadsheetOperation>,
     @wire.Json(optional) pub expected_file_version: Option<FileVersion>,
     @wire.Json(optional, non_empty) pub save_as: Option<str>,
+    /// The person at the app decided to go past what the author of the workbook restricts. No tool of an agent can set this.
+    @wire.Json(optional) pub user_override: Option<bool>,
 }
 
 @derive(wire.Json)

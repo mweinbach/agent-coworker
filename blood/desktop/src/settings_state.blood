@@ -31,7 +31,7 @@ struct Pages {
 }
 
 /// The dialog that is open over the page.
-enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server, Memory }
+enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server, Memory, Estimates }
 
 enum SettingAction {
     Typing(TypingAction), Type { name: str, value: str },

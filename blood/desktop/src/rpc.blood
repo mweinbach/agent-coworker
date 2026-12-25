@@ -59,7 +59,7 @@ fn State.closed(mut s: State, reason: str) {
     s.provider_state.clear()
     s.choices.clear()
     s.cancel_attachment_send()
-    s.usage = UsageBook {}
+    s.usage.switch_chat("")
     s.pending.clear()
     s.chat_range.seeking = .None
     s.effects.clear()

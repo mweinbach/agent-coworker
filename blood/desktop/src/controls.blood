@@ -115,6 +115,8 @@ fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: st
 /// `wide` is the width of a control that goes below the text in a narrow window.
 struct Setting {
     title: str, about: str = "", meta: str = "",
+    /// The name whose letters stand before the text.
+    mark: str = "",
     badge: str = "", hue: Hue = .Plain,
     first: bool = false, danger: bool = false, wide: f32 = 0.0,
 }
@@ -131,11 +133,14 @@ fn setting(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: |mut ui
     let pad = ui.Insets.xy(0.0,16.0)
     let below = r.wide > 0.0 && page_width(v)-r.wide-24.0 < 208.0
     let whole = if below { v.open_col(key,ui.Box { gap: 10.0, pad }) } else { v.open_row(key,ui.Box { gap: 24.0, align: .Center, justify: .SpaceBetween, pad }) }
+    let marked: Option<ui.Group> = if r.mark == "" { .None } else { .Some(v.open_row("marked",ui.Box { gap: 12.0, align: .Center })) }
+    if r.mark != "" { monogram(mut v,p,"mark",r.mark) }
     v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
         prose(mut v,"title",r.title,if r.danger { p.danger } else { p.text })
         if r.about != "" { prose(mut v,"about",r.about,p.dim) }
         if r.meta != "" { prose(mut v,"meta",r.meta,p.faint) }
     }
+    if move marked is .Some(row) { v.end(move row) }
     if r.badge == "" { control(mut v) }
     else {
         v.row("right",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>

@@ -88,6 +88,11 @@ settings-backups-many
 backup-restore
 settings-usage
 usage-models
+usage-sessions
+usage-workspaces
+usage-stopped
+usage-estimates
+usage-empty
 usage-limit
 usage-error
 project-picker
@@ -325,7 +330,7 @@ fn fixture(name: str) -> State {
             s.extensions.plugins.push(Extension { id: "writer", title: "editorial", description: "Review a draft.", enabled: true, scope: "user" })
         }
         "settings-backups" | "settings-backups-empty" | "settings-backups-many" | "backup-restore" => s.backup_fixture(name)
-        "settings-usage" | "usage-models" | "usage-limit" | "usage-error" => s.usage_scene(name)
+        "settings-usage" | "usage-models" | "usage-sessions" | "usage-workspaces" | "usage-stopped" | "usage-estimates" | "usage-empty" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
         "editor-undo" | "sheet-dirty" => {

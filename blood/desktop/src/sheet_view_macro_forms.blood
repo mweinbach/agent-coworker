@@ -330,7 +330,7 @@ priv fn MacroForms.raise(mut f: MacroForms, at: u64) -> u64 {
     let own = f.open.remove(at) ?? return at
     let front = f.open.len()
     if !own.view.is_modal { while front > 0 && f.open[front-1].view.is_modal { front -= 1 } }
-    let _ = try f.open.insert(front,move own)
+    f.open.insert(front,move own) ?? return at
     front
 }
 
@@ -436,12 +436,12 @@ fn State.form_do(mut s: State, move what: MacroFormDo) {
             s.sheet.macros.forms.open[at].fields.insert(control,move field)
             if changed { s.form_typed(at,control) }
         }
-        .Pane { form, control, what } => {
-            if what is .Paste { .. } { s.sheet.macros.paste = .Some(.Form { form, control }) }
+        .Pane { form, control, what: own } => {
+            if own is .Paste { .. } { s.sheet.macros.paste = .Some(.Form { form, control }) }
             let .Some(at) = s.sheet.macros.forms.at(form) else { return }
             let .Some(field) = s.sheet.macros.forms.open[at].fields.remove(control) else { return }
             let before = field.pane.text.clone()
-            let copied = field.pane.act(move what)
+            let copied = field.pane.act(move own)
             let changed = field.pane.text != before
             if changed && s.sheet.macros.forms.open[at].is_locked(control) { field.pane.set(before); changed = false }
             s.sheet.macros.forms.open[at].fields.insert(control,move field)
@@ -458,10 +458,10 @@ fn State.form_do(mut s: State, move what: MacroFormDo) {
             s.sheet.focus_on = s.sheet.macros.forms.focus() ?? []
         }
         .Key { form, key, mods, text } => { s.sheet.macros.forms.by_key = true; s.form_key(form,key,mods,text) }
-        .Mouse { form, control, what, button, x, y, mods } => {
-            let moves = what is .Move
+        .Mouse { form, control, what: act, button, x, y, mods } => {
+            let moves = act is .Move
             if moves && s.sheet.macros.forms.moving > s.sheet.macros.forms.screen.seen { return }
-            let number = s.act_on_form(form,control,.Mouse(mouse_act(what,button,x,y,mods)))
+            let number = s.act_on_form(form,control,.Mouse(mouse_act(act,button,x,y,mods)))
             if moves { s.sheet.macros.forms.moving = number }
         }
         .Grab { form, x, y } => {

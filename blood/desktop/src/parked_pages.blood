@@ -6,7 +6,7 @@ struct WordParked { doc: WordDoc, file: WordFiles, todo: Vec<WordAction> }
 
 /// Whether a file is on its way to the disk. Its tab stays until that is over.
 fn State.is_saving(s: State) -> bool {
-    s.saving.is_some() || s.slides.file.saving.is_some() || s.word.file.saving.is_some() || s.word.retry.is_some() || (s.pdf_open() && s.pdf.doc[0].is_saving)
+    s.slides.file.saving.is_some() || s.word.file.saving.is_some() || s.word.retry.is_some() || (s.pdf_open() && s.pdf.doc[0].is_saving)
 }
 
 /// Puts the pages of the open file aside, or closes them. False if nothing is kept.

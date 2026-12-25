@@ -231,7 +231,7 @@ fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: Pane
             .Up { .. } | .Cancel => .Some(.Up)
             .Wheel { dx, dy, .. } => if look.one_line { .None } else { .Some(.Wheel { rows: dy/look.row, cols: dx/each, room: room.clone() }) }
             .Text { text } => .Some(.Type { text: if look.one_line { text.replace("\n"," ") } else { text }, room: room.clone() })
-            .Key { key, .. } => pane_key(key,e.mods,look.one_line,room.clone())
+            .Key { key: pressed, .. } => pane_key(pressed,e.mods,look.one_line,room.clone())
             .Focus => .Some(.Focus(true))
             .Blur => .Some(.Focus(false))
             _ => .None

@@ -118,7 +118,7 @@ priv fn State.close_tab(mut s: State, tab: RailTab) {
         }
         if s.preview.path == path && !s.flush_editor() { return }
         if s.preview.path == path && s.file_edited() {
-            if s.word_open() { s.leave_word(.Close) } else if s.pdf_open() { s.leave_pdf(.Close) } else { s.discard_requested = true }
+            if s.word_open() { s.leave_word(.Close) } else { s.leave_pdf(.Close) }
             return
         }
     }
@@ -130,7 +130,7 @@ fn State.remove_tab(mut s: State, tab: RailTab) {
     if tab is .File(path) {
         let _ = s.chrome.parked.remove(path)
         s.forget_pages(path)
-        if s.preview.path == path { s.preview = Document {}; s.edit.set(""); s.drop_sheet() }
+        if s.preview.path == path { s.preview = Document {}; s.drop_sheet() }
         s.drop_slides(path)
         if s.screen == .Preview && s.open_path() == "" { s.screen = .Chat }
     }
@@ -199,12 +199,9 @@ fn State.park(mut s: State) {
     // The window holds one picture, which the next document replaces.
     let dirty = if s.sheet.is_open() { s.sheet.unsaved() } else { s.preview.dirty }
     let keeps = s.park_pages(s.preview.kind != .Picture && (dirty || s.chrome.parked.len() < PARKED))
-    s.preview.close_layout()
     let d = std.mem.replace(mut s.preview,Document {})
     s.put_sheet_aside(mut d)
-    s.edit.set("")
     if !keeps { return }
-    d.picked = .None
     let path = d.path.clone()
     s.chrome.parked.insert(path,move d)
 }
@@ -228,22 +225,17 @@ fn State.unpark(mut s: State, path: str) -> bool {
 fn State.file_arrived(mut s: State, move d: Document) {
     if !s.flush_editor() { return }
     if s.preview.path == d.path {
-        if s.preview.dirty || s.saving.is_some() || s.preview.layout.is_some() { return }
-        d.page = std.num.min(s.preview.page,d.pages.saturating_sub(1))
+        if s.preview.dirty { return }
         d.zoom = s.preview.zoom
         d.look = s.preview.look
         d.text.keep_place(s.preview.text)
-        d.top_row = s.preview.top_row
-        d.left_column = s.preview.left_column
         s.preview = move d
-        s.edit.set("")
         return
     }
     if s.is_saving() { s.error = "Finish saving before opening another file."; return }
     s.park()
     s.preview = move d
     s.query.set("")
-    s.edit.set("")
     s.file_opened()
 }
 
@@ -257,7 +249,7 @@ fn State.reread_open_files(mut s: State) {
     }
     if s.slides.is_open() { s.look_at_slides() }
     // The editor of workbooks looks at its file by itself.
-    else if !s.sheet.is_open() && s.file_shown() && !s.file_edited() && s.preview.layout.is_none() && !s.browser.busy { s.fetch_file(s.preview.path.clone()) }
+    else if !s.sheet.is_open() && s.file_shown() && !s.file_edited() && !s.browser.busy { s.fetch_file(s.preview.path.clone()) }
 }
 
 fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, seen: f32, over: bool) {

@@ -198,7 +198,6 @@ fn State.replace_preview(mut s: State, move d: Document) {
     if s.preview.path == d.path { s.close_word(); s.close_pdf() } else { s.park() }
     s.preview = move d
     s.query.set("")
-    s.edit.set("")
     s.file_opened()
 }
 

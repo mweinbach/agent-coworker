@@ -180,3 +180,35 @@ test "a tab closes once its change is saved" {
     s.answer_patch(id,"{\"ok\":true}")
     assert !s.sheet.is_open() && s.preview.path == "" && !s.chrome.rail.contains(.File(BUDGET_PATH))
 }
+
+test "the formula bar shows the formula of a cell, and undo and redo bring back what was typed" {
+    let s = sample()
+    let start = s.cell_text("B2")
+    s.write("B2","=1+2")
+    let to = CellSpot { row: 1, col: 1 }
+    s.sheet.choose(to,to)
+    s.sheet.read_field()
+    assert s.sheet.field.value == "=1+2" && s.cell_text("B2").contains("3")
+    s.act(sheet_message(.UndoFile))
+    assert s.cell_text("B2") == start && s.sheet.undo.is_empty()
+    s.act(sheet_message(.RedoFile))
+    assert s.cell_text("B2").contains("3") && s.sheet.redo.is_empty()
+    s.write("B2","4")
+    s.act(sheet_message(.UndoFile))
+    s.write("B2","5")
+    assert s.sheet.redo.is_empty()
+}
+
+test "a file that was read while someone types doesn't replace the workbook" {
+    let s = sample()
+    let id = s.sheet.id
+    let to = CellSpot { row: 1, col: 1 }
+    s.sheet.choose(to,to)
+    s.act(.Sheet(.Type("1750")))
+    s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
+    assert s.preview.path == "${s.root}/Notes.md" && !s.sheet.is_open()
+    assert s.parked_edits() == BUDGET_PATH && s.pending_file_changes()
+    let tabs = s.chrome.rail.len()
+    s.act(.Rail(.Show(.File(BUDGET_PATH))))
+    assert s.sheet.id == id && s.cell_text("B2").contains("1,750") && s.chrome.rail.len() == tabs
+}

@@ -15,6 +15,7 @@ priv const FOLD_CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Sprin
 /// What leaves fades in this time.
 priv const LEAVING: ui.motion.Spring = ui.motion.Spring { duration: 0.10, bounce: 0.0 }
 
+@derive(Copy)
 enum Moves { Pane, Drawer, Menu, Dialog, Fold }
 
 priv fn token(kind: Moves, lively: bool) -> ui.motion.Token {

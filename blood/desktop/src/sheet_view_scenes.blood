@@ -2,6 +2,8 @@
 namespace desktop
 
 const SHEET_SCENES: str = """
+sheet-editor
+comparison-csv
 sheet-view
 sheet-view-select
 sheet-view-type
@@ -137,7 +139,8 @@ fn State.show_sample_sheet(mut s: State, installed: [drawing_fonts.Installed]) -
 fn State.sheet_scene(mut s: State, name: str, installed: [drawing_fonts.Installed]) -> bool needs { drawing_fonts.FontFiles } {
     if !SHEET_SCENES.lines().contains(name) { return false }
     s.screen = if name == "sheet-view-beside" { .Chat } else { .Preview }
-    let pose = if name.len() > 11 { name[11..].clone() } else { "" }
+    // The first two have the names of the reference.
+    let pose = if name == "comparison-csv" { "csv" } else if name.len() > 11 { name[11..].clone() } else { "" }
     if pose is "csv" | "raw" {
         let text = "Region,Item,Sales\nNorth,Tea,120\nSouth,\"Coffee, ground\",185.5\nEast,Cocoa,97\n"
         let fonts = sheet_fonts(installed)

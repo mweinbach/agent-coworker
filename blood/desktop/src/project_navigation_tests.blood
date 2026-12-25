@@ -45,7 +45,6 @@ test "a workspace switch cannot replace dirty editor text and clears file histor
     let s = fixture("word-editor")
     let project = s.root.clone()
     let original = s.preview.path.clone()
-    s.edit.set("A draft in progress")
     s.act(.Navigate(.Projects))
     s.act(.Workspace("/Example/Other"))
     assert s.root == project && s.preview.dirty && s.preview.path == original && !s.reconnect
@@ -165,20 +164,6 @@ test "a file takes a new name only after it is checked" {
     s.act(.File(.RenameDone))
     assert s.browser.renaming == "" && s.effects.len() == 1
     assert s.effects[0] is .RenameFile(path,name) && path == "/Example/Docs/Brief.md" && name == "Plan.md"
-}
-
-test "a file with edits waits behind its tab and comes back as it was" {
-    let s = fixture("sheet-editor")
-    let first = s.preview.path.clone()
-    s.act(.ChangeBlock(1))
-    s.edit.set("Keep my paragraph")
-    s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
-    assert s.preview.path != first && s.chrome.parked.contains(first) && s.pending_file_changes()
-    let tabs = s.chrome.rail.len()
-    s.act(.Rail(.Show(.File(first.clone()))))
-    assert s.preview.path == first && s.preview.dirty && s.chrome.rail.len() == tabs && s.effects.is_empty()
-    s.act(.Rail(.Close(.File(first.clone()))))
-    assert s.discard_requested && s.preview.path == first
 }
 
 test "the right column stands beside a wide chat and lies over a narrow one" {

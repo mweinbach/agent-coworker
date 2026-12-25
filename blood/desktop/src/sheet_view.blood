@@ -207,7 +207,6 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
     if !again {
         s.preview = Document { path: path.clone() }
         s.query.set("")
-        s.edit.set("")
         s.file_opened()
     }
     if again && old.sheet < s.sheet.book().sheets.len() {

@@ -36,7 +36,6 @@ fn verify_loopback() -> u8 needs { MainThread } {
         let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 2 }
         if entries.len() != 0 { std.sys.Stdio.eprintln("Use empty directories for the loopback test."); return 2 }
     }
-    if !verify_editor_save(dir) { std.sys.Stdio.eprintln("The desktop copy round-trip check failed."); return 1 }
     if !verify_profile(home) { std.sys.Stdio.eprintln("The isolated preference or abnormal-exit check failed."); return 1 }
     let s = State { root: dir.clone(), home: home.clone(), server: server.clone(), launch: "offline", tools: false }
     let file = std.path.join(s.root,"Desktop fixture.md")
@@ -188,50 +187,6 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
     }
     s.error = "Timed out waiting for the server."
     false
-}
-
-/// Use scratch paths only. No file panel appears. Exercise the actual preview
-/// completion, off-thread packer and create-new save path for each document.
-priv fn verify_editor_save(dir: str) -> bool needs { std.sys.Fs } {
-    for key in ["word-editor","sheet-editor","comparison-csv"] {
-        let s = fixture(key)
-        if s.preview.fields.len() < 2 { return false }
-        let ext = std.path.extension(s.preview.path) ?? return false
-        let dest = std.path.join(dir,"copy-$key.$ext")
-        s.edit.set("Round trip")
-        s.commit_edit()
-        if key == "sheet-editor" {
-            s.select_blank(3,1)
-            if !s.edit.value.starts_with("=SUM(") || !s.pending_file_changes() { return false }
-            s.edit.set("=SUM(B2:B3)+250")
-            s.commit_edit()
-        }
-        s.prepare_export(dest)
-        if !s.export_copy_fixture() || s.preview.dirty || s.preview.value(1) != "Round trip" { return false }
-        s.begin_edit(1)
-        s.edit.set("Do not overwrite")
-        s.prepare_export(dest)
-        if !s.export_copy_fixture() || !s.preview.dirty || s.error == "" { return false }
-        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(dest,MAX_FILE) else { return false }
-        let .Ok(reopened) = try document(dest,bytes.into_vec()) else { return false }
-        if reopened.fields.len() < 2 || reopened.value(1) != "Round trip" { return false }
-        if key == "sheet-editor" && !reopened.fields.any({ row => row.key == "B4" && row.formula.contains("+250") }) {
-            return false
-        }
-        if (try std.sys.Fs.remove(dest)).is_err() { return false }
-    }
-    true
-}
-
-priv fn State.export_copy_fixture(mut s: State) -> bool needs { std.sys.Fs } {
-    let .Ok(job) = try s.work.pop() else { return false }
-    let .Export { stamp, doc } = move job else { return false }
-    let packed = try prepare_export_file(doc)
-    s.accept_job(.Exported { stamp, result: move packed })
-    let .Ok(action) = try s.effects.pop() else { return false }
-    let .WriteCopy { stamp: done, prepared } = move action else { return false }
-    s.write_copy(done,move prepared)
-    true
 }
 
 /// Called only after the caller's profile directory was checked to be empty.

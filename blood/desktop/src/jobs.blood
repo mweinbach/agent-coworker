@@ -6,23 +6,18 @@ namespace desktop
 enum Work {
     Sheet { stamp: u64, file: SheetBytes },
     Word { stamp: u64, read: WordRead, is_new: bool },
-    Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
     TextPicture { place: str, bytes: Vec<u8> },
     Generate { stamp: u64, run: LiveRun },
     Pictures { stamp: u64, jobs: Vec<PictureJob> },
 }
 
-/// A page request is a snapshot of the latest view selection. Ordinary jobs
-/// like export still run even if the user switches views before the next pump.
-enum WorkerInput { Job(Work), Page(OfficeRequest), Pdf(PdfJob) }
+enum WorkerInput { Job(Work), Pdf(PdfJob) }
 
 enum Completion {
     Sheet { stamp: u64, result: Result<OpenedSheet,FileError> },
     Pdf { doc: u64, answer: PdfAnswer },
     Word { stamp: u64, is_new: bool, result: WordResult },
-    Page { stamp: u64, result: Result<OfficeRaster,FileError> },
-    Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
     Generated { stamp: u64, result: Result<Rendered,FileError> },
     Pictures { stamp: u64, drawn: Vec<Drawn> },
@@ -30,7 +25,7 @@ enum Completion {
 }
 
 fn Completion.stamp(c: Completion) -> u64 {
-    match c { .Sheet { stamp, .. } | .Word { stamp, .. } | .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
+    match c { .Sheet { stamp, .. } | .Word { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } | .Pictures { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
 }
 
 /// `letters` is a font for equations. The open PDF waits in `desks` between two connections, for the worker of the next one.
@@ -47,11 +42,6 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                 let doc = job.doc
                 let answer = provide { system_fonts.Files, pdf_tools.LocalOcr } { desk.answer(move job,fonts ?? []) }
                 Completion.Pdf { doc, answer }
-            }
-            .Page(request) => {
-                // Supply the print header's date and time outside the pure renderer.
-                let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
-                finish_page(move request,workbooks.Clock { seconds })
             }
             .Job(job) => match move job {
                 .Sheet { stamp, file } => {
@@ -74,7 +64,6 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     read.origin = std.sys.Clock.wall().ns.to_u64()
                     Completion.Word { stamp, is_new, result: open_word(move read,fonts ?? []) }
                 }
-                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
                     let result = try document(path,move bytes)
                     Completion.Document { stamp, result }
@@ -98,20 +87,12 @@ fn State.accept_job(mut s: State, move job: Completion) {
         .Pdf { doc, answer } => s.pdf_answer(doc,move answer)
         .Word { stamp, is_new, result } => s.word_ready(stamp,is_new,move result)
         .TextPicture { place, shown } => s.shot_ready(place,move shown)
-        .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }
             s.browser.busy = false
             match move result {
                 .Ok(file) => s.file_arrived(move file)
                 .Err(e) => s.error = shorten(e.message,384)
-            }
-        }
-        .Exported { stamp, result } => {
-            if !(s.saving is .Some(copy) && copy.stamp == stamp) { return }
-            match move result {
-                .Ok(file) => s.effects.push(.WriteCopy { stamp, prepared: move file })
-                .Err(e) => { s.saving = .None; s.info = ""; s.error = shorten(e.message,320) }
             }
         }
         .Generated { stamp, result } => s.got_live(stamp,move result)
@@ -126,7 +107,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         s.shots.busy = true
         s.work.push(.Pictures { stamp: s.serial, jobs: std.mem.take(mut s.shots.jobs) })
     }
-    if s.work.is_empty() && !s.preview.page_requested() { return }
+    if s.work.is_empty() { return }
     let queued = std.mem.take(mut s.work)
     // Work entries can own MiB of untrusted document bytes. Move the bounded
     // queue to the worker instead of cloning each file on the event thread.
@@ -135,7 +116,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         let .Job(task) = match move e { .Full { item } | .Closed { item } => move item } else { continue }
         match move task {
             .Word { .. } => { s.browser.busy = false; s.word.file.asked = .None; s.error = "A previous file is still opening. Try again." }
-            .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Sheet { stamp, .. } => s.sheet_refused(stamp,"A previous file is still opening. Try again.")
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
             .TextPicture { place, .. } => s.forget_shot(place)
@@ -146,12 +126,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
         }
     }
-    if s.preview.take_page_request() is .Some(request) {
-        let stamp = request.stamp
-        if requests.try_send(.Page(move request)).is_err() {
-            s.preview.receive_page(stamp,.Err(FileError { message: "The document worker is busy. Try again in a moment." }))
-        }
-    }
 }
 
 /// CPU images live on the worker. Only the host thread may upload or drop a
@@ -159,8 +133,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
 fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
     if s.preview.image is .Some(pic) {
         let image = win.replace_image(s.texture,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
-        if image.is_none() && s.preview.layout.is_some() { s.preview.page_error("The window couldn't display this page.") }
-        else if image.is_none() { s.error = "Could not upload the image." }
+        if image.is_none() { s.error = "Could not upload the image." }
         else { s.preview.image_id = image; s.texture = image }
         s.preview.image = .None
     }

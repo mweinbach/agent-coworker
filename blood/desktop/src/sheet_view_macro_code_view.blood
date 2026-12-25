@@ -88,9 +88,14 @@ priv fn module_row(mut v: ui.View<Msg>, p: Paint, at: u64, label: str, is_shown:
     v.row_at("module",at,ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         v.on_click(move msg)
         caption(mut v,"name",label,p.text,14.0,0,true)
-        if is_changed { v.rect("dot",ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 }) }) }
+        if is_changed {
+            v.row("mark",ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.decorative()
+                v.rect("dot",ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 }) })
+            }
+        }
     }
-    v.describe(if is_shown { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },if is_changed { "$label, has changes that are not saved" } else { "" })
+    v.describe(if is_shown { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
 }
 
 priv fn code_head(g: SheetView, found: FoundMacros, mut v: ui.View<Msg>, p: Paint) {

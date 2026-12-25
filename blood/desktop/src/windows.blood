@@ -310,7 +310,7 @@ priv fn State.usual_pause(s: State) -> u64 {
     else if s.slides_owed() { 5 }
     else if s.pdf.is_busy() || s.text_is_busy() { 8 }
     else if !(s.sheet.drag is .None) { 16 }
-    else if s.sheet.opening.is_some() || s.word.has_work || s.word_busy() || s.browser.busy || s.live.waits() || (!s.helper.is_empty() && s.helper[0].live.waits()) || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 }
+    else if s.sheet.opening.is_some() || s.word.has_work || s.word_busy() || s.browser.busy || s.live.waits() || (!s.helper.is_empty() && s.helper[0].live.waits()) || s.shots.waits() { 24 }
     else if s.link is .Offline { 750 } else if s.running != "" || s.waiting || (!s.helper.is_empty() && s.helper[0].running != "") { 16 } else { 70 }
 }
 

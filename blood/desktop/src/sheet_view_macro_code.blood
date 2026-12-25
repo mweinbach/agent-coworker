@@ -306,15 +306,15 @@ fn State.coder_do(mut s: State, move what: CoderDo) needs { drawing_fonts.FontFi
             s.sheet.check_code()
             s.sheet.focus_on = code_focus()
         }
-        .Pane(what) => {
-            if what is .Paste { .. } { s.sheet.macros.paste = .Some(.Code) }
+        .Pane(own) => {
+            if own is .Paste { .. } { s.sheet.macros.paste = .Some(.Code) }
             let locked = !s.sheet.can_change_code() || !(s.sheet.macros.coder.ask is .None)
             let before = if s.sheet.macros.coder.text() is .Some(pane) { pane.text.clone() } else { return }
-            let act: Vec<PaneDo> = [move what]
+            let act: Vec<PaneDo> = [move own]
             let copied = ""
             s.sheet.macros.coder.with_text { mut t =>
                 t.read_only = locked
-                if (try act.pop()) is .Ok(own) { copied = t.act(move own) }
+                if (try act.pop()) is .Ok(one) { copied = t.act(move one) }
             }
             if copied != "" { s.copy_request = .Some(copied) }
             let changed = if s.sheet.macros.coder.text() is .Some(pane) { pane.text != before } else { false }
@@ -361,15 +361,15 @@ fn State.coder_do(mut s: State, move what: CoderDo) needs { drawing_fonts.FontFi
             if s.sheet.can_change_code() && !s.save_code("") { return }
             s.leave_code(.Run(full))
         }
-        .Name(what) => {
-            let name = match what {
+        .Name(kind) => {
+            let name = match kind {
                 .Rename => s.sheet.macros.coder.module.clone()
                 .Module => if s.sheet.macros.found is .Some(f) { f.free_name("Module") } else { "Module1" }
                 .Class => if s.sheet.macros.found is .Some(f) { f.free_name("Class") } else { "Class1" }
             }
             s.sheet.macros.coder.name.set(name)
             s.sheet.macros.coder.name.select_all()
-            s.sheet.macros.coder.ask = .Name(what)
+            s.sheet.macros.coder.ask = .Name(kind)
             s.sheet.focus_on = ["window","sheet-macros","place","card","actions","name","text"]
         }
         .NameText(change) => { let _ = s.sheet.macros.coder.name.apply_change(change) }
@@ -383,11 +383,11 @@ fn State.coder_do(mut s: State, move what: CoderDo) needs { drawing_fonts.FontFi
             s.sheet.macros.coder = Coder {}
             if s.sheet_changes([first_macro()]) { s.show_code("Module1",2) }
         }
-        .Password(what) => {
-            if what is .Paste { .. } { s.sheet.macros.paste = .Some(.Password) }
-            if what is .Type { .. } { s.sheet.macros.coder.is_wrong = false }
+        .Password(own) => {
+            if own is .Paste { .. } { s.sheet.macros.paste = .Some(.Password) }
+            if own is .Type { .. } { s.sheet.macros.coder.is_wrong = false }
             // A password never goes to the clipboard.
-            if !(what is .Copy | .Cut) { let _ = s.sheet.macros.coder.password.act(move what) }
+            if !(own is .Copy | .Cut) { let _ = s.sheet.macros.coder.password.act(move own) }
         }
         .Unlock => {
             let given = s.sheet.macros.coder.password.text.clone()

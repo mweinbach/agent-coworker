@@ -5,11 +5,7 @@ namespace desktop
 /// Whether the file in the editor has changes.
 fn State.file_edited(s: State) -> bool {
     if s.sheet.is_open() { return s.sheet.unsaved() }
-    if s.preview.dirty || s.saving.is_some() || s.slides.is_dirty() || s.slides.file.saving.is_some() { return true }
-    if s.preview.picked is .Some(ix) && ix < s.preview.fields.len() {
-        return s.edit.value != s.preview.edit_text(ix)
-    }
-    false
+    s.preview.dirty || s.slides.is_dirty() || s.slides.file.saving.is_some()
 }
 
 /// Whether any open file has changes.
@@ -29,31 +25,30 @@ fn State.unsaved_work(s: State) -> bool {
 }
 
 fn closing_question(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let quitting = s.verifying_exit
-    dialog(mut v,p,"close",if quitting { "Close Cowork?" } else { "Discard your edits?" },440.0,{ => .KeepOpen }) { mut v, q =>
-        if if quitting { s.pending_file_changes() } else { s.file_edited() } {
+    dialog(mut v,p,"close","Close Cowork?",440.0,{ => .KeepOpen }) { mut v, q =>
+        if s.pending_file_changes() {
             let name = std.path.file_name(if s.file_edited() { s.open_path() } else { s.parked_edits() }) ?? "This document"
             paragraph(mut v,"local",if s.sheet.is_open() { "$name has changes that aren't saved yet." } else { "$name has unsaved edits. The original file is unchanged." },q.dim)
         }
-        if quitting && (s.running != "" || s.waiting || s.prompt.is_some()) {
+        if s.running != "" || s.waiting || s.prompt.is_some() {
             paragraph(mut v,"turn","A turn is still active. Closing this window disconnects from it. Check the transcript before retrying.",q.dim)
         }
-        if quitting && (s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty()) {
+        if s.has_draft_content() || !s.drafts.is_empty() || !s.attachments.is_empty() || !s.references.is_empty() {
             paragraph(mut v,"draft","Closing this window will discard unsent drafts and attachments.",q.dim)
         }
         if s.error != "" { paragraph(mut v,"problem",s.error,q.danger) }
         if s.info != "" { paragraph(mut v,"result",s.info,q.accent) }
         v.row("answers",ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if s.slides.is_dirty() { action(mut v,q,"save",if s.slides.file.saving.is_some() { "Saving…" } else { "Save changes" },.Primary,.Slides(.File(.Save))) }
-            else if s.file_edited() && !s.is_saving() && !s.sheet.is_open() { action(mut v,q,"save",if s.word_open() || s.pdf_open() { "Save" } else { "Save a copy…" },.Primary,s.save_message()) }
+            else if s.file_edited() && !s.is_saving() && !s.sheet.is_open() { action(mut v,q,"save","Save",.Primary,s.save_message()) }
             v.space()
             action(mut v,q,"stay","Cancel",.Soft,.KeepOpen)
-            action(mut v,q,"leave",if quitting { "Close anyway" } else { "Discard" },.Danger,if quitting { .ConfirmClose } else { .DiscardPreview })
+            action(mut v,q,"leave","Close anyway",.Danger,.ConfirmClose)
         }
     }
 }
 
-test "closing, project changes and discard preserve the edits of a Word document" {
+test "closing and project changes preserve the edits of a Word document" {
     let s = fixture("word-editor")
     s.act(.Quit)
     s.act(.Quit)
@@ -62,15 +57,8 @@ test "closing, project changes and discard preserve the edits of a Word document
     s.act(.KeepOpen)
     s.act(.Workspace("/Another"))
     assert s.root != "/Another" && s.word_open()
-    s.act(.ResetFile)
-    assert s.discard_requested && s.preview.dirty
-    s.act(.KeepPreview)
-    assert !s.discard_requested && s.preview.dirty
-    s.act(.ResetFile)
-    s.act(.DiscardPreview)
-    assert !s.pending_file_changes() && s.screen == .Chat && !s.word_open()
-    s.act(.Quit)
-    assert s.quit
+    s.act(.Rail(.Close(.File(s.open_path()))))
+    assert s.preview.dirty && s.word.file.leave.is_some()
 }
 
 test "a dirty draft does not get lost to a native close or a stray confirmation" {

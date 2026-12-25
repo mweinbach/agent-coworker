@@ -1,35 +1,14 @@
-/// Document views use the existing pure Blood Office readers. Changes stay
-/// private until Save a copy. The operation is applied to the original bytes
-/// only, preserving unrelated parts of the package.
+/// The file that shows. Workbooks, Word documents, presentations and PDFs have their own editors. Pictures and text are read here.
 namespace desktop
 
 @derive(Copy,Eq)
-enum Format { Plain, Markdown, Pdf, Word, Deck, Grid, Picture, Unknown }
-
-struct Part {
-    key: str, label: str, value: str, page: u64 = 0, sheet: str = "", formula: str = "", input_complete: bool = true,
-    bold: bool = false, large: bool = false,
-}
-
-struct Revision { at: u64, before: str, after: str }
+enum Format { Plain, Markdown, Pdf, Word, Picture, Unknown }
 
 struct Document {
-    undo: Vec<Revision> = [],
-    redo: Vec<Revision> = [],
-    revision: u64 = 0,
-    top_row: u64 = 0, left_column: u64 = 0,
     path: str = "",
     kind: Format = .Unknown,
-    original: Vec<u8> = [],
-    tabs: Vec<str> = [],
-    fields: Vec<Part> = [],
-    edits: std.BTreeMap<u64,str> = std.BTreeMap.new(),
-    page: u64 = 0, pages: u64 = 1, zoom: i32 = 100,
-    layout: Option<OfficeView> = .None,
-    picked: Option<u64> = .None,
+    zoom: i32 = 100,
     dirty: bool = false,
-    body: str = "",
-    note: str = "",
     image: Option<image.Image> = .None,
     image_id: ui.ImageId = ui.ImageId.none(),
     text: TextPane = TextPane {},
@@ -42,15 +21,10 @@ struct Document {
 struct FileError { message: str }
 
 fn format(path: str) -> Format {
-    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
-    match ext {
-        "docx" | "dotx" => .Word
-        "pptx" | "potx" => .Deck
-        "xlsx" | "csv" | "tsv" => .Grid
+    match file_extension(path) {
         "pdf" => .Pdf
-        "svg" => .Picture
         "md" | "mdown" | "markdown" => .Markdown
-        "jpg" | "jpeg" | "bmp" | "gif" | "png" | "webp" => .Picture
+        "svg" | "jpg" | "jpeg" | "bmp" | "gif" | "png" | "webp" => .Picture
         _ => .Plain
     }
 }
@@ -58,151 +32,27 @@ fn format(path: str) -> Format {
 fn document(path: str, move bytes: Vec<u8>) -> Document fails { FileError } {
     if bytes.len() > MAX_FILE || path == "" { fail FileError { message: "Preview too large or file name missing." } }
     let d = Document { path: path.clone(), kind: format(path) }
-    let budget: u64 = 4 * 1024 * 1024
     match d.kind {
-        .Word | .Deck => {
-            let kind: protocol.OfficeKind = if d.kind is .Word { .Word } else { .Slides }
-            let doc = office_previews.read_office(bytes.clone(),kind) catch { e => fail FileError { message: shorten(e.message,256) } }
-            d.pages = std.num.max(1,std.num.min(doc.page_count,4096))
-            for b in doc.blocks {
-                if d.fields.len() >= 8192 || b.id.len() > 2048 || budget < b.text.len() {
-                    d.note = "Showing the first 8,192 blocks or 4 MiB of text."
-                    break
-                }
-                let style = b.style ?? ""
-                d.fields.push(Part {
-                    key: b.id.clone(), page: b.page, label: shorten(b.label,180), value: b.text.clone(),
-                    bold: b.bold, large: style.contains("Heading") || style == "Title",
-                })
-                budget -= b.text.len()
-            }
-        }
-        .Grid => {
-            if separated(path) {
-                d.read_table(bytes.view_of())?
-                d.original = move bytes
-                return d
-            }
-            let book = office_previews.read_workbook(bytes.clone()) catch { e => fail FileError { message: shorten(e.message,256) } }
-            for page in book.sheets {
-                if page.is_hidden || page.name.len() > 1024 { continue }
-                if d.tabs.len() >= 64 { d.note = "Showing the first 64 visible sheets."; break }
-                let index = d.tabs.len()
-                d.tabs.push(page.name.clone())
-                for cell in page.cells {
-                    if d.fields.len() >= 16384 { d.note = "Showing up to 16,384 used cells."; break }
-                    let display = book.text_of(cell)
-                    let raw = cell.formula ?? ""
-                    let usable = if cell.formula.is_some() { raw != "" && raw.len() <= 4095 } else { display.len() <= 4096 }
-                    let body = shorten(display,4096)
-                    let formula = shorten(raw,4096)
-                    if body.len() + formula.len() > budget { d.note = "Workbook preview reached 4 MiB."; break }
-                    budget -= body.len() + formula.len()
-                    let key = office_previews.cell_name(cell.at)
-                    d.fields.push(Part { key: key.clone(), label: key, value: body, page: index, sheet: page.name.clone(), formula, input_complete: usable })
-                }
-            }
-            d.pages = std.num.max(1,d.tabs.len())
-        }
         .Picture => return picture_document(path,bytes.view_of())?
         .Markdown | .Plain => {
             let source = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => { d.kind = .Unknown; "" } }
             if source.contains("\u{0}") { d.kind = .Unknown }
             if d.kind != .Unknown { d.text = TextPane.new(path,source) }
         }
-        .Unknown | .Pdf => {}
+        .Unknown | .Pdf | .Word => {}
     }
-    d.original = move bytes
     d
 }
 
-/// Calculated values drive the grid. The formula bar and history retain
-/// the original expression even when its cached result is a plain number.
-fn Part.input(part: Part) -> str {
-    if part.formula == "" { return part.value.clone() }
-    if part.formula.starts_with("=") { part.formula.clone() } else { "=${part.formula}" }
-}
-
-fn Document.edit_text(d: Document, i: u64) -> str {
-    d.edits.get_cloned(i) ?? if d.fields.get_view(i) is .Some(row) { row.input() } else { "" }
-}
-
-fn Document.can_save(d: Document) -> bool { d.dirty && d.edits.len() > 0 && d.edits.len() <= 256 }
-
-fn Document.value(d: Document, i: u64) -> str {
-    d.edits.get_cloned(i) ?? if d.fields.get_view(i) is .Some(row) { row.value.clone() } else { "" }
-}
-
-fn Document.edited(d: Document) -> Vec<u8> fails { FileError } {
-    if !d.can_save() { fail FileError { message: "No edits to save." } }
-    if d.kind is .Grid {
-        let ops: Vec<sheet_edit.EditOp> = []
-        for (idx,value) in d.edits.entries_cloned() {
-            let .Some(row) = d.fields.get_view(idx) else { fail FileError { message: "This cell is unavailable." } }
-            if office_previews.parse_cell(row.key).is_none() { fail FileError { message: "Invalid cell reference." } }
-            let text = if value.is_empty() { std.json.Value.Null } else { loose.text(value) }
-            ops.push(sheet_edit.EditOp {
-                name: "set", action: .Set(sheet_edit.SetCells { sheet: .Some(row.sheet.clone()),
-                    range: .Some(row.key.clone()), value: .Some(text), as_typed: true }),
-            })
-        }
-        if separated(d.path) {
-            let file = sheet_edit.TextFile.open(d.original.view_of(),d.path,office_files.Progress.new()) catch {
-                e => fail FileError { message: shorten(e.message,256) }
-            }
-            let _ = file.edit(ops.view_of(),sheet_formulas.Moment {}) catch {
-                e => fail FileError { message: shorten(e.message,256) }
-            }
-            return file.save()
-        }
-        let changed = sheet_edit.edit_xlsx(d.original.clone(),ops.view_of(),sheet_formulas.Moment {}) { _, _ => 7.0 } catch {
-            e => fail FileError { message: shorten(e.message,256) }
-        }
-        return move changed.bytes
-    }
-    if !(d.kind is .Word | .Deck) { fail FileError { message: "This format cannot be edited." } }
-    let changes: Vec<protocol.OfficeSaveChange> = []
-    for (idx,text) in d.edits.entries_cloned() {
-        let .Some(part) = d.fields.get_view(idx) else { fail FileError { message: "The selected text is unavailable." } }
-        changes.push(protocol.OfficeSaveChange {
-            id: part.key.clone(), text: .Some(text.clone()), style: .None, bold: .None,
-            italic: .None, underline: .None, ranges: .None,
-        })
-    }
-    let kind: protocol.OfficeKind = if d.kind == .Deck { .Slides } else { .Word }
-    office_previews.edit_office(d.original.view_of(),kind,changes.view_of(),.None) catch { e => fail FileError { message: shorten(e.message,256) } }
-}
-
-fn separated(path: str) -> bool { std.text.ascii_lower_str(std.path.extension(path) ?? "") is "csv" | "tsv" }
-
-/// Delimited text can be sparse too. Walk only the first 16,384 positions
-/// and retain their real addresses so editing never shifts a row or column.
-priv fn Document.read_table(mut d: Document, bytes: [u8]) fails { FileError } {
-    let book = sheet_parts.read_values(bytes,d.path,office_files.Progress.new()) catch {
-        e => fail FileError { message: shorten(e.message,256) }
-    }
-    let .Some(page) = book.sheets.get_view(0) else { fail FileError { message: "Missing table." } }
-    d.tabs.push(page.name.clone())
-    let .Some(bounds) = page.used_area() else { return }
-    let budget: u64 = 4 * 1024 * 1024
-    let cols = std.num.min(bounds.right + 1,128)
-    let rows = std.num.min(bounds.bottom + 1,16384 / cols)
-    if cols <= bounds.right || rows <= bounds.bottom { d.note = "Showing up to 16,384 cells and 128 columns." }
-    for y in 0..rows {
-        for x in 0..cols {
-            let text = match page.value(y,x) {
-                .Number(n) => "$n"
-                .Text(t) => shorten(t,4096)
-                .Bool(b) => if b { "TRUE" } else { "FALSE" }
-                .Error(e) => e.name()
-                .Empty => ""
-            }
-            if text.len() > budget { d.note = "Table preview reached 4 MiB."; return }
-            budget -= text.len()
-            let key = sheet_model.cell_name(y,x)
-            d.fields.push(Part { key: key.clone(), label: key, value: text, sheet: page.name.clone() })
-        }
-    }
-}
-
 fn file_extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
+
+/// Puts what is being typed into the file. False if it is refused, and then it stays.
+fn State.flush_editor(mut s: State) -> bool { !s.sheet.is_open() || s.commit_typed() }
+
+fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.word_shows() { word_screen(s,mut v,p); return }
+    if s.pdf_open() { pdf_screen(s,mut v,p); return }
+    if s.text_open() { text_screen(s,mut v,p); return }
+    if s.preview.kind is .Picture { picture_screen(s,mut v,p); return }
+    v.col("preview",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v => paragraph(mut v,"note","Binary file preview is not supported inline. Use Open in default app.",p.dim,15.0) }
+}

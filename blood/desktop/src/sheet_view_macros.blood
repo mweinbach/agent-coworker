@@ -453,14 +453,18 @@ priv fn State.go_on(mut s: State) -> bool needs { drawing_fonts.FontFiles } {
     while s.sheet.is_open() {
         s.start_next()
         if s.sheet.macros.holds() || s.sheet.macros.held.is_empty() { return changed }
-        let next = s.sheet.macros.held.remove(0) ?? return changed
-        match move next {
-            .Ops(ops) => { let _ = s.make_change(ops,.Person) }
-            .Step(forward) => s.sheet_step(forward)
-        }
+        s.do_held()
         changed = true
     }
     changed
+}
+
+priv fn State.do_held(mut s: State) needs { drawing_fonts.FontFiles } {
+    let next = s.sheet.macros.held.remove(0) ?? return
+    match move next {
+        .Ops(ops) => { let _ = s.make_change(ops,.Person) }
+        .Step(forward) => s.sheet_step(forward)
+    }
 }
 
 priv fn State.start_next(mut s: State) {
@@ -742,8 +746,8 @@ fn State.macro_do(mut s: State, move what: MacroDo) needs { drawing_fonts.FontFi
             s.sheet.focus_on = s.sheet.macros.forms.focus() ?? macro_focus("stop")
         }
         .Code { module, line } => s.show_code(module,line)
-        .Coder(what) => s.coder_do(move what)
-        .Form(what) => s.form_do(move what)
+        .Coder(own) => s.coder_do(move own)
+        .Form(own) => s.form_do(move own)
     }
 }
 
@@ -754,7 +758,8 @@ fn State.show_macros(mut s: State, move shown: MacroShown, focus: str) {
 
 /// Closes the dialog. Closing the question before a macro goes back to the code that was open.
 priv fn State.close_macros(mut s: State) {
-    if s.sheet.macros.shown is .Confirm { back, .. } && back { s.show_macros(.Code,"close"); return }
+    let goes_back = match s.sheet.macros.shown { .Confirm { back, .. } => back, _ => false }
+    if goes_back { s.show_macros(.Code,"close"); return }
     s.sheet.macros.shown = .None
     s.sheet.focus_on = ["formula","text"]
     // The workbook closes after a report about the code that was asked.

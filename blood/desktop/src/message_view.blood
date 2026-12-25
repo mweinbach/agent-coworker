@@ -18,15 +18,15 @@ fn user_bubble(s: State, row: Row, mut v: ui.View<Msg>, p: Paint, how: Prose) {
     }
 }
 
-priv fn user_text(s: State, mut v: ui.View<Msg>, p: Paint, text: str, width: f32) {
-    let q = p.on(p.soft)
+priv fn user_text(s: State, mut v: ui.View<Msg>, page: Paint, text: str, width: f32) {
+    let q = page.on(page.soft)
     let p = Paint { code: q.tint(q.text,0.10), ..q }
     let t = Type { height: 22.0, ..p.body() }
     let names = if text.contains("@") { s.mention_names() } else { [] }
     let lines: Vec<Vec<Span>> = []
     let widest: f32 = 0.0
-    for text in text.lines() {
-        let spans = sent_spans(text,names)
+    for one in text.lines() {
+        let spans = sent_spans(one,names)
         widest = std.num.max(widest,broken_width(mut v,spans,t,width-1.0))
         lines.push(move spans)
     }
@@ -69,17 +69,17 @@ fn failure_card(s: State, row: Row, at: u64, mut v: ui.View<Msg>, p: Paint, key:
     let ground = p.tint(p.danger,if p.dark { 0.14 } else { 0.10 })
     let style = v.style(ui.Style { bg: .Some(ground), radius: 12.0 })
     v.col("failure",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
-        let p = p.on(ground)
+        let q = p.on(ground)
         v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
-            symbol(mut v,"icon","triangle-alert",14.0,p.danger)
-            caption(mut v,"title","Turn error",p.danger,14.0,1,true)
-            if row.details != "" { badge(mut v,p,"code",shorten(row.details,40),.Bad) }
+            symbol(mut v,"icon","triangle-alert",14.0,q.danger)
+            caption(mut v,"title","Turn error",q.danger,14.0,1,true)
+            if row.details != "" { badge(mut v,q,"code",shorten(row.details,40),.Bad) }
         }
-        set_text(mut v,"words",shorten(row.text,if long && !open { LONG_ERROR } else { 16384 }),p.small(p.text),width-32.0)
+        set_text(mut v,"words",shorten(row.text,if long && !open { LONG_ERROR } else { 16384 }),q.small(q.text),width-32.0)
         v.row("actions",ui.Box { align: .Center, justify: .End, gap: 6.0 }) { mut v =>
-            if long { quiet_button(mut v,p,"more",if open { "Show less" } else { "Show more" },.Chat(.Step(s.row_number(at)))) }
-            if s.can_retry_turn(at) { small_button(mut v,p,"retry","rotate-ccw","Retry",.Chat(.RetryTurn(at))) }
-            copy_chip(mut v,p,"copy","Copy",s.chat.copied == copy_name(key,.None),.CopyText(key.clone()))
+            if long { quiet_button(mut v,q,"more",if open { "Show less" } else { "Show more" },.Chat(.Step(s.row_number(at)))) }
+            if s.can_retry_turn(at) { small_button(mut v,q,"retry","rotate-ccw","Retry",.Chat(.RetryTurn(at))) }
+            copy_chip(mut v,q,"copy","Copy",s.chat.copied == copy_name(key,.None),.CopyText(key.clone()))
         }
     }
 }
@@ -114,8 +114,10 @@ fn plan_card(row: Row, mut v: ui.View<Msg>, p: Paint, width: f32) {
 fn note_row(row: Row, mut v: ui.View<Msg>, p: Paint) {
     let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
     v.row("note",ui.Box { style, gap: 8.0, pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
-        badge(mut v,p,"kind",std.text.ascii_lower_str(row.label))
-        passage(mut v,"words",shorten(row.text,4096),Type { size: 12.5, height: 18.0, face: ui.FACE_MONO, ink: p.dim })
+        let level = std.text.ascii_lower_str(row.label)
+        badge(mut v,p.on(p.soft),"kind",shorten(level,40),match level { "error" | "fatal" => .Bad, "warn" | "warning" => .Warning, _ => .Plain })
+        let words = Type { size: 13.0, height: 20.0, ink: p.dim }
+        passage(mut v,"words",shorten(row.text,4096),if level == "system" { words } else { Type { size: 12.5, face: ui.FACE_MONO, ..words } })
     }
 }
 

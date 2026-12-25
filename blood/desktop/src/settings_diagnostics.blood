@@ -67,7 +67,7 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 
     section_header(mut v,p,"system","System & debugging","Internal visibility and event tracking.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"developer",Setting { title: "Developer mode", about: "Show internal system notices in the chat feed.", first: true }) { mut v => switch(mut v,p,"developer","Developer mode",s.pages.options.developer,.Set(.Developer)) }
-    setting(mut v,p,"activity",Setting { title: "Activity details", about: "Show the reasoning and progress events that the session supplies." }) { mut v => switch(mut v,p,"activity","Activity details",s.trace,.Trace) }
+    setting(mut v,p,"activity",Setting { title: "Activity details", about: "Keep the steps of every reply open." }) { mut v => switch(mut v,p,"activity","Activity details",s.trace,.Trace) }
     let (word,h): (str,Hue) = match s.setup.status { .Completed => ("Completed",.Good), .Dismissed => ("Dismissed",.Plain), .Pending => ("Active",.Warning) }
     setting(mut v,p,"setup",Setting { title: "Onboarding", about: "First-time desktop setup walkthrough status.", wide: 260.0 }) { mut v =>
         v.row("again",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>

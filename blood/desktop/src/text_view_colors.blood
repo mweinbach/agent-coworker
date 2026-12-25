@@ -164,6 +164,9 @@ priv fn word_ink(text: str, word: str, to: u64, family: CodeFamily, words: str, 
     let b = word.byte(0)
     if b >= 'A' && b <= 'Z' { return .Type }
     if to < text.len() && text.byte(to) is '(' | '!' && !(to+1 < text.len() && text.byte(to) == '!' && text.byte(to+1) == '=') { return .Call }
+    // What follows a dot, but not the end of a range.
+    let from = to-word.len()
+    if from > 1 && text.byte(from-1) == '.' && text.byte(from-2) != '.' { return .Property }
     .Plain
 }
 

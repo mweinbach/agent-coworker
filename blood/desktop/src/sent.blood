@@ -61,12 +61,12 @@ struct Tagged { start: u64, end: u64, inner: str }
 fn tagged(text: str, tag: str) -> Option<Tagged> {
     let from: u64 = 0
     loop {
-        let start = text.find_from("<$tag",from) catch { _ => return .None }
+        let start = text.find_from("<$tag",from) ?? return .None
         from = start+tag.len()+1
         if from >= text.len() { return .None }
         if !(text.byte(from) is '>' | ' ' | '\t' | '\r' | '\n') { continue }
-        let open = text.find_from(">",from) catch { _ => return .None }
-        let close = text.find_from("</$tag>",open) catch { _ => return .None }
+        let open = text.find_from(">",from) ?? return .None
+        let close = text.find_from("</$tag>",open) ?? return .None
         return .Some(Tagged { start, end: close+tag.len()+3, inner: text[open+1..close].clone() })
     }
 }
@@ -75,12 +75,12 @@ priv fn tag_text(text: str, tag: str) -> str { if tagged(text,tag) is .Some(t) {
 
 /// The value of an attribute of the first `<tag …>`.
 priv fn tag_value(text: str, tag: str, name: str) -> str {
-    let start = text.find("<$tag ") catch { _ => return "" }
-    let end = text.find_from(">",start) catch { _ => return "" }
-    let from = text.find_from(" $name=\"",start) catch { _ => return "" }
+    let start = text.find("<$tag ") ?? return ""
+    let end = text.find_from(">",start) ?? return ""
+    let from = text.find_from(" $name=\"",start) ?? return ""
     if from >= end { return "" }
     from += name.len()+3
-    let to = text.find_from("\"",from) catch { _ => return "" }
+    let to = text.find_from("\"",from) ?? return ""
     untagged(text[from..to].clone())
 }
 
@@ -108,7 +108,7 @@ priv fn mention_end(text: str, at: u64, names: Vec<str>) -> Option<u64> {
     if at > 0 && !(text.byte(at-1) is ' ' | '\t' | '\n') { return .None }
     for name in names {
         let end = at+1+name.len()
-        if end > text.len() || !text.is_char_boundary(end) || !std.text.ascii_lower_str(text[at+1..end].clone()).eq(std.text.ascii_lower_str(name.clone())) { continue }
+        if end > text.len() || !text.is_char_boundary(end) || !std.text.ascii_lower_str(text[at+1..end].clone()).eq(std.text.ascii_lower_str(name)) { continue }
         if end < text.len() && word_byte(text.byte(end)) { continue }
         return .Some(end)
     }
@@ -178,9 +178,9 @@ fn file_card(s: State, mut v: ui.View<Msg>, p: Paint, key: str, width: f32, end:
 }
 
 /// A long name keeps its ending.
-priv fn cut_name(mut v: ui.View<Msg>, name: str, room: f32) -> str {
+priv fn cut_name(mut v: ui.View<Msg>, whole: str, room: f32) -> str {
     let face = font(13.0,2)
-    let name = shorten(name,120)
+    let name = shorten(whole,120)
     if v.measure_text(name,face) <= room { return name }
     let ext = std.path.extension(name) ?? ""
     if ext == "" || ext.len() > 8 { return name }

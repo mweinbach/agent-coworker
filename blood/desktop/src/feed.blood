@@ -24,8 +24,10 @@ struct Feed {
     helper: bool = false,
     expanded: bool = false,
     version: u64 = 0,
-    /// Developers see the notes of the server, and every group of steps starts open.
+    /// Keeps every group of steps open.
     trace: bool = false,
+    /// Also shows notices of the system, and scripts beside the calls that they made.
+    developer: bool = false,
     /// The clock in seconds, the turn that runs, and when it began. 0 when that was before the chat was opened.
     now: u64 = 0,
     turn: str = "",
@@ -252,7 +254,8 @@ fn Feed.item(mut f: Feed, turn: str, data: std.json.Value, done: bool) {
             f.record(turn,id,.Checklist,"Plan",body,"",done)
         }
         "error" => f.record(turn,id,.Failure,"Error",string(data,"message"),"",done)
-        "system" | "log" => f.record(turn,id,.Note,"Activity",string(data,"line"),"",done)
+        "system" => f.record(turn,id,.Note,"system",string(data,"line"),"",done)
+        "log" => { let level = string(data,"level"); f.record(turn,id,.Note,if level == "" { "info" } else { level },string(data,"line"),"",done) }
         _ => {}
     }
 }
@@ -286,7 +289,7 @@ fn Feed.regroup(mut f: Feed) {
     let plan: Option<u64> = .None
     for i in 0..f.rows.len() {
         f.rows[i].head = i
-        f.rows[i].hidden = f.rows[i].role is .Note && !f.trace
+        f.rows[i].hidden = f.rows[i].role is .Note && !f.developer
         if f.rows[i].role is .Checklist { if plan is .Some(old) { f.rows[old].hidden = true }; plan = .Some(i) }
         f.hide_script(i)
     }
@@ -298,7 +301,7 @@ fn Feed.regroup(mut f: Feed) {
 /// Settles a row that changed: what it hides, its group, and its height until it is measured.
 priv fn Feed.gather(mut f: Feed, i: u64) {
     if f.loading { return }
-    if f.rows[i].role is .Note { f.rows[i].hidden = !f.trace }
+    if f.rows[i].role is .Note { f.rows[i].hidden = !f.developer }
     if f.rows[i].role is .Checklist {
         for j in 0..i { if f.rows[j].role is .Checklist { f.rows[j].hidden = true } }
     }
@@ -308,7 +311,7 @@ priv fn Feed.gather(mut f: Feed, i: u64) {
 
 /// A script shows as the calls that it made.
 priv fn Feed.hide_script(mut f: Feed, i: u64) {
-    if f.trace || !(f.rows[i].role is .Tool) { return }
+    if f.developer || !(f.rows[i].role is .Tool) { return }
     let .Some(parent) = protocol.code_mode.parent_item_id(f.rows[i].item) else { return }
     let turn = f.rows[i].turn.clone()
     let .Some(at) = f.by_item.get_cloned("${turn.len()}:$turn$parent") else { return }

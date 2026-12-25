@@ -96,7 +96,7 @@ fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: 
     v.col("table",ui.Box { gap: 8.0 }) { mut v =>
         if n.flag("searchable") || g.csv != "" {
             v.row("tools",ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
-                if n.flag("searchable") { v.row("search",ui.Box { w: .Fixed { pt: std.num.min(300.0,width*0.6) } }) { mut v => text_field(mut v,p,b,n,hint,hint,n.handler("onSearch"),"") } }
+                if n.flag("searchable") { v.row("search",ui.Box { w: .Fixed { pt: std.num.min(300.0,width*0.6) } }) { mut v => text_field(mut v,p,b,n,(hint.clone(),hint),n.handler("onSearch"),"") } }
                 v.space()
                 if g.csv != "" { copy_chip(mut v,p,"csv","Copy CSV",s.chat.copied == mark,.Chat(.Live(.Press { block: b.key.clone(), press: Press { copy: g.csv.clone(), mark: mark.clone() } }))) }
             }
@@ -642,7 +642,8 @@ priv fn initials(name: str) -> str {
 }
 
 /// A round sign for a person, with a dot for their state.
-fn avatar(mut v: ui.View<Msg>, p: Paint, key: str, name: str, letters: str, status: str, size: f32, h: Hue = .Plain) {
+fn avatar(mut v: ui.View<Msg>, p: Paint, key: str, who: (str,str), status: str, size: f32, h: Hue = .Plain) {
+    let (name,letters) = who
     let bg = if h == .Plain { p.soft } else { p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 }) }
     v.stack(key,ui.Box.fixed(size,size)) { mut v =>
         v.row("face",ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), corners: .Circle, border: .Some(p.edge), border_w: 1.0 }) }) { mut v =>
@@ -674,9 +675,9 @@ fn avatars(mut v: ui.View<Msg>, p: Paint, n: Node) {
     v.stack("people",ui.Box.fixed(size+step*(if more > 0 { shown } else { shown-1 }).to_f32(),size)) { mut v =>
         for i in 0..(if more > 0 { shown+1 } else { shown }) {
             v.row_ix(i,ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: step*i.to_f32() } }) { mut v =>
-                if i == shown { avatar(mut v,p,"more","","+$more","",size) }
-                else if items[i].is_object() { avatar(mut v,p,"one",entry_word(items[i],["name","label"]),"",entry_word(items[i],["status"]),size,tone_named(entry_word(items[i],["tone"]))) }
-                else { avatar(mut v,p,"one",plain_text(items[i]),"","",size) }
+                if i == shown { avatar(mut v,p,"more",("","+$more"),"",size) }
+                else if items[i].is_object() { avatar(mut v,p,"one",(entry_word(items[i],["name","label"]),""),entry_word(items[i],["status"]),size,tone_named(entry_word(items[i],["tone"]))) }
+                else { avatar(mut v,p,"one",(plain_text(items[i]),""),"",size) }
             }
         }
     }

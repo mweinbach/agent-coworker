@@ -17,8 +17,8 @@ test "pictures inside a message are decoded, and broken ones are refused" {
     let out = draw_pictures([
         PictureJob { key: "bad", what: .File(std.bytes.of_str("not a picture")) },
         PictureJob { key: "svg", what: .Inline("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20'/%3E%3C/svg%3E") },
-        PictureJob { key: "tex", what: .Math { tex: "x^2", display: false, dark: true } },
-        PictureJob { key: "wrong", what: .Math { tex: "\\frac{a}{b", display: true, dark: true } },
+        PictureJob { key: "tex", what: .Math("x^2",MathLook { display: false, dark: true }) },
+        PictureJob { key: "wrong", what: .Math("\\frac{a}{b",MathLook { display: true, dark: true }) },
     ],mut kit)
     assert out[0].image.is_none() && out[3].image.is_none()
     assert out[1].image.is_some() && out[1].width == 40.0 && out[1].height == 20.0
@@ -35,12 +35,12 @@ test "a picture is asked for once, and the oldest ones make room" {
     let third = SHOT_BYTES/3
     for i in 0..4 {
         t.clock += 1
-        let _ = t.known.insert(math_key("n$i",true,false),Shot { state: .Ready, bytes: third, used: t.clock })
+        let _ = t.known.insert(math_key("n$i",MathLook { display: true, dark: false }),Shot { state: .Ready, bytes: third, used: t.clock })
         t.bytes += third
         t.receive([])
     }
-    assert t.equation("n0",true,false).is_none()
-    assert t.equation("n3",true,false).is_some()
+    assert t.equation("n0",MathLook { display: true, dark: false }).is_none()
+    assert t.equation("n3",MathLook { display: true, dark: false }).is_some()
     assert t.bytes <= SHOT_BYTES
     // An answer for a picture that is gone changes nothing.
     t.receive([Drawn { key: "p:gone.png" }])

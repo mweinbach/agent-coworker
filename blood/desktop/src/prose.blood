@@ -17,9 +17,9 @@ struct Span {
     mention: bool = false,
 }
 
-/// What a word of a program is, for its colour.
+/// What a word is, for its colour.
 @derive(Copy,Eq)
-enum Tint { None, Keyword, String, Number, Type, Call, Comment, Mark, Dim, Faint, Accent, Good, Warning, Bad, Info }
+enum Tint { None, Code(TextInk), Dim, Faint, Accent, Good, Warning, Bad, Info }
 
 @derive(Copy, Eq)
 enum Kind { Text, Heading, Item, Check, Code, Quote, Rule, Table, Gen, Diff, Image, Math }
@@ -305,6 +305,7 @@ priv fn Reader.set_aside(mut r: Reader, text: str, open: bool) -> str {
     out
 }
 
+@derive(Copy)
 priv struct Place { from: u64, to: u64, at: u64 }
 
 /// The next number that stands for one of `count` equations.
@@ -361,6 +362,7 @@ priv fn has_blank_line(text: str) -> bool {
 }
 
 /// Where an equation of its own lines is in a text.
+@derive(Copy)
 priv struct Equation { from: u64, to: u64, inner: markdown.Span }
 
 /// Finds `$$ … $$` and `\[ … \]` that begin a line, outside of code.

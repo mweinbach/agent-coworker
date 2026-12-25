@@ -240,8 +240,8 @@ priv fn effort_trigger(s: State, mut v: ui.View<Msg>, p: Paint, off: bool, above
 }
 
 /// As much of a name as fits into `room`.
-priv fn fitted(mut v: ui.View<Msg>, name: str, face: ui.Font, room: f32) -> str {
-    let name = shorten(name,120)
+priv fn fitted(mut v: ui.View<Msg>, whole: str, face: ui.Font, room: f32) -> str {
+    let name = shorten(whole,120)
     if v.measure_text(name,face) <= room { return name }
     let to = name.len()
     while to > 0 && v.measure_text("${name[..to].trim()}…",face) > room { to = name.floor_char_boundary(to-1) }

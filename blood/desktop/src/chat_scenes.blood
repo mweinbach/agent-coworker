@@ -36,6 +36,7 @@ sources
 source-card
 chat-loading
 chat-offline
+chat-developer
 helper
 helper-transcript
 helper-window
@@ -59,6 +60,12 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
         }
         "chat-loading" => { s.feed = s.new_feed(); s.active = "a"; s.loading = true }
         "chat-offline" => { s.feed = s.new_feed(); s.active = "a"; s.link = .Offline }
+        "chat-developer" => {
+            s.pages.options.developer = true
+            s.trace_scene("trace-collapsed")
+            s.feed.item("a",std.json.Value.parse(r#"{"id":"log","type":"log","level":"warn","line":"[server] context compaction finished in 412 ms"}"#) ?? .Null,true)
+            s.feed.item("a",std.json.Value.parse(r#"{"id":"system","type":"system","line":"The model changed from gpt-5.4 to gpt-5.4-mini because the first one is over its limit. The next turn uses it, and the reasoning effort stays as it was."}"#) ?? .Null,true)
+        }
         "helper" | "helper-transcript" | "helper-window" => {
             s.trace_scene("trace-live")
             if name == "helper-window" { s.side = false; s.mode = .Thread }
@@ -91,12 +98,12 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             s.running = "a"
             s.feed.stream("a","m",.Agent,PROSE[..PROSE.floor_char_boundary(PROSE.len()*3/4)])
         }
-        "insights" => s.sample_chat("Release review","Weekly API health","How did the API perform this week? Are we ready to roll out?",WEEK_REPORT)
+        "insights" => s.sample_chat("Weekly API health","How did the API perform this week? Are we ready to roll out?",WEEK_REPORT)
         "handoff" | "comparison" => {
-            s.sample_chat("Vendor review","Compare production quotes","Compare the two production quotes. What does the extra money buy us?",VENDOR_HANDOFF)
+            s.sample_chat("Compare production quotes","Compare the two production quotes. What does the extra money buy us?",VENDOR_HANDOFF)
             if name == "comparison" { s.act(.Chat(.Compare { key: RowKey { index: 1, gen: s.generation, turn: "a", item: "m" }, part: 0 })) }
         }
-        "charts" => s.sample_chat("Release review","Chart kinds","Show me every kind of chart.",CHART_KINDS)
+        "charts" => s.sample_chat("Chart kinds","Show me every kind of chart.",CHART_KINDS)
         "chat-demo" | "trace-collapsed" | "trace-expanded" | "trace-step" | "trace-image" | "trace-edit" | "trace-live" => s.trace_scene(name)
         "chat-approval" => { s.trace_scene("chat-demo"); s.receive(DEMO_APPROVAL) }
         "approval-risky" => {
@@ -109,17 +116,17 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
             for _ in 0..2 { s.act(.Answer(ticket,.Pick(0))) }
         }
         "chat-failed" => {
-            s.sample_chat("","Broken build","Fix `cargo build` and\nsay what was wrong in `main.rs`.","I looked at the build.")
+            s.sample_chat("Broken build","Fix `cargo build` and\nsay what was wrong in `main.rs`.","I looked at the build.")
             s.feed.record("a","p",.Checklist,"Plan","✓  Read the log\n›  Fix the import\n○  Build again\n","",true)
             s.feed.record("a","e",.Failure,"Error","The model stopped answering. The provider returned status 529 with the text \"overloaded\" three times in a row, and the request was not sent again because the turn had already changed files in the project. Try again in a minute, or choose another model for this chat. See https://example.com/status for the current state.","overloaded",true)
         }
         "gallery" | "image-preview" => {
-            s.sample_chat("Release review","Dashboard colors","Show the dashboard in every color we considered.",COLOR_STUDY)
+            s.sample_chat("Dashboard colors","Show the dashboard in every color we considered.",COLOR_STUDY)
             if name == "image-preview" {
                 s.act(.Chat(.Look(.Open([Seen { key: picture_key("Cool.svg"), label: "Cool dashboard" },Seen { key: picture_key("Neutral.svg"), label: "Neutral dashboard" },Seen { key: picture_key("Warm.svg"), label: "Warm dashboard" }],1),Stage {})))
             }
         }
-        "math" => s.sample_chat("","Waiting times","How long do people wait in a queue with one clerk?",QUEUE_MATH)
+        "math" => s.sample_chat("Waiting times","How long do people wait in a queue with one clerk?",QUEUE_MATH)
         _ => return s.composer_scene(name)
     }
     true
@@ -128,7 +135,7 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
 const DEMO_APPROVAL: str = r#"{"id":"demo","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"demo","itemId":"demo","command":"cargo test -p cowork-desktop","cwd":"/tmp/cowork-demo","reason":"Verify updated theme and reducer tests","riskCode":"low","dangerous":false}}"#
 
 /// One question and its answer.
-fn State.sample_chat(mut s: State, _project: str, title: str, question: str, answer: str) {
+fn State.sample_chat(mut s: State, title: str, question: str, answer: str) {
     s.feed = Feed {}
     s.feed.record("a","q",.User,"You",question,"",true)
     s.feed.record("a","m",.Agent,"Cowork",answer,"",true)

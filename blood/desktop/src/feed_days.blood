@@ -40,7 +40,7 @@ fn Feed.date_rows(mut f: Feed) -> bool needs { std.sys.Clock } {
 priv fn local_day(at: u64) -> i64 needs { std.sys.Clock } {
     if at == 0 || at > 9_000_000_000 { return 0 }
     let t = std.time.Timestamp { ns: at.to_i64()*1_000_000_000 }
-    let offset = std.sys.Clock.zone_offset(t) catch { _ => 0 }
+    let offset = std.sys.Clock.zone_offset(t) ?? 0
     (at.to_i64()+offset)/DAY
 }
 

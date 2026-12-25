@@ -107,7 +107,7 @@ priv fn node_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, roo
         "StatusDot" => status_view(mut v,p,n)
         "Icon" => if named_icon(n.first(["name","icon"])) is .Some(name) { symbol(mut v,"icon",name,n.size("size",16.0,10.0,48.0),n.tone().ink(p,p.dim)) }
         "Kbd" => keys_view(mut v,p,n.keys())
-        "Avatar" => avatar(mut v,p,"avatar",n.first(["name","label"]),n.word("initials"),n.word("status"),n.avatar_size())
+        "Avatar" => avatar(mut v,p,"avatar",(n.first(["name","label"]),n.word("initials")),n.word("status"),n.avatar_size())
         "AvatarGroup" => avatars(mut v,p,n)
         "Stat" => stat_view(mut v,p,n,room)
         "Callout" => callout_view(s,mut v,p,b,n,width)

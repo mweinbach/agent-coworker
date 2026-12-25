@@ -16,7 +16,7 @@ genui-broken
 
 fn State.genui_scene(mut s: State, name: str) -> bool {
     match name {
-        "genui" => s.sample_chat("GenUI demo","Canary rollout planner",PLANNER_QUESTION,ROLLOUT_PLANNER)
+        "genui" => s.sample_chat("Canary rollout planner",PLANNER_QUESTION,ROLLOUT_PLANNER)
         "genui-streaming" => {
             s.feed = Feed {}
             s.title = "Canary rollout planner"
@@ -24,14 +24,14 @@ fn State.genui_scene(mut s: State, name: str) -> bool {
             s.running = "a"
             s.feed.stream("a","m",.Agent,ROLLOUT_PLANNER[..ROLLOUT_PLANNER.floor_char_boundary(ROLLOUT_PLANNER.len()*3/5)])
         }
-        "genui-date" => s.sample_chat("GenUI demo","Release day","When should we release?",DAY_PICKER)
-        "genui-controls" => s.sample_chat("GenUI demo","Release settings","Let me set up the release.",EVERY_CONTROL)
-        "genui-data" => s.sample_chat("GenUI demo","Service health","How are the services doing?",EVERY_CHART)
-        "genui-words" => s.sample_chat("GenUI demo","Launch plan","What is the plan?",EVERY_TEXT)
-        "genui-card" => s.sample_chat("GenUI demo","Launch readiness","Are we ready?",READY_CARD)
-        "genui-toggle" => s.sample_chat("GenUI demo","Review checklist","What is left to do?",TOGGLE_CARD)
-        "genui-svg" => s.sample_chat("GenUI demo","Requests","Draw the requests by region.",DRAWING)
-        "genui-broken" => s.sample_chat("GenUI demo","Costs","What does it cost?",BROKEN_VIEW)
+        "genui-date" => s.sample_chat("Release day","When should we release?",DAY_PICKER)
+        "genui-controls" => s.sample_chat("Release settings","Let me set up the release.",EVERY_CONTROL)
+        "genui-data" => s.sample_chat("Service health","How are the services doing?",EVERY_CHART)
+        "genui-words" => s.sample_chat("Launch plan","What is the plan?",EVERY_TEXT)
+        "genui-card" => s.sample_chat("Launch readiness","Are we ready?",READY_CARD)
+        "genui-toggle" => s.sample_chat("Review checklist","What is left to do?",TOGGLE_CARD)
+        "genui-svg" => s.sample_chat("Requests","Draw the requests by region.",DRAWING)
+        "genui-broken" => s.sample_chat("Costs","What does it cost?",BROKEN_VIEW)
         _ => return false
     }
     true

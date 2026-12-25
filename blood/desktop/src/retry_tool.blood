@@ -27,7 +27,7 @@ fn State.start_retry(mut s: State, move item: str, input: str, retry: Option<std
     params.push("threadId",loose.text(s.active))
     params.push("clientMessageId",loose.text(s.retry_turn.receipt))
     params.push("input",loose.text(input))
-    if retry is .Some(retry) { params.push("retry",retry) }
+    if retry is .Some(one) { params.push("retry",one) }
     let thread = s.active.clone()
     s.waiting = s.issue("turn/start",params.finish(),thread,TOOL_RETRY)
     if s.waiting { s.error = ""; s.info = "" }

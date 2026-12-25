@@ -396,12 +396,13 @@ fn input_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
     v.col("input",ui.Box { gap: 4.0 }) { mut v =>
         over_label(mut v,p,n,width)
         if n.flag("disabled") { quiet_box(mut v,p,if n.word("value") == "" { n.word("placeholder") } else { n.word("value") },width,""); return }
-        text_field(mut v,p,b,n,n.word("placeholder"),if n.word("label") == "" { "Input" } else { n.word("label") },n.handler("onChange"),n.handler("onSubmit"))
+        text_field(mut v,p,b,n,(n.word("placeholder"),if n.word("label") == "" { "Input" } else { n.word("label") }),n.handler("onChange"),n.handler("onSubmit"))
     }
 }
 
 /// `n` is the element whose value the field shows.
-fn text_field(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, hint: str, name: str, handler: str, enter: str) {
+fn text_field(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, words: (str,str), handler: str, enter: str) {
+    let (hint,name) = words
     let text = b.text(n)
     let style = v.style(ui.Style {
         bg: .Some(p.input), radius: 8.0, color: .Some(if text == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
@@ -506,9 +507,9 @@ fn rating_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node) {
 priv fn day_in(text: str) -> Option<i64> {
     let parts = text.trim().split("-")
     if parts.len() != 3 || parts[0].len() != 4 { return .None }
-    let year = std.num.parse_i64(parts[0]) catch { _ => return .None }
-    let month = std.num.parse_i64(parts[1]) catch { _ => return .None }
-    let day = std.num.parse_i64(parts[2]) catch { _ => return .None }
+    let year = std.num.parse_i64(parts[0]) ?? return .None
+    let month = std.num.parse_i64(parts[1]) ?? return .None
+    let day = std.num.parse_i64(parts[2]) ?? return .None
     if year < 1 || month < 1 || month > 12 || day < 1 || day > month_days(year,month) { return .None }
     .Some(day_number(year,month,day))
 }
@@ -516,7 +517,7 @@ priv fn day_in(text: str) -> Option<i64> {
 priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
     let m = std.time.Month.check(month.to_u8()) ?? return 0
     let d = std.time.Day.check(day.to_u8()) ?? return 0
-    std.time.days_from_civil(std.time.date(year.to_i32(),m,d) catch { _ => return 0 })
+    std.time.days_from_civil(std.time.date(year.to_i32(),m,d) ?? return 0)
 }
 
 fn civil(day: i64) -> (i64,i64,i64) {
@@ -527,8 +528,8 @@ fn civil(day: i64) -> (i64,i64,i64) {
 priv fn month_in(text: str) -> Option<(i64,i64)> {
     let parts = text.trim().split("-")
     if parts.len() < 2 || parts[0].len() != 4 { return .None }
-    let year = std.num.parse_i64(parts[0]) catch { _ => return .None }
-    let month = std.num.parse_i64(parts[1]) catch { _ => return .None }
+    let year = std.num.parse_i64(parts[0]) ?? return .None
+    let month = std.num.parse_i64(parts[1]) ?? return .None
     if year < 1 || month < 1 || month > 12 { .None } else { .Some((year,month)) }
 }
 
@@ -583,7 +584,7 @@ fn calendar_card(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn calendar_for(s: State, mut v: ui.View<Msg>, p: Paint, key: str) {
     for b in s.live.blocks {
         if !key.starts_with("${b.key}#") { continue }
-        let id = std.num.parse_u64(key[b.key.len()+1..]) catch { _ => return }
+        let id = std.num.parse_u64(key[b.key.len()+1..]) ?? return
         if b.view is .Some(view) && view.with_id(id) is .Some(n) { calendar(s,mut v,p,b,n,248.0) }
         return
     }

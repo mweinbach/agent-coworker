@@ -217,9 +217,9 @@ fn State.with_helper(mut s: State, work: |mut State| -> ()) {
 }
 
 /// What is said about a helper below its prompt.
-priv fn State.helper_line(s: State, a: Option<Helper>, busy: bool) -> str {
+priv fn State.helper_line(s: State, helper: Option<Helper>, busy: bool) -> str {
     let parts: Vec<str> = []
-    if a is .Some(a) {
+    if helper is .Some(a) {
         parts.push(state_look(if busy { "running" } else { a.state.clone() }).0.clone())
         if a.model != "" { parts.push("Model ${if s.choices.find({ m => m.id == a.model }) is .Some(m) { m.label.clone() } else { a.model.clone() }}") }
         if a.role != "" { parts.push(a.role.clone()) }

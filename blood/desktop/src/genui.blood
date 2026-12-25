@@ -145,7 +145,7 @@ priv fn LiveBlocks.make_room(mut b: LiveBlocks) {
         let gone = b.blocks.remove(oldest) ?? return
         if gone.touched { b.kept.push(Live { key: gone.key.clone(), source: gone.source.clone(), done: gone.done, state: gone.state.clone(), touched: true }) }
     }
-    if b.kept.len() > KEPT_STATES { let _ = try b.kept.remove(0) }
+    while b.kept.len() > KEPT_STATES { b.kept.try_remove(0) }
 }
 
 /// Starts the next run. A press goes before new text.

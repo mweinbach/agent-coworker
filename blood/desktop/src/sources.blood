@@ -16,12 +16,12 @@ priv const MAX_FOUND: u64 = 30
 priv const MAX_PAGES: u64 = 200
 priv const GOOGLE: str = "vertexaisearch.cloud.google.com"
 
-fn source(url: str, title: str, domain: str) -> Option<Source> {
-    let url = url.trim_view().to_owned()
+fn source(address: str, name: str, domain: str) -> Option<Source> {
+    let url = address.trim_view().to_owned()
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 { return .None }
     let hidden = url_host(url) == GOOGLE && url.contains("/grounding-api-redirect/")
     let host = without_www(if domain == "" || domain == GOOGLE { if hidden { "" } else { url_host(url) } } else { shorten(domain,160) })
-    let title = shorten(title.trim(),160)
+    let title = shorten(name.trim(),160)
     if title == "" || without_www(title) == host { title = if host == "" { "Google Search source" } else { host.clone() } }
     .Some(Source { title: move title, host: move host, urls: [move url], hidden })
 }
@@ -237,16 +237,16 @@ fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
                 quiet_button(mut v,p,"all","Show whole chat",.Chat(.AllSources))
             }
         }
-        if from.pictures { class_row(mut v,p,"pictures","sparkles","Visualize","",.Plain) { mut v => nothing(mut v) } }
+        if from.pictures { class_row(mut v,p,"pictures",("sparkles",.Plain),"Visualize","") { mut v => nothing(mut v) } }
         for i in 0..from.servers.len() {
             if i > 0 || from.pictures { hairline(mut v,"above-server-$i",p) }
-            class_row(mut v,p,"server-$i","wrench",from.servers[i],"",.Accent) { mut v => badge(mut v,p,"kind","MCP") }
+            class_row(mut v,p,"server-$i",("wrench",.Accent),from.servers[i],"") { mut v => badge(mut v,p,"kind","MCP") }
         }
         if from.searched || !from.pages.is_empty() {
             if from.pictures || !from.servers.is_empty() { hairline(mut v,"above-web",p) }
             let n = from.pages.len()
             let count = if n == 0 { "" } else if n < from.links { "$n sites · ${from.links} links" } else if n == 1 { "1 site" } else { "$n sites" }
-            class_row(mut v,p,"web","globe","Web Search",count,.Plain) { mut v => nothing(mut v) }
+            class_row(mut v,p,"web",("globe",.Plain),"Web Search",count) { mut v => nothing(mut v) }
             for i in 0..n { page_row(mut v,p,i,from.pages[i]) }
         }
         if from.count() == 0 { empty_state(mut v,p,"none","globe",("No sources","The pages and servers that the replies used appear here.")) { mut v => nothing(mut v) } }
@@ -254,7 +254,8 @@ fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 @inline
-priv fn class_row(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, title: str, about: str, h: Hue, last: |mut ui.View<Msg>| -> ()) {
+priv fn class_row(mut v: ui.View<Msg>, p: Paint, key: str, look: (str,Hue), title: str, about: str, last: |mut ui.View<Msg>| -> ()) {
+    let (picture,h) = look
     v.row(key,ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         let tile = v.style(ui.Style { bg: .Some(if h == .Accent { p.accent_soft } else { p.soft }), radius: 6.0 })
         v.col("tile",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: tile, align: .Center, justify: .Center }) { mut v => symbol(mut v,"icon",picture,12.0,hue(p,h)) }

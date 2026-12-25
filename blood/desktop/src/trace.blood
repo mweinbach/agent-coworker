@@ -270,7 +270,7 @@ priv fn shell_lines(command: str) -> Vec<Vec<Span>> {
             let from = at
             let b = text.byte(at)
             if quote == 0 && b == ' ' { while at < text.len() && text.byte(at) == ' ' { at += 1 }; row.push(Span { text: text[from..at].clone(), code: true }); continue }
-            if quote == 0 && b == '#' { row.push(Span { text: text[from..].clone(), code: true, tint: .Comment }); break }
+            if quote == 0 && b == '#' { row.push(Span { text: text[from..].clone(), code: true, tint: .Code(.Comment) }); break }
             if quote == 0 && (b == '|' || b == '&' || b == ';' || b == '(' || b == ')') {
                 while at < text.len() && (text.byte(at) == b) { at += 1 }
                 row.push(Span { text: text[from..at].clone(), code: true })
@@ -287,7 +287,7 @@ priv fn shell_lines(command: str) -> Vec<Vec<Span>> {
             }
             let word = text[from..at].clone()
             let named = first && !quoted && word.contains("=")
-            let tint: Tint = if named || word.starts_with("$$") { .Type } else if first { .Call } else if !quoted && word.starts_with("-") { .None } else { .String }
+            let tint: Tint = if named || word.starts_with("$$") { .Code(.Type) } else if first { .Code(.Call) } else if !quoted && word.starts_with("-") { .None } else { .Code(.Quoted) }
             row.push(Span { text: move word, code: true, tint })
             if !named { first = false }
         }
@@ -418,11 +418,12 @@ fn State.fold(mut s: State, at: u64, group: bool) {
     s.feed.version += 1
 }
 
-fn State.change_step(mut s: State, at: u64, raw: bool, split: bool) {
+/// Shows the raw data of a step or not, or its changes in two columns or one.
+fn State.change_step(mut s: State, at: u64, split: Option<bool>) {
     if at >= s.feed.rows.len() { return }
     if s.feed.rows[at].step is .Some(step) {
         let next = step.clone()
-        if raw { next.raw = !next.raw } else { next.split = split }
+        if split is .Some(on) { next.split = on } else { next.raw = !next.raw }
         s.feed.rows[at].step = .Some(move next)
         s.feed.version += 1
     }

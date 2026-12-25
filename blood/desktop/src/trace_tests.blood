@@ -70,3 +70,22 @@ test "an error can send its question again once" {
     s.act(.Chat(.RetryTurn(1)))
     assert s.effects.len() == 1
 }
+
+test "developers see the notices of the server, everybody else does not" {
+    let s = State {}
+    s.feed.item("a",std.json.Value.parse(r#"{"id":"n","type":"system","line":"Compacted"}"#) ?? .Null,true)
+    assert s.feed.rows[0].hidden
+    s.act(.Set(.Developer))
+    assert !s.feed.rows[0].hidden && s.new_feed().developer
+    s.act(.Set(.Developer))
+    assert s.feed.rows[0].hidden
+}
+
+test "code has a colour for each word, and comments go on in the next line" {
+    let rows = tinted("let a = \"b\" /* one\n\ntwo */ f(a)\n","ts")
+    assert rows.len() == 3 && rows[1].is_empty()
+    assert rows[0][0].text == "let" && rows[0][0].tint == .Code(.Keyword)
+    assert rows[0][rows[0].len()-1].text == "/* one" && rows[2][0].text == "two */" && rows[2][0].tint == .Code(.Comment)
+    for i in 0..rows.len() { assert std.text.join([one.text.clone() for one in rows[i]],"") == "let a = \"b\" /* one\n\ntwo */ f(a)".lines()[i] }
+    assert tinted("plain words","text").is_empty()
+}

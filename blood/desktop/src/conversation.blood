@@ -60,8 +60,8 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Compare { key, part } => s.open_comparison(key,part)
         .Group(at) => s.fold(at,true)
         .Step(at) => s.fold(at,false)
-        .Raw(at) => s.change_step(at,true,false)
-        .Split(at,on) => s.change_step(at,false,on)
+        .Raw(at) => s.change_step(at,.None)
+        .Split(at,on) => s.change_step(at,.Some(on))
         .CopyStep { key, raw } => if s.same_row(key) && s.feed.rows[key.index].step is .Some(step) && step.detail is .Some(d) {
             s.copy_request = .Some(if raw { d.raw.clone() } else { d.code_text.clone() })
             s.chat.copied = copy_name(key,.Some(if raw { 1 } else { 0 }))
@@ -78,7 +78,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .HideSuggestions => s.chat.unwanted = s.draft.value.clone()
         .Resend => s.resend()
         .DropUnsent => s.chat.unsent = .None
-        .Look(action,stage) => s.look(move action,stage)
+        .Look(step,stage) => s.look(move step,stage)
         .Live(edit) => s.live_action(move edit)
         .Sources(at) => s.show_sources(at)
         .AllSources => s.chat.sources = .None

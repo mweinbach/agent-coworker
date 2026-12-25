@@ -34,7 +34,7 @@ struct Shots {
 struct PictureJob { key: str, what: PictureSource }
 
 enum PictureSource {
-    File(Vec<u8>), Inline(str), Math { tex: str, display: bool, dark: bool },
+    File(Vec<u8>), Inline(str), Math(str,MathLook),
     /// A checked SVG, and how large it wants to be.
     Graphic { svg: str, width: f32, height: f32 },
     Qr(str),
@@ -60,7 +60,11 @@ fn picture_key(src: str) -> str {
     key
 }
 
-fn math_key(tex: str, display: bool, dark: bool) -> str { "m:${if display { "d" } else { "i" }}${if dark { "d" } else { "l" }}:$tex" }
+/// How an equation is drawn: on lines of its own or within a line, and for which theme.
+@derive(Copy)
+struct MathLook { display: bool, dark: bool }
+
+fn math_key(tex: str, look: MathLook) -> str { "m:${if look.display { "d" } else { "i" }}${if look.dark { "d" } else { "l" }}:$tex" }
 
 /// Longer equations stay text.
 priv const MAX_TEX: u64 = 4096
@@ -68,9 +72,9 @@ priv const MAX_TEX: u64 = 4096
 fn Shots.get(t: Shots, key: str) -> Option<Shot> { t.known.get_cloned(key) }
 
 /// The equation, when it can be drawn.
-fn Shots.equation(t: Shots, tex: str, display: bool, dark: bool) -> Option<Shot> {
+fn Shots.equation(t: Shots, tex: str, look: MathLook) -> Option<Shot> {
     if tex.len() > MAX_TEX { return .None }
-    let .Some(shot) = t.get(math_key(tex,display,dark)) else { return .None }
+    let .Some(shot) = t.get(math_key(tex,look)) else { return .None }
     if shot.state == .Ready { .Some(shot) } else { .None }
 }
 
@@ -92,15 +96,15 @@ priv fn Shots.need(mut t: Shots, src: str) {
     t.jobs.push(PictureJob { key, what: .Inline(src.clone()) })
 }
 
-priv fn Shots.need_math(mut t: Shots, tex: str, display: bool, dark: bool) {
+priv fn Shots.need_math(mut t: Shots, tex: str, look: MathLook) {
     if tex.len() > MAX_TEX || tex.trim_view().is_empty() { return }
-    let key = math_key(tex,display,dark)
+    let key = math_key(tex,look)
     if t.touch(key) { return }
     t.put(key,Shot { used: t.clock })
-    t.jobs.push(PictureJob { key, what: .Math { tex: tex.clone(), display, dark } })
+    t.jobs.push(PictureJob { key, what: .Math(tex.clone(),look) })
 }
 
-priv fn Shots.need_spans(mut t: Shots, spans: Vec<Span>, dark: bool) { for s in spans { if s.math { t.need_math(s.text,false,dark) } } }
+priv fn Shots.need_spans(mut t: Shots, spans: Vec<Span>, dark: bool) { for s in spans { if s.math { t.need_math(s.text,MathLook { display: false, dark }) } } }
 
 fn Shots.need_blocks(mut t: Shots, blocks: Vec<Block>, most: u64, dark: bool) {
     for i in 0..std.num.min(blocks.len(),most) {
@@ -108,7 +112,7 @@ fn Shots.need_blocks(mut t: Shots, blocks: Vec<Block>, most: u64, dark: bool) {
         t.need_spans(b.spans,dark)
         match b.kind {
             .Image => t.need(b.tag)
-            .Math => t.need_math(b.body,true,dark)
+            .Math => t.need_math(b.body,MathLook { display: true, dark })
             .Table => for r in 0..std.num.min(b.cells.len(),TABLE_ROWS) { for cell in b.cells[r] { t.need_spans(cell,dark) } }
             _ => {}
         }
@@ -312,7 +316,8 @@ fn draw_pictures(move jobs: Vec<PictureJob>, mut kit: PictureFonts) -> Vec<Drawn
     provide { drawing_fonts.FontFiles.Nothing } {
         let fonts = if std.mem.take(mut kit.fonts) is .Some(f) { move f } else {
             let made = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
-            if !kit.letters.is_empty() { let _ = try made.embed(MATH_FAMILY,drawing_fonts.Emphasis {},kit.letters.view_of(),"") }
+            // Without the font, equations use the bundled letters.
+            if !kit.letters.is_empty() { made.embed(MATH_FAMILY,drawing_fonts.Emphasis {},kit.letters.view_of(),"") catch { drawing_fonts.Error { .. } => kit.letters.clear() } }
             made
         }
         let out: Vec<Drawn> = []
@@ -321,7 +326,7 @@ fn draw_pictures(move jobs: Vec<PictureJob>, mut kit: PictureFonts) -> Vec<Drawn
             let drawn: Option<Drawn> = match move what {
                 .File(bytes) => read_picture(bytes.view_of(),mut fonts)
                 .Inline(src) => if inline_bytes(src) is .Some(bytes) { read_picture(bytes.view_of(),mut fonts) } else { .None }
-                .Math { tex, display, dark } => draw_equation(mut fonts,tex,display,dark)
+                .Math(tex,look) => draw_equation(mut fonts,tex,look)
                 .Graphic { svg, width, height } => if read_picture(std.bytes.of_str(svg).view_of(),mut fonts) is .Some(d) { .Some(Drawn { key: "", image: d.image, width, height }) } else { .None }
                 .Qr(text) => if qr_pixels(text,1) is .Some((pixels,side)) {
                     .Some(Drawn { key: "", image: .Some(image.Image { w: side.to_u32(), h: side.to_u32(), pixels }), width: side.to_f32(), height: side.to_f32() })
@@ -336,34 +341,34 @@ fn draw_pictures(move jobs: Vec<PictureJob>, mut kit: PictureFonts) -> Vec<Drawn
 
 /// The bytes of a `data:` address.
 fn inline_bytes(src: str) -> Option<Vec<u8>> {
-    let comma = src.find(",") catch { _ => return .None }
+    let comma = src.find(",") ?? return .None
     if comma > 256 { return .None }
     let head = std.text.ascii_lower_str(src[..comma].clone())
     if !head.starts_with("data:image/") { return .None }
     if !head.ends_with(";base64") {
         let text = ""
-        std.url.decode_component(src[comma+1..],mut text) catch { _ => return .None }
+        std.url.decode_component(src[comma+1..],mut text) ?? return .None
         return .Some(std.bytes.of_str(text))
     }
     let clean: Vec<u8> = Vec.with_capacity(src.len()-comma)
     for i in comma+1..src.len() { let b = src.byte(i); if b > 32 { clean.push(b) } }
-    let bytes = std.enc.base64_decode_vec_with(clean.view_of(),.Standard,.Lenient) catch { _ => return .None }
+    let bytes = std.enc.base64_decode_vec_with(clean.view_of(),.Standard,.Lenient) ?? return .None
     .Some(move bytes)
 }
 
 priv fn read_picture(bytes: [u8], mut fonts: drawing_text.TextFonts) -> Option<Drawn> needs { drawing_fonts.FontFiles } {
     let inner = drawing.Pictures.new()
-    let page = drawing_pictures.to_page(bytes,mut fonts,mut inner) catch { _ => return .None }
+    let page = drawing_pictures.to_page(bytes,mut fonts,mut inner) ?? return .None
     if page is .Some(page) {
         // An SVG counts in pixels, of which 96 are 72 points.
         let width = page.width*4.0/3.0
         let height = page.height*4.0/3.0
         if !(width >= 1.0 && height >= 1.0 && width <= 20000.0 && height <= 20000.0) { return .None }
         drawing_pictures.read_svg_glyphs(mut fonts,page.ops)
-        let pic = drawing_text.page_to_picture(mut fonts,page,inner,drawing_raster.Options { scale: 8.0/3.0, max_side: SHOT_SIDE }) catch { _ => return .None }
+        let pic = drawing_text.page_to_picture(mut fonts,page,inner,drawing_raster.Options { scale: 8.0/3.0, max_side: SHOT_SIDE }) ?? return .None
         return .Some(Drawn { key: "", image: .Some(as_image(move pic)), width: width.to_f32(), height: height.to_f32() })
     }
-    let pic = drawing_raster.decode(bytes) catch { _ => return .None }
+    let pic = drawing_raster.decode(bytes) ?? return .None
     if pic.width == 0 || pic.height == 0 { return .None }
     let width = pic.width.to_f32()
     let height = pic.height.to_f32()
@@ -371,7 +376,7 @@ priv fn read_picture(bytes: [u8], mut fonts: drawing_text.TextFonts) -> Option<D
     let long = std.num.max(width,height)
     if long > SHOT_SIDE.to_f32() {
         let k = SHOT_SIDE.to_f32()/long
-        made = image.resize_with_cap(made,std.num.max(1.0,width*k).to_u32(),std.num.max(1.0,height*k).to_u32(),64*1024*1024) catch { _ => return .None }
+        made = image.resize_with_cap(made,std.num.max(1.0,width*k).to_u32(),std.num.max(1.0,height*k).to_u32(),64*1024*1024) ?? return .None
     }
     .Some(Drawn { key: "", image: .Some(move made), width, height })
 }
@@ -382,14 +387,14 @@ priv fn as_image(move pic: drawing.Picture) -> image.Image { image.Image { w: pi
 const MATH_SIZE: f32 = 15.0
 const DISPLAY_MATH_SIZE: f32 = 16.5
 
-fn draw_equation(mut fonts: drawing_text.TextFonts, tex: str, display: bool, dark: bool) -> Option<Drawn> needs { drawing_fonts.FontFiles } {
-    let math = drawing_math.parse_latex(tex) catch { _ => return .None }
-    let ink = if dark { drawing.Color { r: 0xf5, g: 0xf4, b: 0xef } } else { drawing.Color { r: 0x1f, g: 0x1e, b: 0x1d } }
-    let size = if display { DISPLAY_MATH_SIZE } else { MATH_SIZE }
+fn draw_equation(mut fonts: drawing_text.TextFonts, tex: str, look: MathLook) -> Option<Drawn> needs { drawing_fonts.FontFiles } {
+    let math = drawing_math.parse_latex(tex) ?? return .None
+    let ink = if look.dark { drawing.Color { r: 0xf5, g: 0xf4, b: 0xef } } else { drawing.Color { r: 0x1f, g: 0x1e, b: 0x1d } }
+    let size = if look.display { DISPLAY_MATH_SIZE } else { MATH_SIZE }
     let styles: Vec<drawing_text.TextStyle> = [drawing_text.TextStyle { family: MATH_FAMILY, size: size.to_f64(), color: ink } for _ in math.looks]
     let boxes = fonts.with_reader() { mut r =>
         let made: Vec<drawing_math.MathBox> = []
-        if display { made.push(drawing_math.set(mut r,math,styles.view_of(),drawing_math.SetOptions {})) }
+        if look.display { made.push(drawing_math.set(mut r,math,styles.view_of(),drawing_math.SetOptions {})) }
         else { made = drawing_math.set_inline(mut r,math,styles.view_of(),drawing_math.SetOptions {}) }
         made
     }
@@ -408,7 +413,7 @@ fn draw_equation(mut fonts: drawing_text.TextFonts, tex: str, display: bool, dar
     let page = drawing.Page { width: width+2.0*edge, height: height+2.0*edge, background: drawing.Color { r: 0, g: 0, b: 0, a: 0 } }
     let x = edge
     for b in boxes { b.draw(drawing.Point.at(x,edge+base-b.baseline),mut page.ops); x += b.width }
-    let pic = drawing_text.page_to_picture(mut fonts,page,drawing.Pictures.new(),drawing_raster.Options { scale: 3.0, max_side: 4096 }) catch { _ => return .None }
+    let pic = drawing_text.page_to_picture(mut fonts,page,drawing.Pictures.new(),drawing_raster.Options { scale: 3.0, max_side: 4096 }) ?? return .None
     .Some(Drawn { key: "", image: .Some(as_image(move pic)), width: page.width.to_f32(), height: page.height.to_f32(), base: (edge+base).to_f32() })
 }
 
@@ -464,8 +469,7 @@ priv fn picture(s: State, mut v: ui.View<Msg>, p: Paint, all: Vec<Picture>, i: u
         grow = k/part
     }
     let items: Vec<Seen> = [Seen { key: picture_key(one.src), label: one.name() } for one in all]
-    let frame = v.style(ui.Style { radius: 12.0, clip_children: true })
-    v.stack("picture",ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h }, style: frame }) { mut v =>
+    v.stack("picture",ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h }, style: v.style(ui.Style { radius: 12.0, clip_children: true }) }) { mut v =>
         let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero(), radius: 12.0 })
         v.button_box("open","Enlarge ${shown.name()}",.Fill,.Fill,clear,.Chat(.Look(.Open(move items,i),Stage {})))
         v.col("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>

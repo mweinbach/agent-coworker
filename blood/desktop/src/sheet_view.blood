@@ -108,6 +108,8 @@ struct SheetView {
     /// Whether to paste, and then whether only values.
     paste_wanted: Option<bool> = .None,
     refocus: bool = false,
+    /// Whether keys go to the cells and the formula bar.
+    focused: bool = true,
 
     undo: Vec<SheetStep> = [],
     redo: Vec<SheetStep> = [],
@@ -148,22 +150,25 @@ fn is_sheet_path(path: str) -> bool {
     (std.path.extension(path) ?? "").lower() is "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" | "csv" | "tsv" | "tab"
 }
 
+/// The fonts that sheets are drawn with: those of the computer, or only those of the program when there are none.
+fn sheet_fonts(installed: [drawing_fonts.Installed]) -> drawing_text.TextFonts {
+    if installed.is_empty() { return drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+    drawing_text.TextFonts.new(drawing_fonts.FontBook.new(installed.to_vec()))
+}
+
 /// Opens the bytes of a file. The worker does it, as it takes long for a large one.
-fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock) -> workbooks.OpenFile fails { FileError } {
+fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock, mut fonts: drawing_text.TextFonts) -> workbooks.OpenFile needs { drawing_fonts.FontFiles } fails { FileError } {
     if bytes.len() > MAX_SHEET_FILE {
         fail FileError { message: TOO_LARGE_SHEET }
     }
-    provide { drawing_fonts.FontFiles.Nothing } {
-        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
-        let name = std.path.file_name(path) ?? path.clone()
-        workbooks.open_file(move bytes,name,clock,office_files.Progress.new(),mut fonts) catch {
-            workbooks.Error { message } => fail FileError { message: message.clone() }
-        }
+    let name = std.path.file_name(path) ?? path.clone()
+    workbooks.open_file(move bytes,name,clock,office_files.Progress.new(),mut fonts) catch {
+        workbooks.Error { message } => fail FileError { message: message.clone() }
     }
 }
 
 /// Shows a file that was opened. After a change by someone else the place in it stays.
-fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, clock: workbooks.Clock) {
+fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, move fonts: drawing_text.TextFonts, clock: workbooks.Clock) needs { drawing_fonts.FontFiles } {
     let again = s.sheet.path == path && s.sheet.is_open()
     let old = std.mem.replace(mut s.sheet,SheetView {})
     let v = SheetView { path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, zoom: if again { old.zoom } else { 1.0 } }
@@ -175,7 +180,7 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, c
     v.read_only = v.is_part
     v.save.old = file.needs_new_name()
     v.file.push(move file)
-    v.fonts.push(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    v.fonts.push(move fonts)
     s.sheet = move v
     s.preview = Document { path: path.clone(), kind: .Grid }
     s.screen = .Preview
@@ -206,14 +211,12 @@ fn SheetView.metrics(v: SheetView) -> view sheet_layout.Metrics from { v } { v.c
 fn SheetView.moment(v: SheetView) -> sheet_formulas.Moment { v.clock.moment(v.book().date1904) }
 
 /// Brings what is known about the shown sheet up to date after a change.
-fn SheetView.settle(mut v: SheetView) {
+fn SheetView.settle(mut v: SheetView) needs { drawing_fonts.FontFiles } {
     if v.file.is_empty() { return }
     if v.sheet >= v.book().sheets.len() || !(v.book().sheets[v.sheet].visibility is .Visible) { v.sheet = first_visible(v.book()) }
     if v.canvas.is_empty() || v.canvas[0].sheet().to_u64() != v.sheet { v.canvas = [sheet_layout.SheetCanvas.new(v.sheet.to_u32())] }
     let moment = v.moment()
-    provide { drawing_fonts.FontFiles.Nothing } {
-        v.canvas[0].update(v.file[0].book(),mut v.fonts[0],moment) catch { sheet_layout.Error { message } => { v.notice = message.clone() } }
-    }
+    v.canvas[0].update(v.file[0].book(),mut v.fonts[0],moment) catch { sheet_layout.Error { message } => { v.notice = message.clone() } }
     v.stamp += 1
     v.facts = 0
     if v.drawing is .Some(i) && i >= v.page().drawings.len() { v.drawing = .None }
@@ -284,10 +287,10 @@ fn SheetOp.done(move o: SheetOp) -> str {
 fn SheetView.place(v: SheetView, area: sheet_model.Area) -> str { on_sheet(v.page().name,area) }
 fn on_sheet(name: str, area: sheet_model.Area) -> str { "'${name.replace("'","''")}'!$area" }
 
-fn State.sheet_change(mut s: State, op: str) -> bool { s.sheet_changes([op.clone()]) }
+fn State.sheet_change(mut s: State, op: str) -> bool needs { drawing_fonts.FontFiles } { s.sheet_changes([op.clone()]) }
 
 /// Does operations here and sends them. All of them or none happen. Gives whether they did.
-fn State.sheet_changes(mut s: State, ops: Vec<str>) -> bool {
+fn State.sheet_changes(mut s: State, ops: Vec<str>) -> bool needs { drawing_fonts.FontFiles } {
     if ops.is_empty() || !s.sheet.is_open() { return false }
     if s.sheet.read_only { s.sheet.notice = "This file can only be read here."; return false }
     if s.sheet.save.stuck { s.sheet.notice = "Your last changes are not saved. Try again, or load the file to give them up."; return false }
@@ -311,15 +314,13 @@ fn State.sheet_changes(mut s: State, ops: Vec<str>) -> bool {
     true
 }
 
-fn SheetView.apply(mut v: SheetView, ops: Vec<str>) fails { sheet_edit.Error } {
+fn SheetView.apply(mut v: SheetView, ops: Vec<str>) needs { drawing_fonts.FontFiles } fails { sheet_edit.Error } {
     let wrong = sheet_edit.Error { message: "This change can't be read." }
     let list = std.json.Value.parse("[${std.text.join(ops,",")}]") catch { _ => fail wrong }
     let parsed = sheet_edit.parse_ops(list)?
     let clock = v.clock
-    provide { drawing_fonts.FontFiles.Nothing } {
-        let _ = v.file[0].edit(parsed,clock,office_files.Progress.new(),mut v.fonts[0]) catch {
-            workbooks.Error { message, .. } => fail sheet_edit.Error { message: message.clone() }
-        }
+    let _ = v.file[0].edit(parsed,clock,office_files.Progress.new(),mut v.fonts[0]) catch {
+        workbooks.Error { message, .. } => fail sheet_edit.Error { message: message.clone() }
     }
 }
 
@@ -331,11 +332,11 @@ priv fn SheetView.trim_history(mut v: SheetView) {
 }
 
 /// Goes one step back or forward.
-fn State.sheet_step(mut s: State, forward: bool) {
+fn State.sheet_step(mut s: State, forward: bool) needs { drawing_fonts.FontFiles } {
     if !s.sheet.is_open() || s.sheet.read_only { return }
     let step = if forward { s.sheet.redo.pop() ?? return } else { s.sheet.undo.pop() ?? return }
     let back = SheetStep { version: s.sheet.file[0].version(), sheet: s.sheet.sheet, picked: s.sheet.picked }
-    let moved = provide { drawing_fonts.FontFiles.Nothing } { s.sheet.file[0].restore(step.version,mut s.sheet.fonts[0]) }
+    let moved = s.sheet.file[0].restore(step.version,mut s.sheet.fonts[0])
     if !moved { s.sheet.notice = "This step can't be undone anymore."; return }
     if forward { s.sheet.undo.push(move back) } else { s.sheet.redo.push(move back) }
     s.sheet.sheet = step.sheet

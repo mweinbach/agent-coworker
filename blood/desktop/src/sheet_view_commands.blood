@@ -9,7 +9,7 @@ const MAX_SERIES: u32 = 200_000
 const MAX_ASKED: u64 = 6000
 
 /// Types what is in the formula bar into its cell. Gives whether something else can happen now: a value that is refused stays.
-fn State.sheet_commit(mut s: State) -> bool {
+fn State.sheet_commit(mut s: State) -> bool needs { drawing_fonts.FontFiles } {
     if s.sheet.entry is .None { return true }
     let at = s.sheet.picked.at
     let text = s.sheet.field.value.clone()
@@ -40,7 +40,7 @@ fn closed(text: str) -> str {
 }
 
 /// Puts what was typed into every selected cell.
-fn State.fill_typed(mut s: State) {
+fn State.fill_typed(mut s: State) needs { drawing_fonts.FontFiles } {
     if s.sheet.entry is .None { return }
     let area = s.sheet.area()
     if area.cells() == 1 { let _ = s.sheet_commit(); return }
@@ -98,14 +98,14 @@ fn SheetView.set_op(v: SheetView, area: sheet_model.Area, values: Vec<Vec<str>>)
 }
 
 /// Changes the look of the selected cells. `look` has the members of the operation.
-fn State.sheet_format(mut s: State, look: str) {
+fn State.sheet_format(mut s: State, look: str) needs { drawing_fonts.FontFiles } {
     if s.sheet.text_file || !s.sheet_commit() { return }
     let op = sheet_op("format").text("range",s.sheet.place(s.sheet.area()))
     op.body.push(",$look")
     let _ = s.sheet_change(op.done())
 }
 
-fn State.sheet_do(mut s: State, what: SheetDo) {
+fn State.sheet_do(mut s: State, what: SheetDo) needs { drawing_fonts.FontFiles } {
     let v = s.sheet
     let place = v.place(v.area())
     let look = v.style_at(v.picked.at)
@@ -296,7 +296,7 @@ fn paste_area(area: sheet_model.Area, rows: u32, cols: u32) -> sheet_model.Area 
 }
 
 /// Puts copied cells, or text of another program, where the selection is. `plain` leaves out looks and formulas.
-fn State.paste_cells(mut s: State, text: str, plain: bool) {
+fn State.paste_cells(mut s: State, text: str, plain: bool) needs { drawing_fonts.FontFiles } {
     if s.sheet.read_only { return }
     if !(s.sheet.entry is .None) { let _ = s.sheet.field.paste(text); s.sheet.typed(); return }
     if s.paste_drawing(text) { return }
@@ -348,7 +348,7 @@ fn State.paste_cells(mut s: State, text: str, plain: bool) {
 }
 
 /// Fills the selection from its first row or column.
-fn State.fill_cells(mut s: State, down: bool) {
+fn State.fill_cells(mut s: State, down: bool) needs { drawing_fonts.FontFiles } {
     let all = s.sheet.area()
     let from = all
     let rest = all
@@ -368,7 +368,7 @@ priv fn SheetView.copy_op(v: SheetView, from: sheet_model.Area, to: sheet_model.
     sheet_op("copy").text("from",v.place(from)).text("to",v.place(to)).text("what",if v.text_file { "values" } else { "all" }).done()
 }
 
-fn State.fill_to(mut s: State, all: sheet_model.Area) {
+fn State.fill_to(mut s: State, all: sheet_model.Area) needs { drawing_fonts.FontFiles } {
     let from = s.sheet.area()
     if all == from { return }
     if s.sheet_changes(s.sheet.fill_ops(from,all)) { s.sheet.choose(Spot { row: all.top, col: all.left },Spot { row: all.bottom, col: all.right }) }
@@ -482,7 +482,7 @@ fn SheetView.has_content(v: SheetView, a: sheet_model.Area) -> bool {
 }
 
 /// Puts sums below several numbers, or right of one row of them. One cell alone starts a sum of what is above or left of it.
-priv fn State.add_sum(mut s: State) {
+priv fn State.add_sum(mut s: State) needs { drawing_fonts.FontFiles } {
     let v = s.sheet
     if v.area() != v.active_area() {
         let cells = v.sums(v.area())
@@ -546,7 +546,7 @@ priv fn SheetView.sums(v: SheetView, area: sheet_model.Area) -> Vec<(Spot,sheet_
     list
 }
 
-priv fn State.sort_cells(mut s: State, down: bool) {
+priv fn State.sort_cells(mut s: State, down: bool) needs { drawing_fonts.FontFiles } {
     let at = s.sheet.picked.at
     let one = s.sheet.area() == s.sheet.active_area() || s.sheet.area().is_all_rows()
     let a = if one { s.sheet.block() } else { s.sheet.area() }
@@ -573,7 +573,7 @@ fn SheetView.table_here(v: SheetView) -> Option<str> {
 }
 
 /// Puts the selection into the message that is being written.
-fn State.ask_about_cells(mut s: State) {
+fn State.ask_about_cells(mut s: State) needs { drawing_fonts.FontFiles } {
     let v = s.sheet
     let area = v.area()
     let context = "In \"${std.path.relative(s.root,v.path)}\", look at ${v.place(area)}:\n"
@@ -590,7 +590,7 @@ fn State.ask_about_cells(mut s: State) {
 }
 
 /// Opens the link of a cell. A place in the workbook is shown, and everything else opens outside.
-fn State.open_link(mut s: State, at: Spot) -> bool {
+fn State.open_link(mut s: State, at: Spot) -> bool needs { drawing_fonts.FontFiles } {
     let .Some(address) = s.sheet.link_at(at) else { return false }
     if !address.starts_with("#") { s.act(.OpenUrl(address)); return true }
     let name = address[1..].clone()
@@ -621,7 +621,7 @@ fn SheetView.link_at(v: SheetView, at: Spot) -> Option<str> {
     .None
 }
 
-fn State.show_tab(mut s: State, at: u64) {
+fn State.show_tab(mut s: State, at: u64) needs { drawing_fonts.FontFiles } {
     if at >= s.sheet.book().sheets.len() || at == s.sheet.sheet || !s.sheet_commit() { return }
     s.sheet.left_at.insert(s.sheet.page().name.clone(),(s.sheet.picked,s.sheet.scroll_x,s.sheet.scroll_y))
     s.sheet.sheet = at
@@ -656,7 +656,7 @@ priv fn SheetView.reveal_tab(mut v: SheetView) {
     }
 }
 
-fn State.move_tab(mut s: State, from: u64, right: bool) {
+fn State.move_tab(mut s: State, from: u64, right: bool) needs { drawing_fonts.FontFiles } {
     let name = s.sheet.book().sheets[from].name.clone()
     // Positions count from one and are where the sheet stands afterwards.
     let to = if right { from+2 } else { from }
@@ -664,7 +664,7 @@ fn State.move_tab(mut s: State, from: u64, right: bool) {
     if s.sheet.book().sheet_index(name) is .Some(at) { s.sheet.sheet = at.to_u64(); s.sheet.settle(); s.sheet.read_field() }
 }
 
-fn State.end_rename(mut s: State, keep: bool) {
+fn State.end_rename(mut s: State, keep: bool) needs { drawing_fonts.FontFiles } {
     let .Some(at) = std.mem.take(mut s.sheet.renaming) else { return }
     let name = s.sheet.name.value.trim()
     let old = s.sheet.book().sheets[at].name.clone()
@@ -672,7 +672,7 @@ fn State.end_rename(mut s: State, keep: bool) {
     let _ = s.sheet_change(sheet_op("rename_sheet").text("sheet",old).text("name",name).done())
 }
 
-priv fn State.add_sheet(mut s: State) {
+priv fn State.add_sheet(mut s: State) needs { drawing_fonts.FontFiles } {
     let n = s.sheet.book().sheets.len()+1
     while s.sheet.book().sheet_index("Sheet$n").is_some() { n += 1 }
     if s.sheet_change(sheet_op("add_sheet").text("name","Sheet$n").number("position",(s.sheet.sheet+2).to_f64()).done()) { s.show_tab(s.sheet.sheet+1) }
@@ -726,7 +726,7 @@ fn SheetView.next_hit(mut v: SheetView, back: bool) {
     v.show_hit()
 }
 
-priv fn State.replace_hit(mut s: State) {
+priv fn State.replace_hit(mut s: State) needs { drawing_fonts.FontFiles } {
     if s.sheet.find.hits.is_empty() { return }
     let at = s.sheet.find.hits[s.sheet.find.at]
     let cell = sheet_model.Area.cell(at.row,at.col)
@@ -784,5 +784,5 @@ fn SheetView.sum_up(mut v: SheetView) {
     let code = if sheet_model.NumberFormat.parse(format).is_date() { "General" } else { format.clone() }
     let total = sheet_model.format_value(code,.Number(sum),v.book().date1904).text
     let average = sheet_model.format_value(code,.Number(sum/numbers.to_f64()),v.book().date1904).text
-    v.totals = "Sum: $total   ·   Average: $average   ·   Count: $filled"
+    v.totals = "Sum: $total · Average: $average · Count: $filled"
 }

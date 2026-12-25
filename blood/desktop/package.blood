@@ -12,6 +12,7 @@ Package {
         Dep { name: "sheet_layout" }
         Dep { name: "sheet_older" }
         Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "system_fonts", caps: [.Fs] }
         Dep { name: "updater", caps: [.Fs] }
         Dep { name: "svg" }
         Dep { name: "office_previews" }

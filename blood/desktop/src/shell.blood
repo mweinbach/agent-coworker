@@ -312,7 +312,7 @@ fn activity(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 fn on_scene(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    update(mut s, move msg, mut cmds)
+    provide { drawing_fonts.FontFiles.Nothing } { update(mut s, move msg, mut cmds) }
     move cmds
 }
 

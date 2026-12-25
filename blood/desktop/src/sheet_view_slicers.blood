@@ -116,7 +116,7 @@ fn SheetView.slicer_part(v: SheetView, i: u64, px: f64, py: f64) -> SlicerPart {
 }
 
 /// A press on a slicer. Gives false when it hit only its frame, which chooses it as a drawing.
-fn State.press_slicer(mut s: State, i: u64, px: f64, py: f64, mods: ui.Mods) -> bool {
+fn State.press_slicer(mut s: State, i: u64, px: f64, py: f64, mods: ui.Mods) -> bool needs { drawing_fonts.FontFiles } {
     let part = s.sheet.slicer_part(i,px,py)
     if part == .None { return false }
     if !s.sheet_commit() { return true }
@@ -148,7 +148,7 @@ fn State.press_slicer(mut s: State, i: u64, px: f64, py: f64, mods: ui.Mods) -> 
 
 priv fn slice_op(name: str) -> SheetOp { sheet_op("slice").text("slicer",name) }
 
-priv fn State.choose_item(mut s: State, i: u64, at: u64, click: SlicerClick) {
+priv fn State.choose_item(mut s: State, i: u64, at: u64, click: SlicerClick) needs { drawing_fonts.FontFiles } {
     let .Some(own_slicer) = s.sheet.slicer(i) else { return }
     let slicer = own_slicer.view()
     let .Buttons(own) = slicer.face else { return }
@@ -166,7 +166,7 @@ priv fn State.choose_item(mut s: State, i: u64, at: u64, click: SlicerClick) {
 }
 
 /// Chooses the days from one tile of a timeline to another.
-fn State.choose_days(mut s: State, i: u64, a: u64, b: u64) {
+fn State.choose_days(mut s: State, i: u64, a: u64, b: u64) needs { drawing_fonts.FontFiles } {
     let .Some(own_slicer) = s.sheet.slicer(i) else { return }
     let slicer = own_slicer.view()
     let .Timeline(own) = slicer.face else { return }
@@ -316,7 +316,10 @@ priv fn slicer_tiles(g: SheetView, mut v: ui.View<Msg>, i: u64, slicer: sheet_mo
     let right = ((body.w+1.0)*u).to_f32()
     let arrow = if g.read_only { 0.0 } else { 13.0*u.to_f32() }
     cut_text(mut v,level,ui.Rect.new(right-arrow-level_wide,u.to_f32(),level_wide+1.0,line),small,ink)
-    if arrow > 0.0 { cut_text(mut v,"▾",ui.Rect.new(right-arrow+3.0*u.to_f32(),u.to_f32(),arrow,line),small,ink) }
+    if arrow > 0.0 {
+        let size = 12.0*u.to_f32()
+        place_at(mut v,"level-$i",ui.Rect.new(right-size,(line-size)/2.0+u.to_f32(),size,size)) { mut v => symbol(mut v,"arrow","chevron-down",size,ink) }
+    }
     let base = 1.0+sheet_layout.SLICER_SUMMARY
     let first = (scroll/sheet_layout.TILE_WIDTH).to_u64()
     let last = std.num.min(std.f64.ceil((scroll+shown)/sheet_layout.TILE_WIDTH).to_u64(),tiles.len())
@@ -370,16 +373,16 @@ fn slicer_settings(s: State, mut v: ui.View<Msg>, p: Paint) {
     let slicer = own_slicer.view()
     card_field(mut v,p,"title","No caption",g.chart.title,.Title)
     if slicer.face is .Buttons(own) {
-        card_choice(mut v,p,s,"sheet-slicer-columns","Columns") {
+        small_choice(mut v,p,s,"sheet-slicer-columns","Columns",true) {
             let items: Vec<MenuItem> = []
             for n in 1..9 { items.push(slicer_choice("$n",own.columns.to_u64() == n,change_slicer(slicer.name).number("columns",n.to_f64()))) }
             items
         }
     }
-    action_icon(mut v,p,"sheet-slicer-style","chevron-down","Style",.Quiet,.Popup(.Close),true)
+    small_opener(mut v,p,"sheet-slicer-style","Style",s.popup.key == "sheet-slicer-style",true)
     opens_popup(mut v) { at => Popup { key: "sheet-slicer-style", at, card: .SheetSlicer, width: SLICER_STYLES_WIDE } }
     if slicer.targets is .Pivots(_) && slicer.obstacle.is_none() {
-        card_choice(mut v,p,s,"sheet-slicer-pivots","Filters") { g.shared_items(slicer) }
+        small_choice(mut v,p,s,"sheet-slicer-pivots","Filters",true) { g.shared_items(slicer) }
     }
 }
 
@@ -444,7 +447,7 @@ fn SheetView.table_slicer(v: SheetView) -> Option<MenuItem> {
 }
 
 /// Adds a slicer and chooses it.
-fn State.add_slicer(mut s: State, op: str) {
+fn State.add_slicer(mut s: State, op: str) needs { drawing_fonts.FontFiles } {
     if s.sheet_commit() && s.sheet_change(op) && !s.sheet.page().drawings.is_empty() { s.sheet.pick_drawing(s.sheet.page().drawings.len()-1) }
 }
 

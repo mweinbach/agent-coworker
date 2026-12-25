@@ -31,7 +31,7 @@ fn State.begin_edit(mut s: State, i: u64) {
 }
 
 fn State.flush_editor(mut s: State) -> bool {
-    if s.sheet.is_open() { return s.sheet_commit() }
+    if s.sheet.is_open() { return s.commit_typed() }
     let .Some(i) = s.preview.picked else { return true }
     if i >= s.preview.fields.len() { return false }
     let current = s.preview.edit_text(i)

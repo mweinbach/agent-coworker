@@ -104,6 +104,11 @@ priv fn MenuItem.height(m: MenuItem) -> f32 {
 /// Where a popup of this size goes in a window: below its control, or above when there is more room.
 fn popup_place(at: ui.Rect, size: ui.Size, window: ui.Size, right: bool) -> ui.Rect {
     let x = if right { at.x+at.w-size.w } else { at.x }
+    // The menu of a point has nothing to keep clear of, so it moves up until all of it fits.
+    if at.h == 0.0 {
+        let h = std.num.min(size.h,window.h-2.0*POPUP_EDGE)
+        return ui.Rect.new(std.num.max(POPUP_EDGE,std.num.min(x,window.w-POPUP_EDGE-size.w)),std.num.max(POPUP_EDGE,std.num.min(at.y,window.h-POPUP_EDGE-h)),size.w,h)
+    }
     let below = window.h-POPUP_EDGE-(at.y+at.h+POPUP_GAP)
     let above = at.y-POPUP_GAP-POPUP_EDGE
     let up = size.h > below && above > below

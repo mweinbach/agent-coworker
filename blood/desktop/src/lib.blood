@@ -134,7 +134,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     // Folder selection or starting an isolated chat grants a working directory.
     while !s.quit && s.choosing_first_project {
         r.set_idle_wait_ms(750)
-        if !r.next(mut s, shell, window, update) { return 0 }
+        if !provide { system_fonts.Files } { r.next(mut s, shell, window, update) } { return 0 }
         if (s.paste_requested || s.copy_request.is_some()) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
             let changed = s.clipboard(mut slot.sh)
             r.restore_slot(i,move slot)
@@ -172,12 +172,13 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let results = std.sync.Channel.new<Completion>(2)
         defer inputs.release()
         defer results.release()
+        let places = font_places()
         scope {
-            let processor = fork { background(inputs,results) }
+            let processor = fork { background(inputs,results,places) }
             let io = fork { worker.run(options) }
             while !s.quit && !s.reconnect {
                 r.set_idle_wait_ms(if !(s.sheet.drag is .None) { 16 } else if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
-                if !r.next(mut s, shell, window, update) { s.quit = true; break }
+                if !provide { system_fonts.Files } { r.next(mut s, shell, window, update) } { s.quit = true; break }
                 let dirty = s.pump(worker)
                 if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
@@ -188,7 +189,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                     s.images(mut slot.sh)
                     s.remote.update_image(mut slot.sh)
                     reflow = s.feed.measured(slot.session.scene)
-                    if s.sheet_frame(slot.session.scene,mut slot.sh) { reflow = true }
+                    if provide { system_fonts.Files } { s.sheet_frame(slot.session.scene,mut slot.sh) } { reflow = true }
                     r.restore_slot(i,move slot)
                 }
                 if dirty || complete || reflow { r.invalidate(0) }
@@ -224,6 +225,12 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
         dirty = true
     }
     dirty
+}
+
+/// Where this computer keeps its fonts.
+fn font_places() -> system_fonts.Places needs { std.sys.Env } {
+    let system: system_fonts.System = if std.os.macos() { .Mac } else if std.os.windows() { .Windows } else { .Linux }
+    system_fonts.Places.from_env(system) { name => std.sys.Env.var("$name") }
 }
 
 fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random } {

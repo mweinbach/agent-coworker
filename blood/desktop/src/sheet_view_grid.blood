@@ -211,7 +211,7 @@ fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
 fn SheetView.needs_window(v: SheetView) -> bool { v.is_open() || !v.tiles.is_empty() }
 
 /// Measures the grid and draws the cells that came into sight. Gives whether the window has to be drawn again.
-fn State.sheet_frame(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock } {
+fn State.sheet_frame(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock, drawing_fonts.FontFiles } {
     if !s.sheet.is_open() { return s.sheet.drop_tiles(mut win,0) }
     if s.screen != .Preview { return false }
     let changed = s.sheet_measured(scene)
@@ -269,7 +269,7 @@ fn SheetView.tile(v: SheetView, x: i64, y: i64) -> Option<u64> {
     .None
 }
 
-priv fn SheetView.draw_tiles(mut v: SheetView, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock } {
+priv fn SheetView.draw_tiles(mut v: SheetView, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock, drawing_fonts.FontFiles } {
     v.frame += 1
     let began = std.sys.Clock.now()
     let any = false
@@ -284,9 +284,7 @@ priv fn SheetView.draw_tiles(mut v: SheetView, mut win: ui.Window) -> bool needs
             }
             if any && std.sys.Clock.now()-began > TILE_NS { return true }
             let piece = sheet_layout.Piece { x: x.to_f64()*tw, y: y.to_f64()*th, width: tw, height: th, scale: v.unit()*v.pixels }
-            let drawn = provide { drawing_fonts.FontFiles.Nothing } {
-                try v.canvas[0].draw(v.file[0].book(),mut v.fonts[0],v.file[0],moment,piece)
-            }
+            let drawn = try v.canvas[0].draw(v.file[0].book(),mut v.fonts[0],v.file[0],moment,piece)
             let .Ok(picture) = drawn else { v.notice = "Some cells could not be drawn."; continue }
             let old = if at is .Some(i) { v.tiles[i].image } else { ui.ImageId.none() }
             if old.is_none() { let _ = v.drop_tiles(mut win,MAX_TILES-1) }

@@ -1,6 +1,6 @@
 /// A bounded second worker owns Office parsing, image decoding and GenUI evaluation.
 /// Neither the sidecar socket nor the native run loop waits on these operations.
-/// The worker has the clock service only. Its inputs are untrusted bytes.
+/// The worker has the clock, and reads the fonts of the computer. Its other inputs are untrusted bytes.
 namespace desktop
 
 enum Work {
@@ -22,7 +22,8 @@ enum Completion {
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, places: system_fonts.Places) needs { std.sys.Clock, std.sys.Fs } {
+    let fonts: Option<Vec<drawing_fonts.Installed>> = .None
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
         while true {
@@ -37,7 +38,8 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     .Sheet { stamp, file } => {
                         let now = std.sys.Clock.wall().ns
                         let clock = workbooks.Clock { seconds: now.div_floor(1_000_000_000), seed: std.num.max(now,0).to_u64() }
-                        Completion.Sheet { stamp, result: try open_sheet(move file,clock) }
+                        if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
+                        Completion.Sheet { stamp, result: provide { system_fonts.Files } { try open_sheet(move file,clock,fonts ?? []) } }
                     }
                     .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                     .Inspect { stamp, path, bytes } => {
@@ -57,7 +59,7 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
 
 fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
-        .Sheet { stamp, result } => s.sheet_opened(stamp,move result)
+        .Sheet { stamp, result } => provide { drawing_fonts.FontFiles.Nothing } { s.sheet_opened(stamp,move result) }
         .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }

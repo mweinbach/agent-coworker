@@ -122,7 +122,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
             if previewed {
                 let _ = scene.step_with(s, mut host, ui.OutlineText {},draw)
                 let empty = ui.Cmds.new<Msg>()
-                update(mut s,.Compose("Say hello"),mut empty)
+                provide { drawing_fonts.FontFiles.Nothing } { update(mut s,.Compose("Say hello"),mut empty) }
                 for name in ["Fixture & sample.png","Brief.pdf","Stage.txt"] {
                     let full = std.path.join(s.root,name)
                     s.act(.Attached(full))

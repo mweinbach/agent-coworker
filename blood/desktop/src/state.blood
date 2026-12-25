@@ -227,7 +227,7 @@ enum Msg {
     Generate { row: u64, part: u64 }, WidgetEvent { stamp: u64, key: u64 },
 }
 
-fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
     if msg is .Popup(_) {
         let .Popup(action) = move msg else { return }
         let .Some(picked) = s.popup_action(move action) else { return }
@@ -235,9 +235,14 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         return
     }
     let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
-    let sheet = msg is .Sheet(_)
+    if msg is .Sheet(_) {
+        let .Sheet(action) = move msg else { return }
+        if !(action is .Focused(_)) { s.popup = Popup {} }
+        s.sheet_action(move action)
+        if s.sheet.refocus && s.sheet.is_open() && s.screen == .Preview && !s.popup.is_open() { cmds.focus(sheet_field_key()) }
+        return
+    }
     s.act(move msg)
-    if sheet && s.sheet.refocus && s.sheet.is_open() && s.screen == .Preview && !s.popup.is_open() { cmds.focus(sheet_field_key()) }
     if compose && s.screen == .Chat && s.widget.source == "" {
         cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
     }
@@ -307,7 +312,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Browse(path) => s.browse(path)
         .ViewFile(path) => s.open_file(path)
         .FileRange(n) => s.browser.first = n
-        .Sheet(action) => s.sheet_action(move action)
+        .Sheet(action) => provide { drawing_fonts.FontFiles.Nothing } { s.sheet_action(move action) }
         .ShowSheet(i) => s.show_sheet(i)
         .FilePage(delta) => s.next_page(delta)
         .PagePreview => s.open_layout()

@@ -122,7 +122,7 @@ const CHART_KINDS: [(str,str,str); 7] = [
 
 fn chart_items() -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
-    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), icon: k.2.clone(), msg: .Sheet(.InsertChart(k.1.clone())) }) }
+    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), msg: .Sheet(.InsertChart(k.1.clone())) }) }
     items
 }
 

@@ -179,7 +179,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
     .Some(select)
 }
 
-fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+fn scenes(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     if args.len == 1 && args[0] == "--list-scenes" {
         if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(scene_names(),"\n")}\n"))).is_err() { return 2 }
         return 0
@@ -187,6 +187,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     if args.len == 1 && args[0] == "--scene-test" { return exercise_scenes() }
     let .Some(sel) = scene_args(args) else { std.sys.Stdio.eprintln("Use --list-scenes or --scene NAME --tree PATH --snap PATH."); return 2 }
     let s = fixture(sel.scene)
+    if s.sheet.is_open() { provide { system_fonts.Files } { let _ = s.sheet_scene(sel.scene,system_fonts.list(font_places())) } }
     if sel.scene != "light" { s.dark = sel.dark }
     s.resolve_fixture_jobs()
     s.feed.settle()
@@ -203,7 +204,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         for _ in 0..sel.frames {
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
-            if s.sheet_frame(w,mut sh) { w.invalidate() }
+            if provide { system_fonts.Files } { s.sheet_frame(w,mut sh) } { w.invalidate() }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
         if !sh.screenshot(sel.snap) { std.sys.Stdio.eprintln("Could not write the scene image."); return 3 }
@@ -318,7 +319,8 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.sheet_scene(name) { return s }
+    if s.desktop_page_scene(name) { return s }
+    if provide { drawing_fonts.FontFiles.Nothing } { s.sheet_scene(name,[]) } { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -596,7 +598,7 @@ priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
         let guard = visualization.RunawayGuard.new()
         for job in jobs {
             let value = match job {
-                .Sheet { stamp, file } => Completion.Sheet { stamp, result: try open_sheet(file.clone(),workbooks.Clock {}) }
+                .Sheet { stamp, file } => Completion.Sheet { stamp, result: provide { drawing_fonts.FontFiles.Nothing } { try open_sheet(file.clone(),workbooks.Clock {},[]) } }
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
                     let result = try inspect_asset(path,bytes.clone())
@@ -713,7 +715,7 @@ priv fn verify_first_window() -> bool needs { MainThread } {
     let dialog = in_window("setup").child("onboarding").child("guide")
     let footer = dialog.child("footer")
     for button in ["next","back","not-now","skip","choose-project"] {
-        if !r.next(mut s,shell,window,update) || !r.is_open(0) || r.open_error_count() != 0 { return false }
+        if !provide { drawing_fonts.FontFiles.Nothing } { r.next(mut s,shell,window,update) } || !r.is_open(0) || r.open_error_count() != 0 { return false }
         let .Some(i) = r.find_slot(0) else { return false }
         let .Some(slot) = r.take_slot(i) else { return false }
         let tree = accessibility_tree(slot.session.scene)
@@ -755,7 +757,7 @@ fn verify_window() -> u8 needs { MainThread } {
     let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
     defer r.close()
     r.set_idle_wait_ms(0)
-    if !r.next(mut state, shell, window, update) || !r.is_open(0) || r.open_error_count() != 0 {
+    if !provide { drawing_fonts.FontFiles.Nothing } { r.next(mut state, shell, window, update) } || !r.is_open(0) || r.open_error_count() != 0 {
         std.sys.Stdio.eprintln("The native runner could not open its offscreen host.")
         return 1
     }
@@ -767,7 +769,7 @@ fn verify_window() -> u8 needs { MainThread } {
     slot.session.scene.input_with(mut state,.Key { key: .Char { ch: 'k' }, mods: command },draw,on_scene)
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !r.next(mut state,shell,window,update) || state.screen != .Palette { return 1 }
+    if !provide { drawing_fonts.FontFiles.Nothing } { r.next(mut state,shell,window,update) } || state.screen != .Palette { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
     slot.session.scene.input_with(mut state,.Key { key: .Down, mods: ui.Mods {} },draw,on_scene)
     if state.highlighted != 1 { std.sys.Stdio.eprintln("Quick jump did not advance exactly once."); return 1 }
@@ -775,12 +777,12 @@ fn verify_window() -> u8 needs { MainThread } {
     if state.screen != .Chat { std.sys.Stdio.eprintln("Escape did not leave chat search."); return 1 }
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !r.next(mut state,shell,window,update) { return 1 }
+    if !provide { drawing_fonts.FontFiles.Nothing } { r.next(mut state,shell,window,update) } { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
     slot.session.scene.input_with(mut state,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !r.next(mut state,shell,window,update) { return 1 }
+    if !provide { drawing_fonts.FontFiles.Nothing } { r.next(mut state,shell,window,update) } { return 1 }
     if nodes <= 10 || names == "" || state.active != "" || r.open_count() != 1 || !state.feed.rows.is_empty() {
         std.sys.Stdio.eprintln("The native app did not transition from an existing chat to the composer.")
         return 1

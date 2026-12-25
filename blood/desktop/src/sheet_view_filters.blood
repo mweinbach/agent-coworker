@@ -125,7 +125,7 @@ enum FilterDo { Toggle(u64), All(bool), Apply, Clear, Sort(bool) }
 
 fn FilterCard.fits(c: FilterCard, i: u64) -> bool { c.text.value == "" || c.values[i].0.lower().contains(c.text.value.lower()) }
 
-fn State.filter_do(mut s: State, what: FilterDo) {
+fn State.filter_do(mut s: State, what: FilterDo) needs { drawing_fonts.FontFiles } {
     let card = s.sheet.filter.clone()
     match what {
         .Toggle(i) => { if i < card.values.len() { s.sheet.filter.values[i].1 = !card.values[i].1 }; return }

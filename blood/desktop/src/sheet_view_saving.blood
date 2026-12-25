@@ -46,16 +46,19 @@ enum SheetNext { None, Close, Open(str) }
 /// A file that was read for the editor.
 struct SheetBytes { path: str, bytes: Vec<u8>, version: protocol.FileVersion, can_write: bool }
 
-struct OpenedSheet { path: str, file: workbooks.OpenFile, clock: workbooks.Clock, version: protocol.FileVersion, can_write: bool }
+struct OpenedSheet { path: str, file: workbooks.OpenFile, fonts: drawing_text.TextFonts, clock: workbooks.Clock, version: protocol.FileVersion, can_write: bool }
 
 fn SheetView.unsaved(v: SheetView) -> bool {
     v.is_open() && (v.save.busy || v.save.stuck || !v.save.waiting.is_empty() || v.save.whole || v.save.changed || !(v.entry is .None))
 }
 
+/// Puts what is being typed into the workbook. The fonts that it is shown with are known already.
+fn State.commit_typed(mut s: State) -> bool { provide { drawing_fonts.FontFiles.Nothing } { s.sheet_commit() && s.commit_chart() } }
+
 /// Whether the open workbook can go. A file that waits to be saved goes on with `next` afterwards.
 fn State.leave_sheet(mut s: State, move next: SheetNext) -> bool {
     if !s.sheet.is_open() { return true }
-    if !s.sheet_commit() || !s.commit_chart() { s.screen = .Preview; return false }
+    if !s.commit_typed() { s.screen = .Preview; return false }
     if !s.sheet.unsaved() { return true }
     s.sheet.save.then = move next
     if s.sheet.save.stuck || s.sheet.save.changed {
@@ -165,10 +168,14 @@ fn State.write_sheet(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
 /// Where a file with an older format is saved.
 fn SheetView.new_file(v: SheetView) -> str { sheet_older.new_path(v.path,v.save.number,v.save.keeps_macros ?? false) }
 
+/// Whether macros can be added to the file, which its name has to allow.
+fn SheetView.can_hold_macros(v: SheetView) -> bool { v.book().kind is .Xlsx && (v.save.old || sheet_older.can_hold_macros(v.path)) }
+
 fn SheetView.has_macros(v: SheetView) -> bool { v.is_open() && v.file[0].part("xl/vbaProject.bin").is_some() }
 
 /// Leaves out what a refusal tells an agent to do.
-fn for_person(message: str) -> str {
+fn for_person(whole: str) -> str {
+    let message = if whole.starts_with("Operation ") && (try whole.find("): ")) is .Ok(i) { whole[i+3..].clone() } else { whole.clone() }
     let .Ok(from) = try message.find(" The restrictions can be overridden") else { return message.clone() }
     let rest = message[from+1..].clone()
     let end = if (try rest.find(". ")) is .Ok(i) { from+2+i } else { message.len() }
@@ -271,8 +278,10 @@ fn State.sheet_status(s: State) -> str {
 }
 
 /// Opens a file on the worker.
-fn open_sheet(move file: SheetBytes, clock: workbooks.Clock) -> OpenedSheet fails { FileError } {
-    OpenedSheet { path: file.path.clone(), file: open_sheet_file(file.path,move file.bytes,clock)?, clock, version: file.version, can_write: file.can_write }
+fn open_sheet(move file: SheetBytes, clock: workbooks.Clock, installed: [drawing_fonts.Installed]) -> OpenedSheet needs { drawing_fonts.FontFiles } fails { FileError } {
+    let fonts = sheet_fonts(installed)
+    let book = open_sheet_file(file.path,move file.bytes,clock,mut fonts)?
+    OpenedSheet { path: file.path.clone(), file: move book, fonts: move fonts, clock, version: file.version, can_write: file.can_write }
 }
 
 /// Reads a workbook that was chosen in the project. Links must not lead out of it.
@@ -306,7 +315,7 @@ fn State.sheet_refused(mut s: State, stamp: u64, message: str) {
 }
 
 /// Takes a file that the worker opened.
-fn State.sheet_opened(mut s: State, stamp: u64, move result: Result<OpenedSheet,FileError>) {
+fn State.sheet_opened(mut s: State, stamp: u64, move result: Result<OpenedSheet,FileError>) needs { drawing_fonts.FontFiles } {
     let again = s.sheet.save.reading == stamp && s.sheet.is_open()
     if !again && !(s.browser.stamp == stamp && s.browser.busy) { return }
     match move result {
@@ -319,7 +328,7 @@ fn State.sheet_opened(mut s: State, stamp: u64, move result: Result<OpenedSheet,
             let can_write = opened.can_write
             let path = opened.path.clone()
             let clock = opened.clock
-            s.show_workbook(path,move opened.file,clock)
+            s.show_workbook(path,move opened.file,move opened.fonts,clock)
             s.sheet.save.print = version.fingerprint.clone()
             s.sheet.save.version = std.json.Value.parse(wire.encode(version)) ?? .Null
             if !can_write && !s.sheet.save.old { s.sheet.read_only = true }

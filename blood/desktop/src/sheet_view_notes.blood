@@ -16,7 +16,7 @@ fn State.ask_sheet(mut s: State, what: SheetAsk, text: str) {
 }
 
 /// The answer to the open question. Escape and Cancel give no.
-fn State.answer_sheet(mut s: State, yes: bool) {
+fn State.answer_sheet(mut s: State, yes: bool) needs { drawing_fonts.FontFiles } {
     let what = std.mem.replace(mut s.sheet.ask,.None)
     let text = s.sheet.answer.value.trim()
     if !yes {
@@ -52,7 +52,7 @@ fn State.answer_sheet(mut s: State, yes: bool) {
 }
 
 /// Only a person in this window locks or unlocks a sheet, so the whole request says that they did.
-priv fn State.lock_change(mut s: State, op: str) {
+priv fn State.lock_change(mut s: State, op: str) needs { drawing_fonts.FontFiles } {
     s.sheet.file[0].permit(workbooks.Permission { restrictions: .Override })
     s.sheet.save.person = true
     let _ = s.sheet_changes([op.clone()])

@@ -134,7 +134,7 @@ fn SheetView.grip_at(v: SheetView, x: f64, y: f64) -> Option<u8> {
 }
 
 /// A press on the cells that may hit a drawing. Gives whether it did.
-fn State.drawing_down(mut s: State, x: f32, y: f32, right: bool, mods: ui.Mods) -> bool {
+fn State.drawing_down(mut s: State, x: f32, y: f32, right: bool, mods: ui.Mods) -> bool needs { drawing_fonts.FontFiles } {
     let (px,py) = s.sheet.paper_at(x,y)
     let grip = s.sheet.grip_at(px,py)
     let hit = if grip.is_some() { s.sheet.drawing } else { s.sheet.drawing_at(px,py) }
@@ -169,14 +169,14 @@ fn SheetView.drag_drawing(mut v: SheetView, x: f32, y: f32) {
     v.drag = .Drawing { grip, x: px, y: py, from, now: drag_frame(from,grip,nx-px,ny-py,picture), moved: true }
 }
 
-fn State.drop_drawing(mut s: State, drag: SheetDrag) {
+fn State.drop_drawing(mut s: State, drag: SheetDrag) needs { drawing_fonts.FontFiles } {
     let .Drawing { from, now, moved, .. } = drag else { return }
     let .Some(i) = s.sheet.drawing else { return }
     if moved && now != from { let _ = s.sheet_change(s.sheet.place_op(i,now)) }
 }
 
 /// Uses what was typed about the chosen chart. False when it is refused.
-fn State.commit_chart(mut s: State) -> bool {
+fn State.commit_chart(mut s: State) -> bool needs { drawing_fonts.FontFiles } {
     let .Some(i) = s.sheet.drawing else { return true }
     let v = s.sheet
     let title = v.chart.title.value.trim()
@@ -204,14 +204,14 @@ fn State.commit_chart(mut s: State) -> bool {
 }
 
 /// Changes one thing about the chosen chart.
-fn State.set_chart(mut s: State, name: str, json: str) {
+fn State.set_chart(mut s: State, name: str, json: str) needs { drawing_fonts.FontFiles } {
     let .Some(i) = s.sheet.drawing else { return }
     if !s.commit_chart() { return }
     let _ = s.sheet_change(s.sheet.drawing_op("change_chart",i).raw(name,json).done())
     s.sheet.read_chart()
 }
 
-fn State.series_color(mut s: State, at: u64, rgb: Option<u32>) {
+fn State.series_color(mut s: State, at: u64, rgb: Option<u32>) needs { drawing_fonts.FontFiles } {
     let list = "["
     for _ in 0..std.num.min(at,1000) { list.push("null,") }
     list.push(if rgb is .Some(c) { quoted(hex_color(c)) } else { "null" })
@@ -219,7 +219,7 @@ fn State.series_color(mut s: State, at: u64, rgb: Option<u32>) {
     s.set_chart("colors",list)
 }
 
-fn State.delete_drawing(mut s: State) {
+fn State.delete_drawing(mut s: State) needs { drawing_fonts.FontFiles } {
     let .Some(i) = s.sheet.drawing else { return }
     let op = s.sheet.drawing_op("delete_drawing",i).done()
     s.sheet.drawing = .None
@@ -227,7 +227,7 @@ fn State.delete_drawing(mut s: State) {
 }
 
 /// Makes a chart from the selected cells, or from the filled ones around the only one, and puts it beside them.
-fn State.add_chart(mut s: State, kind: str) {
+fn State.add_chart(mut s: State, kind: str) needs { drawing_fonts.FontFiles } {
     if !s.sheet_commit() { return }
     let v = s.sheet
     let area = v.block()
@@ -243,7 +243,7 @@ fn State.add_chart(mut s: State, kind: str) {
 }
 
 /// A key while a drawing is chosen. False leaves it to the cells. What would change them does nothing, as the drawing hides which ones they are.
-fn State.drawing_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+fn State.drawing_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool needs { drawing_fonts.FontFiles } {
     let .Some(i) = s.sheet.drawing else { return false }
     let can = !s.sheet.read_only
     if mods.cmd || mods.ctrl {
@@ -303,7 +303,7 @@ fn SheetView.copy_drawing(mut v: SheetView, cut: bool) {
 }
 
 /// Pastes a copied drawing at the selected cell, or a little beside the original while that is chosen.
-fn State.paste_drawing(mut s: State, text: str) -> bool {
+fn State.paste_drawing(mut s: State, text: str) -> bool needs { drawing_fonts.FontFiles } {
     let .Some(c) = s.sheet.copied else { return false }
     if c.picture == "" || c.text != text { return false }
     if s.sheet.text_file { s.sheet.notice = "A text file cannot hold charts and pictures. Paste them into an Excel workbook."; return true }
@@ -327,7 +327,7 @@ fn State.paste_drawing(mut s: State, text: str) -> bool {
     true
 }
 
-fn State.duplicate_drawing(mut s: State) {
+fn State.duplicate_drawing(mut s: State) needs { drawing_fonts.FontFiles } {
     let .Some(i) = s.sheet.drawing else { return }
     let start = s.sheet.page().drawings[i].anchor.start
     let to = sheet_model.Area.cell(std.num.min(start.row+1,sheet_model.MAX_ROWS-1),std.num.min(start.col+1,sheet_model.MAX_COLS-1))
@@ -337,7 +337,7 @@ fn State.duplicate_drawing(mut s: State) {
 fn SheetView.kind_items(v: SheetView) -> Vec<MenuItem> {
     let now = if v.picked_chart() is .Some(c) { chart_kind(c.view()) } else { "" }
     let items: Vec<MenuItem> = []
-    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), icon: k.2.clone(), checked: k.1 == now, msg: .Sheet(.SetChart("type",quoted(k.1))) }) }
+    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), checked: k.1 == now, msg: .Sheet(.SetChart("type",quoted(k.1))) }) }
     items
 }
 
@@ -415,16 +415,16 @@ fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
                     let name = "Combined"
                     let kind = chart_kind(c.view())
                     for k in CHART_KINDS { if k.1 == kind { name = k.0.clone() } }
-                    card_choice(mut v,p,s,"sheet-chart-kind",name) { g.kind_items() }
+                    small_choice(mut v,p,s,"sheet-chart-kind",name,true) { g.kind_items() }
                     card_field(mut v,p,"title","No title",g.chart.title,.Title)
                     card_field(mut v,p,"range","Several ranges",g.chart.range,.Range)
-                    glyph(mut v,p,"look","palette","Colors, legend, and labels",g.look_open,.Sheet(.Do(.ChartLook)))
+                    tool(mut v,p,"look","sheet-look","Colors, legend, and labels",g.look_open,true,.Sheet(.Do(.ChartLook)))
                 } else if slicer { slicer_settings(s,mut v,p) }
                 else {
                     let what = g.page().drawings[i]
                     caption(mut v,"name",if what.name == "" { g.drawing_word() } else { "${g.drawing_word()}: ${what.name}" },p.text,13.0,0,true)
                 }
-                glyph(mut v,p,"delete","trash-2","Delete",false,.Sheet(.Do(.DeleteDrawing)))
+                tool(mut v,p,"delete","trash-2","Delete",false,true,.Sheet(.Do(.DeleteDrawing)))
             }
             if g.look_open && g.picked_chart() is .Some(c) { chart_look(s,c.view(),mut v,p) }
         }
@@ -432,19 +432,9 @@ fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-/// A quiet button that opens a menu below it.
-@inline
-fn card_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, items: || -> Vec<MenuItem>) {
-    action_icon(mut v,p,key,"chevron-down",label,.Quiet,.Popup(.Close),true)
-    v.describe(if s.popup.key == key { ui.EXPANDED } else { 0u8 },"")
-    opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } }
-}
-
 fn card_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, field: ui.TextField, which: ChartField) {
-    let spec = field_style(mut v,p,field.value == "")
-    spec.h = .Fixed { pt: 30.0 }
     v.row(key,ui.Box {}) { mut v =>
-        v.text_field("text",hint,field,spec) { move change => .Sheet(.ChartText { which, change: move change }) }
+        filled_field(mut v,p,hint,hint,field,false) { move change => .ChartText { which, change: move change } }
         v.on_key(.Enter,ui.Mods {},.Sheet(.Do(.ChartDone)))
         v.on_key(.Escape,ui.Mods {},.Sheet(.Do(.ChartReset)))
     }
@@ -461,9 +451,9 @@ priv fn legend_items(c: sheet_model.Chart) -> Vec<MenuItem> {
 priv fn chart_look(s: State, c: sheet_model.Chart, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
     v.row("words",ui.Box { h: .Fixed { pt: CARD_ROW }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
-        card_choice(mut v,p,s,"sheet-chart-legend","Legend") { legend_items(c) }
+        small_choice(mut v,p,s,"sheet-chart-legend","Legend",true) { legend_items(c) }
         let labels = c.plots.any({ plot => plot.series.any({ one => one.labels }) })
-        glyph(mut v,p,"labels","tag","Data labels",labels,.Sheet(.SetChart("labels",if labels { "false" } else { "true" })))
+        tool(mut v,p,"labels","sheet-labels","Data labels",labels,true,.Sheet(.SetChart("labels",if labels { "false" } else { "true" })))
         if !c.plots.is_empty() && !(c.plots[0].kind is .Pie(_)) {
             let bar = c.plots[0].kind is .Bar(_)
             card_field(mut v,p,"across",if bar { "Vertical axis title" } else { "Horizontal axis title" },g.chart.across,.Across)

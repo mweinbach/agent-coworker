@@ -1,0 +1,108 @@
+namespace harness
+
+priv fn list_params() -> protocol.ThreadListParams {
+    protocol.ThreadListParams { cwd: .None, project_id: .None, offset: .None, limit: .None }
+}
+
+priv fn draft(id: str) -> storage.RootThread {
+    storage.RootThread {
+        session: storage.SessionSummary {
+            session_id: id.clone(), title: "New thread", title_source: .Default, title_model: .None,
+            provider: .Anthropic, model: "test-model", created_at: "2026-01-01", updated_at: "2026-01-02",
+            message_count: 0, revision: 3, has_pending_ask: false, has_pending_approval: false,
+        },
+        working_directory: "/here", project_path: "/here", last_message_preview: "",
+        execution_state: .None, metadata: storage.ThreadMetadata { thread_id: id.clone() }, journal_tail: 1,
+    }
+}
+
+test "thread/list hides untouched drafts before counting or skipping, and keeps archived chats" {
+    let first = draft("a")
+    first.session.message_count = 1
+    let moved = draft("b")
+    moved.working_directory = "/original"
+    moved.session.title_source = .Manual
+    moved.session.title = "Renamed"
+    moved.last_message_preview = "Preview"
+    moved.metadata.pinned = true
+    moved.metadata.archived = true
+    moved.metadata.archived_at = .Some("2026-01-02")
+    moved.metadata.unread = true
+    moved.metadata.project_id = .Some("here")
+    moved.metadata.section_id = .Some("saved")
+    moved.journal_tail = 8
+    let other = draft("c")
+    other.project_path = "/elsewhere"
+    other.session.message_count = 1
+    let last = draft("d")
+    last.session.has_pending_ask = true
+    let p = list_params()
+    p.cwd = .Some("/here")
+    p.offset = .Some(1)
+    p.limit = .Some(1)
+    let page = thread_page("/here", p, [draft("0"), first, moved, other, last])?
+    assert page.total == 3 && page.threads.len() == 1
+    assert page.project_id is .None && page.sections.is_empty()
+    let t = page.threads[0]
+    assert t.id == "b" && t.title == "Renamed" && t.cwd == "/original" && t.preview == "Preview"
+    assert t.model_provider == "anthropic" && t.model == "test-model"
+    assert t.last_event_seq == 8 && t.status.kind == "notLoaded"
+    assert t.archived == .Some(true) && t.archived_at == .Some(.Some("2026-01-02"))
+    assert t.pinned == .Some(true) && t.unread && t.pinned_at == .Some(.None)
+    assert t.project_id == .Some(.Some("here")) && t.section_id == .Some(.Some("saved"))
+}
+
+test "thread/list keeps work in progress and pending questions in storage order" {
+    let running = draft("a")
+    running.execution_state = .Some(.Running)
+    let ended = draft("b")
+    ended.execution_state = .Some(.Completed)
+    let ask = draft("c")
+    ask.session.has_pending_ask = true
+    let approval = draft("d")
+    approval.session.has_pending_approval = true
+    let page = thread_page("/here", list_params(), [running, ended, ask, approval])?
+    assert page.total == 3 && page.threads.len() == 3
+    assert page.threads[0].id == "a" && page.threads[0].last_event_seq == 3
+    assert page.threads[1].id == "c" && page.threads[1].has_pending_ask == .Some(true)
+    assert page.threads[2].id == "d" && page.threads[2].has_pending_approval == .Some(true)
+}
+
+test "thread/list bounds the page even with extreme unsigned offsets and limits" {
+    let rows: Vec<storage.RootThread> = []
+    for i in 0..203 {
+        let row = draft("id-$i")
+        row.session.message_count = 1
+        rows.push(row)
+    }
+    let p = list_params()
+    let initial = thread_page("/here", p, rows)?
+    assert initial.total == 203 && initial.threads.len() == 200
+    p.limit = .Some(std.u64.MAX)
+    p.offset = .Some(1)
+    let page = thread_page("/here", p, rows)?
+    assert page.total == 203 && page.threads.len() == 200
+    assert page.threads[0].id == "id-1" && page.threads[199].id == "id-200"
+    p.offset = .Some(std.u64.MAX)
+    let past = thread_page("/here", p, rows)?
+    assert past.total == 203 && past.threads.is_empty()
+}
+
+priv fn refused(p: protocol.ThreadListParams) -> bool {
+    let _ = thread_page("/here", p, []) catch {
+        protocol.Fault { code, .. } => return code == protocol.error_codes.INVALID_PARAMS.to_i64()
+    }
+    false
+}
+
+test "thread/list rejects unsupported project and workspace selection and zero limit" {
+    let p = list_params()
+    p.cwd = .Some("/other")
+    assert refused(p)
+    p.cwd = .None
+    p.project_id = .Some("elsewhere")
+    assert refused(p)
+    p.project_id = .None
+    p.limit = .Some(0)
+    assert refused(p)
+}

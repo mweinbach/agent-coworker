@@ -1,0 +1,83 @@
+/// One protocol state per upgraded socket or sticky HTTP client. A failed initialize consumes
+/// nothing. A request cannot set its own transport or give itself access to another project.
+namespace server
+
+struct Peer {
+    pending: Option<harness.Job> = .None,
+    initialized: bool = false,
+    ready: bool = false,
+    muted: Vec<str> = [],
+    selected: bool = false,
+    http: bool = false,
+}
+
+fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> str fails { protocol.Fault } {
+    let .Initialize(p) = request else { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,"Expected initialize") }
+    let hello = p.trimmed() catch { wire.Invalid { .. } => fail harness.invalid("Invalid client info") }
+    let caps = hello.capabilities ?? protocol.ClientCapabilities { experimental_api: .None, tool_retry_lineage: .None, opt_out_notification_methods: .None }
+    peer.muted = caps.opt_out_notification_methods.clone() ?? []
+    peer.initialized = true
+    protocol.answer(id, .Initialize(protocol.InitializeResult {
+        protocol_version: protocol.JSONRPC_PROTOCOL_VERSION,
+        server_info: protocol.ServerInfo { name: "cowork", subprotocol: if peer.selected { .Some(protocol.WEBSOCKET_SUBPROTOCOL) } else { .None } },
+        capabilities: protocol.ServerCapabilities { experimental_api: true, tool_retry_lineage: if caps.tool_retry_lineage == .Some(true) { .Some(true) } else { .None } },
+        transport: protocol.ServerTransport { kind: if peer.http { .Http } else { .Websocket }, protocol_mode: .Jsonrpc },
+    }))
+}
+
+fn dispatch(home: harness.Home, mut peer: Peer, raw: str) -> Vec<str> needs { harness.Disk } {
+    let incoming = protocol.read(std.bytes.of_str(raw)) catch {
+        protocol.BadFrame { id, fault } => return [protocol.refuse(id,fault)]
+    }
+    match incoming {
+        .Notification { method, params } => {
+            if method == "initialized" && peer.initialized {
+                let v = params ?? loose.object([])
+                if (try wire.decode<protocol.NoParams>(v)).is_ok() { peer.ready = true }
+            }
+            []
+        }
+        .Request { id, method, params } => {
+            let init = method == "initialize"
+            if init && peer.initialized {
+                return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.ALREADY_INITIALIZED,"Already initialized"))]
+            }
+            if !init && !peer.ready {
+                return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.NOT_INITIALIZED,"Not initialized"))]
+            }
+            let typed = protocol.Request.of(method, params) catch { e => return [protocol.refuse(.Some(id.clone()), e)] }
+            if init {
+                let reply = accept(mut peer,id,typed) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                return [reply]
+            }
+            if typed is .TurnStart(p) {
+                if peer.http { return [protocol.refuse(.Some(id.clone()), harness.invalid("Use a WebSocket for turns."))] }
+                let work = harness.reserve(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                let result = protocol.answer(id,work.reply())
+                if !work.replay { peer.pending = .Some(work) }
+                return [result]
+            }
+            match (try harness.route(home,typed)) {
+                .Ok(answer) => [protocol.answer(id,answer)]
+                .Err(e) => [protocol.refuse(.Some(id.clone()),e)]
+            }
+        }
+        .Answer { .. } => []
+    }
+}
+
+/// Stickiness is local to this process. A socket owns its Peer on the stack and never uses
+/// a client-chosen HTTP id. Refuse a new id if every slot is in use.
+struct Clients {
+    peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
+}
+
+fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<str> needs { harness.Disk } {
+    let old = clients.peers.get_cloned(id)
+    if old.is_none() && clients.peers.len() >= 128 { return .None }
+    let peer = old ?? Peer { http: true }
+    let frames = dispatch(home, mut peer, raw)
+    if peer.initialized { clients.peers.insert(id.clone(), move peer) }
+    if frames.is_empty() { return .Some("") }
+    .Some(frames[0].clone())
+}

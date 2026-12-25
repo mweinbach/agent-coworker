@@ -1,0 +1,168 @@
+/// The server owns framing and the host decisions. The harness keeps the profile, VM, provider
+/// continuation and step budget together. For this local milestone there is no ambient sign-in.
+/// A loopback Responses endpoint supplied by the process is the only way to start a model run.
+namespace harness
+
+pub bundle Runtime = { Disk, tools.Effects, agent_program.HostTools, agent_program.RunningTurn, providers.CodexServers, std.tasks.Tasks, model_http.Tls, model_http.Connections }
+
+/// Delivery is scoped to one connection. A disconnect or a blocked writer ends the step.
+pub shareable service Delivery { fn publish(method: str, frame: str) -> bool; }
+
+pub struct Completion {
+    pub result: Finished,
+}
+
+priv struct Collected {
+    project: inference.TurnProjector,
+    items: Vec<protocol.TurnItem> = [],
+    remaining: u64 = 8_388_608,
+}
+
+priv fn Collected.emit(mut state: Collected, notices: [protocol.Notice]) needs { Delivery } {
+    for n in notices {
+        if state.remaining == 0 { break }
+        let next = protocol.announce(n)
+        if next.len() > state.remaining { state.remaining = 0; break }
+        state.remaining -= next.len()
+        if n is .ItemCompleted(item) { state.items.push(item.item.clone()) }
+        if !Delivery.publish(n.method(),next) { state.remaining = 0; break }
+    }
+}
+
+priv fn dispose(move sink: std.sync.Shared<std.sync.Mutex<Collected>>) { std.sync.Shared.release_mutex(move sink) }
+
+priv layer Events(move saved: std.sync.Shared<std.sync.Mutex<Collected>>): inference.StreamOutput needs { Delivery } {
+    defer dispose(move saved)
+    fn send(event: inference.StreamEvent) {
+        saved.with_mutex { mut s =>
+            let events = s.project.add(event)
+            s.emit(events)
+        }
+    }
+}
+
+priv fn message(id: str, role: inference.Role, content: inference.ContentBlock) -> inference.Message needs { std.sys.Clock } {
+    inference.Message { id: id.clone(), role, content: [content.clone()], created_at: config_core.iso_millis(std.sys.Clock.wall()) }
+}
+
+/// The provider gets a synthetic credential on the private loopback transport. Deliberately
+/// omit all proxy, profile and account state, even when the caller happens to be signed in.
+pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails { protocol.Fault } {
+    let .Some(url) = home.endpoint else { fail invalid("No model endpoint configured.") }
+    let spec = (config_core.ProviderSpecs.bundled() catch { _ => fail busy() }).of(.Openai)
+    let model = j.record.data.model.clone()
+    let ctx = tool_core.Context.local(home.cwd, home.root)
+    ctx.session_id = j.record.session_id.clone()
+    ctx.provider = j.record.data.provider.text().clone()
+    ctx.model = model.clone()
+    ctx.read_roots = [home.cwd.clone()]
+    ctx.strictness.yolo = home.sandboxed_writes
+    ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.sandboxed_writes {
+        .Some(["read","write","edit","grep","glob"])
+    } else { .Some(["read","grep","glob"]) }
+    let setup = tools.Setup {
+        ctx, settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto },
+        endpoint: inference.Endpoint.of(spec,.Some(url.clone()),model),
+    }
+    let history = j.history()?
+    let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(j.record.session_id,j.id) })
+    defer dispose(move sink)
+    let result = tools.with_turn<Result<Finished,protocol.Fault>>(setup) { turn =>
+        let messages = history.clone()
+        let prior = messages.len()
+        messages.push(message(fresh_id() ?? "user",.User,.Text { text: j.message.clone() }))
+        let text = ""
+        let success = false
+        let continuation: Option<inference.Continuation> = .None
+        let known = config_core.ModelsDevSnapshot.bundled() catch { _ => return .Err(busy()) }
+        let aws = providers.AwsLogin {}
+
+        // Validate every id in a batch before executing any of its calls. Bound the encoded
+        // conversation, including file contents that need to go back to the model.
+        let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        let budget: u64 = 16_777_216
+        for entry in messages {
+            let size = wire.encode<inference.Message>(entry).len()
+            if size > budget { return .Err(invalid("Conversation too large.")) }
+            budget -= size
+        }
+        for round in 1..17 {
+            let request = inference.StepRequest {
+                model: model.clone(), turn_id: j.id.clone(), base_url: .Some(url.clone()), api_key: .Some("offline-loopback"),
+                messages: messages.clone(), continuation: continuation.clone(), policy: inference.RequestPolicy { max_attempts: 1 },
+                system_prompt: "You are Cowork. Work only in the user's current project.",
+            }
+            turn.attach(mut request)
+            let response = provide { Events(sink.share()) } {
+                try providers.step(spec, request, known, model_http.ProxySettings.none(), mut aws, providers.Programs {})
+            }
+            sink.with_mutex { mut s =>
+                let events = s.project.end_step()
+                s.emit(events)
+            }
+            if sink.with_mutex({ mut s => s.remaining == 0 }) { return .Err(invalid("The event channel closed.")) }
+            let .Ok(step) = response else { return .Err(protocol.Fault.new(-32603, "Model step failed.")) }
+            if step.message.for_replay() is .Some(row) {
+                let size = wire.encode<inference.Message>(row).len()
+                if size > budget { return .Err(invalid("Conversation too large.")) }
+                budget -= size
+                messages.push(row)
+            }
+            continuation = step.continuation.clone()
+            let calls: Vec<tool_catalog.Call> = []
+            for block in step.message.content {
+                match block {
+                    .Text { text: fragment, .. } => text.push(fragment)
+                    .ToolCall { id, name, arguments, .. } => {
+                        calls.push(tool_catalog.Call { id: id.clone(), name: name.clone(), args: config_core.object_value(arguments) })
+                    }
+                    _ => {}
+                }
+            }
+            if calls.len() == 0 {
+                success = true
+                break
+            }
+            if calls.len() > 256 { return .Err(invalid("Too many tool requests.")) }
+            for call in calls {
+                if call.id == "" || call.id.len() > 512 || seen.contains(call.id) {
+                    return .Err(invalid("Invalid or repeated tool call id."))
+                }
+                seen.insert(call.id.clone())
+            }
+            // Feed one result at a time into the bounded history, so a long list of reads
+            // never retains the entire batch's untrusted file data.
+            for call in calls {
+                let batch = turn.replies([call.clone()])
+                if batch.len() != 1 { return .Err(busy()) }
+                let answer = batch[0].clone()
+                let bad = answer.answer.is_err()
+                let content: Vec<inference.ToolResultPart> = match answer.answer {
+                    .Ok(value) => value.parts()
+                    .Err(e) => {
+                        let message = if j.no_tools { "Tools are disabled for this turn." } else { e.message.clone() }
+                        [inference.ToolResultPart.Text { text: message }]
+                    }
+                }
+                let reply = message("${j.id}-${round}-${answer.id}",.Tool,.ToolResult {
+                    tool_call_id: answer.id.clone(), tool_name: .Some(answer.name.clone()), content, is_error: bad,
+                })
+                let size = wire.encode<inference.Message>(reply).len()
+                if size > budget { return .Err(invalid("Conversation too large.")) }
+                budget -= size
+                messages.push(reply)
+            }
+        }
+        .Ok(Finished { messages: [messages[i].clone() for i in prior..messages.len()], text, success })
+    } catch { _ => fail busy() }
+    let .Ok(done) = result else { fail protocol.Fault.new(-32603, "Model step failed.") }
+    done.items = sink.with_mutex { mut s => std.mem.take(mut s.items) }
+    Completion { result: done }
+}
+
+/// Command-line agents need a bidirectional, cancellable provider bridge, never implicit access.
+pub layer DenyNativeTools: agent_program.HostTools {
+    fn run(_name: str, _arguments: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.text("Program tools disabled") }
+    fn approves(_method: str, _params: std.json.Value) -> bool { false }
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
+}

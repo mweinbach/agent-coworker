@@ -102,6 +102,24 @@ pub fn Loopback.serve(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net
     std.sync.Channel.close_drain(move waiting) { move c => c.close() }
 }
 
+/// For a long-lived service, bound the number of concurrent handlers.
+pub fn Loopback.serve_pool(l: Loopback, each: |mut Caller| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // Keep a fixed set of acceptors. The kernel queue applies backpressure and completed
+    // calls never leave a task handle behind on a long-lived server.
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..16 {
+            tasks.push(fork {
+                while l.next() is .Some(c) {
+                    each(mut c)
+                    c.close()
+                }
+            })
+        }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
 pub fn Caller.close(move c: Caller) needs { std.sys.Net } {
     let Caller { fd, .. } = move c
     std.sys.Net.close_quiet(move fd)
@@ -132,14 +150,14 @@ pub fn Caller.head(mut c: Caller) -> Option<Asked> needs { std.sys.Net, std.sys.
     .Some(Asked { method: h.method, path: target[0..mark].clone(), query, headers })
 }
 
-priv fn Caller.drop_first(mut c: Caller, n: u64) {
+fn Caller.drop_first(mut c: Caller, n: u64) {
     let rest = std.bytes.Bytes.new()
     rest.push_bytes(c.got.view_of()[n..])
     c.got = rest
 }
 
 /// Reads on. False if the caller left or took too long.
-priv fn Caller.more(mut c: Caller, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Caller.more(mut c: Caller, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     (try socket_read(c.fd, mut c.got, .Some(until))) is .Ok(true)
 }
 
@@ -218,7 +236,7 @@ pub fn Caller.finish(c: Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
     let _ = c.wrote(out)
 }
 
-priv fn Caller.wrote(c: Caller, out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Caller.wrote(c: Caller, out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     (try socket_write(c.fd, out, std.sys.Clock.now() + WRITE_NS)) is .Ok(_)
 }
 

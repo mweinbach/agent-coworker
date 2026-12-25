@@ -106,6 +106,8 @@ Workspace {
         "file_tools",
         "pdf_tools",
         "tools",
+        "harness",
+        "server",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

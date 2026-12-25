@@ -1,0 +1,24 @@
+/// Persistent thread state and turns shared by the local server and future clients.
+Package {
+    name: "harness"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "loose" }
+        Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "protocol" }
+        Dep { name: "providers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "tool_catalog", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tools", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env]
+}

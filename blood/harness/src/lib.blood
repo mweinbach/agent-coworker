@@ -1,0 +1,12 @@
+/// The owner of session state. Wire framing and listening sockets belong to server.
+/// For the first stage a thread belongs to exactly one workspace.
+/// Clients cannot supply the root of the store.
+namespace harness
+
+pub struct Home { pub cwd: str, pub root: str, pub sandboxed_writes: bool = false, pub endpoint: Option<str> = .None, pub model: str, pub provider: protocol.ProviderId }
+
+pub fn fresh_id() -> str needs { std.sys.Random } fails { protocol.Fault } {
+    let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail protocol.Fault.new(-32603,"Could not allocate an id") }
+    let hex = std.enc.hex_str(random)
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..]}"
+}

@@ -34,7 +34,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
-| 8 | `cowork-harness`, `cowork-server` | 183,400 |
+| 8 | `cowork-harness`, `cowork-server`. Started. The first local turns run in Blood | 183,400 |
 | 9 | `cowork-cli`, `cowork-release` | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
@@ -342,6 +342,15 @@ The 61 built-in entries include separate thread operations and both memory confi
 6. Step 8 owns delivery of thread commands and agent events, resolution of the actual workspace and Git roots, children and their cancellation, routing, budget and charging through `agent_tools` and `workflow_tools.Control`. Omit unavailable definitions. Use the memory store and the filtered skill index of the same session when building prompts and saving history. Client event delivery, the inference loop and persistence are still harness work. Settings and the native preview window are app work.
 
 ### 8. Harness and server
+
+**8a. Local development server.** [Build and test it](../blood/README.md#try-the-local-server). The desktop and mobile builds still start Rust.
+
+- `server` owns the loopback socket, browser token, HTTP and WebSocket framing, initialization and per-client notification preferences. A WebSocket can run one turn at a time. HTTP clients can manage threads with a sticky client id.
+- `harness` owns the workspace and the session store. It can start, list, read, resume, rename, pin and archive threads. It reserves a text turn and its client message id in SQLite before calling a tool. Saving the conversation, projected items and final status uses that revision. A repeat can read the result after a restart. Reusing the id with different arguments fails. A claim interrupted by a process crash needs recovery before more work can run on that thread.
+- The first inference loop streams local Responses events and uses one `tools.with_turn` across the model steps. Only file tools are available. The developer opts into writes at startup. A turn can disable tools even with writes enabled. The session store lives in a separate test home while we check compatibility.
+- The development server limits a thread list page to 200 and returns the full count. Request subsequent pages with `offset`. The Rust default has no limit. Browser Origins, external binds and sidecars are disabled for this milestone. Model calls require an explicit numeric loopback endpoint. Unsupported requests return protocol faults.
+
+**Next.** Wire the existing approval, question and cancellation paths into live sessions. Add interruption and restart recovery, replay of journal events, context management, the provider and sign-in routes, the other tool hosts and child sessions. Finish the workspace, filesystem and browser routes and run the rest of the integration suite. Keep durable Task mode out of the port.
 
 This is where Blood takes over. We build a complete Blood `cowork-server` from the packages in steps 2 to 7 and swap the whole program.
 

@@ -1,0 +1,66 @@
+namespace server
+
+// Match the default handshake in cowork-server's desktop_sidecar_seams.rs.
+test "initialize keeps the desktop client's explicit capability flags" {
+    let raw = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"cowork-desktop","title":"Cowork Desktop","version":"0.1.0"},"capabilities":{"experimentalApi":false,"toolRetryLineage":true}}}"#
+    let protocol.Incoming.Request { id, method, params } = protocol.read(std.bytes.of_str(raw))? else { assert false; return }
+    assert id == .Number(1)
+    let protocol.Request.Initialize(p) = protocol.Request.of(method, params)? else { assert false; return }
+    let init = p.trimmed()?
+    assert init.client_info.name == "cowork-desktop"
+    let .Some(caps) = init.capabilities else { assert false; return }
+    assert caps.experimental_api == .Some(false)
+    assert caps.tool_retry_lineage == .Some(true)
+    assert caps.opt_out_notification_methods.is_none()
+}
+
+test "initialize trims client and opt-out names and preserves legacy false flags" {
+    let raw = r#"{"id":"m","method":"  initialize  ","params":{"clientInfo":{"name":" mobile "},"capabilities":{"experimentalApi":false,"toolRetryLineage":false,"optOutNotificationMethods":[" item/reasoning/delta ","turn/completed "]}}}"#
+    let protocol.Incoming.Request { id, method, params } = protocol.read(std.bytes.of_str(raw))? else { assert false; return }
+    assert id == .Text("m")
+    let protocol.Request.Initialize(p) = protocol.Request.of(method, params)? else { assert false; return }
+    let init = p.trimmed()?
+    assert init.client_info.name == "mobile"
+    let .Some(caps) = init.capabilities else { assert false; return }
+    assert caps.experimental_api == .Some(false)
+    assert caps.tool_retry_lineage == .Some(false)
+    assert caps.opt_out_notification_methods == .Some(["item/reasoning/delta", "turn/completed"])
+}
+
+test "initialize rejects malformed capabilities as invalid params" {
+    for raw in [
+        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"cli"},"capabilities":{"experimentalApi":"false"}}}"#,
+        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"cli"},"capabilities":{"optOutNotificationMethods":["   "]}}}"#,
+    ] {
+        let protocol.Incoming.Request { method, params, .. } = protocol.read(std.bytes.of_str(raw))? else { assert false; return }
+        let code = try { let _ = protocol.Request.of(method, params)?; 0 } catch { protocol.Fault { code, .. } => code }
+        assert code == -32602
+    }
+}
+
+test "initialized accepts omitted or empty params and rejects extra fields" {
+    for raw in [r#"{"method":"initialized"}"#, r#"{"method":"initialized","params":{}}"#] {
+        let protocol.Incoming.Notification { method, params } = protocol.read(std.bytes.of_str(raw))? else { assert false; return }
+        assert protocol.Request.of(method, params)? is .Initialized(_)
+    }
+    let raw = r#"{"method":"initialized","params":{"unexpected":1}}"#
+    let protocol.Incoming.Notification { method, params } = protocol.read(std.bytes.of_str(raw))? else { assert false; return }
+    let code = try { let _ = protocol.Request.of(method, params)?; 0 } catch { protocol.Fault { code, .. } => code }
+    assert code == -32602
+}
+
+test "strict RPC envelopes preserve only valid request ids on rejection" {
+    for (raw, expected) in [
+        (r#"{"id":7,"jsonrpc":"2.0","method":"initialize","params":{}}"#, Option.Some(protocol.FrameId.Number(7))),
+        (r#"{"id":"a","method":"   "}"#, .Some(protocol.FrameId.Text("a"))),
+        (r#"{"id":"r","result":null,"error":{"code":-1,"message":"no"}}"#, .Some(protocol.FrameId.Text("r"))),
+        (r#"{"id":1.5,"method":"initialize"}"#, .None),
+        (r#"{"method":"initialized","extra":true}"#, .None),
+        (r#"[{"id":1,"method":"initialize"}]"#, .None),
+    ] {
+        let code = try { let _ = protocol.read(std.bytes.of_str(raw))?; 0 } catch {
+            protocol.BadFrame { id, fault } => { assert id == expected; fault.code }
+        }
+        assert code == -32600
+    }
+}

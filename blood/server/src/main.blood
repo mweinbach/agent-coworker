@@ -1,0 +1,111 @@
+/// A loopback-only development entry for the Blood server. No external listeners, saved tasks,
+/// credential discovery or implicit home directory. Only start this binary with an explicit root.
+namespace server
+
+priv struct Args {
+    cwd: str = "",
+    port: u16 = 0,
+    yolo: bool = false,
+}
+
+priv fn options(args: [str]) -> Option<Args> {
+    let parsed = Args {}
+    let i: u64 = 0
+    while i < args.len {
+        let flag = args[i]
+        i += 1
+        if flag == "--json" { continue }
+        if flag == "--yolo" { parsed.yolo = true; continue }
+        if i == args.len { return .None }
+        let value = args[i]
+        i += 1
+        match flag {
+            "--dir" => parsed.cwd = value.clone()
+            "--host" => if value != "127.0.0.1" && value != "localhost" { return .None }
+            "--port" => {
+                let n = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+                if n > 65535 { return .None }
+                parsed.port = n.to_u16()
+            }
+            _ => return .None
+        }
+    }
+    if parsed.cwd == "" { return .None }
+    .Some(parsed)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys } {
+        let argv = std.os.args()
+        run(argv.view_of())
+    }
+}
+
+/// CLI arguments are passed in by the process entry point.
+pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
+    std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys } {
+    let .Some(args) = options(argv) else {
+        std.sys.Stdio.eprintln("usage: cowork-server --dir WORKSPACE [--host 127.0.0.1] [--port N] [--json] [--yolo]")
+        return 2
+    }
+    let env = std.sys.Env.snapshot()
+    let workspace = config.canonicalize(args.cwd)
+    if workspace == "" || !(try std.sys.Fs.list(workspace)).is_ok() { return 2 }
+    let .Some(base) = env.get("COWORK_HOME_OVERRIDE") else {
+        std.sys.Stdio.eprintln("Set COWORK_HOME_OVERRIDE to a separate development home.")
+        return 2
+    }
+    if base.trim() == "" { return 2 }
+    let dirs = config.CoworkPaths.of_home(base)
+    dirs.create() ?? return 1
+    let home = harness.Home { endpoint: local_endpoint(env.get("OPENAI_BASE_URL")), sandboxed_writes: args.yolo, root: dirs.root.clone(), cwd: workspace.clone(), provider: .Openai, model: "gpt-5.4" }
+    harness.check(home) ?? return 1
+    let peers = std.sync.Shared.new_mutex<Clients>(Clients {})
+    defer std.sync.Shared.release_mutex(move peers)
+    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
+    let server = model_http.Loopback.open_at(args.port) ?? return 1
+    defer model_http.Loopback.close(move server)
+    let url = "http://127.0.0.1:${server.port}"
+    let start = loose.object([
+        ("type",loose.text("server_listening")), ("cwd",loose.text(workspace)), ("host",loose.text("127.0.0.1")),
+        ("port",std.json.Value.from_u64(server.port.to_u64())), ("url",loose.text(url)),
+        ("wsUrl",loose.text("ws://127.0.0.1:${server.port}/ws")), ("rpcUrl",loose.text("${url}/rpc")),
+        ("browserAccessToken",loose.text(token)),
+    ])
+    std.sys.Stdio.write_out("${start.encode()}\n") ?? return 1
+    provide { tool_core.NoHost } {
+        provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
+            provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    scope {
+                        let listening = fork {
+                            server.serve_pool { mut c => handle(mut c, server.port, home, token, peers) }
+                        }
+                        loop {
+                            let input = std.bytes.Bytes.new()
+                            if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break }
+                        }
+                        std.tasks.scope_token().cancel()
+                        listening.join_ok()
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// A developer can point an isolated workspace at a local Responses process. Accept a numeric
+/// port on the exact loopback address only. No userinfo, alternate host syntax or query allowed.
+fn local_endpoint(raw: Option<str>) -> Option<str> {
+    let .Some(url) = raw else { return .None }
+    let prefix = "http://127.0.0.1:"
+    if !url.starts_with(prefix) { return .None }
+    let rest = url[prefix.len()..]
+    let i = rest.find("/") ?? rest.len()
+    if i == 0 || i > 5 || (i < rest.len() && !(rest[i..] is "/v1" | "/v1/" | "/")) { return .None }
+    for j in 0..i { if rest.byte(j) < '0' || rest.byte(j) > '9' { return .None } }
+    let port = std.num.parse_u64(rest[0..i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port == 0 || port > 65535 { return .None }
+    .Some(url.clone())
+}

@@ -1,0 +1,48 @@
+/// The single-workspace server's policy for `thread/list`.
+namespace harness
+
+priv const MAX_PAGE: u64 = 200
+
+/// Pass the rows from `db.root_threads(.Some(cwd))`. Storage already orders them by
+/// updated_at descending, then session_id ascending. Count all visible rows but
+/// copy only those on the page. The client's offset and limit can each be u64.MAX.
+pub fn thread_page(cwd: str, p: protocol.ThreadListParams, rows: Vec<storage.RootThread>) -> protocol.ThreadListResult fails { protocol.Fault } {
+    if p.cwd is .Some(path) && path != cwd { fail invalid("This server belongs to another workspace.") }
+    if p.project_id.is_some() { fail invalid("Project selection isn't available on this server.") }
+    if p.limit == .Some(0) { fail invalid("thread/list limit must be greater than 0") }
+
+    let offset = p.offset ?? 0
+    let limit = std.num.min(p.limit ?? MAX_PAGE, MAX_PAGE)
+    let threads: Vec<protocol.Thread> = []
+    let total: u64 = 0
+    for row in rows {
+        // A thread moved to this project keeps its original execution directory.
+        if row.project_path != cwd || !listed(row) { continue }
+        if total >= offset && threads.len() < limit { threads.push(stored_thread(row)) }
+        total += 1
+    }
+    protocol.ThreadListResult { threads, total, project_id: .None, sections: [] }
+}
+
+/// Like the Rust registry, hide untouched drafts. Archived chats are still listed.
+priv fn listed(row: storage.RootThread) -> bool {
+    let s = row.session
+    s.message_count > 0 || s.title_source != .Default || s.has_pending_ask || s.has_pending_approval
+        || (row.execution_state ?? .Completed).needs_owner()
+}
+
+priv fn stored_thread(row: storage.RootThread) -> protocol.Thread {
+    let s = row.session
+    let m = row.metadata
+    protocol.Thread {
+        id: s.session_id.clone(), title: s.title.clone(), preview: row.last_message_preview.clone(),
+        model_provider: s.provider.text().clone(), model: s.model.clone(), cwd: row.working_directory.clone(),
+        created_at: s.created_at.clone(), updated_at: s.updated_at.clone(), message_count: s.message_count,
+        last_event_seq: std.num.max(s.revision, row.journal_tail),
+        has_pending_ask: .Some(s.has_pending_ask), has_pending_approval: .Some(s.has_pending_approval),
+        status: protocol.ThreadStatus { kind: "notLoaded" }, unread: m.unread,
+        pinned: .Some(m.pinned), pinned_at: .Some(m.pinned_at.clone()),
+        archived: .Some(m.archived), archived_at: .Some(m.archived_at.clone()),
+        project_id: .Some(m.project_id.clone()), section_id: .Some(m.section_id.clone()),
+    }
+}

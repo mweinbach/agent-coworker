@@ -1,0 +1,25 @@
+namespace server
+
+test "local development accepts only an explicit loopback Responses endpoint" {
+    let ok = "http://127.0.0.1:12345/v1"
+    assert local_endpoint(.Some(ok.clone())) == .Some(ok)
+    for s in ["http://127.0.0.1:65536", "https://127.0.0.1:8080", "http://localhost:443", "http://127.0.0.1:0",
+        "http://127.0.0.1:80@elsewhere", "http://127.0.0.1:1234/v1?x", "https://api.openai.com/v1"] {
+        assert local_endpoint(.Some(s.clone())).is_none()
+    }
+}
+
+test "one HTTP id cannot initialize another client's peer" {
+    provide { std.sys.Host } {
+        let clients = Clients {}
+        let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "local" }
+        let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#
+        let notify = r#"{"method":"initialized","params":{}}"#
+        let before = r#"{"id":2,"method":"thread/list","params":{}}"#
+        assert (post(home,mut clients,"a",init) ?? "").contains("protocolVersion")
+        assert post(home,mut clients,"a",notify) == .Some("")
+        assert (post(home,mut clients,"b",before) ?? "").contains("Not initialized")
+        assert clients.peers.len() == 1
+        assert (post(home,mut clients,"a",init) ?? "").contains("Already initialized")
+    }
+}

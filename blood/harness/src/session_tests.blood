@@ -1,0 +1,44 @@
+namespace harness
+
+priv fn local(root: str) -> Home {
+    Home { cwd: root.clone(), root: root.clone(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+}
+
+test "reserve before tools, reject a second writer and replay only the same request after reopening the database" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let .ThreadStart(created) = route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .Some("one"),
+        }))? else { assert false; return }
+        let p = protocol.TurnStartParams { thread_id: created.thread.id.clone(), client_message_id: .Some("a"),
+            input: .Text("please save"), references: .None, retry: .None, tools: .None }
+        let work = reserve(home,p)?
+        assert !work.replay
+        let again = reserve(home,p)?
+        assert again.replay && again.id == work.id && again.current_status == "inProgress"
+        let different = p.clone()
+        different.client_message_id = .Some("b")
+        assert (try reserve(home,different)).is_err()
+        different.client_message_id = p.client_message_id.clone()
+        different.input = .Text("something else")
+        assert (try reserve(home,different)).is_err()
+        let result = Finished { messages: [], text: "All done", success: true,
+            items: [protocol.TurnItem.AgentMessage { id: "assistant", text: "All done", annotations: .None }] }
+        save(home,work,result)?
+        assert (try save(home,work,result)).is_err()
+        let final = reserve(home,p)?
+        assert final.id == work.id && final.replay && final.current_status == "completed"
+        let .TurnStart(recall) = final.reply() else { assert false; return }
+        assert recall.turn.items.len() == 1
+        assert recall.turn.items[0].encode().contains("All done")
+        let other = home.clone()
+        other.cwd = "other"
+        assert (try reserve(other,p)).is_err()
+        let second = reserve(home,protocol.TurnStartParams { thread_id: p.thread_id.clone(), client_message_id: .None,
+            input: .Text("next"), references: .None, retry: .None, tools: .Some(.Nothing) })?
+        assert second.no_tools && !second.replay && second.id != work.id
+        save(home,second,Finished { messages: [], text: "", success: false })?
+    }
+}

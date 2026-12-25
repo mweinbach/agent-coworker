@@ -1,0 +1,123 @@
+/// Use the existing session store under the explicit test home.
+/// Each write uses the revision we read. Never trust a request for a second project.
+namespace harness
+
+pub bundle Disk = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+
+pub fn invalid(why: str) -> protocol.Fault { protocol.Fault.new(protocol.error_codes.INVALID_PARAMS, why) }
+
+priv fn no_session() -> protocol.Fault { invalid("Thread not found") }
+
+pub fn busy() -> protocol.Fault { protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not save or read session state.") }
+
+priv fn check_scope(h: Home, requested: Option<str>) fails { protocol.Fault } {
+    if requested is .Some(path) && path != h.cwd { fail invalid("This server belongs to another workspace.") }
+}
+
+/// Prove the store works before publishing the port.
+pub fn check(home: Home) needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let totals = db.journal_totals() catch { _ => fail busy() }
+    if totals.failed_threads != 0 { fail busy() }
+}
+
+fn require(mut db: storage.SessionDb, home: Home, id: str) -> storage.SessionRecord needs { std.sys.Fs } fails { protocol.Fault } {
+    let result = db.session(id) catch { _ => fail busy() }
+    let .Some(row) = result else { fail no_session() }
+    if row.data.working_directory != home.cwd || row.data.parent_session_id.is_some() { fail no_session() }
+    row
+}
+
+priv fn summary(mut db: storage.SessionDb, row: storage.SessionRecord) -> protocol.Thread needs { std.sys.Fs } fails { protocol.Fault } {
+    let m = db.metadata(row.session_id) catch { _ => fail busy() }
+    let flags = m ?? storage.ThreadMetadata { thread_id: row.session_id.clone() }
+    let d = row.data.clone()
+    protocol.Thread {
+        id: row.session_id.clone(), title: d.title.clone(), preview: d.last_message_preview.clone() ?? "",
+        model_provider: d.provider.text().clone(), model: d.model.clone(), cwd: d.working_directory.clone(),
+        created_at: d.created_at.clone(), updated_at: d.updated_at.clone(), message_count: row.message_count,
+        last_event_seq: db.journal_tail(row.session_id) catch { _ => fail busy() },
+        status: protocol.ThreadStatus { kind: if running(row.data) { "active" } else { "idle" } }, unread: flags.unread,
+        has_pending_ask: .Some(d.has_pending_ask), has_pending_approval: .Some(d.has_pending_approval),
+        pinned: .Some(flags.pinned), pinned_at: .Some(flags.pinned_at.clone()), archived: .Some(flags.archived),
+        archived_at: .Some(flags.archived_at.clone()), project_id: .Some(flags.project_id.clone()), section_id: .Some(flags.section_id.clone()),
+    }
+}
+
+priv fn read_back(t: protocol.Thread, turns: Option<Vec<protocol.Turn>>) -> protocol.Reply {
+    let protocol.Thread { id, title, preview, model_provider, model, cwd, created_at, updated_at, message_count,
+        last_event_seq, has_pending_ask, has_pending_approval, status, pinned, pinned_at, archived, archived_at, project_id, section_id, unread } = t.clone()
+    let thread = protocol.HistoryThread { id, title, preview, model_provider, model, cwd, created_at, updated_at, message_count,
+        last_event_seq, has_pending_ask, has_pending_approval, status, pinned, pinned_at, archived, archived_at, project_id, section_id, unread, turns: turns.clone() }
+    .ThreadRead(protocol.ThreadReadResult { thread, cowork_snapshot: .None, journal_tail_seq: .Some(last_event_seq), replay_health: .None })
+}
+
+priv fn start(home: Home, mut db: storage.SessionDb, p: protocol.ThreadStartParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    check_scope(home, p.cwd)?
+    if p.client_thread_id.is_some() { fail invalid("Client-selected ids aren't supported yet.") }
+    let id = fresh_id()?
+    let now = config.now_iso()
+    let provider = home.provider
+    if p.provider is .Some(requested) { provider = protocol.ProviderId.parse(requested) ?? fail invalid("Unknown provider") }
+    if provider != .Openai { fail invalid("The offline server supports OpenAI Responses only.") }
+    if p.model is .Some(name) && name.len() > 512 { fail invalid("Model name too long.") }
+    let data = storage.SessionData { provider_state: .Some(initial_state()), provider, title: "New thread", model: p.model.clone() ?? home.model.clone(),
+        working_directory: home.cwd.clone(), created_at: now.clone(), updated_at: now.clone(), enable_mcp: false }
+    let change = storage.SessionChange { session_id: id.clone(), event_type: "session.created", data }
+    if p.creation_key is .Some(key) {
+        let made = db.create_once(key, change) catch { _ => fail busy() }
+        id = made.thread_id.clone()
+    } else {
+        let revision = db.save_session(change, .Some(0)) catch { _ => fail busy() }
+        if revision.is_none() { fail busy() }
+    }
+    let row = require(mut db, home, id)?
+    .ThreadStart(protocol.ThreadResult { thread: summary(mut db, row)? })
+}
+
+priv fn list(home: Home, mut db: storage.SessionDb, p: protocol.ThreadListParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    check_scope(home, p.cwd)?
+    let rows = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
+    .ThreadList(thread_page(home.cwd, p, rows.threads)?)
+}
+
+pub fn route(home: Home, request: protocol.Request) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    match request {
+        .ThreadStart(p) => start(home, mut db, p)?
+        .ThreadList(p) => list(home, mut db, p)?
+        .ThreadRead(p) => {
+            let row = require(mut db, home, p.thread_id)?
+            let turns: Option<Vec<protocol.Turn>> = if p.include_turns == .Some(true) { .Some(saved_turns(row.data)) } else { .None }
+            read_back(summary(mut db, row)?, turns)
+        }
+        .ThreadResume(p) => {
+            let row = require(mut db, home, p.thread_id)?
+            .ThreadResume(protocol.ThreadResumeResult { thread: summary(mut db, row)?, replay_health: .None })
+        }
+        .ThreadPinnedSet(p) => {
+            let row = require(mut db, home, p.thread_id)?
+            let _ = db.update_metadata(p.thread_id, storage.MetadataPatch { pinned: .Some(p.pinned) }) catch { _ => fail busy() }
+            .ThreadPinnedSet(protocol.ThreadResult { thread: summary(mut db, row)? })
+        }
+        .ThreadArchivedSet(p) => {
+            let row = require(mut db, home, p.thread_id)?
+            let _ = db.update_metadata(p.thread_id, storage.MetadataPatch { archived: .Some(p.archived) }) catch { _ => fail busy() }
+            .ThreadArchivedSet(protocol.ThreadResult { thread: summary(mut db, row)? })
+        }
+        .SessionTitleSet(p) => {
+            let row = require(mut db, home, p.thread_id)?
+            if running(row.data) { fail invalid("Finish the current turn before renaming this session.") }
+            if p.title.trim() == "" { fail invalid("A title is required.") }
+            row.data.title = p.title.trim()
+            row.data.title_source = .Manual
+            row.data.updated_at = config.now_iso()
+            let save = storage.SessionChange { session_id: p.thread_id.clone(), event_type: "session_title", data: row.data.clone() }
+            if (db.save_session(save, .Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+            .SessionTitleSet(protocol.SessionTitleSetResult { event: protocol.SessionInfoNotice { title: row.data.title.clone() } })
+        }
+        _ => fail protocol.Fault.new(protocol.error_codes.METHOD_NOT_FOUND, "This method is not implemented by the Blood server yet.")
+    }
+}

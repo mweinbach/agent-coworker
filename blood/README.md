@@ -136,6 +136,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
 | `memory_tools/` | `memory_tools` | `crates/cowork-tools/` | Persistent memory, daily files and conversation recall |
 | `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
+| `harness/` | `harness` | `crates/cowork-harness/` | Started. Workspace, session and turn lifecycle, local Responses loop |
+| `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP and WebSocket server |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
@@ -216,6 +218,29 @@ The tests in `mcp/` talk to made-up servers: small shell scripts, and HTTP serve
 Run `cargo test --locked -p cowork-tools` at the root and `blood test tools/` from here. To compare an individual family, include its package in the same Blood command. The generators `crates/cowork-tools/tests/blood_*.rs` check recorded inputs and answers under `tests/fixtures/interop/`. The Office and macro tests also use the files created by the Office tests. Review any change to an expected answer against both implementations before regenerating it.
 
 The registry test compares 61 built-in entries across the roles, including the names of the thread operations. The Rust fixture also contains the two old wrappers. Plans now supply either a provider's own helpers or the helpers defined in `program_tools`. A restricted session cannot activate a name that its role excluded. The descriptions and schemas for native Office, VBA and PDF describe the engines that run here. Each package lists the differences and limits at the top of its main module.
+
+## Try the local server
+
+Step 8a is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+scratch=$(mktemp -d)
+(cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
+COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" bun run test \
+  --test-name-pattern='serves /cowork/health|enforces WebSocket subprotocol|supports sticky loopback|streams turn/start|disables tools' \
+  ./test/rust-server.http-and-rpc.integration.test.ts \
+  ./test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
+```
+
+The five tests cover the Origin gate, negotiation and malformed messages, HTTP session isolation, streaming an actual write with a cold restart, and tool suppression and replay. Remove the temporary binary and directory afterwards. To start a server yourself, keep standard input open. EOF shuts it down.
+
+```sh
+mkdir "$scratch/work" "$scratch/home"
+COWORK_HOME_OVERRIDE="$scratch/home" "$scratch/cowork-server" --dir "$scratch/work" --host 127.0.0.1 --port 0 --json
+```
+
+The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account. By default the model can read and search the workspace. Pass `--yolo` only in a workspace where the model can also write and edit without confirmation.
 
 ## Try a provider for real
 

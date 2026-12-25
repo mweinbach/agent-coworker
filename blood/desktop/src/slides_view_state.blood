@@ -1,0 +1,739 @@
+/// What the presentation editor shows and what its actions do. The deck itself lives in a [[SlideDesk]] on another thread. An
+/// edit is sent there, and actions that come before its answer wait for it, so each one sees what the last one did.
+namespace desktop
+
+const THUMB_PIXELS: u64 = 264
+/// Thumbnails around the visible ones that are drawn ahead, and those that are kept.
+const THUMBS_AHEAD: u64 = 12
+const THUMBS_KEPT: u64 = 60
+const THUMBS_IN_HAND: u64 = 3
+
+// A default can't be a tuple.
+fn first_stage() -> (f32,f32) { (640.0,420.0) }
+fn no_pan() -> (f64,f64) { (0.0,0.0) }
+
+struct SlideThumb { image: ui.ImageId = ui.ImageId.none(), fresh: Option<drawing.Picture> = .None, stamp: u64, number: u64 }
+
+struct Slides {
+    file: SlidesFile = SlidesFile {},
+    facts: DeckFacts = DeckFacts {},
+    /// The slide that is open, and those chosen in the list.
+    current: str = "",
+    picked: Vec<str> = [],
+    /// The selected shapes on it, in the order in which they were chosen.
+    selected: Vec<str> = [],
+    /// The last picture of a slide, and its texture.
+    view: Option<DrawnView> = .None,
+    image: ui.ImageId = ui.ImageId.none(),
+    image_slide: str = "",
+    /// What the last drawing was asked for, and whether it is still on its way.
+    asked: str = "",
+    asked_id: u64 = 0,
+    drawing: bool = false,
+    thumbs: Vec<(str,SlideThumb)> = [],
+    /// Thumbnails on their way.
+    asked_thumbs: Vec<str> = [],
+    dropped: Vec<ui.ImageId> = [],
+
+    outbox: Vec<SlideAsk> = [],
+    /// Edits that have no answer yet, and the actions that wait for them.
+    waiting: u64 = 0,
+    /// Answers that are still to come, and how many of those are about a deck that is closed.
+    owed: u64 = 0,
+    skip: u64 = 0,
+    later: Vec<SlidesAction> = [],
+
+    typing: Option<SlideTyping> = .None,
+    /// Typing ends with the next answer, or its words are in the deck then and it goes on.
+    ending: bool = false,
+    committing: bool = false,
+    keep_others: bool = false,
+    /// The place in the text to go back to, once typing goes on.
+    resume: Option<(u64,u64)> = .None,
+    /// Where the pointer started typing.
+    typing_from: Option<(f64,f64)> = .None,
+    gesture: Option<SlideGesture> = .None,
+    pointer: ui.PointerCursor = .Default,
+
+    notes: SlideNotes = SlideNotes {},
+    error: str = "",
+    /// Size of the canvas and of the list, in points, and the pixels of a point.
+    stage: (f32,f32) = first_stage(),
+    list_h: f32 = 560.0,
+    scale: f64 = 1.0,
+    /// Magnification over the size that fits, and how far the slide is moved then.
+    zoom: f64 = 1.0,
+    pan: (f64,f64) = no_pan(),
+    list: Option<ui.VList> = .None,
+    /// Where dragged slides would go in the list.
+    drop_at: Option<u64> = .None,
+    clip: SlidesClip = SlidesClip {},
+    focus: SlidesFocus = .Stay,
+}
+
+/// Where the keyboard goes next.
+@derive(Copy,Eq)
+enum SlidesFocus { Stay, Stage }
+
+struct SlideNotes { slide: str = "", before: str = "", text: str = "", focused: bool = false }
+
+enum SlidesAction {
+    /// Edits as they are, for menus. New things are selected or opened.
+    Run { ops: Vec<std.json.Value>, then: SlideThen },
+    /// An edit of all selected shapes.
+    Arrange(std.json.Value),
+    Order(str), Group, Ungroup, Duplicate, Delete, Nudge(f64,f64), SelectAll, SelectNext(bool), TypeInSelected,
+    AddShape(str), AddLine(bool), AddText, AddTable, AddChart(str),
+    Format(std.json.Value), Toggle(str), Paint { line: bool, color: str },
+    TurnRight,
+    Choose(u64), Pick { index: u64, through: bool }, Extend(bool), Go(u64),
+    ListWheel(f32), DragSlides { from: u64, to: Option<u64>, done: bool },
+    NewSlide, DuplicateSlides, DeleteSlides, HideSlides(bool), MoveSlide(bool), MoveSlides(u64),
+    Undo, Redo,
+    Stage(ui.InputEvent),
+    /// Goes on typing after an edit.
+    Resume { of: slide_files.WordsOf, anchor: u64, focus: u64 },
+    Notes(str), NotesFocus(bool),
+    Copy(bool), Paste(bool), Pasted { text: str, plain: bool, own: bool }, PastedPicture(Vec<u8>), PastedFiles(Vec<str>),
+    ChoosePicture,
+    Zoom(i32), DismissError, Escape,
+    File(SlidesFileAction),
+}
+
+fn Slides.is_open(d: Slides) -> bool { d.file.path != "" }
+
+fn Slides.index(d: Slides) -> u64 { d.facts.slides.find_index { s => s.id == d.current } ?? 0 }
+
+fn Slides.has_slide(d: Slides) -> bool { d.facts.slides.find_index { s => s.id == d.current }.is_some() }
+
+fn Slides.stamp(d: Slides, id: str) -> u64 {
+    let at = d.facts.slides.find_index { s => s.id == id } ?? d.facts.slides.len()
+    if at < d.facts.slides.len() { d.facts.slides[at].stamp } else { 0 }
+}
+
+/// The shapes of the open slide, as they were drawn last.
+fn Slides.shapes(d: Slides) -> Vec<slide_layout.ShapeBox> {
+    if d.view is .Some(view) && view.slide == d.current { view.shapes.clone() } else { [] }
+}
+
+fn shape_of(shapes: Vec<slide_layout.ShapeBox>, id: str) -> Option<view slide_layout.ShapeBox> {
+    for s in shapes { if s.id == id { return .Some(s) } }
+    .None
+}
+
+fn Slides.place(d: Slides) -> DeckPlace { DeckPlace { slide: d.current.clone(), shapes: d.selected.clone() } }
+
+fn Slides.is_dirty(d: Slides) -> bool {
+    d.is_open() && (d.facts.mark != d.file.saved || d.typing is .Some(t) && t.text != t.base || d.notes.text != d.notes.before)
+}
+
+/// Sends something that has to be answered before anything else happens.
+fn Slides.ask(mut d: Slides, move ask: SlideAsk) {
+    d.post(move ask)
+    d.waiting += 1
+}
+
+fn Slides.post(mut d: Slides, move ask: SlideAsk) {
+    d.outbox.push(move ask)
+    d.owed += 1
+}
+
+/// Runs operations as one step.
+fn Slides.run(mut d: Slides, move ops: Vec<std.json.Value>, then: SlideThen = .Nothing, move tag: str = "") {
+    if ops.is_empty() { return }
+    d.ask(.Change { ops, files: [], at: d.place(), tag, then })
+}
+
+fn slide_op(name: str, slide: str, more: [(str,std.json.Value)]) -> std.json.Value {
+    let op = loose.object([("op",loose.text(name))])
+    if slide != "" { add_fields(mut op,[("slide",loose.text(slide))]) }
+    add_fields(mut op,more)
+    op
+}
+
+fn add_fields(mut v: std.json.Value, more: [(str,std.json.Value)]) {
+    let out = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push(keys[i],values[i]) } }
+    for (key,value) in more { out.push(key,value) }
+    v = out.finish()
+}
+
+fn texts(all: Vec<str>) -> std.json.Value { loose.list([loose.text(x) for x in all]) }
+
+fn exact(x: f64) -> std.json.Value { std.json.Value.from_f64(if std.f64.is_finite(x) { std.f64.round(x*100.0)/100.0 } else { 0.0 }) }
+
+/// Whether the text and notes are in the deck. Otherwise they are on their way, and `again` comes after them.
+fn Slides.finish(mut d: Slides, move again: SlidesAction) -> bool {
+    if d.typing.is_some() { d.end_typing() }
+    else if d.notes.text != d.notes.before && d.notes.slide != "" { d.keep_notes() }
+    else { return true }
+    let rest = std.mem.take(mut d.later)
+    d.later = [move again]
+    d.later.append_move(move rest)
+    false
+}
+
+fn Slides.keep_notes(mut d: Slides) {
+    if d.notes.text == d.notes.before || d.notes.slide == "" { return }
+    d.notes.before = d.notes.text.clone()
+    d.run([slide_op("set_notes",d.notes.slide,[("text",loose.text(d.notes.text))])])
+}
+
+fn SlidesAction.waits(a: SlidesAction) -> bool {
+    match a {
+        .ListWheel(_) | .Zoom(_) | .DragSlides { .. } | .Notes(_) | .File(_) => false
+        .Stage(e) => !(e.kind is .Wheel { .. } | .Leave | .Mods)
+        _ => true
+    }
+}
+
+/// Does an action, or keeps it until the edits before it are done.
+fn Slides.act(mut d: Slides, move a: SlidesAction) {
+    if d.waiting > 0 && a.waits() {
+        // Only the last place of the pointer counts.
+        if is_move(a) && !d.later.is_empty() && is_move(d.later[d.later.len()-1]) { let _ = d.later.try_pop() }
+        d.later.push(move a)
+        return
+    }
+    d.do(move a)
+    d.catch_up()
+}
+
+priv fn is_move(a: SlidesAction) -> bool { a is .Stage(e) && e.kind is .Move }
+
+priv fn Slides.catch_up(mut d: Slides) {
+    while d.waiting == 0 && !d.later.is_empty() {
+        let rest = std.mem.take(mut d.later)
+        let first: Option<SlidesAction> = .None
+        for a in move rest { if first.is_none() { first = .Some(move a) } else { d.later.push(move a) } }
+        if first is .Some(_) { let .Some(a) = move first else { return }; d.do(move a) }
+    }
+}
+
+priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
+    // A command from a menu needs the words that were typed before it.
+    if a is .Run { .. } | .Arrange(_) | .Order(_) | .Group | .Ungroup | .Duplicate | .AddShape(_) | .AddLine(_) | .AddText | .AddTable | .AddChart(_)
+        | .Paint { .. } | .TurnRight | .NewSlide | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
+        | .Extend(_) | .Choose(_) | .Go(_) | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete {
+        if !d.finish(a.clone()) { return }
+    }
+    match move a {
+        .Run { ops, then } => d.run(move ops,then)
+        .Arrange(op) => d.arrange(move op)
+        .Order(to) => d.arrange(slide_op("order_shape","",[("to",loose.text(to))]))
+        .Group => if d.selected.len() > 1 { d.run([slide_op("group_shapes",d.current,[("shapes",texts(d.selected))])],.SelectNew) }
+        .Ungroup => d.ungroup()
+        .Duplicate => match d.selected.len() {
+            0 => {}
+            1 => d.run([slide_op("duplicate_shape",d.current,[("shape",loose.text(d.selected[0]))])],.SelectNew)
+            _ => d.run([slide_op("copy_shapes",d.current,[("shapes",texts(d.selected))])],.SelectNew)
+        }
+        .Delete => if !d.selected.is_empty() { d.run([slide_op("delete_shape",d.current,[("shapes",texts(d.selected))])],.ClearSelection) }
+        .Nudge(x,y) => d.nudge(x,y)
+        .SelectAll => {
+            d.selected = []
+            for s in d.shapes() { if s.parent.is_none() { d.selected.push(s.id.clone()) } }
+        }
+        .SelectNext(back) => d.select_next(back)
+        .TypeInSelected => { let _ = d.type_in_selected() }
+        .AddShape(geometry) => d.add("add_shape",0.2,0.22,[("geometry",loose.text(geometry))],.SelectNew)
+        .AddLine(arrow) => d.add_line(arrow)
+        .AddText => d.add("add_text_box",0.4,0.1,[("text",loose.text(""))],.TypeInNew)
+        .AddTable => {
+            let row = texts(["","","",""])
+            d.add("add_table",0.7,0.36,[("rows",loose.list([row.clone(),row.clone(),row.clone(),row]))],.SelectNew)
+        }
+        .AddChart(kind) => d.add("add_chart",0.6,0.6,chart_fields(kind),.SelectNew)
+        .Format(fields) => d.format(move fields)
+        .Toggle(field) => d.format(move loose.object([(field,loose.flag(!d.is_on(field)))]))
+        .Paint { line, color } => d.paint(line,color)
+        .TurnRight => d.turn_right()
+        .Choose(index) => { d.go_to(index); d.picked = []; d.selected = []; d.focus = .Stage }
+        .Pick { index, through } => { d.pick(index,through); d.focus = .Stage }
+        .Extend(back) => d.extend(back)
+        .Go(index) => d.go_to(index)
+        .ListWheel(dy) => if d.list is .Some(_) { let .Some(list) = std.mem.take(mut d.list) else { return }; let _ = list.scroll_by(dy); d.list = .Some(list) }
+        .DragSlides { from, to, done } => d.drag_slides(from,to,done)
+        .NewSlide => d.new_slide(.None)
+        .DuplicateSlides => d.duplicate_slides()
+        .DeleteSlides => if d.has_slide() { d.run([slide_op("delete_slide","",[("slides",texts(d.chosen()))])]) }
+        .HideSlides(hidden) => d.run([slide_op("hide_slide",id,[("hidden",loose.flag(hidden))]) for id in d.chosen()])
+        .MoveSlide(back) => d.move_slide(back)
+        .MoveSlides(to) => d.move_slides(to)
+        .Undo => if d.facts.can_undo { d.ask(.Step { back: true, at: d.place() }) }
+        .Redo => if d.facts.can_redo { d.ask(.Step { back: false, at: d.place() }) }
+        .Stage(e) => d.stage_event(move e)
+        .Resume { of, anchor, focus } => { d.resume = .Some((anchor,focus)); d.begin_typing(of.shape,of.cell,false) }
+        .Notes(text) => d.notes.text = text
+        .NotesFocus(on) => { d.notes.focused = on; if on { if d.typing.is_some() { d.end_typing() } } else { d.keep_notes() } }
+        .Copy(cut) => d.copy_chosen(cut)
+        .Paste(plain) => d.clip.read = .Some(plain)
+        .Pasted { text, plain, own } => d.paste_text(text,plain,own)
+        .PastedPicture(bytes) => d.place_picture("Pasted picture.png",move bytes)
+        .PastedFiles(paths) => d.paste_files(paths)
+        .ChoosePicture => d.clip.choose = true
+        .Zoom(step) => d.zoom_by(step)
+        .DismissError => d.error = ""
+        .Escape => {
+            if d.typing.is_some() { d.end_typing() } else { d.selected = [] }
+            d.focus = .Stage
+        }
+        .File(_) => {}
+    }
+}
+
+// Shapes
+
+fn Slides.arrange(mut d: Slides, move op: std.json.Value) {
+    if d.selected.is_empty() { return }
+    add_fields(mut op,[("slide",loose.text(d.current)),("shapes",texts(d.selected))])
+    d.run([op])
+}
+
+fn Slides.has_group(d: Slides) -> bool {
+    let shapes = d.shapes()
+    for id in d.selected { if shape_of(shapes,id) is .Some(s) && s.kind == "group" { return true } }
+    false
+}
+
+/// Takes the selected groups apart. What was in them is selected then, with the other shapes.
+priv fn Slides.ungroup(mut d: Slides) {
+    let shapes = d.shapes()
+    let groups: Vec<str> = []
+    let others: Vec<str> = []
+    for id in d.selected { if shape_of(shapes,id) is .Some(s) && s.kind == "group" { groups.push(id.clone()) } else { others.push(id.clone()) } }
+    if groups.is_empty() { return }
+    d.run([slide_op("ungroup_shapes",d.current,[("shapes",texts(groups))])],.SelectNew)
+    d.selected = others
+    d.keep_others = true
+}
+
+priv fn Slides.nudge(mut d: Slides, x: f64, y: f64) {
+    let ops: Vec<std.json.Value> = []
+    let .Some(view) = std.mem.take(mut d.view) else { return }
+    for s in mut view.shapes {
+        if !d.selected.contains(s.id) { continue }
+        // The next nudge starts from here, even when the picture is not drawn yet.
+        s.placed.rect.x += x
+        s.placed.rect.y += y
+        ops.push(slide_op("set_position",d.current,[("shape",loose.text(s.id)),("x",exact(s.placed.rect.x)),("y",exact(s.placed.rect.y))]))
+    }
+    d.view = .Some(view)
+    d.run(move ops,.Nothing,"nudge")
+}
+
+/// Selects the next shape on the slide, or none after the last one.
+priv fn Slides.select_next(mut d: Slides, back: bool) {
+    let list: Vec<str> = []
+    for s in d.shapes() { if s.parent.is_none() { list.push(s.id.clone()) } }
+    if list.is_empty() { return }
+    let last = if d.selected.is_empty() { "" } else { d.selected[d.selected.len()-1].clone() }
+    let at = list.find_index { id => id == last }
+    let next = match at { .None => if back { list.len()-1 } else { 0 }, .Some(i) => if back { if i == 0 { list.len() } else { i-1 } } else { i+1 } }
+    d.selected = if next < list.len() { [list[next].clone()] } else { [] }
+}
+
+/// A place in the middle of the slide, for something this large, as shares of it.
+fn Slides.middle(d: Slides, w: f64, h: f64) -> Vec<(str,std.json.Value)> {
+    let (sw,sh) = (d.facts.w,d.facts.h)
+    [("x",exact(sw*(1.0-w)/2.0)),("y",exact(sh*(1.0-h)/2.0)),("width",exact(sw*w)),("height",exact(sh*h))]
+}
+
+priv fn Slides.add(mut d: Slides, name: str, w: f64, h: f64, more: Vec<(str,std.json.Value)>, then: SlideThen) {
+    if !d.has_slide() { return }
+    let fields: Vec<(str,std.json.Value)> = []
+    // Without a height, a text box grows with its text.
+    for (key,value) in d.middle(w,h) { if name != "add_text_box" || key != "height" { fields.push((key.clone(),value.clone())) } }
+    for (key,value) in more { fields.push((key.clone(),value.clone())) }
+    d.run([slide_op(name,d.current,fields)],then)
+}
+
+priv fn Slides.add_line(mut d: Slides, arrow: bool) {
+    if !d.has_slide() { return }
+    let (w,h) = (d.facts.w,d.facts.h)
+    let op = slide_op("add_line",d.current,[("x1",exact(w*0.35)),("y1",exact(h/2.0)),("x2",exact(w*0.65)),("y2",exact(h/2.0))])
+    if arrow { add_fields(mut op,[("end_arrow",loose.text("triangle"))]) }
+    d.run([op],.SelectNew)
+}
+
+priv fn chart_series(name: str, values: [u64]) -> std.json.Value {
+    loose.object([("name",loose.text(name)),("values",loose.list([std.json.Value.from_u64(x) for x in values]))])
+}
+
+priv fn chart_fields(kind: str) -> Vec<(str,std.json.Value)> {
+    let series = if kind == "pie" { loose.list([chart_series("Share",[40,30,20,10])]) } else { loose.list([chart_series("Series 1",[4,5,7,8]),chart_series("Series 2",[3,4,4,6])]) }
+    [("type",loose.text(kind)),("categories",texts(["Q1","Q2","Q3","Q4"])),("series",series)]
+}
+
+/// The shapes with text among the selected ones, also in groups.
+fn Slides.text_shapes(d: Slides) -> Vec<str> {
+    let shapes = d.shapes()
+    let out: Vec<str> = []
+    for s in shapes {
+        if !(s.kind is "shape" | "text" | "table") { continue }
+        let at = s.id.clone()
+        for _ in 0..64 {
+            if d.selected.contains(at) { out.push(s.id.clone()); break }
+            at = match shape_of(shapes,at) { .Some(own) => own.parent.clone() ?? "", .None => "" }
+            if at == "" { break }
+        }
+    }
+    out
+}
+
+/// Gives the selected shapes a fill or a line, or the slide its background when nothing is selected.
+priv fn Slides.paint(mut d: Slides, line: bool, color: str) {
+    if d.selected.is_empty() {
+        if !line { d.run([slide_op("set_background",d.current,[("fill",loose.text(color))])]) }
+        return
+    }
+    let key = if line { "line" } else { "fill" }
+    d.run([slide_op("format_shape",d.current,[("shape",loose.text(id)),(key.clone(),loose.text(color))]) for id in d.selected])
+}
+
+priv fn Slides.turn_right(mut d: Slides) {
+    let shapes = d.shapes()
+    let ops: Vec<std.json.Value> = []
+    for id in d.selected {
+        if shape_of(shapes,id) is .Some(s) { ops.push(slide_op("set_position",d.current,[("shape",loose.text(id)),("rotation",exact(std.f64.rem_euclid(s.placed.rotation+90.0,360.0)))])) }
+    }
+    d.run(move ops)
+}
+
+// Slides
+
+/// The slides that a command from the list is about, in their order.
+fn Slides.chosen(d: Slides) -> Vec<str> {
+    if !d.picked.contains(d.current) { return if d.current == "" { [] } else { [d.current.clone()] } }
+    [s.id.clone() for s in d.facts.slides if d.picked.contains(s.id)]
+}
+
+fn Slides.is_picked(d: Slides, id: str) -> bool { d.picked.contains(d.current) && d.picked.contains(id) }
+
+fn Slides.show_slide(mut d: Slides, id: str) {
+    if id == d.current { return }
+    d.current = id.clone()
+    d.selected = []
+    d.gesture = .None
+    d.notes = SlideNotes {}
+    d.pan = (0.0,0.0)
+}
+
+fn Slides.go_to(mut d: Slides, index: u64) {
+    if index >= d.facts.slides.len() { return }
+    d.show_slide(d.facts.slides[index].id.clone())
+    d.reveal()
+}
+
+/// Scrolls the list to the open slide.
+fn Slides.reveal(mut d: Slides) {
+    let .Some(list) = std.mem.take(mut d.list) else { return }
+    let row = d.thumb_row()
+    let (top,end) = (d.index().to_f64()*row,(d.index()+1).to_f64()*row)
+    let at = ui.engine.points(list.offset()).to_f64()
+    if top < at { let _ = list.scroll_to(ui.engine.units(top.to_f32())) }
+    else if end > at + d.list_h.to_f64() { let _ = list.scroll_to(ui.engine.units((end-d.list_h.to_f64()).to_f32())) }
+    d.list = .Some(list)
+}
+
+/// The height of a row in the list.
+fn Slides.thumb_row(d: Slides) -> f64 { 104.0*d.facts.h/d.facts.w + 12.0 }
+
+/// Adds a slide to the chosen ones or takes it out again. `through` adds all up to it.
+priv fn Slides.pick(mut d: Slides, index: u64, through: bool) {
+    if index >= d.facts.slides.len() { return }
+    d.selected = []
+    let id = d.facts.slides[index].id.clone()
+    if through {
+        let here = d.index()
+        d.picked = [d.facts.slides[i].id.clone() for i in std.num.min(here,index)..std.num.max(here,index)+1]
+        return
+    }
+    d.picked = d.chosen()
+    if !d.picked.contains(id) { d.picked.push(id); return }
+    if d.picked.len() < 2 { return }
+    d.picked = [own.clone() for own in d.picked if own != id]
+    if id == d.current { d.show_slide(d.picked[0].clone()) }
+}
+
+/// Goes to the slide before or after, and keeps those on the way chosen.
+priv fn Slides.extend(mut d: Slides, back: bool) {
+    let here = d.index()
+    if back && here == 0 { return }
+    let to = if back { here-1 } else { here+1 }
+    if to >= d.facts.slides.len() { return }
+    let id = d.facts.slides[to].id.clone()
+    let from = d.current.clone()
+    let picked = d.chosen()
+    d.go_to(to)
+    d.picked = if picked.contains(id) { [own.clone() for own in picked if own != from] } else { picked.push(id); picked }
+}
+
+fn Slides.new_slide(mut d: Slides, layout: Option<str>) {
+    let op = slide_op("add_slide","",[])
+    if !d.facts.slides.is_empty() { add_fields(mut op,[("position",std.json.Value.from_u64(d.index()+2))]) }
+    if layout is .Some(part) { add_fields(mut op,[("layout",loose.text(part))]) }
+    d.run([op],.OpenSlides)
+}
+
+priv fn Slides.duplicate_slides(mut d: Slides) {
+    let chosen = d.chosen()
+    if chosen.is_empty() { return }
+    if chosen.len() == 1 { d.run([slide_op("duplicate_slide",chosen[0],[])],.OpenSlides); return }
+    let last = d.facts.slides.find_index { s => s.id == chosen[chosen.len()-1] } ?? 0
+    d.run([slide_op("copy_slides","",[("slides",texts(chosen)),("position",std.json.Value.from_u64(last+2))])],.OpenSlides)
+}
+
+priv fn Slides.move_slide(mut d: Slides, back: bool) {
+    let here = d.index()
+    if back && here == 0 || !back && here+1 >= d.facts.slides.len() || !d.has_slide() { return }
+    d.run([slide_op("move_slide",d.current,[("position",std.json.Value.from_u64(if back { here } else { here+2 }))])])
+}
+
+/// Moves the chosen slides to a gap in the list. Those keep their order.
+priv fn Slides.move_slides(mut d: Slides, gap: u64) {
+    let chosen = d.chosen()
+    let order: Vec<str> = [s.id.clone() for s in d.facts.slides]
+    let goal: Vec<str> = []
+    for i in 0..order.len()+1 {
+        if i == gap { for id in chosen { goal.push(id.clone()) } }
+        if i < order.len() && !chosen.contains(order[i]) { goal.push(order[i].clone()) }
+    }
+    let ops: Vec<std.json.Value> = []
+    for i in 0..goal.len() {
+        if order[i] == goal[i] || !chosen.contains(goal[i]) { continue }
+        ops.push(slide_op("move_slide",goal[i],[("position",std.json.Value.from_u64(i+1))]))
+        move_to(mut order,goal[i],i)
+    }
+    // Slides that move down push the others up, so what is left goes from the end.
+    for back in 0..goal.len() {
+        let i = goal.len()-1-back
+        if order[i] == goal[i] { continue }
+        ops.push(slide_op("move_slide",goal[i],[("position",std.json.Value.from_u64(i+1))]))
+        move_to(mut order,goal[i],i)
+    }
+    d.run(move ops)
+}
+
+priv fn move_to(mut order: Vec<str>, id: str, to: u64) {
+    let rest: Vec<str> = [own.clone() for own in order if own != id]
+    let out: Vec<str> = []
+    for i in 0..rest.len()+1 {
+        if i == to { out.push(id.clone()) }
+        if i < rest.len() { out.push(rest[i].clone()) }
+    }
+    order = out
+}
+
+priv fn Slides.drag_slides(mut d: Slides, from: u64, to: Option<u64>, done: bool) {
+    if from >= d.facts.slides.len() { return }
+    d.drop_at = to
+    if !done { return }
+    d.drop_at = .None
+    let .Some(gap) = to else { return }
+    let id = d.facts.slides[from].id.clone()
+    // Dragging a slide that isn't chosen moves only that one.
+    if !d.chosen().contains(id) { d.act(.Choose(from)) }
+    d.act(.MoveSlides(gap))
+}
+
+// What the desk answers
+
+fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
+    if d.owed > 0 { d.owed -= 1 }
+    if d.skip > 0 { d.skip -= 1; return }
+    match move answer {
+        .Drawn(view) => { d.drawing = false; d.take_view(move view); return }
+        .Thumb { slide, stamp, number, picture, .. } => {
+            d.asked_thumbs = [id.clone() for id in d.asked_thumbs if id != slide]
+            d.take_thumb(slide,stamp,number,move picture)
+            return
+        }
+        other => { if d.waiting > 0 { d.waiting -= 1 }; d.settle(move other) }
+    }
+    d.catch_up()
+}
+
+priv fn Slides.settle(mut d: Slides, move answer: SlideAnswer) {
+    match move answer {
+        .Changed { facts, at, then, made, renamed } => {
+            d.error = ""
+            d.file.outcome = ""
+            if d.ending { d.ending = false; d.typing = .None }
+            if std.mem.take(mut d.committing) && d.typing.is_some() { let .Some(t) = std.mem.take(mut d.typing) else { return }; t.commit(); d.typing = .Some(t) }
+            d.take_facts(move facts,at)
+            for id in mut d.selected { for (old,new) in renamed { if id == old { id = new.clone() } } }
+            match then {
+                .Nothing => {}
+                .ClearSelection => d.selected = []
+                .SelectNew => {
+                    // Shapes that stay selected come after the new ones, as when a group is taken apart.
+                    let rest = std.mem.replace(mut d.selected,made.clone())
+                    if d.keep_others { for id in rest { if !d.selected.contains(id) { d.selected.push(id.clone()) } } }
+                }
+                .TypeInNew => { d.selected = made.clone(); if !made.is_empty() { d.begin_typing(made[0],.None,true) } }
+                .OpenSlides => if !made.is_empty() {
+                    // The last one, so that the next new slide comes after it.
+                    d.show_slide(made[made.len()-1].clone())
+                    d.picked = made
+                }
+                .PickSlides => d.picked = made
+            }
+            d.keep_others = false
+            d.reveal()
+        }
+        .Failed { message } => { d.ending = false; d.committing = false; d.later = []; d.file.saving = .None; d.keep_others = false; d.resume = .None; d.error = message }
+        .Typing { of, words, is_new } => d.start_typing(of,words,is_new)
+        .Copied { text, token, .. } => { d.clip.write = .Some(text); d.clip.token = token }
+        .Loaded { path, bytes, error } => {
+            if error != "" { d.error = "Could not add ${last_name(path)}. $error" }
+            else { d.place_picture(last_name(path),move bytes) }
+        }
+        other => d.file_answer(move other)
+    }
+}
+
+/// Takes the new state of the deck. `at` is where an undone step was.
+fn Slides.take_facts(mut d: Slides, move facts: DeckFacts, at: Option<DeckPlace>) {
+    let place = d.index()
+    let resized = facts.slides.len() != d.facts.slides.len() || facts.w != d.facts.w || facts.h != d.facts.h
+    d.facts = move facts
+    if resized { d.lay_out_list() }
+    if at is .Some(step) {
+        if step.slide != d.current { d.show_slide(step.slide) }
+        d.selected = step.shapes.clone()
+    }
+    if !d.has_slide() {
+        let n = d.facts.slides.len()
+        let next = if at.is_some() { 0 } else { std.num.min(place,if n == 0 { 0 } else { n-1 }) }
+        d.show_slide(if n == 0 { "" } else { d.facts.slides[next].id.clone() })
+    }
+    // Notes are read again after an undo.
+    if at.is_some() { d.notes = SlideNotes {} }
+}
+
+fn Slides.lay_out_list(mut d: Slides) {
+    let n = d.facts.slides.len()
+    let old = if d.list is .Some(list) { list.offset() } else { 0 }
+    let list = ui.VList.from(n+1,0,Vec.filled(n,ui.engine.units(d.thumb_row().to_f32())),Vec.filled(n,false),d.list_h,160.0)
+    let _ = list.scroll_to(old)
+    d.list = .Some(list)
+}
+
+priv fn Slides.take_view(mut d: Slides, move view: DrawnView) {
+    if view.slide != d.current { return }
+    if view.want != d.asked_id && view.stamp != d.stamp(view.slide) { return }
+    if view.error != "" { d.error = view.error.clone() }
+    if d.notes.slide != view.slide { d.notes = SlideNotes { slide: view.slide.clone(), before: view.notes.clone(), text: view.notes.clone() } }
+    d.lines_from(view)
+    // Without a new picture, the one before stays.
+    d.view = .Some(move view)
+    d.drop_lost_shapes()
+}
+
+/// Shapes that are gone aren't selected anymore.
+priv fn Slides.drop_lost_shapes(mut d: Slides) {
+    if d.waiting > 0 || d.view.is_none() { return }
+    let shapes = d.shapes()
+    d.selected = [id.clone() for id in d.selected if shape_of(shapes,id).is_some()]
+}
+
+priv fn Slides.take_thumb(mut d: Slides, slide: str, stamp: u64, number: u64, move picture: Option<drawing.Picture>) {
+    let at = d.thumbs.find_index { t => t.0 == slide }
+    if at is .Some(i) {
+        d.thumbs[i].1.stamp = stamp
+        d.thumbs[i].1.number = number
+        if picture.is_some() { d.thumbs[i].1.fresh = move picture }
+        return
+    }
+    d.thumbs.push((slide.clone(),SlideThumb { stamp, number, fresh: move picture }))
+}
+
+fn Slides.thumb(d: Slides, id: str) -> ui.ImageId {
+    for (own,t) in d.thumbs { if own == id { return t.image } }
+    ui.ImageId.none()
+}
+
+// What to draw
+
+/// How large the slide is on the canvas, and where: x, y, and points for a point of the slide.
+fn Slides.fit(d: Slides, w: f64, h: f64) -> (f64,f64,f64) {
+    let room = (std.f64.max(w-56.0,40.0),std.f64.max(h-56.0,40.0))
+    let z = std.f64.min(room.0/d.facts.w,room.1/d.facts.h)*d.zoom
+    ((w-d.facts.w*z)/2.0 + d.pan.0,(h-d.facts.h*z)/2.0 + d.pan.1,z)
+}
+
+/// Pixels of the picture. Steps keep a window resize from drawing it again at every point.
+priv fn Slides.pixels(d: Slides) -> u64 {
+    let (_,_,z) = d.fit(d.stage.0.to_f64(),d.stage.1.to_f64())
+    let wide = std.f64.ceil(d.facts.w*z*d.scale/64.0)*64.0
+    std.f64.clamp(wide,320.0,3840.0).to_u64()
+}
+
+/// Asks for the picture and thumbnails that are missing, the nearest first.
+fn Slides.refresh(mut d: Slides) {
+    if !d.is_open() || d.facts.slides.is_empty() { return }
+    // An edit on its way changes the picture anyway.
+    if d.waiting == 0 && !d.drawing && d.has_slide() { d.ask_view() }
+    if d.waiting > 0 || !d.asked_thumbs.is_empty() && d.asked_thumbs.len() >= THUMBS_IN_HAND { return }
+    let here = d.index()
+    let (first,end): (u64,u64) = if d.list is .Some(list) { let at = list.shown(); (at.first,at.end) } else { (0,0) }
+    let kept: Vec<(str,SlideThumb)> = []
+    let thumbs = std.mem.take(mut d.thumbs)
+    for (id,t) in move thumbs {
+        let at = d.facts.slides.find_index { s => s.id == id }
+        if at is .Some(i) && (i+THUMBS_KEPT >= first && i < end+THUMBS_KEPT || i+2 >= here && i <= here+2) { kept.push((id,t)) } else if !t.image.is_none() { d.dropped.push(t.image) }
+    }
+    d.thumbs = kept
+    while d.asked_thumbs.len() < THUMBS_IN_HAND {
+        let best: Option<(u64,u64)> = .None
+        for i in std.num.max(first,THUMBS_AHEAD)-THUMBS_AHEAD..std.num.min(end+THUMBS_AHEAD,d.facts.slides.len()) {
+            let far = if i >= first && i < end { 0 } else if i < first { first-i } else { i-end+1 }
+            if best is .Some((least,_)) && least <= far { continue }
+            if d.needs_thumb(i) { best = .Some((far,i)) }
+        }
+        let .Some((_,i)) = best else { return }
+        let id = d.facts.slides[i].id.clone()
+        d.asked_thumbs.push(id.clone())
+        d.post(.Thumb { slide: id, number: d.facts.first+i, width: THUMB_PIXELS })
+    }
+}
+
+priv fn Slides.needs_thumb(d: Slides, i: u64) -> bool {
+    let slide: view SlideFact = d.facts.slides[i]
+    if d.asked_thumbs.contains(slide.id) { return false }
+    for (id,t) in d.thumbs { if id == slide.id { return t.stamp != slide.stamp || t.number != d.facts.first+i } }
+    true
+}
+
+priv fn Slides.ask_view(mut d: Slides) {
+    let index = d.index()
+    let moves = if d.gesture is .Some(g) { g.moves(d.current) } else { [] }
+    let width = if moves.is_empty() { d.pixels() } else { std.num.max(d.pixels()/2,320) }
+    let look: Option<slide_files.WordsOf> = if d.typing.is_none() && d.selected.len() == 1 { .Some(slide_files.WordsOf { shape: d.selected[0].clone() }) } else { .None }
+    let key = "${d.current} ${d.stamp(d.current)} $index $width ${loose.list(moves).encode()}"
+    if d.typing is .Some(t) { key.push(" typed ${t.rev}") }
+    if look is .Some(of) { key.push(" ${of.shape}") }
+    if key == d.asked { return }
+    d.asked = key
+    d.asked_id += 1
+    d.drawing = true
+    let typed: Option<SlideTyped> = if d.typing is .Some(t) { .Some(t.typed()) } else { .None }
+    if d.typing is .Some(_) { let .Some(t) = std.mem.take(mut d.typing) else { return }; t.asked = (t.rev,t.anchor,t.focus); d.typing = .Some(t) }
+    d.post(.Draw { want: DrawWant { id: d.asked_id, slide: d.current.clone(), number: d.facts.first+index, width, prompts: true, moves, typed, look } })
+}
+
+fn Slides.zoom_by(mut d: Slides, step: i32) {
+    d.zoom = if step == 0 { 1.0 } else { std.f64.clamp(d.zoom*(if step > 0 { 1.25 } else { 0.8 }),1.0,8.0) }
+    if d.zoom < 1.01 { d.zoom = 1.0; d.pan = (0.0,0.0) }
+    d.keep_in_sight()
+}
+
+/// Moves a magnified slide back when it leaves the canvas.
+fn Slides.keep_in_sight(mut d: Slides) {
+    let (w,h) = (d.stage.0.to_f64(),d.stage.1.to_f64())
+    let (_,_,z) = d.fit(w,h)
+    let x = std.f64.max((d.facts.w*z-w)/2.0+28.0,0.0)
+    let y = std.f64.max((d.facts.h*z-h)/2.0+28.0,0.0)
+    d.pan = if d.zoom == 1.0 { (0.0,0.0) } else { (std.f64.clamp(d.pan.0,-x,x),std.f64.clamp(d.pan.1,-y,y)) }
+}

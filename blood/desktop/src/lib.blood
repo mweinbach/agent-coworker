@@ -264,6 +264,7 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             .Remember => { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
+            .ShowFile(path) => { if (try ui.desktop.reveal_file(path)).is_err() { s.slides.error = "Could not show the file." }; dirty = true }
         }
         if !ok {
             worker.stop()

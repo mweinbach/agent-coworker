@@ -1,0 +1,378 @@
+/// Opening and saving presentations. The workspace server reads and writes the file and notices when another program changed it.
+/// Files that it can't read, such as locked ones, come as raw bytes, and are saved as new files.
+namespace desktop
+
+const OFFICE_OPEN: str = "cowork/workspace/office/open"
+const OFFICE_SAVE: str = "cowork/workspace/office/save"
+const SLIDES_RAW: str = "fs/slides"
+/// The server takes files up to this size.
+const MAX_SLIDES_FILE: u64 = 28 * 1024 * 1024
+
+/// What to do once the changes are saved or discarded.
+enum SlidesLeave { Close, Reload, Open(str) }
+
+struct SlidesSave { path: str, copy: bool, attempt: u64 = 0, mark: u64 = 0, sent: bool = false }
+
+/// A file in an older format, or one that was locked. Its changes go into a new file.
+struct OldSlides { notes: Vec<str>, explained: bool = false, has_macros: bool, keeps_macros: Option<bool> = .None, asking: bool = false }
+
+struct SlidesFile {
+    path: str = "",
+    /// What the server knows the file by, to notice changes. A file that it can't read has none.
+    version: Option<std.json.Value> = .None,
+    /// The state of the deck that is in the file.
+    saved: u64 = 0,
+    loading: bool = true,
+    /// The request on its way.
+    request: str = "",
+    /// Why the file can't be opened.
+    problem: str = "",
+    bytes: Vec<u8> = [],
+    locked: bool = false,
+    wrong: bool = false,
+    password: ui.TextField = ui.TextField {},
+    old: Option<OldSlides> = .None,
+    /// Why the author doesn't want changes, and whether the user makes some anyway.
+    guard: Vec<str> = [],
+    unguarded: bool = false,
+    signed: bool = false,
+    saving: Option<SlidesSave> = .None,
+    /// A saved deck that is ready to be sent.
+    ready: Option<(Vec<u8>,u64)> = .None,
+    failed: str = "",
+    /// Another program changed the file.
+    stale: bool = false,
+    newer: bool = false,
+    leave: Option<SlidesLeave> = .None,
+    outcome: str = "",
+    choose_target: bool = false,
+}
+
+enum SlidesFileAction {
+    Save, SaveAs, SaveTo(str), Done, KeepEditing, Discard, SaveFirst, Reload, Explained, Macros(bool), NoMacros, Unlock, EditAnyway, OpenOutside, Dismiss,
+}
+
+fn slides_extension(path: str) -> str { (std.path.extension(path) ?? "").lower() }
+
+fn is_slides_path(path: str) -> bool { slides_extension(path) is "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" | "fodp" }
+
+fn last_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// The name for the new file that an old one is saved as: `Plan.pptx` for `Plan.ppt`, and then `Plan 2.pptx`.
+fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
+    let old = slides_extension(path)
+    let name = last_name(path)
+    let stem = if old != "" && name.len() > old.len()+1 { name[0..name.len()-old.len()-1].clone() } else { name.clone() }
+    let ext = presentations.new_extension(old) ?? "pptx"
+    if ext == old { stem.push(" converted") }
+    if macros { ext = ext.replace("x","m") }
+    if attempt > 1 { stem.push(" $attempt") }
+    std.path.join(std.path.parent(path) ?? "","$stem.$ext")
+}
+
+// Opening
+
+fn State.open_slides(mut s: State, move path: str) {
+    s.screen = .Preview
+    if s.slides.file.path == path { return }
+    if s.slides.is_dirty() { s.slides.file.leave = .Some(.Open(path)); return }
+    s.slides.reset(path)
+    s.request_slides()
+}
+
+/// Empties the editor. Answers about the deck before don't count anymore.
+fn Slides.reset(mut d: Slides, path: str) {
+    let old = std.mem.replace(mut d,Slides {})
+    d.skip = old.owed
+    d.owed = old.owed
+    d.outbox = old.outbox
+    d.dropped = old.dropped
+    if !old.image.is_none() { d.dropped.push(old.image) }
+    for (_,t) in old.thumbs { if !t.image.is_none() { d.dropped.push(t.image) } }
+    d.stage = old.stage
+    d.list_h = old.list_h
+    d.scale = old.scale
+    d.clip = old.clip
+    d.file.path = path.clone()
+    d.post(.Close)
+    d.skip += 1
+}
+
+priv fn State.request_slides(mut s: State) {
+    let path = s.slides.file.path.clone()
+    s.slides.file.loading = true
+    s.slides.file.problem = ""
+    let data = loose.object([("cwd",loose.text(s.root)),("path",loose.text(path)),("includeFile",loose.flag(true))])
+    if !s.issue(OFFICE_OPEN,data,"","slides") { s.slides.file.problem = s.error.clone(); s.slides.file.loading = false; return }
+    s.slides.file.request = "desktop-${s.serial}"
+}
+
+/// Reads the bytes as they are, for files that the server doesn't open, such as those with a password.
+priv fn State.request_raw_slides(mut s: State) {
+    let encoded = ""
+    std.url.encode_component(mut encoded,s.slides.file.path)
+    s.serial += 1
+    let id = "desktop-file-${s.serial}"
+    s.pending.insert(id.clone(),Pending { method: SLIDES_RAW, value: s.slides.file.path.clone(), stamp: s.serial })
+    s.effects.push(.File { id: id.clone(), path: "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_SLIDES_FILE+1}" })
+    s.slides.file.request = id
+}
+
+fn is_slides_rpc(p: Pending) -> bool { p.method is "cowork/workspace/office/open" | "cowork/workspace/office/save" && p.value is "slides" | "slides-look" }
+
+fn State.got_slides(mut s: State, q: Pending, status: u16, move body: Vec<u8>) {
+    if q.value != s.slides.file.path || !s.slides.file.loading { return }
+    if status != 200 || body.is_empty() || body.len() > MAX_SLIDES_FILE {
+        if body.len() > MAX_SLIDES_FILE { s.slides.file.problem = "This file is larger than 28 MB, which is too large to open here." }
+        s.slides.file.loading = false
+        return
+    }
+    s.slides.load(move body)
+}
+
+fn Slides.load(mut d: Slides, move bytes: Vec<u8>) {
+    d.file.problem = ""
+    d.file.bytes = bytes.clone()
+    d.ask(.Open { name: last_name(d.file.path), bytes, password: .None })
+}
+
+fn State.slides_result(mut s: State, p: Pending, v: std.json.Value) {
+    if p.value == "slides-look" { s.slides_looked(v); return }
+    let ok = get(v,"ok").as_bool() ?? false
+    if p.method == OFFICE_SAVE { s.slides_saved(v,ok); return }
+    if !s.slides.file.loading || string(v,"path") != "" && string(v,"path") != s.slides.file.path { return }
+    if ok && (try std.enc.base64_decode_vec(std.bytes.of_str(string(v,"file")),.Standard)) is .Ok(bytes) {
+        s.slides.file.version = .Some(get(v,"version"))
+        s.slides.load(bytes.clone())
+        return
+    }
+    s.slides.file.problem = string(get(v,"error"),"message")
+    // It may only need a password, or be of a format that the server doesn't know.
+    s.request_raw_slides()
+}
+
+fn State.slides_failed(mut s: State, p: Pending, message: str) {
+    if p.value == "slides-look" { return }
+    if p.method == OFFICE_SAVE { s.slides.file.saving = .None; s.slides.file.failed = message.clone(); return }
+    s.slides.file.loading = false
+    s.slides.file.problem = message.clone()
+}
+
+/// The desk opened the file, or refused it, or made the bytes to save.
+fn Slides.file_answer(mut d: Slides, move answer: SlideAnswer) {
+    match move answer {
+        .Opened { facts, notes, is_old, has_macros, guard, signed } => {
+            let (bytes,again) = (d.file.locked,d.current != "")
+            d.file.loading = false
+            d.file.problem = ""
+            d.file.bytes = []
+            d.file.password.set("")
+            // A file whose format doesn't fit its name can't be written in place either.
+            if is_old || bytes || presentations.new_extension(slides_extension(d.file.path)).is_some() { d.file.old = .Some(OldSlides { notes, has_macros }) }
+            d.file.locked = false
+            d.file.guard = guard.describe()
+            d.file.signed = signed
+            d.file.saved = facts.mark
+            d.view = .None
+            d.asked = ""
+            d.take_facts(move facts,.None)
+            d.lay_out_list()
+            if !again { d.picked = [] }
+        }
+        .Refused { message, needs, wrong } => {
+            d.file.loading = false
+            if needs || wrong { d.file.locked = true; d.file.wrong = wrong; d.file.problem = ""; return }
+            if d.file.problem == "" || message != "" { d.file.problem = message }
+            d.file.bytes = []
+        }
+        .Saved { bytes, mark, .. } => d.file.ready = .Some((bytes,mark))
+        .Renewed(facts) => {
+            d.file.saved = facts.mark
+            d.file.outcome = "Updated from disk"
+            d.notes = SlideNotes {}
+            d.asked = ""
+            d.take_facts(move facts,.None)
+        }
+        _ => {}
+    }
+}
+
+fn State.slides_action(mut s: State, move a: SlidesAction) {
+    if a is .File(_) { let .File(action) = move a else { return }; s.slides_file_action(move action); return }
+    if s.slides.is_guarded() && a.edits() { s.slides.file.failed = ""; s.slides.error = "Choose Edit anyway to change this presentation."; return }
+    s.slides.act(move a)
+}
+
+/// Whether the author asked for no changes and the user hasn't decided otherwise.
+fn Slides.is_guarded(d: Slides) -> bool { (!d.file.guard.is_empty() || d.file.signed) && !d.file.unguarded }
+
+fn SlidesAction.edits(a: SlidesAction) -> bool {
+    match a {
+        .Stage(e) => e.kind is .Text { .. } | .Composing { .. } | .Down { button: .Left, clicks: 2 }
+            || e.kind is .Key { key, .. } && !(key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Tab | .Escape | .Char { .. })
+        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .Zoom(_) | .DismissError | .Escape
+            | .NotesFocus(_) | .File(_) => false
+        _ => true
+    }
+}
+
+// Leaving
+
+fn State.slides_file_action(mut s: State, move action: SlidesFileAction) {
+    match move action {
+        .Save => s.save_slides(.None)
+        .SaveAs => s.slides.file.choose_target = true
+        .SaveTo(path) => s.save_slides(.Some(path))
+        .Done => s.leave_slides(.Close)
+        .KeepEditing => { s.slides.file.leave = .None; s.slides.file.failed = ""; s.slides.file.stale = false }
+        .Discard => {
+            let leave = std.mem.take(mut s.slides.file.leave) ?? SlidesLeave.Reload
+            s.follow_leave(move leave)
+        }
+        .SaveFirst => s.save_slides(.None)
+        .Reload => if s.slides.is_dirty() { s.slides.file.leave = .Some(.Reload) } else { s.follow_leave(.Reload) }
+        .Explained => if s.slides.file.old is .Some(_) { let .Some(old) = std.mem.take(mut s.slides.file.old) else { return }; old.explained = true; s.slides.file.old = .Some(old) }
+        .Macros(keep) => {
+            let .Some(old) = std.mem.take(mut s.slides.file.old) else { return }
+            old.keeps_macros = .Some(keep)
+            old.asking = false
+            s.slides.file.old = .Some(old)
+            s.save_slides(.None)
+        }
+        .NoMacros => if s.slides.file.old is .Some(_) { let .Some(old) = std.mem.take(mut s.slides.file.old) else { return }; old.asking = false; s.slides.file.old = .Some(old); s.slides.file.leave = .None }
+        .Unlock => {
+            let word = s.slides.file.password.value.clone()
+            if word == "" || s.slides.file.bytes.is_empty() { return }
+            s.slides.file.wrong = false
+            s.slides.file.loading = true
+            s.slides.ask(.Open { name: last_name(s.slides.file.path), bytes: s.slides.file.bytes.clone(), password: .Some(word) })
+        }
+        .EditAnyway => {
+            s.slides.file.unguarded = true
+            s.slides.error = ""
+            s.slides.ask(.Unguard)
+        }
+        .OpenOutside => s.effects.push(.ShowFile(s.slides.file.path.clone()))
+        .Dismiss => { s.slides.file.failed = ""; s.slides.file.newer = false }
+    }
+}
+
+fn State.leave_slides(mut s: State, move to: SlidesLeave) {
+    if s.slides.is_dirty() { s.slides.file.leave = .Some(move to); return }
+    s.follow_leave(move to)
+}
+
+priv fn State.follow_leave(mut s: State, move to: SlidesLeave) {
+    match move to {
+        .Close => { s.slides.reset(""); s.screen = .Files; s.ensure_files() }
+        .Reload => { let path = s.slides.file.path.clone(); s.slides.reset(path); s.request_slides() }
+        .Open(path) => { s.slides.reset(path); s.request_slides() }
+    }
+}
+
+// Saving
+
+/// Asks for the bytes of the deck. They go to the server once they are there, see [[State.send_slides]].
+fn State.save_slides(mut s: State, target: Option<str>) {
+    let d: view Slides = s.slides
+    if d.file.saving.is_some() || d.file.loading || d.facts.mark == 0 { return }
+    if target.is_none() && !d.is_dirty() && d.file.old.is_none() { return }
+    let macros = false
+    if d.file.old is .Some(old) && old.has_macros {
+        if old.keeps_macros.is_none() {
+            let .Some(own) = std.mem.take(mut s.slides.file.old) else { return }
+            own.asking = true
+            s.slides.file.old = .Some(own)
+            return
+        }
+        macros = old.keeps_macros ?? false
+    }
+    let copy = target.is_some() || s.slides.file.old.is_some()
+    let attempt = if target.is_none() && copy { 1 } else { 0 }
+    let path = target ?? if copy { slides_beside(s.slides.file.path,1,macros) } else { s.slides.file.path.clone() }
+    s.slides.file.saving = .Some(SlidesSave { path: path.clone(), copy, attempt })
+    s.slides.file.failed = ""
+    s.slides.file.outcome = ""
+    s.slides.commit()
+    s.slides.ask(.Save { name: last_name(path) })
+}
+
+fn State.send_slides(mut s: State) {
+    let .Some((bytes,mark)) = std.mem.take(mut s.slides.file.ready) else { return }
+    let .Some(saving) = std.mem.take(mut s.slides.file.saving) else { return }
+    if bytes.len() > MAX_SLIDES_FILE {
+        s.slides.file.failed = "This file is larger than 28 MB, which is too large to save here. Remove or shrink some pictures."
+        return
+    }
+    if s.link != .Open { s.slides.file.failed = "Reconnect to the workspace first."; return }
+    let nothing = loose.object([("fingerprint",loose.text("none")),("size",std.json.Value.from_u64(0)),("modifiedAtMs",std.json.Value.from_u64(0)),("changeTimeMs",std.json.Value.from_u64(0))])
+    let data = loose.object([
+        ("cwd",loose.text(s.root)),("path",loose.text(s.slides.file.path)),("expectedFileVersion",s.slides.file.version.clone() ?? nothing),
+        ("changes",loose.list([])),("file",loose.text(std.enc.base64_str(bytes.view_of(),.Standard))),
+    ])
+    if saving.copy { add_fields(mut data,[("saveAs",loose.text(saving.path))]) }
+    s.serial += 1
+    let id = "desktop-${s.serial}"
+    s.pending.insert(id.clone(),Pending { method: OFFICE_SAVE, value: "slides", stamp: s.generation })
+    s.effects.push(.Send(client.request(.Text(id.clone()),OFFICE_SAVE,data)))
+    s.slides.file.request = id
+    saving.mark = mark
+    saving.sent = true
+    s.slides.file.saving = .Some(saving)
+}
+
+priv fn State.slides_saved(mut s: State, v: std.json.Value, ok: bool) {
+    let .Some(saving) = std.mem.take(mut s.slides.file.saving) else { return }
+    if !ok {
+        let error = get(v,"error")
+        let conflict = string(error,"kind") is "conflict" | "file_changed" | "version_conflict"
+        // The name is taken, so the next one is tried.
+        if conflict && saving.attempt > 0 && saving.attempt < 100 {
+            let macros = slides_extension(saving.path).ends_with("m")
+            let path = slides_beside(s.slides.file.path,saving.attempt+1,macros)
+            s.slides.file.saving = .Some(SlidesSave { path: path.clone(), copy: true, attempt: saving.attempt+1 })
+            s.slides.ask(.Save { name: last_name(path) })
+            return
+        }
+        s.slides.file.stale = conflict && !saving.copy
+        s.slides.file.failed = string(error,"message")
+        if s.slides.file.failed == "" { s.slides.file.failed = "The document changed on disk." }
+        return
+    }
+    let before = last_name(s.slides.file.path)
+    let was_old = s.slides.file.old.is_some()
+    s.slides.file.version = .Some(get(v,"version"))
+    s.slides.file.saved = saving.mark
+    s.slides.file.failed = ""
+    s.slides.file.stale = false
+    s.slides.file.newer = false
+    s.slides.file.outcome = "Saved"
+    if saving.copy {
+        s.slides.file.path = saving.path.clone()
+        s.slides.file.old = .None
+        s.slides.file.outcome = if was_old { "Saved as ${last_name(saving.path)}. $before stays as it was." } else { "Saved as ${last_name(saving.path)}" }
+        s.browser.items = []
+        s.browser.folder = ""
+    }
+    // Edits that went on meanwhile stay unsaved, and so the editor stays open.
+    if s.slides.is_dirty() { s.slides.file.leave = .None; return }
+    if std.mem.take(mut s.slides.file.leave) is .Some(leave) { s.follow_leave(leave) }
+}
+
+/// Looks whether another program changed the file, after an agent worked or the window came back.
+fn State.look_at_slides(mut s: State) {
+    if !s.slides.is_open() || s.slides.file.loading || s.slides.file.saving.is_some() || s.slides.file.version.is_none() || s.link != .Open { return }
+    let data = loose.object([("cwd",loose.text(s.root)),("path",loose.text(s.slides.file.path)),("includeFile",loose.flag(true))])
+    let _ = s.issue(OFFICE_OPEN,data,"","slides-look")
+}
+
+priv fn State.slides_looked(mut s: State, v: std.json.Value) {
+    if !(get(v,"ok").as_bool() ?? false) || string(v,"path") != s.slides.file.path || s.slides.file.saving.is_some() { return }
+    let .Some(own) = s.slides.file.version else { return }
+    let new = get(v,"version")
+    if string(own,"fingerprint") == string(new,"fingerprint") { return }
+    if s.slides.is_dirty() || s.slides.typing.is_some() || s.slides.gesture.is_some() { s.slides.file.newer = true; return }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(string(v,"file")),.Standard) catch { std.Malformed { .. } => return }
+    s.slides.file.version = .Some(new)
+    s.slides.ask(.Renew { bytes })
+}

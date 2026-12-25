@@ -15,6 +15,11 @@ Package {
         Dep { name: "doc_layout" }
         Dep { name: "slide_files" }
         Dep { name: "slide_layout" }
+        Dep { name: "slide_edit" }
+        Dep { name: "slide_motion" }
+        Dep { name: "slide_shows" }
+        Dep { name: "presentations" }
+        Dep { name: "system_fonts", caps: [.Fs] }
         Dep { name: "workbooks" }
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }

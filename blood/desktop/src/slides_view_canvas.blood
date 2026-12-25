@@ -1,0 +1,437 @@
+/// The pointer and the keys on the slide: selecting, moving, resizing and turning shapes, and the lines they stick to.
+/// Places are in points of the slide.
+namespace desktop
+
+const HANDLE: f64 = 9.0
+/// How far the handle that turns a shape is above it.
+const TURN_REACH: f64 = 22.0
+const SNAP: f64 = 5.0
+const MIN_SIDE: f64 = 6.0
+
+@derive(Copy,Eq)
+enum Grip {
+    Move,
+    /// The dragged edges: -1 for left or top, 1 for right or bottom, 0 for neither.
+    Size { h: f64, v: f64 },
+    Turn,
+    /// Draws a frame around the shapes to select.
+    Choose,
+    /// Selects words.
+    Words,
+    /// Moves a magnified slide.
+    Pan,
+}
+
+struct SlideFrame { id: str, rect: drawing.Rect, rotation: f64, kind: str }
+
+struct SlideGesture {
+    grip: Grip,
+    from: (f64,f64),
+    at: (f64,f64),
+    keeps_shape: bool = false,
+    before: Vec<SlideFrame> = [],
+    now: Vec<SlideFrame> = [],
+    /// Lines that edges and centers stick to, across and down.
+    across: Vec<f64> = [],
+    down: Vec<f64> = [],
+    guide_x: Option<f64> = .None,
+    guide_y: Option<f64> = .None,
+    moved: bool = false,
+    /// What a press without a drag selects.
+    on_click: str = "",
+}
+
+fn frame_of(s: slide_layout.ShapeBox) -> SlideFrame { SlideFrame { id: s.id.clone(), rect: s.placed.rect, rotation: s.placed.rotation, kind: s.kind.clone() } }
+
+fn center_of(r: drawing.Rect) -> (f64,f64) { (r.x+r.w/2.0,r.y+r.h/2.0) }
+
+fn turn(x: f64, y: f64, degrees: f64) -> (f64,f64) {
+    let (s,c) = std.f64.sin_cos(degrees*std.f64.PI/180.0)
+    (x*c-y*s,x*s+y*c)
+}
+
+/// Where a point of the slide is, from the center of the upright shape.
+fn SlideFrame.local(f: SlideFrame, at: (f64,f64)) -> (f64,f64) {
+    let (cx,cy) = center_of(f.rect)
+    turn(at.0-cx,at.1-cy,-f.rotation)
+}
+
+/// The upright rectangle around a turned frame.
+fn SlideFrame.bounds(f: SlideFrame) -> drawing.Rect {
+    let (s,c) = std.f64.sin_cos(f.rotation*std.f64.PI/180.0)
+    let (w,h) = (f.rect.w*std.f64.abs(c)+f.rect.h*std.f64.abs(s),f.rect.w*std.f64.abs(s)+f.rect.h*std.f64.abs(c))
+    let (cx,cy) = center_of(f.rect)
+    drawing.Rect { x: cx-w/2.0, y: cy-h/2.0, w, h }
+}
+
+fn around_all(frames: Vec<SlideFrame>) -> Option<drawing.Rect> {
+    let all: Option<drawing.Rect> = .None
+    for f in frames {
+        let b = f.bounds()
+        let .Some(a) = all else { all = .Some(b); continue }
+        let (x,y) = (std.f64.min(a.x,b.x),std.f64.min(a.y,b.y))
+        all = .Some(drawing.Rect { x, y, w: std.f64.max(a.x+a.w,b.x+b.w)-x, h: std.f64.max(a.y+a.h,b.y+b.h)-y })
+    }
+    all
+}
+
+/// The distance from any of the edges to the nearest line, and that line.
+fn snap(edges: Vec<f64>, lines: Vec<f64>, reach: f64) -> Option<(f64,f64)> {
+    let best: Option<(f64,f64)> = .None
+    for e in edges { for l in lines {
+        if std.f64.abs(l-e) > reach { continue }
+        if best is .Some((d,_)) && std.f64.abs(d) <= std.f64.abs(l-e) { continue }
+        best = .Some((l-e,l))
+    } }
+    best
+}
+
+/// Which side a distance from the center is at: -1 or 1, 0 for the middle, and 9 for none.
+priv fn side_at(v: f64, half: f64, near: f64) -> f64 {
+    if std.f64.abs(v-half) <= near { 1.0 } else if std.f64.abs(v+half) <= near { -1.0 } else if std.f64.abs(v) <= near { 0.0 } else { 9.0 }
+}
+
+/// The part of a selected shape's frame under the pointer.
+fn SlideFrame.grip_at(f: SlideFrame, at: (f64,f64), zoom: f64) -> Option<Grip> {
+    let (x,y) = f.local(at)
+    let (w,h) = (f.rect.w/2.0,f.rect.h/2.0)
+    let near = (HANDLE/2.0+3.0)/zoom
+    if std.f64.abs(x) <= near && std.f64.abs(y+h+TURN_REACH/zoom) <= near { return .Some(.Turn) }
+    let (across,down) = (side_at(x,w,near),side_at(y,h,near))
+    if across == 9.0 || down == 9.0 || across == 0.0 && down == 0.0 { return .None }
+    // Small shapes keep some room for moving them.
+    if across == 0.0 && w*zoom <= HANDLE*1.5 || down == 0.0 && h*zoom <= HANDLE*1.5 { return .None }
+    .Some(.Size { h: across, v: down })
+}
+
+fn SlideFrame.resized(f: SlideFrame, h: f64, v: f64, by: (f64,f64), keeps_shape: bool) -> drawing.Rect {
+    let (dx,dy) = turn(by.0,by.1,-f.rotation)
+    let least = if f.kind == "line" { 0.0 } else { MIN_SIDE }
+    let width = std.f64.max(f.rect.w+h*dx,least)
+    let height = std.f64.max(f.rect.h+v*dy,least)
+    if keeps_shape && h != 0.0 && v != 0.0 && f.rect.w > 0.0 && f.rect.h > 0.0 {
+        let scale = std.f64.max(width/f.rect.w,height/f.rect.h)
+        width = f.rect.w*scale
+        height = f.rect.h*scale
+    }
+    // The opposite corner stays where it is, also when the shape is turned.
+    let (sx,sy) = turn(h*(width-f.rect.w)/2.0,v*(height-f.rect.h)/2.0,f.rotation)
+    let (cx,cy) = center_of(f.rect)
+    drawing.Rect { x: cx+sx-width/2.0, y: cy+sy-height/2.0, w: width, h: height }
+}
+
+/// The operations that make this drag real.
+fn SlideGesture.moves(g: SlideGesture, slide: str) -> Vec<std.json.Value> {
+    if !g.moved || g.grip is .Choose | .Words | .Pan { return [] }
+    let out: Vec<std.json.Value> = []
+    for f in g.now {
+        let op = slide_op("set_position",slide,[("shape",loose.text(f.id))])
+        if g.grip is .Turn { add_fields(mut op,[("rotation",exact(f.rotation))]) } else {
+            add_fields(mut op,[("x",exact(f.rect.x)),("y",exact(f.rect.y))])
+            if !(g.grip is .Move) { add_fields(mut op,[("width",exact(f.rect.w)),("height",exact(f.rect.h))]) }
+        }
+        out.push(op)
+    }
+    out
+}
+
+fn SlideGesture.drag(mut g: SlideGesture, at: (f64,f64), zoom: f64) {
+    g.at = at
+    let by = (at.0-g.from.0,at.1-g.from.1)
+    if std.f64.max(std.f64.abs(by.0),std.f64.abs(by.1))*zoom > 3.0 { g.moved = true }
+    if !g.moved { return }
+    g.guide_x = .None
+    g.guide_y = .None
+    g.now = g.before.clone()
+    match g.grip {
+        .Choose | .Words | .Pan => {}
+        .Move => {
+            if around_all(g.before) is .Some(all) {
+                let (x,y) = (all.x+by.0,all.y+by.1)
+                if snap([x,x+all.w/2.0,x+all.w],g.across,SNAP/zoom) is .Some((d,line)) { by.0 += d; g.guide_x = .Some(line) }
+                if snap([y,y+all.h/2.0,y+all.h],g.down,SNAP/zoom) is .Some((d,line)) { by.1 += d; g.guide_y = .Some(line) }
+            }
+            for f in mut g.now { f.rect.x += by.0; f.rect.y += by.1 }
+        }
+        .Size { h, v } => {
+            if g.before.is_empty() { return }
+            let f = g.before[0].clone()
+            if f.rotation == 0.0 && !g.keeps_shape {
+                let x = if h < 0.0 { f.rect.x } else { f.rect.x+f.rect.w } + by.0
+                let y = if v < 0.0 { f.rect.y } else { f.rect.y+f.rect.h } + by.1
+                if h != 0.0 && snap([x],g.across,SNAP/zoom) is .Some((d,line)) { by.0 += d; g.guide_x = .Some(line) }
+                if v != 0.0 && snap([y],g.down,SNAP/zoom) is .Some((d,line)) { by.1 += d; g.guide_y = .Some(line) }
+            }
+            g.now[0].rect = f.resized(h,v,by,g.keeps_shape)
+        }
+        .Turn => {
+            if g.before.is_empty() { return }
+            let (cx,cy) = center_of(g.before[0].rect)
+            let degrees = std.f64.rem_euclid(std.f64.atan2(at.1-cy,at.0-cx)*180.0/std.f64.PI+90.0,360.0)
+            let (step,reach): (f64,f64) = if g.keeps_shape { (15.0,7.5) } else { (45.0,3.0) }
+            let nearest = std.f64.round(degrees/step)*step
+            if std.f64.abs(degrees-nearest) <= reach { degrees = std.f64.rem_euclid(nearest,360.0) }
+            g.now[0].rotation = degrees
+        }
+    }
+}
+
+fn SlideGesture.area(g: SlideGesture) -> drawing.Rect {
+    drawing.Rect {
+        x: std.f64.min(g.from.0,g.at.0), y: std.f64.min(g.from.1,g.at.1),
+        w: std.f64.abs(g.from.0-g.at.0), h: std.f64.abs(g.from.1-g.at.1),
+    }
+}
+
+fn is_on(shape: slide_layout.ShapeBox, at: (f64,f64), slack: f64) -> bool {
+    if !shape.placed.contains(drawing.Point.at(at.0,at.1),slack) { return false }
+    let r = shape.placed.rect
+    if shape.kind != "line" || std.f64.min(r.w,r.h) <= slack*2.0 { return shape.kind != "group" }
+    // Only one diagonal is drawn, but both are easy to hit.
+    let (x,y) = frame_of(shape).local(at)
+    let (w,h) = (r.w/2.0,r.h/2.0)
+    std.f64.abs(std.f64.abs(x*h)-std.f64.abs(y*w))/std.f64.hypot(w,h) <= slack
+}
+
+fn Slides.frames(d: Slides) -> Vec<SlideFrame> {
+    let shapes = d.shapes()
+    let out: Vec<SlideFrame> = []
+    for id in d.selected { if shape_of(shapes,id) is .Some(s) { out.push(frame_of(s)) } }
+    out
+}
+
+fn shape_at(shapes: Vec<slide_layout.ShapeBox>, at: (f64,f64), zoom: f64) -> Option<view slide_layout.ShapeBox> {
+    for i in 0..shapes.len() {
+        let s: view slide_layout.ShapeBox = shapes[shapes.len()-1-i]
+        if is_on(s,at,(if s.kind == "line" { 5.0 } else { 1.0 })/zoom) { return .Some(s) }
+    }
+    .None
+}
+
+fn Slides.grip_under(d: Slides, at: (f64,f64), zoom: f64) -> Option<Grip> {
+    let frames = d.frames()
+    if frames.len() != 1 || d.typing.is_some() { return .None }
+    frames[0].grip_at(at,zoom)
+}
+
+/// The shape and the groups around it, from the inside out.
+fn path_of(shapes: Vec<slide_layout.ShapeBox>, shape: slide_layout.ShapeBox) -> Vec<str> {
+    let out: Vec<str> = [shape.id.clone()]
+    let parent = shape.parent.clone()
+    while parent is .Some(id) && !out.contains(id) {
+        out.push(id.clone())
+        parent = match shape_of(shapes,id) { .Some(s) => s.parent.clone(), .None => .None }
+    }
+    out
+}
+
+fn share_at(sizes: Vec<f64>, share: f64) -> u64 {
+    let all = 0.0
+    for s in sizes { all += s }
+    let end = 0.0
+    for i in 0..sizes.len() { end += sizes[i]; if share*all < end { return i } }
+    std.num.max(sizes.len(),1)-1
+}
+
+/// The cell of a table under a point.
+fn cell_at(shape: slide_layout.ShapeBox, at: (f64,f64)) -> Option<slide_files.CellPlace> {
+    let .Some(grid) = shape.grid else { return .None }
+    if grid.rows.is_empty() || grid.columns.is_empty() { return .None }
+    let r = shape.placed.rect
+    let (x,y) = frame_of(shape).local(at)
+    .Some(shape.cell_over(slide_files.CellPlace {
+        row: share_at(grid.rows,(y+r.h/2.0)/std.f64.max(r.h,1.0)), column: share_at(grid.columns,(x+r.w/2.0)/std.f64.max(r.w,1.0)),
+    }))
+}
+
+/// Edges and centers of the slide and of the shapes that stay where they are.
+priv fn Slides.targets(d: Slides) -> (Vec<f64>,Vec<f64>) {
+    let across: Vec<f64> = [0.0,d.facts.w/2.0,d.facts.w]
+    let down: Vec<f64> = [0.0,d.facts.h/2.0,d.facts.h]
+    for s in d.shapes() {
+        if s.parent.is_some() || d.selected.contains(s.id) { continue }
+        let r = s.bounds()
+        for x in [r.x,r.x+r.w/2.0,r.x+r.w] { across.push(x) }
+        for y in [r.y,r.y+r.h/2.0,r.y+r.h] { down.push(y) }
+    }
+    (across,down)
+}
+
+fn Slides.stage_event(mut d: Slides, move e: ui.InputEvent) {
+    let (ox,oy,zoom) = d.fit(e.rect.w.to_f64(),e.rect.h.to_f64())
+    let at = ((e.x.to_f64()-ox)/zoom,(e.y.to_f64()-oy)/zoom)
+    match e.kind {
+        .Down { button, clicks } => {
+            if button is .Middle { d.gesture = .Some(SlideGesture { grip: .Pan, from: (e.x.to_f64(),e.y.to_f64()), at }); return }
+            if d.typing is .Some(t) && d.is_in_text(at) {
+                if button is .Left { d.press_text(at,clicks,e.mods.shift) }
+                return
+            }
+            if button is .Right { if d.finish(.Stage(e.clone())) { d.point_out(at,zoom) }; return }
+            if d.finish(.Stage(e.clone())) { d.press(at,e.mods.shift,clicks,zoom) }
+        }
+        .Move => {
+            if d.gesture is .Some(g) && g.grip is .Pan {
+                d.pan = (d.pan.0+e.x.to_f64()-g.from.0,d.pan.1+e.y.to_f64()-g.from.1)
+                d.gesture = .Some(SlideGesture { grip: .Pan, from: (e.x.to_f64(),e.y.to_f64()), at })
+                d.keep_in_sight()
+                return
+            }
+            if d.gesture is .Some(g) && g.grip is .Words { d.drag_text(at); return }
+            let .Some(g) = std.mem.take(mut d.gesture) else { d.pointer = d.pointer_at(at,zoom); return }
+            g.drag(at,zoom)
+            d.gesture = .Some(g)
+        }
+        .Up { .. } => {
+            let .Some(g) = std.mem.take(mut d.gesture) else { return }
+            if g.grip is .Pan | .Words { return }
+            g.drag(at,zoom)
+            d.release(g)
+        }
+        .Cancel => d.gesture = .None
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd || e.mods.ctrl { d.zoom_at(e.x.to_f64(),e.y.to_f64(),e.rect,std.f64.exp(-dy.to_f64()*0.004)); return }
+            if d.zoom > 1.0 { d.pan = (d.pan.0-dx.to_f64(),d.pan.1-dy.to_f64()); d.keep_in_sight() }
+        }
+        .Leave => d.pointer = .Default
+        .Key { key, .. } => if d.typing.is_some() { d.typing_key(key,e.mods) } else { d.canvas_key(key,e.mods) }
+        .Text { text } => d.type_text(text)
+        .Composing { text, caret } => d.compose(text,caret)
+        _ => {}
+    }
+}
+
+/// Magnifies around the pointer.
+priv fn Slides.zoom_at(mut d: Slides, x: f64, y: f64, rect: ui.Rect, by: f64) {
+    let (ox,oy,z) = d.fit(rect.w.to_f64(),rect.h.to_f64())
+    let (px,py) = ((x-ox)/z,(y-oy)/z)
+    d.zoom = std.f64.clamp(d.zoom*by,1.0,8.0)
+    if d.zoom < 1.01 { d.zoom = 1.0; d.pan = (0.0,0.0); return }
+    let (nx,ny,nz) = d.fit(rect.w.to_f64(),rect.h.to_f64())
+    d.pan = (d.pan.0 + x-px*nz-nx,d.pan.1 + y-py*nz-ny)
+    d.keep_in_sight()
+}
+
+priv fn Slides.press(mut d: Slides, at: (f64,f64), shift: bool, clicks: u32, zoom: f64) {
+    d.error = ""
+    let shapes = d.shapes()
+    let (across,down) = d.targets()
+    if clicks < 2 && d.grip_under(at,zoom) is .Some(grip) {
+        let frames = d.frames()
+        // Pictures keep their shape unless shift is held, everything else the other way round.
+        let keeps_shape = if grip is .Turn { shift } else { (frames[0].kind == "picture") != shift }
+        d.gesture = .Some(SlideGesture { grip, from: at, at, keeps_shape, before: frames.clone(), now: frames, across, down })
+        return
+    }
+    let .Some(shape) = shape_at(shapes,at,zoom) else {
+        if !shift { d.selected = [] }
+        d.gesture = .Some(SlideGesture { grip: .Choose, from: at, at })
+        return
+    }
+    if clicks >= 2 {
+        d.typing_from = .Some(at)
+        d.begin_typing(shape.id,cell_at(shape,at),false)
+        return
+    }
+    let path = path_of(shapes,shape)
+    let level = path.find_index { id => d.selected.contains(id) }
+    let on_click = ""
+    if level is .Some(i) {
+        if shift { d.selected = [id.clone() for id in d.selected if id != path[i]]; return }
+        // A second press on a group reaches the shape inside it.
+        on_click = path[if i > 0 { i-1 } else { 0 }].clone()
+    } else if shift { d.selected.push(path[path.len()-1].clone()) }
+    else { d.selected = [path[path.len()-1].clone()] }
+    let frames = d.frames()
+    let (across,down) = d.targets()
+    d.gesture = .Some(SlideGesture { grip: .Move, from: at, at, before: frames.clone(), now: frames, across, down, on_click })
+}
+
+/// Selects the shape under a right click, unless it is selected already.
+priv fn Slides.point_out(mut d: Slides, at: (f64,f64), zoom: f64) {
+    let shapes = d.shapes()
+    let .Some(shape) = shape_at(shapes,at,zoom) else { d.selected = []; return }
+    let path = path_of(shapes,shape)
+    for id in path { if d.selected.contains(id) { return } }
+    d.selected = [path[path.len()-1].clone()]
+}
+
+priv fn Slides.release(mut d: Slides, g: SlideGesture) {
+    if g.grip is .Choose {
+        if !g.moved { return }
+        let area = g.area()
+        for s in d.shapes() {
+            if s.parent.is_some() || d.selected.contains(s.id) { continue }
+            let r = s.bounds()
+            if r.x >= area.x && r.y >= area.y && r.x+r.w <= area.x+area.w && r.y+r.h <= area.y+area.h { d.selected.push(s.id.clone()) }
+        }
+        return
+    }
+    if !g.moved { if g.on_click != "" { d.selected = [g.on_click.clone()] }; return }
+    d.run(g.moves(d.current))
+    // The frame stays put until the new picture arrives.
+    let .Some(view) = std.mem.take(mut d.view) else { return }
+    for f in g.now { for s in mut view.shapes { if s.id == f.id { s.placed.rect = f.rect; s.placed.rotation = f.rotation } } }
+    d.view = .Some(view)
+}
+
+/// The library has no cursors for corners or for turning, so those stay arrows.
+priv fn Slides.pointer_at(d: Slides, at: (f64,f64), zoom: f64) -> ui.PointerCursor {
+    if d.typing.is_some() && d.is_in_text(at) { return .Text }
+    let .Some(grip) = d.grip_under(at,zoom) else { return if shape_at(d.shapes(),at,zoom).is_some() { .Pointer } else { .Default } }
+    let .Size { h, v } = grip else { return .Pointer }
+    let angle = std.f64.atan2(v,h)*180.0/std.f64.PI + d.frames()[0].rotation
+    match (std.f64.round(std.f64.rem_euclid(angle,180.0)/45.0)).to_u64() % 4 { 0 => .ResizeEW, 2 => .ResizeNS, _ => .Pointer }
+}
+
+fn is_char(key: ui.KeyIn, ch: u32) -> bool { key is .Char { ch: own } && (own == ch || own == ch - 32 && ch >= 'a' && ch <= 'z') }
+
+/// Keys while the slide has the focus and nothing is typed.
+fn Slides.canvas_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
+    if m.cmd || m.ctrl {
+        if d.shared_key(key,m) { return }
+        if is_char(key,'c') || is_char(key,'x') { d.act(.Copy(is_char(key,'x'))) }
+        else if is_char(key,'v') { d.act(.Paste(m.shift)) }
+        else if is_char(key,'d') { d.act(if d.selected.is_empty() { .DuplicateSlides } else { .Duplicate }) }
+        else if is_char(key,'a') { d.act(.SelectAll) }
+        else if is_char(key,'g') { d.act(if m.shift { .Ungroup } else { .Group }) }
+        else if key is .Char { ch: ']' } | .Char { ch: '}' } { d.act(.Order(if m.shift { "front" } else { "forward" })) }
+        else if key is .Char { ch: '[' } | .Char { ch: '{' } { d.act(.Order(if m.shift { "back" } else { "backward" })) }
+        return
+    }
+    let far = if m.shift { 10.0 } else { 1.0 }
+    let has = !d.selected.is_empty()
+    let here = d.index()
+    match key {
+        .Up | .Down if m.opt => d.act(.MoveSlide(key is .Up))
+        .Delete | .Backspace => d.act(if has { .Delete } else { .DeleteSlides })
+        .Left if has => d.act(.Nudge(-far,0.0))
+        .Right if has => d.act(.Nudge(far,0.0))
+        .Up if has => d.act(.Nudge(0.0,-far))
+        .Down if has => d.act(.Nudge(0.0,far))
+        .Up | .Down if m.shift => d.act(.Extend(key is .Up))
+        .Left | .Up | .PageUp => d.act(.Go(if here == 0 { 0 } else { here-1 }))
+        .Right | .Down | .PageDown => d.act(.Go(here+1))
+        .Home => d.act(.Go(0))
+        .End => d.act(.Go(std.num.max(d.facts.slides.len(),1)-1))
+        .Tab => d.act(.SelectNext(m.shift))
+        .Enter => d.act(.TypeInSelected)
+        .Space => d.type_text(" ")
+        .Escape => d.act(.Escape)
+        _ => {}
+    }
+}
+
+/// Keys that do the same on the slide and in its text.
+fn Slides.shared_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if is_char(key,'z') { d.act(if m.shift { .Redo } else { .Undo }) }
+    else if is_char(key,'y') { d.act(.Redo) }
+    else if is_char(key,'b') { d.act(.Toggle("bold")) }
+    else if is_char(key,'i') { d.act(.Toggle("italic")) }
+    else if is_char(key,'u') { d.act(.Toggle("underline")) }
+    else if key is .Char { ch: '=' } | .Char { ch: '+' } { d.zoom_by(1) }
+    else if key is .Char { ch: '-' } { d.zoom_by(-1) }
+    else if key is .Char { ch: '0' } { d.zoom_by(0) }
+    else { return false }
+    true
+}

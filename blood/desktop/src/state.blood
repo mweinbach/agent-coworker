@@ -44,6 +44,7 @@ struct State {
     settings: Section = .General,
     importer: ConversationImport = ConversationImport {},
     backups: BackupPanel = BackupPanel {},
+    slides: Slides = Slides {},
     remote: RemoteAccess = RemoteAccess {},
     next_mobile_host: str = "",
     phone_relay: Option<client.Relay> = .None,
@@ -190,6 +191,7 @@ enum Effect {
     Remember,
     CheckRelease,
     OpenUrl(str),
+    ShowFile(str),
     SaveCopy,
 }
 
@@ -198,6 +200,7 @@ enum Msg {
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
+    Slides(SlidesAction),
     Usage(UsageAction),
     Behavior(BehaviorEdit), InheritModel,
     Remote(RemoteAction),
@@ -266,6 +269,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .StarterFiles(paths) => s.set_starter_files(paths)
         .ConversationImport(action) => s.import_action(move action)
         .Backup(action) => s.backup_action(move action)
+        .Slides(action) => s.slides_action(move action)
         .Usage(action) => s.usage_action(move action)
         .Remote(action) => s.remote_action(move action)
         .Error(error) => s.error = move error

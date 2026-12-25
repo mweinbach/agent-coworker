@@ -1,0 +1,140 @@
+/// Copying and pasting on slides, and files that the user chooses for them.
+namespace desktop
+
+const MAX_PASTED_TEXT: u64 = 20_000
+
+struct SlidesClip {
+    /// What the last copy put on the system's clipboard. While that is there, a paste uses the shapes themselves.
+    text: str = "",
+    token: u64 = 0,
+    write: Option<str> = .None,
+    /// A paste that waits for the clipboard, and whether it is of plain text.
+    read: Option<bool> = .None,
+    choose: bool = false,
+}
+
+fn Slides.copy_chosen(mut d: Slides, cut: bool) {
+    if !d.has_slide() { return }
+    d.ask(.Copy { at: d.place(), slides: d.chosen() })
+    if cut { d.act(if d.selected.is_empty() { .DeleteSlides } else { .Delete }) }
+}
+
+fn Slides.paste_text(mut d: Slides, text: str, plain: bool, own: bool) {
+    if d.typing is .Some(_) { d.type_text(text); return }
+    if own && !plain { d.ask(.Paste { slide: d.current.clone(), at: d.place() }); return }
+    let words = typed_letters(text)
+    while words.ends_with("\n") { words = words[0..words.len()-1].clone() }
+    if words.trim() == "" { return }
+    if !d.has_slide() { d.error = "Add a slide to paste on first."; return }
+    let n = chars_in(words)
+    if n > MAX_PASTED_TEXT { d.error = "This is too much text for one slide."; return }
+    let rows = words.split("\n")
+    if !plain && table_rows(rows) is .Some(cells) {
+        let high = std.f64.clamp(cells.len().to_f64()*0.08,0.1,0.8)
+        let fields = d.middle(0.7,high)
+        fields.push(("rows",loose.list([texts(r) for r in cells])))
+        d.run([slide_op("add_table",d.current,fields)],.SelectNew)
+        return
+    }
+    // About how many lines the text takes, so that the box starts high enough on the slide.
+    let lines: u64 = 0
+    for r in rows { lines += chars_in(r)/60 + 1 }
+    let fields: Vec<(str,std.json.Value)> = [("text",texts(rows))]
+    for (key,value) in d.middle(0.6,std.f64.clamp(lines.to_f64()*0.05,0.1,0.9)) { if key != "height" { fields.push((key.clone(),value.clone())) } }
+    d.run([slide_op("add_text_box",d.current,fields)],.SelectNew)
+}
+
+/// Cells that were copied from a sheet: rows with the same number of tabs.
+priv fn table_rows(rows: Vec<str>) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    for r in rows { out.push(r.split("\t")) }
+    if out.len() > 50 || out[0].len() < 2 || out[0].len() > 20 { return .None }
+    for r in out { if r.len() != out[0].len() { return .None } }
+    .Some(out)
+}
+
+const PICTURE_FILES: [str; 9] = ["png","jpg","jpeg","gif","bmp","webp","tif","tiff","svg"]
+
+fn is_picture_file(path: str) -> bool {
+    let ext = slides_extension(path)
+    for own in PICTURE_FILES { if own == ext { return true } }
+    false
+}
+
+fn Slides.paste_files(mut d: Slides, paths: Vec<str>) {
+    if !d.has_slide() { d.error = "Add a slide to paste on first."; return }
+    let any = false
+    for path in paths { if is_picture_file(path) { any = true; d.ask(.Load { path: path.clone() }) } }
+    if !any { d.error = "Only pictures can be pasted from files." }
+}
+
+/// Puts a picture in the middle of the slide. The desk gives it its size.
+fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
+    if !d.has_slide() { return }
+    if bytes.len() > MAX_PICTURE_FILE { d.error = "Could not add $name. The picture is larger than 50 MB."; return }
+    let op = slide_op("add_picture",d.current,[("path",loose.text(name))])
+    d.ask(.Change { ops: [op], files: [(name.clone(),move bytes)], at: d.place(), tag: "", then: .SelectNew })
+}
+
+/// What needs the window: textures, the clipboard, the cursor and dialogs. Returns whether something changed.
+fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+    if !s.slides.wants_window() { return false }
+    let changed = s.slides.textures(mut win)
+    let scale = win.ui_scale().to_f64()
+    if scale != s.slides.scale && scale > 0.0 { s.slides.scale = scale; changed = true }
+    win.set_cursor(s.slides.pointer)
+    if std.mem.take(mut s.slides.clip.write) is .Some(text) {
+        if win.clipboard_write(text) { s.slides.clip.text = text } else { s.slides.error = "The system clipboard is unavailable." }
+        changed = true
+    }
+    if std.mem.take(mut s.slides.clip.read) is .Some(plain) {
+        let text = win.clipboard_read() ?? ""
+        let own = s.slides.clip.token > 0 && text == s.slides.clip.text
+        let files = if own || plain { [] } else { ui.desktop.clipboard_read_files() ?? [] }
+        let picture: Option<Vec<u8>> = if own || plain || text != "" || !files.is_empty() { .None } else { ui.desktop.clipboard_read_png() ?? .None }
+        if !files.is_empty() { s.slides.act(.PastedFiles(files)) }
+        else if picture is .Some(png) { s.slides.act(.PastedPicture(png)) }
+        else { s.slides.act(.Pasted { text, plain, own }) }
+        changed = true
+    }
+    if std.mem.take(mut s.slides.clip.choose) {
+        changed = true
+        let options = ui.desktop.OpenFileOptions { title: .Some("Add a picture"), can_choose_directories: false, can_choose_files: true, allows_multiple: false, directory: .None }
+        let .Ok(chosen) = try ui.desktop.open_files(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
+        if chosen is .Some(paths) && !paths.is_empty() { s.slides.act(.PastedFiles(paths)) }
+    }
+    if std.mem.take(mut s.slides.file.choose_target) {
+        changed = true
+        let path = s.slides.file.path.clone()
+        let ext = presentations.new_extension(slides_extension(path)) ?? "pptx"
+        let options = ui.desktop.SaveFileOptions {
+            title: .Some("Save a copy in this workspace"), directory: .Some(std.path.parent(path) ?? s.root.clone()),
+            default_name: .Some(last_name(slides_beside(path,1,false))), allowed_extensions: [ext],
+        }
+        let .Ok(chosen) = try ui.desktop.save_file(options) else { s.slides.error = "File dialogs are unavailable here."; return true }
+        let .Some(target) = chosen else { return true }
+        if !allowed(s.root,target) { s.slides.error = "Choose a place in this workspace." } else { s.save_slides(.Some(target)) }
+    }
+    changed
+}
+
+fn Slides.wants_window(d: Slides) -> bool { d.is_open() || !d.dropped.is_empty() }
+
+/// Uploads new pictures and frees those that nothing shows anymore.
+fn Slides.textures(mut d: Slides, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    for id in std.mem.take(mut d.dropped) { win.release_image(id) }
+    if d.view is .Some(view) && view.picture.is_some() {
+        let .Some(own) = std.mem.take(mut d.view) else { return false }
+        if std.mem.take(mut own.picture) is .Some(pic) {
+            d.image = win.replace_image(d.image,pic.rgba.view_of(),pic.width,pic.height)
+            d.image_slide = own.slide.clone()
+            changed = true
+        }
+        d.view = .Some(own)
+    }
+    for t in mut d.thumbs {
+        if std.mem.take(mut t.1.fresh) is .Some(pic) { t.1.image = win.replace_image(t.1.image,pic.rgba.view_of(),pic.width,pic.height); changed = true }
+    }
+    changed
+}

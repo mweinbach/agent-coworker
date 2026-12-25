@@ -93,7 +93,7 @@ Private Sub CloseButton_Click()
 End Sub
 "##
 
-priv fn at(move c: vba_projects.Control, left: f32, top: f32, width: f32, height: f32) -> vba_projects.Control {
+fn at(move c: vba_projects.Control, left: f32, top: f32, width: f32, height: f32) -> vba_projects.Control {
     let is_button = c.kind is .CommandButton(_) | .ToggleButton(_)
     c.left = left
     c.top = top
@@ -103,7 +103,7 @@ priv fn at(move c: vba_projects.Control, left: f32, top: f32, width: f32, height
     move c
 }
 
-priv fn named(name: str, move kind: vba_projects.ControlKind, caption: str = "") -> vba_projects.Control {
+fn named(name: str, move kind: vba_projects.ControlKind, caption: str = "") -> vba_projects.Control {
     let c = vba_projects.Control.new(name,move kind)
     c.caption = caption.clone()
     move c
@@ -134,7 +134,7 @@ priv fn bars() -> Vec<u8> {
 }
 
 /// The Tab key goes through the controls in their order.
-priv fn number_all(mut controls: Vec<vba_projects.Control>) {
+fn number_all(mut controls: Vec<vba_projects.Control>) {
     let n: i16 = 0
     for c in mut controls { c.tab_index = n; n += 1; number_all(mut c.children) }
 }
@@ -192,8 +192,7 @@ fn sample_form() -> vba_projects.Form {
 enum SampleCode { Usual, Signed, Locked }
 
 /// A workbook with these modules in it.
-fn with_modules(move xlsx: Vec<u8>, modules: [(str,vba_projects.ModuleKind,str)], how: SampleCode = .Usual) -> Option<Vec<u8>> {
-    let forms: Vec<vba_projects.Form> = if modules.len() > 2 { [sample_form()] } else { [] }
+fn with_modules(move xlsx: Vec<u8>, modules: [(str,vba_projects.ModuleKind,str)], forms: Vec<vba_projects.Form>, how: SampleCode = .Usual) -> Option<Vec<u8>> {
     try {
         let project = if how == .Locked { vba_projects.sample_locked_project(modules,"example")? } else { vba_projects.sample_project_with_forms(modules,forms)? }
         let package = office_files.Package.open(sheet_edit.allow_macros(xlsx)?,.Sheet)?
@@ -222,7 +221,7 @@ fn State.show_macro_sample(mut s: State, installed: [drawing_fonts.Installed], h
     if !s.show_sample_sheet(installed) { return false }
     let modules: [(str,vba_projects.ModuleKind,str); 4] = [("ThisWorkbook",.Document,""),("Module1",.Standard,SAMPLE_MACROS),("EntryForm",.Form,SAMPLE_FORM_CODE),("TaxRate",.Class,"Public Percent As Double\n")]
     let .Ok(plain) = try s.sheet.file[0].save() else { return false }
-    let .Some(bytes) = with_modules(plain,modules,how) else { return false }
+    let .Some(bytes) = with_modules(plain,modules,[sample_form()],how) else { return false }
     s.show_macro_file(bytes,installed)
 }
 
@@ -304,7 +303,11 @@ fn State.pose_macros(mut s: State, pose: str, installed: [drawing_fonts.Installe
             s.start_macro(match pose { "question" => "Module1.AskRate", "error" => "Module1.Fail", "report" => "Module1.PrintTotals", "form" | "form-more" => "Module1.ShowEntry", _ => "Module1.AddTax" })
             let session = sheet_macros.new_session(false,vba.PERSON,1)
             let acts: Vec<macro_forms.Action> = []
-            if pose == "form-more" { acts.push(macro_forms.Action { number: 1, form: 1, control: .Some(1), act: .Choose(.Some(1)) }) }
+            if pose == "form-more" {
+                // The last one comes first: the second page, and then its box for typing.
+                acts.push(macro_forms.Action { number: 2, form: 1, control: .Some(20), act: .Focus })
+                acts.push(macro_forms.Action { number: 1, form: 1, control: .Some(0), act: .Tab(1) })
+            }
             s.play_macros(mut session,MacroScript { acts })
         }
     }

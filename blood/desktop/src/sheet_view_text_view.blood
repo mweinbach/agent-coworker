@@ -21,12 +21,15 @@ struct PaneLook {
     is_hidden: bool = false,
     one_line: bool = false,
     wraps: bool = false,
+    pad: f32 = PANE_PAD,
     /// What was found, and which one is chosen.
     marks: Vec<u64> = [],
     mark_size: u64 = 0,
     chosen: Option<u64> = .None,
     /// The line with a mistake.
     problem: Option<u64> = .None,
+    /// Where one line is: 0 at the left, 1 at the right.
+    align: f32 = 0.0,
 }
 
 @derive(Copy,Eq)
@@ -155,9 +158,10 @@ fn text_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: TextPane, look: Pane
     let each = if look.is_hidden { v.measure_text("•",face)+1.0 } else { std.num.max(v.measure_text("MMMMMMMMMM",face)/10.0,1.0) }
     let digits = std.num.max("${line_number(pane.text,pane.text.len())+1}".len(),2).to_f32()
     let gutter = if look.is_code { std.f32.round(CODE_PAD+digits*each+CODE_PAD-1.0) } else { 0.0 }
-    let left = gutter+(if look.is_code { CODE_PAD } else { PANE_PAD })
-    let top = if look.is_code { PANE_PAD } else if look.one_line { std.num.max((look.h-look.row)/2.0,0.0) } else { 4.0 }
-    let wide = std.num.max(look.w-left-PANE_PAD,1.0)
+    let left = gutter+(if look.is_code { CODE_PAD } else { look.pad })
+    let top = if look.is_code { PANE_PAD } else if look.one_line { std.num.max((look.h-look.row)/2.0,0.0) } else { look.pad/2.0 }
+    let wide = std.num.max(look.w-left-look.pad,1.0)
+    if look.one_line && look.align > 0.0 { left += std.num.max(wide-pane_x(mut v,pane.text,0,pane.text.len(),look,face,each),0.0)*look.align }
     let room = PaneRoom {
         rows: std.num.max((look.h-top*2.0)/look.row,1.0), cols: std.num.max(wide/each,1.0),
         wrap: if look.wraps { if look.face == ui.FACE_MONO { wide/each } else { wide } } else { 0.0 }, widths: pane_widths(mut v,look,face),
@@ -174,13 +178,13 @@ fn text_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: TextPane, look: Pane
             let number = first+i
             let y = top+(number.to_f32()-pane.top)*look.row
             let text = pane.text
-            if look.is_code && number == here && from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,look.w,look.row), fill: p.tint(p.text,0.05) }) }
+            if look.is_code && number == here { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,look.w,look.row), fill: p.tint(p.text,0.05) }) }
             for m in 0..look.marks.len() {
                 let mark = look.marks[m]
                 if mark < row.0 || mark > row.1 { continue }
                 let x0 = pane_x(mut v,text,row.0,mark,look,face,each)
                 let x1 = pane_x(mut v,text,row.0,std.num.min(mark+look.mark_size,row.1),look,face,each)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start+x0,y,x1-x0,look.row), fill: p.tint(p.accent,if look.chosen == .Some(m) { 0.42 } else { 0.18 }), radius: 2.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(start+x0,y,x1-x0,look.row), fill: p.tint(p.accent,if look.chosen == .Some(m) { 0.58 } else { 0.18 }), radius: 2.0 })
             }
             if from < to && to >= row.0 && from <= row.1 && look.chosen.is_none() {
                 let x0 = pane_x(mut v,text,row.0,std.num.max(from,row.0),look,face,each)
@@ -214,7 +218,7 @@ fn text_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: TextPane, look: Pane
             if !look.is_code { continue }
             // Code that is scrolled sideways goes under the numbers.
             let is_wrong = look.problem == .Some(number)
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,gutter,look.row), fill: if number == here && from == to { p.tint(p.text,0.05) } else { p.bg } })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,gutter,look.row), fill: if number == here { p.tint(p.text,0.05) } else { p.bg } })
             if is_wrong { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y,3.0,look.row), fill: p.danger }) }
             let _ = v.paint_text("${number+1}",ui.PaintText { at: ui.Rect.new(CODE_PAD,at_y,gutter,high), color: if is_wrong { p.danger } else if number == here { p.text } else { p.dim }, font: face })
         }

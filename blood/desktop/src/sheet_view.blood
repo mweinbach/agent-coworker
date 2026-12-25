@@ -98,6 +98,8 @@ struct SheetView {
     /// Another number after each change that the cells show.
     stamp: u64 = 1,
     tiles: Vec<SheetTile> = [],
+    /// The pictures of the open forms of macros.
+    form_images: Vec<FormImage> = [],
     forget_tiles: bool = false,
     frame: u64 = 0,
 
@@ -189,7 +191,7 @@ fn State.show_workbook(mut s: State, path: str, move file: workbooks.OpenFile, m
     if !again { s.park() }
     let old = std.mem.replace(mut s.sheet,SheetView {})
     s.serial += 1
-    let v = SheetView { id: s.serial, in_rail: old.in_rail, path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, stamp: old.stamp+1, size: old.size, pixels: old.pixels, narrow: old.narrow, wide: old.wide, zoom: if again { old.zoom } else { 1.0 } }
+    let v = SheetView { id: s.serial, in_rail: old.in_rail, path: path.clone(), clock, copied: move old.copied, tiles: move old.tiles, form_images: move old.form_images, stamp: old.stamp+1, size: old.size, pixels: old.pixels, narrow: old.narrow, wide: old.wide, zoom: if again { old.zoom } else { 1.0 } }
     v.text_file = file.kind() is .Csv
     v.left_out = file.notes()
     v.sheet = file.book().active.to_u64()

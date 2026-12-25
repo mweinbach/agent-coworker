@@ -197,9 +197,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                             let given: Vec<MacroInput> = [move input]
                             for l in lines { if l.from == from { l.inbox.with({ c => if (try given.pop()) is .Ok(own) { let _ = c.send(move own) } }) } }
                         }
-                        .End(from) => for l in lines { if l.from == from { l.inbox.with({ c => c.close() }) } }
                     }
                 }
+                // The workbook is gone, or its macros are off.
+                for l in lines { if !d.main.has_macros(l.from) { l.inbox.with({ c => c.close() }) } }
                 if done {
                     dirty = true
                     if !d.main.sheet.focus_on.is_empty() { let _ = provide { system_fonts.Files } { r.send(mut d,0,.Sheet(.FocusSoon),{ mut d, move m, mut c => d.update(0,move m,mut c) }) } }

@@ -1,7 +1,970 @@
-/// How the forms of macros look.
+/// How the forms of macros look: a window for each, with its controls in their places.
+///
+/// Each control is a box with the key `part-ID`, inside the area of the form or of the control that holds it.
 namespace desktop
 
-/// The height of a line of text in a form.
-fn form_line(look: vba_projects.Look) -> f32 { 14.0 }
+/// Text is a little smaller than its box, since the fonts of this app are wider than those of Windows.
+const FORM_TEXT: f32 = 1.4
+const FORM_TITLE: f32 = 34.0
+const FORM_STRIP: f32 = 36.0
+/// What stays free around a large form.
+const FORM_MARGIN: f32 = 24.0
+/// The top of a frame is as high as half of its caption, in points of the form.
+const FORM_CAPTION: f32 = 6.0
+/// Pictures have 96 dots on an inch, and points are 72 to one.
+const FORM_DOT: f32 = 1.125
+/// The box or the circle that is on or off.
+const FORM_MARK: f32 = 14.0
+/// The narrowest column whose width nobody said, in points of the form.
+const FORM_COLUMN: f32 = 48.0
+/// Controls inside of controls inside of controls, and so on, are drawn this deep.
+const FORM_DEPTH: u64 = 32
 
-fn macro_forms_view(s: State, mut v: ui.View<Msg>, p: Paint) {}
+/// What is the same for all controls of a form.
+struct FormPen {
+    p: Paint,
+    form: u32,
+    usable: bool,
+    /// The colour behind the controls.
+    back: ui.Color,
+    zoom: f32 = 1.0,
+    depth: u64 = 0,
+}
+
+/// A picture of a form that is ready to be drawn. A number that can't be drawn has no image.
+@derive(Copy)
+struct FormImage { sheet: u64, form: u32, number: u32, image: ui.ImageId = ui.ImageId.none(), w: f32 = 0.0, h: f32 = 0.0 }
+
+priv fn SheetView.form_image(v: SheetView, number: u32) -> Option<FormImage> {
+    if number == 0 { return .None }
+    for i in v.form_images { if i.number == number && i.sheet == v.id && !i.image.is_none() { return .Some(i) } }
+    .None
+}
+
+/// Makes the pictures of open forms, and frees those of closed ones.
+fn SheetView.load_form_images(mut v: SheetView, mut win: ui.Window) needs { ui.WindowHost, drawing_fonts.FontFiles } {
+    if v.form_images.is_empty() && v.macros.forms.is_empty() { return }
+    let kept: Vec<FormImage> = []
+    for i in v.form_images {
+        if i.sheet == v.id && v.macros.forms.at(i.form).is_some() { kept.push(i) } else if !i.image.is_none() { win.release_image(i.image) }
+    }
+    v.form_images = kept
+    let wanted: Vec<(u32,u32)> = []
+    for f in v.macros.forms.open {
+        if f.view.picture != 0 { wanted.push((f.view.id,f.view.picture)) }
+        for part in f.view.parts { if part.picture != 0 { wanted.push((f.view.id,part.picture)) } }
+    }
+    for (form,number) in wanted {
+        if v.form_images.any({ i => i.number == number }) { continue }
+        let made = FormImage { sheet: v.id, form, number }
+        if v.macros.forms.screen.picture(number) is .Some(own) && (try drawing_pictures.decode(own.bytes,mut v.fonts[0])) is .Ok(drawn) {
+            made.image = win.replace_image(ui.ImageId.none(),drawn.rgba.view_of(),drawn.width,drawn.height)
+            made.w = drawn.width.to_f32()
+            made.h = drawn.height.to_f32()
+        }
+        v.form_images.push(made)
+    }
+}
+
+/// How words are put into a box.
+@derive(Copy)
+struct FormWords { align: vba_projects.TextAlign, wraps: bool, middle: bool }
+
+/// The height of the letters of a line, and that of a row with one.
+fn form_pitch(look: vba_projects.Look) -> f32 { std.f32.round(form_size(look)*1.25) }
+fn form_line(look: vba_projects.Look) -> f32 { form_pitch(look)+4.0 }
+priv fn form_size(look: vba_projects.Look) -> f32 { std.num.clamp(look.font.size*FORM_TEXT,6.0,200.0) }
+priv fn form_font(look: vba_projects.Look) -> ui.Font { font(form_size(look),if look.font.is_bold() { ui.FACE_SEMIBOLD } else { 0 }) }
+
+priv fn rgb_color(red: u8, green: u8, blue: u8) -> ui.Color { color(red.to_u32() << 16 | green.to_u32() << 8 | blue.to_u32()) }
+
+fn form_color(p: Paint, c: vba_projects.OleColor) -> ui.Color {
+    match c {
+        .Rgb { red, green, blue } => rgb_color(red,green,blue)
+        .System(number) => match number {
+            1 | 4 | 10 | 11 | 12 | 15 | 22 => p.popup
+            5 | 20 | 24 => p.input
+            2 | 13 | 29 => p.accent
+            9 | 14 => p.on_strong
+            0 | 3 | 16 | 21 => p.edge_strong
+            17 | 19 => p.faint
+            6 => p.edge
+            _ => p.text
+        }
+    }
+}
+
+/// The colour behind a control. Nothing when it looks like the form.
+priv fn FormPen.back_of(pen: FormPen, look: vba_projects.Look) -> Option<ui.Color> {
+    if look.is_opaque && look.back_color != vba_projects.BUTTON_FACE { .Some(form_color(pen.p,look.back_color)) } else { .None }
+}
+
+/// Whether a person can use the control now.
+priv fn FormPen.can(pen: FormPen, part: macro_forms.PartView) -> bool { pen.usable && part.control.is_enabled }
+
+priv fn FormPen.ink(pen: FormPen, part: macro_forms.PartView) -> ui.Color {
+    if !pen.can(part) { return pen.p.faint }
+    let look = part.control.look
+    // The usual colour of text is for a usual background.
+    if look.fore_color is .System(_) && look.back_color is .Rgb { red, green, blue } && look.is_opaque {
+        return if is_dark_rgb(red,green,blue) { color(0xffffff) } else { pen.p.text }
+    }
+    form_color(pen.p,look.fore_color)
+}
+
+/// Text on such a colour is white.
+fn is_dark_rgb(red: u8, green: u8, blue: u8) -> bool {
+    linear(red)*0.2126+linear(green)*0.7152+linear(blue)*0.0722 < 0.18
+}
+
+priv fn linear(part: u8) -> f64 {
+    let c = part.to_f64()/255.0
+    if c <= 0.04045 { c/12.92 } else { std.f64.pow((c+0.055)/1.055,2.4) }
+}
+
+/// Whether the maker of a form chose colours that need the light look that they were chosen for.
+priv fn OpenForm.has_own_colors(f: OpenForm) -> bool {
+    has_rgb(f.view.form.look) || f.view.parts.any({ part => has_rgb(part.control.look) })
+}
+
+priv fn has_rgb(look: vba_projects.Look) -> bool { look.back_color is .Rgb { .. } || look.fore_color is .Rgb { .. } }
+
+priv fn form_msg(move what: MacroFormDo) -> Msg { .Sheet(.Macro(.Form(move what))) }
+
+/// Cuts words where a line of `wide` is full. `most` lines are enough.
+fn wrapped(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    // A space alone can measure as nothing.
+    let space = v.measure_text("a a",face)-v.measure_text("aa",face)
+    for line in text.split("\n") {
+        let now = ""
+        let used: f32 = 0.0
+        let fresh = true
+        for word in line.split(" ") {
+            let own = v.measure_text(word,face)
+            if !fresh && used+space+own > wide { out.push(std.mem.take(mut now)); used = 0.0; fresh = true }
+            if !fresh { now.push(" "); used += space }
+            fresh = false
+            if own <= wide { now.push(word); used += own; continue }
+            // A word that is longer than a line goes on in the next.
+            for c in word.chars() {
+                let letter = ""
+                std.text.push_char(mut letter,std.text.Char(c))
+                let each = v.measure_text(letter,face)
+                if used+each > wide && now != "" { out.push(std.mem.take(mut now)); used = 0.0; if out.len() >= most { return out } }
+                now.push(letter)
+                used += each
+            }
+        }
+        out.push(now)
+        if out.len() >= most { return out }
+    }
+    out
+}
+
+/// Words that fit, with dots in place of the rest.
+fn fitted(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32) -> str {
+    let all = shorten(text,1000)
+    if v.measure_text(all,face) <= wide { return all }
+    let (low,high): (u64,u64) = (0,all.len())
+    while low < high {
+        let half = (low+high+1)/2
+        if v.measure_text("${all[..all.floor_char_boundary(half)]}…",face) <= wide { low = half } else { high = half-1 }
+    }
+    "${all[..all.floor_char_boundary(low)]}…"
+}
+
+/// Paints words in the font of a control.
+priv fn paint_words(mut v: ui.View<Msg>, look: vba_projects.Look, words: str, ink: ui.Color, r: ui.Rect, how: FormWords) {
+    if words == "" || r.w <= 0.0 || r.h <= 0.0 { return }
+    let face = form_font(look)
+    let pitch = form_pitch(look)
+    let most = (r.h/pitch).to_u64()+2
+    let text = to_field(shorten(words,20000))
+    let lines: Vec<str> = if how.wraps { wrapped(mut v,text,face,r.w,most) } else { text.split("\n") }
+    let y = if how.middle { r.y+std.num.max((r.h-lines.len().to_f32()*pitch)/2.0,if lines.len() > 1 { 0.0 } else { -pitch }) } else { r.y }
+    for i in 0..std.num.min(lines.len(),most) {
+        let own = v.measure_text(lines[i],face)
+        let x = r.x+(match how.align { .Left => 0.0, .Center => (r.w-own)/2.0, .Right => r.w-own })
+        let top = y+i.to_f32()*pitch
+        let _ = v.paint_text(lines[i],ui.PaintText { at: ui.Rect.new(x,top,own+8.0,pitch), color: ink, font: face })
+        if look.font.is_underlined { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,top+pitch*0.86,own,1.0), fill: ink }) }
+        if look.font.is_struck { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,top+pitch*0.52,own,1.0), fill: ink }) }
+    }
+}
+
+/// The window's size of a box in a form.
+priv fn FormPen.rect_of(pen: FormPen, c: vba_projects.Control) -> ui.Rect {
+    let u = FORM_SCALE*pen.zoom
+    ui.Rect.new(c.left*u,c.top*u,std.num.max(c.width,0.0)*u,std.num.max(c.height,0.0)*u)
+}
+
+/// The keys of the area that the controls on `parent` are in.
+priv fn OpenForm.area_path(f: OpenForm, parent: Option<u32>) -> Vec<str> {
+    let chain: Vec<u32> = []
+    let next = parent
+    while next is .Some(id) && chain.len() < FORM_DEPTH {
+        let .Some(part) = f.view.part(id) else { break }
+        // The area of a page is that of the control with its tabs.
+        if !(part.control.kind is .Page(_)) { chain.push(id) }
+        next = part.parent
+    }
+    let out: Vec<str> = ["window","macro-forms",form_key(f.view.id),"panel","body","area","in"]
+    for i in 0..chain.len() { out.push("part-${chain[chain.len()-1-i]}"); out.push("box"); out.push("area"); out.push("in") }
+    out
+}
+
+/// The keys of the field of a control.
+fn OpenForm.field_path(f: OpenForm, id: u32) -> Vec<str> {
+    let parent: Option<u32> = if f.view.part(id) is .Some(part) { part.parent } else { .None }
+    let out = f.area_path(parent)
+    out.push("part-$id"); out.push("box"); out.push("text")
+    out
+}
+
+/// An area with controls, which can be larger than what is in view.
+fn form_area(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, parent: Option<u32>, surface: vba_projects.Surface, at: ui.Rect, least: ui.Size) {
+    let inner = FormPen { p: pen.p.clone(), zoom: pen.zoom*std.num.clamp(surface.zoom.to_f32(),10.0,400.0)/100.0, depth: pen.depth+1, ..pen }
+    let unit = FORM_SCALE*inner.zoom
+    let full = ui.Size {
+        w: std.num.max(if surface.scroll_bars is .Horizontal | .Both { surface.scroll_width*unit } else { 0.0 },std.num.max(least.w,at.w)),
+        h: std.num.max(if surface.scroll_bars is .Vertical | .Both { surface.scroll_height*unit } else { 0.0 },std.num.max(least.h,at.h)),
+    }
+    let most = (full.w-at.w,full.h-at.h)
+    let own = f.areas.get_cloned(parent ?? FORM_ITSELF) ?? (surface.scroll_left*unit,surface.scroll_top*unit)
+    let (dx,dy) = (std.num.clamp(own.0,0.0,most.0),std.num.clamp(own.1,0.0,most.1))
+    let form = pen.form
+    let holds = parent is .Some(id) && f.view.part(id) is .Some(own) && own.control.kind is .Frame(_)
+    place_at(mut v,"area",at) { mut v =>
+        v.stack("in",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if parent.is_none() && f.view.picture != 0 { form_picture(g,mut v,f.view.picture,surface.picture_fit,ui.Rect.new(-dx,-dy,full.w,full.h)) }
+            if inner.depth < FORM_DEPTH {
+                for id in f.view.children(parent) {
+                    let .Some(part) = f.view.part(id) else { continue }
+                    if !part.control.is_visible || part.control.kind is .Page(_) { continue }
+                    let r = inner.rect_of(part.control)
+                    let place = ui.Rect.new(r.x-dx,r.y-dy,r.w,r.h)
+                    if place.x > at.w || place.y > at.h { continue }
+                    form_part(g,f,mut v,inner,part,place)
+                }
+            }
+            form_thumbs(mut v,pen.p,at,full,(dx,dy))
+        }
+        v.on_input() { move e =>
+            match move e.kind {
+                .Down { button, clicks } => .Send(form_msg(.Press { form, control: if holds { parent } else { .None }, button: button_number(button), clicks, x: e.x, y: e.y, mods: e.mods }))
+                .Up { .. } => .Send(form_msg(.Release { form, inside: e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h, x: e.x, y: e.y, mods: e.mods }))
+                .Cancel => .Send(form_msg(.Release { form, inside: false, x: 0.0, y: 0.0, mods: e.mods }))
+                .Wheel { dx: x, dy: y, .. } => if most.0 <= 0.0 && most.1 <= 0.0 { .Pass } else { .Send(form_msg(.Pan { form, area: parent ?? FORM_ITSELF, x: std.num.clamp(dx+x,0.0,most.0), y: std.num.clamp(dy+y,0.0,most.1) })) }
+                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Text { text } => form_letter_reply(form,text,e.mods)
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Shows what part of something larger is in sight.
+priv fn form_thumbs(mut v: ui.View<Msg>, p: Paint, at: ui.Rect, full: ui.Size, moved: (f32,f32)) {
+    let style = v.style(ui.Style { bg: .Some(p.edge_strong), radius: 2.0 })
+    if full.h > at.h+0.5 {
+        let long = std.num.max(at.h*at.h/full.h,20.0)
+        place_at(mut v,"thumb-down",ui.Rect.new(at.w-6.0,moved.1/(full.h-at.h)*(at.h-long),4.0,long)) { mut v => v.rect("bar",ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: long }, style }) }
+    }
+    if full.w > at.w+0.5 {
+        let long = std.num.max(at.w*at.w/full.w,20.0)
+        place_at(mut v,"thumb-across",ui.Rect.new(moved.0/(full.w-at.w)*(at.w-long),at.h-6.0,long,4.0)) { mut v => v.rect("bar",ui.Box { w: .Fixed { pt: long }, h: .Fixed { pt: 4.0 }, style }) }
+    }
+}
+
+priv fn button_number(button: ui.Button) -> i16 { match button { .Left => 1, .Right => 2, _ => 4 } }
+
+/// Keys go to the macro from wherever the keyboard is in a form. Those of the app itself pass.
+priv fn form_key_reply(form: u32, key: ui.KeyIn, mods: ui.Mods, text: str) -> ui.Reply<Msg> {
+    if mods.cmd && key is .Char { .. } { return .Pass }
+    .Send(form_msg(.Key { form, key, mods, text: text.clone() }))
+}
+
+priv fn form_letter_reply(form: u32, text: str, mods: ui.Mods) -> ui.Reply<Msg> {
+    for c in text.chars() { return .Send(form_msg(.Key { form, key: .Char { ch: c }, mods, text: text.clone() })) }
+    .Pass
+}
+
+/// A control with what all kinds have in common.
+priv fn form_part(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, place: ui.Rect) {
+    let c = part.control
+    let is_foreign = c.kind is .Unknown(_)
+    let r = if is_foreign { ui.Rect.new(place.x,place.y,std.num.max(c.width*FORM_SCALE,150.0),std.num.max(c.height*FORM_SCALE,26.0)) } else { place }
+    let size = ui.Size { w: r.w, h: r.h }
+    let (form,id) = (pen.form,part.id)
+    let can = pen.can(part)
+    place_at(mut v,"part-$id",r) { mut v =>
+        let flags: u8 = 0
+        let value = ""
+        match c.kind {
+            .Label => form_label(g,mut v,pen,part,size)
+            .TextBox(own) => form_text(f,mut v,pen,part,own,size)
+            .ComboBox(own) => form_combo(f,mut v,pen,part,own,size)
+            .ListBox(own) => form_list_box(f,mut v,pen,part,own,size)
+            .CheckBox(own) | .OptionButton(own) => { form_choice(mut v,pen,part,own,size); flags = if c.value == "1" { ui.CHECKED } else { 0u8 } }
+            .ToggleButton(_) => { form_button(g,mut v,pen,part,.None,size); flags = if c.value == "1" { ui.CHECKED } else { 0u8 } }
+            .CommandButton(own) => form_button(g,mut v,pen,part,.Some(own),size)
+            .Frame(surface) => form_group(g,f,mut v,pen,part,surface,size)
+            .MultiPage(own) => form_pages(g,f,mut v,pen,part,own.tabs,size)
+            .Page(_) => return
+            .TabStrip(own) => form_tab_strip(mut v,pen,part,own,size)
+            .ScrollBar(range) => { form_scroll_bar(g,mut v,pen,part,range,size); value = "${range.value}" }
+            .SpinButton(range) => { form_spinner(mut v,pen,part,range,size); value = "${range.value}" }
+            .Image(fit) => form_image(g,mut v,pen,part,fit,size)
+            .Unknown(_) => form_foreign(mut v,pen,c,size)
+        }
+        let presses = c.kind is .Label | .CheckBox(_) | .OptionButton(_) | .ToggleButton(_) | .CommandButton(_) | .Frame(_) | .Image(_)
+        let opens = c.kind is .ComboBox(list) && list.is_drop_down_list && !c.is_locked
+        let takes = c.kind is .ComboBox(_) | .ListBox(_) | .TextBox(_) | .ScrollBar(_) | .SpinButton(_)
+        let wants = part.wants
+        v.on_input() { move e =>
+            match move e.kind {
+                .Down { button, clicks } => {
+                    if !can { return if presses || takes { .Take } else { .Pass } }
+                    if opens && button == .Left { return .Send(form_msg(.Open { form, control: id, at: e.rect })) }
+                    if presses || (wants.mouse && button != .Left) { return .Send(form_msg(.Press { form, control: .Some(id), button: button_number(button), clicks, x: e.x, y: e.y, mods: e.mods })) }
+                    if takes { .Send(form_msg(.Focused { form, control: id })) } else { .Pass }
+                }
+                .Up { .. } => .Send(form_msg(.Release { form, inside: e.x >= 0.0 && e.y >= 0.0 && e.x <= e.rect.w && e.y <= e.rect.h, x: e.x, y: e.y, mods: e.mods }))
+                .Cancel => .Send(form_msg(.Release { form, inside: false, x: 0.0, y: 0.0, mods: e.mods }))
+                .Move => if wants.moves && can { .Send(form_msg(.Mouse { form, control: .Some(id), what: .Move, button: 0, x: e.x, y: e.y, mods: e.mods })) } else { .Pass }
+                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Text { text } => form_letter_reply(form,text,e.mods)
+                _ => .Pass
+            }
+        }
+        if !can { flags = flags | ui.DISABLED }
+        let name = if c.caption == "" { c.name.clone() } else { shorten(c.caption,400) }
+        v.describe(flags,if value == "" { name } else { "$name: $value" })
+    }
+    let takes_ring = !(c.kind is .Label | .TextBox(_) | .Frame(_) | .Image(_) | .Unknown(_)) && !(c.kind is .ComboBox(list) && !list.is_drop_down_list)
+    if g.macros.forms.by_key && takes_ring && f.view.focus == .Some(id) {
+        let ring = v.style(ui.Style { border: .Some(pen.p.focus), border_w: 1.5, radius: 8.5 })
+        place_at(mut v,"ring",ui.Rect.new(r.x-2.5,r.y-2.5,r.w+5.0,r.h+5.0)) { mut v => v.rect("line",ui.Box { w: .Fixed { pt: r.w+5.0 }, h: .Fixed { pt: r.h+5.0 }, style: ring }) }
+    }
+}
+
+priv fn fixed_box(mut v: ui.View<Msg>, size: ui.Size, style: ui.Style) -> ui.Box { ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: v.style(ui.Style { clip_children: true, ..style }) } }
+
+priv fn form_label(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, size: ui.Size) {
+    let look = part.control.look
+    let line = look.has_border || !(look.special_effect is .Flat)
+    let box = fixed_box(mut v,size,ui.Style { bg: pen.back_of(look), border: if line { .Some(pen.p.edge) } else { .None }, border_w: if line { 1.0 } else { 0.0 } })
+    v.stack("box",box) { mut v => form_content(g,mut v,pen,part,ui.Rect.new(0.0,0.0,size.w,size.h),false) }
+}
+
+/// The caption with the picture beside it.
+priv fn form_content(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, r: ui.Rect, middle: bool) {
+    let c = part.control
+    let ink = pen.ink(part)
+    let how = FormWords { align: c.text_align, wraps: c.word_wrap, middle }
+    let .Some(image) = g.form_image(part.picture) else { paint_words(mut v,c.look,c.caption,ink,r,how); return }
+    let (w,h) = (image.w*FORM_DOT,image.h*FORM_DOT)
+    if c.caption == "" { place_at(mut v,"picture",ui.Rect.new(r.x+(r.w-w)/2.0,if middle { r.y+(r.h-h)/2.0 } else { r.y },w,h)) { mut v => v.image("image",ui.Size { w, h },image.image) }; return }
+    let is_beside = c.picture_position is .LeftTop | .LeftCenter | .LeftBottom | .RightTop | .RightCenter | .RightBottom
+    let is_last = c.picture_position is .RightTop | .RightCenter | .RightBottom | .BelowLeft | .BelowCenter | .BelowRight
+    if is_beside {
+        let words = ui.Rect.new(if is_last { r.x } else { r.x+w+4.0 },r.y,r.w-w-4.0,r.h)
+        paint_words(mut v,c.look,c.caption,ink,words,FormWords { middle: true, ..how })
+        place_at(mut v,"picture",ui.Rect.new(if is_last { r.x+r.w-w } else { r.x },r.y+(r.h-h)/2.0,w,h)) { mut v => v.image("image",ui.Size { w, h },image.image) }
+        return
+    }
+    let face = form_font(c.look)
+    let count = if c.word_wrap { wrapped(mut v,to_field(shorten(c.caption,20000)),face,r.w,200).len() } else { c.caption.lines().len() }
+    let tall = count.to_f32()*form_pitch(c.look)
+    let top = if middle { r.y+(r.h-h-4.0-tall)/2.0 } else { r.y }
+    paint_words(mut v,c.look,c.caption,ink,ui.Rect.new(r.x,if is_last { top } else { top+h+4.0 },r.w,tall),FormWords { middle: false, ..how })
+    place_at(mut v,"picture",ui.Rect.new(r.x+(r.w-w)/2.0,if is_last { top+tall+4.0 } else { top },w,h)) { mut v => v.image("image",ui.Size { w, h },image.image) }
+}
+
+/// `own` is nothing for a button that stays pressed.
+priv fn form_button(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, own: Option<vba_projects.CommandButton>, size: ui.Size) {
+    let p = pen.p
+    let down = own.is_none() && part.control.value == "1"
+    let main = own is .Some(b) && b.is_default
+    let face = if down { p.pressed } else { pen.back_of(part.control.look) ?? p.soft }
+    let over = p.on(face)
+    let can = pen.can(part)
+    let box = fixed_box(mut v,size,ui.Style {
+        bg: .Some(face), hover_bg: if can { .Some(over.hover) } else { .None }, pressed_bg: if can { .Some(over.pressed) } else { .None },
+        radius: 6.0, border: .Some(if main { p.edge_strong } else { p.edge }), border_w: if main { 1.5 } else { 1.0 },
+    })
+    v.stack("box",box) { mut v => form_content(g,mut v,pen,part,ui.Rect.new(4.0,0.0,size.w-8.0,size.h),true) }
+}
+
+/// A check box or an option button.
+priv fn form_choice(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, own: vba_projects.Choice, size: ui.Size) {
+    let p = pen.p
+    let c = part.control
+    let is_round = c.kind is .OptionButton(_)
+    let on = c.value == "1"
+    let mixed = c.value == "" && own.is_triple_state
+    let radius: f32 = if is_round { 7.0 } else { 3.0 }
+    let (fill,sign) = if pen.can(part) { (p.accent,p.on_strong) } else { (p.soft,p.faint) }
+    let at = ui.Rect.new(if own.is_caption_left { size.w-FORM_MARK } else { 0.0 },(size.h-FORM_MARK)/2.0,FORM_MARK,FORM_MARK)
+    let box = fixed_box(mut v,size,ui.Style { bg: pen.back_of(c.look) })
+    v.stack("box",box) { mut v =>
+        let _ = v.paint_rect(if on || mixed { ui.PaintRect { at, fill, radius } } else { ui.PaintRect { at, fill: p.input, radius, border_w: 1.0, border_color: p.edge_strong } })
+        if mixed { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x+3.0,at.y+6.0,8.0,2.0), fill: sign }) }
+        if on && is_round { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x+4.0,at.y+4.0,6.0,6.0), fill: sign, radius: 3.0 }) }
+        paint_words(mut v,c.look,c.caption,pen.ink(part),ui.Rect.new(if own.is_caption_left { 0.0 } else { FORM_MARK+6.0 },0.0,size.w-FORM_MARK-6.0,size.h),FormWords { align: c.text_align, wraps: c.word_wrap, middle: true })
+        if on && !is_round { place_at(mut v,"sign",ui.Rect.new(at.x+1.5,at.y+1.5,11.0,11.0)) { mut v => symbol(mut v,"icon","check",11.0,sign) } }
+    }
+}
+
+/// The box around a field or a list.
+priv fn boxed(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, size: ui.Size, focused: bool) -> ui.Box {
+    let look = part.control.look
+    fixed_box(mut v,size,ui.Style { bg: if look.is_opaque { .Some(form_color(pen.p,look.back_color)) } else { .None }, radius: 4.0, border: .Some(if focused { pen.p.focus } else { pen.p.edge_strong }), border_w: if focused { 1.5 } else { 1.0 } })
+}
+
+priv fn form_text(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, own: vba_projects.TextBox, size: ui.Size) {
+    let box = boxed(mut v,pen,part,size,f.view.focus == .Some(part.id))
+    v.stack("box",box) { mut v => form_field(f,mut v,pen,part,ui.Rect.new(0.0,0.0,size.w,size.h),own.password_char.is_some()) }
+}
+
+/// The field that a person types into, for text boxes and combo boxes.
+priv fn form_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, r: ui.Rect, hidden: bool) {
+    let c = part.control
+    let ink = pen.ink(part)
+    let .Some(field) = f.fields.get_view(part.id) else { return }
+    let (form,id) = (pen.form,part.id)
+    let how = FormWords { align: c.text_align, wraps: c.word_wrap, middle: !(c.kind is .TextBox(box) && box.is_multi_line) }
+    if !pen.can(part) {
+        paint_words(mut v,c.look,if hidden { "••••••••"[..std.num.min(chars_in(c.value),8)*3].clone() } else { c.value.clone() },ink,ui.Rect.new(r.x+4.0,r.y+(if how.middle { 0.0 } else { 2.0 }),r.w-8.0,r.h),how)
+        return
+    }
+    if field.many {
+        let look = PaneLook { label: c.name.clone(), w: r.w, h: r.h, size: form_size(c.look), row: form_pitch(c.look), face: 0, ink, is_hidden: hidden, one_line: how.middle, wraps: c.word_wrap && !how.middle, pad: 4.0, align: match c.text_align { .Left => 0.0, .Center => 0.5, .Right => 1.0 } }
+        text_pane(mut v,pen.p,"text",field.pane,look) { move what =>
+            match move what {
+                .Focus(on) => form_msg(if on { .Focused { form, control: id } } else { .Pane { form, control: id, what: .Focus(false) } })
+                .Key { key, mods, room } => form_msg(if form_takes_key(part,key,mods) { .Key { form, key, mods, text: "" } } else { .Pane { form, control: id, what: .Key { key, mods, room } } })
+                .Type { text, room } => form_msg(if part.wants.keys && chars_in(text) == 1 { .Key { form, key: .Char { ch: first_letter(text) ?? ' ' }, mods: ui.Mods {}, text } } else { .Pane { form, control: id, what: .Type { text, room } } })
+                other => form_msg(.Pane { form, control: id, what: move other })
+            }
+        }
+        for key in [ui.KeyIn.Enter,ui.KeyIn.Escape,ui.KeyIn.Tab] { v.on_key(key,ui.Mods {},form_msg(.Key { form, key, mods: ui.Mods {}, text: "" })) }
+        v.on_key(.Tab,ui.Mods { shift: true },form_msg(.Key { form, key: .Tab, mods: ui.Mods { shift: true }, text: "" }))
+        return
+    }
+    let style = v.style(ui.Style { color: .Some(ink), caret_ink: .Some(pen.p.accent), font: form_font(c.look), pad: ui.Insets.xy(4.0,0.0), text_align: .Some(match c.text_align { .Left => .Left, .Center => .Center, .Right => .Right }) })
+    // An empty field of the library shows its name, which a form never does.
+    v.text_field("text",if field.line.value == "" { " " } else { c.name.clone() },field.line,ui.FieldSpec { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style, font: .Some(form_font(c.look)) }) { move change => form_msg(.Typed { form, control: id, change: move change }) }
+    v.on_input() { move e =>
+        match move e.kind {
+            .Focus => .Send(form_msg(.Focused { form, control: id }))
+            .Text { text } => if (part.wants.keys || (e.mods.opt && f.has_letter(first_letter(text) ?? ' '))) && !c.is_locked { form_letter_reply(form,text,e.mods) } else { .Pass }
+            .Key { key, .. } => if form_takes_key(part,key,e.mods) || (e.mods.opt && key is .Char { ch } && f.has_letter(ch)) { form_key_reply(form,key,e.mods,"") } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// A control from another maker, whose code is never loaded.
+priv fn form_foreign(mut v: ui.View<Msg>, pen: FormPen, c: vba_projects.Control, size: ui.Size) {
+    let p = pen.p
+    let box = fixed_box(mut v,size,ui.Style { bg: .Some(p.soft), radius: 4.0, border: .Some(p.edge), border_w: 1.0 })
+    v.stack("box",box) { mut v =>
+        let face = font(12.0,0)
+        let words = fitted(mut v,"${c.name} (not supported)",face,size.w-12.0)
+        let _ = v.paint_text(words,ui.PaintText { at: ui.Rect.new(6.0,(size.h-15.0)/2.0,size.w-6.0,15.0), color: p.dim, font: face })
+    }
+}
+
+/// Draws a picture over a box, as large as `fit` says.
+priv fn form_picture(g: SheetView, mut v: ui.View<Msg>, number: u32, fit: vba_projects.PictureFit, r: ui.Rect) {
+    let .Some(image) = g.form_image(number) else { return }
+    let (w,h) = (image.w*FORM_DOT,image.h*FORM_DOT)
+    if w <= 0.0 || h <= 0.0 { return }
+    if fit.is_tiled && fit.size_mode is .Clip {
+        let (across,down) = (std.f32.ceil(r.w/w).to_u64(),std.f32.ceil(r.h/h).to_u64())
+        // A picture of one dot would need more tiles than anyone can see.
+        if across*down <= 2000 {
+            for i in 0..across*down {
+                let at = ui.Rect.new(r.x+(i%across).to_f32()*w,r.y+(i/across).to_f32()*h,w,h)
+                place_at(mut v,"tile-$i",at) { mut v => v.image("image",ui.Size { w, h },image.image) }
+            }
+            return
+        }
+    }
+    let at = match fit.size_mode {
+        .Stretch => r
+        .Zoom => {
+            let k = std.num.min(r.w/w,r.h/h)
+            ui.Rect.new(r.x+(r.w-w*k)/2.0,r.y+(r.h-h*k)/2.0,w*k,h*k)
+        }
+        .Clip => {
+            let (x,y): (f32,f32) = match fit.align { .TopLeft => (0.0,0.0), .TopRight => (1.0,0.0), .Center => (0.5,0.5), .BottomLeft => (0.0,1.0), .BottomRight => (1.0,1.0) }
+            ui.Rect.new(r.x+(r.w-w)*x,r.y+(r.h-h)*y,w,h)
+        }
+    }
+    place_at(mut v,"picture",at) { mut v => v.image("image",ui.Size { w: at.w, h: at.h },image.image) }
+}
+
+priv fn form_image(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, fit: vba_projects.PictureFit, size: ui.Size) {
+    let look = part.control.look
+    let box = fixed_box(mut v,size,ui.Style { bg: pen.back_of(look), border: if look.has_border { .Some(pen.p.edge) } else { .None }, border_w: if look.has_border { 1.0 } else { 0.0 } })
+    v.stack("box",box) { mut v => form_picture(g,mut v,part.picture,fit,ui.Rect.new(0.0,0.0,size.w,size.h)) }
+}
+
+/// A frame with its caption in the line around it.
+priv fn form_group(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, surface: vba_projects.Surface, size: ui.Size) {
+    let c = part.control
+    let top = if c.caption == "" { 0.0 } else { FORM_CAPTION*FORM_SCALE*pen.zoom }
+    let back = pen.back_of(c.look)
+    let inside = ui.Rect.new(0.0,top,size.w,std.num.max(size.h-top,0.0))
+    v.stack("box",ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: inside, fill: back ?? ui.Color.clear(), radius: 6.0, border_w: 1.0, border_color: pen.p.edge })
+        if c.caption != "" {
+            let pitch = form_pitch(c.look)
+            let words = fitted(mut v,to_field(c.caption).replace("\n"," "),form_font(c.look),size.w-20.0)
+            let own = v.measure_text(words,form_font(c.look))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(6.0,top-pitch/2.0,own+8.0,pitch), fill: back ?? pen.back })
+            paint_words(mut v,c.look,words,pen.ink(part),ui.Rect.new(10.0,top-pitch/2.0,own+4.0,pitch),FormWords { align: .Left, wraps: false, middle: false })
+        }
+        form_area(g,f,mut v,FormPen { p: pen.p.clone(), back: back ?? pen.back, ..pen },.Some(part.id),surface,inside,ui.Size { w: 0.0, h: 0.0 })
+    }
+}
+
+struct FormTab { caption: str, index: u64, usable: bool }
+
+/// Draws the tabs, and gives the place that is left for what belongs to them.
+priv fn form_tabs(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, look: vba_projects.TabLook, all: Vec<FormTab>, size: ui.Size) -> ui.Rect {
+    if look.style is .None { return ui.Rect.new(0.0,0.0,size.w,size.h) }
+    let p = pen.p
+    let face = form_font(part.control.look)
+    let unit = FORM_SCALE*pen.zoom
+    let beside = look.side is .Left | .Right
+    let given = if beside { look.tab_width } else { look.tab_height }
+    let own_thick = if given > 0.0 { given*unit } else if beside { 72.0 } else { form_pitch(part.control.look)+10.0 }
+    let thick = std.num.min(own_thick,if beside { size.w } else { size.h })
+    let bar = match look.side {
+        .Top => ui.Rect.new(0.0,0.0,size.w,thick)
+        .Bottom => ui.Rect.new(0.0,size.h-thick,size.w,thick)
+        .Left => ui.Rect.new(0.0,0.0,thick,size.h)
+        .Right => ui.Rect.new(size.w-thick,0.0,thick,size.h)
+    }
+    let places: Vec<(f32,f32)> = []
+    let end: f32 = 0.0
+    let shift: f32 = 0.0
+    for tab in all {
+        let long = if beside { form_pitch(part.control.look) } else if look.tab_width > 0.0 { look.tab_width*unit } else { v.measure_text(shorten(tab.caption,200),face)+20.0 }
+        places.push((end,long))
+        // The open tab is in sight, also when they don't all fit.
+        if look.selected == .Some(tab.index) { shift = std.num.max(end+long-(if beside { bar.h } else { bar.w }),0.0) }
+        end += long+2.0
+    }
+    let (form,id) = (pen.form,part.id)
+    place_at(mut v,"tabs",bar) { mut v =>
+        v.stack("row",fixed_box(mut v,ui.Size { w: bar.w, h: bar.h },ui.Style {})) { mut v =>
+            for i in 0..all.len() {
+                let tab = all[i]
+                let on = look.selected == .Some(tab.index)
+                let at = if beside { ui.Rect.new(0.0,places[i].0-shift,bar.w,places[i].1) } else { ui.Rect.new(places[i].0-shift,0.0,places[i].1,bar.h) }
+                if at.x > bar.w || at.y > bar.h { break }
+                let can = tab.usable && pen.can(part)
+                place_at(mut v,"tab-${tab.index}",at) { mut v =>
+                    let box = fixed_box(mut v,ui.Size { w: at.w, h: at.h },ui.Style { bg: if on { .Some(p.soft) } else { .None }, hover_bg: if can { .Some(p.hover) } else { .None }, radius: 4.0, border: if on { .Some(p.edge) } else { .None }, border_w: if on { 1.0 } else { 0.0 } })
+                    v.stack("box",box) { mut v =>
+                        let words = fitted(mut v,tab.caption,face,at.w-19.0)
+                        paint_words(mut v,part.control.look,words,if tab.usable { pen.ink(part) } else { p.faint },ui.Rect.new(10.0,0.0,at.w-10.0,at.h),FormWords { align: .Left, wraps: false, middle: true })
+                    }
+                    v.on_input() { move e =>
+                        match move e.kind {
+                            .Down { button, .. } => if can && button == .Left { .Send(form_msg(.Act { form, control: .Some(id), act: .Tab(tab.index) })) } else { .Take }
+                            .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                            .Text { text } => form_letter_reply(form,text,e.mods)
+                            _ => .Pass
+                        }
+                    }
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },shorten(tab.caption,200))
+                }
+            }
+        }
+    }
+    match look.side {
+        .Top => ui.Rect.new(0.0,thick,size.w,size.h-thick)
+        .Bottom => ui.Rect.new(0.0,0.0,size.w,size.h-thick)
+        .Left => ui.Rect.new(thick,0.0,size.w-thick,size.h)
+        .Right => ui.Rect.new(0.0,0.0,size.w-thick,size.h)
+    }
+}
+
+/// The edge around what the tabs belong to.
+priv fn tab_edge(mut v: ui.View<Msg>, p: Paint, r: ui.Rect, back: Option<ui.Color>) {
+    let style = v.style(ui.Style { bg: back, radius: 4.0, border: .Some(p.edge), border_w: 1.0 })
+    place_at(mut v,"edge",r) { mut v => v.rect("line",ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style }) }
+}
+
+priv fn form_pages(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, look: vba_projects.TabLook, size: ui.Size) {
+    let ids = f.view.children(.Some(part.id))
+    let all: Vec<FormTab> = []
+    for i in 0..ids.len() {
+        let .Some(page) = f.view.part(ids[i]) else { continue }
+        if page.control.is_visible { all.push(FormTab { caption: page.control.caption.clone(), index: i, usable: page.control.is_enabled }) }
+    }
+    v.stack("box",ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        let rest = form_tabs(mut v,pen,part,look,all,size)
+        let open: Option<u32> = if look.selected is .Some(at) { ids.get_cloned(at) } else { .None }
+        let .Some(page) = f.view.part(open ?? std.u32.MAX) else { tab_edge(mut v,pen.p,rest,.None); return }
+        let back = pen.back_of(page.control.look)
+        tab_edge(mut v,pen.p,rest,back)
+        if page.control.kind.surface() is .Some(surface) { form_area(g,f,mut v,FormPen { p: pen.p.clone(), back: back ?? pen.back, ..pen },open,surface,rest,ui.Size { w: 0.0, h: 0.0 }) }
+    }
+}
+
+priv fn form_tab_strip(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, own: vba_projects.TabStrip, size: ui.Size) {
+    let all: Vec<FormTab> = []
+    for i in 0..own.tabs.len() { if own.tabs[i].is_visible { all.push(FormTab { caption: own.tabs[i].caption.clone(), index: i, usable: own.tabs[i].is_enabled }) } }
+    v.stack("box",ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        let rest = form_tabs(mut v,pen,part,own.look,all,size)
+        tab_edge(mut v,pen.p,rest,.None)
+    }
+}
+
+priv fn is_upright(range: vba_projects.Range, size: ui.Size) -> bool { match range.orientation { .Vertical => true, .Horizontal => false, .Auto => size.h >= size.w } }
+
+/// A button that steps a value, again and again while it is held.
+priv fn form_stepper(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, up: bool, icon: str, r: ui.Rect) {
+    let p = pen.p
+    let (form,id) = (pen.form,part.id)
+    let can = pen.can(part)
+    let ink = pen.ink(part)
+    let soft = p.on(p.soft)
+    place_at(mut v,if up { "more" } else { "less" },r) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: if can { .Some(soft.hover) } else { .None }, pressed_bg: if can { .Some(soft.pressed) } else { .None } })
+        v.col("box",ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style, align: .Center, justify: .Center }) { mut v => symbol(mut v,"icon",icon,12.0,ink) }
+        v.on_input() { move e =>
+            match move e.kind {
+                .Down { button, .. } => if can && button == .Left { .Send(form_msg(.Hold { form, control: id, up })) } else { .Take }
+                .Up { .. } | .Cancel => .Send(form_msg(.LetGo))
+                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                _ => .Pass
+            }
+        }
+        v.describe(if can { 0u8 } else { ui.DISABLED },if up { "More" } else { "Less" })
+    }
+}
+
+priv fn form_spinner(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, range: vba_projects.Range, size: ui.Size) {
+    let box = fixed_box(mut v,size,ui.Style { bg: .Some(pen.p.soft), radius: 4.0, border: .Some(pen.p.edge), border_w: 1.0 })
+    v.stack("box",box) { mut v =>
+        if is_upright(range,size) {
+            form_stepper(mut v,pen,part,true,"chevron-up",ui.Rect.new(0.0,0.0,size.w,size.h/2.0))
+            form_stepper(mut v,pen,part,false,"chevron-down",ui.Rect.new(0.0,size.h/2.0,size.w,size.h/2.0))
+        } else {
+            form_stepper(mut v,pen,part,false,"chevron-left",ui.Rect.new(0.0,0.0,size.w/2.0,size.h))
+            form_stepper(mut v,pen,part,true,"chevron-right",ui.Rect.new(size.w/2.0,0.0,size.w/2.0,size.h))
+        }
+    }
+}
+
+/// The length of the thumb of a scroll bar, and how far it can go.
+fn form_thumb(range: vba_projects.Range, length: f32) -> (f32,f32) {
+    let count = std.f64.abs(range.max.to_f64()-range.min.to_f64())
+    let page = std.num.max(range.large_change,1).to_f64()
+    let share = if range.is_thumb_proportional && count > 0.0 { page/(count+page) } else { 0.0 }
+    let size = std.num.min(std.num.max(length*share.to_f32(),14.0),length)
+    (size,length-size)
+}
+
+fn form_share(range: vba_projects.Range, value: i32) -> f32 {
+    if range.min == range.max { return 0.0 }
+    let (min,max) = (range.min.to_f64(),range.max.to_f64())
+    std.num.clamp((value.to_f64()-min)/(max-min),0.0,1.0).to_f32()
+}
+
+priv fn along(upright: bool, thick: f32, from: f32, length: f32) -> ui.Rect { if upright { ui.Rect.new(0.0,from,thick,length) } else { ui.Rect.new(from,0.0,length,thick) } }
+
+priv fn form_scroll_bar(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, range: vba_projects.Range, size: ui.Size) {
+    let p = pen.p
+    let upright = is_upright(range,size)
+    let (thick,long) = if upright { (size.w,size.h) } else { (size.h,size.w) }
+    let step = std.num.min(thick,long/3.0)
+    let track = std.num.max(long-2.0*step,0.0)
+    let (length,room) = form_thumb(range,track)
+    let (form,id) = (pen.form,part.id)
+    // What is dragged follows the pointer, also while the macro is busy.
+    let value = if g.macros.forms.thumb is .Some(t) && t.form == form && t.control == id { t.last } else { range.value }
+    let start = form_share(range,value)*room
+    let can = pen.can(part)
+    let box = fixed_box(mut v,size,ui.Style { bg: .Some(p.soft), radius: 4.0, border: .Some(p.edge), border_w: 1.0 })
+    v.stack("box",box) { mut v =>
+        form_stepper(mut v,pen,part,false,if upright { "chevron-up" } else { "chevron-left" },along(upright,thick,0.0,step))
+        place_at(mut v,"track",along(upright,thick,step,track)) { mut v =>
+            let own = if upright { ui.Size { w: thick, h: track } } else { ui.Size { w: track, h: thick } }
+            v.stack("box",ui.Box { w: .Fixed { pt: own.w }, h: .Fixed { pt: own.h } }) { mut v =>
+                let wide = std.num.max(thick-6.0,2.0)
+                let _ = v.paint_rect(ui.PaintRect { at: if upright { ui.Rect.new(3.0,start,wide,length) } else { ui.Rect.new(start,3.0,length,wide) }, fill: p.edge_strong, radius: 4.0 })
+            }
+            v.on_input() { move e =>
+                let at = if upright { e.y } else { e.x }
+                match move e.kind {
+                    .Down { button, .. } => {
+                        if !can || button != .Left { return .Take }
+                        if at >= start && at <= start+length {
+                            let each = if room > 0.0 { (range.max.to_f64()-range.min.to_f64())/room.to_f64() } else { 0.0 }
+                            return .Send(form_msg(.Thumb(FormThumb { form, control: id, from: range.value.to_f64(), at, each, last: range.value })))
+                        }
+                        // A click beside the thumb goes on by a page.
+                        let less = (at < start) == (range.min <= range.max)
+                        let by = std.num.max(range.large_change,1).to_i64()
+                        .Send(form_msg(.Act { form, control: .Some(id), act: .Slide { value: to_i32_near(range.value.to_i64()+(if less { -by } else { by })), is_moving: false } }))
+                    }
+                    .Move => if g.macros.forms.thumb.is_some() { .Send(form_msg(.Slide(at))) } else { .Pass }
+                    .Up { .. } | .Cancel => .Send(form_msg(.SlideEnd))
+                    .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                    _ => .Pass
+                }
+            }
+        }
+        form_stepper(mut v,pen,part,true,if upright { "chevron-down" } else { "chevron-right" },along(upright,thick,step+track,step))
+    }
+}
+
+/// The columns of a list that fit into a width. A column of width 0 is hidden.
+fn form_columns(list: vba_projects.List, rows: Vec<Vec<str>>, wide: f32) -> Vec<(u64,f32)> {
+    let count: u64 = 1
+    if list.column_count >= 0 { count = list.column_count.to_u64() } else { for r in rows { count = std.num.max(count,r.len()) } }
+    count = std.num.clamp(count,1,256)
+    let open: u64 = 0
+    let taken: f32 = 0.0
+    for at in 0..count { if (list.column_widths.get_cloned(at) ?? .None) is .Some(w) { taken += w*FORM_SCALE } else { open += 1 } }
+    let share = std.num.max((wide-taken)/std.num.max(open,1).to_f32(),FORM_COLUMN*FORM_SCALE)
+    let out: Vec<(u64,f32)> = []
+    for at in 0..count {
+        let own = if (list.column_widths.get_cloned(at) ?? .None) is .Some(w) { w*FORM_SCALE } else { share }
+        if own > 0.0 { out.push((at,own)) }
+    }
+    if out.len() == 1 { out[0].1 = std.num.max(out[0].1,wide) }
+    out
+}
+
+priv fn paint_cells(mut v: ui.View<Msg>, look: vba_projects.Look, columns: Vec<(u64,f32)>, texts: Vec<str>, ink: ui.Color, x: f32, line: f32) {
+    let at = x
+    for column in columns {
+        let words = texts.get_cloned(column.0) ?? ""
+        if words != "" {
+            let shown = fitted(mut v,to_field(words).replace("\n"," "),form_font(look),column.1-4.0)
+            paint_words(mut v,look,shown,ink,ui.Rect.new(at,0.0,column.1,line),FormWords { align: .Left, wraps: false, middle: true })
+        }
+        at += column.1
+    }
+}
+
+/// The heads and the rows of a list, of which only those in sight are drawn. `ink` is for rows that aren't chosen.
+priv fn form_rows(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, list: vba_projects.List, size: ui.Size, ink: ui.Color) {
+    let p = pen.p
+    let look = part.control.look
+    let line = form_line(look)
+    let marks = list.list_style is .Option
+    let columns = form_columns(list,part.rows,size.w-8.0)
+    let left: f32 = if marks { 22.0 } else { 4.0 }
+    let head = if part.heads.is_empty() { 0.0 } else { line }
+    if head > 0.0 {
+        place_at(mut v,"heads",ui.Rect.new(0.0,0.0,size.w,line)) { mut v =>
+            v.stack("box",fixed_box(mut v,ui.Size { w: size.w, h: line },ui.Style { bg: .Some(p.soft) })) { mut v => paint_cells(mut v,look,columns,part.heads,p.dim,4.0,line) }
+        }
+    }
+    let tall = std.num.max(size.h-head,1.0)
+    let shown = tall/line
+    let most = std.num.max(part.rows.len().to_f32()-shown,0.0)
+    let top = std.num.clamp(f.tops.get_cloned(part.id) ?? part.top_row.to_f32(),0.0,most)
+    let (form,id) = (pen.form,part.id)
+    let can = pen.can(part)
+    place_at(mut v,"rows",ui.Rect.new(0.0,head,size.w,tall)) { mut v =>
+        v.stack("box",fixed_box(mut v,ui.Size { w: size.w, h: tall },ui.Style {})) { mut v =>
+            let first = top.to_u64()
+            for at in first..std.num.min(first+shown.to_u64()+2,part.rows.len()) {
+                let on = if part.chosen.is_empty() { part.row == .Some(at) } else { part.chosen.get(at) ?? false }
+                let words = if on && can { p.on_strong } else { ink }
+                place_at(mut v,"row-$at",ui.Rect.new(0.0,(at.to_f32()-top)*line,size.w,line)) { mut v =>
+                    let style = ui.Style { bg: if on { .Some(if can { p.accent } else { p.soft }) } else { .None }, hover_bg: if can && !on { .Some(p.hover) } else { .None } }
+                    v.stack("box",fixed_box(mut v,ui.Size { w: size.w, h: line },style)) { mut v =>
+                        if marks { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(4.0,(line-12.0)/2.0,12.0,12.0), fill: ui.Color.clear(), radius: if list.multi_select is .Single { 6.0 } else { 2.0 }, border_w: 1.0, border_color: words }) }
+                        paint_cells(mut v,look,columns,part.rows[at],words,left,line)
+                        if marks && on { place_at(mut v,"sign",ui.Rect.new(5.5,(line-9.0)/2.0,9.0,9.0)) { mut v => symbol(mut v,"icon","check",9.0,words) } }
+                    }
+                    v.on_input() { move e =>
+                        match move e.kind {
+                            .Down { button, clicks } => if can && button == .Left { .Send(form_msg(.Row { form, control: id, row: at, mods: e.mods, clicks })) } else { .Pass }
+                            .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                            .Text { text } => form_letter_reply(form,text,e.mods)
+                            _ => .Pass
+                        }
+                    }
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },shorten(std.text.join(part.rows[at],", "),400))
+                }
+            }
+            form_thumbs(mut v,p,ui.Rect.new(0.0,0.0,size.w,tall),ui.Size { w: size.w, h: part.rows.len().to_f32()*line },(0.0,top*line))
+        }
+        v.on_input() { move e =>
+            if e.kind is .Wheel { dy, .. } && most > 0.0 { return .Send(form_msg(.Scroll { form, control: id, rows: top+dy/line, most })) }
+            .Pass
+        }
+    }
+}
+
+priv fn form_list_box(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, list: vba_projects.List, size: ui.Size) {
+    let box = boxed(mut v,pen,part,size,false)
+    v.stack("box",box) { mut v => form_rows(f,mut v,pen,part,list,size,pen.ink(part)) }
+}
+
+priv fn form_combo(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, list: vba_projects.List, size: ui.Size) {
+    let p = pen.p
+    let is_typed = !list.is_drop_down_list
+    let focused = is_typed && f.view.focus == .Some(part.id)
+    let has_button = match list.show_drop_button { .Always => true, .Focus => focused || !is_typed, .Never => !is_typed }
+    let (form,id) = (pen.form,part.id)
+    let can = pen.can(part) && !part.control.is_locked
+    let wide = size.w-(if has_button { 20.0 } else { 0.0 })
+    let box = boxed(mut v,pen,part,size,focused)
+    v.stack("box",box) { mut v =>
+        if is_typed { form_field(f,mut v,pen,part,ui.Rect.new(0.0,0.0,wide,size.h),false) }
+        else {
+            let words = fitted(mut v,to_field(part.control.value).replace("\n"," "),form_font(part.control.look),wide-4.0)
+            paint_words(mut v,part.control.look,words,pen.ink(part),ui.Rect.new(4.0,0.0,wide,size.h),FormWords { align: .Left, wraps: false, middle: true })
+        }
+        if has_button {
+            place_at(mut v,"open",ui.Rect.new(wide,0.0,20.0,size.h)) { mut v =>
+                let style = v.style(ui.Style { hover_bg: if can { .Some(p.hover) } else { .None } })
+                v.col("box",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: size.h }, style, align: .Center, justify: .Center }) { mut v => symbol(mut v,"icon","chevron-down",12.0,p.dim) }
+                if is_typed {
+                    v.on_input() { move e =>
+                        // The list lies below the whole control, not below its button.
+                        if e.kind is .Down { .. } && can { return .Send(form_msg(.Open { form, control: id, at: ui.Rect.new(e.rect.x-wide,e.rect.y,size.w,size.h) })) }
+                        .Pass
+                    }
+                    v.describe(if can { 0u8 } else { ui.DISABLED },"Open the list")
+                }
+            }
+        }
+    }
+}
+
+/// The open list of a combo box, above everything else.
+priv fn form_open_list(f: OpenForm, mut v: ui.View<Msg>, page: Paint, id: u32, at: ui.Rect) {
+    let .Some(part) = f.view.part(id) else { return }
+    let .ComboBox(list) = part.control.kind else { return }
+    let p = page.on(page.popup)
+    let vp = v.vp()
+    let line = form_line(part.control.look)
+    let wide = std.num.min(std.num.max(std.num.max(part.control.width,list.list_width)*FORM_SCALE,80.0),vp.w-16.0)
+    let count = std.num.clamp(part.rows.len(),1,std.num.max(list.list_rows,1).to_u64()).to_f32()
+    let heads = if part.heads.is_empty() { 0.0 } else { line }
+    let tall = std.num.min(if part.rows.is_empty() { 24.0 } else { count*line+heads },vp.h-24.0)+2.0
+    let below = at.y+at.h+2.0
+    let y = if below+tall <= vp.h-8.0 { below } else { std.num.max(at.y-tall-2.0,8.0) }
+    let x = std.num.clamp(at.x,8.0,std.num.max(vp.w-wide-8.0,8.0))
+    let form = f.view.id
+    v.stack("macro-form-list",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape,ui.Mods {},form_msg(.CloseList(form)))
+        backdrop(mut v,ui.Color.clear(),form_msg(.CloseList(form)))
+        place_at(mut v,"place",ui.Rect.new(x,y,wide,tall)) { mut v =>
+            let panel = floating(mut v,page,6.0)
+            v.stack("card",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: panel, pad: ui.Insets.all(1.0) }) { mut v =>
+                if part.rows.is_empty() { v.row("empty",ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(4.0,0.0) }) { mut v => caption(mut v,"words","This list is empty.",p.dim,12.0,0,true) } }
+                else { form_rows(f,mut v,FormPen { p: p.clone(), form, usable: true, back: p.popup },part,list,ui.Size { w: wide-2.0, h: tall-2.0 },p.text) }
+            }
+        }
+    }
+}
+
+/// Says whose window this is. Its words come from the macro, which could pretend to be the app.
+priv fn form_strip(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+    let name = g.file_name()
+    let words = "Shown by a macro in $name"
+    let label = "Turn off macros"
+    let stopping = false
+    let what: MacroDo = .TurnOff
+    if g.macros.run is .Some(run) { words = "Shown by ${run.kind.words()} in $name"; stopping = run.stopping }
+    if g.macros.run.is_some() || !g.macros.on { label = if stopping { "Stopping…" } else { "Stop macro" }; what = .Stop }
+    let soft = p.on(p.soft)
+    v.row("origin",ui.Box { h: .Fixed { pt: FORM_STRIP }, style: v.style(ui.Style { bg: .Some(p.soft) }), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        caption(mut v,"words",words,soft.dim,12.0,0,true)
+        small_button(mut v,soft,"stop",label,!stopping,.Sheet(.Macro(move what)))
+    }
+}
+
+priv fn form_title(mut v: ui.View<Msg>, p: Paint, form: u32, words: str) {
+    v.row("title",ui.Box { h: .Fixed { pt: FORM_TITLE }, align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 5.0 } }) { mut v =>
+        caption(mut v,"words",if words == "" { " " } else { shorten(words,400) },p.text,13.0,1,true)
+        close_button(mut v,p,form_msg(.Act { form, control: .None, act: .Close }),24.0,p.soft)
+    }
+    v.on_input() { move e =>
+        // The title moves with the window, so its own places don't count.
+        let (x,y) = (e.rect.x+e.x,e.rect.y+e.y)
+        match move e.kind {
+            .Down { button, .. } => if button == .Left { .Send(form_msg(.Grab { form, x, y })) } else { .Take }
+            .Move => .Send(form_msg(.Drag { form, x, y }))
+            .Up { .. } | .Cancel => .Send(form_msg(.Drop(form)))
+            .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+            .Text { text } => form_letter_reply(form,text,e.mods)
+            _ => .Pass
+        }
+    }
+}
+
+/// The window of a form, in the middle of the spreadsheet or where it was moved to.
+priv fn form_window(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, page: Paint) {
+    let own = f.view.form
+    let form = f.view.id
+    let vp = v.vp()
+    let full = ui.Size { w: std.num.clamp(own.width*FORM_SCALE,80.0,6000.0), h: std.num.clamp(own.height*FORM_SCALE,20.0,6000.0) }
+    let room = ui.Rect.new(g.corner.0,g.corner.1,if g.size.w > 0.0 { g.size.w } else { vp.w },if g.size.h > 0.0 { g.size.h } else { vp.h })
+    let size = ui.Size {
+        w: std.num.min(full.w,std.num.max(vp.w-2.0*FORM_MARGIN,200.0)),
+        h: std.num.min(full.h,std.num.max(room.y+room.h-FORM_TITLE-FORM_STRIP-2.0*FORM_MARGIN,200.0)),
+    }
+    // Words of a narrow form still have to say whose it is.
+    let wide = std.num.max(size.w,260.0)
+    let tall = size.h+FORM_TITLE+FORM_STRIP
+    let x = std.num.clamp(room.x+(room.w-wide)/2.0+f.x,60.0-wide,std.num.max(vp.w-60.0,0.0))
+    let y = std.num.clamp(room.y+(room.h-tall)/2.0+f.y,0.0,std.num.max(room.y+room.h-FORM_TITLE,0.0))
+    let p = page.on(page.popup)
+    let inner = if f.has_own_colors() { page.light() } else { p.on(p.popup) }
+    let back = form_color(inner,own.look.back_color)
+    place_at(mut v,form_key(form),ui.Rect.new(x,y,wide,tall)) { mut v =>
+        let panel = floating(mut v,page,12.0)
+        v.col("panel",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: panel }) { mut v =>
+            form_title(mut v,p,form,own.caption)
+            let pen = FormPen { p: inner.on(back), form, usable: own.is_enabled, back }
+            v.stack("body",ui.Box { h: .Fixed { pt: size.h }, style: v.style(ui.Style { bg: .Some(back) }) }) { mut v =>
+                form_area(g,f,mut v,pen,.None,own.surface,ui.Rect.new((wide-size.w)/2.0,0.0,size.w,size.h),full)
+            }
+            form_strip(g,mut v,p)
+        }
+        v.on_input() { move e =>
+            match move e.kind {
+                .Down { .. } | .Wheel { .. } => .Take
+                .Key { key, .. } => form_key_reply(form,key,e.mods,"")
+                .Text { text } => form_letter_reply(form,text,e.mods)
+                _ => .Pass
+            }
+        }
+        v.describe(0u8,if own.caption == "" { own.name.clone() } else { shorten(own.caption,400) })
+    }
+}
+
+/// The open forms from back to front. What is behind one that has to be answered can't be used.
+fn macro_forms_view(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let open = g.macros.forms.open
+    let last: Option<u64> = .None
+    for i in 0..open.len() { if open[i].view.is_modal { last = .Some(i) } }
+    if open.is_empty() { return }
+    v.stack("macro-forms",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: last.is_some() }) }) { mut v =>
+        for i in 0..open.len() {
+            let f = open[i]
+            if last == .Some(i) { backdrop(mut v,p.scrim,.Sheet(.Macro(.Stay))) }
+            form_window(g,f,mut v,p)
+            if f.list is .Some(own) { form_open_list(f,mut v,p,own.0,own.1) }
+        }
+    }
+}

@@ -238,7 +238,6 @@ fn MacroRun.is_shown(r: MacroRun, now: u64) -> bool { !(r.asked is .None) || (!r
 
 /// Forgets everything that runs, with its forms.
 fn State.turn_off_macros(mut s: State) {
-    if s.sheet.macros.key != 0 { s.macros.orders.push(.End(s.sheet.macros.key)) }
     let old = std.mem.replace(mut s.sheet.macros,SheetMacros {})
     s.sheet.macros.found = std.mem.replace(mut old.found,.None)
     s.sheet.macros.part = std.mem.take(mut old.part)
@@ -262,7 +261,6 @@ fn State.keep_macros(mut s: State, move old: SheetMacros) {
     if old.key == 0 && !old.on { return }
     let same = s.sheet.macros.has_code(old.code,old.constants)
     if !same || (!old.on && old.forms.is_empty() && old.run.is_none()) {
-        if old.key != 0 { s.macros.orders.push(.End(old.key)) }
         if !same && (old.on || !old.forms.is_empty()) { s.sheet.notice = MACROS_CHANGED }
         return
     }
@@ -539,6 +537,9 @@ fn State.macro_news(mut s: State, move news: MacroNews) needs { drawing_fonts.Fo
     }
 }
 
+/// Whether a task with macros still belongs to an open workbook.
+fn State.has_macros(s: State, key: u64) -> bool { s.sheet_with_macros(key).is_some() }
+
 priv fn State.sheet_with_macros(s: State, key: u64) -> Option<u64> {
     if s.sheet.macros.key == key { return .Some(s.sheet.id) }
     for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.sheet is .Some(own) && own.view().macros.key == key { return .Some(own.view().id) } }
@@ -548,6 +549,7 @@ priv fn State.sheet_with_macros(s: State, key: u64) -> Option<u64> {
 priv fn State.macro_told(mut s: State, move told: MacroTold) needs { drawing_fonts.FontFiles } {
     if told is .Forms(content) {
         if s.sheet.macros.forms.take(content) is .Some(focus) { s.sheet.focus_on = focus }
+        if s.sheet.macros.forms.first_field() is .Some((form,control)) { s.form_do(.Focused { form, control }) }
         return
     }
     if told is .Done { .. } {
@@ -585,8 +587,9 @@ priv fn State.finish_macro(mut s: State, reply: sheet_macros.Reply, taken: u64) 
     let left = s.sheet.macros.forms.left_after(taken)
     if !left.is_empty() { left.append_move(std.mem.take(mut s.sheet.macros.next)); s.sheet.macros.next = left }
     if s.sheet.macros.forms.is_empty() && !s.sheet.macros.on {
-        s.macros.orders.push(.End(s.sheet.macros.key))
         s.sheet.macros.key = 0
+        // The next task counts what is done in forms from the start.
+        s.sheet.macros.forms = MacroForms {}
     }
     let by_person = run.kind is .Macro(_)
     if !by_person {
@@ -606,6 +609,11 @@ priv fn State.finish_macro(mut s: State, reply: sheet_macros.Reply, taken: u64) 
         s.sheet.macros.shown = .Report(r)
         s.sheet.focus_on = macro_focus("close")
     } else if by_person { s.sheet.focus_on = s.sheet.macros.forms.focus() ?? ["formula","text"] }
+    // The tab was closed while the code ran.
+    if s.sheet.save.leaving && run.then is .None && !s.sheet.unsaved() {
+        s.sheet.save.leaving = false
+        if !shows && s.sheet.path == s.preview.path { s.act(.Rail(.Close(.File(s.sheet.path.clone())))); return }
+    }
     if reply.is_canceled { return }
     match run.then {
         .None => {}
@@ -704,7 +712,8 @@ fn State.macro_do(mut s: State, move what: MacroDo) needs { drawing_fonts.FontFi
     match move what {
         .Open => if s.sheet_commit() { s.show_macros(.List,"close") }
         .Close => s.close_macros()
-        .Stay => {}
+        // A click beside a form doesn't take the keyboard from it.
+        .Stay => if s.sheet.macros.shown is .None { s.sheet.focus_on = s.sheet.macros.forms.focus() ?? [] }
         .Ask(name) => s.ask_macro(name)
         .Run => {
             let .Confirm { name, .. } = s.sheet.macros.shown else { return }

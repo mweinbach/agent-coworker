@@ -79,15 +79,15 @@ fn SheetView.panes(v: SheetView) -> Vec<SheetPane> {
     panes
 }
 
-priv fn near(at: f64, side: f32) -> f32 { std.num.clamp(at,-40.0,side.to_f64()+40.0).to_f32() }
+priv fn near(at: f64, side: f32, beyond: f64) -> f32 { std.num.clamp(at,-beyond,side.to_f64()+beyond).to_f32() }
 
-/// Where a rectangle on paper lies in a pane, cut off a little outside of it.
-fn SheetView.in_pane(v: SheetView, pane: SheetPane, r: drawing.Rect) -> ui.Rect {
+/// Where a rectangle on paper lies in a pane, cut off `beyond` its edges.
+fn SheetView.in_pane(v: SheetView, pane: SheetPane, r: drawing.Rect, beyond: f64 = 40.0) -> ui.Rect {
     let u = v.unit()
-    let x0 = near((r.x-pane.left)*u,pane.w)
-    let y0 = near((r.y-pane.top)*u,pane.h)
-    let x1 = near((r.x+r.w-pane.left)*u,pane.w)
-    let y1 = near((r.y+r.h-pane.top)*u,pane.h)
+    let x0 = near((r.x-pane.left)*u,pane.w,beyond)
+    let y0 = near((r.y-pane.top)*u,pane.h,beyond)
+    let x1 = near((r.x+r.w-pane.left)*u,pane.w,beyond)
+    let y1 = near((r.y+r.h-pane.top)*u,pane.h,beyond)
     ui.Rect.new(x0,y0,x1-x0,y1-y0)
 }
 
@@ -227,10 +227,11 @@ fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
 }
 
 /// Whether something of the workbook waits for the window.
-fn SheetView.needs_window(v: SheetView) -> bool { v.is_open() || !v.tiles.is_empty() }
+fn SheetView.needs_window(v: SheetView) -> bool { v.is_open() || !v.tiles.is_empty() || !v.form_images.is_empty() }
 
 /// Measures the grid and draws the cells that came into sight. Gives whether the window has to be drawn again.
 fn State.sheet_frame(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock, drawing_fonts.FontFiles } {
+    s.sheet.load_form_images(mut win)
     if !s.sheet.is_open() { return s.sheet.drop_tiles(mut win,0) }
     if !s.file_shown() { return false }
     let changed = s.sheet_measured(scene)
@@ -430,7 +431,7 @@ priv fn selection_marks(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: Sheet
 priv fn cover_marks(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
     let marks = g.in_pane(pane,g.paper(g.area()))
     for i in 0..g.page().drawings.len() {
-        let r = g.in_pane(pane,g.drawing_frame_at(i))
+        let r = g.in_pane(pane,g.drawing_frame_at(i),9000.0)
         if r.w <= 0.0 || r.h <= 0.0 || r.x > marks.x+marks.w+1.0 || r.x+r.w < marks.x-1.0 || r.y > marks.y+marks.h+1.0 || r.y+r.h < marks.y-1.0 { continue }
         place_at(mut v,"cover-$i",r) { mut v =>
             v.stack("cells",ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v => pane_cells(g,mut v,pane,r.x,r.y) }

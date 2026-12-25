@@ -17,6 +17,8 @@ priv fn SheetView.module_label(g: SheetView, name: str) -> str {
     name.clone()
 }
 
+priv fn code_room(mut v: ui.View<Msg>) -> f32 { std.num.min(CODE_WIDE,v.vp().w-32.0)-32.0 }
+
 fn code_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
     let vp = v.vp()
     let c = g.macros.coder
@@ -29,12 +31,12 @@ fn code_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
         v.key(.Char { ch: 'g' },ui.Mods { cmd: true },code_msg(.Step(true)))
         v.key(.Char { ch: 'g' },ui.Mods { cmd: true, shift: true },code_msg(.Step(false)))
         v.key(.F { n: 5 },ui.Mods {},code_msg(.Run))
-        if reason != "" { macro_note(mut v,p,"reason",p.warning,reason) }
+        if reason != "" { macro_note(mut v,p,"reason",p.warning,reason,code_room(mut v)) }
         if asks_to_unsign { unsign_note(mut v,p) }
         // The text is as high as the window allows.
         let notes = if reason != "" || asks_to_unsign { 48.0 } else { 0.0 }+(if g.notice != "" { 48.0 } else { 0.0 })
         let high = std.num.clamp(vp.h-48.0-132.0-notes,180.0,CODE_HIGH)
-        let wide = std.num.min(CODE_WIDE,vp.w-32.0)-32.0-CODE_SIDE-12.0
+        let wide = code_room(mut v)-CODE_SIDE-12.0
         v.row("pane",ui.Box { h: .Fixed { pt: high }, gap: 12.0 }) { mut v =>
             code_modules(g,found,mut v,p)
             v.col("side",ui.Box { w: .Fixed { pt: wide }, h: .Fill }) { mut v =>
@@ -44,7 +46,7 @@ fn code_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
                 code_status(c,mut v,p)
             }
         }
-        if g.notice != "" { macro_note(mut v,p,"trouble",p.danger,g.notice) }
+        if g.notice != "" { macro_note(mut v,p,"trouble",p.danger,g.notice,code_room(mut v)) }
         code_footer(g,mut v,p)
     }
 }
@@ -52,7 +54,7 @@ fn code_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
 priv fn unsign_note(mut v: ui.View<Msg>, p: Paint) {
     v.row("signed",ui.Box { style: v.style(ui.Style { bg: .Some(p.tint(p.warning,0.12)), radius: 8.0 }), gap: 8.0, pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
         symbol(mut v,"icon","triangle-alert",16.0,p.warning)
-        lines_of(mut v,"words",SIGNED_CODE,p.text,14.0,20.0)
+        lines_of(mut v,"words",SIGNED_CODE,p.text,14.0,20.0,code_room(mut v)-190.0)
         small_button(mut v,p.on(p.tint(p.warning,0.12)),"unsign","Change the code",true,code_msg(.AllowUnsigned))
     }
 }
@@ -108,9 +110,14 @@ priv fn code_find(c: Coder, mut v: ui.View<Msg>, p: Paint) {
     let count = c.found.len()
     let words = if c.query.value == "" { "" } else if count == 0 { "No matches" } else if c.chosen_match() is .Some(at) { "${at+1} of $count" } else if count == 1 { "1 match" } else { "$count matches" }
     v.row("find",ui.Box { h: .Fixed { pt: CODE_FIND }, align: .Center, gap: 4.0 }) { mut v =>
-        v.col("query",ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug }) { mut v =>
-            let is_typed = c.text() is .Some(pane) && pane.away
-            filled_field(mut v,p,"Find in this module","Find in this module",c.query,is_typed) { move change => .Macro(.Coder(.Query(move change))) }
+        let is_typed = c.text() is .Some(pane) && pane.away
+        let face = if is_typed { p.input } else { p.soft }
+        let frame = v.style(ui.Style { bg: .Some(face), radius: 8.0, border: .Some(if is_typed { p.accent } else { ui.Color.clear() }), border_w: 1.5 })
+        v.row("query",ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: FILLED_FIELD }, style: frame, align: .Center, pad: ui.Insets { left: 10.0, right: 2.0 } }) { mut v =>
+            symbol(mut v,"icon","search",15.0,p.dim)
+            let empty = c.query.value == ""
+            let style = v.style(ui.Style { color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 4.0 } })
+            v.text_field("text","Find in this module",c.query,ui.FieldSpec { h: .Fixed { pt: 28.0 }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(.Macro(.Coder(.Query(move change)))) }
             v.on_key(.Enter,ui.Mods {},code_msg(.Step(true)))
             v.on_key(.Enter,ui.Mods { shift: true },code_msg(.Step(false)))
             v.on_key(.Escape,ui.Mods {},code_msg(.Find(false)))

@@ -1,0 +1,556 @@
+/// Macros and their forms, used the way a person does: with clicks and keys, while the code runs in a task of its own.
+namespace desktop
+
+priv const SMALL_CODE: str = """
+Sub Modal()
+    SmallForm.Show
+    Range("A9").Value = SmallForm.NameBox.Text
+End Sub
+
+Sub Modeless()
+    SmallForm.Show vbModeless
+    Range("A8").Value = "shown"
+End Sub
+
+Public Sub Fill()
+    Range("A1:B2").Value = 7
+    Range("B2").Select
+End Sub
+
+Sub Ask()
+    Dim name As String
+    name = InputBox("Your name?", "Hello", "nobody")
+    If MsgBox("Write " & name & "?", vbYesNo + vbDefaultButton2, "Sure?") = vbYes Then Range("A1").Value = name
+    Debug.Print "asked " & name
+End Sub
+
+Sub Forever()
+    Range("A1").Value = "never"
+    Do
+        DoEvents
+    Loop
+End Sub
+
+Sub Broken()
+    Range("A1").Value = "half"
+    Debug.Print "before"
+    Err.Raise 5
+End Sub
+"""
+
+priv const SMALL_FORM_CODE: str = """
+Private WithEvents Extra As MSForms.CommandButton
+
+Private Sub UserForm_Initialize()
+    Set Extra = Controls.Add("Forms.CommandButton.1", "ExtraButton")
+    Extra.Caption = "Extra"
+    Extra.Top = 100: Extra.Left = 10: Extra.Width = 60: Extra.Height = 20
+    TownBox.AddItem "Oslo"
+    TownBox.AddItem "Paris"
+    TownBox.AddItem "Rome"
+End Sub
+
+Private Sub Extra_Click()
+    Range("B1").Value = "extra"
+End Sub
+
+Private Sub NameBox_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    If KeyAscii = Asc("x") Then KeyAscii = 0
+    If KeyAscii = Asc("a") Then KeyAscii = Asc("A")
+End Sub
+
+Private Sub NameBox_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    Cancel = NameBox.Text = "stop"
+End Sub
+
+Private Sub NameBox_Change()
+    Range("C1").Value = NameBox.Text
+End Sub
+
+Private Sub TownBox_Change()
+    Range("C2").Value = TownBox.Text & "/" & TownBox.ListIndex
+End Sub
+
+Private Sub OkButton_Click()
+    Range("B2").Value = "ok"
+    Hide
+End Sub
+
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    Cancel = SureCheck.Value = False
+End Sub
+"""
+
+priv fn small_form() -> vba_projects.Form {
+    let sure = at(named("SureCheck",.CheckBox(vba_projects.Choice {})),10.0,60.0,80.0,16.0)
+    sure.caption = "Sure"
+    sure.value = "0"
+    let controls: Vec<vba_projects.Control> = [
+        at(named("NameBox",.TextBox(vba_projects.TextBox {})),10.0,10.0,100.0,18.0),
+        at(named("TownBox",.ComboBox(vba_projects.List { show_drop_button: .Always })),10.0,34.0,100.0,18.0),
+        sure,
+        at(named("OkButton",.CommandButton(vba_projects.CommandButton { is_default: true })),120.0,100.0,60.0,20.0),
+    ]
+    number_all(mut controls)
+    vba_projects.Form { name: "SmallForm", caption: "Small", width: 200.0, height: 140.0, controls }
+}
+
+priv linear struct BenchLine { from: u64, inbox: std.sync.Shared<std.sync.Channel<MacroInput>> }
+
+/// A window with a workbook, whose macros run in tasks as in the app.
+priv linear struct Bench { s: State, w: ui.Scene<Msg>, host: ui.FakeShell, lines: Vec<BenchLine> }
+
+/// Shows the workbook of `s` and lets `use` work with it.
+@inline
+priv fn at_bench(move s: State, steps: |mut Bench, std.sync.Channel<MacroStart>, std.sync.Channel<MacroNews>| -> ()) needs { std.tasks.Tasks, std.sys.Clock } {
+    let starts = std.sync.Channel.unbounded<MacroStart>()
+    let news = std.sync.Channel.unbounded<MacroNews>()
+    let b = Bench { s, w: ui.Scene.open<Msg>(4096,1280.0,820.0), host: ui.FakeShell {}, lines: Vec.new_linear<BenchLine>() }
+    scope {
+        // One for each time that macros start in a test.
+        let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _ in 0..4 { tasks.push_linear(fork { serve_macros(starts, news) }) }
+        b.show()
+        steps(mut b,starts, news)
+        for l in b.lines { l.inbox.with({ c => c.close() }) }
+        starts.close()
+        tasks.drain_with({ move t => t.join_ok() })
+    }
+    let Bench { lines, .. } = b
+    lines.drain_with({ move l => l.end() })
+    starts.close_drain({ move start => drop_macro_start(move start) })
+    news.release()
+}
+
+priv fn BenchLine.end(move l: BenchLine) {
+    let BenchLine { inbox, .. } = l
+    inbox.release_with({ move c => c.release() })
+}
+
+priv fn Bench.show(mut b: Bench) {
+    for _ in 0..3 {
+        b.w.invalidate()
+        let _ = b.w.step_with(b.s,mut b.host,ui.OutlineText {},draw)
+        if b.s.sheet_measured(b.w) || b.s.sheet.focus_on.is_empty() { continue }
+        let key = b.s.sheet.focus_key()
+        b.s.sheet.focus_on.clear()
+        b.w.input_with(mut b.s,.Focus { id: key },draw,on_scene)
+    }
+}
+
+/// Lets code run until nothing is left to do, or a person has to answer.
+priv fn Bench.rest(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()+60_000_000_000
+    loop {
+        b.turn(starts, news)
+        let forms = b.s.sheet.macros.forms.number
+        let done = if b.s.sheet.macros.run is .Some(run) { !run.stopping && (!(run.asked is .None) || run.waits) && (!run.waits || b.s.sheet.macros.forms.screen.seen >= forms) } else { b.s.sheet.macros.next.is_empty() }
+        if done && b.s.macros.orders.is_empty() { return }
+        assert std.sys.Clock.now() < end
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// One turn of the app's loop.
+priv fn Bench.turn(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>) needs { std.sys.Clock } {
+    provide { drawing_fonts.FontFiles.Nothing } { b.s.hear_macros(news) }
+    for order in std.mem.take(mut b.s.macros.orders) {
+        match move order {
+            .Begin { from, has_events } => {
+                let inbox = std.sync.Shared.new(std.sync.Channel.unbounded<MacroInput>())
+                begin_macros(starts,MacroStart { from, has_events, seed: 1, inbox: inbox.share() })
+                b.lines.push_linear(BenchLine { from, inbox })
+            }
+            .Give { from, input } => {
+                let given: Vec<MacroInput> = [move input]
+                for l in b.lines { if l.from == from { l.inbox.with({ c => if (try given.pop()) is .Ok(own) { let _ = c.send(move own) } }) } }
+            }
+        }
+    }
+    for l in b.lines { if !b.s.has_macros(l.from) { l.inbox.with({ c => c.close() }) } }
+    b.show()
+}
+
+priv fn Bench.has(b: Bench, text: str) -> bool {
+    let tree = accessibility_tree(b.w)
+    if tree.contains(text) { return true }
+    let words: Vec<str> = []
+    for part in tree.split("\"label\":\"") { let end = part.find("\"") ?? 0; if end > 0 { words.push(part[0..end].clone()) } }
+    let _ = dbg("no '$text' in ${std.text.join(words," | ")}")
+    false
+}
+
+/// What a cell has in it.
+priv fn Bench.cell(b: Bench, at: str) -> str { b.s.sheet.cells_text(sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)) ?? "" }
+
+priv fn path(parts: Vec<str>) -> ui.Id {
+    let key = ui.key(parts[0])
+    for i in 1..parts.len() { key = key.child(parts[i]) }
+    key
+}
+
+priv fn Bench.click_at(mut b: Bench, x: f32, y: f32) {
+    b.w.input_with(mut b.s,.Move { x,y },draw,on_scene)
+    b.w.input_with(mut b.s,.Down { x,y },draw,on_scene)
+    b.w.input_with(mut b.s,.Up { x,y },draw,on_scene)
+    b.show()
+}
+
+priv fn Bench.rect(b: Bench, parts: Vec<str>) -> ui.Rect {
+    let found = b.w.rect_of(path(parts))
+    if found.is_none() { let _ = dbg("not shown: ${std.text.join(parts," / ")}") }
+    assert found.is_some()
+    found ?? ui.Rect.zero()
+}
+
+priv fn Bench.click(mut b: Bench, parts: Vec<str>) {
+    let r = b.rect(parts)
+    b.click_at(r.x+r.w/2.0,r.y+r.h/2.0)
+}
+
+priv fn Bench.key(mut b: Bench, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { b.w.input_with(mut b.s,.Key { key, mods },draw,on_scene); b.show() }
+
+priv fn Bench.write(mut b: Bench, text: str) { b.w.input_with(mut b.s,.Commit { text: text.clone() },draw,on_scene); b.show() }
+
+priv fn Bench.write_slowly(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>, text: str) needs { std.sys.Clock } {
+    for i in 0..text.len() { b.write(text[i..i+1].clone()); b.rest(starts, news) }
+}
+
+/// Starts a macro the way a person does, after the question whether to.
+priv fn Bench.start(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>, name: str) needs { std.sys.Clock } {
+    b.s.act(.Sheet(.Macro(.Ask("Module1.$name"))))
+    b.show()
+    assert b.has("Run Module1.$name in") && b.s.sheet.macros.run.is_none()
+    b.click(macro_focus("start"))
+    b.rest(starts, news)
+}
+
+/// A control of the form in front.
+priv fn Bench.part(b: Bench, name: str) -> macro_forms.PartView {
+    let open = b.s.sheet.macros.forms.open
+    assert !open.is_empty()
+    for part in open[open.len()-1].view.parts { if part.control.name == name { return part.clone() } }
+    let _ = dbg("no control $name")
+    assert false
+    open[0].view.parts[0].clone()
+}
+
+priv fn Bench.value(b: Bench, name: str) -> str { b.part(name).control.value.clone() }
+
+priv fn Bench.keys_of(b: Bench, name: str) -> Vec<str> {
+    let open = b.s.sheet.macros.forms.open
+    let out = open[open.len()-1].field_path(b.part(name).id)
+    let _ = try out.pop()
+    out
+}
+
+/// Clicks on a control, or on something in it.
+priv fn Bench.use_part(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>, name: str, within: Vec<str> = []) needs { std.sys.Clock } {
+    let keys = b.keys_of(name)
+    for k in within { keys.push(k.clone()) }
+    b.click(keys)
+    b.rest(starts, news)
+}
+
+priv fn Bench.hit(mut b: Bench, starts: std.sync.Channel<MacroStart>, news: std.sync.Channel<MacroNews>, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.sys.Clock } { b.key(key,mods); b.rest(starts, news) }
+
+priv fn Bench.has_form(b: Bench) -> bool { !b.s.sheet.macros.forms.is_empty() }
+
+priv fn Bench.form_keys(b: Bench) -> Vec<str> { ["window","macro-forms",form_key(b.s.sheet.macros.forms.open[0].view.id),"panel"] }
+
+priv fn small_book() -> State {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    let modules: [(str,vba_projects.ModuleKind,str); 3] = [("ThisWorkbook",.Document,""),("Module1",.Standard,SMALL_CODE),("SmallForm",.Form,SMALL_FORM_CODE)]
+    let blank = sheet_files.blank_xlsx(["Data"]) catch { sheet_files.Error { .. } => { assert false; return s } }
+    let bytes = with_modules(move blank,modules,[small_form()])
+    assert bytes.is_some()
+    provide { drawing_fonts.FontFiles.Nothing } { assert s.show_macro_file(bytes ?? [],[]) }
+    s.sheet.choose(CellSpot {},CellSpot {})
+    s
+}
+
+test "a form is filled in and the macro goes on with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modal")
+            assert b.has("Small") && b.has("Shown by Module1.Modal in Budget.xlsm")
+            // The first control has the keyboard. Its code changes one letter and refuses another.
+            b.write_slowly(starts, news,"axb")
+            assert b.value("NameBox") == "Ab"
+            // Nothing is in the workbook before the macro is done.
+            assert b.cell("C1") == ""
+            b.hit(starts, news,.Enter)
+            assert !b.has_form()
+            assert b.cell("A9") == "Ab" && b.cell("B2") == "ok" && b.cell("C1") == "Ab"
+            assert b.s.sheet.undo.len() == 1
+            // The cells have the keyboard again.
+            b.hit(starts, news,.Char { ch: 'z' },ui.Mods { cmd: true })
+            assert b.cell("A9") == ""
+        }
+    }
+}
+
+test "typing at once loses no letters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modal")
+            for letter in ["h","e","l","l","o"," ","w","o","r","l","d"] { b.write(letter) }
+            b.rest(starts, news)
+            assert b.value("NameBox") == "hello world"
+            b.key(.Left)
+            b.rest(starts, news)
+            b.hit(starts, news,.Backspace)
+            b.write_slowly(starts, news,"L")
+            assert b.value("NameBox") == "hello worLd"
+        }
+    }
+}
+
+test "Tab goes from one control to the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modal")
+            b.write_slowly(starts, news,"stop")
+            b.hit(starts, news,.Tab)
+            // The code did not let the text box go.
+            b.write_slowly(starts, news,"!")
+            assert b.value("NameBox") == "stop!"
+            b.hit(starts, news,.Tab)
+            b.hit(starts, news,.Down)
+            b.hit(starts, news,.Down)
+            assert b.value("TownBox") == "Paris"
+            b.hit(starts, news,.Tab)
+            b.hit(starts, news,.Space)
+            assert b.value("SureCheck") == "1"
+            b.hit(starts, news,.Tab,ui.Mods { shift: true })
+            b.write_slowly(starts, news,"Bern")
+            assert b.value("TownBox") == "Bern"
+        }
+    }
+}
+
+test "a row of a combo box is chosen with the pointer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modal")
+            b.use_part(starts, news,"TownBox",["open","box"])
+            b.click(["window","macro-forms","macro-form-list","place","card","rows","box","row-2","box"])
+            b.rest(starts, news)
+            assert b.value("TownBox") == "Rome" && b.s.sheet.macros.forms.open[0].list.is_none()
+            b.use_part(starts, news,"OkButton")
+            assert b.cell("C2") == "Rome/2"
+        }
+    }
+}
+
+test "a form can refuse to close, but not to be stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modal")
+            let close = b.form_keys()
+            for k in ["title","close"] { close.push(k.clone()) }
+            b.click(close)
+            b.rest(starts, news)
+            assert b.has_form()
+            let stop = b.form_keys()
+            for k in ["origin","stop"] { stop.push(k.clone()) }
+            b.click(stop)
+            b.rest(starts, news)
+            assert !b.has_form()
+            assert b.s.sheet.undo.is_empty()
+            assert b.has("You stopped Module1.Modal")
+            b.click(macro_focus("close"))
+            b.start(starts, news,"Modal")
+            b.use_part(starts, news,"SureCheck")
+            let close = b.form_keys()
+            for k in ["title","close"] { close.push(k.clone()) }
+            b.click(close)
+            b.rest(starts, news)
+            assert !b.has_form()
+        }
+    }
+}
+
+test "a modeless form stays while a person works in the cells, and can be moved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modeless")
+            assert b.has_form() && b.s.sheet.macros.run.is_none() && b.cell("A8") == "shown"
+            b.use_part(starts, news,"ExtraButton")
+            assert b.cell("B1") == "extra"
+            let title = b.form_keys()
+            title.push("title")
+            let r = b.rect(title)
+            b.w.input_with(mut b.s,.Move { x: r.x+40.0, y: r.y+10.0 },draw,on_scene)
+            b.w.input_with(mut b.s,.Down { x: r.x+40.0, y: r.y+10.0 },draw,on_scene)
+            b.w.input_with(mut b.s,.Move { x: r.x+240.0, y: r.y+110.0 },draw,on_scene)
+            b.w.input_with(mut b.s,.Up { x: r.x+240.0, y: r.y+110.0 },draw,on_scene)
+            b.rest(starts, news)
+            let to = b.rect(title)
+            assert std.f32.abs(to.x-r.x-200.0) < 2.0 && std.f32.abs(to.y-r.y-100.0) < 2.0
+            b.s.sheet.choose(CellSpot {},CellSpot {})
+            b.s.act(.Sheet(.Type("typed")))
+            b.s.act(.Sheet(.Key { key: .Enter, mods: ui.Mods {} }))
+            b.rest(starts, news)
+            assert b.cell("A1") == "typed" && b.has_form()
+            // Each click is a step of its own, after the one of the macro.
+            assert b.s.sheet.undo.len() == 3
+            let stop = b.form_keys()
+            for k in ["origin","stop"] { stop.push(k.clone()) }
+            b.click(stop)
+            assert !b.has_form() && b.s.sheet.macros.key == 0
+        }
+    }
+}
+
+priv fn sample_book() -> State {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    provide { drawing_fonts.FontFiles.Nothing } { assert s.show_macro_sample([],.Usual) }
+    s.sheet.choose(CellSpot {},CellSpot {})
+    s
+}
+
+test "every kind of control works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(sample_book()) { mut b, starts, news =>
+            b.start(starts, news,"ShowEntry")
+            assert b.value("MonthBox") == "Jan" && b.value("AmountBox") == "92.00"
+            b.use_part(starts, news,"OnceOption")
+            assert b.value("OnceOption") == "1" && b.value("MonthlyOption") == "0"
+            b.use_part(starts, news,"PaidCheck")
+            assert b.value("PaidCheck") == "0"
+            for _ in 0..2 { b.use_part(starts, news,"CountSpin",["more","box"]) }
+            assert b.value("CountBox") == "3"
+            b.use_part(starts, news,"ItemList",["rows","box","row-0","box"])
+            assert b.part("ItemList").row == .Some(0)
+            b.hit(starts, news,.Down)
+            assert b.part("ItemList").row == .Some(1)
+            b.use_part(starts, news,"MonthBox")
+            b.click(["window","macro-forms","macro-form-list","place","card","rows","box","row-1","box"])
+            b.rest(starts, news)
+            assert b.value("MonthBox") == "Feb"
+            // The button is off while the amount is no number.
+            b.use_part(starts, news,"AmountBox")
+            b.hit(starts, news,.Char { ch: 'a' },ui.Mods { cmd: true })
+            b.write_slowly(starts, news,"ten")
+            assert !b.part("AddButton").control.is_enabled
+            b.hit(starts, news,.Char { ch: 'a' },ui.Mods { cmd: true })
+            b.write_slowly(starts, news,"10")
+            assert b.part("AddButton").control.is_enabled
+            b.use_part(starts, news,"AddButton")
+            assert !b.has_form() && b.cell("F3") == "$30.00"
+        }
+    }
+}
+
+priv fn Bench.drag(mut b: Bench, y: f32, from: f32, to: f32) {
+    b.w.input_with(mut b.s,.Move { x: from, y },draw,on_scene)
+    b.w.input_with(mut b.s,.Down { x: from, y },draw,on_scene)
+    b.w.input_with(mut b.s,.Move { x: to, y },draw,on_scene)
+    b.w.input_with(mut b.s,.Up { x: to, y },draw,on_scene)
+    b.show()
+}
+
+test "pages and scroll bars work, and unknown controls are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(sample_book()) { mut b, starts, news =>
+            b.start(starts, news,"ShowEntry")
+            b.use_part(starts, news,"Pages",["tabs","row","tab-1","box"])
+            assert b.part("Calendar1").control.kind is .Unknown(_)
+            b.use_part(starts, news,"ShareBar",["more","box"])
+            assert b.part("ShareLabel").control.caption == "Share: 41%"
+            let track = b.keys_of("ShareBar")
+            for k in ["track","box"] { track.push(k.clone()) }
+            let r = b.rect(track)
+            let y = r.y+r.h/2.0
+            // Beside the thumb it goes on by a page.
+            b.click_at(r.x+r.w-4.0,y)
+            b.rest(starts, news)
+            assert b.part("ShareLabel").control.caption == "Share: 51%"
+            b.drag(y,r.x+r.w*0.51,r.x+r.w+50.0)
+            b.rest(starts, news)
+            assert b.part("ShareLabel").control.caption == "Share: 100%"
+            b.use_part(starts, news,"CompareToggle")
+            assert b.value("CompareToggle") == "1"
+            b.use_part(starts, news,"Kinds",["tabs","row","tab-1","box"])
+            assert b.part("Kinds").control.kind is .TabStrip(strip) && strip.look.selected == .Some(1)
+            // Escape presses the button for that.
+            b.hit(starts, news,.Escape)
+            assert !b.has_form() && b.s.sheet.undo.is_empty()
+        }
+    }
+}
+
+test "what a macro changes is one step, and the workbook keeps its code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Fill")
+            assert b.s.sheet.macros.shown is .None && b.cell("A1") == "7" && b.cell("B2") == "7"
+            assert b.s.sheet.picked.at == CellSpot { row: 1, col: 1 } && b.s.sheet.undo.len() == 1
+            b.s.act(.Sheet(.Do(.Undo)))
+            assert b.cell("A1") == "" && b.s.sheet.macros.found is .Some(f) && f.module("Module1").is_some()
+        }
+    }
+}
+
+test "questions and messages are dialogs that name the macro" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Ask")
+            assert b.has("Your name?") && b.has("Hello") && b.has("Module1.Ask in Budget.xlsm")
+            // The whole suggestion is selected, so typing replaces it.
+            b.write("Ada")
+            b.hit(starts, news,.Enter)
+            assert b.has("Write Ada?")
+            b.click(macro_focus("button-0"))
+            b.rest(starts, news)
+            assert b.cell("A1") == "Ada" && b.has("asked Ada") && b.s.sheet.macros.shown is .Report(_)
+            b.hit(starts, news,.Escape)
+            assert b.s.sheet.macros.shown is .None
+        }
+    }
+}
+
+test "a macro that never ends can be stopped, and leaves the workbook alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.s.act(.Sheet(.Macro(.Ask("Module1.Forever"))))
+            b.show()
+            b.click(macro_focus("start"))
+            assert b.s.sheet.macros.busy()
+            assert !b.s.leave_sheet()
+            b.turn(starts, news)
+            // Only Stop ends it.
+            b.key(.Escape)
+            b.s.act(.Sheet(.Macro(.Stop)))
+            b.rest(starts, news)
+            assert b.has("You stopped Module1.Forever")
+            assert b.has("Nothing in the workbook was changed.")
+            assert b.cell("A1") == "" && b.s.sheet.undo.is_empty()
+        }
+    }
+}
+
+test "a mistake says where it happened and changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Broken")
+            assert b.has("Module1, line 33: Invalid procedure call or") && b.has("before")
+            assert b.cell("A1") == "" && b.s.sheet.undo.is_empty()
+            b.click(macro_focus("view"))
+            assert b.s.sheet.macros.shown is .Code
+        }
+    }
+}
+
+test "closing the workbook ends its macros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        at_bench(small_book()) { mut b, starts, news =>
+            b.start(starts, news,"Modeless")
+            let key = b.s.sheet.macros.key
+            assert key != 0 && b.s.has_macros(key)
+            b.s.drop_sheet()
+            assert !b.s.has_macros(key)
+        }
+    }
+}

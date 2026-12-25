@@ -13,7 +13,7 @@ enum MacroInput {
 }
 
 /// What the window wants from the tasks. `from` is the number of the macros in use, see [[SheetMacros.key]].
-enum MacroOrder { Begin { from: u64, has_events: bool }, Give { from: u64, input: MacroInput }, End(u64) }
+enum MacroOrder { Begin { from: u64, has_events: bool }, Give { from: u64, input: MacroInput } }
 
 enum MacroTold {
     Line(str),
@@ -180,7 +180,7 @@ fn vba_now() -> f64 needs { std.sys.Clock } {
 
 /// A start for the random numbers of the code.
 fn macro_seed() -> u64 needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(8) catch { _ => return 1 }
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return 1 }
     let out: u64 = 0
     for b in bytes.view_of() { out = out*256+b.to_u64() }
     out

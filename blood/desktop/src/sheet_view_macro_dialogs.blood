@@ -10,6 +10,9 @@ const MACRO_LIMITS: str = "It can change anything in this workbook, and you can 
 
 priv fn macro_msg(move what: MacroDo) -> Msg { .Sheet(.Macro(move what)) }
 
+/// The width of what is in a dialog.
+priv fn macro_room(mut v: ui.View<Msg>) -> f32 { std.num.min(MACRO_WIDE,v.vp().w-32.0)-32.0 }
+
 /// A button at the end of a dialog. `.Border` stops something: a plain button with a word of warning.
 fn dialog_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, usable: bool, move msg: Msg) {
     let (fill,over,ink) = match tone {
@@ -44,16 +47,16 @@ fn macro_window(mut v: ui.View<Msg>, p: Paint, title: str, about: str, width: f3
                     caption(mut v,"text",title,p.text,17.0,1,true)
                     if close is .Some(what) { close_button(mut v,inner,macro_msg(what.clone())) }
                 }
-                if about != "" { lines_of(mut v,"about",about,p.dim,14.0,20.0) }
+                if about != "" { lines_of(mut v,"about",about,p.dim,14.0,20.0,std.num.min(width,vp.w-32.0)-32.0) }
                 body(mut v,inner)
             }
         }
     }
 }
 
-priv fn close_button(mut v: ui.View<Msg>, p: Paint, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
-    v.stack("close",ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
+fn close_button(mut v: ui.View<Msg>, p: Paint, move msg: Msg, size: f32 = CONTROL, bg: ui.Color = ui.Color.clear()) {
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    v.stack("close",ui.Box.fixed(size,size)) { mut v =>
         v.button_box("action","Close",.Fill,.Fill,style,move msg)
         v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); symbol(mut v,"icon","x",14.0,p.text) }
     }
@@ -75,11 +78,11 @@ fn macro_actions(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
     v.row("actions",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v => v.space(); body(mut v) }
 }
 
-fn macro_note(mut v: ui.View<Msg>, p: Paint, key: str, ink: ui.Color, words: str) {
+fn macro_note(mut v: ui.View<Msg>, p: Paint, key: str, ink: ui.Color, words: str, wide: f32) {
     let style = v.style(ui.Style { bg: .Some(p.tint(ink,0.12)), radius: 8.0 })
     v.row(key,ui.Box { style, gap: 8.0, pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
         v.col("sign",ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => symbol(mut v,"icon","triangle-alert",16.0,ink) }
-        v.scroll("text",ui.Box { max_h: MAX_MACRO_OUTPUT }) { mut v => lines_of(mut v,"words",words,p.text,14.0,20.0) }
+        v.scroll("text",ui.Box { max_h: MAX_MACRO_OUTPUT }) { mut v => lines_of(mut v,"words",words,p.text,14.0,20.0,wide-44.0) }
     }
 }
 
@@ -117,7 +120,7 @@ fn sheet_macro_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Locked => locked_window(g,name,mut v,p)
         .First => copy_window(g,name,mut v,p)
         .Confirm { name: own, back } => macro_window(mut v,p,"Run $own in $name?","A macro is code that someone put in this file. Run it only if you trust them.",MACRO_WIDE,.Some(.Close),!back) { mut v, p =>
-            lines_of(mut v,"limits",MACRO_LIMITS,p.dim,14.0,20.0)
+            lines_of(mut v,"limits",MACRO_LIMITS,p.dim,14.0,20.0,macro_room(mut v))
             macro_actions(mut v) { mut v =>
                 if !back && g.macros.found is .Some(f) && vba.find_macro(f.list,own) is .Some(m) { dialog_button(mut v,p,"view","View code",.Soft,true,macro_msg(.Code { module: m.module.clone(), line: m.line })) }
                 dialog_button(mut v,p,"cancel","Cancel",.Soft,true,macro_msg(.Close))
@@ -126,8 +129,8 @@ fn sheet_macro_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         .TurnOn => macro_window(mut v,p,"Turn on macros in $name?","Macros are code that someone put in this file. Turn them on only if you trust them.",MACRO_WIDE,.Some(.Close),true) { mut v, p =>
             let first = if g.macros.found is .Some(f) { f.first() } else { "" }
-            lines_of(mut v,"when",when_code_runs(if g.macros.found is .Some(f) { f.heard.clone() } else { [] }),p.text,14.0,20.0)
-            lines_of(mut v,"limits","$MACRO_LIMITS This ends when you close the workbook or turn macros off.",p.dim,14.0,20.0)
+            lines_of(mut v,"when",when_code_runs(if g.macros.found is .Some(f) { f.heard.clone() } else { [] }),p.text,14.0,20.0,macro_room(mut v))
+            lines_of(mut v,"limits","$MACRO_LIMITS This ends when you close the workbook or turn macros off.",p.dim,14.0,20.0,macro_room(mut v))
             macro_actions(mut v) { mut v =>
                 dialog_button(mut v,p,"view","View code",.Soft,true,macro_msg(.Code { module: first, line: 1 }))
                 dialog_button(mut v,p,"cancel","Cancel",.Soft,true,macro_msg(.Close))
@@ -135,8 +138,8 @@ fn sheet_macro_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
         }
         .Report(report) => macro_window(mut v,p,report.title,report.text,MACRO_WIDE,.Some(.Close),true) { mut v, p =>
-            if report.trouble != "" { macro_note(mut v,p,"trouble",p.danger,report.trouble) }
-            if !report.notes.is_empty() { macro_note(mut v,p,"notes",p.warning,std.text.join(report.notes,"\n")) }
+            if report.trouble != "" { macro_note(mut v,p,"trouble",p.danger,report.trouble,macro_room(mut v)) }
+            if !report.notes.is_empty() { macro_note(mut v,p,"notes",p.warning,std.text.join(report.notes,"\n"),macro_room(mut v)) }
             if !report.output.is_empty() { macro_output(mut v,p,report.output,false) }
             macro_actions(mut v) { mut v =>
                 if g.macros.on && report.trouble != "" { dialog_button(mut v,p,"off","Turn off macros",.Soft,true,macro_msg(.TurnOff)) }
@@ -171,10 +174,10 @@ priv fn macro_list(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
         let list: Vec<vba.Macro> = if m.found is .Some(f) { f.list.clone() } else { [] }
         let has_code = m.found is .Some(f) && !f.modules.is_empty()
         let reason = g.cannot_run()
-        if error != "" { macro_note(mut v,p,"trouble",p.danger,"The macros in this file could not be read: $error") }
-        if reason != "" { macro_note(mut v,p,"reason",p.warning,reason) }
+        if error != "" { macro_note(mut v,p,"trouble",p.danger,"The macros in this file could not be read: $error",macro_room(mut v)) }
+        if reason != "" { macro_note(mut v,p,"reason",p.warning,reason,macro_room(mut v)) }
         if list.is_empty() {
-            if error == "" { lines_of(mut v,"none",if has_code { "This file has code, but no macro that you can start." } else { "This file has no macros yet." },p.text,14.0,20.0) }
+            if error == "" { lines_of(mut v,"none",if has_code { "This file has code, but no macro that you can start." } else { "This file has no macros yet." },p.text,14.0,20.0,macro_room(mut v)) }
         } else {
             v.scroll("list",ui.Box { max_h: MAX_MACRO_LIST }) { mut v =>
                 for i in 0..list.len() {
@@ -213,7 +216,7 @@ priv fn macro_running(g: SheetView, run: MacroRun, name: str, mut v: ui.View<Msg
             macro_actions(mut v) { mut v => stop_button(run,mut v,p) }
         }
         .Message(message) => macro_window(mut v,p,message.title,"",MACRO_WIDE,.None,false) { mut v, p =>
-            lines_of(mut v,"origin",origin,p.dim,12.0,16.0)
+            lines_of(mut v,"origin",origin,p.dim,12.0,16.0,macro_room(mut v))
             v.row("says",ui.Box { gap: 12.0 }) { mut v =>
                 match message.icon {
                     .None => {}
@@ -221,7 +224,7 @@ priv fn macro_running(g: SheetView, run: MacroRun, name: str, mut v: ui.View<Msg
                     .Warning => symbol(mut v,"icon","triangle-alert",20.0,p.warning)
                     .Question | .Information => symbol(mut v,"icon","info",20.0,p.info)
                 }
-                v.scroll("text",ui.Box { max_h: MAX_MACRO_LIST }) { mut v => lines_of(mut v,"words",message.text,p.text,14.0,20.0) }
+                v.scroll("text",ui.Box { max_h: MAX_MACRO_LIST }) { mut v => lines_of(mut v,"words",message.text,p.text,14.0,20.0,macro_room(mut v)) }
             }
             if message.buttons.contains(.Cancel) { v.key(.Escape,ui.Mods {},macro_msg(.Press(.Cancel))) }
             else if message.buttons.len() == 1 { v.key(.Escape,ui.Mods {},macro_msg(.Press(message.buttons[0]))) }
@@ -231,8 +234,8 @@ priv fn macro_running(g: SheetView, run: MacroRun, name: str, mut v: ui.View<Msg
             }
         }
         .Question(question) => macro_window(mut v,p,question.title,"",MACRO_WIDE,.None,false) { mut v, p =>
-            lines_of(mut v,"origin",origin,p.dim,12.0,16.0)
-            v.scroll("question",ui.Box { max_h: MAX_MACRO_LIST }) { mut v => lines_of(mut v,"words",question.text,p.text,14.0,20.0) }
+            lines_of(mut v,"origin",origin,p.dim,12.0,16.0,macro_room(mut v))
+            v.scroll("question",ui.Box { max_h: MAX_MACRO_LIST }) { mut v => lines_of(mut v,"words",question.text,p.text,14.0,20.0,macro_room(mut v)) }
             v.key(.Escape,ui.Mods {},macro_msg(.GiveAnswer(false)))
             v.col("answer",ui.Box { h: .Hug }) { mut v =>
                 filled_field(mut v,p,"Answer","Answer",g.macros.answer,true) { move change => .Macro(.Answer(move change)) }
@@ -272,7 +275,7 @@ priv fn copy_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
     let new = macro_copy_name(name,c.number)
     let about = "This type of file cannot hold macros. Cowork can save a copy next to it as $new and open that. $name stays as it is."
     macro_window(mut v,p,"Add a macro to $name?",about,MACRO_WIDE,if c.wanted { .None } else { .Some(.Close) },true) { mut v, p =>
-        if c.error != "" { macro_note(mut v,p,"trouble",p.danger,c.error) }
+        if c.error != "" { macro_note(mut v,p,"trouble",p.danger,c.error,macro_room(mut v)) }
         macro_actions(mut v) { mut v =>
             dialog_button(mut v,p,"cancel","Cancel",.Soft,!c.wanted,macro_msg(.Close))
             dialog_button(mut v,p,"save-copy",if c.wanted { "Saving…" } else { "Save as $new" },.Primary,!c.wanted,macro_msg(.Coder(.MakeCopy)))
@@ -294,7 +297,8 @@ fn macro_buttons(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
     let sheet = g.page()
     for i in 0..sheet.buttons.len() {
         let b = sheet.buttons[i]
-        let r = g.in_pane(pane,sheet_layout.drawing_rect(g.metrics(),b.anchor))
+        // Its text is in the middle of the whole button, also of the part that lies in another pane.
+        let r = g.in_pane(pane,sheet_layout.drawing_rect(g.metrics(),b.anchor),9000.0)
         if r.w <= 0.0 || r.h <= 0.0 { continue }
         let drawing = drawing_of(sheet,b)
         if drawing.is_some() && drawing == g.drawing { continue }
@@ -307,9 +311,13 @@ fn macro_buttons(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
             v.stack("button",ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 v.button_box("action","$title: runs the macro ${b.macro_name}",.Fill,.Fill,v.style(look),macro_msg(.Ask(b.macro_name.clone())))
                 if !b.is_drawing {
+                    let size = std.f32.round(22.0*g.unit().to_f32())/2.0
+                    let face = font(size)
+                    let words = shorten(title,200)
+                    let wide = v.measure_text(words,face)
                     v.row("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         v.decorative()
-                        caption(mut v,"text",title,color(0x1e1e1e),(11.0*g.unit()).to_f32(),0,false)
+                        v.row("room",ui.Box { w: .Fixed { pt: std.f32.ceil(wide)+2.0 } }) { mut v => caption(mut v,"text",words,color(0x1e1e1e),size,0,true) }
                     }
                 }
             }

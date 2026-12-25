@@ -49,7 +49,7 @@ struct SheetBytes { path: str, bytes: Vec<u8>, version: protocol.FileVersion, ca
 struct OpenedSheet { path: str, file: workbooks.OpenFile, fonts: drawing_text.TextFonts, clock: workbooks.Clock, version: protocol.FileVersion, can_write: bool }
 
 fn SheetView.unsaved(v: SheetView) -> bool {
-    v.is_open() && (v.save.busy || v.save.stuck || !v.save.waiting.is_empty() || v.save.whole || v.save.changed || !(v.entry is .None))
+    v.is_open() && (v.macros.busy() || v.save.busy || v.save.stuck || !v.save.waiting.is_empty() || v.save.whole || v.save.changed || !(v.entry is .None))
 }
 
 /// Puts what is being typed into the workbook. The fonts that it is shown with are known already.
@@ -77,6 +77,7 @@ fn State.drop_sheet(mut s: State) -> SheetView {
 /// Gets what belongs to the window instead of a workbook.
 priv fn SheetView.hand_over(mut v: SheetView, mut old: SheetView) {
     v.tiles = std.mem.take(mut old.tiles)
+    v.form_images = std.mem.take(mut old.form_images)
     v.copied = std.mem.replace(mut old.copied,.None)
     v.stamp = std.num.max(v.stamp,old.stamp)+1
     v.forget_tiles = true

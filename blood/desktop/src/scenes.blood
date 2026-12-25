@@ -189,6 +189,8 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     let width = sel.width.to_f32()
     let height = sel.height.to_f32()
     let w = ui.Scene.open<Msg>(4096,width,height)
+    // A picture shows everything where it comes to rest.
+    w.prefer(.Instant)
     let pdf = PdfScene {}
     let installed = if s.pdf.opening.is_some() { provide { system_fonts.Files } { installed_fonts() } } else { [] }
     if sel.snap != "" {

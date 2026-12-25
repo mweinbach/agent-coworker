@@ -2,8 +2,8 @@
 /// The main window and the small ones (quick chat, one chat, the overview) share one
 /// workspace connection. Changing folders starts another server.
 /// Scenes share the live draw and event handlers and never start or attach to a server.
-/// Office page preview is a read-only snapshot. The block and cell editors
-/// keep their own selection, navigation, formulas and unsaved changes.
+/// Word files, workbooks and decks are edited in the window, each with its own selection, undo and unsaved changes.
+/// The slide editor keeps its slides in a list and has no grid of them.
 /// Unlike the Rust desktop, retry actions identify one failed call at a time.
 /// Retrying preserves the draft and attachments and never reuses a tool decision.
 /// Chat search covers the visible history page. Paging keeps the open draft.
@@ -12,10 +12,16 @@
 /// In this preview each provider grant expires when the window closes. Only a
 /// user action can grant access or send a draft from setup. The Rust reference
 /// can submit a starter directly and keep permission across launches.
+/// The choices for tools, MCP servers, memory and YOLO mode stay from one launch to the next, as in Rust.
 /// Project defaults are separate from the model override for new chats. Spending
 /// totals cover recently opened root chats and preserve missing prices.
 /// The chat draws reports, charts, equations, handoffs and interactive blocks inside the message. Only a row that is
 /// on the screen is drawn, and text that still streams is read again only from its last finished block.
+/// Questions and approvals show one at a time above the composer, where Rust puts them in the chat.
+/// The sources of a chat are listed for all of its replies, with a letter where a site has no icon.
+/// Usage and the list of tools are in Settings, and also behind /usage and /tools.
+/// A table in a view sorts sizes, times and other amounts of the same unit by what they are worth.
+/// Notices lie above the composer. Rust lays them over its buttons in a narrow window.
 /// Pictures from the web are never loaded, and Mermaid diagrams stay code.
 /// Icons are the same Lucide outlines, drawn as strokes so every platform shows them alike.
 /// The title bar is 52 points tall, the macOS unified toolbar height. Rust uses 40.

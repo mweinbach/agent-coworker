@@ -87,3 +87,22 @@ test "a group of steps closes and opens in small moves, and its row ends as tall
         assert (a.height(row)-full).abs() < 0.5
     }
 }
+
+test "a notice slides up when the composer below it grows" {
+    provide { ui.WindowHost } {
+        let s = fixture("reconnecting")
+        let a = Pane.new(s)
+        if s.measured(a.w) { a.show(s) }
+        a.w.prefer(.Full)
+        a.show(s)
+        let note = in_window("toasts").child("message")
+        let .Some(before) = a.w.rect_of(note) else { assert false; return }
+        s.set_draft("One\nTwo\nThree\nFour")
+        a.show(s)
+        assert s.measured(a.w)
+        a.show(s)
+        for i in 1..=80 { a.at(mut s,i*8) }
+        let .Some(after) = a.w.rect_of(note) else { assert false; return }
+        assert after.y < before.y-40.0 && std.f32.abs(after.y+after.h+s.chrome.foot+8.0-820.0) < 1.0
+    }
+}

@@ -1,6 +1,6 @@
 # Offline Blood desktop delivery
 
-`delivery.main` packages three already built Blood programs into a **new scratch directory**. It never starts them. The directory name is mandatory, must be absolute, and must have a trusted existing parent. An empty directory, an existing app or a link at that path is an error. Supply only your own inputs. The binaries are copied as opaque files, so the caller selects the target architecture.
+`delivery.main` packages three already built Blood programs into a **new scratch directory**. It never starts them. The directory name is mandatory, must be absolute, and must have a trusted existing parent. An empty directory, an existing app or a link at that path is an error. Supply only your own inputs. The caller chooses the target architecture. Use the Mac preview option below to produce a runnable local bundle.
 
 ## Try a macOS build
 
@@ -21,13 +21,28 @@ Run this from the repository root on Apple silicon after preparing the Blood wor
       blood build server.main -o "$SCRATCH/bin/cowork-server" --all-errors
       blood build cli.main -o "$SCRATCH/bin/cowork" --all-errors
       blood build delivery.main -o "$SCRATCH/cowork-delivery" --all-errors
-      "$SCRATCH/cowork-delivery" macos-aarch64 1.4.0 "$SCRATCH/bin" "$SCRATCH/trial" \
+      "$SCRATCH/cowork-delivery" --seal-macos macos-aarch64 1.4.0 "$SCRATCH/bin" "$SCRATCH/trial" \
         ../crates/cowork-desktop/packaging/icons/icon.icns
     '
 )
 ```
 
 For a workspace without `desktop.main`, run `blood test delivery/` in the prepared workspace. Tests supply nonempty, inert files for all three programs. They require no GUI, real installation, private signing key or account.
+
+## Run a local Mac preview
+
+Use `--seal-macos` on macOS with three valid Mac programs you built. Blood stages copies of the executables, metadata and icon in a new private directory. The only external program it invokes is `/usr/bin/codesign`. It uses the ad hoc identity `-` with timestamps disabled. The original files stay intact. The signed desktop copy can differ from its input.
+
+Timing matters here. The executable was linked before there was an Info.plist or an icon to seal. Blood signs the finished preview before creating the archive and measuring its hash. A signature added afterward would leave the update archive behind. Blood verifies the private trial installation before rollback. Failure discards the new scratch tree.
+
+Set `scratch` to the directory printed above to verify the preview and check its window offscreen.
+
+```sh
+/usr/bin/codesign --verify --deep --strict "$scratch/trial/Cowork Blood.app"
+"$scratch/trial/Cowork Blood.app/Contents/MacOS/Cowork" --verify-window
+```
+
+Omit the flag to test layouts with inert binaries or on another operating system. That path preserves every input byte. Its Mac output has no resource seal.
 
 ## Inputs and layouts
 
@@ -45,6 +60,6 @@ The Mac launch program is `Contents/MacOS/Cowork`. Its sibling is `cowork-server
 
 The `assets` directory holds the development archive and, for supported updater payloads, a local `updater-fragment-*.json` with the platform, version, file names, sizes and SHA-256 digests. The CLI reads that fragment back with `release`, assembles a signed fixture manifest using a disposable in-memory key, and asks `updater` to verify it against the independent public key. Each target goes through check, stage, mock install and rollback in a new temporary session. Windows and Mac layouts are rediscovered after installation. Linux installers stay inert. Only their signed bytes and the format checks in `updater` are verified. The AppDir archive is never labeled as an installer.
 
-The key and fixture feed are discarded. The unsigned fragment stays local. No publishing, service, OS signing, production installer or replacement of a running app is involved. Remove the private scratch tree when finished. The full GUI and native OS release validation are separate checks.
+The disposable key and fixture feed are discarded. The unsigned fragment stays local. This flow never publishes, replaces a running app, uses a developer identity or contacts a notarization service. Remove the scratch directory after testing.
 
 Focused checks from `blood/` are `blood test delivery/`, `blood check delivery/`, `blood lint delivery/` and `blood build delivery.main -o "$scratch/cowork-delivery"`. Run tests sequentially in a private fixture home.

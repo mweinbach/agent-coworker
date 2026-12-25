@@ -2,7 +2,7 @@
 /// selected update, the installed sibling layout and a consented rollback in the updater's own sandbox.
 namespace delivery
 
-fn rehearse(r: Request, p: Platform, dir: str, assets: [Asset]) needs { std.sys.Fs, std.sys.Random } fails { updater.Error, std.sys.IoError } {
+fn rehearse(r: Request, p: Platform, dir: str, assets: [Asset]) needs { std.sys.Fs, std.sys.Random, BundleSignature } fails { updater.Error, std.sys.IoError } {
     let seed = std.crypto.Secret.ed25519_keygen() catch { std.os.Errno { .. } => fail updater.refused("Could not create disposable test identity") }
     defer seed.wipe()
     let key = std.enc.base64_str(seed.ed25519_public(), .Standard)
@@ -26,7 +26,11 @@ fn rehearse(r: Request, p: Platform, dir: str, assets: [Asset]) needs { std.sys.
         if !session.install(.Approve)? || session.view().current_version != r.version { fail updater.refused("Mock installation failed") }
         let current = updater.join(session.root(),"current")
         if !(p.system is .Linux) {
-            let _ = discover(if p.prefix() == "" { current.clone() } else { updater.join(current,p.prefix()) },r.platform)?
+            let installed = if p.prefix() == "" { current.clone() } else { updater.join(current,p.prefix()) }
+            let _ = discover(installed,r.platform)?
+            if p.system is .Mac && !BundleSignature.verify(installed) {
+                fail updater.refused("The installed Mac preview did not pass strict signature verification.")
+            }
         }
         let accepted = updater.Checkpoint {
             version: r.version.clone(), target: item.key.clone(), sequence: settings.sequence, sha256: item.hash.clone(),

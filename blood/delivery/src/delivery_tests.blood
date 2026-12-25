@@ -22,6 +22,58 @@ priv fn rejected(request: Request) -> bool needs { std.sys.Fs, std.sys.Random } 
     result.is_none()
 }
 
+/// Bind the envelope to the exact bundle name of the extracted update. A test
+/// that only calls verify on the staging tree must fail.
+priv layer MockEnvelope(reject_after_unpack: bool): BundleSignature needs { std.sys.Fs } {
+    fn seal(root: str) -> bool {
+        let dir = updater.join(root,"Contents/_CodeSignature")
+        if !root.ends_with("Cowork Blood.app") { return false }
+        std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => return false }
+        std.sys.write_text(updater.join(dir,"CodeResources"),"inert receipt") catch { std.sys.IoError { .. } => return false }
+        true
+    }
+
+    fn verify(root: str) -> bool {
+        if reject_after_unpack || !root.ends_with("/Cowork.app") { return false }
+        let stamp = updater.join(root,"Contents/_CodeSignature/CodeResources")
+        let saved: Option<str> = try updater.metadata(stamp)
+        saved == .Some("inert receipt")
+    }
+}
+
+test "the Mac archive carries the resource seal and a rejected private install leaves nothing for launch" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let r = fixture(tmp.path(),"macos-aarch64")?
+        let rejected = provide { MockEnvelope(true) } {
+            let result: Option<Installation> = try assemble(r)
+            result.is_none()
+        }
+        assert rejected && !std.sys.Fs.exists(r.destination)?
+        let built = provide { MockEnvelope(false) } { assemble(r)? }
+        let path = "Contents/_CodeSignature/CodeResources"
+        assert updater.metadata(updater.join(built.root,path))? == "inert receipt"
+        let out = tmp.join("read back")?
+        let _ = updater.unpack(built.archive,out,"Cowork.app")?
+        assert updater.metadata(updater.join(out,"Cowork.app/$path"))? == "inert receipt"
+        assert_programs(discover(updater.join(out,"Cowork.app"),r.platform)?)?
+    }
+}
+
+test "a local signature requires a Mac target and a complete command line" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let args: Vec<str> = ["--seal-macos","windows-x86_64","1.1.0",tmp.path().clone(),tmp.join("invalid target")?]
+        assert run(args.view_of()) == 1
+        assert !std.sys.Fs.exists(args[4])?
+        let only_flag: Vec<str> = ["--seal-macos"]
+        assert run(only_flag.view_of()) == 2
+    }
+}
+
 test "macOS developer identity, icon, updater archive prefix and sibling launch discovery after extraction" {
     provide { std.sys.Host } {
         if std.os.target() is .Windows { return }

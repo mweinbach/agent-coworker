@@ -2,7 +2,9 @@
 ///
 /// Intentional differences from the shipping Rust / Rune packaging jobs:
 /// - Explicit, previously absent scratch root only. No system install, source launcher switch,
-///   subprocess, account lookup, OS signing, notarization, network transport or publication.
+///   account lookup, notarization, network transport or publication. The only optional host
+///   command is /usr/bin/codesign with a fixed ad hoc identity, before hashing the archive
+///   and again in verification mode on the extracted update. No key or identity selection.
 /// - Separate bundle identity and display name. The Mac update archive still uses Cowork.app and
 ///   MacOS/Cowork. Helpers keeps the CLI 'cowork' distinct on case-insensitive filesystems.
 /// - Only the three Blood programs and native metadata/resources. No Rust resource tree or runtime
@@ -61,6 +63,10 @@ fn check_version(version: str) fails { updater.Error } {
 /// The caller owns the trusted parent. Create the leaf exclusively, including when it is empty.
 /// Cleanup is armed only after successful creation, never on an existing target.
 pub fn install(request: Request) -> Installation needs { std.sys.Fs, std.sys.Random } fails { updater.Error, std.sys.IoError } {
+    provide { PreserveBytes } { assemble(request)? }
+}
+
+fn assemble(request: Request) -> Installation needs { std.sys.Fs, std.sys.Random, BundleSignature } fails { updater.Error, std.sys.IoError } {
     let dest = request.destination
     if !std.path.is_abs(dest) { fail updater.refused("Provide an absolute path to a NEW scratch directory") }
     let p = platform(request.platform)?
@@ -76,6 +82,9 @@ pub fn install(request: Request) -> Installation needs { std.sys.Fs, std.sys.Ran
     let assets = updater.join(dest,"assets")
     std.sys.Fs.create_dir(assets)?
     stage(request, p.system, root)?
+    if p.system is .Mac && !BundleSignature.seal(root) {
+        fail updater.refused("macOS could not seal the local preview. Provide three valid Mac programs.")
+    }
     let programs = discover(root, request.platform)?
     let archive = p.archive_name(request.version)
     let path = updater.join(assets,archive)

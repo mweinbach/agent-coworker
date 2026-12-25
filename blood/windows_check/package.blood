@@ -11,7 +11,7 @@ Package {
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "release", caps: [.Env, .Fs, .Random, .Stdio] }
-        Dep { name: "delivery", caps: [.Env, .Fs, .Random, .Stdio] }
+        Dep { name: "delivery", caps: [.Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "desktop", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

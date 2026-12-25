@@ -403,6 +403,8 @@ Build [the terminal and release commands](../blood/README.md#try-the-blood-cli).
 - `release` assembles archives, platform fragments and signed update metadata. `updater` verifies that metadata and the selected target before processing an update. Verification uses a caller-supplied public key. The development build has no signing material. Test fixtures used disposable keys and Rust and Blood checked each other's files. No builds were uploaded or published.
 - `delivery` builds a new local app directory and tests installation and rollback against a temporary development feed. On macOS, the GUI and server share `Contents/MacOS`. The CLI lives in `Contents/Helpers` to keep its name distinct on a case-insensitive volume. This has run on Apple silicon. Linux and Windows still need real builds and installs. This flow never replaces a shipping program.
 
+For a [local Mac preview](../blood/delivery/README.md#run-a-local-mac-preview), use `--seal-macos`. The linker signs the executable before any app resources exist. Blood seals the completed bundle with an ad hoc identity before packing and hashing. It checks the installed copy with `codesign --verify --deep --strict` before rolling back. This flow needs no developer certificate. Distribution still requires a publisher's signature, notarization and a real opt-in release.
+
 ### 10. Desktop
 
 This is as big as `cowork-office`, and each is more than a quarter of the codebase. It only talks to the server through the protocol, so it doesn't have to wait for the server. Start it once step 2 gives us the protocol types, and run it against the Rust server until step 8.

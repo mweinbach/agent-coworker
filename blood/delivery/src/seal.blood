@@ -1,0 +1,44 @@
+/// The linker signs the executable before its Info.plist and resources exist.
+/// Preserve that file in a raw layout check. A runnable Mac preview needs its
+/// own resource envelope, sealed before packing and checked after extraction.
+namespace delivery
+
+service BundleSignature {
+    fn seal(root: str) -> bool;
+    fn verify(root: str) -> bool;
+}
+
+priv layer PreserveBytes: BundleSignature {
+    fn seal(_root: str) -> bool { true }
+    fn verify(_root: str) -> bool { true }
+}
+
+fn local_preview(r: Request) -> Installation needs { std.sys.Fs, std.sys.Random, std.sys.Process }
+    fails { updater.Error, std.sys.IoError } {
+    if !(std.os.target() is .MacOs) || !(platform(r.platform)?.system is .Mac) {
+        fail updater.refused("--seal-macos requires a Mac and a macOS target.")
+    }
+    provide { LocalSignature } { assemble(r)? }
+}
+
+priv layer LocalSignature: BundleSignature needs { std.sys.Process } {
+    fn seal(root: str) -> bool { codesign(root,["--force","--sign","-","--timestamp=none"]) }
+    fn verify(root: str) -> bool { codesign(root,["--verify","--deep","--strict"]) }
+}
+
+/// Only the new private tree is ever passed as an operand. Do not inherit
+/// program locations or identity options, or search the input directory.
+priv fn codesign(root: str, opts: [str]) -> bool needs { std.sys.Process } {
+    let args = [s.clone() for s in opts]
+    args.push(root.clone())
+    let limit: u64 = 30_000_000_000
+    let cmd = std.sys.Command {
+        program: "/usr/bin/codesign", args, cwd: "/", env: .Some(["PATH=/usr/bin:/bin"]),
+        stdout: .Null, stderr: .Null, timeout_ns: limit,
+    }
+    let io = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let .Ok(child) = try std.sys.spawn_io(cmd,io) else { return false }
+    let .Ok(.Some(status)) = try child.wait_within(limit) else { child.abort(); return false }
+    let _ = child.wait() ?? status
+    status is .Code { code: 0 }
+}

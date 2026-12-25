@@ -12,7 +12,7 @@ enum Section { Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, P
 enum Link { Offline, Starting, Open }
 
 @derive(Copy, Eq)
-enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter }
+enum Input { Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter }
 
 @derive(Copy,Eq)
 enum Mode { Main, Quick, Utility, Thread }
@@ -74,8 +74,6 @@ struct State {
     active: str = "",
     title: str = "New chat",
     chats: Vec<Chat> = [],
-    resources: Catalog = Catalog {},
-    memory_draft: ui.TextField = ui.TextField {},
     extensions: Registry = Registry {},
     notify: bool = false,
     projects: Vec<str> = [],
@@ -192,7 +190,7 @@ enum Effect {
     CheckRelease,
     OpenUrl(str),
     SaveCopy,
-    ReadLook, SaveReport, Reveal(str), OpenLogs, ShowWindow,
+    ReadLook, ReadZone, SaveReport, Reveal(str), OpenLogs, ShowWindow,
 }
 
 enum Msg {
@@ -210,7 +208,6 @@ enum Msg {
     ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
     Command(str), Mention(str,str,u64), Unmention(u64),
     InsertLine, JumpLine(bool), JoinLine, PasteLines, ReadDraft,
-    ReloadResources, RequestChange(u64,u64), ApplyChange(u64,u64), CancelChange, CreateMemory,
     Grant(str,str), SignOut(str), ContinueAuth, CancelAuth, RefreshModels,
     ExportDiagnostics, Notifications, TestNotification,
     ClearProjects, KeepProjects, Startup,
@@ -379,7 +376,6 @@ fn State.act(mut s: State, move msg: Msg) {
             match input {
                 .BackupFilter => s.filter_backups(value)
                 .Search | .Find => { s.query.set(value); s.highlighted = 0 }
-                .NewMemory => s.memory_draft.set(value)
                 .Answer => s.answer.set(value)
                 .Path => s.enter_project_path(value)
                 .Title | .Name => s.rename.set(value)
@@ -444,11 +440,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .SignOut(provider) => s.disconnect_provider(provider)
         .ContinueAuth => s.continue_challenge()
         .CancelAuth => { if !s.pending_auth { s.challenge = .None; s.disconnect_for = "" } }
-        .ReloadResources => s.read_resources()
-        .RequestChange(stamp,at) => s.ask_change(stamp,at)
-        .ApplyChange(stamp,at) => s.apply_change(stamp,at)
-        .CancelChange => s.resources.confirmation = .None
-        .CreateMemory => s.create_memory()
         .RefreshModels => s.study_models()
         .Theme(dark) => s.setting_action(.Theme(if dark { .Dark } else { .Light }))
         .Accent(accent) => { s.accent = accent; s.effects.push(.Remember) }
@@ -505,10 +496,6 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
         s.effects.push(.Remember)
         return
     }
-    if !s.memory_draft.value.trim_view().is_empty() {
-        s.error = "Save or clear your memory draft before changing projects."
-        return
-    }
     if !s.remember_draft() { return }
     s.reset_send()
     s.generation += 1
@@ -533,8 +520,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.backups = BackupPanel {}
     s.extensions = Registry {}
     s.pages.servers = ServersPage {}
-    s.resources = Catalog {}
-    s.memory_draft.set("")
+    s.pages.memory = MemoryPage {}
     s.reading = .None
     s.copy_request = .None
     s.preview = Document {}

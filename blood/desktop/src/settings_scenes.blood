@@ -11,6 +11,11 @@ settings-models-new
 settings-models-offline
 settings-behavior
 settings-behavior-question
+settings-memory
+settings-memory-files
+settings-memory-fact
+settings-memory-file
+settings-memory-empty
 settings-agents
 settings-agents-empty
 settings-agents-editor
@@ -21,7 +26,7 @@ priv fn scene_value(json: str) -> std.json.Value { std.json.Value.parse(json) ??
 fn State.server_page_scene(mut s: State, name: str) -> bool {
     if !SERVER_PAGE_SCENES.lines().contains(name) { return false }
     s.screen = .Settings
-    s.settings = if name.starts_with("settings-models") { .Models } else if name.starts_with("settings-agents") { .Agents } else { .Defaults }
+    s.settings = if name.starts_with("settings-models") { .Models } else if name.starts_with("settings-agents") { .Agents } else if name.starts_with("settings-memory") { .Memory } else { .Defaults }
     s.models(scene_value(CATALOG_SCENE))
     s.signin_methods(scene_value(METHODS_SCENE))
     s.statuses(scene_value(STATUS_SCENE))
@@ -39,6 +44,19 @@ fn State.server_page_scene(mut s: State, name: str) -> bool {
         "settings-models-new" => s.pages.ask = .NewProvider
         "settings-models-offline" => s.link = .Offline
         "settings-behavior-question" => s.act(ask_first("Enable YOLO mode","Enable YOLO mode? The agent will run shell commands on your machine without asking for approval and without the OS sandbox. Commands get full file and network access, and the server will restart to apply this change.","Enable",true,.Set(.Behavior(.Yolo))))
+        "settings-memory-empty" => s.memory_result(Pending { method: "cowork/memory/list" },scene_value(r#"{"event":{"type":"memory_list","memories":[]}}"#))
+        "settings-memory" | "settings-memory-fact" | "settings-memory-files" | "settings-memory-file" => {
+            let files = name.contains("-file")
+            s.memory_result(Pending { method: "cowork/memory/list" },scene_value(FACTS_SCENE))
+            s.memory_result(Pending { method: "cowork/memory/advanced/list" },scene_value(FILES_SCENE))
+            s.memory_result(Pending { method: "cowork/skills/improvement/status" },scene_value(CARE_SCENE))
+            s.pages.memory.open = ["fact:workspace:hot","file:release"]
+            s.pages.memory.skills_open = files
+            s.defaults.config = merged(s.defaults.config,scene_value(if files { r#"{"advancedMemory":true,"skillImprovementEnabled":true}"# } else { r#"{"userName":"Ann","userProfile":{"work":"Design lead","instructions":"Keep answers short."}}"# }))
+            s.fill_forms()
+            if name == "settings-memory-fact" { s.act(.Set(.Memory(.New { file: false }))) }
+            if name == "settings-memory-file" { s.act(.Set(.Memory(.Edit { file: true, at: 0 }))) }
+        }
         "settings-agents-empty" => s.pages.agents = SubagentsPage { loaded: true, folder: true }
         "settings-agents" | "settings-agents-editor" => {
             s.helpers_result(Pending { method: "cowork/agentProfiles/catalog/read" },scene_value(PROFILES_SCENE))
@@ -81,3 +99,18 @@ priv const PROFILES_SCENE: str = r#"{"event":{"catalog":{"profiles":[
 {"scope":"global","builtIn":false,"effective":true,"shadowed":false,"workspaceDisabled":true,"profile":{"id":"editorial-review","displayName":"Editorial review","description":"Check clarity and consistency in the draft.","enabled":true,"baseRole":"reviewer","prompt":"Read the draft as its first reader would.\nPoint out what is unclear.","allowedBuiltInTools":["read","glob","grep"],"allowedMcpServers":[],"skillNames":["documents"],"model":"anthropic:claude-sonnet-4-5","reasoningEffort":"high"}},
 {"scope":"global","builtIn":true,"effective":true,"shadowed":false,"profile":{"id":"research","displayName":"Research","description":"","enabled":true,"baseRole":"research","prompt":"","allowedBuiltInTools":["read","webSearch","webFetch"],"allowedMcpServers":[],"skillNames":[]}}],
 "diagnostics":[{"scope":"workspace","path":".cowork/agents/draft.json","severity":"warning","message":"The profile has no name."}]}}}"#
+
+priv const FACTS_SCENE: str = r#"{"event":{"type":"memory_list","memories":[
+{"id":"hot","scope":"workspace","content":"Include release dates in the Friday handoff.","createdAt":"2026-11-08T09:30:00Z","updatedAt":"2026-11-08T09:30:00Z"},
+{"id":"tone","scope":"user","content":"Write in plain words.","createdAt":"2026-10-02T14:05:00Z","updatedAt":"2026-10-02T14:05:00Z"},
+{"id":"studio address","scope":"workspace","content":"12 Harbour Street","createdAt":"2026-10-02T14:05:00Z","updatedAt":"2026-10-03T08:12:00Z"}]}}"#
+
+priv const FILES_SCENE: str = r#"{"event":{"type":"advanced_memory_list","folder":"launch","folders":["launch"],"memories":[
+{"slug":"release","name":"Release convention","description":"How releases are named and when they ship","type":"project","body":"Releases ship on Friday.\nThe name has the year and the week.","updatedAt":"2026-11-08T09:30:00Z"},
+{"slug":"reviews","name":"Review style","description":"Short comments, most important first","type":"feedback","body":"Keep reviews short.","updatedAt":"2026-11-02T09:30:00Z"}]}}"#
+
+priv const CARE_SCENE: str = r#"{"event":{"type":"skill_improvement_status","enabled":true,"scope":"user","excludedSkills":["old-notes"],"busy":false,
+"pendingJobs":[{"skillName":"meeting-notes","usageCount":3}],
+"runHistory":[{"id":"1","skillName":"captions","status":"completed","message":"Clarified the steps for a set of photos"},{"id":"2","skillName":"meeting-notes","status":"failed","message":"","error":"The model did not answer."}],
+"backups":[{"skillName":"captions"}],
+"skills":[{"skillName":"meeting-notes","eligible":true,"included":true},{"skillName":"captions","eligible":true,"included":true},{"skillName":"old-notes","eligible":true,"included":false,"excluded":true}]}}"#

@@ -49,8 +49,6 @@ preview-error
 editor-dirty
 sign-in
 provider-status
-memory
-settings-memory
 vector-preview
 pdf-preview
 workspace-markdown
@@ -391,13 +389,6 @@ fn fixture(name: str) -> State {
             s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
         }
         "updates" => { s.screen = .Settings; s.settings = .Updates }
-        "memory" | "settings-memory" => {
-            s.screen = .Settings
-            s.settings = .Memory
-            s.resources = Catalog { stamp: 2, tab: s.settings, loaded: true }
-            let data = r#"{"event":{"memories":[{"id":"date","content":"Include release dates in the Friday handoff.","scope":"workspace","updatedAt":"Nov 8, 2026"}]}}"#
-            s.resource_result(Pending { method: "cowork/memory/list", value: "2" },std.json.Value.parse(data) ?? .Null)
-        }
         "project-picker" => {
             s.root = ""
             s.active = ""

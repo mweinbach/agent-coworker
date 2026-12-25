@@ -18,6 +18,40 @@ fn system_is_dark() -> bool needs { std.sys.Process, std.sys.Clock } {
     }
 }
 
+/// How many seconds the local time is ahead of UTC, or nothing when the system does not say.
+fn time_zone() -> i64 needs { std.sys.Process, std.sys.Clock } {
+    let windows = std.os.target() == .Windows
+    let (program,args): (str,Vec<str>) = if windows { ("reg",["query","HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation","/v","ActiveTimeBias"]) } else { ("/bin/date",["+%z"]) }
+    let .Ok(ran) = try std.sys.run_bytes(std.sys.Command { program, args, cwd: "", env: .None, stdout: .Capture, stderr: .Null, timeout_ns: 2_000_000_000 },4096) else { return 0 }
+    zone_seconds((std.text.from_utf8(ran.stdout) ?? "").trim(),windows)
+}
+
+/// Reads `+0230`, or the `0x…` of Windows: the minutes that UTC is ahead, in 32 bits.
+priv fn zone_seconds(said: str, windows: bool) -> i64 {
+    let digits = if windows { if (try (said.find("0x"))) is .Ok(at) { said[at+2..].trim() } else { "" } } else if said.len() == 5 { said[1..].clone() } else { "" }
+    let n: i64 = 0
+    for c in std.bytes.of_str(digits.lower()) {
+        let d: i64 = if c >= '0' && c <= '9' { (c-'0').to_i64() } else if windows && c >= 'a' && c <= 'f' { (c-'a').to_i64()+10 } else { return 0 }
+        n = n*(if windows { 16 } else { 10 })+d
+        if n > 4294967295 { return 0 }
+    }
+    let seconds = if windows { if n >= 2147483648 { n -= 4294967296 }; -60*n } else { (n/100*60+n%100)*(if said.starts_with("-") { -60 } else { 60 }) }
+    if seconds > 86400 || seconds < -86400 { 0 } else { seconds }
+}
+
+/// The local day and minute of a time like `2026-11-08T09:30:00Z`. What is not a time stays as it is.
+fn Pages.local_time(o: Pages, stamp: str) -> str {
+    let .Ok(t) = try std.time.parse_rfc3339(stamp) else { return stamp.clone() }
+    std.time.format_civil(std.time.at_offset(t,o.zone),"%Y-%m-%d %H:%M")
+}
+
+test "a time shows in the zone of the computer" {
+    assert zone_seconds("+0230",false) == 9000 && zone_seconds("-0500",false) == -18000 && zone_seconds("?",false) == 0
+    assert zone_seconds("ActiveTimeBias    REG_DWORD    0xffffffc4",true) == 3600 && zone_seconds("ActiveTimeBias REG_DWORD 0x12c",true) == -18000
+    let o = Pages { zone: 7200 }
+    assert o.local_time("2026-11-08T23:30:12.5Z") == "2026-11-09 01:30" && o.local_time("yesterday") == "yesterday"
+}
+
 /// Writes a report into the profile, with a name of its own.
 fn State.save_report(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     let folder = std.path.join(s.home,"diagnostics")

@@ -91,7 +91,7 @@ priv fn page_body(s: State, mut v: ui.View<Msg>, p: Paint) {
     match s.settings_page() {
         .Models => models_page(s,mut v,p)
         .Agents => helpers_page(s,mut v,p)
-        .Memory => resource_panel(s,mut v,p)
+        .Memory => memory_page(s,mut v,p)
         .Tools => tools_page(s,mut v,p)
         .Defaults => behavior_page(s,mut v,p)
         .Access => remote_page(s,mut v,p)
@@ -173,7 +173,7 @@ fn State.load_section(mut s: State) {
         .Backups => s.read_backups()
         .Defaults => s.read_defaults()
         .Agents => { s.read_helpers(); s.read_defaults(); s.read_extensions(); s.read_servers() }
-        .Memory => s.read_resources()
+        .Memory => { s.read_memories(); s.read_defaults() }
         .Tools => {
             s.read_extensions(); s.read_markets(); s.read_servers(); s.read_defaults()
             if s.flag("openAiNativeConnectors") { s.read_apps(false) }

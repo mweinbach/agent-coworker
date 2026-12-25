@@ -104,6 +104,7 @@ fn settings_dialogs(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Helper => helper_dialog(s,mut v,p)
         .Tool(which) => tool_dialog(s,mut v,p,which)
         .Server => server_dialog(s,mut v,p)
+        .Memory => memory_dialog(s,mut v,p)
         .ModelList(id) => model_list_dialog(s,mut v,p,id)
     }
 }

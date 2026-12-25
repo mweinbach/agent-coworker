@@ -123,6 +123,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     s.restore_preferences()
     s.allow_from_options()
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
+    s.pages.zone = time_zone()
     s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
@@ -154,6 +155,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .CheckRelease => s.review_release()
                 .OpenUrl(url) => s.launch_link(url)
                 .ReadLook => s.act(.Set(.SystemLook(system_is_dark())))
+                .ReadZone => s.act(.Set(.Zone(time_zone())))
                 .SaveReport => s.save_report()
                 .Reveal(path) => s.show_in_folder(path)
                 .OpenLogs => s.open_logs()
@@ -277,6 +279,7 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
             .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
+            .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }
             .SaveReport => { s.save_report(); dirty = true }
             .Reveal(path) => { s.show_in_folder(path); dirty = true }
             .OpenLogs => { s.open_logs(); dirty = true }

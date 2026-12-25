@@ -19,6 +19,9 @@ struct Pages {
     models: ModelsPage = ModelsPage {},
     agents: SubagentsPage = SubagentsPage {},
     servers: ServersPage = ServersPage {},
+    memory: MemoryPage = MemoryPage {},
+    /// How many seconds the local time is ahead of UTC. None until the computer said it.
+    zone: i64 = 0,
     /// The settings list is open over the page in a narrow window.
     list_open: bool = false,
     shortcut: Recorder = Recorder {},
@@ -28,12 +31,12 @@ struct Pages {
 }
 
 /// The dialog that is open over the page.
-enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server }
+enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server, Memory }
 
 enum SettingAction {
     Typing(TypingAction), Type { name: str, value: str },
     Ask(Ask), Question(Question), Answer(bool), Reveal(str), List(bool),
-    ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction), Agents(HelperAction), Tool(ToolAction), Server(ServerAction), SearchOptions(std.json.Value),
+    ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction), Agents(HelperAction), Tool(ToolAction), Server(ServerAction), Memory(MemoryAction), Zone(i64), SearchOptions(std.json.Value),
     Theme(Look), SystemLook(bool), Seen(bool), Motion(bool), Reduce, Flag(str),
     Shortcut(ShortcutAction),
     Telemetry(Channel), NoTelemetry,
@@ -58,12 +61,17 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .Agents(a) => s.helper_action(move a)
         .Tool(a) => s.tool_action(move a)
         .Server(a) => s.server_action(move a)
+        .Memory(a) => s.memory_action(move a)
+        .Zone(seconds) => s.pages.zone = seconds
         .SearchOptions(all) => { let _ = s.save_config([("providerOptions",move all)]) }
         .List(open) => s.pages.list_open = open
         .Theme(look) => { s.pages.options.look = look; s.apply_look(); s.effects.push(.Remember); if look == .System { s.effects.push(.ReadLook) } }
         .SystemLook(dark) => { s.pages.system_dark = dark; s.apply_look() }
-        // The system may have changed its theme while another app was in front.
-        .Seen(focused) => if focused && s.pages.options.look == .System { s.effects.push(.ReadLook) }
+        // The theme and the time zone may have changed while another app was in front.
+        .Seen(focused) => if focused {
+            s.effects.push(.ReadZone)
+            if s.pages.options.look == .System { s.effects.push(.ReadLook) }
+        }
         .Motion(lively) => { s.pages.options.lively = lively; s.effects.push(.Remember) }
         .Reduce => { s.pages.options.still = !s.pages.options.still; s.effects.push(.Remember) }
         .Flag(id) => s.flip_flag(id)
@@ -83,13 +91,14 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
 
 /// The requests of the pages. Each page has its answers in its own file.
 fn page_method(method: str) -> bool {
-    models_method(method) || method.starts_with("cowork/agentProfiles/") || extension_method(method) || servers_method(method)
+    models_method(method) || method.starts_with("cowork/agentProfiles/") || extension_method(method) || servers_method(method) || memory_method(method)
 }
 
 fn State.page_result(mut s: State, r: Pending, reply: std.json.Value) {
     if models_method(r.method) { s.models_result(r,reply) }
     else if extension_method(r.method) { s.extension_result(r,reply) }
     else if servers_method(r.method) { s.servers_result(r,reply) }
+    else if memory_method(r.method) { s.memory_result(r,reply) }
     else { s.helpers_result(r,reply) }
 }
 
@@ -97,6 +106,7 @@ fn State.page_failed(mut s: State, r: Pending, reason: str) {
     if models_method(r.method) { s.models_failed(r,reason) }
     else if extension_method(r.method) { s.extension_failed(r,reason) }
     else if servers_method(r.method) { s.servers_failed(r,reason) }
+    else if memory_method(r.method) { s.memory_failed(r,reason) }
     else { s.helpers_failed(r,reason) }
 }
 

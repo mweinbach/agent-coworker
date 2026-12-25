@@ -1,0 +1,267 @@
+/// What Cowork remembers: facts, memory files, and the skills that it improves. The requests of the Profile & Memory page,
+/// which `settings_memory.blood` draws.
+namespace desktop
+
+struct MemoryPage {
+    facts: Vec<Fact> = [], facts_read: bool = false,
+    files: Vec<MemoryFile> = [], files_read: bool = false,
+    problem: str = "",
+    /// The rows that show their text.
+    open: Vec<str> = [],
+    draft: Option<MemoryDraft> = .None, saving: bool = false, fault: str = "",
+    /// The profile was saved and nothing was typed since.
+    kept: bool = false,
+    skills_open: bool = false, skills: SkillCare = SkillCare {},
+}
+
+/// A fact that chats are told. It counts in every folder, or in the one that is open.
+struct Fact { id: str, everywhere: bool, text: str, updated: str }
+
+struct MemoryFile { slug: str, name: str, about: str, kind: str, text: str, updated: str }
+
+/// The dialog for a fact or a file. `old` is the id of the one that it changes.
+struct MemoryDraft { file: bool, old: str = "", everywhere: bool = false, kind: str = "note" }
+
+/// The improvement of skills after they are used.
+struct SkillCare {
+    loaded: bool = false, problem: str = "", blocked: str = "", busy: bool = false,
+    names: Vec<str> = [], skipped: Vec<str> = [], jobs: Vec<(str,u64)> = [], runs: Vec<SkillRun> = [], copies: Vec<str> = [],
+}
+struct SkillRun { skill: str, words: str, state: str }
+
+enum MemoryAction {
+    Read, SaveProfile, Use(str), Files, Model(str), Open(str), Scope(u64),
+    New { file: bool }, Edit { file: bool, at: u64 }, Everywhere(bool), Kind(str), Save, Forget { file: bool, id: str, everywhere: bool },
+    Skills, Improve, ImproveModel(str), ImproveScope(str), Skill(str), ReadSkills, Run, Restore(str),
+}
+
+/// The name of the fact that is always told.
+const HOT: str = "hot"
+priv const IMPROVEMENT: str = "cowork/skills/improvement/"
+
+fn memory_method(method: str) -> bool { method.starts_with("cowork/memory/") || method.starts_with(IMPROVEMENT) }
+
+fn State.read_memories(mut s: State) {
+    if s.link != .Open { return }
+    s.pages.memory.problem = ""
+    for method in ["cowork/memory/list","cowork/memory/advanced/list"] { if !s.asking(method) { s.ask(method,s.here([]),"") } }
+    if s.pages.memory.skills_open { s.improvement("status",[]) }
+}
+
+priv fn State.improvement(mut s: State, what: str, more: [(str,std.json.Value)]) {
+    let method = "$IMPROVEMENT$what"
+    if s.asking(method) { return }
+    s.pages.memory.skills.problem = ""
+    s.ask(method,s.here(more),"")
+}
+
+/// Whether chats use saved memory: "off", "review" to ask before something is saved, or "auto".
+fn State.memory_use(s: State) -> str {
+    if s.pages.options.memory != "" && s.server == "" { return s.pages.options.memory.clone() }
+    if !s.defaults.flag("enableMemory",false) { "off" } else if s.defaults.flag("memoryRequireApproval",true) { "review" } else { "auto" }
+}
+
+/// The server learns this at its start, so it starts again.
+priv fn State.use_memory(mut s: State, how: str) {
+    if s.server != "" || s.memory_use() == how { return }
+    s.pages.options.memory = how.clone()
+    s.setup_models.grants.memory = .Some(how.clone())
+    s.effects.push(.Remember)
+    s.restart_after()
+}
+
+fn State.memory_action(mut s: State, move a: MemoryAction) {
+    match move a {
+        .Read => s.read_memories()
+        .SaveProfile => {
+            let about: Vec<(str,std.json.Value)> = []
+            for key in ["work","instructions","details"] { about.push((key.clone(),loose.text(s.pages.text("profile $key")))) }
+            let name = s.pages.text("profile name")
+            if s.save_config([("userName",loose.text(name)),("userProfile",loose.object(about))]) { s.fill_forms(); s.pages.memory.kept = true }
+        }
+        .Use(how) => s.use_memory(how)
+        .Files => {
+            let on = !s.defaults.flag("advancedMemory",false)
+            // Files that no chat may read would be of no use.
+            if s.save_config([("advancedMemory",loose.flag(on))]) && on && s.memory_use() == "off" { s.use_memory("auto") }
+        }
+        .Model(id) => { let _ = s.save_config([if id == "" { ("clearMemoryGenerationModel",loose.flag(true)) } else { ("memoryGenerationModel",loose.text(id)) }]) }
+        .Open(key) => toggle_text(mut s.pages.memory.open,key)
+        .Scope(at) => s.pages.reset_text("memory scope",if at == 1 { "workspace" } else if at == 2 { "everywhere" } else { "" })
+        .New { file } => s.edit_memory(MemoryDraft { file, everywhere: s.pages.text("memory scope") == "everywhere" },"","","")
+        .Edit { file, at } => {
+            if file {
+                let .Some(x) = s.pages.memory.files.get_cloned(at) else { return }
+                s.edit_memory(MemoryDraft { file, old: x.slug, kind: x.kind },x.name,x.about,x.text)
+            } else {
+                let .Some(x) = s.pages.memory.facts.get_cloned(at) else { return }
+                s.edit_memory(MemoryDraft { file, old: x.id.clone(), everywhere: x.everywhere },if x.id == HOT { "" } else { x.id },"",x.text)
+            }
+        }
+        .Everywhere(on) => if std.mem.take(mut s.pages.memory.draft) is .Some(d) { d.everywhere = on; s.pages.memory.draft = .Some(move d) }
+        .Kind(kind) => if std.mem.take(mut s.pages.memory.draft) is .Some(d) { d.kind = kind; s.pages.memory.draft = .Some(move d) }
+        .Save => s.save_memory()
+        .Forget { file, id, everywhere } => {
+            if file { s.ask("cowork/memory/advanced/delete",s.here([("slug",loose.text(id))]),"") }
+            else { s.ask("cowork/memory/delete",s.here([("scope",loose.text(scope_word(everywhere))),("id",loose.text(id))]),"") }
+        }
+        .Skills => { s.pages.memory.skills_open = !s.pages.memory.skills_open; if s.pages.memory.skills_open { s.improvement("status",[]) } }
+        .Improve => { let on = s.defaults.flag("skillImprovementEnabled",false); let _ = s.save_config([("skillImprovementEnabled",loose.flag(!on))]) }
+        .ImproveModel(id) => { let _ = s.save_config([if id == "" { ("clearSkillImprovementModel",loose.flag(true)) } else { ("skillImprovementModel",loose.text(id)) }]) }
+        .ImproveScope(scope) => { if s.save_config([("skillImprovementScope",loose.text(scope))]) { s.improvement("status",[]) } }
+        .Skill(name) => {
+            let skipped = s.skipped_skills()
+            toggle_text(mut skipped,name)
+            let _ = s.save_config([("skillImprovementExcludedSkills",loose.list(texts(skipped)))])
+        }
+        .ReadSkills => s.improvement("status",[])
+        .Run => s.improvement("run",[])
+        .Restore(name) => s.improvement("restore",[("skillName",loose.text(name))])
+    }
+}
+
+fn scope_word(everywhere: bool) -> str { if everywhere { "user" } else { "workspace" } }
+
+/// The skills that are not improved: what the folder says, or else what the server says.
+fn State.skipped_skills(s: State) -> Vec<str> {
+    if get(s.defaults.config,"skillImprovementExcludedSkills") is .List { .. } { strings(s.defaults.config,"skillImprovementExcludedSkills",512) }
+    else { s.pages.memory.skills.skipped.clone() }
+}
+
+priv fn State.edit_memory(mut s: State, move d: MemoryDraft, name: str, about: str, body: str) {
+    s.pages.reset_text("memory name",name)
+    s.pages.reset_text("memory about",about)
+    s.pages.reset_text("memory text",body)
+    s.pages.memory.draft = .Some(move d)
+    s.pages.memory.saving = false
+    s.pages.memory.fault = ""
+    s.pages.ask = .Memory
+}
+
+fn State.memory_ready(s: State) -> bool {
+    let .Some(d) = s.pages.memory.draft else { return false }
+    s.pages.text("memory text").trim() != "" && (!d.file || s.pages.text("memory name").trim() != "")
+}
+
+priv fn State.save_memory(mut s: State) {
+    let .Some(d) = s.pages.memory.draft.clone() else { return }
+    if s.pages.memory.saving || !s.memory_ready() { return }
+    let name = s.pages.text("memory name").trim()
+    let body = loose.text(s.pages.text("memory text").trim())
+    let fields: Vec<(str,std.json.Value)> = []
+    if d.file {
+        if d.old != "" { fields.push(("slug",loose.text(d.old))) }
+        fields.push(("name",loose.text(name)))
+        fields.push(("description",loose.text(s.pages.text("memory about").trim())))
+        fields.push(("type",loose.text(d.kind)))
+        fields.push(("body",move body))
+    } else {
+        let id = if d.old != "" { d.old.clone() } else if name == "" { HOT.clone() } else { move name }
+        if d.old == "" && s.pages.memory.facts.view_of().any(|f| f.id == id && f.everywhere == d.everywhere) {
+            s.pages.memory.fault = if id == HOT { "One fact is always included already. Edit that one, or give this one a title." } else { "A fact with this title exists already." }
+            return
+        }
+        fields.push(("scope",loose.text(scope_word(d.everywhere))))
+        fields.push(("id",loose.text(id)))
+        fields.push(("content",move body))
+        fields.push(("mode",loose.text(if d.old == "" { "create" } else { "upsert" })))
+    }
+    s.pages.memory.fault = ""
+    s.pages.memory.saving = s.issue(if d.file { "cowork/memory/advanced/upsert" } else { "cowork/memory/upsert" },s.here(fields),"","")
+}
+
+fn State.memory_failed(mut s: State, r: Pending, reason: str) {
+    let why = shorten(reason,600)
+    if r.method.starts_with(IMPROVEMENT) { s.pages.memory.skills.loaded = true; s.pages.memory.skills.problem = why; return }
+    if r.method.ends_with("/upsert") && s.pages.ask is .Memory { s.pages.memory.saving = false; s.pages.memory.fault = why; return }
+    s.pages.memory.problem = why
+}
+
+fn State.memory_result(mut s: State, r: Pending, reply: std.json.Value) {
+    let event = get(reply,"event")
+    match string(event,"type") {
+        "memory_list" => s.pages.memory.read_facts(event)
+        "advanced_memory_list" => s.pages.memory.read_files(event)
+        "skill_improvement_status" => s.pages.memory.skills.read(event)
+        _ => {}
+    }
+    if r.method.ends_with("/upsert") && s.pages.memory.saving { s.pages.memory.saving = false; if s.pages.ask is .Memory { s.pages.ask = .Nothing } }
+}
+
+fn MemoryPage.read_facts(mut m: MemoryPage, event: std.json.Value) {
+    m.facts_read = true
+    m.facts.clear()
+    for x in loose.items_of(get(event,"memories")) {
+        let id = string(x,"id")
+        if id == "" || m.facts.len() >= 4096 { continue }
+        m.facts.push(Fact { id, everywhere: string(x,"scope") == "user", text: string(x,"content"), updated: shorten(string(x,"updatedAt"),64) })
+    }
+    m.facts.sort_by(|a,b| {
+        if (a.id == HOT) != (b.id == HOT) { return if a.id == HOT { .Less } else { .Greater } }
+        if a.everywhere != b.everywhere { return if a.everywhere { .Less } else { .Greater } }
+        a.id.lower().cmp(b.id.lower())
+    })
+}
+
+fn MemoryPage.read_files(mut m: MemoryPage, event: std.json.Value) {
+    m.files_read = true
+    m.files.clear()
+    for x in loose.items_of(get(event,"memories")) {
+        let slug = string(x,"slug")
+        if slug == "" || m.files.len() >= 4096 { continue }
+        let name = string(x,"name")
+        let kind = string(x,"type")
+        m.files.push(MemoryFile {
+            name: shorten(if name == "" { slug } else { name },200), slug, about: shorten(string(x,"description"),600),
+            kind: shorten(if kind == "" { "note" } else { kind },40), text: string(x,"body"), updated: shorten(string(x,"updatedAt"),64),
+        })
+    }
+}
+
+fn SkillCare.read(mut c: SkillCare, event: std.json.Value) {
+    c = SkillCare { loaded: true, busy: get(event,"busy").as_bool() ?? false, blocked: shorten(string(event,"blockReason"),400), skipped: strings(event,"excludedSkills",512) }
+    for x in loose.items_of(get(event,"skills")) {
+        let name = string(x,"skillName").trim()
+        // One that is left out stays in the list, so that it can come back.
+        let shown = (get(x,"included").as_bool() == .Some(true) && get(x,"eligible").as_bool() == .Some(true)) || get(x,"excluded").as_bool() == .Some(true)
+        if shown && name != "" && c.names.len() < 1024 && !c.names.contains(name) { c.names.push(name) }
+    }
+    c.names.sort()
+    for x in loose.items_of(get(event,"pendingJobs")) { if c.jobs.len() < 256 && string(x,"skillName") != "" { c.jobs.push((shorten(string(x,"skillName"),200),loose.count_at(x,"usageCount") ?? 1)) } }
+    for x in loose.items_of(get(event,"runHistory")) {
+        if c.runs.len() >= 5 { break }
+        let words = string(x,"message").trim()
+        c.runs.push(SkillRun { skill: shorten(string(x,"skillName"),200), words: shorten(if words == "" { string(x,"error").trim() } else { words },400), state: string(x,"status") })
+    }
+    for x in loose.items_of(get(event,"backups")) { let name = string(x,"skillName"); if name != "" && c.copies.len() < 1024 && !c.copies.contains(name) { c.copies.push(name) } }
+}
+
+test "a fact is made once, an edit keeps its id, and a failed save keeps the dialog" {
+    let s = State { link: .Open, root: "/Work" }
+    s.memory_result(Pending { method: "cowork/memory/list" },std.json.Value.parse(r#"{"event":{"type":"memory_list","memories":[
+        {"id":"b","scope":"workspace","content":"two"},{"id":"hot","scope":"workspace","content":"one"},{"id":"a","scope":"user","content":"three"}]}}"#)?)
+    assert s.pages.memory.facts[0].id == "hot" && s.pages.memory.facts[1].id == "a"
+    s.act(.Set(.Memory(.New { file: false })))
+    s.pages.reset_text("memory text"," Ship on Friday ")
+    s.act(.Set(.Memory(.Save)))
+    assert s.effects.is_empty() && s.pages.memory.fault != ""
+    s.act(.Set(.Memory(.Everywhere(true))))
+    s.act(.Set(.Memory(.Save)))
+    let .Some(.Send(made)) = s.effects.get_cloned(0) else { assert false; return }
+    let p = get(std.json.Value.parse(made)?,"params")
+    assert string(p,"scope") == "user" && string(p,"id") == "hot" && string(p,"mode") == "create" && string(p,"content") == "Ship on Friday"
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The store is busy."}}"#)
+    assert s.pages.ask is .Memory && s.pages.memory.fault.contains("busy") && !s.pages.memory.saving
+    s.act(.Set(.Memory(.Edit { file: false, at: 2 })))
+    s.act(.Set(.Memory(.Save)))
+    let .Some(.Send(changed)) = s.effects.get_cloned(1) else { assert false; return }
+    assert changed.contains(r#""id":"b""#) && changed.contains(r#""mode":"upsert""#)
+}
+
+test "files that chats could not read turn saved memory on, and the server starts again after the change" {
+    let s = State { link: .Open, root: "/Work" }
+    s.act(.Set(.Memory(.Files)))
+    assert s.pages.options.memory == "auto" && s.defaults.restart && !s.reconnect
+    s.defaults_result(Pending { method: FOLDER_SET },.Null)
+    assert s.reconnect && s.setup_models.grants.memory == .Some("auto")
+}

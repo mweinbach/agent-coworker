@@ -165,15 +165,32 @@ struct Decision {
     thread: str,
     command: str = "",
     reason: str = "",
-    question: str = "",
-    options: Vec<str> = [],
+    /// Empty for an approval.
+    asks: Vec<Ask> = [],
+    /// Which of them shows.
+    step: u64 = 0,
+    /// The request had a list, so the answer has one too.
+    several: bool = false,
     dangerous: bool = false,
     sent: bool = false,
     turn: str = "",
     heading: str = "",
     detail: str = "",
     folder: str = "",
-    kind: str = "",
+    risk: str = "",
+    /// `command` is a path.
+    file: bool = false,
+}
+
+/// A question to the user. Each choice has a label and a line about it.
+struct Ask {
+    id: str,
+    header: str = "",
+    question: str = "",
+    options: Vec<(str,str)> = [],
+    many: bool = false,
+    picked: Vec<str> = [],
+    typed: str = "",
 }
 
 struct Pending { method: str, thread: str = "", value: str = "", stamp: u64 = 0 }
@@ -218,7 +235,7 @@ enum Msg {
     Navigate(Page), Settings(Section), Select(str), Refresh, HistoryPage(bool), Compose(str), Send, Interrupt,
     Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
-    Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Reply(u64,str), PickAnswer(u64,u64),
+    Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Answer(u64,AnswerMove),
     Theme(bool), Accent(Accent), Contrast, CheckRelease, More, Quit, Dismiss,
     Scroll(f32), Latest, ToggleDetails, OpenUrl(str),
     Browse(str), ViewFile(str), FilePage(i32), Sheet(u64), ChangeBlock(u64), GridMove(i32,i32), WalkCells(i32,i32), EditEmpty(u64,u64), CommitEdit, SaveCopy, Zoom(i32), CloseFile,
@@ -390,11 +407,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .Compose(value) => { s.starter_files.clear(); s.set_draft(value) }
         .Send => s.send()
         .Interrupt => s.interrupt()
-        .PickAnswer(ticket,index) => if s.prompt is .Some(q) && q.ticket == ticket && !q.sent && index < q.options.len() {
-            s.answer.set(q.options[index])
-        }
-        .Reply(ticket,answer) => s.decide(ticket,.None,answer)
-        .Approve(ticket,on) => s.decide(ticket,.Some(on),"")
+        .Answer(ticket,how) => s.answer_ask(ticket,move how)
+        .Approve(ticket,on) => s.approve(ticket,on)
         .Retry => s.retry()
         .Pin(pin) => s.set_flag("thread/pinned/set","pinned",pin)
         .Archive(on) => s.set_flag("thread/archived/set","archived",on)

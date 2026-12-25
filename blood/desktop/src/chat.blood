@@ -12,8 +12,8 @@ fn chat(s: State, mut v: ui.View<Msg>, p: Paint) {
     let inset: f32 = if width < 520.0 { 12.0 } else { 24.0 }
     v.col("chat",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(inset,10.0) }) { mut v =>
         conversation(s,mut v,p,width-2.0*inset)
-        if s.prompt is .Some(q) { approval(s,q,mut v,p) }
-        else { composer(s,mut v,p,false,width-2.0*inset) }
+        if s.prompt is .Some(d) { decision_card(s,d,mut v,p,std.num.min(768.0,width-2.0*inset)) }
+        composer(s,mut v,p,false,width-2.0*inset)
     }
 }
 
@@ -21,58 +21,4 @@ fn composer_key(landing: bool) -> ui.Id {
     let chat = in_window("shell").child("main").child("chat")
     let host = if landing { chat.child("home") } else { chat }
     host.child("composer").child("draft")
-}
-
-priv fn answer_field(move text: str) -> Msg { .Text { input: .Answer, value: move text } }
-
-priv fn approval(s: State, q: Decision, mut v: ui.View<Msg>, p: Paint) {
-    let frame = surface(mut v,p,p.panel,12.0)
-    v.col("decision",ui.Box { pad: ui.Insets.all(14.0), max_w: 768.0, align: .Start, gap: 8.0, style: frame }) { mut v =>
-        if q.sent {
-            line(mut v,"Response sent",p.accent,16.0,1)
-            line(mut v,"Waiting for the server to confirm…",p.dim)
-            if s.running != "" { action(mut v,p,"cancel","Stop turn",.Soft,.Interrupt) }
-            return
-        }
-        if !s.questions.is_empty() { line(mut v,"Request 1 of ${s.questions.len()+1}",p.dim,12.0) }
-        if q.command != "" {
-            line(mut v,if q.dangerous { "Review a potentially dangerous action" } else { "Review this action" },
-                if q.dangerous { p.danger } else { p.accent },15.0,1)
-            let code = fill(mut v,p.well)
-            v.scroll("command",ui.Box { max_h: 186.0, gap: 5.0, style: code, pad: ui.Insets.all(12.0) }) { mut v =>
-                if q.heading != "" { paragraph(mut v,"title",q.heading,p.text,15.0,1) }
-                if q.kind != "" { paragraph(mut v,"type",q.kind,p.dim,13.0) }
-                if q.reason != "" { paragraph(mut v,"why",q.reason,p.dim) }
-                if q.detail != "" { paragraph(mut v,"details",q.detail,p.text,14.0) }
-                if q.folder != "" { paragraph(mut v,"cwd","Working directory  ${q.folder}",p.text,13.0,2) }
-                paragraph(mut v,"exact",q.command,p.text,13.0,2)
-            }
-            v.row("actions",ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                line(mut v,"Only for this request",p.faint,12.0)
-                v.space()
-                action(mut v,p,"deny","Deny",.Soft,.Approve(q.ticket,false))
-                action(mut v,p,"allow","Approve",.Primary,.Approve(q.ticket,true))
-            }
-        } else {
-            v.scroll("prompt",ui.Box { max_h: 100.0 }) { mut v => paragraph(mut v,"question",q.question,p.text,16.0,1) }
-            if !q.options.is_empty() {
-                v.scroll("choices",ui.Box { gap: 3.0, max_h: 142.0 }) { mut v =>
-                    for i in 0..q.options.len() {
-                        v.col_ix(i,ui.Box { gap: 3.0, pad: ui.Insets.xy(2.0,5.0) }) { mut v =>
-                            paragraph(mut v,"text",q.options[i],p.text,14.0)
-                            action(mut v,p,"choose",if s.answer.value == q.options[i] { "Selected" } else { "Choose option ${i+1}" },
-                                .Soft,.PickAnswer(q.ticket,i))
-                        }
-                    }
-                }
-            }
-            v.row("input",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                let spec = field_style(mut v,p,s.answer.value == "")
-                v.field("answer","Your answer",s.answer.value,spec,answer_field)
-                v.on_key(.Enter,ui.Mods {},.Reply(q.ticket,s.answer.value.clone()))
-                action(mut v,p,"reply","Reply",.Primary,.Reply(q.ticket,s.answer.value.clone()))
-                if s.running != "" { action(mut v,p,"stop","Stop turn",.Soft,.Interrupt) }
-            }
-        }
-    }
 }

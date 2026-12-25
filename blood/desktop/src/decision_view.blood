@@ -1,0 +1,165 @@
+/// The card above the composer that asks for an approval or an answer.
+namespace desktop
+
+fn decision_card(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let style = card_style(mut v,p)
+    let p = p.on(p.panel)
+    let room = width-32.0
+    v.col("decision",ui.Box { max_w: 768.0, style, gap: 10.0, pad: ui.Insets.xy(16.0,13.0) }) { mut v =>
+        if !d.asks.is_empty() { ask_body(s,d,mut v,p,room) } else { approval_body(s,d,mut v,p,room) }
+    }
+}
+
+/// The title, the word in the badge, and its colour.
+priv fn Decision.words(d: Decision) -> (str,str,Hue) {
+    if d.file { return ("Allow file access","Outside workspace",.Warning) }
+    if d.sandboxed() { return ("Re-run outside sandbox?","Full access",.Bad) }
+    if d.heading != "" && d.detail != "" { return (d.heading.clone(),if d.risky() { "High risk" } else { "Approval needed" },if d.risky() { .Bad } else { .Warning }) }
+    if d.risky() { return ("Run potentially dangerous command?","High risk",.Bad) }
+    match std.text.ascii_lower_str(d.risk.trim()) {
+        "" => ("Run command","Approval needed",.Warning)
+        "low" => ("Run command","Low risk",.Warning)
+        "medium" => ("Run command","Medium risk",.Warning)
+        "high" | "critical" => ("Run command","High risk",.Bad)
+        _ => (reason_words(d.risk),"Approval needed",.Warning)
+    }
+}
+
+priv fn Decision.sandboxed(d: Decision) -> bool { std.text.ascii_lower_str(d.risk).contains("sandbox") || std.text.ascii_lower_str(d.reason).contains("sandbox") }
+
+priv fn Decision.risky(d: Decision) -> bool { d.dangerous || std.text.ascii_lower_str(d.risk).contains("dangerous") || std.text.ascii_lower_str(d.reason).contains("dangerous") }
+
+/// A reason is a sentence, or a code of the policy.
+priv fn reason_words(code: str) -> str {
+    match code {
+        "requires_manual_review" => "Needs your review"
+        "sandbox_denied_escalation" => "Run outside the OS sandbox"
+        "outside_allowed_scope" => "Outside the allowed scope"
+        "matches_dangerous_pattern" => "Potentially dangerous command"
+        "contains_shell_control_operator" => "Contains shell control operators"
+        "file_read_command_requires_review" => "File read needs review"
+        "safe_auto_approved" => "Auto-approved"
+        _ => {
+            if code.contains(" ") || !code.contains("_") { return code.clone() }
+            let words = std.text.replace(code,"_"," ")
+            let first = words.floor_char_boundary(1)
+            let out = std.text.ascii_upper_str(words[..first].clone())
+            out.push(words[first..])
+            move out
+        }
+    }
+}
+
+priv fn position(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if !s.questions.is_empty() { caption(mut v,"position","1 of ${s.questions.len()+1}",p.dim,13.0,0,false) }
+}
+
+priv fn approval_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let (title,risk,h) = d.words()
+    v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
+        symbol(mut v,"icon","shield-alert",14.0,hue(p,h))
+        let font = ui.Font.sized(14.0,1)
+        let side = v.measure_text(risk,ui.Font.sized(12.0,1))+44.0+if s.questions.is_empty() { 0.0 } else { 50.0 }
+        caption(mut v,"title",clip_line(mut v,title,font,room-side),p.text,14.0,1,false)
+        v.describe_heading()
+        badge(mut v,p,"risk",risk,h)
+        v.space()
+        position(s,mut v,p)
+    }
+    if d.folder != "" {
+        v.row("folder",ui.Box { gap: 8.0 }) { mut v =>
+            v.col("mark",ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => symbol(mut v,"icon","folder",14.0,p.dim) }
+            set_text(mut v,"path",d.folder,Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.dim },room-22.0)
+        }
+    }
+    let command = d.command.clone()
+    preview(mut v,p,"command",command,room,!d.file && d.detail == "")
+    let explained = d.heading != "" && d.detail != ""
+    if d.detail != "" {
+        if d.detail.contains("\n") { preview(mut v,p,"detail",d.detail,room,false) }
+        else { set_text(mut v,"detail",d.detail,p.small(p.dim),room) }
+    }
+    let why = if explained { "" } else { reason_words(d.reason) }
+    if d.sent { receipt(mut v,p); return }
+    let sandboxed = d.sandboxed()
+    let (no,yes) = if sandboxed { ("Keep blocked","Run with full access") } else { ("Deny","Approve") }
+    let words = v.measure_text(no,ui.Font.sized(13.0,1))+v.measure_text(yes,ui.Font.sized(13.0,1))+70.0
+    // Beside the buttons when there is room to read.
+    let beside = room-words >= 156.0
+    if why != "" && !beside { set_text(mut v,"why-above",why,p.small(p.dim),room) }
+    v.row("actions",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        if why != "" && beside { v.col("why",ui.Box { pad: ui.Insets { right: 6.0 } }) { mut v => set_text(mut v,"text",why,p.small(p.dim),room-words) } }
+        else { v.space() }
+        action(mut v,p,"deny",no,.Soft,.Approve(d.ticket,false))
+        action(mut v,p,"allow",yes,if sandboxed || d.risky() { .Danger } else { .Primary },.Approve(d.ticket,true))
+    }
+}
+
+/// A command or a path, whole. What is longer than the box scrolls.
+priv fn preview(mut v: ui.View<Msg>, p: Paint, key: str, text: str, room: f32, shell: bool) {
+    let code = p.code
+    let style = v.style(ui.Style { bg: .Some(code), radius: 8.0 })
+    let mono = Type { size: 13.0, height: 19.0, face: ui.FACE_MONO, ink: p.text }
+    v.scroll(key,ui.Box { h: .Hug, max_h: 160.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v =>
+        v.row("line",ui.Box { gap: 8.0 }) { mut v =>
+            if shell { v.text_box("mark","$$",.Hug,.Fixed { pt: 19.0 },v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(13.0,ui.FACE_MONO), text_trim: .Cap })) }
+            v.col("text",ui.Box {}) { mut v => set_text(mut v,"words",text,mono,room-28.0-if shell { 20.0 } else { 0.0 }) }
+        }
+    }
+}
+
+/// The answer left, and the server did not confirm it yet.
+priv fn receipt(mut v: ui.View<Msg>, p: Paint) {
+    v.row("sent",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: CONTROL } }) { mut v =>
+        symbol(mut v,"icon","check",14.0,p.dim)
+        caption(mut v,"text","Response sent. Waiting for the server to confirm…",p.dim,13.0,0,true)
+    }
+}
+
+priv fn answer_field(move text: str) -> Msg { .Text { input: .Answer, value: move text } }
+
+priv fn ask_body(s: State, d: Decision, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let ask = d.asks[d.step]
+    let count = d.asks.len()
+    v.row("head",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 20.0 } }) { mut v =>
+        symbol(mut v,"icon","message-square",14.0,p.dim)
+        caption(mut v,"title",if count > 1 { "Question ${d.step+1} of $count" } else { "Needs input" },p.dim,14.0,1,true)
+        position(s,mut v,p)
+    }
+    if ask.header != "" { set_text(mut v,"header",ask.header,Type { size: 13.0, height: 18.0, ink: p.dim },room) }
+    v.scroll("prompt",ui.Box { h: .Hug, max_h: 120.0 }) { mut v => set_text(mut v,"question",ask.question,Type { face: 1, ..p.body() },room) }
+    if !ask.options.is_empty() {
+        v.scroll("choices",ui.Box { h: .Hug, gap: 4.0, max_h: std.num.max(120.0,v.vp().h*0.4) }) { mut v =>
+            for i in 0..ask.options.len() { choice_row(mut v,p,d,i,ask.options[i],ask.picked.contains(ask.options[i].0),room) }
+        }
+    }
+    if d.sent { receipt(mut v,p); return }
+    let ready = s.can_answer(d)
+    let last = d.step+1 == count
+    let look = v.style(ui.Style {
+        bg: .Some(p.soft), radius: 8.0, color: .Some(if s.answer.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent),
+        pad: ui.Insets.xy(10.0,4.0), font: ui.Font.sized(14.0,0),
+    })
+    v.field("answer",if ask.options.is_empty() { "Type your answer…" } else { "Or type a custom answer…" },s.answer.value,ui.FieldSpec { style: look },answer_field)
+    if ready { v.on_key(.Enter,ui.Mods {},.Answer(d.ticket,if last { .Send } else { .Next })) }
+    v.row("actions",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        if d.step > 0 { action(mut v,p,"back","Back",.Muted,.Answer(d.ticket,.Back)) }
+        v.space()
+        action(mut v,p,"skip","Skip",.Soft,.Answer(d.ticket,.Skip))
+        let word = if last { "Send" } else { "Next" }
+        if ready { action(mut v,p,"next",word,.Primary,.Answer(d.ticket,if last { .Send } else { .Next })) } else { action_off(mut v,p,"next",word) }
+    }
+}
+
+priv fn choice_row(mut v: ui.View<Msg>, p: Paint, d: Decision, i: u64, words: (str,str), on: bool, room: f32) {
+    let style = v.style(ui.Style { bg: .Some(if on { p.pressed } else { p.soft }), hover_bg: .Some(if d.sent { p.soft } else { p.select }), radius: 8.0 })
+    v.row_ix(i,ui.Box { style, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
+        if !d.sent { v.on_click(.Answer(d.ticket,.Pick(i))) }
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            set_text(mut v,"label",words.0,Type { size: 14.0, height: 20.0, ink: p.text },room-50.0)
+            if words.1 != "" { set_text(mut v,"about",words.1,Type { size: 13.0, height: 18.0, ink: p.dim },room-50.0) }
+        }
+        if on { symbol(mut v,"check","check",14.0,p.text) }
+    }
+}

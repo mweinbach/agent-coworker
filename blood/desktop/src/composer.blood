@@ -46,7 +46,7 @@ fn State.set_draft(mut s: State, body: str) {
 }
 
 fn State.insert_lines(mut s: State, clipboard: str) {
-    if s.screen != .Chat || s.prompt.is_some() || s.widget.source != "" || clipboard == "" { return }
+    if s.screen != .Chat || s.widget.source != "" || clipboard == "" { return }
     if clipboard.len() > MAX_DRAFT_BYTES { s.error = "Clipboard text exceeds the draft limit."; return }
     let before = s.draft.selection.start()
     let after = s.draft.selection.end()

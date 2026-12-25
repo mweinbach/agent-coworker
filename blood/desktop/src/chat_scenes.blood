@@ -13,6 +13,9 @@ trace-image
 trace-edit
 trace-live
 chat-failed
+chat-approval
+approval-risky
+ask-steps
 """
 
 fn State.chat_scene(mut s: State, name: str) -> bool {
@@ -36,6 +39,16 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
         }
         "charts" => s.sample_chat("Release review","Chart kinds","Show me every kind of chart.",CHART_KINDS)
         "chat-demo" | "trace-collapsed" | "trace-expanded" | "trace-step" | "trace-image" | "trace-edit" | "trace-live" => s.trace_scene(name)
+        "chat-approval" => { s.trace_scene("chat-demo"); s.receive(DEMO_APPROVAL) }
+        "approval-risky" => {
+            s.receive(r#"{"id":"r","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"r","itemId":"r","command":"rm -rf build && git clean -fdx\ncargo build --release --workspace --all-features --target aarch64-apple-darwin","cwd":"/Projects/a-long-folder-name-without-any-breaks/another-long-directory/review","reason":"matches_dangerous_pattern","dangerous":true}}"#)
+            s.receive(DEMO_APPROVAL)
+        }
+        "ask-steps" => {
+            s.receive(r#"{"id":"r","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"r","questions":[{"id":"where","header":"Rollout","question":"Which region should get the new version first?","options":[{"label":"Europe","description":"Least traffic at this hour, and the team that knows the service is awake."},{"label":"Asia"}]},{"id":"who","header":"Announcement","question":"Who should hear about it?","multiSelect":true,"options":[{"label":"Support","description":"Gets the most questions on the first day"},"Sales","Everyone"]}]}}"#)
+            let ticket = s.serial
+            for _ in 0..2 { s.act(.Answer(ticket,.Pick(0))) }
+        }
         "chat-failed" => {
             s.sample_chat("","Broken build","Fix `cargo build` and\nsay what was wrong in `main.rs`.","I looked at the build.")
             s.feed.record("a","p",.Checklist,"Plan","✓  Read the log\n›  Fix the import\n○  Build again\n","",true)
@@ -45,6 +58,8 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
     }
     true
 }
+
+const DEMO_APPROVAL: str = r#"{"id":"demo","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"demo","itemId":"demo","command":"cargo test -p cowork-desktop","cwd":"/tmp/cowork-demo","reason":"Verify updated theme and reducer tests","riskCode":"low","dangerous":false}}"#
 
 /// One question and its answer.
 priv fn State.sample_chat(mut s: State, _project: str, title: str, question: str, answer: str) {

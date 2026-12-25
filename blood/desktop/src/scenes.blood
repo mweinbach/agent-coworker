@@ -350,7 +350,7 @@ fn fixture(name: str) -> State {
             if name != "file-approval" {
                 s.receive(r#"{"id":"pick","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","requestId":"two","question":"Which version should go in Friday’s meeting packet? Changes to the draft will stay in this folder until the owner reviews them.","options":["The new working copy, with both alternatives and a brief explanation of the trade-off.","The previous baseline only","I’ll send the final version later"]}}"#)
             }
-            if name == "awaiting-receipt" && s.prompt is .Some(q) { s.decide(q.ticket,.Some(false),"") }
+            if name == "awaiting-receipt" && s.prompt is .Some(q) { s.approve(q.ticket,false) }
             if name == "long-question" { s.resolve_decision("one") }
         }
         "formula-bar" | "formula-edit" => {

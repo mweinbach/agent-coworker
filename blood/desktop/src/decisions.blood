@@ -41,25 +41,47 @@ fn State.decision_error(mut s: State, id: protocol.FrameId, e: protocol.Fault) {
     s.error = "The server could not confirm this response. Reconnect to check its status."
 }
 
-priv fn decision_choices(params: std.json.Value) -> Option<Vec<str>> {
-    let raw = get(params,"options")
-    if raw.is_null() { return .Some([]) }
+/// Null for a question that cannot be shown as it was meant, so that nobody answers something else.
+priv fn ask_in(v: std.json.Value, at: u64) -> Option<Ask> {
+    // The field shows what is typed, so it must not collect a password.
+    if get(v,"isSecret").as_bool() ?? false { return .None }
+    let ask = Ask { id: string(v,"id"), header: string(v,"header"), question: string(v,"question"), many: get(v,"multiSelect").as_bool() ?? false }
+    if ask.id == "" { ask.id = "q$at" }
+    if ask.question.len() > 4096 || !reviewable_command(ask.question) || !readable(ask.header) { return .None }
+    let raw = get(v,"options")
+    if raw.is_null() { return .Some(move ask) }
     let .List { items } = raw else { return .None }
-    if items.len() > 12 { return .None }
-    let choices: Vec<str> = []
+    if items.len() > MAX_CHOICES { return .None }
     for i in 0..items.len() {
-        let .Some(choice) = items[i].as_str() else { return .None }
-        if choice.len() > 512 || !reviewable_command(choice) { return .None }
-        choices.push(choice)
+        let label = items[i].as_str() ?? string(items[i],"label")
+        let detail = string(items[i],"description")
+        if label.len() > 512 || !reviewable_command(label) || !readable(detail) || ask.options.any({ o => o.0 == label }) { return .None }
+        ask.options.push((label,detail))
     }
-    .Some(move choices)
+    .Some(move ask)
 }
 
-priv fn readable_context(q: Decision) -> bool {
-    for field in [q.heading.clone(),q.reason.clone(),q.detail.clone(),q.folder.clone(),q.kind.clone()] {
-        if field != "" && (field.len() > 4096 || !reviewable_command(field)) { return false }
+/// The questions of a request. One that has a list of them wants an answer for each.
+priv fn asks_in(p: std.json.Value) -> Option<Vec<Ask>> {
+    let out: Vec<Ask> = []
+    let .List { items } = get(p,"questions") else { out.push(ask_in(p,0)?); return .Some(move out) }
+    if items.len() == 0 || items.len() > MAX_CHOICES { return .None }
+    for i in 0..items.len() {
+        let ask = ask_in(items[i],i)?
+        if out.any({ a => a.id == ask.id }) { return .None }
+        out.push(move ask)
     }
-    true
+    .Some(move out)
+}
+
+const MAX_CHOICES: u64 = 24
+/// What the server and the models read as "no answer".
+const SKIPPED: str = "[skipped]"
+
+priv fn readable(text: str) -> bool { text == "" || (text.len() <= 4096 && reviewable_command(text)) }
+
+priv fn readable_context(q: Decision) -> bool {
+    readable(q.heading) && readable(q.reason) && readable(q.detail) && readable(q.folder) && readable(q.risk)
 }
 
 fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.Value) {
@@ -82,13 +104,16 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     let decision = Decision { id: id.clone(), ticket: s.serial, request, thread, turn }
     match method {
         "item/commandExecution/requestApproval" => {
-            let command = string(p,"command")
+            let file = string(p,"category") == "filesystem"
+            let path = string(p,"path")
+            let command = if file && path != "" { path } else { string(p,"command") }
             // Keep the command, working directory and descriptive fields separate.
             decision.heading = string(p,"title")
             decision.reason = string(p,"reason")
             decision.detail = string(p,"detail")
             decision.folder = string(p,"cwd")
-            decision.kind = string(p,"category")
+            decision.risk = string(p,"riskCode")
+            decision.file = file
             decision.dangerous = get(p,"dangerous").as_bool() ?? true
             if !reviewable_command(command) || !readable_context(decision) {
                 s.effects.push(.Send(client.answer(id,loose.object([("approved",loose.flag(false))]))))
@@ -98,16 +123,12 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
             decision.command = command
         }
         "item/tool/requestUserInput" => {
-            decision.question = string(p,"question")
-            if decision.question.len() > 4096 || !reviewable_command(decision.question) {
+            let .Some(asks) = asks_in(p) else {
                 s.effects.push(.Send(protocol.refuse(.Some(id.clone()),protocol.Fault.new(-32602,"Unrenderable question."))))
                 return
             }
-            let .Some(options) = decision_choices(p) else {
-                s.effects.push(.Send(protocol.refuse(.Some(id.clone()),protocol.Fault.new(-32602,"Invalid choices."))))
-                return
-            }
-            decision.options = move options
+            decision.asks = move asks
+            decision.several = get(p,"questions") is .List { .. }
         }
         _ => { s.effects.push(.Send(protocol.refuse(.Some(id.clone()),protocol.Fault.new(-32601,"Unsupported request.")))); return }
     }
@@ -124,20 +145,78 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     s.screen = .Chat
 }
 
-fn State.decide(mut s: State, ticket: u64, approved: Option<bool>, answer: str) {
-    let .Some(d) = s.prompt else { return }
-    if d.sent || ticket != d.ticket || d.thread != s.active || s.link != .Open { return }
-    let response = if d.command != "" {
-        let .Some(ok) = approved else { return }
-        loose.object([("approved",loose.flag(ok))])
-    } else {
-        if approved.is_some() || answer.trim_view().is_empty() || answer.len() > 4096 { return }
-        loose.object([("answer",loose.text(answer))])
-    }
+fn State.approve(mut s: State, ticket: u64, ok: bool) {
+    let .Some(d) = s.open_decision(ticket) else { return }
+    if d.asks.is_empty() { s.respond(d,loose.object([("approved",loose.flag(ok))])) }
+}
+
+/// The decision with this ticket, while it can still be answered.
+priv fn State.open_decision(s: State, ticket: u64) -> Option<Decision> {
+    let .Some(d) = s.prompt else { return .None }
+    if d.sent || ticket != d.ticket || d.thread != s.active || s.link != .Open { return .None }
+    .Some(d.clone())
+}
+
+priv fn State.respond(mut s: State, d: Decision, response: std.json.Value) {
     s.effects.push(.Send(client.answer(d.id,response)))
     let next = d.clone()
     next.sent = true
     s.prompt = .Some(move next)
+}
+
+enum AnswerMove { Pick(u64), Back, Next, Skip, Send }
+
+/// The answers so far: what is picked, then what is typed. A typed answer replaces a single choice.
+priv fn Ask.answers(a: Ask, typed: str) -> Vec<str> {
+    let text = typed.trim()
+    if text == "" { return a.picked.clone() }
+    let out: Vec<str> = if a.many { a.picked.clone() } else { [] }
+    if !out.contains(text) { out.push(text) }
+    move out
+}
+
+fn State.can_answer(s: State, d: Decision) -> bool { !d.asks[d.step].answers(s.answer.value).is_empty() }
+
+fn State.answer_ask(mut s: State, ticket: u64, move how: AnswerMove) {
+    let .Some(d) = s.open_decision(ticket) else { return }
+    if d.asks.is_empty() || s.answer.value.len() > 4096 { return }
+    d.asks[d.step].typed = s.answer.value.clone()
+    let step = d.step
+    match how {
+        .Pick(i) => {
+            if i >= d.asks[step].options.len() { return }
+            let label = d.asks[step].options[i].0.clone()
+            if !d.several && !d.asks[step].many { s.respond(d,loose.object([("answer",loose.text(label))])); return }
+            if d.asks[step].many && d.asks[step].picked.contains(label) { d.asks[step].picked = [x.clone() for x in d.asks[step].picked if x != label] }
+            else if d.asks[step].many { d.asks[step].picked.push(label) }
+            else { d.asks[step].picked = [label]; if step+1 < d.asks.len() { d.step += 1 } }
+        }
+        .Back => if step > 0 { d.step -= 1 }
+        .Next => if step+1 < d.asks.len() && s.can_answer(d) { d.step += 1 }
+        .Skip => {
+            let skip = d.clone()
+            for i in 0..skip.asks.len() { skip.asks[i].picked = []; skip.asks[i].typed = "" }
+            s.respond(d,skip.reply())
+            return
+        }
+        .Send => { if s.can_answer(d) { s.respond(d,d.reply()) }; return }
+    }
+    s.answer.set(d.asks[d.step].typed)
+    s.prompt = .Some(move d)
+}
+
+priv fn Decision.reply(d: Decision) -> std.json.Value {
+    if !d.several {
+        let all = d.asks[0].answers(d.asks[0].typed)
+        return loose.object([("answer",loose.text(if all.is_empty() { SKIPPED } else { std.text.join(all,", ") }))])
+    }
+    let each = std.json.object()
+    for a in d.asks {
+        let all = a.answers(a.typed)
+        if all.is_empty() { all.push(SKIPPED.clone()) }
+        each.push(a.id.clone(),loose.object([("answers",loose.list([loose.text(x) for x in all]))]))
+    }
+    loose.object([("answers",each.finish())])
 }
 
 test "decisions wait for receipts and advance without dropping sibling requests" {
@@ -151,8 +230,9 @@ test "decisions wait for receipts and advance without dropping sibling requests"
     s.receive(r#"{"id":235,"method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"obsolete","question":"When?"}}"#)
     assert s.questions.len() == 2 && s.effects.is_empty()
     let .Some(first) = s.prompt.clone() else { assert false; return }
-    s.act(.Reply(first.ticket,"agenda"))
-    s.act(.Reply(first.ticket,"minutes"))
+    s.answer.set("agenda")
+    s.act(.Answer(first.ticket,.Send))
+    s.act(.Answer(first.ticket,.Send))
     assert s.effects.len() == 1 && s.prompt.is_some()
     s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"different","requestId":"ask"}}"#)
     s.receive(r#"{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":"obsolete"}}"#)
@@ -185,4 +265,31 @@ test "question and choice input cannot silently truncate or change the displayed
         assert s.prompt.is_none()
     }
     assert s.effects.len() == 3
+}
+
+test "several questions are answered together, with choices, typed words and skips" {
+    let s = State { active: "thread", link: .Open }
+    s.receive(r#"{"id":"r","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"r","questions":[
+        {"id":"where","header":"Rollout","question":"Which region?","options":[{"label":"Europe","description":"Least traffic"},"Asia"]},
+        {"id":"who","question":"Who should know?","multiSelect":true,"options":["Support","Sales"]},
+        {"id":"note","question":"Anything else?"}]}}"#)
+    let .Some(d) = s.prompt.clone() else { assert false; return }
+    assert d.asks.len() == 3 && d.asks[0].options[0].1 == "Least traffic"
+    s.act(.Answer(d.ticket,.Next))
+    s.act(.Answer(d.ticket,.Pick(0)))
+    s.act(.Answer(d.ticket,.Pick(0)))
+    s.act(.Answer(d.ticket,.Pick(1)))
+    s.act(.Answer(d.ticket,.Pick(0)))
+    s.answer.set("Legal")
+    s.act(.Answer(d.ticket,.Next))
+    assert s.answer.value == "" && !s.can_answer(s.prompt ?? d)
+    s.act(.Answer(d.ticket,.Back))
+    assert s.answer.value == "Legal"
+    s.act(.Answer(d.ticket,.Next))
+    s.answer.set("No")
+    s.act(.Answer(d.ticket,.Send))
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    assert frame.contains(r#"{"answers":{"where":{"answers":["Europe"]},"who":{"answers":["Sales","Legal"]},"note":{"answers":["No"]}}}"#)
+    s.receive(r#"{"id":"secret","method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"s","isSecret":true,"question":"Password?"}}"#)
+    assert s.questions.is_empty() && s.effects.len() == 2
 }

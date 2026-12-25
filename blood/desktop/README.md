@@ -281,6 +281,13 @@ window session. `--scene-test` runs all named scenes at wide and compact sizes,
 checks stable semantic IDs and requires the idle frame to settle. A named
 scene can be captured at another size for an independent visual review.
 
+`--scene-test` also fails when a button label is off centre, a button has no
+background or accessible name, an icon name is unknown, or a control lies under
+the macOS window buttons. Add `--chrome` to a capture to draw those buttons.
+
+Icons come from Lucide. Edit the list in `make-icons.mjs`, then run
+`bun blood/desktop/make-icons.mjs` to regenerate `src/icon_paths.blood`.
+
 Use `--list-scenes` for the current registry. The list includes every active Rust snapshot name.
 The deprecated durable Tasks view is excluded.
 

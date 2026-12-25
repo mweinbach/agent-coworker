@@ -37,7 +37,7 @@ priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {
 fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, generation: u64) {
     let key = RowKey { index: ix, gen: generation, turn: row.turn.clone(), item: row.item.clone() }
     if row.role is .User {
-        let bg = fill(mut v,p.panel)
+        let bg = v.style(ui.Style { bg: .Some(p.select), radius: 12.0 })
         v.col("person",ui.Box { style: bg, gap: 7.0, pad: ui.Insets.all(14.0) }) { mut v =>
             paragraph(mut v,"message",shorten(row.text,8192),p.text,15.0)
             view_actions(row,key,mut v,p)
@@ -45,7 +45,7 @@ fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, genera
         return
     }
     if row.role is .Tool | .Reason {
-        action(mut v,p,"details",if row.open != trace { "⌄   ${row.label}" } else { "›   ${row.label}" },.Muted,.Expand(ix))
+        action_icon(mut v,p,"details",if row.open != trace { "chevron-down" } else { "chevron-right" },row.label,.Muted,.Expand(ix))
         if row.open == trace { return }
         if row.details != "" { paragraph(mut v,"details",row.details,p.dim,13.0,2) }
     } else if row.role is .Checklist | .Failure { line(mut v,row.label,p.accent,14.0,1) }

@@ -195,9 +195,14 @@ fn widget_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
                 v.col_ix(i,ui.Box { pad: ui.Insets { left: std.num.min(ctl.depth,5).to_f32()*3.0 }, gap: 3.0 }) { mut v =>
                     match ctl.kind {
                         .Toggle => {
-                            let name = if ctl.checked { "✓  ${ctl.text}" } else { "○  ${ctl.text}" }
-                            if ctl.handler == "" { line(mut v,name,p.dim,14.0) }
-                            else { action(mut v,p,"toggle",shorten(name,210),.Soft,.WidgetEvent { stamp: w.stamp, key: i }) }
+                            let mark = if ctl.checked { "square-check" } else { "square" }
+                            if ctl.handler == "" {
+                                v.row("toggle",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                    symbol(mut v,"mark",mark,15.0,p.dim)
+                                    paragraph(mut v,"name",ctl.text,p.dim,14.0)
+                                }
+                            }
+                            else { action_icon(mut v,p,"toggle",mark,shorten(ctl.text,210),.Soft,.WidgetEvent { stamp: w.stamp, key: i }) }
                         }
                         .Increment | .Decrement => action(mut v,p,"step",ctl.text,.Soft,.WidgetEvent { stamp: w.stamp, key: i })
                         .Title => paragraph(mut v,"title",ctl.text,p.text,22.0,1)
@@ -207,7 +212,7 @@ fn widget_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
                             line(mut v,ctl.text,p.dim,13.0)
                             let style = fill(mut v,p.accent)
                             let width = std.num.min(620.0,std.num.max(16.0,v.vp().w-460.0))*ctl.ratio
-                            v.spacer_styled("level",.Fixed { pt: width },.Fixed { pt: 9.0 },style)
+                            v.rect("level",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 9.0 }, style })
                         }
                         .Code => paragraph(mut v,"code",ctl.text,p.text,13.0,2)
                         .Rule => rule(mut v,"divider",p)

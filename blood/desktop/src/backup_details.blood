@@ -29,9 +29,9 @@ fn backup_history_controls(b: BackupPanel, mut v: ui.View<Msg>, p: Paint) {
         for i in start..end {
             let at = b.visible[i]
             let r = b.history.rows[at]
-            let marker = if b.selected == .Some(at) { "✓  " } else { "" }
             let name = if r.key.checkpoint.is_some() { "${r.label()} · ${r.reason()}" } else { "Original snapshot" }
-            nav(mut v,p,"snapshot-$at","$marker$name    ·    ${r.title}",b.selected == .Some(at),.Backup(.Select(b.revision,at)))
+            nav_icon(mut v,p,"snapshot-$at","","$name    ·    ${r.title}",b.selected == .Some(at),.Backup(.Select(b.revision,at)),
+                if b.selected == .Some(at) { "check" } else { "" })
         }
         if chosen > 0 { v.on_key(.Up,ui.Mods {},.Backup(.Select(b.revision,b.visible[chosen-1]))) }
         if chosen+1 < count { v.on_key(.Down,ui.Mods {},.Backup(.Select(b.revision,b.visible[chosen+1]))) }

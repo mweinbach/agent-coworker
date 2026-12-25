@@ -5,7 +5,7 @@ namespace desktop
 struct Paint {
     bg: ui.Color, well: ui.Color, panel: ui.Color, rim: ui.Color,
     text: ui.Color, dim: ui.Color, faint: ui.Color, accent: ui.Color,
-    on_accent: ui.Color, hover: ui.Color, select: ui.Color, green: ui.Color, danger: ui.Color,
+    strong: ui.Color, strong_hover: ui.Color, on_strong: ui.Color, hover: ui.Color, select: ui.Color, green: ui.Color, danger: ui.Color,
 }
 
 fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb,1.0) }
@@ -15,14 +15,14 @@ fn palette(dark: bool) -> Paint {
         Paint {
             bg: color(0x262523), well: color(0x201f1e), panel: color(0x302f2d), rim: color(0x454340),
             text: color(0xf5f4f1), dim: color(0xb7b4ae), faint: color(0xa7a39c), accent: color(0xf08c5e),
-            on_accent: color(0x291911), hover: color(0x373633), select: color(0x32312f),
+            strong: color(0xbc4618), strong_hover: color(0xcd5a25), on_strong: color(0xffffff), hover: color(0x373633), select: color(0x32312f),
             green: color(0x78d9a5), danger: color(0xff9f98),
         }
     } else {
         Paint {
             bg: color(0xfffefa), well: color(0xf4f3ef), panel: color(0xffffff), rim: color(0xdddcd7),
             text: color(0x282723), dim: color(0x64625b), faint: color(0x716e67), accent: color(0xad471e),
-            on_accent: color(0xffffff), hover: color(0xebeae6), select: color(0xe6e4df),
+            strong: color(0xad471e), strong_hover: color(0x99380e), on_strong: color(0xffffff), hover: color(0xebeae6), select: color(0xe6e4df),
             green: color(0x14744c), danger: color(0xa42e25),
         }
     }
@@ -51,8 +51,61 @@ fn surface(mut v: ui.View<Msg>, p: Paint, bg: ui.Color, radius: f32 = 12.0) -> u
 fn spacer(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key,.Fill,.Fixed { pt: h }) }
 
 fn rule(mut v: ui.View<Msg>, key: str, p: Paint) {
-    let style = fill(mut v,p.rim)
-    v.spacer_styled(key,.Fill,.Fixed { pt: 0.75 },style)
+    let style = fill(mut v,ui.Color.mix_srgb(p.bg,p.rim,0.8))
+    v.rect(key,ui.Box { h: .Fixed { pt: 1.0 }, style })
+}
+
+/// One height for the title bar of every screen. It matches the band that
+/// macOS reserves for a unified toolbar, so the window controls share its centre.
+const BAR: f32 = 52.0
+const CONTROL: f32 = 30.0
+
+/// The serif of the greeting. `display_font` loads it for each window.
+const FACE_DISPLAY: u8 = 16
+
+fn display_font() -> str {
+    match std.os.target() { .MacOs => "Charter", .Windows => "Georgia", _ => "DejaVu Serif" }
+}
+
+/// Room for the macOS window controls, which sit on top of the content.
+fn window_controls() -> f32 { if std.os.macos() { 80.0 } else { 0.0 } }
+
+/// The inset that clears those controls inside a parent that starts at `edge`.
+fn controls_gap(edge: f32) -> f32 {
+    if window_controls() > 0.0 { std.num.max(0.0,window_controls()+8.0-edge) } else { 0.0 }
+}
+
+/// Stroke one generated outline, scaled from its 24-unit grid.
+fn trace_outline(mut c: ui.canvas.Ctx, points: [f32], size: f32, ink: ui.Color) {
+    let k = size/24.0
+    let stroke = ui.canvas.StrokeStyle { ink, width: std.num.max(1.25,1.9*k), caps: ui.CAP_ROUND }
+    for i in 0..points.len()/6 {
+        let at = i*6
+        let from = ui.canvas.Pt.new(points[at]*k,points[at+1]*k)
+        let to = ui.canvas.Pt.new(points[at+4]*k,points[at+5]*k)
+        if points[at] == points[at+2] && points[at+1] == points[at+3] { c.line(from,to,stroke) }
+        else { c.quad_bezier(from,ui.canvas.Pt.new(points[at+2]*k,points[at+3]*k),to,stroke) }
+    }
+}
+
+/// A decorative icon. The control around it owns the name and the hit area.
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, ink: ui.Color) {
+    v.canvas_static(key,ui.Size { w: size, h: size }) { mut c => trace_icon(name,mut c,size,ink) }
+    v.decorative()
+}
+
+fn icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { symbol(mut v,key,name,16.0,p.dim) }
+
+/// Centred on its capitals. Plain labels hang from the top of a taller box.
+fn caption(mut v: ui.View<Msg>, key: str, label: str, ink: ui.Color, size: f32, face: u8, grow: bool) {
+    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size,face), text_trim: .Cap })
+    v.text_box(key,label,if grow { .Fill } else { .Hug },.Fixed { pt: size+7.0 },style)
+}
+
+/// The line between a sidebar and the page beside it.
+fn divider(mut v: ui.View<Msg>, p: Paint) {
+    let style = fill(mut v,ui.Color.mix_srgb(p.bg,p.rim,0.55))
+    v.rect("divider",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style })
 }
 
 fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move msg: Msg) {
@@ -62,15 +115,29 @@ fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move m
         font: ui.Font.sized(14.0,0), text_align: .Some(.Left), radius: 8.0,
         pad: ui.Insets.xy(10.0, 0.0), text_trim: .Cap,
     })
-    v.button_box(key,label,.Fill,.Fixed { pt: 33.0 },style,move msg)
+    v.button_box(key,label,.Fill,.Fixed { pt: 32.0 },style,move msg)
+}
+
+/// A list row with a leading icon and an optional icon after the label.
+fn nav_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg, after: str = "") {
+    let style = v.style(ui.Style {
+        bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
+        hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), radius: 8.0,
+    })
+    v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        if name != "" { icon(mut v,p,"icon",name) }
+        caption(mut v,"label",label,p.text,14.0,0,true)
+        if after != "" { icon(mut v,p,"after",after) }
+    }
 }
 
 @derive(Copy,Eq)
 enum Tone { Quiet, Soft, Primary, Danger, Border, Accent, Muted }
 
-fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move msg: Msg) {
-    let (bg,fg) = match tone {
-        .Primary => (p.accent,p.on_accent)
+priv fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
+    match tone {
+        .Primary => (p.strong,p.on_strong)
         .Danger => (p.select,p.danger)
         .Accent => (ui.Color.clear(),p.accent)
         .Quiet => (ui.Color.clear(),p.text)
@@ -78,37 +145,70 @@ fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move 
         .Border => (p.bg,p.text)
         .Soft => (p.hover,p.text)
     }
-    let style = v.style(ui.Style {
-        bg: .Some(bg), color: .Some(fg), font: ui.Font.sized(13.0,1),
-        hover_bg: .Some(if tone == .Primary { ui.Color.mix_srgb(bg,p.text,0.12) } else { p.hover }),
-        border: .Some(p.rim), border_w: if tone == .Border { 1.0 } else { 0.0 },
-        radius: 8.0, pad: ui.Insets.xy(10.0,0.0),
-    })
-    v.button_box(key,label,.Hug,.Fixed { pt: 30.0 },style,move msg)
 }
 
-fn glyph(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
+priv fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
+    let (bg,fg) = tone_colors(p,tone)
+    v.style(ui.Style {
+        bg: .Some(bg), color: .Some(fg), font: ui.Font.sized(13.0,1), text_trim: .Cap,
+        hover_bg: .Some(if tone == .Primary { p.strong_hover } else if tone == .Soft { p.rim } else { p.hover }),
+        pressed_bg: .Some(if tone == .Primary { p.strong } else { p.rim }),
+        border: .Some(p.rim), border_w: if tone == .Border { 1.0 } else { 0.0 },
+        radius: 8.0, pad: ui.Insets.xy(12.0,0.0),
+    })
+}
+
+fn action(mut v: ui.View<Msg>, p: Paint, key: str, label: str, tone: Tone, move msg: Msg) {
+    let style = tone_style(mut v,p,tone)
+    v.button_box(key,label,.Hug,.Fixed { pt: CONTROL },style,move msg)
+}
+
+/// A labelled button with an icon before or after its text.
+fn action_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, move msg: Msg, trailing: bool = false) {
+    let style = tone_style(mut v,p,tone)
+    let (_,ink) = tone_colors(p,tone)
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        if !trailing { symbol(mut v,"icon",name,15.0,ink) }
+        caption(mut v,"label",label,ink,13.0,1,false)
+        if trailing { symbol(mut v,"icon",name,14.0,ink) }
+    }
+}
+
+/// A square button that shows only an icon. `label` is its accessible name.
+fn glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { ui.Color.clear() }),
-        color: .Some(p.dim), hover_color: .Some(p.text), hover_bg: .Some(p.hover),
-        radius: 8.0, font: ui.Font.sized(17.0,0), pad: ui.Insets.zero(),
+        hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), radius: 8.0,
+        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
-    v.button_box(key,label,.Fixed { pt: 31.0 },.Fixed { pt: 31.0 },style,move msg)
+    v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,16.0,if on { p.text } else { p.dim })
+        }
+    }
 }
 
-fn field_style(mut v: ui.View<Msg>, p: Paint) -> ui.FieldSpec {
+/// The same footprint as `glyph` for a step that is not available yet.
+fn glyph_off(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
+    v.row(key,ui.Box { w: .Fixed { pt: CONTROL }, h: .Fixed { pt: CONTROL }, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",name,16.0,ui.Color.mix_srgb(p.well,p.faint,0.5))
+    }
+}
+
+/// An empty field paints its label in the text colour, so it needs its own ink.
+fn field_style(mut v: ui.View<Msg>, p: Paint, empty: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
-        bg: .Some(p.well), radius: 8.0, color: .Some(p.text), border: .Some(p.rim),
-        border_w: 1.0, pad: ui.Insets.xy(9.0,4.0), font: ui.Font.sized(14.0,0),
+        bg: .Some(p.well), radius: 8.0, color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent),
+        border: .Some(p.rim), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: ui.Font.sized(14.0,0),
     })
     ui.FieldSpec { style }
 }
 
 fn field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, f: ui.TextField, input: Input) {
-    let spec = field_style(mut v,p)
+    let spec = field_style(mut v,p,f.value == "")
     v.field(key,label,f.value,spec) { move value => .Text { input, value: move value } }
-}
-
-fn icon(mut v: ui.View<Msg>, p: Paint, key: str, symbol: str) {
-    v.system_symbol(key,symbol,18.0,15.0,0,.Color { color: p.dim })
 }

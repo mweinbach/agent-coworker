@@ -1,0 +1,178 @@
+// Writes src/icon_paths.blood from the Lucide icons in ../../node_modules.
+// Run `bun blood/desktop/make-icons.mjs` after changing the list below.
+// Lucide is ISC licensed. Rust draws the same family through Rune.
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const NAMES = `activity archive archive-restore arrow-down arrow-left arrow-right arrow-up blocks book-open bot
+cable chart-column check chevron-down chevron-left chevron-right chevron-up circle-alert circle-check circle-x
+clipboard-paste compass copy ellipsis file-text folder folder-plus grid-2x2 history lightbulb list-todo
+message-square minus monitor panel-left panel-right paperclip pencil plug plus refresh-ccw scan-search search
+server settings shield-check sliders-horizontal smartphone sparkles square square-check square-terminal
+user-round-cog users-round wrench x`.split(/\s+/);
+
+const here = dirname(fileURLToPath(import.meta.url));
+const lucide = join(here, "../../node_modules/lucide-react");
+const version = JSON.parse(readFileSync(join(lucide, "package.json"), "utf8")).version;
+
+/** Quadratic segments as [x0, y0, cx, cy, x1, y1]. A straight line repeats its start as the control point. */
+function outline(d) {
+  const tokens = d.match(/[a-zA-Z]|-?(?:\d*\.\d+|\d+)(?:e-?\d+)?/g);
+  const out = [];
+  let i = 0;
+  let cmd = "";
+  let [x, y, sx, sy, px, py] = [0, 0, 0, 0, 0, 0];
+  let before = "";
+  const line = (a, b) => {
+    if (a !== x || b !== y) out.push([x, y, x, y, a, b]);
+    [x, y] = [a, b];
+  };
+  const cubic = (ax, ay, bx, by, ex, ey) => {
+    const at = (t) => {
+      const u = 1 - t;
+      const mix = (a, b, c, e) => u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * e;
+      const slope = (a, b, c, e) => 3 * u * u * (b - a) + 6 * u * t * (c - b) + 3 * t * t * (e - c);
+      return [mix(x, ax, bx, ex), mix(y, ay, by, ey), slope(x, ax, bx, ex), slope(y, ay, by, ey)];
+    };
+    const steps = 3;
+    for (let n = 0; n < steps; n++) {
+      const [p, q, r, s] = at(n / steps);
+      const [v, w] = at((n + 1) / steps);
+      const third = 1 / steps / 2;
+      out.push([p, q, p + r * third, q + s * third, v, w]);
+    }
+    [px, py] = [bx, by];
+    [x, y] = [ex, ey];
+  };
+  // The endpoint form of an SVG arc, from the specification's appendix.
+  const arc = (r1, r2, turn, large, sweep, ex, ey) => {
+    if (ex === x && ey === y) return;
+    const phi = (turn * Math.PI) / 180;
+    const [c, s] = [Math.cos(phi), Math.sin(phi)];
+    const [hx, hy] = [(x - ex) / 2, (y - ey) / 2];
+    const [ux, uy] = [c * hx + s * hy, -s * hx + c * hy];
+    let [rx, ry] = [Math.abs(r1), Math.abs(r2)];
+    const grow = (ux * ux) / (rx * rx) + (uy * uy) / (ry * ry);
+    if (grow > 1) [rx, ry] = [rx * Math.sqrt(grow), ry * Math.sqrt(grow)];
+    const over = rx * rx * ry * ry - rx * rx * uy * uy - ry * ry * ux * ux;
+    const k = (large === sweep ? -1 : 1) * Math.sqrt(Math.max(0, over / (rx * rx * uy * uy + ry * ry * ux * ux)));
+    const [ox, oy] = [(k * rx * uy) / ry, (-k * ry * ux) / rx];
+    const [mx, my] = [c * ox - s * oy + (x + ex) / 2, s * ox + c * oy + (y + ey) / 2];
+    const a0 = Math.atan2((uy - oy) / ry, (ux - ox) / rx);
+    let da = Math.atan2((-uy - oy) / ry, (-ux - ox) / rx) - a0;
+    if (sweep && da < 0) da += 2 * Math.PI;
+    if (!sweep && da > 0) da -= 2 * Math.PI;
+    const n = Math.max(1, Math.ceil(Math.abs(da) / (Math.PI / 4) - 1e-6));
+    const on = (a, k) => {
+      const [p, q] = [rx * Math.cos(a) * k, ry * Math.sin(a) * k];
+      return [c * p - s * q + mx, s * p + c * q + my];
+    };
+    for (let j = 0; j < n; j++) {
+      const a = a0 + (da * j) / n;
+      const b = a0 + (da * (j + 1)) / n;
+      out.push([...on(a, 1), ...on((a + b) / 2, 1 / Math.cos((b - a) / 2)), ...on(b, 1)]);
+    }
+    [x, y] = [ex, ey];
+  };
+  while (i < tokens.length) {
+    if (/[a-zA-Z]/.test(tokens[i])) cmd = tokens[i++];
+    const rel = cmd === cmd.toLowerCase();
+    const num = () => {
+      const v = Number(tokens[i++]);
+      if (!Number.isFinite(v)) throw new Error(`Bad number in ${d}`);
+      return v;
+    };
+    const X = () => num() + (rel ? x : 0);
+    const Y = () => num() + (rel ? y : 0);
+    // Flags may be written without a separator ("0 01-2").
+    const flag = () => {
+      const t = tokens[i];
+      if (t.length > 1 && (t[0] === "0" || t[0] === "1") && t[1] !== ".") {
+        tokens[i] = t.slice(1);
+        return t[0] === "1";
+      }
+      i++;
+      return t === "1";
+    };
+    const now = cmd.toLowerCase();
+    if (now === "m") {
+      [x, y] = [X(), Y()];
+      [sx, sy] = [x, y];
+      cmd = rel ? "l" : "L";
+    } else if (now === "l") line(X(), Y());
+    else if (now === "h") line(X(), y);
+    else if (now === "v") line(x, Y());
+    else if (now === "z") line(sx, sy);
+    else if (now === "c") cubic(X(), Y(), X(), Y(), X(), Y());
+    else if (now === "s") {
+      const smooth = before === "c" || before === "s";
+      cubic(smooth ? 2 * x - px : x, smooth ? 2 * y - py : y, X(), Y(), X(), Y());
+    } else if (now === "a") arc(num(), num(), num(), flag(), flag(), X(), Y());
+    else throw new Error(`Unsupported path command ${cmd} in ${d}`);
+    before = now;
+  }
+  return out;
+}
+
+const circle = (cx, cy, rx, ry) => `M${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}`;
+
+function shape([tag, a]) {
+  const n = (k, other = 0) => Number(a[k] ?? other);
+  if (tag === "path") return outline(a.d);
+  if (tag === "line") return [[n("x1"), n("y1"), n("x1"), n("y1"), n("x2"), n("y2")]];
+  if (tag === "circle") return outline(circle(n("cx"), n("cy"), n("r"), n("r")));
+  if (tag === "ellipse") return outline(circle(n("cx"), n("cy"), n("rx"), n("ry")));
+  if (tag === "polyline" || tag === "polygon") return outline(`M${a.points}${tag === "polygon" ? "z" : ""}`);
+  if (tag === "rect") {
+    const [x, y, w, h] = [n("x"), n("y"), n("width"), n("height")];
+    const r = n("rx", n("ry"));
+    if (!r) return outline(`M${x} ${y}h${w}v${h}h${-w}z`);
+    const turn = (dx, dy) => `a${r} ${r} 0 0 1 ${dx} ${dy}`;
+    return outline(
+      `M${x + r} ${y}h${w - 2 * r}${turn(r, r)}v${h - 2 * r}${turn(-r, r)}h${2 * r - w}${turn(-r, -r)}v${2 * r - h}${turn(r, -r)}z`,
+    );
+  }
+  throw new Error(`Unsupported element ${tag}`);
+}
+
+const fixed = (v) => {
+  const s = (Math.round(v * 100) / 100 + 0).toFixed(2).replace(/0$/, "");
+  return s.endsWith(".") ? `${s}0` : s;
+};
+
+let source = `/// Outlines of the interface icons on a 24-unit grid, from Lucide ${version} (ISC licence).
+/// Generated by \`bun blood/desktop/make-icons.mjs\`. Change the list there.
+/// Every six numbers are a start, a control point and an end. A straight line
+/// repeats its start as the control point.
+namespace desktop
+
+`;
+const cases = [];
+for (const name of NAMES) {
+  const file = join(lucide, "dist/esm/icons", `${name}.mjs`);
+  // A renamed icon keeps its old name as a file that only re-exports the new one.
+  const moved = readFileSync(file, "utf8").match(/^export \{ default \} from '(.+)';/m);
+  const { __iconNode } = await import(moved ? join(dirname(file), moved[1]) : file);
+  const parts = __iconNode.flatMap(shape);
+  if (parts.length > 80) throw new Error(`${name} has too many segments`);
+  const id = name.replaceAll("-", "_").toUpperCase();
+  const values = parts.flat().map(fixed);
+  source += `priv const ICON_${id}: [f32; ${values.length}] = [\n`;
+  for (let i = 0; i < values.length; i += 18) source += `    ${values.slice(i, i + 18).join(", ")},\n`;
+  source += "]\n";
+  cases.push(`        "${name}" => trace_outline(mut c,ICON_${id},size,ink)`);
+}
+source += `
+/// Draw \`name\` in a square canvas. A name outside the list draws nothing.
+fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
+    match name {
+${cases.join("\n")}
+        _ => {}
+    }
+}
+
+const ICON_NAMES: str = "${NAMES.join(" ")}"
+`;
+writeFileSync(join(here, "src/icon_paths.blood"), source);
+console.log(`${NAMES.length} icons`);

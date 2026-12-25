@@ -91,9 +91,9 @@ fn draft_navigation(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.row("draft-lines",ui.Box { align: .Center, gap: 3.0 }) { mut v =>
         action(mut v,p,"review","Read all",.Soft,.ReadDraft)
         v.space()
-        if s.previous_lines != "" { action(mut v,p,"up","↑",.Muted,.JumpLine(false)) }
+        if s.previous_lines != "" { glyph(mut v,p,"up","arrow-up","Edit previous line",false,.JumpLine(false)) }
         line(mut v,"$index / $total",p.dim,12.0,1)
-        if s.following_lines != "" { action(mut v,p,"down","↓",.Muted,.JumpLine(true)) }
+        if s.following_lines != "" { glyph(mut v,p,"down","arrow-down","Edit next line",false,.JumpLine(true)) }
         if s.previous_lines != "" { action(mut v,p,"join","Join",.Muted,.JoinLine) }
     }
 }
@@ -171,7 +171,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: 
         shadow_alpha: 0.14, shadow_blur: 10.0, shadow_dy: 3.0,
     })
     let field_ink = v.style(ui.Style {
-        bg: .Some(p.panel), color: .Some(p.text), border_w: 0.0,
+        bg: .Some(p.panel), color: .Some(if s.draft.value == "" { p.faint } else { p.text }), border_w: 0.0,
         caret_ink: .Some(p.accent), font: ui.Font.sized(15.0,0), pad: ui.Insets.xy(6.0,3.0),
     })
     v.col("composer",ui.Box { gap: 5.0, max_w: if landing { 696.0 } else { 768.0 },
@@ -183,7 +183,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: 
             v.scroll("files",ui.Box { max_h: 84.0, gap: 4.0 }) { mut v =>
                 for i in 0..s.attachments.len() {
                     let name = std.path.file_name(s.attachments[i]) ?? s.attachments[i].clone()
-                    nav(mut v,p,"detach-$i","×   Remove ${shorten(name,65)}",false,.Detach(i))
+                    nav_icon(mut v,p,"detach-$i","x","Remove ${shorten(name,65)}",false,.Detach(i))
                 }
             }
         }
@@ -203,12 +203,12 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: 
         } else if ready { v.on_key(.Enter,ui.Mods {},.Send) }
         v.row("actions",ui.Box { align: .Center, gap: 3.0 }) { mut v =>
             if first {
-                chat_icon(mut v,p,"attach","folder.badge.plus","Choose a folder to attach files",.ChooseFolder)
+                chat_icon(mut v,p,"attach","folder-plus","Choose a folder to attach files",.ChooseFolder)
             } else {
                 chat_icon(mut v,p,"attach","paperclip","Attach files",.Attach)
             }
             if width >= 345.0 {
-                chat_icon(mut v,p,"paste-lines","doc.on.clipboard","Paste multiple lines",.PasteLines)
+                chat_icon(mut v,p,"paste-lines","clipboard-paste","Paste multiple lines",.PasteLines)
             }
             if !first && !compact {
                 action(mut v,p,"tools",if s.tools { "Tools on" } else { "Tools off" },.Muted,.ToggleTools)
@@ -219,8 +219,8 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: 
             v.row("model",ui.Box { w: .Hug, max_w: if compact { 132.0 } else { 212.0 },
                 h: .Fixed { pt: 28.0 }, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0), style }) { mut v =>
                 v.on_click(.Navigate(.Models))
-                line(mut v,name,if s.model == "" { p.dim } else { p.text },13.0,1)
-                v.system_symbol("chevron","chevron.down",14.0,10.0,1,.Color { color: p.dim })
+                caption(mut v,"name",name,if s.model == "" { p.dim } else { p.text },13.0,1,false)
+                symbol(mut v,"chevron","chevron-down",13.0,p.dim)
             }
             if s.running != "" {
                 action(mut v,p,"stop","Stop",.Danger,.Interrupt)
@@ -233,7 +233,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: 
             } else if s.usage.stopped() {
                 action(mut v,p,"limits","Limits",.Danger,.Settings(.Usage))
             } else {
-                chat_icon(mut v,p,"submit","arrow.up","Send message",.Send,ready)
+                chat_icon(mut v,p,"submit","arrow-up","Send message",.Send,ready)
             }
         }
     }
@@ -241,14 +241,14 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: 
     if s.running != "" || s.upload.request != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
 }
 
-/// The native symbol is decorative. The underlying button owns the name,
+/// The drawn symbol is decorative. The underlying button owns the name,
 /// hit area and keyboard focus, including when the toolbar has no text.
-priv fn chat_icon(mut v: ui.View<Msg>, p: Paint, key: str, symbol: str, label: str, move msg: Msg,
+priv fn chat_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, move msg: Msg,
     enabled: bool = true) {
     let submit = msg is .Send
-    let ink = if submit && enabled { p.on_accent } else { p.dim }
-    let base = if submit { if enabled { p.accent } else { p.hover } } else { ui.Color.clear() }
-    let hover = if submit && enabled { ui.Color.mix_srgb(p.accent,p.text,0.12) } else { p.hover }
+    let ink = if submit && enabled { p.on_strong } else { p.dim }
+    let base = if submit { if enabled { p.strong } else { ui.Color.mix_srgb(p.panel,p.text,0.08) } } else { ui.Color.clear() }
+    let hover = if submit && enabled { p.strong_hover } else { p.hover }
     let style = v.style(ui.Style {
         bg: .Some(base), hover_bg: .Some(hover), radius: if submit { 15.0 } else { 7.0 },
         font: ui.Font.sized(0.0,0), pad: ui.Insets.zero(),
@@ -259,9 +259,11 @@ priv fn chat_icon(mut v: ui.View<Msg>, p: Paint, key: str, symbol: str, label: s
             v.text_box("action",label,.Fill,.Fill,style)
             v.describe(ui.DISABLED,"")
         }
-        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        // A text box paints no background, so a disabled button's disc is drawn here.
+        let disc = v.style(ui.Style { bg: .Some(if enabled { ui.Color.clear() } else { base }), radius: 15.0 })
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center, style: disc }) { mut v =>
             v.decorative()
-            v.system_symbol("icon",symbol,20.0,16.0,if submit { 1 } else { 0 },.Color { color: ink })
+            symbol(mut v,"icon",name,if submit { 17.0 } else { 16.0 },ink)
         }
     }
 }

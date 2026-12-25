@@ -149,8 +149,8 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     let compact = v.vp().w < 880.0
     v.col("preview",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(18.0,10.0) }) { mut v =>
         v.row("toolbar",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if d.layout.is_some() { action(mut v,p,"editor","‹  Editor",.Primary,.ReturnToEditor) }
-            else { action(mut v,p,"files","‹  Files",.Muted,.CloseFile) }
+            if d.layout.is_some() { action_icon(mut v,p,"editor","arrow-left","Editor",.Soft,.ReturnToEditor) }
+            else { action_icon(mut v,p,"files","arrow-left","Files",.Muted,.CloseFile) }
             let name = std.path.file_name(d.path) ?? d.path.clone()
             let style = label_style(mut v,p.text,16.0,1)
             v.text_box("name",shorten(name,120),.Fill,.Hug,style)
@@ -166,9 +166,9 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
             if !d.undo.is_empty() { action(mut v,p,"undo","Undo",.Soft,.UndoFile) }
             if !d.redo.is_empty() { action(mut v,p,"redo","Redo",.Soft,.RedoFile) }
             if d.pages > 1 {
-                glyph(mut v,p,"prior","‹",false,.FilePage(-1))
+                glyph(mut v,p,"prior","chevron-left","Previous page",false,.FilePage(-1))
                 line(mut v,"${d.page+1} of ${d.pages}",p.dim,13.0)
-                glyph(mut v,p,"next","›",false,.FilePage(1))
+                glyph(mut v,p,"next","chevron-right","Next page",false,.FilePage(1))
             }
             if d.kind is .Word | .Deck | .Grid {
                 if d.has_layout() {
@@ -181,9 +181,9 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
             v.space()
             if compact { action(mut v,p,"attach","Attach",.Soft,.Attached(d.path.clone())) }
-            glyph(mut v,p,"less","−",false,.Zoom(-10))
+            glyph(mut v,p,"less","minus","Zoom out",false,.Zoom(-10))
             line(mut v,"${d.zoom}%",p.dim,13.0)
-            glyph(mut v,p,"more","＋",false,.Zoom(10))
+            glyph(mut v,p,"more","plus","Zoom in",false,.Zoom(10))
         }
         if d.note != "" { paragraph(mut v,"note",d.note,p.accent,13.0) }
         if d.picked is .Some(i) && i < d.fields.len() {
@@ -250,7 +250,7 @@ fn pages(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
             used += 1
             let text = d.value(i)
             let style = v.style(ui.Style {
-                hover_bg: .Some(p.hover), text_align: .Some(.Left), pad: ui.Insets.xy(6.0,3.0),
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 4.0, text_align: .Some(.Left), pad: ui.Insets.xy(6.0,3.0),
                 font: ui.Font.sized((if b.large { 24.0 } else { 15.0 })*scale,if b.bold || b.large { 1 } else { 0 }),
                 color: .Some(if d.edits.contains(i) { p.accent } else { p.text }),
             })
@@ -279,15 +279,15 @@ fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
     v.row("tab", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
         line(mut v,shorten(tab,64),p.text,16.0,1)
         v.space()
-        if start > 0 { glyph(mut v,p,"previous-columns","←",false,.GridMove(0,-columns.to_i32())) }
-        if last < 16384 { glyph(mut v,p,"more-columns","→",false,.GridMove(0,columns.to_i32())) }
-        if top > 0 { glyph(mut v,p,"previous-rows","↑",false,.GridMove(-32,0)) }
-        if end < 1048576 { glyph(mut v,p,"more-rows","↓",false,.GridMove(32,0)) }
+        if start > 0 { glyph(mut v,p,"previous-columns","arrow-left","Previous columns",false,.GridMove(0,-columns.to_i32())) }
+        if last < 16384 { glyph(mut v,p,"more-columns","arrow-right","More columns",false,.GridMove(0,columns.to_i32())) }
+        if top > 0 { glyph(mut v,p,"previous-rows","arrow-up","Previous rows",false,.GridMove(-32,0)) }
+        if end < 1048576 { glyph(mut v,p,"more-rows","arrow-down","More rows",false,.GridMove(32,0)) }
     }
     let height = std.num.max(29.0,32.0 * scale)
     let header = v.style(ui.Style {
         bg: .Some(p.panel), color: .Some(p.dim), font: ui.Font.sized(12.0,1), text_align: .Some(.Center),
-        pad: ui.Insets.xy(5.0,7.0),
+        pad: ui.Insets.xy(5.0,0.0), text_trim: .Cap,
     })
     v.row("columns",ui.Box { gap: 1.0 }) { mut v =>
         v.text_box("corner","",.Fixed { pt: 46.0 },.Fixed { pt: 30.0 },header)
@@ -311,7 +311,7 @@ fn cells(d: Document, mut v: ui.View<Msg>, p: Paint, scale: f32) {
                         bg: .Some(if cell == d.picked && cell.is_some() { p.select } else { p.panel }),
                         hover_bg: .Some(p.hover), color: .Some(if changed || formula { p.accent } else { p.text }),
                         font: ui.Font.sized(13.0*scale,if y == 0 { 1 } else { 0 }),
-                        text_align: .Some(.Left), pad: ui.Insets.xy(9.0,5.0),
+                        text_align: .Some(.Left), pad: ui.Insets.xy(9.0,0.0), text_trim: .Cap,
                     })
                     let intent: Msg = if cell is .Some(i) { .ChangeBlock(i) } else { .EditEmpty(y,x) }
                     v.button_box(key,if text == "" { " " } else { shorten(text,80) },.Fill,.Fixed { pt: height },style,move intent)

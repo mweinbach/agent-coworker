@@ -96,16 +96,16 @@ fn landing_hints(s: State) -> Vec<(str,str,str)> {
 
 priv fn starter_symbol(label: str) -> (str,str) {
     match label {
-        "Summarize this repo" => ("book","Repo overview")
-        "Explain this folder" => ("safari","Explain folder")
-        "Find rough edges" => ("viewfinder","Review code")
-        "Compare these" => ("square.grid.2x2","Compare these")
-        "Pull out decisions" => ("checklist","Find decisions")
-        "Summarize the selection" => ("doc.text","Summarize")
+        "Summarize this repo" => ("book-open","Repo overview")
+        "Explain this folder" => ("compass","Explain folder")
+        "Find rough edges" => ("scan-search","Review code")
+        "Compare these" => ("grid-2x2","Compare these")
+        "Pull out decisions" => ("list-todo","Find decisions")
+        "Summarize the selection" => ("file-text","Summarize")
         "Brainstorm options" => ("lightbulb","Brainstorm")
         "Polish writing" => ("pencil","Polish writing")
-        "Break down a topic" => ("book","Explain a topic")
-        _ => ("checklist",label.clone())
+        "Break down a topic" => ("book-open","Explain a topic")
+        _ => ("list-todo",label.clone())
     }
 }
 
@@ -133,9 +133,9 @@ priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
                 let ink = p.accent
                 v.stack("cowork",ui.Box.fixed(34.0,34.0)) { mut v =>
                     v.decorative()
-                    v.system_symbol("folder","folder",34.0,34.0,1,.Color { color: ink })
+                    symbol(mut v,"folder","folder",34.0,ink)
                     v.canvas_static("prompt",ui.Size { w: 34.0, h: 34.0 }) { mut c =>
-                        let stroke = ui.canvas.StrokeStyle { ink, width: 2.1, caps: ui.CAP_ROUND }
+                        let stroke = ui.canvas.StrokeStyle { ink, width: 2.4, caps: ui.CAP_ROUND }
                         c.line(ui.canvas.Pt.new(11.0,15.0),ui.canvas.Pt.new(14.5,18.5),stroke)
                         c.line(ui.canvas.Pt.new(14.5,18.5),ui.canvas.Pt.new(11.0,22.0),stroke)
                         c.line(ui.canvas.Pt.new(18.5,22.0),ui.canvas.Pt.new(23.5,22.0),stroke)
@@ -143,7 +143,7 @@ priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
                 }
             }
             let size: f32 = if width < 272.0 { 18.0 } else if width < 328.0 { 21.0 } else if compact { 24.0 } else { 32.0 }
-            line(mut v,"What should we work on?",p.text,size)
+            line(mut v,"What should we work on?",p.text,size,FACE_DISPLAY)
             v.describe_heading()
         }
         let style = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.select), radius: 8.0 })
@@ -153,25 +153,25 @@ priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
             v.row("workspace",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center,
                 pad: ui.Insets.xy(8.0,0.0), style }) { mut v =>
                 v.on_click(.Navigate(.Workspace))
-                icon(mut v,p,"target-icon",if project { "folder" } else { "message" })
-                line(mut v,shorten(name,if compact { 16 } else { 32 }),p.dim,13.0)
-                v.system_symbol("chevron","chevron.down",16.0,11.0,1,.Color { color: p.dim })
+                icon(mut v,p,"target-icon",if project { "folder" } else { "message-square" })
+                caption(mut v,"name",shorten(name,if compact { 16 } else { 32 }),p.dim,13.0,0,false)
+                symbol(mut v,"chevron","chevron-down",13.0,p.dim)
             }
             if project && !compact {
                 v.row("quick",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center,
                     style, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
                     v.on_click(.QuickSpace)
-                    line(mut v,"Quick chat",p.dim,13.0)
+                    caption(mut v,"name","Quick chat",p.dim,13.0,0,false)
                 }
             }
             if !project && !compact {
                 v.row("choose-folder",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0,
                     style, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
                     v.on_click(.ChooseFolder)
-                    icon(mut v,p,"folder-plus","folder.badge.plus")
-                    line(mut v,"Add workspace folder...",p.dim,13.0)
+                    icon(mut v,p,"folder-plus","folder-plus")
+                    caption(mut v,"name","Add workspace folder...",p.dim,13.0,0,false)
                 }
-            } else { chat_icon(mut v,p,"choose-folder","folder.badge.plus","Add workspace folder...",.ChooseFolder) }
+            } else { chat_icon(mut v,p,"choose-folder","folder-plus","Add workspace folder...",.ChooseFolder) }
         }
     }
 }
@@ -194,12 +194,12 @@ priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
         v.row("choose",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 5.0,
             pad: ui.Insets.xy(7.0,0.0), style }) { mut v =>
             v.on_click(.PickStarterFiles)
+            icon(mut v,p,"file","file-text")
+            caption(mut v,"name",if selected { "Change files" } else { "Choose files for starters" },p.dim,13.0,1,false)
             v.describe(0,"Suggest starters using workspace filenames only. Nothing is read or uploaded.")
-            icon(mut v,p,"file","doc.text")
-            line(mut v,if selected { "Change files" } else { "Choose files for starters" },p.dim,13.0,1)
         }
         if selected {
-            chat_icon(mut v,p,"clear","xmark.circle","Clear file selection",.StarterFiles([]))
+            chat_icon(mut v,p,"clear","circle-x","Clear file selection",.StarterFiles([]))
         }
     }
 }
@@ -220,7 +220,7 @@ priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
             v.row("row-$i",ui.Box { gap }) { mut v =>
                 for n in i*2..std.num.min(i*2+2,hints.len()) {
                     let (title,note,task) = hints[n]
-                    let (symbol,chip) = starter_symbol(title)
+                    let (glyph_name,chip) = starter_symbol(title)
                     let border = v.style(ui.Style {
                         bg: .Some(ui.Color.clear()), radius: 12.0, border_w: 0.8, border: .Some(p.rim),
                         hover_border: .Some(p.faint), hover_bg: .Some(p.hover), pressed_bg: .Some(p.select),
@@ -231,8 +231,7 @@ priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
                         v.on_click(.Compose(task.clone()))
                         v.row("header",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             if width >= 298.0 || !compact {
-                                v.system_symbol("symbol",symbol,16.0,14.0,0,.Color { color: p.accent })
-                                v.decorative()
+                                symbol(mut v,"symbol",glyph_name,16.0,p.accent)
                             }
                             let style = label_style(mut v,p.text,if compact { 13.0 } else { 14.0 },1)
                             v.text_box("title",if compact { chip } else { title },.Fill,.Hug,style)

@@ -149,7 +149,7 @@ priv fn usage_budget_controls(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn usage_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, stop: bool, stamp: u64) {
     v.col(key,ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
         line(mut v,"$label  (USD)",p.dim,13.0,1)
-        let spec = field_style(mut v,p)
+        let spec = field_style(mut v,p,value == "")
         v.field("amount","No limit",value,spec) { move text => .Usage(.Edit { stamp, stop, text: move text }) }
         v.on_key(.Enter,ui.Mods {},.Usage(.Save(stamp)))
     }

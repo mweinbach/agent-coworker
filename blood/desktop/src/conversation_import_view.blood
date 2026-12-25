@@ -67,10 +67,9 @@ priv fn source_choices(i: ConversationImport, mut v: ui.View<Msg>, p: Paint) {
         for k in 0..i.sources.len() {
             let src = i.sources[k]
             v.col_ix(k,ui.Box { gap: 6.0 }) { mut v =>
-                let mark = if src.enabled { "✓" } else { "＋" }
-                nav(mut v,p,"toggle","$mark   ${src.name}",src.enabled,.ConversationImport(.Source(k)))
+                nav_icon(mut v,p,"toggle",if src.enabled { "square-check" } else { "square" },src.name,src.enabled,.ConversationImport(.Source(k)))
                 if src.enabled {
-                    let spec = field_style(mut v,p)
+                    let spec = field_style(mut v,p,src.path.value == "")
                     v.field("path",src.hint,src.path.value,spec) { move value => .ConversationImport(.Path(k,move value)) }
                     if src.status != "" { paragraph(mut v,"status",src.status,if src.available { p.green } else { p.danger },13.0) }
                 }
@@ -124,7 +123,7 @@ priv fn preview_choices(i: ConversationImport, mut v: ui.View<Msg>, p: Paint) {
         v.col_ix(j,ui.Box { pad: ui.Insets.all(14.0), style: panel, gap: 6.0 }) { mut v =>
             v.row("choice",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 if !row.imported {
-                    glyph(mut v,p,"select",if row.selected { "✓" } else { "□" },row.selected,.ConversationImport(.Toggle(j)))
+                    glyph(mut v,p,"select",if row.selected { "square-check" } else { "square" },if row.selected { "Deselect chat" } else { "Select chat" },row.selected,.ConversationImport(.Toggle(j)))
                 }
                 paragraph(mut v,"title",row.title,p.text,15.0,1)
             }
@@ -134,7 +133,7 @@ priv fn preview_choices(i: ConversationImport, mut v: ui.View<Msg>, p: Paint) {
             else {
                 if row.warning != "" { paragraph(mut v,"warning",row.warning,p.dim,13.0) }
                 if row.selected && !row.matched {
-                    action(mut v,p,"assign",if row.fallback { "✓   Use this project" } else { "Use this project" },
+                    action_icon(mut v,p,"assign",if row.fallback { "square-check" } else { "square" },"Use this project",
                         if row.fallback { .Soft } else { .Border },.ConversationImport(.Destination(j)))
                 } else if row.matched { line(mut v,"Matches this project",p.green,13.0) }
             }

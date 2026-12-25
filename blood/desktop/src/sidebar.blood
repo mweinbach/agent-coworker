@@ -3,35 +3,36 @@
 namespace desktop
 
 fn sidebar_history(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.screen == .Preview { glyph(mut v,p,"back","‹",false,.CloseFile) }
-    else if s.choosing_first_project && !(s.screen is .Chat | .Onboarding) { glyph(mut v,p,"back","‹",false,.Navigate(.Chat)) }
-    else if !s.project_nav.back.is_empty() { glyph(mut v,p,"back","‹",false,.Project(.Back)) }
-    else { icon(mut v,p,"no-back","chevron.left") }
-    if !s.project_nav.forward.is_empty() { glyph(mut v,p,"next","›",false,.Project(.Forward)) }
-    else { icon(mut v,p,"no-next","chevron.right") }
+    if s.screen == .Preview { glyph(mut v,p,"back","chevron-left","Back",false,.CloseFile) }
+    else if s.choosing_first_project && !(s.screen is .Chat | .Onboarding) { glyph(mut v,p,"back","chevron-left","Back",false,.Navigate(.Chat)) }
+    else if !s.project_nav.back.is_empty() { glyph(mut v,p,"back","chevron-left","Back",false,.Project(.Back)) }
+    else { glyph_off(mut v,p,"no-back","chevron-left") }
+    if !s.project_nav.forward.is_empty() { glyph(mut v,p,"next","chevron-right","Forward",false,.Project(.Forward)) }
+    else { glyph_off(mut v,p,"no-next","chevron-right") }
 }
 
-fn sidebar_link(mut v: ui.View<Msg>, p: Paint, key: str, symbol: str, label: str, chosen: bool, move msg: Msg) {
+fn sidebar_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
         hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), radius: 8.0,
     })
-    v.row(key,ui.Box { h: .Fixed { pt: 33.0 }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+    v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 12.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
         v.on_click(move msg)
-        icon(mut v,p,"icon",symbol)
-        let text = label_style(mut v,if chosen { p.text } else { p.dim },14.0,1)
-        v.text_box("label",label,.Fill,.Fixed { pt: 20.0 },text)
-        if key == "new" { line(mut v,"⌘N",p.faint,13.0,1) }
+        icon(mut v,p,"icon",name)
+        caption(mut v,"label",label,p.text,14.0,0,true)
+        if key == "new" { caption(mut v,"shortcut",if std.os.macos() { "⌘N" } else { "Ctrl N" },p.faint,12.0,0,false) }
     }
 }
 
 priv fn section_label(mut v: ui.View<Msg>, p: Paint, label: str, closed: bool, move cmd: Msg) {
     let style = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()), color: .Some(p.dim), hover_color: .Some(p.text), hover_bg: .Some(p.hover),
-        radius: 6.0, font: ui.Font.sized(13.0,1), pad: ui.Insets.xy(8.0,0.0),
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.rim), radius: 8.0,
     })
-    let chevron = if closed { "›" } else { "⌄" }
-    v.button_box("fold","$label  $chevron",.Hug,.Fixed { pt: 30.0 },style,move cmd)
+    v.row("fold",ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.on_click(move cmd)
+        caption(mut v,"label",label,p.dim,13.0,1,false)
+        symbol(mut v,"chevron",if closed { "chevron-right" } else { "chevron-down" },13.0,p.faint)
+    }
 }
 
 fn sidebar_sections(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -46,7 +47,7 @@ fn sidebar_sections(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !s.project_nav.hide_chats {
         if loose_chats { project_conversations(s,mut v,p) }
         else if !open && s.chat_space_id == "" {
-            v.col("no-history",ui.Box { pad: ui.Insets.xy(9.0,7.0) }) { mut v =>
+            v.col("no-history",ui.Box { pad: ui.Insets.xy(10.0,7.0) }) { mut v =>
                 line(mut v,"No chats yet",p.faint)
             }
         } else {
@@ -59,15 +60,16 @@ fn sidebar_sections(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.space()
         if open || !s.projects.is_empty() { action(mut v,p,"manage","Manage",.Muted,.Navigate(.Projects)) }
         if s.project_nav.hide_projects || open || !s.projects.is_empty() {
-            glyph(mut v,p,"add-folder","＋",false,.ChooseFolder)
+            glyph(mut v,p,"add-folder","plus","Add project folder…",false,.ChooseFolder)
         }
     }
     if !s.project_nav.hide_projects {
         if project {
             v.row("active-project",ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                action(mut v,p,"fold",if s.project_nav.hide_current { "›" } else { "⌄" },.Muted,.Project(.FoldCurrent))
+                glyph(mut v,p,"fold",if s.project_nav.hide_current { "chevron-right" } else { "chevron-down" },
+                    if s.project_nav.hide_current { "Show project chats" } else { "Hide project chats" },false,.Project(.FoldCurrent))
                 nav(mut v,p,"folder",s.folder_label(s.root),s.screen == .Chat && s.active == "",.Navigate(.Chat))
-                action(mut v,p,"new","＋",.Muted,.New)
+                glyph(mut v,p,"new","plus","New chat in this project",false,.New)
             }
             if !s.project_nav.hide_current {
                 v.col("inside",ui.Box { gap: 2.0, pad: ui.Insets { left: 20.0 } }) { mut v =>
@@ -81,7 +83,14 @@ fn sidebar_sections(s: State, mut v: ui.View<Msg>, p: Paint) {
             if path == s.root || !project_path(path) { continue }
             sidebar_link(mut v,p,"folder-$i","folder",s.folder_label(path),false,.Workspace(path.clone()))
         }
-        sidebar_link(mut v,p,"add","folder.badge.plus","Add project folder…",false,.ChooseFolder)
+        sidebar_link(mut v,p,"add","folder-plus","Add project folder…",false,.ChooseFolder)
+    }
+}
+
+/// Lines up with the titles of the rows below it.
+priv fn group_label(mut v: ui.View<Msg>, p: Paint, label: str) {
+    v.row(label,ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+        caption(mut v,"group",label,p.faint,12.0,1,false)
     }
 }
 
@@ -89,7 +98,7 @@ priv fn project_conversations(s: State, mut v: ui.View<Msg>, p: Paint) {
     let pinned = !s.show_archived && s.chats.any({ c => c.pinned && !c.archived })
     if pinned {
         v.col("pins",ui.Box { gap: 2.0 }) { mut v =>
-            line(mut v,"Pinned",p.dim,12.0,1)
+            group_label(mut v,p,"Pinned")
             for i in 0..s.chats.len() {
                 let c = s.chats[i]
                 if c.pinned && !c.archived { chat_link(s,c,i,mut v,p) }
@@ -97,8 +106,8 @@ priv fn project_conversations(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
     }
     v.row("chat-actions",ui.Box { align: .Center }) { mut v =>
-        if s.show_archived { line(mut v,"Archived",p.dim,12.0,1) }
-        else if !s.chats.is_empty() { line(mut v,"Recent",p.dim,12.0,1) }
+        if s.show_archived { group_label(mut v,p,"Archived") }
+        else if !s.chats.is_empty() { group_label(mut v,p,"Recent") }
         v.space()
         if !s.chats.is_empty() || s.show_archived || s.chat_range.has_more() {
             action(mut v,p,"archive",if s.show_archived { "All chats" } else { "Archive" },.Muted,.ToggleArchived)
@@ -123,15 +132,15 @@ priv fn project_conversations(s: State, mut v: ui.View<Msg>, p: Paint) {
     if other == 0 && !pinned {
         let hint = if s.chat_range.has_more() { "Try another page" }
             else if s.show_archived { "No archived chats" } else { "No chats yet" }
-        line(mut v,hint,p.faint,13.0)
+        group_label(mut v,p,hint)
     }
 }
 
 priv fn chat_link(s: State, c: Chat, i: u64, mut v: ui.View<Msg>, p: Paint) {
-    let mark = if c.attention { "!  " } else if c.unread { "•  " } else { "" }
+    let mark = if c.unread && !c.attention { "•  " } else { "" }
     let chosen = c.id == s.active && s.screen is .Chat | .Palette
     v.row_ix(i,ui.Box { align: .Center }) { mut v =>
-        nav(mut v,p,"select","$mark${shorten(c.title,37)}",chosen,.Select(c.id.clone()))
-        if chosen { action(mut v,p,"menu","…",.Muted,.Navigate(.Palette)) }
+        nav_icon(mut v,p,"select",if c.attention { "circle-alert" } else { "" },"$mark${shorten(c.title,37)}",chosen,.Select(c.id.clone()))
+        if chosen { glyph(mut v,p,"menu","ellipsis","Chat options",false,.Navigate(.Palette)) }
     }
 }

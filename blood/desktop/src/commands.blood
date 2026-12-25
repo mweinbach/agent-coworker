@@ -51,7 +51,7 @@ fn composer_options(s: State, mut v: ui.View<Msg>, p: Paint) {
         v.scroll("included",ui.Box { max_h: 74.0, gap: 3.0 }) { mut v =>
             for i in 0..s.references.len() {
                 let r = s.references[i]
-                nav(mut v,p,"reference-$i","×    ${r.kind}   ·   ${shorten(r.name,68)}",false,.Unmention(i))
+                nav_icon(mut v,p,"reference-$i","x","${r.kind}   ·   ${shorten(r.name,68)}",false,.Unmention(i))
             }
         }
     }

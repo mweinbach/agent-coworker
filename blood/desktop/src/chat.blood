@@ -66,7 +66,7 @@ priv fn approval(s: State, q: Decision, mut v: ui.View<Msg>, p: Paint) {
                 }
             }
             v.row("input",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                let spec = field_style(mut v,p)
+                let spec = field_style(mut v,p,s.answer.value == "")
                 v.field("answer","Your answer",s.answer.value,spec,answer_field)
                 v.on_key(.Enter,ui.Mods {},.Reply(q.ticket,s.answer.value.clone()))
                 action(mut v,p,"reply","Reply",.Primary,.Reply(q.ticket,s.answer.value.clone()))

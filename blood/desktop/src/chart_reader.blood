@@ -26,9 +26,9 @@ fn enlarged_chart(chart: Report, mut v: ui.View<Msg>, p: Paint) {
     let tick = v.style(ui.Style { bg: .Some(p.accent), radius: 5.0 })
     let track = v.style(ui.Style { bg: .Some(p.rim), radius: 5.0 })
     let lane = std.num.clamp(v.vp().w-84.0,40.0,876.0)
-    v.col("figure-reader",ui.Box { h: .Fill, pad: ui.Insets.all(18.0), style: bg, gap: 14.0 }) { mut v =>
-        v.row("toolbar",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            action(mut v,p,"back","‹  Back",.Soft,.ExitReader)
+    v.col("figure-reader",ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 }, style: bg, gap: 10.0 }) { mut v =>
+        v.row("toolbar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0, pad: ui.Insets { left: controls_gap(20.0) } }) { mut v =>
+            action_icon(mut v,p,"back","arrow-left","Back",.Soft,.ExitReader)
             v.space()
             action(mut v,p,"copy","Copy chart data",.Soft,.CopyCurrent)
         }

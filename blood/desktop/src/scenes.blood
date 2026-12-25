@@ -13,6 +13,7 @@ priv struct Selection {
     tree: str = "",
     frames: u64 = 4,
     time: bool = false,
+    chrome: bool = false,
 }
 
 priv fn scene_args(args: [str]) -> Option<Selection> {
@@ -22,7 +23,8 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
     while i < args.len {
         let key = args[i]
         i += 1
-        if key is "--chrome" | "--headless" | "--settle" { continue }
+        if key == "--chrome" { select.chrome = true; continue }
+        if key is "--headless" | "--settle" { continue }
         if i >= args.len { return .None }
         let value = args[i]
         match key {
@@ -75,9 +77,10 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         let sh = ui.Window.open(width,height,"Cowork",if s.dark { .Dark } else { .Light },.Headless { scale: .Scale1x })
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
         defer sh.close()
+        let _ = sh.font(FACE_DISPLAY,display_font(),0)
         s.images(mut sh)
         for _ in 0..sel.frames {
-            let kind = w.step_host_with(s,mut sh,draw)
+            let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
             let _ = sh.present_offscreen(mut w, kind, true)
         }
@@ -93,6 +96,18 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     }
     std.sys.Stdio.eprintln("${sel.scene}  ${w.node_count()} nodes  ${w.a11y_count()} semantic nodes")
     0
+}
+
+/// Show where macOS puts its window controls, which offscreen images omit.
+priv fn draw_framed(s: State, mut v: ui.View<Msg>) {
+    draw(s,mut v)
+    v.row("window-controls",ui.Box { gap: 9.0, pad: ui.Insets { left: 19.0, top: BAR/2.0-7.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.decorative()
+        for (key,ink) in [("close",color(0xff5f57)),("minimize",color(0xfebc2e)),("zoom",color(0x28c840))] {
+            let dot = v.style(ui.Style { bg: .Some(ink), radius: 7.0 })
+            v.rect(key,ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: dot })
+        }
+    }
 }
 
 fn setup_snapshot(folder: str, provider: str, model: str, options: (bool,bool)) -> std.json.Value {
@@ -510,6 +525,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
 /// production renderer, native semantic projection and ordinary draw function.
 priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let count: u64 = 0
+    let faults: u64 = 0
     for name in SCENES.split("\n") {
         for narrow in [false,true] {
             let state = fixture(name)
@@ -527,6 +543,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
                 std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}.")
                 return 1
             }
+            let fault = misplaced(w)
+            if fault != "" { std.sys.Stdio.eprintln("$fault in $name${if narrow { ", compact" } else { "" }}."); faults += 1 }
             let idle = host.presented
             for _ in 0..4 { let _ = w.step_with(state,mut host,ui.OutlineText {},draw) }
             if host.presented != idle { std.sys.Stdio.eprintln("Unexpected idle redraw in $name."); return 1 }
@@ -555,6 +573,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             count += 1
         }
     }
+    if faults > 0 { std.sys.Stdio.eprintln("$faults layout faults."); return 1 }
     std.sys.Stdio.eprintln("$count headless scenes. Wide and compact layouts settled with no idle commits.")
     0
 }
@@ -650,6 +669,51 @@ fn verify_window() -> u8 needs { MainThread } {
 
 /// Sibling labels and controls must get distinct ids for keyboard routing,
 /// screen readers and the semantic snapshots used in regression reports.
+/// Find controls that look wrong although their boxes and names are valid.
+/// A plain button hangs its label from the top of a taller box, a button
+/// without a background gets a tint from the renderer, and macOS draws its
+/// window controls over the start of the title bar.
+fn misplaced(w: ui.Scene<Msg>) -> str {
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let reserved = window_controls()
+    for c in d.canvases {
+        if c.from == c.to { return "An icon or drawing has no outline. Check its name" }
+    }
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    for n in nodes {
+        // 7 is the packed value of the Button role.
+        if n.role == 7 && n.label_len == 0 { return "A button at ${n.x},${n.y} has no accessible name" }
+    }
+    for i in 0..d.len() {
+        let r = shown.presented[i]
+        if shown.alpha[i] <= 0.02 || r.w <= 0.0 || r.h <= 0.0 { continue }
+        let field = ui.engine.field_flags(d,i).1
+        let name = std.text.from_utf8_slice(d.bytes.view_of()[d.text_at[i].to_u64()..d.text_at[i].to_u64()+d.text_len[i].to_u64()]) ?? ""
+        let style = shown.style[i]
+        if d.kind[i] is ui.engine.Kind.Button && !field {
+            if style.bg.is_none() { return "The button \"$name\" has no background" }
+            let pt = d.font[i].effective_pt()
+            let one_line = !name.contains("\n") && w.slab.laid.line[i] <= r.w-style.pad.left-style.pad.right
+            if pt > 0.0 && one_line && style.text_trim != ui.TextTrim.Cap && r.h > pt*ui.engine.RUN_WRAP_HEIGHT_RATIO {
+                return "The label \"$name\" is not centred in its button"
+            }
+        }
+        if reserved > 0.0 && (d.msg[i].is_some() || d.text_len[i] > 0 || field) {
+            let clip = shown.clip[i]
+            let free = ui.engine.is_no_clip(clip)
+            let x = if free { r.x } else { std.num.max(r.x,clip.x) }
+            let y = if free { r.y } else { std.num.max(r.y,clip.y) }
+            let visible = free || (std.num.min(r.x+r.w,clip.x+clip.w) > x && std.num.min(r.y+r.h,clip.y+clip.h) > y)
+            if visible && x < reserved && y < 40.0 { return "\"$name\" at $x,$y is under the window controls" }
+        }
+    }
+    ""
+}
+
 fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool {
     let nodes: Vec<ui.engine.A11yNode> = []
     let removed: Vec<u64> = []

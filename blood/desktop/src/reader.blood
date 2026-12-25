@@ -54,7 +54,7 @@ fn State.copy_reply(mut s: State, k: RowKey, part: Option<u64>) {
 fn view_actions(m: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint) {
     if !m.finalized || m.text == "" { return }
     v.row("message-actions",ui.Box { gap: 4.0 }) { mut v =>
-        action(mut v,p,"copy","Copy",.Muted,.CopyText(key.clone()))
+        action_icon(mut v,p,"copy","copy","Copy",.Muted,.CopyText(key.clone()))
         if m.text.len() > 2048 || m.blocks.len() > 32 || m.details != "" {
             action(mut v,p,"all","Read in full",.Muted,.InspectText(key.clone()))
         }
@@ -64,9 +64,9 @@ fn view_actions(m: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint) {
 fn full_reply(r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
     if r.figure is .Some(chart) { enlarged_chart(chart,mut v,p); return }
     let bg = fill(mut v,p.bg)
-    v.col("raw-message",ui.Box { h: .Fill, pad: ui.Insets.all(20.0), style: bg, gap: 12.0 }) { mut v =>
-        v.row("toolbar",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            action(mut v,p,"back","‹  Back",.Soft,.ExitReader)
+    v.col("raw-message",ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 }, style: bg, gap: 10.0 }) { mut v =>
+        v.row("toolbar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0, pad: ui.Insets { left: controls_gap(20.0) } }) { mut v =>
+            action_icon(mut v,p,"back","arrow-left","Back",.Soft,.ExitReader)
             v.space()
             action(mut v,p,"copy","Copy text",.Primary,.CopyCurrent)
         }

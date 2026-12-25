@@ -21,17 +21,14 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
     let pane = fill(mut v,p.bg)
     v.row("shell", ui.Box { h: .Fill, style: pane }) { mut v =>
         if show {
-            sidebar(s,mut v,p,if collapsed { vp.w } else { 264.0 },collapsed)
+            sidebar(s,mut v,p,if collapsed { vp.w } else { 268.0 },collapsed)
+            if !collapsed { divider(mut v,p) }
         }
         if !collapsed || !show {
             v.col("main",ui.Box { h: .Fill }) { mut v =>
-                if !(s.screen is .Settings | .Models) {
-                    toolbar(s,mut v,p)
-                    rule(mut v,"separator",p)
-                }
-                if s.screen != .Onboarding && (s.error != "" || s.info != "" || (s.root != "" && !(s.link is .Open))) {
-                    banner(s,mut v,p)
-                }
+                if !(s.screen is .Settings | .Models) { toolbar(s,mut v,p) }
+                // Settings has no title bar here, so it shows the banner inside its page.
+                if !(s.screen is .Onboarding | .Settings | .Models) { banner(s,mut v,p) }
                 match s.screen {
                     .Chat | .Onboarding => {
                         if s.widget.source != "" { widget_screen(s,mut v,p) }
@@ -56,23 +53,23 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, collapsed: bool) {
     let bg = fill(mut v,p.well)
-    v.col("sidebar",ui.Box { w: .Fixed { pt: width }, h: .Fill, style: bg, gap: 4.0, pad: ui.Insets.xy(10.0,12.0) }) { mut v =>
-        v.row("brand",ui.Box { h: .Fixed { pt: 31.0 }, align: .Center, gap: 2.0 }) { mut v =>
-            glyph(mut v,p,"show","◧",false,if collapsed { .Drawer } else { .Sidebar })
+    v.col("sidebar",ui.Box { w: .Fixed { pt: width }, h: .Fill, style: bg, gap: 4.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        v.row("brand",ui.Box { h: .Fixed { pt: BAR }, align: .Center, pad: ui.Insets { left: controls_gap(8.0) } }) { mut v =>
+            glyph(mut v,p,"show","panel-left","Hide sidebar",false,if collapsed { .Drawer } else { .Sidebar })
             sidebar_history(s,mut v,p)
         }
         v.scroll("navigation",ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
             sidebar_link(mut v,p,"new","plus","New chat",s.active == "" && (s.screen is .Chat | .Onboarding) && !s.project_folder(),.New)
-            sidebar_link(mut v,p,"search","magnifyingglass","Search",s.screen == .Search,.Navigate(.Search))
+            sidebar_link(mut v,p,"search","search","Search",s.screen == .Search,.Navigate(.Search))
             if s.prompt.is_some() || s.chats.any({ row => row.attention }) {
-                sidebar_link(mut v,p,"pending","exclamationmark.circle","Needs input",s.screen == .Activity,.Navigate(.Activity))
+                sidebar_link(mut v,p,"pending","circle-alert","Needs input",s.screen == .Activity,.Navigate(.Activity))
             }
-            sidebar_link(mut v,p,"plugins","puzzlepiece.extension","Plugins & tools",false,.Settings(.Tools))
+            sidebar_link(mut v,p,"plugins","plug","Plugins & tools",false,.Settings(.Tools))
             spacer(mut v,"sections",13.0)
             sidebar_sections(s,mut v,p)
         }
         rule(mut v,"rule",p)
-        sidebar_link(mut v,p,"settings","gearshape","Settings",s.screen == .Settings,.Settings(.General))
+        sidebar_link(mut v,p,"settings","settings","Settings",s.screen == .Settings,.Settings(.General))
     }
 }
 
@@ -80,9 +77,11 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
     let width = v.vp().w
     let small = width < 570.0
     let empty = s.choosing_first_project || s.root == ""
-    v.row("bar",ui.Box { h: .Fixed { pt: 49.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,6.0) }) { mut v =>
-        if s.mode == .Main && (!s.side || width < 840.0) {
-            glyph(mut v,p,"sidebar","◧",false,if width < 840.0 { .Drawer } else { .Sidebar })
+    let first = s.mode != .Main || !s.side || width < 840.0
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0,
+        pad: ui.Insets { left: 12.0 + if first { controls_gap(12.0) } else { 0.0 }, right: 12.0 } }) { mut v =>
+        if s.mode == .Main && first {
+            glyph(mut v,p,"sidebar","panel-left","Show sidebar",false,if width < 840.0 { .Drawer } else { .Sidebar })
         }
         let title = match s.screen {
             .Files => "Files"
@@ -96,44 +95,49 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
             .Chat | .Settings => if empty { "New chat" } else { s.title.clone() }
         }
         if s.screen is .Projects | .Workspace {
-            let style = label_style(mut v,p.text,14.0,1)
-            v.text_box("title",title,.Fill,.Fixed { pt: 21.0 },style)
+            caption(mut v,"title",title,p.text,14.0,1,true)
         } else {
             if !empty && s.screen != .Onboarding && (!small || s.screen == .Chat) {
                 let project = shorten(s.workspace_label(),if small { 14 } else { 26 })
-                action(mut v,p,"project",if small { "$project  ⌄" } else { "$project  /" },.Muted,.Navigate(.Projects))
+                if small { action_icon(mut v,p,"project","chevron-down",project,.Muted,.Navigate(.Projects),true) }
+                else {
+                    action(mut v,p,"project",project,.Muted,.Navigate(.Projects))
+                    caption(mut v,"slash","/",p.faint,14.0,0,false)
+                }
             }
             if small && !empty && s.screen == .Chat { v.space() }
             else {
-                let style = v.style(ui.Style {
-                    bg: .Some(ui.Color.clear()), color: .Some(p.text), hover_color: .Some(p.accent), font: ui.Font.sized(14.0,1),
-                    text_align: .Some(.Left), text_trim: .Cap,
-                })
                 if s.screen is .Chat | .Onboarding {
                     let menu: Msg = if s.active != "" { .Navigate(.Palette) } else { .Navigate(.Projects) }
-                    v.button_box("title","$title  ⌄",.Fill,.Fixed { pt: 30.0 },style,move menu)
-                } else { v.text_box("title",title,.Fill,.Fixed { pt: 21.0 },style) }
+                    let fits: u64 = if small { 18 } else if width < 1040.0 { 34 } else { 58 }
+                    action_icon(mut v,p,"title","chevron-down",shorten(title,fits),.Quiet,move menu,true)
+                    v.space()
+                } else {
+                    v.spacer("before-title",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
+                    caption(mut v,"title",title,p.text,14.0,1,true)
+                }
             }
         }
         if !(s.screen is .Chat | .Onboarding) { action(mut v,p,"back",if small || empty { "Back" } else { "Back to chat" },.Soft,.Navigate(.Chat)) }
         if empty {
             if (!s.side || width < 840.0) && s.screen != .Onboarding { action(mut v,p,"settings","Settings",.Muted,.Settings(.General)) }
         } else if small && s.screen == .Chat && s.active != "" {
-            glyph(mut v,p,"options","…",false,.Navigate(.Palette))
+            glyph(mut v,p,"options","ellipsis","Chat options",false,.Navigate(.Palette))
         }
         if (empty || s.one_off) && (s.screen is .Chat | .Onboarding) {
-            action(mut v,p,"files","Files",.Muted,.Navigate(.Projects))
+            glyph(mut v,p,"files","folder","Files",false,.Navigate(.Projects))
         } else if s.project_folder() && s.screen != .Files && (!small || s.screen == .Chat) {
-            action(mut v,p,"files",if s.screen == .Preview { "Back to Files" } else { "Files" },
-                if s.showing_files(width) { .Accent } else { .Quiet },s.files_intent(width))
+            if s.screen == .Preview { action(mut v,p,"files","Back to Files",.Quiet,s.files_intent(width)) }
+            else { glyph(mut v,p,"files","panel-right","Files",s.showing_files(width),s.files_intent(width)) }
         }
     }
 }
 
-priv fn banner(s: State, mut v: ui.View<Msg>, p: Paint) {
+fn banner(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.error == "" && s.info == "" && (s.root == "" || s.link is .Open) { return }
     let text = if s.error != "" { shorten(s.error,260) } else if s.info != "" { shorten(s.info,260) }
         else if s.link is .Starting { "Connecting to Cowork…" } else { "Workspace offline" }
-    let style = fill(mut v,p.panel)
+    let style = v.style(ui.Style { bg: .Some(p.panel), radius: if s.screen is .Settings | .Models { 8.0 } else { 0.0 } })
     v.row("banner",ui.Box { style, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
         let id = label_style(mut v, if s.error == "" { p.dim } else { p.danger },13.0)
         v.text_box("summary",text,.Fill,.Hug,id)

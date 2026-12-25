@@ -2,58 +2,78 @@ namespace desktop
 
 fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
     let slim = v.vp().w < 770.0
-    v.row("settings",ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+    v.row("settings",ui.Box { h: .Fill }) { mut v =>
         if !slim {
             let bg = fill(mut v,p.well)
-            v.scroll("tabs",ui.Box { w: .Fixed { pt: 222.0 }, h: .Fill, style: bg, gap: 3.0, pad: ui.Insets.all(12.0) }) { mut v =>
-                nav(mut v,p,"close","‹  Back to chat",false,.Navigate(.Chat))
-                spacer(mut v,"split",8.0)
-                for (section,name) in topics() {
-                    nav(mut v,p,name,name,if s.screen == .Models { section == .Models } else { s.settings == section },.Settings(section))
-                }
+            v.col("sections",ui.Box { w: .Fixed { pt: 268.0 }, h: .Fill, style: bg,
+                pad: ui.Insets { left: 8.0, right: 8.0, top: if window_controls() > 0.0 { BAR } else { 10.0 } } }) { mut v =>
+                nav_icon(mut v,p,"close","arrow-left","Back to chat",false,.Navigate(.Chat))
+                v.scroll("tabs",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { bottom: 10.0 } }) { mut v => topic_links(s,mut v,p) }
             }
+            divider(mut v,p)
         }
-        v.scroll("content",ui.Box { h: .Fill, gap: 12.0, max_w: 820.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("page",ui.Box { h: .Fill }) { mut v =>
             if slim {
-                v.row("settings-bar",ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                    action(mut v,p,"back","‹ Chat",.Soft,.Navigate(.Chat))
+                v.row("settings-bar",ui.Box { h: .Fixed { pt: BAR }, gap: 6.0, align: .Center,
+                    pad: ui.Insets { left: 16.0+controls_gap(16.0), right: 16.0 } }) { mut v =>
+                    action_icon(mut v,p,"back","arrow-left","Chat",.Soft,.Navigate(.Chat))
                     v.space()
-                    action(mut v,p,"menu",if s.show_topics { "Done" } else { "All settings  ⌄" },.Soft,.Topics)
+                    action_icon(mut v,p,"menu",if s.show_topics { "chevron-up" } else { "chevron-down" },
+                        if s.show_topics { "Done" } else { "All settings" },.Soft,.Topics,true)
                 }
             }
-            if slim && s.show_topics {
-                for (section,name) in topics() {
-                    nav(mut v,p,name,name,if s.screen == .Models { section == .Models } else { s.settings == section },.Settings(section))
+            let side: f32 = if slim { 16.0 } else { 32.0 }
+            v.scroll("content",ui.Box { h: .Fill, gap: 12.0, max_w: 820.0+side,
+                pad: ui.Insets { left: side, right: side, top: if slim { 8.0 } else { 24.0 }, bottom: 24.0 } }) { mut v =>
+                if slim && s.show_topics { topic_links(s,mut v,p) }
+                banner(s,mut v,p)
+                if s.screen == .Models || s.settings == .Models {
+                    model_page(s,mut v,p)
+                } else if s.settings == .Access {
+                    remote_page(s,mut v,p)
+                } else if s.settings == .Chats {
+                    conversation_import_page(s,mut v,p)
+                } else if s.settings == .Backups {
+                    backups_page(s,mut v,p)
+                } else if s.settings == .Usage {
+                    usage_page(s,mut v,p)
+                } else {
+                    preferences(s,mut v,p)
                 }
-            }
-            if s.error != "" { paragraph(mut v,"notice",s.error,p.danger) }
-            if s.screen == .Models || s.settings == .Models {
-                model_page(s,mut v,p)
-            } else if s.settings == .Access {
-                remote_page(s,mut v,p)
-            } else if s.settings == .Chats {
-                conversation_import_page(s,mut v,p)
-            } else if s.settings == .Backups {
-                backups_page(s,mut v,p)
-            } else if s.settings == .Usage {
-                usage_page(s,mut v,p)
-            } else {
-                preferences(s,mut v,p)
             }
         }
     }
 }
 
-fn topics() -> Vec<(Section,str)> {
-    [(.General,"General"),(.Defaults,"Project defaults"),(.Models,"Models"),(.Tools,"Tool access"),
-        (.Backups,"Backups"),(.Chats,"Chats"),(.Usage,"Usage"),(.Connectors,"Connectors"),
-        (.ProtocolServers,"MCP servers"),(.Agents,"Agent profiles"),(.Memory,"Memory"),(.Desktop,"Desktop"),
-        (.Access,"Remote Access"),(.Privacy,"Privacy"),(.Diagnostics,"Connection"),(.Updates,"Updates")]
+/// The groups of the Rust settings sidebar, with the pages this window has.
+fn topics() -> Vec<(str,Vec<(Section,str,str)>)> {
+    [
+        ("Models & tools",[(.Models,"Models","bot"),(.Tools,"Tool access","wrench"),(.Connectors,"Connectors","plug"),
+            (.ProtocolServers,"MCP servers","server"),(.Agents,"Agent profiles","users-round")]),
+        ("Workspace",[(.General,"General","sliders-horizontal"),(.Defaults,"Project defaults","folder"),
+            (.Memory,"Memory","user-round-cog")]),
+        ("History & data",[(.Backups,"Backups","archive-restore"),(.Chats,"Chats","message-square"),
+            (.Usage,"Usage","chart-column")]),
+        ("App",[(.Desktop,"Desktop","monitor"),(.Access,"Remote Access","smartphone"),
+            (.Privacy,"Privacy","shield-check"),(.Updates,"Updates","refresh-ccw")]),
+        ("Advanced",[(.Diagnostics,"Connection","activity")])
+    ]
+}
+
+priv fn topic_links(s: State, mut v: ui.View<Msg>, p: Paint) {
+    for (group,pages) in topics() {
+        v.col(group,ui.Box { h: .Fixed { pt: 36.0 }, justify: .End, pad: ui.Insets { left: 10.0, bottom: 5.0 } }) { mut v =>
+            caption(mut v,"group",group,p.faint,12.0,1,true)
+        }
+        for (section,name,picture) in pages {
+            nav_icon(mut v,p,name,picture,name,if s.screen == .Models { section == .Models } else { s.settings == section },.Settings(section))
+        }
+    }
 }
 
 fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     line(mut v,"Models",p.text,28.0,1)
-    v.row("manual",ui.Box { gap: 8.0 }) { mut v =>
+    v.row("manual",ui.Box { gap: 8.0, align: .Center }) { mut v =>
         field(mut v,p,"name","Model identifier",s.model_input,.Model)
         action(mut v,p,"apply","Use model",.Primary,.SetModel)
     }
@@ -93,7 +113,7 @@ fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
                 if q != "" && !m.label.lower().contains(q) && !m.id.lower().contains(q) { continue }
                 shown += 1
                 let picked = m.id == s.model && m.provider == s.provider
-                nav(mut v,p,"model-$i",if picked { "✓  ${m.label}" } else { m.label.clone() },picked,.UseModel(i))
+                nav_icon(mut v,p,"model-$i","",m.label,picked,.UseModel(i),if picked { "check" } else { "" })
             }
         }
     }

@@ -433,7 +433,7 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     let card = surface(mut v,p,p.well)
     let title = v.style(ui.Style {
-        font: ui.Font.sized(14.0,1), color: .Some(p.text), text_align: .Some(.Left),
+        bg: .Some(ui.Color.clear()), font: ui.Font.sized(14.0,1), color: .Some(p.text), text_align: .Some(.Left),
         hover_bg: .Some(p.hover), radius: 7.0, pad: ui.Insets.xy(7.0,0.0), text_trim: .Cap,
     })
     for i in 0..order.len() {
@@ -444,13 +444,16 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
             let on = s.setup_models.enabled(id)
             let status = if !on { "Disabled" } else if row.ready { "Connected" } else { "Not connected" }
             let ink = if on && row.ready { p.green } else { p.dim }
-            let arrow = if expanded { "⌄" } else { "›" }
-            let chip = v.style(ui.Style { bg: .Some(p.hover), color: .Some(ink), font: ui.Font.sized(12.0,1),
-                radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
+            let chip = v.style(ui.Style { bg: .Some(p.hover), hover_bg: .Some(p.rim), radius: 6.0 })
             v.col("provider-$i",ui.Box { style: card, gap: 7.0, pad: ui.Insets.xy(9.0,6.0) }) { mut v =>
                 v.row("summary",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
                     v.button_box("expand",setup_name(row),.Fill,.Fixed { pt: 33.0 },title,.SetupModel(.Expand(id.clone())))
-                    v.button_box("status","$status   $arrow",.Hug,.Fixed { pt: 23.0 },chip,.SetupModel(.Expand(id.clone())))
+                    v.row("status",ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0,
+                        pad: ui.Insets.xy(8.0,0.0), style: chip }) { mut v =>
+                        v.on_click(.SetupModel(.Expand(id.clone())))
+                        caption(mut v,"state",status,ink,12.0,1,false)
+                        symbol(mut v,"chevron",if expanded { "chevron-down" } else { "chevron-right" },13.0,p.dim)
+                    }
                 }
                 if expanded {
                     rule(mut v,"rule",p)
@@ -459,6 +462,14 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
             break
         }
+    }
+}
+
+priv fn select_box(mut v: ui.View<Msg>, p: Paint, key: str, name: str, open: bool, w: ui.Sizing, style: ui.StyleId, move msg: Msg) {
+    v.row(key,ui.Box { w, h: .Fixed { pt: 32.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        caption(mut v,"value",name,p.text,14.0,0,true)
+        symbol(mut v,"chevron",if open { "chevron-up" } else { "chevron-down" },14.0,p.dim)
     }
 }
 
@@ -474,24 +485,22 @@ priv fn setup_select(s: State, d: SetupDefaults, which: SetupPicker, mut v: ui.V
         }
     }
     let open = s.setup_models.picker == which
-    let arrow = if open { "⌃" } else { "⌄" }
     let style = v.style(ui.Style {
-        bg: .Some(p.hover), hover_bg: .Some(p.select), pressed_bg: .Some(p.rim), color: .Some(p.text),
-        radius: 8.0, pad: ui.Insets.xy(10.0,0.0), text_align: .Some(.Left), font: ui.Font.sized(14.0,0), text_trim: .Cap,
+        bg: .Some(p.hover), hover_bg: .Some(p.select), pressed_bg: .Some(p.rim), radius: 8.0,
     })
     let slim = v.vp().w < 530.0
     let key = if provider { "onboarding-default-provider" } else { "onboarding-default-model" }
     let note = if provider { "Used for new chats in this project." } else { "You can switch models in each chat." }
     if slim {
         line(mut v,title,p.text,14.0,1)
-        v.button_box(key,"$name    $arrow",.Fill,.Fixed { pt: 32.0 },style,.SetupModel(.Menu(which)))
+        select_box(mut v,p,key,name,open,.Fill,style,.SetupModel(.Menu(which)))
     } else {
         v.row("setting",ui.Box { gap: 12.0, align: .Center }) { mut v =>
             v.col("label",ui.Box { gap: 4.0 }) { mut v =>
                 line(mut v,title,p.text,14.0,1)
                 paragraph(mut v,"detail",note,p.dim,13.0)
             }
-            v.button_box(key,"$name    $arrow",.Fixed { pt: 192.0 },.Fixed { pt: 32.0 },style,.SetupModel(.Menu(which)))
+            select_box(mut v,p,key,name,open,.Fixed { pt: 192.0 },style,.SetupModel(.Menu(which)))
         }
     }
     if !open { return }

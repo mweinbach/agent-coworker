@@ -1,0 +1,69 @@
+namespace desktop
+
+priv fn first_fault(view: (State, mut ui.View<Msg>) -> ()) -> str {
+    let w = ui.Scene.open<Msg>(256,400.0,300.0)
+    let host = ui.FakeShell {}
+    let _ = w.step_with(State {},mut host,ui.OutlineText {},view)
+    misplaced(w)
+}
+
+test "the layout check reports a label that hangs from the top, a tinted button, an unknown icon and a control under the window buttons" {
+    let hanging = first_fault({ s, mut v =>
+        let p = palette(s.dark)
+        let style = v.style(ui.Style { bg: .Some(p.hover), font: ui.Font.sized(13.0,1) })
+        v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => v.button_box("add","Choose folder",.Hug,.Fixed { pt: 30.0 },style,.New) }
+    })
+    assert hanging.contains("not centred")
+    let tinted = first_fault({ _, mut v =>
+        let style = v.style(ui.Style { font: ui.Font.sized(13.0,1), text_trim: .Cap })
+        v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => v.button_box("add","Choose folder",.Hug,.Fixed { pt: 30.0 },style,.New) }
+    })
+    assert tinted.contains("no background")
+    let blank = first_fault({ s, mut v =>
+        v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v => glyph(mut v,palette(s.dark),"show","panel-lfet","Hide sidebar",false,.Sidebar) }
+    })
+    assert blank.contains("no outline")
+    let covered = first_fault({ s, mut v => glyph(mut v,palette(s.dark),"show","panel-left","Hide sidebar",false,.Sidebar) })
+    assert covered.contains("window controls") == std.os.macos()
+}
+
+test "shared buttons keep their labels centred and expose one named control" {
+    let w = ui.Scene.open<Msg>(256,400.0,300.0)
+    let host = ui.FakeShell {}
+    let _ = w.step_with(State {},mut host,ui.OutlineText {},{ s: State, mut v =>
+        let p = palette(s.dark)
+        v.col("page",ui.Box { pad: ui.Insets.all(90.0) }) { mut v =>
+            action(mut v,p,"add","Choose folder",.Primary,.ChooseFolder)
+            action_icon(mut v,p,"back","arrow-left","Back",.Soft,.New)
+            glyph(mut v,p,"close","x","Close",false,.New)
+            nav_icon(mut v,p,"row","folder","Project files",true,.New,"check")
+        }
+    })
+    assert misplaced(w) == ""
+    assert semantic_ids_ok(w)
+    let tree = accessibility_tree(w)
+    for name in ["Choose folder","Back","Close","Project files"] { assert tree.contains(name) }
+    let .Some(back) = w.rect_of(ui.key("page").child("back")) else { assert false; return }
+    let .Some(mark) = w.rect_of(ui.key("page").child("back").child("icon")) else { assert false; return }
+    assert std.f32.abs(back.y+back.h/2.0-mark.y-mark.h/2.0) < 0.51
+}
+
+test "every icon in the generated list draws inside its square and an unknown name draws nothing" {
+    let ink = palette(true).text
+    for name in ICON_NAMES.split(" ") {
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,24.0,24.0),0)
+        trace_icon(name,mut c,24.0,ink)
+        assert c.len() > 0 && c.dropped() == 0
+    }
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,24.0,24.0),0)
+    trace_icon("not-an-icon",mut c,24.0,ink)
+    assert c.len() == 0
+}
+
+test "icon names used by the screens are in the generated list" {
+    let known = ICON_NAMES.split(" ")
+    for (_,pages) in topics() {
+        for (_,_,name) in pages { assert known.contains(name) }
+    }
+    for (title,_,_) in landing_hints(State {}) { assert known.contains(starter_symbol(title).0) }
+}

@@ -216,7 +216,7 @@ priv fn folder_browser(s: State, mut v: ui.View<Msg>, p: Paint, panel: bool) {
         }
     }
     if !panel {
-        let spec = field_style(mut v,p)
+        let spec = field_style(mut v,p,b.address.value == "")
         v.field("path","Project file or folder path",b.address.value,spec) { move value => .Project(.FilePath(move value)) }
         v.on_key(.Enter,ui.Mods {},s.address_intent())
         v.row("path-actions",ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -233,7 +233,7 @@ priv fn folder_browser(s: State, mut v: ui.View<Msg>, p: Paint, panel: bool) {
         let label = if s.pending_file_changes() { "Unsaved edits" } else { "Resume preview" }
         nav(mut v,p,"resume","$label  ·  ${shorten(file,if tight { 17 } else { 56 })}",false,.Navigate(.Preview))
     }
-    let spec = field_style(mut v,p)
+    let spec = field_style(mut v,p,b.filter.value == "")
     v.field("filter","Filter this folder",b.filter.value,spec) { move value => .Project(.FileFilter(move value)) }
     let count = b.visible_count()
     if count == 1 && !b.busy {
@@ -255,7 +255,7 @@ priv fn folder_browser(s: State, mut v: ui.View<Msg>, p: Paint, panel: bool) {
             let j = b.visible_entry(i)
             let entry = b.items[j]
             v.row_ix(j,ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                icon(mut v,p,"icon",if entry.folder { "folder" } else { "doc.text" })
+                icon(mut v,p,"icon",if entry.folder { "folder" } else { "file-text" })
                 nav(mut v,p,"open",shorten(entry.name,if tight { 24 } else { 74 }),entry.path == s.preview.path,entry.open_intent())
                 if !entry.folder {
                     if !tight { line(mut v,"${entry.bytes/1024} KiB",p.faint,12.0) }

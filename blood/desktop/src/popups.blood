@@ -324,8 +324,10 @@ fn dialog(mut v: ui.View<Msg>, p: Paint, key: str, title: str, width: f32, close
         v.key(.Escape,ui.Mods {},close())
         backdrop(mut v,p.scrim,close())
         v.col("place",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let panel = floating(mut v,p,16.0)
-            let inner = p.on(p.popup)
+            // Rust gives dialogs the page color and no outline.
+            let sheet = Paint { popup: p.bg, edge: if p.contrast { p.edge } else { p.bg }, ..p }
+            let panel = floating(mut v,sheet,16.0)
+            let inner = p.on(p.bg)
             v.col("card",ui.Box { w: .Fixed { pt: std.num.min(width,vp.w-32.0) }, h: .Hug, max_h: vp.h-48.0, style: panel, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
                 v.row("title",ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
                     caption(mut v,"text",title,p.text,16.0,1,true)

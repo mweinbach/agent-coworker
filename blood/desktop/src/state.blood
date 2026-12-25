@@ -266,8 +266,9 @@ fn State.act(mut s: State, move msg: Msg) {
         if msg is .ChangeBlock(_) | .GridMove(_,_) | .WalkCells(_,_) | .EditEmpty(_,_) | .Sheet(_) | .CommitEdit { return }
         if msg is .Text { input, .. } && input is .Formula | .Preview { return }
     }
-    if s.drawer && msg is .Navigate(_) | .Select(_) | .Workspace(_) | .Settings(_) | .New | .ChooseFolder {
+    if msg is .Navigate(_) | .Select(_) | .Workspace(_) | .Settings(_) | .New | .ChooseFolder {
         s.drawer = false
+        s.chrome.rail_over = false
     }
     match move msg {
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }

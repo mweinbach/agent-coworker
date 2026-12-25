@@ -31,7 +31,7 @@ fn AllWindows.at(d: AllWindows, id: u64) -> Option<u64> {
 fn window_of(id: str) -> Option<u64> {
     if !id.starts_with("desktop-") { return .None }
     let parts = id.split("-")
-    let n = std.num.parse_u64(parts[parts.len()-1]) catch { _ => return .None }
+    let n = std.num.parse_u64(parts[parts.len()-1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
     .Some(n/SPAN)
 }
 
@@ -90,7 +90,7 @@ fn AllWindows.close(mut d: AllWindows, i: u64) {
         d.small[i].generated_texture = ui.ImageId.none()
         return
     }
-    let _ = try d.small.remove(i)
+    let _ = d.small.try_remove(i)
 }
 
 priv fn AllWindows.keep_draft(mut d: AllWindows, i: u64) {
@@ -155,11 +155,11 @@ fn AllWindows.from_overview(mut d: AllWindows, i: u64, move msg: Msg) {
         .Window(.Open(id)) => d.main.act(.Select(id))
         .Window(.Fresh) => d.main.act(.New)
         .Window(.QuitAll) => { d.main.act(.Quit); return }
-        .Window(.Quick) => { let _ = try d.small.remove(i); d.open(.Quick,""); return }
+        .Window(.Quick) => { let _ = d.small.try_remove(i); d.open(.Quick,""); return }
         .Window(.ToMain) | .Quit => {}
         _ => return
     }
-    let _ = try d.small.remove(i)
+    let _ = d.small.try_remove(i)
 }
 
 /// The same buttons when the app was started as one of the small windows and there is no other.
@@ -258,11 +258,11 @@ fn AllWindows.settle(mut d: AllWindows) -> bool {
                 d.main.prompt = d.small[i].prompt.clone()
                 d.main.questions = d.small[i].questions.clone()
             }
-            let _ = try d.small.remove(i)
+            let _ = d.small.try_remove(i)
             dirty = true
             continue
         }
-        if away || (!d.small[i].busy() && d.small[i].prompt.is_none()) { let _ = try d.small.remove(i); continue }
+        if away || (!d.small[i].busy() && d.small[i].prompt.is_none()) { let _ = d.small.try_remove(i); continue }
         if d.small[i].prompt is .Some(q) && q.ticket != d.small[i].chrome.asked { d.small[i].chrome.unseen = false; dirty = true }
         i += 1
     }

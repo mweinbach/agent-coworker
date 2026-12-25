@@ -114,7 +114,7 @@ priv fn State.remove_tab(mut s: State, tab: RailTab) {
     }
     for i in 0..s.chrome.rail.len() {
         if s.chrome.rail[i] != tab { continue }
-        let _ = try s.chrome.rail.remove(i)
+        let _ = s.chrome.rail.try_remove(i)
         if s.chrome.tab != tab { return }
         if s.chrome.rail.is_empty() {
             s.chrome.rail = [.Files]

@@ -1,5 +1,6 @@
 /// Native Cowork using Blood's ui and the same WebSocket protocol as Rune.
-/// This window has one workspace connection. Changing folders starts another server.
+/// The main window and the small ones (quick chat, one chat, the overview) share one
+/// workspace connection. Changing folders starts another server.
 /// Scenes share the live draw and event handlers and never start or attach to a server.
 /// Office page preview is a read-only snapshot. The block and cell editors
 /// keep their own selection, navigation, formulas and unsaved changes.
@@ -263,7 +264,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
 }
 
 /// Does what the reducer asked for outside the window.
-fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process } {
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)

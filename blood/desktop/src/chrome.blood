@@ -121,12 +121,12 @@ fn State.toast(mut s: State, move t: Toast) {
     let stay: u64 = if t.tone == .Bad { 12 } else if t.undo != "" { 8 } else { 5 }
     t.until = s.chrome.now+stay
     s.close_toast(t.key)
-    if s.chrome.toasts.len() >= MAX_TOASTS { let _ = try s.chrome.toasts.remove(0) }
+    if s.chrome.toasts.len() >= MAX_TOASTS { let _ = s.chrome.toasts.try_remove(0) }
     s.chrome.toasts.push(move t)
 }
 
 priv fn State.close_toast(mut s: State, key: str) {
-    for i in 0..s.chrome.toasts.len() { if s.chrome.toasts[i].key == key { let _ = try s.chrome.toasts.remove(i); return } }
+    for i in 0..s.chrome.toasts.len() { if s.chrome.toasts[i].key == key { let _ = s.chrome.toasts.try_remove(i); return } }
 }
 
 /// Moves the clock and takes old notices away. Says whether something on the screen changed.
@@ -239,8 +239,7 @@ fn seconds_of(stamp: str) -> u64 {
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
     if s.chrome.toasts.is_empty() && !plain { return }
-    let style = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("toasts",ui.Box { h: .Fill, style, align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+    v.col("toasts",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
         for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
         if plain { message_card(s,mut v,p) }
     }

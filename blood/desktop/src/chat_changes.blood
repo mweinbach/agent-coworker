@@ -93,7 +93,7 @@ priv fn State.show_change(mut s: State, c: ChatChange) {
         .Unread => s.chats[at].unread = on
         .Archived => s.chats[at].archived = on
         .Section => s.chats[at].section = c.value.clone()
-        .Delete => { let _ = try s.chats.remove(at); s.chrome.gone.push(c.chat.clone()) }
+        .Delete => { let _ = s.chats.try_remove(at); s.chrome.gone.push(c.chat.clone()) }
     }
 }
 
@@ -146,7 +146,7 @@ fn State.drop_section(mut s: State, id: str) {
     let data = loose.object([("projectId",loose.text(s.chrome.space)),("sectionId",loose.text(id))])
     if s.issue("thread/section/delete",data,"","$NEW_SECTION$id ") {
         let at: u64 = 0
-        while at < s.chrome.sections.len() { if s.chrome.sections[at].id == id { let _ = try s.chrome.sections.remove(at) } else { at += 1 } }
+        while at < s.chrome.sections.len() { if s.chrome.sections[at].id == id { let _ = s.chrome.sections.try_remove(at) } else { at += 1 } }
         for c in mut s.chats { if c.section == id { c.section = "" } }
     }
 }

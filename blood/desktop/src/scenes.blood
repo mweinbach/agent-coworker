@@ -121,7 +121,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -317,7 +317,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.shell_scene(name) { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -667,7 +667,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let idle = host.presented
             for _ in 0..4 { let _ = w.step_with(state,mut host,ui.OutlineText {},draw) }
             if host.presented != idle { std.sys.Stdio.eprintln("Unexpected idle redraw in $name."); return 1 }
-            if !state.error.is_empty() && !(name is "reconnecting" | "credential-error") {
+            if !state.error.is_empty() && !(name is "reconnecting" | "credential-error" | "server-failed") {
                 std.sys.Stdio.eprintln("Could not load $name. ${state.error}")
                 return 1
             }
@@ -720,7 +720,7 @@ priv fn verify_first_window() -> bool needs { MainThread } {
             slot.session.scene.input_with(mut d.main,.Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } },draw,on_scene)
         } else {
             if !semantic_ids_ok(slot.session.scene) || tree.contains("New chat") || tree.contains("Absolute folder path") { return false }
-            let key = footer.child(button)
+            let key = if button == "skip" { in_window("setup-skip").child("place").child("card").child("footer").child("skip") } else { footer.child(button) }
             let .Some(box) = slot.session.scene.rect_of(key) else { return false }
             let x = box.x + box.w*0.5
             let y = box.y + box.h*0.5

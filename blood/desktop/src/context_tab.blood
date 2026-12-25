@@ -78,7 +78,7 @@ priv fn State.keep_run(mut s: State, v: std.json.Value) {
     let next = Run { id: id.clone(), name: shorten(string(v,"name"),160), state: if outcome != "" { outcome } else if problem != "" { "failed" } else { "running" }, phase: shorten(loose.text_at(v,"currentPhase") ?? "",160),
         steps: move steps, log: strings(v,"logs",40), cost: usage_usd(v,"spentUsd"), problem }
     for old in mut s.chrome.facts.runs { if old.id == id { old = move next; return } }
-    if s.chrome.facts.runs.len() >= MAX_RUNS { let _ = try s.chrome.facts.runs.remove(0) }
+    if s.chrome.facts.runs.len() >= MAX_RUNS { let _ = s.chrome.facts.runs.try_remove(0) }
     s.chrome.facts.runs.push(move next)
 }
 

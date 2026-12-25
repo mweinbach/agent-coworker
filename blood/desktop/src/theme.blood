@@ -30,6 +30,10 @@ enum Accent { KhakiSand, OchreAmber, BurntOrange }
 /// The names in the Rust settings file.
 fn Accent.id(a: Accent) -> str { match a { .KhakiSand => "khaki-sand", .OchreAmber => "ochre-amber", .BurntOrange => "burnt-orange" } }
 fn Accent.label(a: Accent) -> str { match a { .KhakiSand => "Khaki Sand", .OchreAmber => "Ochre Amber", .BurntOrange => "Burnt Orange" } }
+/// The window mixes light, not color values. These shares look like Rust's 0.56 and 0.32.
+const SCRIM_DARK: f32 = 0.68
+const SCRIM_LIGHT: f32 = 0.53
+
 const ACCENTS: [Accent; 3] = [.KhakiSand,.OchreAmber,.BurntOrange]
 
 /// Accent, filled button, send button and focus ring.
@@ -82,7 +86,7 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
         text: color(0xf5f4ef), dim: color(0xb5b3ab), faint: color(0xa9a79f), hover: wash(0xffffff,veil), select: wash(0xffffff,0.08),
         green: color(0x5ecc7e), danger: color(0xf99e9a), warning: color(0xf3b01d), info: color(0x6aacfa),
         input: color(0x30302e), popup: color(0x30302e), soft: wash(0xffffff,0.08), pressed: wash(0xffffff,0.10),
-        hairline: wash(0xffffff,0.07), edge: wash(0xffffff,0.11), edge_strong: wash(0xffffff,0.18), scrim: wash(0,0.56), code: wash(0,0.30),
+        hairline: wash(0xffffff,0.07), edge: wash(0xffffff,0.11), edge_strong: wash(0xffffff,0.18), scrim: wash(0,SCRIM_DARK), code: wash(0,0.30),
     }
     if dark {
         if contrast {
@@ -100,7 +104,7 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
         green: color(0x17703a), danger: color(0xb03434), warning: color(0x8a5a00), info: color(0x005cc0),
         input: color(0xffffff), popup: color(0xffffff), soft: wash(base,0.06), pressed: wash(base,0.09),
         hairline: wash(base,if contrast { 0.24 } else { 0.08 }), edge: wash(0x1f1f1c,if contrast { 0.34 } else { 0.12 }),
-        edge_strong: wash(0x1f1f1c,if contrast { 0.50 } else { 0.22 }), scrim: wash(base,0.32), code: wash(base,0.04),
+        edge_strong: wash(0x1f1f1c,if contrast { 0.50 } else { 0.22 }), scrim: wash(base,SCRIM_LIGHT), code: wash(base,0.04),
         ..shared
     }
 }

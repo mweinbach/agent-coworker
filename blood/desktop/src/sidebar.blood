@@ -65,7 +65,7 @@ fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, chosen: bool, left: f32, mo
     }
 }
 
-fn side_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg, muted: bool = false) {
+priv fn side_link(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chosen: bool, move msg: Msg, muted: bool = false) {
     side_row(mut v,p,key,chosen,10.0,move msg) { mut v =>
         let ink = if muted { p.dim } else { p.text }
         symbol(mut v,"icon",name,18.0,ink)

@@ -48,9 +48,9 @@ An unspecified home uses
 `COWORK_HOME_OVERRIDE`, then `~/.cowork-blood-desktop`. The preview does not adopt or migrate the
 shipping profile. Project history, theme and a small preference allowlist live in
 `desktop-preferences.json` inside that directory. The server owns transcripts, provider
-state and models. One process opens one window. Switching projects
-restarts its worker. A quick chat, utility or thread window can be launched
-separately. Keep each profile isolated while comparing different builds.
+state and models. One process has one main window and any number of small ones:
+quick chat, a single chat and the overview. They share the main window's server.
+Switching projects restarts it. Keep each profile isolated while comparing different builds.
 
 Pass `--memory review` to let a model use memory and present proposed writes
 for approval. Only `--memory auto` permits automatic writes. Memory defaults
@@ -65,8 +65,8 @@ the earlier folder picker also gets the guide once. **Get started** walks
 through five pages.
 
 1. Review where the assistant works and what the guide will do.
-2. Pick a workspace. Use **Choose folder**, choose a recent project or expand
-   **Enter folder path**. Wait for **Ready**. The server starts in that folder.
+2. Pick a workspace. Use **Choose folder** or choose a recent project. Where the
+   system has no folder dialog, type the path. Wait for **Ready**. The server starts in that folder.
 3. Expand a provider. Review its access, then follow the connection steps.
    Closing the dialog never accepts a grant. Settings can reopen the provider
    page on its own later, including from a quick chat.
@@ -91,12 +91,14 @@ Cowork never opens the working directory simply because the window launched
 there.
 
 **Add project folder…** opens the system folder chooser. The project list also
-accepts a full path. Each project has its own chats, drafts and files. **Manage**
-can remove a recent folder shortcut without deleting any files or history.
-Use **Files** in the toolbar or under the active project. Wide windows open the
-folder beside the conversation. Narrow windows use the full file browser. Use
-the folder filter or enter a project-relative path. Select a file to preview
-it, or choose **Attach** to include it in a draft. Choosing files for starter
+accepts a full path. Each project has its own chats, drafts and files. A right
+click on a project reveals it, moves it, shows its archived chats or removes the
+shortcut without deleting any files or history. A right click on a chat pins,
+renames, archives or deletes it, moves it to a section or opens it in its own window.
+The button at the right end of the title bar opens the column with the **Files**,
+**Context** and **Sources** tabs. It stands beside the chat, or lies over a window
+narrower than 720 points. A file opens in a tab of its own, which can fill the
+window. A right click on a file attaches, renames or reveals it. Choosing files for starter
 ideas only uses filenames. It never attaches their contents.
 
 An explicit `--dir` selects that folder. Otherwise automatic startup can reuse
@@ -200,10 +202,10 @@ resolved attempt. The button requires tools and a server that advertised
 * **New chat** shows starter suggestions, a workspace switcher and the message
   composer. Pick a folder with **Add project folder…** or open **Chats** to
   return to quick conversations. Open the palette for File commands, recent
-  projects and chat actions. **Files** stays next to chat at 1260 points and up.
-* The sidebar lists projects, pinned and archived chats, search and settings.
-  Narrow windows open the sidebar as a drawer. The search screen supports
-  keyboard selection and shortcuts to the first nine matching conversations.
+  projects and chat actions.
+* The sidebar lists pinned chats, projects, their sections and chats, and those that
+  need an answer. Drag its edge to make it 210 to 420 points wide. Narrow windows open
+  it as a drawer. The palette and the search lie over the window and take the arrow keys and Enter.
 * The transcript uses a virtual list with bounded history, streaming deltas,
   tool and reasoning details, Markdown, copy actions, and a reader for longer
   messages. The UI indicates when the retained feed hits its display budget.
@@ -246,13 +248,14 @@ the installed Blood host.
 | Command O, Shift Command P, Command R | Choose folder, manage projects, refresh |
 | Command K, Shift Command F | Open the palette or search chats |
 | Arrow keys, Enter, Command 1–9 | Navigate and open filtered results |
-| Command B, Shift Command B | Sidebar or project files |
+| Command B, Shift Command B | Sidebar or the column on the right |
+| Shift Command Space | Quick chat from any app, on macOS and Windows |
 | Command comma, Shift Command K | Settings or tools |
 | Shift Command O | Attach a project file |
 | Command Enter, Command period | Send or stop the current turn |
 | Command S, Shift Command S | Save an edited copy |
 | Command Z, Shift Command Z, Command Y | Undo or redo document edits |
-| Command equals, minus, zero | Zoom in, zoom out or reset a preview |
+| Command equals, minus, zero | Size of the whole window, or of a maximized preview |
 | Escape | Exit a reader, dismiss a message or leave a secondary screen |
 | Command W, Command Q | Request close through the unsaved-work guard |
 
@@ -308,6 +311,9 @@ usage-models usage-limit usage-error project-picker settings-defaults
 first-launch setup-project setup-workspace-ready setup-provider setup-provider-permission
 setup-provider-expanded setup-defaults setup-starters project-files project-home
 chat-files-pane setup-dismiss home-no-project guided-setup
+sidebar-sections sidebar-asks rename-chat chat-menu chat-menu-sections project-menu link-question
+delete-chat new-section trash-file rail-context rail-sources helper-details notices server-failed
+chat-gone overview-chats
 ```
 
 `--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline

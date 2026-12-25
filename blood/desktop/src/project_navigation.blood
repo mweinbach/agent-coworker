@@ -64,7 +64,7 @@ fn State.remember_spot(mut s: State, page: Page, chat: str) {
         s.project_nav.forward.clear()
         return
     }
-    if s.project_nav.back.len() >= 64 { let _ = try s.project_nav.back.remove(0) }
+    if s.project_nav.back.len() >= 64 { let _ = s.project_nav.back.try_remove(0) }
     s.project_nav.back.push(Spot { page: s.screen, chat: s.active.clone() })
     s.project_nav.forward.clear()
 }
@@ -83,10 +83,10 @@ priv fn State.step_page(mut s: State, forward: bool) {
         if s.screen != to.page || s.active != to.chat { return }
     }
     if forward {
-        let _ = try s.project_nav.forward.pop()
+        s.project_nav.forward.truncate(s.project_nav.forward.len()-1)
         if !gone { s.project_nav.back.push(move here) }
     } else {
-        let _ = try s.project_nav.back.pop()
+        s.project_nav.back.truncate(s.project_nav.back.len()-1)
         if !gone { s.project_nav.forward.push(move here) }
     }
 }

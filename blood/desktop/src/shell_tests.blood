@@ -186,3 +186,10 @@ test "a notice lies above the composer, and at the bottom where there is none be
         }
     }
 }
+
+test "every active screen that Rust can show has a scene here" {
+    let names = scene_names()
+    for name in ["default","light","dark","settings","chat","chat-demo","activity","insights","genui","handoff","comparison","comparison-csv","sheet-editor","word","word-editor","slides-editor","file-starters","quick-chat","thread-window","utility"] {
+        assert(names.contains(name))
+    }
+}

@@ -6,6 +6,8 @@ prose
 prose-streaming
 charts
 chat-demo
+handoff
+comparison
 trace-collapsed
 trace-expanded
 trace-step

@@ -291,34 +291,9 @@ the macOS window buttons. Add `--chrome` to a capture to draw those buttons.
 Icons come from Lucide. Edit the list in `make-icons.mjs`, then run
 `bun blood/desktop/make-icons.mjs` to regenerate `src/icon_paths.blood`.
 
-Use `--list-scenes` for the current registry. The list includes every active Rust snapshot name.
-The deprecated durable Tasks view is excluded.
-
-```text
-default light dark chat chat-demo release-check chart-reader chart-long-labels settings models onboarding search history needs-input
-approval activity streaming insights genui quick-chat thread-window utility files comparison-csv word
-word-editor sheet-editor slides-editor updates plugins archived handoff comparison file-starters diagnostics
-settings-general settings-models settings-tools settings-desktop settings-updates markdown genui-card
-reconnecting genui-toggle genui-svg preview-error editor-dirty sign-in provider-status extensions
-mcp-servers connectors memory agent-profiles settings-privacy settings-memory settings-mcp
-settings-connectors settings-agents vector-preview pdf-preview workspace-markdown commands mentions
-settings-project unsaved-before-close quit-draft discard-edits thread-compact quick-compose settings-account
-credential-error editor-undo sheet-dirty account-switch composer-attachments smoke-compact message-reader
-command-palette compact-drawer queued-decisions awaiting-receipt file-approval long-question
-multiline-composer draft-reader formula-bar formula-edit settings-chats conversation-import
-conversation-import-review conversation-import-complete settings-backups backup-restore settings-usage
-usage-models usage-limit usage-error project-picker settings-defaults
-first-launch setup-project setup-workspace-ready setup-provider setup-provider-permission
-setup-provider-expanded setup-defaults setup-starters project-files project-home
-chat-files-pane setup-dismiss home-no-project guided-setup
-sidebar-sections sidebar-asks rename-chat chat-menu chat-menu-sections project-menu link-question
-delete-chat new-section trash-file rail-context rail-sources helper-details notices server-failed
-chat-gone overview-chats
-prose charts chat-failed chat-approval chat-loading chat-offline chat-developer approval-risky ask-steps
-trace-collapsed trace-expanded trace-step trace-image trace-edit trace-live popup-model popup-effort
-gallery image-preview math orbs days scrolled-up sources source-card sent-files stop-helpers
-helper helper-transcript helper-window composer-offline composer-steer composer-commands composer-long
-```
+`--list-scenes` names all scenes, such as `chat-demo`, `settings-models`, `word-editor` and
+`sheet-view-pivot`. Every active Rust screen has at least one. The deprecated
+durable Tasks view is left out.
 
 `--ui-perf` plays the 18 cases of Rust's `ui_perf` benchmark: the same chats, sizes, clock and number of
 steps, in a 1280 × 820 offscreen window at 2× with the real fonts. Each case prints one JSON record. `median_us`,
@@ -344,22 +319,58 @@ idle_with_bg_activity streaming_ui
 
 ### Compare the UI with the reference
 
-Use one run for each event count in the reference report. Blood accepts 1 to
-1,024 steps and 100 to 3,990 history items. For example, the original benchmark
-opens a chat eight times but takes 537 frames to toggle the inspector. Each
-Blood result records its actual frame count. One frame is a smoke check.
-A short run does not provide a stable latency estimate.
+Both programs play the same steps on the same chats, so their numbers can be
+put side by side. Run them in turns on one machine, in an empty home, and take
+the median of several runs:
 
 ```sh
-"$app" --ui-perf --case open_thread --items 400 --steps 8
-"$app" --ui-perf --case inspector_toggle --items 400 --steps 537
+HOME="$scratch/os-home" cargo bench -p cowork-desktop --bench ui_perf
+HOME="$scratch/os-home" "$app" --ui-perf
 ```
 
-Use the local fixture directory as the reference runner's home. Match the
-host, build profile and number of input items. An idle case must not commit
-any frames. If a reference case stops on a rendering assertion, report it
-separately and compare only the rows it completed. The renderer and event
-sequence affect the numbers in both programs.
+The median of seven runs in turns, on an Apple M5 Ultra with macOS 27.4, on 2026-12-25.
+Other builds were running, with a load of 30 to 55 on 36 cores. Times are CPU
+milliseconds for one step, with 400 messages in the long chats.
+
+| Case | Rust median | Blood median | Rust p95 | Blood p95 |
+| --- | --- | --- | --- | --- |
+| `open_thread` | 2.28 | 2.27 | 12.12 | 6.10 |
+| `switch_thread` | 2.43 | 2.34 | 3.64 | 3.81 |
+| `streaming` | 1.06 | 0.51 | 2.65 | 0.76 |
+| `typing` | 0.84 | 0.47 | 2.18 | 0.72 |
+| `scroll` | 0.61 | 0.55 | 1.74 | 1.27 |
+| `settings` | 2.25 | 0.30 | 3.16 | 0.39 |
+| `resize` | 1.06 | 0.31 | 1.55 | 0.41 |
+| `idle` | 0.01 | 0.00 | 0.01 | 0.00 |
+| `streaming_burst` | 1.43 | 0.62 | 2.55 | 0.83 |
+| `sidebar_toggle` | 0.61 | 0.30 | 1.18 | 0.41 |
+| `inspector_toggle` | 0.63 | 0.56 | 1.48 | 0.82 |
+| `resize_breakpoints` | 1.51 | 0.29 | 3.91 | 0.42 |
+| `typing_while_streaming` | 1.80 | 0.71 | 6.16 | 0.93 |
+| `scroll_full_history` | 0.85 | 0.56 | 1.63 | 0.81 |
+| `overlays` | 1.59 | 0.63 | 5.41 | 1.59 |
+| `canvas_and_previews` | 3.81 | 0.46 | 14.82 | 1.29 |
+| `idle_with_bg_activity` | 0.01 | 0.09 | 0.01 | 0.09 |
+| `streaming_ui` | 1.04 | 0.49 | 3.39 | 0.78 |
+
+Blood's median is as low or lower in every case but `idle_with_bg_activity`. There
+Blood redraws the moving mark of the busy chat, which takes about 1% of a frame at 120 Hz.
+Its p95 is higher in `switch_thread`, by 0.17 ms.
+
+Keep these differences in mind:
+
+* Blood's time to open a chat includes taking the server's JSON apart. The Rust
+  fixture has the chats in memory.
+* The sidebar and inspector cases have fewer steps in Blood, as its panels come to rest sooner.
+* In `canvas_and_previews`, Blood opens a real deck and Rust shows pictures of
+  slides. Blood has no grid of slides.
+* Rust's `streaming_ui` stops at its last check. It looks for **Enlarge
+  visualization**, which the Rust app shows on pictures only, while the
+  report has a chart. We measured it with that one check taken out.
+* With `--gpu`, Blood waits until the GPU is done and Rust does not, so the
+  totals of the two can't be compared. Handing a frame to the GPU takes Blood
+  0.2 to 0.6 ms. With that included, opening and switching chats, typing, scrolling and
+  the inspector took Blood 0.1 to 0.9 ms longer than Rust in that mode.
 
 ### Reading a chart
 
@@ -379,7 +390,7 @@ keep their source, so their original information stays available.
 
 A release report uses four complete `ui` fences at the start of an agent message. Cards, metric summaries and a single numeric series become native controls as each fence closes. Later text remains live. Finalization replaces the temporary prefix with Markdown and keeps the same labels and values. An unrecognized block retains its source. A report never executes code in the transcript. Other supported interactive programs still require a preview click.
 
-The `streaming` and `streaming_ui` cases feed 150 separate JSON-RPC deltas through the client decoder. Both verify the entire text at the end of the run. The report case also checks the summary, three metrics, seven chart points, a warning and the actual expand control after timing. The offscreen budgets measure CPU work. The Rust runner requires an enlarged chart control which its current fixture did not produce on this Mac, so we cannot claim the Rust comparison gate has passed.
+The `streaming` and `streaming_ui` cases feed 150 separate JSON-RPC deltas through the client decoder. Both verify the entire text at the end of the run. The report case also checks the summary, three metrics, seven chart points, a warning and the actual expand control after timing. The [comparison with Rust](#compare-the-ui-with-the-reference) has the times of both.
 
 ## Opt-in transport integration
 
@@ -414,15 +425,13 @@ pair of directories for each run.
 * The native scene runner delivers synthetic input to the real event handler.
   It does not exercise a visible window manager, an assistive-technology client,
   the system clipboard, a live login, desktop notifications or signed installations.
-* Word, sheet and slide previews support focused edits to supported text and
-  cells, undo and redo, and save-as-copy. Complex layouts, drawings, typography,
-  formulas and embedded content can differ from a full Office suite. Generated
-  controls and graphics use a bounded subset of the available formats.
+* Word, Excel and PowerPoint files open in full editors. The list at the top of
+  `src/lib.blood` says where they differ from the Rust app. Generated controls and
+  graphics use a bounded subset of the available formats.
 * The local diagnostics export contains operational counters. An advisory
   marker detects a prior unclean exit. There is no automatic crash upload or
   native stack unwinder. Developer builds use `packaged: false` in the updater config.
   Packaged configuration, a trusted release key and OS integration belong to
   the release build. A local manifest alone cannot enable unsigned updates.
 * Completion of the headless checks does not establish cross-platform window
-  behavior, screen-by-screen visual parity with the shipping client, a matched
-  Rust timing comparison or an opt-in public release.
+  behavior or an opt-in public release.

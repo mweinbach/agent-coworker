@@ -453,7 +453,7 @@ priv fn form_text_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: ma
         v.on_key(.Tab,ui.Mods { shift: true },form_msg(.Key { form, key: .Tab, mods: ui.Mods { shift: true }, text: "" }))
         return
     }
-    let style = v.style(ui.Style { color: .Some(ink), caret_ink: .Some(pen.p.accent), font: form_font(c.look), pad: ui.Insets.xy(4.0,0.0), text_align: .Some(match c.text_align { .Left => .Left, .Center => .Center, .Right => .Right }) })
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ink), caret_ink: .Some(pen.p.accent), font: form_font(c.look), pad: ui.Insets.xy(4.0,0.0), text_align: .Some(match c.text_align { .Left => .Left, .Center => .Center, .Right => .Right }) })
     // An empty field of the library shows its name, which a form never does.
     v.text_field("text",if field.line.value == "" { " " } else { c.name.clone() },field.line,ui.FieldSpec { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style, font: .Some(form_font(c.look)) }) { move change => form_msg(.Typed { form, control: id, change: move change }) }
     v.on_input() { move e =>

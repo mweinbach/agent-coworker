@@ -121,7 +121,7 @@ priv fn code_find(c: Coder, mut v: ui.View<Msg>, p: Paint) {
         v.row("query",ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: FILLED_FIELD }, style: frame, align: .Center, pad: ui.Insets { left: 10.0, right: 2.0 } }) { mut v =>
             symbol(mut v,"icon","search",15.0,p.dim)
             let empty = c.query.value == ""
-            let style = v.style(ui.Style { color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 4.0 } })
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets { left: 6.0, right: 6.0, top: 4.0, bottom: 4.0 } })
             v.text_field("text","Find in this module",c.query,ui.FieldSpec { h: .Fixed { pt: 28.0 }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(.Macro(.Coder(.Query(move change)))) }
             v.on_key(.Enter,ui.Mods {},code_msg(.Step(true)))
             v.on_key(.Enter,ui.Mods { shift: true },code_msg(.Step(false)))

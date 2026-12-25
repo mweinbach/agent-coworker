@@ -115,7 +115,7 @@ fn State.desktop_page_scene(mut s: State, name: str) -> bool {
     }
     match name {
         "settings-desktop-shortcut" => { s.pages.shortcut = Recorder { on: true, problem: "Add ⌘, ⌃ or ⌥ to the shortcut." }; s.pages.options.shortcut_on = true }
-        "settings-privacy-traces" => { s.pages.options.channels = [.Traces,.Crashes]; s.pages.ask = .FullTraces }
+        "settings-privacy-traces" => { s.pages.options.channels = [.Traces,.Crashes]; s.act(ask_for_payloads()) }
         "settings-experiments" => s.pages.options.flags.insert("workflows",true)
         "settings-list" => s.pages.list_open = true
         _ => {}

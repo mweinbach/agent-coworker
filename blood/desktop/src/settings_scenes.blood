@@ -1,0 +1,68 @@
+/// Scenes of the settings pages that show what the server has.
+namespace desktop
+
+const SERVER_PAGE_SCENES: str = """
+settings-models
+settings-models-key
+settings-models-form
+settings-models-studio
+settings-models-list
+settings-models-new
+settings-models-offline
+settings-behavior
+settings-behavior-question
+"""
+
+priv fn scene_value(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
+
+fn State.server_page_scene(mut s: State, name: str) -> bool {
+    if !SERVER_PAGE_SCENES.lines().contains(name) { return false }
+    s.screen = .Settings
+    s.settings = if name.starts_with("settings-models") { .Models } else { .Defaults }
+    s.models(scene_value(CATALOG_SCENE))
+    s.signin_methods(scene_value(METHODS_SCENE))
+    s.statuses(scene_value(STATUS_SCENE))
+    s.defaults = Defaults { provider: "anthropic", model: "claude-sonnet-4-5", loaded: true, config: scene_value(CONFIG_SCENE) }
+    s.fill_forms()
+    s.next_model = ""
+    match name {
+        "settings-models-key" => s.act(.Set(.Models(.Open("openai"))))
+        "settings-models-form" => s.act(.Set(.Models(.Open("bedrock"))))
+        "settings-models-studio" => {
+            s.act(.Set(.Models(.Open("lmstudio"))))
+            s.pages.models.studio = .Some(StudioReport { installed: true, running: true, url: "http://127.0.0.1:1234" })
+        }
+        "settings-models-list" => s.act(.Set(.Models(.Manage("google"))))
+        "settings-models-new" => s.pages.ask = .NewProvider
+        "settings-models-offline" => s.link = .Offline
+        "settings-behavior-question" => s.act(ask_first("Enable YOLO mode","Enable YOLO mode? The agent will run shell commands on your machine without asking for approval and without the OS sandbox. Commands get full file and network access, and the server will restart to apply this change.","Enable",true,.Set(.Behavior(.Yolo))))
+        _ => {}
+    }
+    s.pending.clear()
+    s.effects.clear()
+    true
+}
+
+priv const CATALOG_SCENE: str = r#"{"all":[
+{"id":"openai","name":"OpenAI","defaultModel":"gpt-5.4","models":[{"id":"gpt-5.4","displayName":"GPT-5.4","reasoning":{"defaultEffort":"medium"}},{"id":"gpt-5.4-mini","displayName":"GPT-5.4 mini"},{"id":"gpt-5.4-nano","displayName":"GPT-5.4 nano","enabled":false}]},
+{"id":"anthropic","name":"Anthropic","defaultModel":"claude-sonnet-4-5","models":[{"id":"claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"},{"id":"claude-opus-4-5","displayName":"Claude Opus 4.5"}]},
+{"id":"google","name":"Google","defaultModel":"gemini-3-pro","models":[{"id":"gemini-3-pro","displayName":"Gemini 3 Pro","reasoning":{"defaultEffort":"high"},"runtimeOptions":{"compaction":"auto"}},{"id":"gemini-3-flash","displayName":"Gemini 3 Flash"},{"id":"my-tuned-model","displayName":"my-tuned-model","runtimeOptions":{"source":"custom"}},{"id":"gemini-2.5-pro","displayName":"Gemini 2.5 Pro","enabled":false}]},
+{"id":"bedrock","name":"AWS Bedrock","defaultModel":"","models":[]},
+{"id":"lmstudio","name":"LM Studio","defaultModel":"","models":[{"id":"qwen3-8b","displayName":"Qwen3 8B"},{"id":"gemma-3-12b","displayName":"Gemma 3 12B"}]},
+{"id":"codex-cli","name":"Codex CLI","defaultModel":"gpt-5.4","models":[{"id":"gpt-5.4","displayName":"GPT-5.4"}]},
+{"id":"claude-sdk","name":"Claude Code","defaultModel":"sonnet","models":[]}],
+"connected":["openai","anthropic"],"default":{}}"#
+
+priv const METHODS_SCENE: str = r#"{"methods":{
+"openai":[{"id":"api_key","type":"api","label":"API key"}],"anthropic":[{"id":"api_key","type":"api","label":"API key"}],
+"google":[{"id":"api_key","type":"api","label":"API key"},{"id":"exa_api_key","type":"api","label":"Exa API key"}],
+"lmstudio":[{"id":"api_key","type":"api","label":"API token"}],
+"bedrock":[{"id":"aws_profile","type":"api","label":"AWS profile","fields":[{"id":"profile","label":"Profile"},{"id":"region","label":"Region","required":false,"placeholder":"us-east-1"}]},{"id":"aws_keys","type":"api","label":"AWS access keys","fields":[{"id":"accessKeyId","label":"Access key ID"},{"id":"secretAccessKey","label":"Secret access key","kind":"password","secret":true}]}]}}"#
+
+priv const STATUS_SCENE: str = r#"{"providers":[
+{"provider":"openai","authorized":true,"verified":true,"mode":"api_key","methodId":"api_key","message":"","savedApiKeyMasks":{"api_key":"sk-…9f2c"}},
+{"provider":"anthropic","authorized":true,"verified":true,"mode":"api_key","methodId":"api_key","message":""},
+{"provider":"google","authorized":false,"mode":"missing","message":"","savedApiKeyMasks":{"exa_api_key":"exa…41"}}]}"#
+
+priv const CONFIG_SCENE: str = r#"{"yolo":false,"enableMemory":true,"memoryRequireApproval":false,"childModelRoutingMode":"same-provider","preferredChildModel":"claude-sonnet-4-5",
+"workflowMaxConcurrentAgents":12,"toolOutputOverflowChars":20000,"defaultToolOutputOverflowChars":20000,"backupsEnabled":true,"userName":"","toolCalling":{"codeMode":true,"deferredToolSearch":true,"strategy":"native"}}"#

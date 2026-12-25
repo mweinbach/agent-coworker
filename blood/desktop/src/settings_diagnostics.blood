@@ -70,7 +70,7 @@ fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     setting(mut v,p,"setup",Setting { title: "Onboarding", about: "First-time desktop setup walkthrough status.", wide: 260.0 }) { mut v =>
         v.row("again",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
             badge(mut v,p,"state",word,h)
-            press(mut v,p,"run","","Run onboarding again",.Soft,true,.Set(.Ask(.RunSetup)))
+            press(mut v,p,"run","","Run onboarding again",.Soft,true,ask_first("Run onboarding again?","This opens the first-time setup walkthrough. Your chats, projects and settings stay as they are.","Run onboarding again",false,.Set(.RunSetup)))
         }
     }
 }
@@ -95,25 +95,12 @@ fn button_flow(mut v: ui.View<Msg>, p: Paint, key: str, move buttons: Vec<(str,s
     }
 }
 
-/// The dialogs that a settings page can open.
+/// The dialogs that a settings page can open. A question goes over the dialog that asked it.
 fn settings_dialogs(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.pages.question is .Some(q) { question_dialog(mut v,p,q); return }
     match s.pages.ask {
         .Nothing => {}
-        .FullTraces => confirm(mut v,p,"Enable full-payload AI traces?","Full-payload traces include prompt text, tool inputs and outputs, shell commands, log lines, and workspace file paths when AI trace metadata is enabled. Leave this off unless actively debugging.",
-            "Enable full payloads",true,.Set(.Telemetry(.Payloads)))
-        .NoTelemetry => confirm(mut v,p,"Disable all optional telemetry?","Turns off crash reports, product analytics, AI trace diagnostics, full-payload traces, diagnostics uploads, and cloud preference sync.",
-            "Disable all",true,.Set(.NoTelemetry))
-        .RunSetup => confirm(mut v,p,"Run onboarding again?","This opens the first-time setup walkthrough. Your chats, projects and settings stay as they are.","Run onboarding again",false,.Set(.RunSetup))
-    }
-}
-
-/// A question with one button that goes on and one that goes back.
-fn confirm(mut v: ui.View<Msg>, p: Paint, title: str, about: str, label: str, danger: bool, move yes: Msg) {
-    dialog(mut v,p,"confirm",title,440.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
-        prose(mut v,"about",about,p.dim)
-        v.row("answer",ui.Box { gap: 8.0, justify: .End }) { mut v =>
-            press(mut v,p,"cancel","","Cancel",.Soft,true,.Set(.Ask(.Nothing)))
-            press(mut v,p,"go","",label,if danger { .Danger } else { .Primary },true,yes.clone())
-        }
+        .NewProvider => new_provider_dialog(s,mut v,p)
+        .ModelList(id) => model_list_dialog(s,mut v,p,id)
     }
 }

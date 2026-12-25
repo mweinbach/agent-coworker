@@ -1,73 +1,41 @@
 namespace desktop
 
-priv fn behavior_fixture() -> State {
-    State { root: "/Work", link: .Open, screen: .Settings, settings: .Defaults, behavior: sample_behavior() }
-}
-
-priv fn test_panel_message(s: State, index: u64) -> std.json.Value {
+priv fn sent(s: State, index: u64) -> std.json.Value {
     if index < s.effects.len() && s.effects[index] is .Send(frame) { return std.json.Value.parse(frame) ?? .Null }
     .Null
 }
 
-test "a project edit sends only one granted property and cannot change the active chat" {
-    let s = behavior_fixture()
-    s.active = "already-open"
-    s.model = "current-chat"
-    s.provider = "fixture"
-    s.act(.Behavior(.Agents(3)))
-    assert s.behavior.busy && s.effects.len() == 1
-    let req = test_panel_message(s,0)
-    assert s.behavior.ticket == "1" && string(req,"method") == FOLDER_SET
+test "an edit sends only that property for the folder and leaves the open chat alone" {
+    let s = State { root: "/Work", link: .Open, active: "already-open", model: "current-chat", provider: "fixture" }
+    s.pages.options.per_folder = true
+    assert s.save_config([("workflowMaxConcurrentAgents",number(3))])
+    let req = sent(s,0)
     let params = get(req,"params")
     let cfg = get(params,"config")
-    assert loose.count_at(cfg,"workflowMaxConcurrentAgents") == .Some(3)
-    assert string(params,"cwd") == s.root && get(params,"threadId") is .Null
-    assert get(cfg,"toolCalling") is .Null && get(params,"provider") is .Null
-    s.act(.Behavior(.Reload))
-    s.act(.Behavior(.Code(true)))
-    assert s.effects.len() == 1
-    s.receive(r#"{"id":"desktop-1","result":{"event":{"config":{"workflowMaxConcurrentAgents":3}}}}"#)
-    assert s.effects.len() == 2 && s.behavior.busy && !s.behavior.loaded
-    assert string(test_panel_message(s,1),"method") == FOLDER_GET
-    s.receive(r#"{"id":"desktop-2","result":{"events":[{"type":"config_updated","config":{"provider":"local","model":"new"}},{"type":"session_config","config":{"workflowMaxConcurrentAgents":3,"toolCalling":{"codeMode":true,"deferredToolSearch":false,"strategy":"native"}}}]}}"#)
-    assert !s.behavior.busy && s.behavior.loaded && s.behavior.report != ""
-    assert s.behavior.agents == .Some(3) && s.behavior.model == "new"
-    assert s.behavior.code_mode == .Some(true) && s.behavior.strategy == "native"
+    assert string(req,"method") == FOLDER_SET && string(params,"cwd") == "/Work" && get(params,"threadId") is .Null
+    assert loose.count_at(cfg,"workflowMaxConcurrentAgents") == .Some(3) && get(cfg,"toolCalling") is .Null && get(params,"provider") is .Null
+    s.receive(r#"{"id":"desktop-1","result":{"event":{"config":{}}}}"#)
+    assert string(sent(s,1),"method") == FOLDER_GET
+    s.receive(r#"{"id":"desktop-2","result":{"events":[{"type":"config_updated","config":{"provider":"local","model":"new"}},{"type":"session_config","config":{"workflowMaxConcurrentAgents":3}}]}}"#)
+    assert s.defaults.loaded && !s.defaults.reading && s.defaults.model == "new"
     assert s.model == "current-chat" && s.active == "already-open"
 }
 
-test "tool delivery and reset send typed workspace patches without authorizing tools" {
-    let s = behavior_fixture()
-    s.tools = false
-    s.act(.Behavior(.Strategy("unsupported")))
-    s.act(.Behavior(.Agents(0)))
-    s.act(.Behavior(.Agents(17)))
-    assert s.effects.is_empty()
-    s.act(.Behavior(.Search(false)))
-    let update = get(test_panel_message(s,0),"params")
-    assert get(update,"enableMcp") is .Null && string(update,"cwd") == "/Work"
-    assert get(get(get(update,"config"),"toolCalling"),"deferredToolSearch").as_bool() == .Some(false)
-    s.receive(r#"{"id":"desktop-1","error":{"code":-32602,"message":"malformed"}} "#)
-    assert !s.tools && !s.behavior.busy && !s.behavior.loaded && s.behavior.report != ""
-    s.act(.Behavior(.Code(true)))
-    assert s.effects.len() == 1
-    let reset = behavior_fixture()
-    reset.act(.Behavior(.Inherit))
-    assert get(get(get(test_panel_message(reset,0),"params"),"config"),"clearToolCalling").as_bool() == .Some(true)
+test "a refused edit says so and shows what the server has" {
+    let s = State { root: "/Work", link: .Open }
+    assert s.save_config([("toolCalling",loose.object([("codeMode",loose.flag(false))]))])
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32602,"message":"malformed"}}"#)
+    let id = "desktop-2"
+    assert s.defaults.problem.contains("malformed") && s.defaults.saving == 0 && s.defaults.reading
+    s.receive("{\"id\":\"$id\",\"result\":{\"events\":[{\"type\":\"session_config\",\"config\":{\"toolCalling\":{\"codeMode\":true}}}]}}")
+    assert s.defaults.tool_calls("codeMode")
 }
 
-test "an out-of-date read cannot replace a different project's choices or issue a patch" {
-    let s = behavior_fixture()
-    s.act(.Behavior(.Reload))
-    let old = Pending { method: FOLDER_GET, value: s.behavior.ticket.clone() }
+test "an answer for another folder changes nothing" {
+    let s = State { root: "/Work", link: .Open }
+    s.read_defaults()
+    let old = Pending { method: FOLDER_GET, value: s.defaults.ticket.clone() }
     s.act(.Workspace("/Elsewhere"))
-    s.behavior_result(old,std.json.Value.parse(r#"{"events":[{"type":"session_config","config":{"workflowMaxConcurrentAgents":16}}]}"#)?)
-    assert !s.behavior.loaded && !s.behavior.busy && s.behavior.agents.is_none()
-    let b = behavior_fixture()
-    b.act(.Behavior(.Reload))
-    b.receive(r#"{"id":"desktop-1","result":{"events":[{"type":"session_config","config":{"workflowMaxConcurrentAgents":100000}}]}}"#)
-    assert b.behavior.agents.is_none()
-    b.act(.Behavior(.Reload))
-    b.receive(r#"{"id":"desktop-2","result":{"events":[]}}"#)
-    assert !b.behavior.loaded && !b.behavior.busy
+    s.defaults_result(old,std.json.Value.parse(r#"{"events":[{"type":"session_config","config":{"workflowMaxConcurrentAgents":16}}]}"#)?)
+    assert !s.defaults.loaded && !s.defaults.reading
 }

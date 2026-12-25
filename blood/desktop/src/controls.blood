@@ -89,12 +89,10 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
     }
 }
 
-/// Running text of 14 points in lines of 20.
+/// Running text of 14 points. One line is 20 high. The lines of a longer text are closer, because text on macOS is drawn
+/// with the spacing of the font, whatever `line_height` says.
 fn prose(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
-    let font = ui.Font.sized(14.0,0)
-    font.line_height = 20.0
-    font.trim_line_height = false
-    v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font, text_align: if centred { .Some(.Center) } else { .None } }))
+    v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
 }
 
 /// The name of a group of settings and a line about all of them, with buttons at the right.

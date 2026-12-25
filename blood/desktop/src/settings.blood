@@ -73,11 +73,13 @@ priv fn list_over_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 /// The page that is open. The Models screen is the same page as the one here.
 fn State.settings_page(s: State) -> Section { if s.screen == .Models { .Models } else { s.settings } }
 
-priv fn has_actions(s: State) -> bool { s.settings_page() is .Updates }
+priv fn has_actions(s: State) -> bool { s.settings_page() is .Models | .Defaults | .Updates }
 
 /// Buttons for a page, at the right of its title.
 priv fn page_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
     match s.settings_page() {
+        .Models => models_actions(s,mut v,p)
+        .Defaults => behavior_actions(s,mut v,p)
         .Updates => updates_actions(s,mut v,p)
         _ => {}
     }
@@ -85,10 +87,10 @@ priv fn page_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 priv fn page_body(s: State, mut v: ui.View<Msg>, p: Paint) {
     match s.settings_page() {
-        .Models => model_page(s,mut v,p)
+        .Models => models_page(s,mut v,p)
         .Agents | .Memory => resource_panel(s,mut v,p)
         .Tools => { resource_panel(s,mut v,p); extension_panel(s,mut v,p) }
-        .Defaults => behavior_section(s,mut v,p)
+        .Defaults => behavior_page(s,mut v,p)
         .Access => remote_page(s,mut v,p)
         .Backups => {}
         .Chats => conversation_import_page(s,mut v,p)
@@ -166,11 +168,11 @@ fn State.load_section(mut s: State) {
     if s.screen != .Settings || s.link != .Open { return }
     match s.settings {
         .Backups => s.read_backups()
-        .Defaults => s.read_behavior(false)
+        .Defaults => s.read_defaults()
         .Agents | .Memory => s.read_resources()
         .Tools => { s.read_resources(); s.read_extensions() }
         .Usage => s.request_usage()
-        .Models => s.study_models()
+        .Models => { s.study_models(); s.read_defaults() }
         _ => {}
     }
 }

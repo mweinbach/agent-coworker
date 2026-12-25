@@ -91,7 +91,7 @@ priv fn State.setup_editing(s: State) -> bool {
 }
 
 fn is_setup_model_rpc(r: Pending) -> bool {
-    r.value.starts_with("setup:") && (project_policy(r.method) || r.method == STUDIO_STATUS || r.method == STUDIO_START)
+    r.value.starts_with("setup:") && (defaults_method(r.method) || r.method == STUDIO_STATUS || r.method == STUDIO_START)
 }
 
 fn State.setup_load_defaults(mut s: State) {

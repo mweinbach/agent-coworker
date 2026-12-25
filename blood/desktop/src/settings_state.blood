@@ -7,7 +7,16 @@ struct Pages {
     /// Texts of fields by name. Names that begin with `secret` are wiped when their form closes.
     form: std.BTreeMap<str,str> = std.BTreeMap.new(),
     typing: Typing = Typing {},
+    /// The end of what the server sent for a field, to tell whether someone changed it.
+    filled: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    /// The hidden field that shows its text.
+    reveal: str = "",
     ask: Ask = .Nothing,
+    question: Option<Question> = .None,
+    /// The last actions of the Behavior page are open.
+    advanced: bool = false,
+    endpoint: Endpoint = Endpoint {},
+    models: ModelsPage = ModelsPage {},
     /// The settings list is open over the page in a narrow window.
     list_open: bool = false,
     shortcut: Recorder = Recorder {},
@@ -16,12 +25,13 @@ struct Pages {
     system_dark: bool = true,
 }
 
-/// A question that a dialog over the page asks.
-enum Ask { Nothing, FullTraces, NoTelemetry, RunSetup }
+/// The dialog that is open over the page.
+enum Ask { Nothing, NewProvider, ModelList(str) }
 
 enum SettingAction {
     Typing(TypingAction), Type { name: str, value: str },
-    Ask(Ask), List(bool),
+    Ask(Ask), Question(Question), Answer(bool), Reveal(str), List(bool),
+    ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction),
     Theme(Look), SystemLook(bool), Seen(bool), Motion(bool), Reduce, Flag(str),
     Shortcut(ShortcutAction),
     Telemetry(Channel), NoTelemetry,
@@ -34,6 +44,15 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .Typing(a) => s.typing_action(move a)
         .Type { name, value } => { s.pages.form.insert(name,shorten(value,4096)) }
         .Ask(ask) => { if ask is .Nothing { s.pages.wipe_secrets() }; s.pages.ask = move ask }
+        .Question(q) => s.pages.question = .Some(move q)
+        .Answer(yes) => {
+            let .Some(q) = std.mem.take(mut s.pages.question) else { return }
+            if yes { s.act(q.yes.get().clone()) }
+        }
+        .Reveal(name) => s.pages.reveal = move name
+        .ReadDefaults => s.read_defaults()
+        .Behavior(a) => s.behavior_action(move a)
+        .Models(a) => s.models_action(move a)
         .List(open) => s.pages.list_open = open
         .Theme(look) => { s.pages.options.look = look; s.apply_look(); s.effects.push(.Remember); if look == .System { s.effects.push(.ReadLook) } }
         .SystemLook(dark) => { s.pages.system_dark = dark; s.apply_look() }
@@ -44,10 +63,10 @@ fn State.setting_action(mut s: State, move action: SettingAction) {
         .Flag(id) => s.flip_flag(id)
         .Shortcut(a) => s.shortcut_action(a)
         .Telemetry(channel) => s.flip_channel(channel)
-        .NoTelemetry => { s.pages.ask = .Nothing; s.pages.options.channels.clear(); s.effects.push(.Remember) }
+        .NoTelemetry => { s.pages.options.channels.clear(); s.effects.push(.Remember) }
         .HiddenFiles => { s.pages.options.hidden_files = !s.pages.options.hidden_files; s.effects.push(.Remember) }
         .Developer => { s.pages.options.developer = !s.pages.options.developer; s.effects.push(.Remember) }
-        .RunSetup => { s.pages.ask = .Nothing; s.act(.Navigate(.Onboarding)) }
+        .RunSetup => s.act(.Navigate(.Onboarding))
         .MakeReport => s.effects.push(.SaveReport)
         .ShowReport => if s.pages.report.path != "" { s.effects.push(.Reveal(s.pages.report.path.clone())) }
         .OpenLogs => s.effects.push(.OpenLogs)
@@ -73,6 +92,17 @@ struct Options {
     shortcut_on: bool = false,
     shortcut: str = USUAL_CHORD,
     channels: Vec<Channel> = [],
+    /// What the server may do once it starts: use tools, MCP servers and saved memory, and skip every approval.
+    tools: bool = false,
+    mcp: bool = false,
+    memory: str = "",
+    yolo: bool = false,
+    /// Folders keep their own settings. Otherwise `shared` goes to each folder that opens.
+    per_folder: bool = false,
+    shared: std.json.Value = .Null,
+    /// LM Studio is left out, or these models of it.
+    no_studio: bool = false,
+    hidden_models: Vec<str> = [],
     /// Flags that differ from their default, and flags that this version does not know.
     flags: std.BTreeMap<str,bool> = std.BTreeMap.new(),
 }
@@ -97,6 +127,9 @@ fn Options.saved(o: Options) -> std.json.Value {
         ("hiddenFiles",loose.flag(o.hidden_files)), ("developer",loose.flag(o.developer)),
         ("shortcutOn",loose.flag(o.shortcut_on)), ("shortcut",loose.text(o.shortcut)),
         ("telemetry",loose.list(on)), ("flags",flags.finish()),
+        ("allowTools",loose.flag(o.tools)), ("allowMcp",loose.flag(o.mcp)), ("memory",loose.text(o.memory)), ("yolo",loose.flag(o.yolo)),
+        ("perFolder",loose.flag(o.per_folder)), ("shared",if o.shared.encode().len() > 32768 { .Null } else { o.shared.clone() }),
+        ("noStudio",loose.flag(o.no_studio)), ("hiddenModels",loose.list(texts(o.hidden_models))),
     ])
 }
 
@@ -109,6 +142,14 @@ fn Options.read(v: std.json.Value, dark: bool) -> Options {
     o.hidden_files = get(v,"hiddenFiles").as_bool() ?? false
     o.developer = get(v,"developer").as_bool() ?? false
     o.shortcut_on = get(v,"shortcutOn").as_bool() ?? false
+    o.tools = get(v,"allowTools").as_bool() ?? false
+    o.mcp = get(v,"allowMcp").as_bool() ?? false
+    if string(v,"memory") is "off" | "review" | "auto" { o.memory = string(v,"memory") }
+    o.yolo = get(v,"yolo").as_bool() ?? false
+    o.per_folder = get(v,"perFolder").as_bool() ?? false
+    o.shared = get(v,"shared")
+    o.no_studio = get(v,"noStudio").as_bool() ?? false
+    o.hidden_models = strings(v,"hiddenModels",512)
     let keys = string(v,"shortcut")
     if v.get_view("shortcut").is_some() && (keys == "" || Chord.read(keys).is_some()) { o.shortcut = keys }
     let on = strings(v,"telemetry",16)
@@ -117,4 +158,10 @@ fn Options.read(v: std.json.Value, dark: bool) -> Options {
         for i in 0..std.num.min(ids.len(),values.len()) { let id = ids[i]; if values[i].as_bool() is .Some(b) && id != "" && id.len() <= 64 && o.flags.len() < 64 { o.flags.insert(id.clone(),b) } }
     }
     o
+}
+
+fn texts(list: [str]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for x in list { out.push(loose.text(x)) }
+    out
 }

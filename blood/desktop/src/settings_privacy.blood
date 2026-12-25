@@ -15,12 +15,7 @@ fn State.allows(s: State, c: Channel) -> bool { s.pages.options.channels.contain
 
 fn State.flip_channel(mut s: State, c: Channel) {
     let was = s.allows(c)
-    if !was && c == .Payloads {
-        if !s.allows(.Traces) { return }
-        // The first press asks, and the button in that question comes here again.
-        if !(s.pages.ask is .FullTraces) { s.pages.ask = .FullTraces; return }
-    }
-    s.pages.ask = .Nothing
+    if !was && c == .Payloads && !s.allows(.Traces) { return }
     let kept: Vec<Channel> = []
     for old in s.pages.options.channels { if old != c && !(was && c == .Traces && old == .Payloads) { kept.push(old) } }
     if !was { kept.push(c) }
@@ -48,24 +43,31 @@ fn privacy_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"quick","Quick controls","",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"summary",Setting { title: "Consent summary", first: true, badge: if quiet { "Minimal" } else { "Custom" }, hue: if quiet { .Good } else { .Plain },
         about: if quiet { "All optional crash, analytics, and trace telemetry channels are turned off." } else { "One or more optional reporting channels are enabled." } }) { mut v =>
-        press(mut v,p,"none","","Disable all",.Soft,!quiet,.Set(.Ask(.NoTelemetry)))
+        press(mut v,p,"none","","Disable all",.Soft,!quiet,ask_first("Disable all optional telemetry?","Turns off crash reports, product analytics, AI trace diagnostics, full-payload traces, diagnostics uploads, and cloud preference sync.","Disable all",true,.Set(.NoTelemetry)))
     }
 }
 
 priv fn channel(s: State, mut v: ui.View<Msg>, p: Paint, c: Channel, move row: Setting, enabled: bool) {
     if row.badge == "" { row.badge = if s.allows(c) { "Enabled" } else { "Disabled" }; row.hue = if s.allows(c) { .Good } else { .Plain } }
-    setting(mut v,p,c.id(),row) { mut v => switch(mut v,p,"switch",row.title,s.allows(c),.Set(.Telemetry(c)),enabled) }
+    setting(mut v,p,c.id(),row) { mut v => switch(mut v,p,"switch",row.title,s.allows(c),if c == .Payloads && !s.allows(c) { ask_for_payloads() } else { .Set(.Telemetry(c)) },enabled) }
+}
+
+fn ask_for_payloads() -> Msg {
+    ask_first("Enable full-payload AI traces?","Full-payload traces include prompt text, tool inputs and outputs, shell commands, log lines, and workspace file paths when AI trace metadata is enabled. Leave this off unless actively debugging.",
+        "Enable full payloads",true,.Set(.Telemetry(.Payloads)))
 }
 
 test "prompts are only added to traces after a question, and never outlive the traces" {
     let s = State {}
     s.act(.Set(.Telemetry(.Payloads)))
-    assert s.pages.options.channels.is_empty() && s.pages.ask is .Nothing
+    assert s.pages.options.channels.is_empty()
     s.act(.Set(.Telemetry(.Traces)))
-    s.act(.Set(.Telemetry(.Payloads)))
-    assert !s.allows(.Payloads) && s.pages.ask is .FullTraces
-    s.act(.Set(.Telemetry(.Payloads)))
-    assert s.allows(.Payloads) && s.pages.ask is .Nothing
+    s.act(ask_for_payloads())
+    s.act(.Set(.Answer(false)))
+    assert !s.allows(.Payloads) && s.pages.question.is_none()
+    s.act(ask_for_payloads())
+    s.act(.Set(.Answer(true)))
+    assert s.allows(.Payloads) && s.pages.question.is_none()
     let kept = Options.read(s.pages.options.saved(),true)
     assert kept.channels.contains(.Payloads) && kept.channels.contains(.Traces)
     s.act(.Set(.Telemetry(.Traces)))

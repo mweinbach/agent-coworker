@@ -121,6 +121,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    s.allow_from_options()
     if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
     s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
@@ -172,7 +173,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let phone = s.take_mobile_host()
         let options = client.Options {
             dir: s.root.clone(), name: "cowork-desktop", home: s.home.clone(),
-            server: s.server.clone(), mobile_host: phone.clone(), startup: s.setup_models.grants.clone(),
+            server: s.server.clone(), mobile_host: phone.clone(), startup: s.setup_models.grants.clone(), yolo: s.pages.options.yolo,
             relay: if client.Relay.matches(s.phone_relay,phone) { s.phone_relay.clone() } else { .None },
         }
         let inputs = std.sync.Channel.new<WorkerInput>(2)

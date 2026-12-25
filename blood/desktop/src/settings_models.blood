@@ -1,49 +1,548 @@
+/// Settings, Models: the providers with their accounts, the models that pickers show, and what new chats start with.
+/// Requests and answers are in `models_requests.blood`.
 namespace desktop
 
-fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
-    v.row("manual",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        field(mut v,p,"name","Model identifier",s.model_input,.Model)
-        action(mut v,p,"apply","Use model",.Primary,.SetModel)
-    }
-    field(mut v,p,"filter","Filter models",s.query,.Search)
-    let q = s.query.value.lower()
-    if s.link == .Open {
-        v.row("catalog",ui.Box { gap: 8.0 }) { mut v =>
-            if s.mode == .Main && s.server == "" {
-                action(mut v,p,"connect","Set up providers…",.Primary,.Setup(.Providers))
-            }
-            action(mut v,p,"refresh-catalog","Refresh providers",.Soft,.RefreshModels)
+fn models_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.link != .Open { return }
+    press(mut v,p,"refresh","refresh-ccw",if s.asking("cowork/provider/catalog/read") { "Refreshing…" } else { "Refresh status" },.Soft,!s.asking("cowork/provider/catalog/read"),.Set(.Models(.Refresh)))
+    if s.providers.any(|x| !s.connected(x)) { press(mut v,p,"new","plus","New provider",.Primary,true,.Set(.Ask(.NewProvider))) }
+}
+
+/// Connected ones first, then the order of the provider list.
+priv fn provider_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for wanted in [true,false] {
+        for known in protocol.ALL_PROVIDERS {
+            for i in 0..s.providers.len() { if s.providers[i].id == known.text() && s.connected(s.providers[i]) == wanted { out.push(i) } }
         }
-    } else if s.choosing_first_project {
-        action(mut v,p,"setup","Choose a workspace…",.Soft,.Navigate(.Onboarding))
+        for i in 0..s.providers.len() { if protocol.ProviderId.parse(s.providers[i].id).is_none() && s.connected(s.providers[i]) == wanted { out.push(i) } }
     }
-    if s.providers.is_empty() {
-        line(mut v,if s.link is .Open { "The catalog is empty." } else { "Connect to a project to load its catalog." },p.dim)
+    out
+}
+
+priv fn provider_matches(x: Provider, q: str) -> bool {
+    found_in(q,x.id,x.name) || x.offers.any(|m| found_in(q,m.id,m.name))
+}
+
+fn models_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    connection_notice(s,mut v,p)
+    let q = s.pages.text("provider search")
+    let on = s.providers.count(|x| s.connected(x))
+    v.row("find",ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.col("box",ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
+            search_text(mut v,p,"search","Provider or model ID",q) { move value => .Set(.Type { name: "provider search", value: move value }) }
+        }
+        badge(mut v,p,"count","$on of ${s.providers.len()} connected",if on == 0 { .Plain } else { .Good })
     }
-    let shown: u64 = 0
-    for k in 0..s.providers.len() {
-        let provider = s.providers[k]
-        let panel = surface(mut v,p,p.panel)
-        v.col_ix(k,ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 6.0 }) { mut v =>
-            v.row("provider",ui.Box { align: .Center }) { mut v =>
-                line(mut v,provider.name,p.text,16.0,1)
-                v.space()
-                line(mut v,if provider.ready { "Connected" } else { "Not connected" },if provider.ready { p.green } else { p.dim },13.0)
+    let order = provider_order(s)
+    let near: Vec<u64> = []
+    let far: Vec<u64> = []
+    for i in order { if provider_matches(s.providers[i],q) { if s.connected(s.providers[i]) { near.push(i) } else { far.push(i) } } }
+    if q.trim() != "" && near.is_empty() && far.is_empty() {
+        empty_state(mut v,p,"nothing","bot",("No matching providers","Try another provider or model search query.")) { mut v => nothing(mut v) }
+    }
+    if q.trim() == "" || !near.is_empty() {
+        section_header(mut v,p,"connected","Connected providers","Accounts and API keys active for chat and agent turns.",28.0) { mut v => nothing(mut v) }
+        if near.is_empty() {
+            empty_state(mut v,p,"no-providers","bot",("No providers connected yet","Connect a provider below or choose New provider to configure credentials.")) { mut v =>
+                if !far.is_empty() { press(mut v,p,"new","plus","New provider",.Soft,true,.Set(.Ask(.NewProvider))) }
             }
-            if provider.status != "" { paragraph(mut v,"status",provider.status,p.dim,13.0) }
-            if s.needs_provider_permission(provider.id) && s.mode == .Main && s.server == "" {
-                paragraph(mut v,"review","Review this provider in Set up providers to enable it for this window.",p.dim,13.0)
-            } else { sign_in_panel(s,provider,mut v,p) }
-            for i in 0..s.choices.len() {
-                let m = s.choices[i]
-                if shown >= 96 { break }
-                if m.provider != provider.id { continue }
-                if q != "" && !m.label.lower().contains(q) && !m.id.lower().contains(q) { continue }
-                shown += 1
-                let picked = m.id == s.model && m.provider == s.provider
-                nav_icon(mut v,p,"model-$i","",m.label,picked,.UseModel(i),if picked { "check" } else { "" })
+        }
+        provider_rows(s,mut v,p,near)
+    }
+    if !far.is_empty() {
+        section_header(mut v,p,"available","Available providers","Expand any provider to enter an API key, OAuth flow, or local runtime.",28.0) { mut v => nothing(mut v) }
+        provider_rows(s,mut v,p,far)
+    }
+    model_defaults(s,mut v,p)
+}
+
+/// Why a page that needs the server has nothing yet.
+fn connection_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.link == .Open { defaults_notice(s,mut v,p); return }
+    if s.root == "" { notice(mut v,p,"offline",.Warning,"Open or add a workspace first to connect AI providers and manage API keys.") { mut v => nothing(mut v) } }
+    else if s.link == .Starting { notice(mut v,p,"offline",.Plain,if s.ready_once { "Reconnecting to the workspace…" } else { "Connecting to the workspace…" }) { mut v => nothing(mut v) } }
+    else { notice(mut v,p,"offline",.Warning,"Couldn’t connect to the workspace.") { mut v => press(mut v,p,"again","","Retry",.Soft,true,.Reconnect) } }
+    spacer(mut v,"below-offline",20.0)
+}
+
+priv fn provider_rows(s: State, mut v: ui.View<Msg>, p: Paint, list: [u64]) {
+    for k in 0..list.len {
+        if k > 0 { hairline(mut v,"line-$k",p) }
+        provider_row(s,mut v,p,s.providers[list[k]])
+    }
+}
+
+priv fn provider_badge(x: Provider) -> (str,Hue) {
+    if x.unreachable { return ("Unreachable",.Warning) }
+    if x.client_login() { return ("Signed in",.Good) }
+    if x.ready { return ("Connected",.Good) }
+    if !x.configured { return ("Not connected",.Plain) }
+    if x.status != "" { ("Needs attention",.Warning) } else { ("Configured",.Plain) }
+}
+
+priv fn provider_about(s: State, x: Provider) -> str {
+    if x.unreachable { return if x.message == "" { "Provider is currently unreachable." } else { x.message.clone() } }
+    if x.status != "" { return x.status.clone() }
+    if x.account.keys.get_cloned("api_key") is .Some(mask) { return "Saved key: $mask" }
+    if x.account.method != "" { return "Auth: ${sign_in_name(x.account.method)}" }
+    if s.connected(x) { "${counted(x.offers.len(),"model")} available" } else { "Click to configure credentials or sign in" }
+}
+
+/// The name of a way to sign in.
+priv fn sign_in_name(id: str) -> str {
+    match id.trim().lower() {
+        "api_key" | "apikey" => "API key", "exa_api_key" => "Exa API key", "parallel_api_key" => "Parallel API key", "perplexity_api_key" => "Perplexity API key",
+        "oauth_client" => "Client sign-in", "oauth" | "oauth_cli" => "OAuth sign-in", "oauth_callback" | "oauth-callback" => "OAuth callback",
+        "device_code" | "device-code" => "Device code", "cli" | "codex_cli" => "CLI session", "aws_default" => "AWS default credentials",
+        "aws_profile" | "iam" => "AWS profile", "aws_keys" => "AWS access keys", "credentials" => "Credentials", "local" | "none" => "Local server",
+        "" => "Default", other => std.text.replace(std.text.replace(other,"_"," "),"-"," ")
+    }
+}
+
+/// A row that opens and closes what is below it.
+fn fold_row(mut v: ui.View<Msg>, p: Paint, key: str, name: str, words: (str,str), state: (str,Hue), open: bool, move msg: Msg) {
+    let (title,about) = words
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) })
+    v.row(key,ui.Box { style, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0,12.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+        monogram(mut v,p,"mark",name)
+        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+            caption(mut v,"title",title,p.text,14.0,0,true)
+            caption(mut v,"about",about,p.dim,14.0,0,true)
+        }
+        badge(mut v,p,"state",state.0,state.1)
+        symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,p.dim)
+    }
+}
+
+priv fn provider_row(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
+    let open = s.pages.models.open == x.id
+    v.col("provider ${x.id}",ui.Box {}) { mut v =>
+        fold_row(mut v,p,"head",x.title(),(x.title(),provider_about(s,x)),provider_badge(x),open,.Set(.Models(.Open(x.id.clone()))))
+        if !open { return }
+        hairline(mut v,"edge",p)
+        v.col("body",ui.Box { gap: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 16.0 } }) { mut v => provider_body(s,mut v,p,x) }
+    }
+}
+
+/// Small text of a form.
+fn note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { paragraph(mut v,key,words,ink,12.0) }
+
+/// Controls beside each other, or below in a narrow window.
+fn beside(mut v: ui.View<Msg>, key: str, needs: f32, body: |mut ui.View<Msg>| -> ()) {
+    let whole = if page_width(v)-32.0 < needs { v.open_col(key,ui.Box { gap: 8.0 }) } else { v.open_row(key,ui.Box { gap: 8.0, align: .End }) }
+    body(mut v)
+    v.end(move whole)
+}
+
+priv fn provider_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
+    let can = s.link == .Open && !s.pending_auth
+    if !s.connected(x) && s.needs_provider_permission(x.id) && s.mode == .Main && s.server == "" {
+        v.row("grant",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            note(mut v,"about","Cowork may not use ${x.title()} in this window yet. Review what it would do and allow it first.",p.dim)
+            press(mut v,p,"review","","Review access",.Primary,true,.Setup(.Providers))
+        }
+    }
+    let app = client_app(x.id)
+    let managed = x.client_login()
+    if app != "" && !managed && !s.connected(x) {
+        v.row("client",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            note(mut v,"about","Sign in to $app, then check again.",p.dim)
+            press(mut v,p,"again","","Check again",.Soft,can,.RefreshModels)
+        }
+    }
+    if x.account.limits != "" { notice(mut v,p,"limits",.Plain,x.account.limits) { mut v => nothing(mut v) } }
+    if x.id == "lmstudio" { studio_body(s,mut v,p,x) }
+    else if !managed && s.methods.get_view(x.id) is .Some(all) {
+        key_body(s,mut v,p,x,all,can)
+        config_body(s,mut v,p,x,all,can)
+        oauth_body(s,mut v,p,x,all,can)
+    }
+    if app != "" { runtime_body(s,mut v,p,x,managed) }
+    if x.id != "lmstudio" { enabled_models(s,mut v,p,x) }
+    if !managed && s.connected(x) && x.id != "lmstudio" {
+        hairline(mut v,"leave-line",p)
+        v.row("leave",ui.Box { justify: .End }) { mut v =>
+            press(mut v,p,"out","","Disconnect provider",.Danger,can,ask_first("Disconnect provider?","Removes the stored credentials for ${x.id}, along with its saved models and any workspace defaults that use it. Existing chats keep their history.","Disconnect",true,.Set(.Models(.Disconnect(x.id.clone())))))
+        }
+    }
+}
+
+/// Keys for web search tools hang on Google's sign-in, and have their own place in Tool Access.
+fn search_key(id: str) -> bool { id is "exa_api_key" | "parallel_api_key" | "perplexity_api_key" }
+
+priv fn key_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<SignIn>, can: bool) {
+    let keys: Vec<SignIn> = []
+    for m in all { if m.api && m.fields.is_empty() && !search_key(m.method) { keys.push(m.clone()) } }
+    if !keys.is_empty() {
+        let at: u64 = 0
+        for i in 0..keys.len() { if keys[i].method == s.pages.models.method { at = i } }
+        let m = keys[at]
+        let mask = x.account.keys.get_cloned(m.method) ?? ""
+        v.col("key",ui.Box { gap: 6.0 }) { mut v =>
+            if keys.len() > 1 {
+                let names: Vec<str> = []
+                for k in keys { names.push(k.label.clone()) }
+                segments(mut v,p,"which",names,at) { i => .Set(.Models(.Method(keys[i].method.clone()))) }
+            }
+            v.row("name",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                caption(mut v,"words",m.label,p.dim,13.0,0,false)
+                if mask != "" { badge(mut v,p,"saved","Saved ($mask)",.Good) }
+            }
+            let form = "secret key ${x.id} ${m.method}"
+            v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                secret_field(s,mut v,p,form,if mask == "" { "Paste your API key…" } else { "Enter replacement API key…" },field_width(v,360.0,108.0))
+                press(mut v,p,"save","key","Save key",.Primary,can && s.pages.text(form).trim() != "",.Set(.Models(.SaveKey(x.id.clone(),m.method.clone()))))
+            }
+        }
+        let twin = match x.id { "opencode-zen" => "opencode-go", "opencode-go" => "opencode-zen", _ => "" }
+        if twin != "" && s.provider_named(twin) is .Some(other) && other.account.keys.contains("api_key") {
+            press(mut v,p,"copy","copy",if twin == "opencode-go" { "Use OpenCode Go key" } else { "Use OpenCode Zen key" },.Soft,can,.Set(.Models(.CopyKey(x.id.clone(),twin))))
+        }
+    }
+    if all.any(|m| search_key(m.method)) {
+        let saved: u64 = 0
+        for m in all { if search_key(m.method) && x.account.keys.contains(m.method) { saved += 1 } }
+        beside(mut v,"search-keys",560.0) { mut v =>
+            v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+                caption(mut v,"title","Web search tool keys",p.dim,13.0,0,true)
+                note(mut v,"about","Configure optional Exa, Parallel, and Perplexity keys in Tool Access → Search.",p.dim)
+            }
+            v.row("right",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if saved > 0 { badge(mut v,p,"saved","$saved saved",.Good) }
+                press(mut v,p,"open","","Manage search keys",.Soft,true,.Set(.Models(.SearchKeys)))
             }
         }
     }
 }
 
+/// The width of a field that has a button of width `beside` next to it.
+fn field_width(v: ui.View<Msg>, most: f32, beside: f32) -> f32 { std.num.min(most,page_width(v)-32.0-beside) }
+
+priv fn config_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<SignIn>, can: bool) {
+    let forms: Vec<SignIn> = []
+    for m in all { if m.api && !m.fields.is_empty() { forms.push(m.clone()) } }
+    if forms.is_empty() { return }
+    let at: u64 = 0
+    for i in 0..forms.len() { if forms[i].method == s.pages.models.method { at = i } }
+    let m = forms[at]
+    v.col("config",ui.Box { gap: 8.0 }) { mut v =>
+        if forms.len() > 1 {
+            let names: Vec<str> = []
+            for k in forms { names.push(k.label.clone()) }
+            tabs(s,mut v,p,"which-config",names,at) { i => .Set(.Models(.Method(forms[i].method.clone()))) }
+        } else { caption(mut v,"words",m.label,p.dim,13.0,0,true) }
+        for f in m.fields {
+            let form = config_form(x.id,m.method,f)
+            let mask = x.account.fields.get_cloned(f.id) ?? ""
+            let hint = if mask != "" { "Saved ($mask)" } else if f.hint != "" { f.hint.clone() } else { f.label.clone() }
+            labelled(mut v,p,"field ${f.id}",if f.required { f.label.clone() } else { "${f.label} (optional)" }) { mut v =>
+                if f.secret { secret_field(s,mut v,p,form,hint,field_width(v,320.0,0.0)) } else { form_field(s,mut v,p,form,hint,field_width(v,320.0,0.0)) }
+            }
+        }
+        press(mut v,p,"save","key","Save credentials",.Primary,can && s.config_ready(x.id,m),.Set(.Models(.SaveConfig(x.id.clone(),m.method.clone()))))
+    }
+}
+
+/// The name of the form text for a field of a provider. Secret ones are wiped with the form.
+fn config_form(provider: str, method: str, f: FormItem) -> str { "${if f.secret { "secret " } else { "" }}config $provider $method ${f.id}" }
+
+priv fn oauth_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, all: Vec<SignIn>, can: bool) {
+    if !all.any(|m| !m.api) { return }
+    v.col("oauth",ui.Box { gap: 8.0 }) { mut v =>
+        caption(mut v,"words","OAuth sign-in",p.dim,13.0,0,true)
+        for i in 0..all.len() {
+            let m = all[i]
+            if m.api { continue }
+            let mine = s.challenge is .Some(c) && c.provider == x.id && c.method == m.method
+            v.row_ix(i,ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                press(mut v,p,"start","external-link",m.label,.Soft,can && s.challenge.is_none(),.Grant(x.id.clone(),m.method.clone()))
+                if mine && m.code {
+                    form_field(s,mut v,p,"secret code ${x.id}","Code or callback URL...",field_width(v,240.0,260.0))
+                    press(mut v,p,"send","","Submit code",.Primary,can && s.pages.text("secret code ${x.id}").trim() != "",.Set(.Models(.SendCode)))
+                }
+            }
+            if mine && s.challenge is .Some(c) {
+                if c.instructions != "" { prose(mut v,"instructions",c.instructions,p.text) }
+                v.row("after",ui.Box { gap: 8.0 }) { mut v =>
+                    if c.url != "" { press(mut v,p,"open","external-link","Open verification link",.Primary,true,.OpenUrl(c.url.clone())) }
+                    if !m.code { press(mut v,p,"done","","I’ve signed in",.Soft,can,.Set(.Models(.SendCode))) }
+                    press(mut v,p,"stop","","Cancel",.Quiet,can,.CancelAuth)
+                }
+            }
+        }
+    }
+}
+
+priv fn runtime_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider, managed: bool) {
+    let r = s.pages.models.runtimes.get_cloned(x.id) ?? Runtime {}
+    let (word,about) = r.words(x.id,if managed { client_app(x.id) } else { "" })
+    hairline(mut v,"runtime-line",p)
+    beside(mut v,"runtime",520.0) { mut v =>
+        v.col("text",ui.Box { gap: 4.0 }) { mut v =>
+            v.row("name",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                caption(mut v,"words","Runtime",p.dim,13.0,0,false)
+                badge(mut v,p,"source",word)
+                if r.version != "" { caption(mut v,"version",r.version,p.dim,13.0,ui.FACE_MONO,true) }
+            }
+            note(mut v,"about",about,p.dim)
+        }
+        v.row("right",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            press(mut v,p,"check","refresh-ccw",if r.busy { "Checking…" } else if managed { "Check again" } else { "Check" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.CheckRuntime(x.id.clone()))))
+            if x.id != "codex-cli" && !(r.source is "system" | "override") && (x.id != "antigravity-acp" || r.known) {
+                press(mut v,p,"get","download",if r.source == "managed" { "Update" } else { "Download" },.Soft,s.link == .Open && !r.busy,.Set(.Models(.GetRuntime(x.id.clone()))))
+            }
+        }
+    }
+}
+
+priv fn enabled_models(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
+    let on = x.offers.count(|m| m.on)
+    hairline(mut v,"models-line",p)
+    v.col("models",ui.Box { gap: 8.0 }) { mut v =>
+        v.row("top",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.row("words",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                caption(mut v,"name","Available models",p.dim,13.0,0,false)
+                caption(mut v,"count",if x.offers.is_empty() { "No discovered models" } else { "$on of ${x.offers.len()} enabled" },p.faint,12.0,0,true)
+            }
+            press(mut v,p,"manage","sliders-horizontal","Manage models",.Soft,true,.Set(.Models(.Manage(x.id.clone()))))
+        }
+        if on == 0 { note(mut v,"none","No models enabled. Choose Manage models to enable models for chat.",p.dim); return }
+        let words: Vec<str> = []
+        for m in x.offers { if m.on && words.len() < 8 { words.push(m.name.clone()) } }
+        if on > words.len() { words.push("+${on-words.len()} more") }
+        pill_flow(mut v,p,"pills",words,page_width(v)-32.0)
+    }
+}
+
+/// Grey pills in rows that break where the page ends.
+fn pill_flow(mut v: ui.View<Msg>, p: Paint, key: str, words: [str], width: f32) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let x: f32 = 0.0
+    for i in 0..words.len {
+        let w = v.measure_text(words[i],ui.Font.sized(12.0,1))+14.0
+        if x > 0.0 && x+w > width { rows.push([]); x = 0.0 }
+        x += w+6.0
+        let last = rows.len()-1
+        rows[last].push(i)
+    }
+    v.col(key,ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..rows.len() { v.row_ix(i,ui.Box { gap: 6.0 }) { mut v => for k in rows[i] { badge(mut v,p,"pill-$k",words[k]) } } }
+    }
+}
+
+priv fn studio_body(s: State, mut v: ui.View<Msg>, p: Paint, x: Provider) {
+    let open = s.link == .Open
+    v.row("use",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            prose(mut v,"title","Enable LM Studio integration",p.text)
+            prose(mut v,"about","Connect local LM Studio models into the chat model picker.",p.dim)
+        }
+        switch(mut v,p,"switch","Enable LM Studio",!s.pages.options.no_studio,.Set(.Models(.Studio)))
+    }
+    beside(mut v,"server",560.0) { mut v =>
+        v.col("url",ui.Box { w: .Hug }) { mut v => labelled(mut v,p,"box","LM Studio base URL") { mut v => form_field(s,mut v,p,"studio url","http://127.0.0.1:1234",field_width(v,260.0,0.0)) } }
+        v.row("buttons",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            press(mut v,p,"check","","Check server",.Soft,open,.Set(.Models(.CheckStudio)))
+            press(mut v,p,"start","","Start server",.Primary,open,.Set(.Models(.StartStudio)))
+        }
+        v.space()
+    }
+    if s.pages.models.studio is .Some(t) {
+        let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+        let (word,h,usual): (str,Hue,str) = if t.running { ("Reachable",.Good,"LM Studio server is reachable${if t.url == "" { "" } else { " at ${t.url}" }}.") }
+            else if !t.installed { ("Not installed",.Warning,"LM Studio CLI was not found on this machine.") }
+            else { ("Offline",.Bad,"LM Studio server is not reachable${if t.url == "" { "" } else { " at ${t.url}" }}.") }
+        v.row("status",ui.Box { style, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
+            badge(mut v,p,"state",word,h)
+            prose(mut v,"about",if t.message == "" { usual } else { t.message.clone() },if t.running { p.text } else { p.dim })
+        }
+    }
+    let form = "secret key lmstudio api_key"
+    beside(mut v,"token",440.0) { mut v =>
+        v.col("field",ui.Box { w: .Hug }) { mut v => labelled(mut v,p,"box","API token (optional)") { mut v => secret_field(s,mut v,p,form,"Optional Bearer token...",field_width(v,260.0,0.0)) } }
+        press(mut v,p,"save","key","Save token",.Soft,open && !s.pending_auth && s.pages.text(form).trim() != "",.Set(.Models(.SaveKey("lmstudio","api_key"))))
+        v.space()
+    }
+    let rows: Vec<(str,str,bool)> = []
+    for m in x.offers { if speaks(m.id) { rows.push((m.id.clone(),m.name.clone(),true)) } }
+    for id in s.pages.options.hidden_models { if speaks(id) && !x.offers.any(|m| m.id == id) { rows.push((id.clone(),id.clone(),false)) } }
+    if rows.is_empty() { return }
+    v.col("local",ui.Box { gap: 6.0 }) { mut v =>
+        caption(mut v,"title","Discovered local models",p.dim,13.0,0,true)
+        for i in 0..rows.len() {
+            let (id,name,known) = rows[i]
+            let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+            v.row_ix(i,ui.Box { style, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0,6.0) }) { mut v =>
+                v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+                    caption(mut v,"name",name,p.text,14.0,0,true)
+                    if known { caption(mut v,"id",id,p.dim,13.0,ui.FACE_MONO,true) } else { caption(mut v,"id","Not currently reported by LM Studio",p.dim,14.0,0,true) }
+                }
+                switch(mut v,p,"show","Show $name in model picker",!s.pages.options.hidden_models.contains(id),.Set(.Models(.ShowLocal(id.clone()))))
+            }
+        }
+    }
+}
+
+/// Two controls next to each other, or below each other in a narrow window.
+priv fn pair(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets.xy(0.0,14.0)
+    let whole = if page_width(v) < 520.0 { v.open_col(key,ui.Box { gap: 12.0, pad }) } else { v.open_row(key,ui.Box { gap: 24.0, pad }) }
+    body(mut v)
+    v.end(move whole)
+}
+
+priv fn named(mut v: ui.View<Msg>, p: Paint, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(name,ui.Box { gap: 6.0 }) { mut v => caption(mut v,"name",name,p.text,14.0,0,true); body(mut v) }
+}
+
+priv fn model_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
+    section_header(mut v,p,"defaults","Defaults","The provider and model Cowork uses for new chats.",28.0) { mut v => nothing(mut v) }
+    let (provider,model) = s.default_model()
+    let ready: Vec<(str,str)> = []
+    for i in provider_order(s) { let x = s.providers[i]; if s.connected(x) { ready.push((x.id.clone(),x.title())) } }
+    if ready.is_empty() {
+        setting(mut v,p,"none",Setting { title: "No configured providers", about: "Set up a provider first. Only verified or authorized providers appear in this list.", first: true }) { mut v => nothing(mut v) }
+    } else {
+        pair(mut v,"model") { mut v =>
+            named(mut v,p,"Provider") { mut v => pick(s,mut v,p,"default-provider","Provider",ready,provider,240.0) { id => .Set(.Models(.UseProvider(id.clone()))) } }
+            named(mut v,p,"Default model") { mut v => pick(s,mut v,p,"default-model","Default model",s.model_options(provider),model,240.0) { id => .Set(.Models(.UseModel(id.clone()))) } }
+        }
+    }
+    let own = s.next_model != "" && s.defaults.model != "" && (s.next_model != s.defaults.model || s.next_provider != s.defaults.provider)
+    if own {
+        setting(mut v,p,"own",Setting { title: "New chats use another model", about: "This desktop starts chats with ${s.model_title(s.next_provider,s.next_model)}, whatever the folder says. The folder uses ${s.model_title(s.defaults.provider,s.defaults.model)}.", first: ready.is_empty() }) { mut v =>
+            press(mut v,p,"inherit","","Use the folder’s model",.Soft,true,.InheritModel)
+        }
+    }
+    hairline(mut v,"helpers-line",p)
+    setting(mut v,p,"helpers",Setting { title: "Subagents", first: true, about: "Subagents are helpers Cowork runs alongside your chat to work on tasks in parallel. Choose where their models come from." }) { mut v =>
+        press(mut v,p,"profiles","","Manage profiles",.Soft,true,.Settings(.Agents))
+    }
+    let across = s.defaults.text("childModelRoutingMode") == "cross-provider-allowlist"
+    let preferred = s.defaults.text("preferredChildModel")
+    pair(mut v,"helper-model") { mut v =>
+        named(mut v,p,"Model source") { mut v =>
+            pick(s,mut v,p,"routing","Model source",[("same-provider","Same provider as chat"),("cross-provider-allowlist","Any connected provider")],if across { "cross-provider-allowlist" } else { "same-provider" },240.0) { id => .Set(.Models(.Routing(id.clone()))) }
+        }
+        if across { v.space(); return }
+        named(mut v,p,"Preferred subagent model") { mut v =>
+            pick(s,mut v,p,"preferred","Preferred subagent model",s.model_options(provider),if preferred == "" { model } else { preferred },240.0) { id => .Set(.Models(.Prefer(id.clone()))) }
+        }
+    }
+    if !across { return }
+    let allowed = strings(s.defaults.config,"allowedChildModelRefs",512)
+    v.row("allowed-top",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        caption(mut v,"name","Allowed subagent models",p.text,14.0,0,false)
+        badge(mut v,p,"count","${allowed.len()}")
+    }
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, clip_children: true })
+    let total: f32 = 0.0
+    for x in s.providers { if s.connected(x) { total += 28.0*x.offers.count(|m| m.on).to_f32() } }
+    v.scroll("allowed",ui.Box { h: .Fixed { pt: std.num.clamp(total+12.0,40.0,260.0) }, style, pad: ui.Insets.all(6.0) }) { mut v =>
+        for x in s.providers {
+            if !s.connected(x) { continue }
+            for m in x.offers {
+                if !m.on { continue }
+                let id = "${x.id}:${m.id}"
+                check_box(mut v,p,id,"${x.title()}: ${m.name}",allowed.contains(id),s.link == .Open,.Set(.Models(.Allow(id.clone()))))
+            }
+        }
+    }
+}
+
+fn new_provider_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    dialog(mut v,p,"new-provider","New provider",500.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        prose(mut v,"about","Choose a provider to expand and configure credentials or OAuth sign-in.",p.dim)
+        v.scroll("list",ui.Box { h: .Fixed { pt: 260.0 } }) { mut v =>
+            let first = true
+            for i in provider_order(s) {
+                let x = s.providers[i]
+                if s.connected(x) { continue }
+                if !first { hairline(mut v,"line-$i",p) }
+                first = false
+                v.row(x.id,ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(4.0,10.0) }) { mut v =>
+                    monogram(mut v,p,"mark",x.title())
+                    v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+                        caption(mut v,"title",x.title(),p.text,14.0,0,true)
+                        caption(mut v,"about",provider_about(s,x),p.dim,14.0,0,true)
+                    }
+                    press(mut v,p,"choose","","Configure",.Soft,true,.Set(.Models(.Show(x.id.clone()))))
+                }
+            }
+            if first { prose(mut v,"none","All providers in the catalog are already connected.",p.dim) }
+        }
+        v.row("answer",ui.Box { justify: .End }) { mut v => press(mut v,p,"close","","Close",.Soft,true,.Set(.Ask(.Nothing))) }
+    }
+}
+
+fn model_list_dialog(s: State, mut v: ui.View<Msg>, p: Paint, id: str) {
+    let .Some(x) = s.provider_named(id) else { return }
+    let can = s.link == .Open
+    let google = id == "google"
+    let own = !(client_app(id) != "" || id == "lmstudio")
+    dialog(mut v,p,"model-list","Manage ${x.title()} models",640.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        prose(mut v,"about","${x.offers.count(|m| m.on)} of ${x.offers.len()} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.${if google { " Right-click a model to set context compaction." } else { "" }}",p.dim)
+        let q = s.pages.text("model search")
+        let on = x.offers.any(|m| m.on && found_in(q,m.id,m.name))
+        let off = x.offers.any(|m| !m.on && found_in(q,m.id,m.name))
+        search_text(mut v,p,"search","Search models…",q) { move value => .Set(.Type { name: "model search", value: move value }) }
+        let busy = s.asking("cowork/provider/catalog/read")
+        button_flow(mut v,p,"all",[
+            ("","Enable all",.Soft,can && off,.Set(.Models(.TurnAll(id.clone(),true)))),
+            ("","Disable all",.Soft,can && on,.Set(.Models(.TurnAll(id.clone(),false)))),
+            ("","Reset defaults",.Soft,can,ask_first("Reset models to defaults?","Replaces your choices of which ${x.title()} models are enabled with the defaults. This cannot be undone.","Reset defaults",true,.Set(.Models(.Reset(id.clone()))))),
+            ("refresh-ccw",if busy { "Refreshing…" } else { "Refresh" },.Soft,can && !busy,.Set(.Models(.Reload(id.clone())))),
+        ],std.num.min(600.0,v.vp().w-72.0))
+        let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.edge), border_w: 1.0, radius: 12.0, clip_children: true })
+        let inner = p.on(p.panel)
+        v.scroll("list",ui.Box { h: .Fixed { pt: std.num.clamp(v.vp().h-360.0,120.0,296.0) }, style, pad: ui.Insets.all(4.0) }) { mut v =>
+            let shown: u64 = 0
+            for i in 0..x.offers.len() {
+                let m = x.offers[i]
+                if !found_in(q,m.id,m.name) { continue }
+                shown += 1
+                offer_row(mut v,inner,x,m,i,can)
+            }
+            if shown == 0 {
+                v.col("none",ui.Box { pad: ui.Insets.all(24.0) }) { mut v =>
+                    prose(mut v,"words",if !x.offers.is_empty() { "No models match your search." } else if own { "No models discovered yet. Add a custom model ID below to use one right away." } else { "No models discovered yet for this provider." },inner.dim,true)
+                }
+            }
+        }
+        if own {
+            v.row("add",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                form_field(s,mut v,p,"custom model",if x.offers.is_empty() { "Add custom model ID" } else { "Add custom model ID (e.g. ${x.offers[0].id})" },0.0)
+                press(mut v,p,"go","plus","Add model",.Soft,can && s.pages.text("custom model").trim() != "",.Set(.Models(.AddModel(id.clone()))))
+            }
+        }
+        v.row("answer",ui.Box { justify: .End }) { mut v => press(mut v,p,"done","","Done",.Primary,true,.Set(.Ask(.Nothing))) }
+    }
+}
+
+priv fn offer_row(mut v: ui.View<Msg>, p: Paint, x: Provider, m: Offer, i: u64, can: bool) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover) })
+    v.row_ix(i,ui.Box { h: .Fixed { pt: 44.0 }, style, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.row("pick",ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            if can { v.on_click(.Set(.Models(.Turn(x.id.clone(),m.id.clone(),!m.on)))) }
+            v.describe(if m.on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },if m.on { "Enabled" } else { "Disabled" })
+            if x.id == "google" {
+                on_context(mut v,"compact ${m.id}") {
+                    [MenuItem { label: "Automatic", group: .Some("Context compaction"), checked: m.compacts, msg: .Set(.Models(.Compact(x.id.clone(),m.id.clone(),true))) },
+                     MenuItem { label: "Off", checked: !m.compacts, msg: .Set(.Models(.Compact(x.id.clone(),m.id.clone(),false))) }]
+                }
+            }
+            tick(mut v,p,m.on)
+            v.col("text",ui.Box { gap: 0.0 }) { mut v =>
+                caption(mut v,"name",m.name,p.text,14.0,0,true)
+                if m.id != m.name { caption(mut v,"id",m.id,p.dim,12.0,ui.FACE_MONO,true) }
+            }
+            if m.compacts { badge(mut v,p,"compact","Compaction: Auto",.Info) }
+            if m.thinks && v.vp().w >= COMPACT { badge(mut v,p,"thinks","Reasoning") }
+            if m.custom { badge(mut v,p,"custom","Custom",.Good) }
+        }
+        if m.custom { glyph(mut v,p,"remove","trash-2","Remove custom model ${m.id}",false,ask_first("Remove custom model?","Removes “${m.id}” from ${x.title()}. You can add it again with its model ID.","Remove model",true,.Set(.Models(.Remove(x.id.clone(),m.id.clone()))))) }
+    }
+}

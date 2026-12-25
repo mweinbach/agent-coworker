@@ -105,7 +105,7 @@ struct State {
     model_input: ui.TextField = ui.TextField {},
     next_provider: str = "",
     next_model: str = "",
-    behavior: Behavior = Behavior {},
+    defaults: Defaults = Defaults {},
     model: str = "",
     provider: str = "",
     choices: Vec<Model> = [],
@@ -156,8 +156,6 @@ struct Chat {
 
 struct Draft { text: str, files: Vec<str>, mentions: Vec<Mention> = [] }
 
-struct Provider { id: str, name: str, model: str, status: str, ready: bool }
-
 struct Model { id: str, label: str, provider: str }
 
 struct Decision {
@@ -204,7 +202,7 @@ enum Msg {
     ConversationImport(ImportAction),
     Backup(BackupAction),
     Usage(UsageAction),
-    Behavior(BehaviorEdit), InheritModel,
+    InheritModel,
     Remote(RemoteAction),
     RetryTool(RowKey), InspectText(RowKey), InspectChart(ChartKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
     UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
@@ -408,7 +406,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .ToggleArchived => s.show_archived = !s.show_archived
         .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
         .Workspace(path) => s.change_project(path,false)
-        .Behavior(edit) => s.behavior_change(move edit)
         .InheritModel => {
             s.next_model = ""
             s.next_provider = ""
@@ -518,7 +515,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.reset_send()
     s.generation += 1
     s.root = path.clone()
-    s.behavior = Behavior {}
+    s.defaults = Defaults {}
     if !quick { s.quick_send = .None }
     s.reset_setup_models()
     s.starter_files.clear()

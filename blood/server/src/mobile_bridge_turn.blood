@@ -98,7 +98,7 @@ fn mobile_pump(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Client
 }
 
 fn finish_mobile(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, work: MobileClaim, output: harness.Finished) needs { harness.Disk } {
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, work: MobileClaim, output: harness.Finished, before: Option<harness.TurnBackup> = .None) needs { harness.Disk,tool_files.FileSys } {
     let thread = work.job.record.session_id
     let stopped: Option<bool> = sticky.with_mutex { mut c =>
         if !(c.live.get_view(thread) is .Some(a) && a.id == work.job.id) { return .None }
@@ -108,7 +108,7 @@ fn finish_mobile(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clie
     let .Some(stopped) = stopped else { return }
     let report = output.clone()
     report.interrupted = report.interrupted || stopped
-    let saved = try harness.save(home,work.job,report)
+    let saved = try harness.save_owned_turn(home,work.job,report,before)
     let status = if saved.is_err() { "failed" } else if report.interrupted { "interrupted" } else if report.success { "completed" } else { "failed" }
     let result = protocol.TurnCompletedTurn { id: work.job.id.clone(), status }
     let notice = protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id: thread.clone(), turn: result }))
@@ -147,6 +147,7 @@ fn mobile_run(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
     }
     let delivery = stream_for()
     defer release_stream(move delivery)
+    let before = harness.begin_turn_backup(home,work.job)
     let (done,stopped) = scope {
         let run = fork { worker(home,work.job,delivery,sticky,work.owner) }
         let alive = mobile_pump(home,sticky,bridge,work,delivery)
@@ -160,11 +161,11 @@ fn mobile_run(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients
         .Ok(value) => value.result.clone()
         .Err(_) => harness.Finished { messages: [], text: "", success: false }
     }
-    report.interrupted = stopped
-    finish_mobile(home,sticky,bridge,work,report)
+    report.interrupted = report.interrupted || stopped
+    finish_mobile(home,sticky,bridge,work,report,before)
 }
 
 fn mobile_abandon(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
-    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, work: MobileClaim) needs { harness.Disk } {
+    bridge: std.sync.Shared<std.sync.Mutex<MobileBridge>>, work: MobileClaim) needs { harness.Disk,tool_files.FileSys } {
     finish_mobile(home,sticky,bridge,work,harness.Finished { messages: [], text: "", success: false, interrupted: true })
 }

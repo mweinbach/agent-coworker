@@ -467,3 +467,21 @@ test "Backups selection, ticket, workspace path and turn changes invalidate stal
     u.closed("")
     assert u.info.contains("Backup change interrupted") && u.backups.request.is_none()
 }
+
+test "Backups explains the local copy before opt in and the scope of completed turns afterwards" {
+    for on in [false,true] {
+        let s = fixture("settings-backups")
+        s.backups.enabled = .Some(on)
+        let w = ui.Scene.open<Msg>(4096,520.0,740.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
+        let tree = accessibility_tree(w)
+        assert semantic_ids_ok(w)
+        if on {
+            assert tree.contains("Turn off") && tree.contains("successful turns that change files")
+        } else {
+            assert tree.contains("Turn on") && tree.contains("copy project files into local history")
+        }
+        assert s.effects.is_empty() && s.backups.enabled == .Some(on)
+    }
+}

@@ -149,6 +149,7 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
     let delivery = stream_for()
     defer release_stream(move delivery)
     let owner = peer.agent_owner.clone()
+    let before = harness.begin_turn_backup(home,work)
     let (done,cancelled) = scope {
         let run = fork { worker(home,work,delivery,sticky,owner) }
         if !pump(mut c,mut decoder,home,mut peer,sticky,delivery) { connected = false }
@@ -168,10 +169,10 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
         .Ok(output) => output.result.clone()
         .Err(_) => harness.Finished { messages: [], text: "", success: false }
     }
-    report.interrupted = cancelled
-    let stored = try harness.save(home,work,report)
+    report.interrupted = report.interrupted || cancelled
+    let stored = try harness.save_owned_turn(home,work,report,before)
     signal(sticky)
-    let status = if stored.is_err() { "failed" } else if cancelled { "interrupted" } else if report.success { "completed" } else { "failed" }
+    let status = if stored.is_err() { "failed" } else if report.interrupted { "interrupted" } else if report.success { "completed" } else { "failed" }
     if !connected { return false }
     if peer.watches.any({ w => w.thread == thread_id }) {
         let .Ok(tail) = try harness.tail(home,thread_id) else { return false }

@@ -1,0 +1,431 @@
+namespace harness
+
+priv fn backup_turn_input(id: str, token: str) -> protocol.TurnStartParams {
+    protocol.TurnStartParams {
+        thread_id: id.clone(), input: .Text("synthetic edit"), client_message_id: .Some(token.clone()),
+        references: .None, retry: .None, tools: .None,
+    }
+}
+
+priv fn backup_policy(home: Home, enabled: bool, thread: Option<str> = .None) needs { Disk,tool_files.FileSys } fails { protocol.Fault } {
+    let patch = loose.object([("backupsEnabled",loose.flag(enabled))])
+    let params = loose.object([("cwd",loose.text(home.cwd)),("config",patch.clone())])
+    if thread is .Some(id) { params = loose.object([("cwd",loose.text(home.cwd)),("config",patch.clone()),("threadId",loose.text(id))]) }
+    let req = wire.decode<protocol.SessionDefaultsApplyParams>(params) catch { _ => fail busy() }
+    let .SessionDefaultsApply(done) = route(home,.SessionDefaultsApply(req))? else { fail busy() }
+    assert done.event.config.backups_enabled == .Some(enabled)
+}
+
+priv fn automatic_rows(home: Home, id: str) -> Vec<protocol.BackupCheckpoint> needs { Disk,tool_files.FileSys } fails { protocol.Fault } {
+    let .BackupsWorkspaceRead(list) = managed(home,.BackupsWorkspaceRead(protocol.CwdParams { cwd: .Some(home.cwd.clone()) }))?
+        else { fail busy() }
+    for b in list.event.backups { if b.target_session_id == id { return b.checkpoints.clone() } }
+    []
+}
+
+priv fn root_job_done() -> Finished { Finished { messages: [], text: "", success: true } }
+
+test "Automatic backups default off never create a history and the workspace setting creates only an original before work" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let scratch = std.r#test.TempDir.with_prefix("turn-backup-default")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = management_fixture(scratch.path())?
+        let id = managed_start(home)?
+        let file = config.join(home.cwd,"notes.txt")
+        std.sys.write_text(file,"untouched")?
+        let off = reserve(home,backup_turn_input(id,"off"))?
+        assert begin_turn_backup(home,off).is_none()
+        save_owned_turn(home,off,root_job_done(),.None)?
+        assert !std.sys.Fs.exists(config.join(home.root,"session-backups"))?
+        backup_policy(home,true)?
+        let first = reserve(home,backup_turn_input(id,"before"))?
+        let permit = begin_turn_backup(home,first)
+        assert permit.is_some()
+        let initial = automatic_rows(home,id)?
+        assert initial.len() == 1 && initial[0].id == "cp-0001" && initial[0].trigger == .Initial
+        assert std.sys.Fs.read_text(file)? == "untouched"
+        std.sys.write_text(file,"changed")?
+        save_owned_turn(home,first,root_job_done(),permit)?
+        let added = automatic_rows(home,id)?
+        assert added.len() == 2 && added[1].trigger == .Auto && added[1].changed && added[1].patch_bytes > 0
+        assert std.sys.Fs.read_text(file)? == "changed"
+        let .BackupsWorkspaceDeltaRead(delta) = managed(home,.BackupsWorkspaceDeltaRead(protocol.BackupsWorkspaceDeltaReadParams {
+            cwd: .Some(home.cwd.clone()), target_session_id: id.clone(), checkpoint_id: added[1].id.clone(),
+        }))? else { assert false; return }
+        assert delta.event.counts.modified == 1 && delta.event.files.len() == 1 && delta.event.files[0].path == "notes.txt"
+    }
+}
+
+test "Automatic backups honor explicit thread overrides in both directions without rewriting the default" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-inheritance")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let file = config.join(home.cwd,"fixture.txt")
+        std.sys.write_text(file,"v1")?
+        backup_policy(home,true,.Some(id.clone()))?
+        backup_policy(home,false)?
+        let yes = reserve(home,backup_turn_input(id,"yes"))?
+        assert yes.record.data.backups_enabled_override == .Some(true)
+        let guard = begin_turn_backup(home,yes)
+        assert guard.is_some()
+        std.sys.write_text(file,"v2")?
+        save_owned_turn(home,yes,root_job_done(),guard)?
+        assert automatic_rows(home,id)?.len() == 2
+        backup_policy(home,false,.Some(id.clone()))?
+        backup_policy(home,true)?
+        let no = reserve(home,backup_turn_input(id,"no"))?
+        assert no.record.data.backups_enabled_override == .Some(false)
+        assert begin_turn_backup(home,no).is_none()
+        std.sys.write_text(file,"v3")?
+        save_owned_turn(home,no,root_job_done(),.None)?
+        assert automatic_rows(home,id)?.len() == 2
+        assert workspace_home(home)?.workspace_settings is .Some(cfg) && cfg.backups_enabled == .Some(true)
+        assert std.sys.Fs.read_text(file)? == "v3"
+    }
+}
+
+test "Automatic backups deduplicate unchanged replays and stale completions but never miss a rapid changed turn" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-repeat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let path = config.join(home.cwd,"readme.md")
+        std.sys.write_text(path,"v1")?
+        backup_policy(home,true)?
+        let parameters = backup_turn_input(id,"original")
+        let first = reserve(home,parameters)?
+        let grant = begin_turn_backup(home,first)
+        assert grant.is_some()
+        let retry = reserve(home,parameters)?
+        assert retry.replay && begin_turn_backup(home,retry).is_none()
+        assert automatic_rows(home,id)?.len() == 1
+        save_owned_turn(home,first,root_job_done(),grant)?
+        assert automatic_rows(home,id)?.len() == 1
+        assert begin_turn_backup(home,first).is_none()
+        let again = reserve(home,parameters)?
+        assert again.replay && again.current_status == "completed" && begin_turn_backup(home,again).is_none()
+        std.sys.write_text(path,"edit outside turn")?
+        save_owned_turn(home,again,root_job_done(),grant)?
+        assert automatic_rows(home,id)?.len() == 1
+        let next = reserve(home,backup_turn_input(id,"second"))?
+        let second = begin_turn_backup(home,next)
+        std.sys.write_text(path,"v2")?
+        save_owned_turn(home,next,root_job_done(),second)?
+        let more = reserve(home,backup_turn_input(id,"third"))?
+        let third = begin_turn_backup(home,more)
+        std.sys.write_text(path,"v3")?
+        save_owned_turn(home,more,root_job_done(),third)?
+        let points = automatic_rows(home,id)?
+        assert points.len() == 3 && points[1].trigger == .Auto && points[2].trigger == .Auto
+        assert points[2].id == "cp-0003" && points[2].changed
+        std.sys.write_text(path,"after the final receipt")?
+        assert (try save_owned_turn(home,more,root_job_done(),third)).is_err()
+        assert begin_turn_backup(home,again).is_none() && automatic_rows(home,id)?.len() == 3
+        assert std.sys.Fs.read_text(path)? == "after the final receipt"
+    }
+}
+
+test "Automatic backups a failed or interrupted root cannot advance history or be replayed as a new owner" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-incomplete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let file = config.join(home.cwd,"work.txt")
+        std.sys.write_text(file,"initial")?
+        backup_policy(home,true)?
+        for n in 0..3 {
+            let params = backup_turn_input(id,"case-$n")
+            let work = reserve(home,params)?
+            let before = begin_turn_backup(home,work)
+            assert before.is_some()
+            std.sys.write_text(file,"incomplete-$n")?
+            let done = root_job_done()
+            done.interrupted = n != 0
+            done.success = n == 1
+            save_owned_turn(home,work,done,before)?
+            assert automatic_rows(home,id)?.len() == 1
+            let retry = reserve(home,params)?
+            assert retry.replay && retry.current_status == if n == 0 { "failed" } else { "interrupted" }
+            assert begin_turn_backup(home,retry).is_none()
+            save_owned_turn(home,retry,root_job_done(),before)?
+            assert automatic_rows(home,id)?.len() == 1
+        }
+        let later = reserve(home,backup_turn_input(id,"later-success"))?
+        let permit = begin_turn_backup(home,later)
+        assert permit.is_some()
+        std.sys.write_text(file,"visible")?
+        save_owned_turn(home,later,root_job_done(),permit)?
+        assert automatic_rows(home,id)?.len() == 2
+        assert std.sys.Fs.read_text(file)? == "visible"
+    }
+}
+
+test "Automatic backups accept only a verified local root, never an agent, task, unrelated folder or fabricated claim" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        backup_policy(home,true)?
+        let sub = spawn_child(home,worker_params(id)?,local_limits(home))?
+        sub.record.data.backups_enabled_override = .Some(true)
+        assert begin_turn_backup(home,sub).is_none()
+        sub.record.data.execution_state = .Some(.Completed)
+        save_owned_turn(home,sub,root_job_done(),.None)?
+        assert automatic_rows(home,sub.record.session_id)?.is_empty()
+        let job = reserve(home,backup_turn_input(id,"main-root"))?
+        let out = home.clone()
+        out.cwd = config.join(tmp.path(),"different")
+        std.sys.Fs.make_dir_all(out.cwd)?
+        assert begin_turn_backup(out,job).is_none()
+        for variation in 0..7 {
+            let fake = job.clone()
+            match variation {
+                0 => fake.record.data.session_kind = .Agent
+                1 => fake.record.data.parent_session_id = .Some("owner")
+                2 => fake.record.data.depth = .Some(1)
+                3 => fake.record.data.task_type = .Some("durable")
+                4 => fake.id = "different"
+                5 => fake.record.revision += 1
+                _ => fake.record.data.working_directory = out.cwd.clone()
+            }
+            assert begin_turn_backup(home,fake).is_none()
+        }
+        assert !std.sys.Fs.exists(config.join(home.root,"session-backups"))?
+        let ticket = begin_turn_backup(home,job)
+        assert ticket.is_some() && automatic_rows(home,id)?.len() == 1
+        save_owned_turn(home,job,root_job_done(),ticket)?
+    }
+}
+
+test "Automatic backups manual operations still require a fully idle workspace including other active sessions" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-exclusion")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let a = managed_start(home)?
+        let b = managed_start(home)?
+        backup_policy(home,true)?
+        let root = reserve(home,backup_turn_input(a,"owner"))?
+        let owner = begin_turn_backup(home,root)
+        assert owner.is_some() && automatic_rows(home,a)?.len() == 1
+        let target = protocol.CwdTargetSessionIdParams { cwd: .None, target_session_id: a.clone() }
+        let restore = protocol.BackupsWorkspaceRestoreParams { cwd: .None, target_session_id: a.clone(), checkpoint_id: .None }
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(target.clone()))).is_err()
+        assert (try managed(home,.BackupsWorkspaceRestore(restore.clone()))).is_err()
+        let other = reserve(home,backup_turn_input(b,"concurrent"))?
+        assert begin_turn_backup(home,other).is_none()
+        assert begin_turn_backup(home,root).is_none()
+        let file = config.join(home.cwd,"busy.txt")
+        std.sys.write_text(file,"other turn")?
+        save_owned_turn(home,root,root_job_done(),owner)?
+        assert automatic_rows(home,a)?.len() == 1 && automatic_rows(home,b)?.is_empty()
+        assert (try managed(home,.BackupsWorkspaceRestore(restore))).is_err()
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(target.clone()))).is_err()
+        assert std.sys.Fs.read_text(file)? == "other turn"
+        save_owned_turn(home,other,root_job_done(),.None)?
+        let _ = managed(home,.BackupsWorkspaceCheckpoint(target))?
+        let points = automatic_rows(home,a)?
+        assert points.len() == 2 && points[1].trigger == .Manual
+    }
+}
+
+test "Automatic backups leave manual history and an originally disabled session intact after a failed capture" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-existing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let path = config.join(home.cwd,"log.txt")
+        let request = protocol.CwdTargetSessionIdParams { cwd: .None, target_session_id: id.clone() }
+        std.sys.write_text(path,"manual basis")?
+        let _ = managed(home,.BackupsWorkspaceCheckpoint(request.clone()))?
+        let first = automatic_rows(home,id)?
+        assert first.len() == 2 && first[0].trigger == .Initial && first[1].trigger == .Manual
+        let dir = config.join(config.join(home.root,"session-backups"),id)
+        let archive = config.join(dir,ORIGINAL_TAR)
+        let prior = std.sys.Fs.read(archive)?
+        let saved = std.sys.Fs.read_text(backup_index_path(dir))?
+        backup_policy(home,true)?
+        let point = reserve(home,backup_turn_input(id,"auto"))?
+        let grant = begin_turn_backup(home,point)
+        assert grant.is_some() && std.sys.Fs.read_text(backup_index_path(dir))? == saved
+        std.sys.write_text(path,"after automation")?
+        save_owned_turn(home,point,root_job_done(),grant)?
+        let next = automatic_rows(home,id)?
+        assert next.len() == 3 && next[2].trigger == .Auto
+        assert next[0].id == first[0].id && next[1].created_at == first[1].created_at
+        assert std.sys.Fs.read(archive)? == prior
+        let blocked = reserve(home,backup_turn_input(id,"unsafe"))?
+        let permit = begin_turn_backup(home,blocked)
+        assert permit.is_some()
+        let nested = config.join(home.cwd,"nested")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.write_text(config.join(nested,".env.local"),"synthetic marker")?
+        save_owned_turn(home,blocked,root_job_done(),permit)?
+        assert automatic_rows(home,id)?.len() == 3 && std.sys.Fs.read(archive)? == prior
+        assert reserve(home,backup_turn_input(id,"unsafe"))?.current_status == "completed"
+        let _ = managed(home,.BackupsWorkspaceDeleteEntry(request))?
+        assert automatic_rows(home,id)?.is_empty()
+        let later = reserve(home,backup_turn_input(id,"after-delete"))?
+        assert later.record.data.backups_enabled_override == .Some(false) && begin_turn_backup(home,later).is_none()
+        save_owned_turn(home,later,root_job_done(),.None)?
+        assert automatic_rows(home,id)?.is_empty()
+    }
+}
+
+test "Automatic backups decline protected leaves, interruption markers and nested workspaces without touching the files" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for (i,path) in [(0u64,".env"),(1,"nested/.env.example"),(2,".ssh/marker"),(3,"dir/mock.key"),(4,"user/.npmrc"),
+                (5,"nested/.git/config"),(6,".restore-rollback-test/transaction"),(7,"nested/.RESTORE-ROLLBACK-x/file"),
+                (8,"archive/.cowork/auth/fixture"),(9,"src/example.p12"),(10,"app/.git-credentials"),
+                (11,"tools/credentials.json"),(12,"config/service-account.json"),(13,"services/tokens.json")] {
+            let home = management_fixture(config.join(tmp.path(),"area-$i"))?
+            let id = managed_start(home)?
+            backup_policy(home,true)?
+            let file = config.join(home.cwd,path)
+            let parent = std.path.parent(file) catch { NotFound => fail busy() }
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.write_text(file,"synthetic private fixture")?
+            let job = reserve(home,backup_turn_input(id,"blocked"))?
+            let before = begin_turn_backup(home,job)
+            assert before.is_none() && !std.sys.Fs.exists(config.join(home.root,"session-backups"))?
+            save_owned_turn(home,job,root_job_done(),before)?
+            assert automatic_rows(home,id)?.is_empty() && std.sys.Fs.read_text(file)? == "synthetic private fixture"
+        }
+        let home = management_fixture(config.join(tmp.path(),"private-tree"))?
+        let id = managed_start(home)?
+        backup_policy(home,true)?
+        for folder in [".git",".cowork",".ModelScratchpad"] {
+            let path = config.join(home.cwd,folder)
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text(config.join(path,"not-in-image"),"reserved")?
+        }
+        std.sys.write_text(config.join(home.cwd,"sample"),"only project content")?
+        let job = reserve(home,backup_turn_input(id,"private-controls"))?
+        let permit = begin_turn_backup(home,job)
+        assert permit.is_some()
+        save_owned_turn(home,job,root_job_done(),permit)?
+        provide { tool_core.NoHost } {
+            let dir = config.join(config.join(home.root,"session-backups"),id)
+            let im = open_backup_snapshot(dir,ORIGINAL_TAR)?
+            assert im.files.len() == 1 && im.files[0].path == "sample"
+        }
+    }
+}
+
+test "Automatic backups use the manual lock order, refuse unowned claims and never alter the outcome on a lock miss" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-gates")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        backup_policy(home,true)?
+        let locks = config.file_lock_root(home.root)
+        let claim = backup_turn_input(id,"first")
+        let workspace = config.FileLock.acquire(home.cwd,locks,config.FileLockOptions { timeout_ms: 200 })?
+        let attempt = try reserve(home,claim)
+        config.FileLock.release(move workspace)
+        assert attempt.is_err()
+        let claimed = reserve(home,claim)?
+        let dir = config.join(config.join(home.root,"session-backups"),id)
+        let lock = config.FileLock.acquire(dir,locks,config.FileLockOptions { timeout_ms: 200 })?
+        let unavailable = begin_turn_backup(home,claimed)
+        config.FileLock.release(move lock)
+        assert unavailable.is_none() && !std.sys.Fs.exists(dir)?
+        let granted = begin_turn_backup(home,claimed)
+        assert granted.is_some()
+        let file = config.join(home.cwd,"local.txt")
+        std.sys.write_text(file,"usermade")?
+        let taken = config.FileLock.acquire(home.cwd,locks,config.FileLockOptions { timeout_ms: 200 })?
+        let completed = try save_owned_turn(home,claimed,root_job_done(),granted)
+        config.FileLock.release(move taken)
+        assert completed.is_ok() && automatic_rows(home,id)?.len() == 1
+        assert reserve(home,claim)?.current_status == "completed" && std.sys.Fs.read_text(file)? == "usermade"
+        let wrong = reserve(home,backup_turn_input(id,"next"))?
+        std.sys.write_text(file,"late mutation")?
+        save_owned_turn(home,wrong,root_job_done(),granted)?
+        assert automatic_rows(home,id)?.len() == 1
+        let stale = reserve(home,backup_turn_input(id,"stale"))?
+        let lost = begin_turn_backup(home,stale)
+        assert lost.is_some()
+        let verdict = Finished { messages: [], text: "", success: false, interrupted: true }
+        save(home,stale,verdict)?
+        assert (try save_owned_turn(home,stale,root_job_done(),lost)).is_err()
+        assert automatic_rows(home,id)?.len() == 1
+    }
+}
+
+test "Automatic backup admission fails closed when another durable turn is malformed, has an outstanding decision or a bad journal" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        for kind in 0..6 {
+            let scratch = std.r#test.TempDir.with_prefix("turn-backup-stale-journal")?
+            defer std.r#test.TempDir.close_quiet(move scratch)
+            let home = management_fixture(scratch.path())?
+            let id = managed_start(home)?
+            let other = managed_start(home)?
+            backup_policy(home,true)?
+            let db = management_db(home)?
+            defer storage.SessionDb.close(move db)
+            if kind == 4 {
+                let partial = started(other,"unresolved",config.now_iso())?
+                let _ = db.append_journal([partial]) catch { _ => fail busy() }
+            } else {
+                db.write("backup_pending_fixture", |mut tx: bsqlite.Database| {
+                    let ids = [bsqlite.OwnedVal.text(other)]
+                    match kind {
+                        0 => { let _ = tx.exec_params("UPDATE sessions SET has_pending_approval=1 WHERE session_id=?1",ids)? }
+                        1 => { let _ = tx.exec_params("UPDATE session_state SET provider_state_json='{bad' WHERE session_id=?1",ids)? }
+                        2 => { let _ = tx.exec_params("UPDATE session_state SET provider_state_json='{\"harnessTurns\": [{\"status\" : \"inProgress\"}]}' WHERE session_id=?1",ids)? }
+                        3 => { let _ = tx.exec_params("INSERT INTO thread_journal_failures VALUES (?1,1,0,'2026-12-24T00:00:00Z','synthetic')",ids)? }
+                        _ => { let _ = tx.exec_params("UPDATE sessions SET execution_state='unknown' WHERE session_id=?1",ids)? }
+                    }
+                })?
+            }
+            assert (try backup_idle(mut db,home.cwd)).is_err()
+            let j = reserve(home,backup_turn_input(id,"another"))?
+            let permit = begin_turn_backup(home,j)
+            assert permit.is_none()
+            save_owned_turn(home,j,root_job_done(),permit)?
+            assert automatic_rows(home,id)?.is_empty()
+        }
+    }
+}
+
+test "Automatic backup publication rechecks the preference and the identity of the original workspace" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-backup-authority")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let file = config.join(home.cwd,"local.txt")
+        std.sys.write_text(file,"first")?
+        backup_policy(home,true)?
+        let granted = reserve(home,backup_turn_input(id,"opt-out"))?
+        let permit = begin_turn_backup(home,granted)
+        assert permit.is_some()
+        std.sys.write_text(file,"after disable")?
+        backup_policy(home,false)?
+        save_owned_turn(home,granted,root_job_done(),permit)?
+        assert automatic_rows(home,id)?.len() == 1
+        backup_policy(home,true)?
+        let job = reserve(home,backup_turn_input(id,"replacement"))?
+        let grant = begin_turn_backup(home,job)
+        assert grant.is_some()
+        let original = config.join(tmp.path(),"relocated")
+        std.sys.Fs.rename(home.cwd,original)?
+        std.sys.Fs.make_dir_all(home.cwd)?
+        std.sys.write_text(file,"different project")?
+        save_owned_turn(home,job,root_job_done(),grant)?
+        assert automatic_rows(home,id)?.len() == 1
+        assert std.sys.Fs.read_text(config.join(original,"local.txt"))? == "after disable"
+        assert std.sys.Fs.read_text(file)? == "different project"
+        assert reserve(home,backup_turn_input(id,"replacement"))?.current_status == "completed"
+    }
+}

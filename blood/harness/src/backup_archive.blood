@@ -57,9 +57,9 @@ priv fn BackupImage.add_file(mut im: BackupImage, move f: BackupFile) fails { pr
     im.files.push(move f)
 }
 
-fn backup_workspace(root: str) -> BackupImage needs { ManagementFiles } fails { protocol.Fault } {
+fn backup_workspace(root: str, automatic: bool = false) -> BackupImage needs { ManagementFiles } fails { protocol.Fault } {
     let im = BackupImage {}
-    backup_visit(root,"",.None,true,mut im)?
+    backup_visit(root,"",.None,true,mut im,automatic)?
     im
 }
 
@@ -77,7 +77,7 @@ fn backup_visit_after_restore(root: str, stage: str, mut im: BackupImage) needs 
     backup_visit(root,"",.Some(stage.clone()),true,mut im)?
 }
 
-priv fn backup_visit(root: str, prefix: str, ignore: Option<str>, capture: bool, mut im: BackupImage) needs { ManagementFiles } fails { protocol.Fault } {
+priv fn backup_visit(root: str, prefix: str, ignore: Option<str>, capture: bool, mut im: BackupImage, automatic: bool = false) needs { ManagementFiles } fails { protocol.Fault } {
     let dir = if prefix.is_empty() { root.clone() } else { config.join(root,prefix) }
     let names = managed_names(root,dir,MAX_BACKUP_ITEMS+16)?
     for name in names {
@@ -86,6 +86,10 @@ priv fn backup_visit(root: str, prefix: str, ignore: Option<str>, capture: bool,
             if backup_recovery(name) { fail invalid("Resolve the interrupted restore before editing backups.") }
             if backup_reserved(name) { continue }
         }
+        // Never make an incomplete snapshot: a later restore would delete
+        // anything omitted here. Refuse this automatic image before opening
+        // protected files or descending into a nested project or recovery tree.
+        if automatic && auto_backup_protected(name) { fail invalid("This tree requires a manual backup.") }
         if !managed_leaf(name) { fail invalid("Invalid name in a backup directory.") }
         let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
         im.check_size(rel,0)?
@@ -96,7 +100,7 @@ priv fn backup_visit(root: str, prefix: str, ignore: Option<str>, capture: bool,
         match meta.kind {
             .Dir => {
                 im.add_file(BackupFile { path: rel.clone(), kind: .Directory, mode })?
-                backup_visit(root,rel,.None,capture,mut im)?
+                backup_visit(root,rel,.None,capture,mut im,automatic)?
             }
             .File => {
                 im.check_size(rel,meta.len)?

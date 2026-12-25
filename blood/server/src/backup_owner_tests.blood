@@ -1,0 +1,51 @@
+namespace server
+
+/// Exercise the listener's live-owner and interruption checks with local claims.
+/// No transport, provider, account, or worker is involved.
+test "Mobile backup publication requires a live successful owner and ignores duplicate completion" {
+    provide { std.sys.Host,std.tasks.PoolTasks,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("backup-owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = harness.Home {
+            root: config.join(tmp.path(),"store"), cwd: config.join(tmp.path(),"project"),
+            provider: .Openai, model: "synthetic", endpoint: .Some("http://127.0.0.1:1"),
+        }
+        std.sys.Fs.make_dir_all(home.cwd)?
+        std.sys.Fs.make_dir_all(home.root)?
+        let .ThreadStart(start) = harness.route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { fail harness.busy() }
+        let id = start.thread.id
+        let settings = loose.object([("cwd",loose.text(home.cwd)),("config",loose.object([("backupsEnabled",loose.flag(true))]))])
+        let patch = wire.decode<protocol.SessionDefaultsApplyParams>(settings) catch { _ => fail harness.busy() }
+        let _ = harness.route(home,.SessionDefaultsApply(patch))?
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer std.sync.Shared.release_mutex(move sticky)
+        let bridge = std.sync.Shared.new_mutex<MobileBridge>(MobileBridge {})
+        defer std.sync.Shared.release_mutex(move bridge)
+        let file = config.join(home.cwd,"notes.md")
+        std.sys.write_text(file,"before")?
+        let output = harness.Finished { messages: [], text: "synthetic", success: true }
+        for i in 0..2 {
+            let input = protocol.TurnStartParams {
+                thread_id: id.clone(), input: .Text("fixture"), client_message_id: .Some("edit-$i"),
+                references: .None, retry: .None, tools: .None,
+            }
+            let job = harness.reserve(home,input)?
+            let claim = MobileClaim { device: "fake", epoch: 1, owner: "test", job: job.clone() }
+            sticky.with_mutex { mut clients => clients.live.insert(id.clone(),Active { id: job.id.clone(), interrupted: i == 0 }) }
+            let grant = harness.begin_turn_backup(home,job)
+            assert grant.is_some()
+            std.sys.write_text(file,"edit-$i")?
+            finish_mobile(home,sticky,bridge,claim,output,grant)
+            std.sys.write_text(file,"after-$i")?
+            finish_mobile(home,sticky,bridge,claim,output,grant)
+            let .BackupsWorkspaceRead(list) = harness.route(home,.BackupsWorkspaceRead(protocol.CwdParams { cwd: .None }))?
+                else { fail harness.busy() }
+            assert list.event.backups.len() == 1 && list.event.backups[0].checkpoints.len() == i+1
+            let replay = harness.reserve(home,input)?
+            assert replay.replay && replay.current_status == if i == 0 { "interrupted" } else { "completed" }
+            assert std.sys.Fs.read_text(file)? == "after-$i"
+        }
+    }
+}

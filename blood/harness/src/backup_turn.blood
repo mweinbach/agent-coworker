@@ -1,0 +1,156 @@
+/// The server calls these boundaries outside its peer mutex. A saved response
+/// never runs the model twice. A failed backup never retries a completed turn.
+namespace harness
+
+/// A small, process-local capability. Never store this on the wire or in the
+/// conversation. A replay or a newly opened workspace cannot supply the grant.
+pub struct TurnBackup {
+    session: str, turn: str, revision: u64, workspace: str, identity: str,
+    index_hash: str,
+}
+
+priv fn root_backup_job(home: Home, job: Job) -> bool {
+    let d = job.record.data
+    let id = job.record.session_id
+    !job.replay && job.current_status == "inProgress" && !job.id.is_empty() && job.id.len() <= 512 &&
+        managed_leaf(id) && !id.starts_with(".") && id.trim() == id && d.working_directory == home.cwd &&
+        d.session_kind == .Root && d.parent_session_id.is_none() && (d.depth ?? 0) == 0 && d.task_type.is_none() &&
+        d.status == .Active && d.execution_state.is_none() && !d.has_pending_ask && !d.has_pending_approval
+}
+
+priv fn opted_in(home: Home, d: storage.SessionData) -> bool needs { std.sys.Fs } {
+    if d.backups_enabled_override is .Some(on) { return on }
+    let .Ok(resolved) = try workspace_home(home) else { return false }
+    resolved.workspace_settings is .Some(config) && config.backups_enabled == .Some(true)
+}
+
+/// Never infer a project from a caller-supplied request, model path or a
+/// backup's workingDirectory. A moved or replaced directory loses its grant.
+priv fn backup_identity(home: Home) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    if !std.path.is_abs(home.cwd) || home.cwd.len() > 4096 || home.root.len() > 4096
+        || config.is_inside(home.root,home.cwd) || config.canonicalize_physical(home.cwd) != home.cwd {
+        fail invalid("Automatic backups require an independent workspace.")
+    }
+    let .Some(stat) = managed_stat(home.cwd)? else { fail busy() }
+    if !(stat.kind is .Dir) || stat.inode == 0 { fail busy() }
+    "${stat.dev}:${stat.inode}"
+}
+
+priv fn claimed_root(home: Home, job: Job, mut db: storage.SessionDb, after: bool)
+    -> storage.SessionRecord needs { Disk } fails { protocol.Fault } {
+    let row = require(mut db,home,job.record.session_id)?
+    let revision = job.record.revision
+    let d = row.data
+    if row.session_id != job.record.session_id || d.session_kind != .Root || d.status != .Active ||
+        d.parent_session_id.is_some() || (d.depth ?? 0) != 0 || d.task_type.is_some() || d.execution_state.is_some()
+        || d.has_pending_ask || d.has_pending_approval || row.revision != revision + (if after { 1 } else { 0 })
+        || (db.journal_failure(row.session_id) catch { _ => fail busy() }).is_some() {
+        fail busy()
+    }
+    let .Some(h) = turn_history(d) else { fail busy() }
+    if h.turns.is_empty() { fail busy() }
+    let current = h.turns[h.turns.len()-1]
+    if current.id != job.id || current.status != (if after { "completed" } else { "inProgress" }) || !opted_in(home,d) { fail busy() }
+    // Before execution this exact owner is the only admissible active turn.
+    // Once the save has committed, require a completely idle workspace.
+    backup_idle(mut db,home.cwd,if after { "" } else { row.session_id.clone() })?
+    row
+}
+
+priv fn capture_original(home: Home, job: Job) -> TurnBackup needs { ManagementFiles } fails { protocol.Fault } {
+    let (base,locks) = backup_locations(home)?
+    let id = job.record.session_id
+    let dir = config.join(base,id)
+    managed_path(home.root,dir)?
+    let options = config.FileLockOptions { timeout_ms: 100 }
+    let session = config.FileLock.acquire(dir,locks,options) catch { _ => fail busy() }
+    defer config.FileLock.release(move session)
+    let workspace = config.FileLock.acquire(home.cwd,locks,options) catch { _ => fail busy() }
+    defer config.FileLock.release(move workspace)
+    let identity = backup_identity(home)?
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = claimed_root(home,job,mut db,false)?
+    check_recovery(home.cwd)?
+    let meta = if read_backup_index(base,id)? is .Some(existing) {
+        if existing.working_directory != home.cwd || existing.state != .Active { fail busy() }
+        // Never reinterpret a damaged or missing original as the current tree.
+        let _ = existing.original_snapshot.verified_image(dir,existing.original_fingerprint)?
+        existing.clone()
+    } else {
+        let image = backup_workspace(home.cwd,true)?
+        if identity != backup_identity(home)? { fail busy() }
+        checkpoint(home,base,.Some(row.clone()),.None,image,.Initial)?
+    }
+    TurnBackup {
+        session: id.clone(), turn: job.id.clone(), revision: row.revision,
+        workspace: workspace_session_id(home), identity, index_hash: management_hash(wire.encode<BackupIndex>(meta)),
+    }
+}
+
+/// After admission, before any model or tool may write. No worktree enumeration
+/// or snapshot allocation when disabled, including the default (unset) policy.
+pub fn begin_turn_backup(home: Home, job: Job) -> Option<TurnBackup> needs { Disk, tool_files.FileSys } {
+    if !root_backup_job(home,job) || !opted_in(home,job.record.data) { return .None }
+    provide { tool_core.NoHost } {
+        (try capture_original(home,job)).ok()
+    }
+}
+
+priv fn capture_completed(home: Home, base: str, job: Job, grant: TurnBackup) needs { ManagementFiles } fails { protocol.Fault } {
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = claimed_root(home,job,mut db,true)?
+    if backup_identity(home)? != grant.identity { fail busy() }
+    let .Some(meta) = read_backup_index(base,grant.session)? else { fail busy() }
+    if meta.working_directory != home.cwd || meta.state != .Active || management_hash(wire.encode<BackupIndex>(meta)) != grant.index_hash { fail busy() }
+    check_recovery(home.cwd)?
+    let image = backup_workspace(home.cwd,true)?
+    if backup_identity(home)? != grant.identity { fail busy() }
+    let _ = checkpoint(home,base,.Some(row),.Some(meta),image,.Auto)?
+}
+
+/// The save CAS is the authority. Keep both locks until the successful turn
+/// has published its changed checkpoint. A lock miss or archive error must
+/// never make a committed turn look failed, or change the original snapshot.
+pub fn save_owned_turn(home: Home, job: Job, result: Finished, permit: Option<TurnBackup>)
+    needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .Some(grant) = permit else { return save(home,job,result)? }
+    if result.interrupted || !result.success || !root_backup_job(home,job) || grant.session != job.record.session_id ||
+        grant.turn != job.id || grant.revision != job.record.revision || grant.workspace != workspace_session_id(home) {
+        return save(home,job,result)?
+    }
+    let .Ok((base,locks)) = try backup_locations(home) else { return save(home,job,result)? }
+    let dir = config.join(base,grant.session)
+    if (try managed_path(home.root,dir)).is_err() { return save(home,job,result)? }
+    let options = config.FileLockOptions { timeout_ms: 100 }
+    let session = config.FileLock.acquire(dir,locks,options) catch { _ => return save(home,job,result)? }
+    defer config.FileLock.release(move session)
+    let workspace = config.FileLock.acquire(home.cwd,locks,options) catch { _ => return save(home,job,result)? }
+    defer config.FileLock.release(move workspace)
+    save(home,job,result)?
+    provide { tool_core.NoHost } {
+        // A lost checkpoint cannot veto or retry the already durable turn.
+        if (try capture_completed(home,base,job,grant)).is_err() { return }
+    }
+}
+
+/// Automatic capture is opt-in at the workspace or thread, never permission
+/// to archive a login store, nested checkout or private recovery data. Fail
+/// the whole capture rather than publish a partial tree that could later be
+/// restored as if it were complete.
+fn auto_backup_protected(name: str) -> bool {
+    let lower = std.text.lower(name)
+    if backup_reserved(lower) || lower.starts_with(".env.") || lower.ends_with(".env")
+        || lower.starts_with(".restore-") || lower.starts_with(".backup-recovery-") { return true }
+    if lower is ".envrc" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".azure" | ".config" | ".docker"
+        | ".git-credentials" | ".netrc" | ".npmrc" | ".pypirc" | ".codex" | ".claude" | ".gemini"
+        | ".cargo" | ".credentials" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+        | "keychains" | "session-backups" | "sessions.db" | "sessions.db-wal" | "sessions.db-shm"
+        | "auth" | "auth.json" | "credentials" | "credentials.json" | "tokens" | "tokens.json" | "token.json"
+        | "secrets" | ".secrets" | "secrets.json" | "keychain" | "private_key" | "service-account.json" { return true }
+    for suffix in [".pem",".key",".p12",".pfx",".kdbx",".keychain",".keychain-db",".secret",".secrets",".token"] {
+        if lower.ends_with(suffix) { return true }
+    }
+    false
+}

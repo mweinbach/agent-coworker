@@ -11,6 +11,13 @@ struct SampleStats {
     commits: u64, nodes: u64, steps: u64,
 }
 
+/// The Rust reference takes eight samples to open a chat but reports more
+/// than 500 for animated panels. Bound the allocation and the per-run work,
+/// without silently padding either measurement to the other case's size.
+priv fn measurement_size(rows: u64, frames: u64) -> bool {
+    rows >= 100 && rows <= 3990 && frames > 0 && frames <= 1024
+}
+
 fn ui_perf(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     let which = "all"
     let size: u64 = 400
@@ -32,7 +39,10 @@ fn ui_perf(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     }
     let cases = PERF_CASES.split("\n")
     if which != "all" && !cases.contains(which) { std.sys.Stdio.eprintln("Unknown performance scenario."); return 2 }
-    if steps < 20 || steps > 256 || size < 100 || size > 3990 { return 2 }
+    if !measurement_size(size,steps) {
+        std.sys.Stdio.eprintln("Use 100 to 3990 history rows and 1 to 1024 steps per case.")
+        return 2
+    }
     std.sys.Stdio.eprintln("Cowork desktop • $size rows • $steps samples • Blood ui scene CPU with outline text • 1280x820")
     let failures: u64 = 0
     for name in cases {
@@ -62,7 +72,7 @@ priv fn passes_case(name: str, stats: SampleStats) -> bool {
 }
 
 priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats> needs { std.sys.Clock } {
-    if samples < 20 || samples > 256 || count > 3990 { return .None }
+    if !measurement_size(count,samples) { return .None }
     let long = fixture("chat-demo")
     for i in 0..count {
         let user = i % 3 == 0
@@ -180,4 +190,15 @@ priv fn streaming_doc(report: bool) -> str {
         i += 1
     }
     body
+}
+
+test "UI measurement accepts the reference frame counts and rejects zero or oversized requests" {
+    // These are frame counts reported by the unchanged reference fixture.
+    for n in [8u64,16,30,34,45,60,120,150,160,240,480,537] {
+        assert measurement_size(400,n)
+    }
+    assert measurement_size(100,1) && measurement_size(3990,1024)
+    assert !measurement_size(99,100) && !measurement_size(3991,100)
+    assert !measurement_size(400,0) && !measurement_size(400,1025)
+    assert !measurement_size(400,std.u64.MAX)
 }

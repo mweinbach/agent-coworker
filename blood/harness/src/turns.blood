@@ -132,6 +132,10 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     }
     let id = fresh_id()?
     if key is .Some(k) { history.receipts.push(Receipt { client_id: k.clone(), hash: digest, turn_id: id.clone() }) }
+    // Close the check-to-claim race with restore. Once the durable claim is
+    // visible, the workspace gate can be released for the lifetime of the turn.
+    let gate = turn_claim_gate(home)?
+    defer config.FileLock.release(move gate)
     let prepared = prepare_input_at(home,row.data,input,id)?
     let initial = mark_retry(user_item(p,prepared.user,id),targets.view_of())
     history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [initial.clone()] })

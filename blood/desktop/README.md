@@ -94,7 +94,22 @@ removed. Open a saved chat to create a checkpoint. Select a checkpoint to
 inspect its file changes. The restore and delete confirmations identify the
 chosen project, chat and checkpoint. Changing the selection invalidates the
 review. Restoring changes workspace files. Save local edits and finish active
-turns first. Turning off the workspace default keeps existing snapshots visible.
+turns first. Turning off the project default keeps existing snapshots visible.
+
+Automatic backups start off. Turn them on only for a project whose contents
+you want to keep in local history. Each chat can override the project default.
+For an eligible top-level chat, Cowork saves the original contents before
+running the first turn with backups enabled. After a successful turn it saves
+a checkpoint if the project differs from the latest snapshot. Replays,
+failed turns, interruptions and child agents never add a completion checkpoint.
+Use Refresh to see changes made by another client.
+
+Snapshots can contain private data, including text inside ordinary source files.
+Automatic capture skips a busy project, an unsafe path, a nested repository,
+a protected file such as an environment file or a tree that exceeds the
+[archive limits](../harness/src/backup_archive.blood). The chat can still finish.
+Check the history before relying on a backup. Use a manual checkpoint when
+you need a specific version, even if its contents have not changed.
 
 **Usage** shows the latest reported token and cost totals for a chat. The project
 summary includes up to 16 recently opened root chats in this connection.
@@ -240,7 +255,7 @@ usage-models usage-limit usage-error project-picker settings-defaults
 ```
 
 `--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline
-text. The default is 1,000 source items and 120 samples. The output is one JSON
+text. The default is 400 source items and 150 samples. The output is one JSON
 record per case with times in microseconds and counts for render commits and
 scene nodes. The optional timing gate checks idle work, tail latency, maximum
 frame time and node growth. It measures the local scene work and omits server,
@@ -254,6 +269,25 @@ streaming_burst sidebar_toggle inspector_toggle resize_breakpoints
 typing_while_streaming scroll_full_history overlays canvas_and_previews
 idle_with_bg_activity streaming_ui
 ```
+
+### Compare the UI with the reference
+
+Use one run for each event count in the reference report. Blood accepts 1 to
+1,024 steps and 100 to 3,990 history items. For example, the original benchmark
+opens a chat eight times but takes 537 frames to toggle the inspector. Each
+Blood result records its actual frame count. One frame is a smoke check.
+A short run does not provide a stable latency estimate.
+
+```sh
+"$app" --ui-perf --case open_thread --items 400 --steps 8
+"$app" --ui-perf --case inspector_toggle --items 400 --steps 537
+```
+
+Use the local fixture directory as the reference runner's home. Match the
+host, build profile and number of input items. An idle case must not commit
+any frames. If a reference case stops on a rendering assertion, report it
+separately and compare only the rows it completed. The renderer and event
+sequence affect the numbers in both programs.
 
 ### What streaming UI measures
 

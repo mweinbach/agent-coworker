@@ -4,8 +4,11 @@
 /// Office page preview is a read-only snapshot. The block and cell editors
 /// keep their own selection, navigation, formulas and unsaved changes.
 /// Unlike the Rust desktop, retry actions identify one failed call at a time.
-/// Chat search stays on the visible history page. Paging never replaces the open draft.
-/// They preserve unsent text and attachments and never reuse a tool decision.
+/// Retrying preserves the draft and attachments and never reuses a tool decision.
+/// Chat search covers the visible history page. Paging keeps the open draft.
+/// A new profile starts at the project picker before any sidecar or provider runs.
+/// Project defaults are separate from the model override for new chats. Spending
+/// totals cover recently opened root chats and preserve missing prices.
 /// Durable Task mode is intentionally absent.
 namespace desktop
 

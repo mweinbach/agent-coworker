@@ -20,6 +20,11 @@
 /// Only the initiating socket may answer a tool request. Reattachment projects at most
 /// 16 MiB in a single suffix and keeps committed turns that predate the journal.
 /// Clients cannot supply the root of the store.
+/// - Only an opted-in, exclusively claimed root gets automatic backups. Unlike
+///   Rust we keep every changed, durably completed turn (including the first),
+///   without a 30-second cooldown or redundant unchanged auto rows. Automatic
+///   capture refuses incomplete or sensitive trees. Capture errors never retry
+///   the model or convert a committed turn into an execution failure.
 namespace harness
 
 pub struct Home {

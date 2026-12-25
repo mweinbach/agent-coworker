@@ -77,6 +77,7 @@ fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Share
     let start = protocol.TurnStartedNotice { thread_id: id.clone(), turn: protocol.Turn { id: job.id.clone(), status: "inProgress", items: [] } }
     if !ticket.root { let _ = notify_agent_peer(ticket,protocol.announce(.TurnStarted(start))) }
     signal(sticky)
+    let before: Option<harness.TurnBackup> = if ticket.root { harness.begin_turn_backup(home,job) } else { .None }
     let result = perform_agent_job(home,job,ticket)
     // The ticket outlives an individual model call. Release managed leases on every
     // exit, including a cancelled or failed one, before any follow-up can acquire them.
@@ -84,7 +85,7 @@ fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Share
     if !ticket.root {
         job.record.data.execution_state = .Some(if result.interrupted { .Interrupted } else if result.success { .Completed } else { .Errored })
     }
-    let ok = try harness.save(home,job,result)
+    let ok = try harness.save_owned_turn(home,job,result,before)
     if ok.is_err() {
         // A failed save never authorizes a retry of a job with unknown external effects.
         if !ticket.root { job.record.data.execution_state = .Some(.Interrupted) }

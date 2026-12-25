@@ -1,0 +1,57 @@
+/// Restore and a new turn cannot both observe an idle working tree. Hold the
+/// same workspace lock across the durable claim, then release it before any
+/// provider runs. The claim itself protects the rest of the turn.
+namespace harness
+
+fn turn_claim_gate(home: Home) -> config.FileLock needs { Disk } fails { protocol.Fault } {
+    let locks = config.join(home.root,"locks/files")
+    managed_path(home.root,locks)?
+    config.FileLock.acquire(home.cwd,locks,config.FileLockOptions { timeout_ms: 100 }) catch { _ => fail busy() }
+}
+
+/// Manual operations pass no owner. Only the initial automatic capture can
+/// reserve its own *already verified* live root. No session is exempt from the
+/// execution-state, pending-decision, malformed-state or journal-health checks.
+/// Read at most one scalar. A database fault or ambiguous state is never idle.
+fn backup_idle(mut db: storage.SessionDb, cwd: str, owner: str = "") needs { std.sys.Fs } fails { protocol.Fault } {
+    let active = db.read(|mut tx: bsqlite.Database| -> bool {
+        // Preserve the original conservative inProgress test. Unknown
+        // execution states and malformed or over-budget data also block.
+        if !tx.query_params(
+            """
+            SELECT 1 FROM sessions s LEFT JOIN session_state st ON st.session_id=s.session_id
+            WHERE s.working_directory=?1 AND (
+              st.session_id IS NULL OR (s.execution_state IS NOT NULL AND
+                s.execution_state NOT IN ('completed','errored','interrupted','closed'))
+              OR s.has_pending_ask<>0 OR s.has_pending_approval<>0
+              OR ((?3='' OR s.session_id<>?3) AND st.provider_state_json LIKE ?2)
+              OR (st.provider_state_json IS NOT NULL AND (
+                length(CAST(st.provider_state_json AS BLOB))>16777216 OR NOT json_valid(st.provider_state_json)))
+            ) LIMIT 1
+            """,[bsqlite.OwnedVal.text(cwd),bsqlite.OwnedVal.text("%\"status\":\"inProgress\"%"),bsqlite.OwnedVal.text(owner)])?.is_empty() { return true }
+        if !tx.query_params(
+            "SELECT 1 FROM sessions s JOIN thread_journal_failures f ON f.thread_id=s.session_id
+             WHERE s.working_directory=?1 LIMIT 1",[bsqlite.OwnedVal.text(cwd)])?.is_empty() { return true }
+        // A second durable signal covers an unfinished root even if a
+        // compactor or another client has removed its provider state.
+        if !tx.query_params(
+            """
+            SELECT 1 FROM sessions s WHERE s.working_directory=?1 AND (?2='' OR s.session_id<>?2)
+            AND (SELECT t.event_type FROM thread_journal_events t WHERE t.thread_id=s.session_id
+                 AND t.event_type IN ('turn/started','turn/completed') ORDER BY t.seq DESC LIMIT 1)='turn/started'
+            LIMIT 1
+            """,[bsqlite.OwnedVal.text(cwd),bsqlite.OwnedVal.text(owner)])?.is_empty() { return true }
+        !tx.query_params(
+            """
+            SELECT 1 FROM sessions s JOIN session_state st ON st.session_id=s.session_id
+            WHERE s.working_directory=?1 AND (?2='' OR s.session_id<>?2) AND
+              json_type(st.provider_state_json,'$.harnessTurns') IS NOT NULL AND
+              (json_type(st.provider_state_json,'$.harnessTurns')<>'array'
+               OR json_array_length(st.provider_state_json,'$.harnessTurns')>1024
+               OR (json_array_length(st.provider_state_json,'$.harnessTurns')>0
+                   AND coalesce(json_extract(st.provider_state_json,'$.harnessTurns[#-1].status'),'') NOT IN ('completed','failed','interrupted')))
+            LIMIT 1
+            """,[bsqlite.OwnedVal.text(cwd),bsqlite.OwnedVal.text(owner)])?.is_empty()
+    }) catch { _ => fail busy() }
+    if active { fail invalid("Finish active workspace turns before taking or restoring a backup.") }
+}

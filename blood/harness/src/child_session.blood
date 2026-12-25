@@ -92,7 +92,7 @@ pub fn agent_list(home: Home, parent: str) -> protocol.SessionAgentListNotice ne
 
 /// A Job always refers to the exact revision bearing the durable claim. An old job cannot
 /// commit over a close, an interrupt, a resumed session or another writer's results.
-priv fn claim_child(mut db: storage.SessionDb, session: str, revision: u64, move state: storage.SessionData, raw: str)
+priv fn claim_child(home: Home, mut db: storage.SessionDb, session: str, revision: u64, move state: storage.SessionData, raw: str)
     -> Job needs { Disk } fails { protocol.Fault } {
     let message = child_text(raw)?
     let .Some(history) = turn_history(state) else { fail invalid("Unrecognized child transcript.") }
@@ -112,6 +112,8 @@ priv fn claim_child(mut db: storage.SessionDb, session: str, revision: u64, move
     let event = if revision == 0 { "agent_spawned" } else { "agent_input" }
     let change = storage.SessionChange { session_id: session.clone(), event_type: event,
         journal: [started(session,id,config.now_iso())?], data: state.clone() }
+    let gate = turn_claim_gate(home)?
+    defer config.FileLock.release(move gate)
     let .Some(next) = db.save_session(change,.Some(revision)) catch { _ => fail busy() } else { fail busy() }
     let record = storage.SessionRecord { session_id: session.clone(), revision: next, message_count: state.messages.len(), data: state }
     Job { record, id, current_status: "inProgress", message, replay: false, no_tools: false }
@@ -123,7 +125,7 @@ pub fn spawn_child(home: Home, p: protocol.SessionAgentSpawnParams, limits: Chil
     let parent = agent_parent(home,mut db,p.thread_id)?
     admission(mut db,p.thread_id,true)?
     let data = child_data(home,parent,p,limits)?
-    claim_child(mut db,fresh_id()?,0,move data,p.message)?
+    claim_child(home,mut db,fresh_id()?,0,move data,p.message)?
 }
 
 pub fn send_child(home: Home, p: protocol.SessionAgentInputSendParams) -> Job needs { Disk } fails { protocol.Fault } {
@@ -132,7 +134,7 @@ pub fn send_child(home: Home, p: protocol.SessionAgentInputSendParams) -> Job ne
     let _ = agent_parent(home,mut db,p.thread_id)?
     let row = child_by_id(home,mut db,p.thread_id,p.agent_id)?
     admission(mut db,p.thread_id,false)?
-    claim_child(mut db,row.session_id,row.revision,row.data.clone(),p.message)?
+    claim_child(home,mut db,row.session_id,row.revision,row.data.clone(),p.message)?
 }
 
 /// Validate both links once more at execution time. In particular deletion of a parent is

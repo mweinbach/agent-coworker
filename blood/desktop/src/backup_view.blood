@@ -35,8 +35,8 @@ fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
         }
         paragraph(mut v,"default-status",
-            if on { "Backups are enabled by default. Individual chats can override this setting." }
-            else { "Backups are off by default. Existing snapshots stay available." },p.dim,13.0)
+            if on { "Cowork saves local copies before the first turn and after successful turns that change files. A chat can override this default." }
+            else { "Automatic backups are off by default. Turning them on can copy project files into local history. Saved copies stay available." },p.dim,13.0)
     }
     if b.request is .Some(req) {
         line(mut v,match req.op {
@@ -52,7 +52,7 @@ fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         line(mut v,"No saved snapshots",p.text,18.0,1)
         let target = s.first_backup_target()
         if target == "" { paragraph(mut v,"hint","Open a saved chat in this project to create a checkpoint.",p.dim); return }
-        paragraph(mut v,"first","The first checkpoint also saves an original snapshot. Target session: $target",p.dim)
+        paragraph(mut v,"first","A manual checkpoint saves the current project files. Target session: $target",p.dim)
         action(mut v,p,"first-checkpoint","Create checkpoint",.Primary,.Backup(.Save(b.revision,target.clone())))
         return
     }

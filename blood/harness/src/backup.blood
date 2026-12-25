@@ -1,6 +1,6 @@
-/// These are explicit, local workspace backup operations. Automatic triggers and the
-/// decision whether to take one belong to the turn owner. Manual changes are serialized
-/// in Rust's session-then-workspace lock order, even when two sessions share a checkout.
+/// Explicit, local workspace backup operations. The turn owner uses the same
+/// archive writer and locks. Manual saves and restores always require an idle
+/// workspace, including other threads that share its directory.
 namespace harness
 
 priv enum BackupAction {
@@ -31,14 +31,7 @@ priv fn backup_request(
     home: Home, cwd: Option<str>, requested: str, action: BackupAction,
 ) -> protocol.Reply needs { ManagementFiles } fails { protocol.Fault } {
     check_scope(home,cwd)?
-    let base = config.join(home.root,"session-backups")
-    let locks = config.join(home.root,"locks/files")
-    if home.cwd.is_empty() || home.cwd == "/" || home.cwd == home.root ||
-        config.is_inside(home.cwd,home.root) || config.is_inside(base,home.cwd) || config.is_inside(locks,home.cwd) {
-        fail invalid("The workspace and its session store must be separate directories.")
-    }
-    managed_path(home.root,base)?
-    managed_path(home.root,locks)?
+    let (base,locks) = backup_locations(home)?
     let id = requested.trim()
     if !(action is .Read) && (!managed_leaf(id) || id.starts_with(".") || id != requested) {
         fail invalid("Invalid target session id.")
@@ -64,18 +57,7 @@ priv fn backup_request(
     // A second thread in this same workspace could be writing files even if the
     // target thread has no current turn. Never move those files out from under it.
     if action is .Restore(_) || action is .Save {
-        // The local turn journal claims a TurnHistory before the first tool. A
-        // root's execution_state alone does not include that durable reservation.
-        let active = db.read(|mut tx: bsqlite.Database| -> bool {
-            !tx.query_params(
-                """
-                SELECT 1 FROM sessions s JOIN session_state st ON st.session_id = s.session_id
-                WHERE s.working_directory = ?1 AND (s.execution_state IN ('running','pending_init')
-                   OR s.has_pending_ask=1 OR s.has_pending_approval=1 OR st.provider_state_json LIKE ?2)
-                LIMIT 1
-                """,[bsqlite.OwnedVal.text(home.cwd),bsqlite.OwnedVal.text("%\"status\":\"inProgress\"%")])?.is_empty()
-        }) catch { _ => fail busy() }
-        if active { fail invalid("Finish active workspace turns before taking or restoring a backup.") }
+        backup_idle(mut db,home.cwd)?
     }
     let previous = read_backup_index(base,id)?
     if previous is .Some(m) && m.working_directory != home.cwd { fail invalid("Backup belongs to another workspace.") }
@@ -164,19 +146,26 @@ priv fn initial_index(home: Home, row: storage.SessionRecord, at: str) -> Backup
 
 /// The original, initial and first manual checkpoint share a single snapshot. Write each
 /// unique archive once. Publish metadata only after all data writes succeed.
-fn checkpoint(home: Home, base: str, record: Option<storage.SessionRecord>, previous: Option<BackupIndex>, image: BackupImage)
-    -> BackupIndex needs { ManagementFiles } fails { protocol.Fault } {
+fn checkpoint(
+    home: Home, base: str, record: Option<storage.SessionRecord>, previous: Option<BackupIndex>,
+    image: BackupImage, trigger: protocol.CheckpointTrigger = .Manual,
+) -> BackupIndex needs { ManagementFiles } fails { protocol.Fault } {
     let now = config.now_iso()
     let meta = if previous is .Some(saved) { saved.clone() } else {
         let .Some(row) = record else { fail invalid("An initial backup requires an existing session.") }
         initial_index(home,row,now)
     }
     let dir = config.join(base,meta.session_id)
+    if trigger == .Initial && previous.is_some() { return meta }
+    if trigger == .Auto && previous.is_none() { fail invalid("A completed turn cannot create the original snapshot.") }
+    let digest = image.fingerprint()
+    if trigger == .Auto && !meta.checkpoints.is_empty() && meta.checkpoints[meta.checkpoints.len()-1].fingerprint == digest {
+        return meta
+    }
     if meta.checkpoints.len() >= MAX_BACKUP_ROWS { fail invalid("Delete a checkpoint before making another.") }
     backup_private_dir(home.root,base)?
     backup_private_dir(base,dir)?
     backup_private_dir(dir,config.join(dir,CHECKPOINT_FOLDER))?
-    let digest = image.fingerprint()
     let written: Option<str> = .None
     if previous.is_none() {
         let n = archive_image(dir,ORIGINAL_TAR,image)?
@@ -186,6 +175,14 @@ fn checkpoint(home: Home, base: str, record: Option<storage.SessionRecord>, prev
             id: checkpoint_name(1)?, index: 1, created_at: now.clone(), trigger: .Initial, changed: true, patch_bytes: n,
             fingerprint: digest.clone(), snapshot: meta.original_snapshot.clone(),
         })
+    }
+    errdefer { if written is .Some(created) { let _ = config.removed(created) } }
+    // The turn's first snapshot stands on its own. A first manual save
+    // deliberately adds its manual history row sharing this same archive.
+    if trigger == .Initial {
+        meta.updated_at = .Some(now)
+        meta.commit(dir)?
+        return meta
     }
     let index: u64 = 1
     let snapshot = meta.original_snapshot.clone()
@@ -211,9 +208,8 @@ fn checkpoint(home: Home, base: str, record: Option<storage.SessionRecord>, prev
         patch = archive_image(dir,snapshot.path,image)?
         written = .Some(config.join(dir,snapshot.path))
     }
-    errdefer { if written is .Some(created) { let _ = config.removed(created) } }
     meta.checkpoints.push(SavedCheckpoint {
-        id: key, index, trigger: .Manual, changed: different, created_at: now.clone(), fingerprint: digest, patch_bytes: patch, snapshot,
+        id: key, index, trigger, changed: different, created_at: now.clone(), fingerprint: digest, patch_bytes: patch, snapshot,
     })
     meta.updated_at = .Some(now)
     if record is .Some(row) {
@@ -261,4 +257,16 @@ priv fn delete_entry(home: Home, base: str, dir: str, meta: BackupIndex, mut db:
         fail e
     }
     std.sys.Fs.remove_tree(aside) catch { _ => fail invalid("The backup was detached but the retired folder could not be removed.") }
+}
+
+fn backup_locations(home: Home) -> (str,str) needs { std.sys.Fs } fails { protocol.Fault } {
+    let base = config.join(home.root,"session-backups")
+    let locks = config.join(home.root,"locks/files")
+    if home.cwd.is_empty() || home.cwd == "/" || home.cwd == home.root ||
+        config.is_inside(home.cwd,home.root) || config.is_inside(base,home.cwd) || config.is_inside(locks,home.cwd) {
+        fail invalid("The workspace and its session store must be separate directories.")
+    }
+    managed_path(home.root,base)?
+    managed_path(home.root,locks)?
+    (base,locks)
 }

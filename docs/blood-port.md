@@ -372,6 +372,10 @@ The 61 built-in entries include separate thread operations and both memory confi
 - Authenticated control routes cover workspace files and Office, skills, plugins, marketplaces, MCP, sign-in, provider settings and additional workspaces named by the launcher. A second workspace has its own loopback listener and browser token. Cold startup claims the development home once, recovers orphaned jobs and reopens the journal.
 - Keep the deprecated Task routes out of this milestone. Use the Rust tests and real clients for all other routes. A branch in a dispatcher is not evidence that the client can use it. Track mobile and native distribution separately until the release tests below pass.
 
+[Workspace history](../blood/desktop/README.md#chats-backups-and-usage) is off by default. A chat preference takes precedence over the project setting. Only the owner of an active root turn may save the initial tree before execution. A completed turn can advance that history only after its revision is durable. Desktop, terminal and phone share this rule. A restore must wait for an idle project. If the project is busy or the capture cannot safely finish, it leaves the turn outcome alone.
+
+Blood keeps changes from consecutive turns even within 30 seconds. Rust throttles automatic checkpoints for that interval. Blood also skips identical automatic images, rejects protected trees as a whole and leaves manual history available. Explicit manual checkpoints remain distinct even when they share the same snapshot.
+
 The launcher can [grant memory](../blood/README.md#process-permissions) in review or automatic mode. A session patch cannot loosen that choice. An OpenAI Responses or Anthropic Messages model with document or vision input can receive a PDF directly. Rust currently reserves PDF blocks for Google. Attachments can reach a compatible model even on a turn without tools.
 
 Tool retry is opt-in on each connection. Blood resolves the requested failed items against the saved thread. A retry starts a new turn and must pass current policy and approvals. A successful replacement or an interrupted call with an unknown outcome closes that chain. Clients without `toolRetryLineage` receive ordinary tool events and no synthetic retry prompt.
@@ -416,6 +420,8 @@ This is as big as `cowork-office`, and each is more than a quarter of the codeba
 - A shipping test still has to cover window management, accessible input, actual provider sessions, a signed update and rollback, and a release with the preview available to users. Continue shipping Rust during that trial.
 
 The sidebar and search can page through saved conversations. The composer sends selected project files through the authenticated sidecar and preserves pending attachments for a retry. Word, PowerPoint and Excel have a native page view of the current edits alongside the document editors. [Desktop checks and limits](../blood/desktop/README.md#scope-of-the-preview) describe the remaining platform and format tests.
+
+The [desktop performance runner](../blood/desktop/README.md#compare-the-ui-with-the-reference) accepts the frame counts of the Rust cases. In the 400-item Mac run Rust printed results for 17 of its 18 cases. It stopped at the visual report assertion in `streaming_ui`. Compare those completed runs only. Time the Blood chart case independently and verify its report content before accepting a sample.
 
 The [project picker](../blood/desktop/README.md#choosing-a-project) runs before a workspace server starts. An explicit folder still opens directly. An old chat keeps its own model, separate from any model chosen for new chats. Project defaults update the sidecar's workspace settings. The budget page limits its totals to recently opened root chats and preserves unknown costs.
 

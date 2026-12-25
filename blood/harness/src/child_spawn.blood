@@ -1,0 +1,127 @@
+/// The parent is always a root thread in this server's project. Task mode is intentionally
+/// absent. Rust loads role prompts from a bundled directory. Blood keeps the small essentials
+/// here and stores the resolved prompt and tool grants with the child. An explicit model may
+/// select another model on the parent's provider, never silently switch to another account.
+namespace harness
+
+priv fn json_word<T: wire.Json>(word: T) -> str fails { protocol.Fault } {
+    let raw = std.json.Value.parse(wire.encode<T>(word)) catch { _ => fail busy() }
+    raw.as_str() ?? fail busy()
+}
+
+fn optional_word<T: wire.Json>(word: Option<T>) -> Option<str> fails { protocol.Fault } {
+    if word is .Some(w) { .Some(json_word<T>(w)?) } else { .None }
+}
+
+fn read_word<T: wire.Json>(raw: Option<str>) -> Option<T> fails { protocol.Fault } {
+    let .Some(s) = raw else { return .None }
+    .Some(wire.decode<T>(loose.text(s)) catch { _ => fail invalid("Invalid stored agent settings.") })
+}
+
+fn child_text(message: str) -> str fails { protocol.Fault } {
+    if message.len() > 80_000 || message.trim() == "" { fail invalid("Supply a non-empty agent message of at most 20,000 characters.") }
+    let count: u64 = 0
+    for _c in message.chars() {
+        count += 1
+        if count > 20_000 { fail invalid("Agent message exceeds 20,000 characters.") }
+    }
+    message.trim()
+}
+
+priv fn child_name(nick: Option<str>) -> Option<str> fails { protocol.Fault } {
+    let .Some(raw) = nick else { return .None }
+    let s = raw.trim()
+    if s == "" || s.len() > 256 { fail invalid("Invalid agent nickname.") }
+    .Some(s)
+}
+
+priv fn context_selection(p: protocol.SessionAgentSpawnParams, preference: protocol.AgentContextMode)
+    -> protocol.AgentContextMode fails { protocol.Fault } {
+    let mode = p.context_mode ?? if p.fork_context == .Some(true) { protocol.AgentContextMode.Full } else { preference }
+    if p.fork_context == .Some(true) && mode != .Full { fail invalid("forkContext=true conflicts with contextMode other than 'full'.") }
+    if mode == .Brief && (p.briefing ?? "").trim().is_empty() { fail invalid("Brief context needs a non-empty briefing.") }
+    mode
+}
+
+priv fn child_prompt(role: protocol.AgentRole, selected: Option<protocol.AgentSnapshotProfile>, suffix: Option<str>, task: Option<str>) -> str fails { protocol.Fault } {
+    let built_in = role_profile(role)
+    let body = built_in.description.clone()
+    if selected is .Some(p) && !p.prompt.trim().is_empty() { body = p.prompt.trim() }
+    let prompt = "You are a focused child agent working on behalf of a parent session. Stay within your assigned scope. Do not delegate.\nRole: ${built_in.display_name}. $body"
+    if task is .Some(t) { prompt.push("\nTask type: $t.") }
+    if suffix is .Some(extra) && extra.trim() != "" {
+        if extra.len() > 160_000 { fail invalid("Agent instructions are too long.") }
+        prompt.push("\n\n${extra.trim()}")
+    } else if role != .Default || task.is_some() {
+        prompt.push("\nEnd your answer with <agent_report> containing a JSON object with status (completed, blocked or failed), a concise summary, and optional filesChanged, filesRead, verification (command, outcome passed or failed) and residualRisks.</agent_report>")
+    }
+    prompt
+}
+
+priv fn child_context(mut state: storage.SessionData, parent: storage.SessionData, mode: protocol.AgentContextMode, p: protocol.SessionAgentSpawnParams)
+    needs { std.sys.Clock, std.sys.Random } fails { protocol.Fault } {
+    if mode == .Full {
+        state.messages = parent.messages.clone()
+    } else if mode == .Brief {
+        let note = message(fresh_id()?,.User,.Text { text: "Parent briefing:\n${child_text(p.briefing ?? "")?}" })
+        state.messages.push(std.json.Value.parse(wire.encode<inference.Message>(note)) catch { _ => fail busy() })
+    }
+    if mode == .Full || p.include_parent_todos == .Some(true) { state.todos = parent.todos.clone() }
+    if mode == .Full || p.include_harness_context == .Some(true) { state.harness_context = parent.harness_context.clone() }
+    if state.todos.len() > 4096 || wire.encode<Vec<std.json.Value>>(state.todos).len() > 1_048_576 {
+        fail invalid("Too much parent todo context.")
+    }
+}
+
+fn child_data(home: Home, parent: storage.SessionRecord, p: protocol.SessionAgentSpawnParams, limits: ChildLimits)
+    -> storage.SessionData needs { Disk } fails { protocol.Fault } {
+    if parent.session_id != p.thread_id || parent.data.parent_session_id.is_some() || !(parent.data.session_kind is .Root) ||
+        (parent.data.depth ?? 0) != 0 || parent.data.working_directory != home.cwd {
+        fail invalid("Nested agent sessions are not allowed.")
+    }
+    let prefs = role_profile(p.role ?? .Default)
+    let selected: Option<protocol.AgentSnapshotProfile> = .None
+    let stored: Option<std.json.Value> = .None
+    if p.profile_ref is .Some(reference) {
+        let prof = resolve_profile(home,reference)?
+        prefs.base_role = prof.base_role
+        prefs.model = prof.model.clone()
+        prefs.reasoning_effort = prof.reasoning_effort
+        prefs.default_task_type = prof.default_task_type
+        prefs.default_context_mode = prof.default_context_mode
+        stored = .Some(std.json.Value.parse(wire.encode<protocol.AgentSnapshotProfile>(prof)) catch { _ => fail busy() })
+        selected = .Some(prof)
+    }
+    let mode = context_selection(p,prefs.default_context_mode ?? .Nothing)?
+    let role = prefs.base_role
+    let task = optional_word<protocol.AgentTaskType>(if p.task_type.is_some() { p.task_type } else { prefs.default_task_type })?
+    let (paths,settings) = child_scope(home,parent.data,p.target_paths,limits,role)?
+    let requested = if p.model.is_some() { p.model.clone() } else { prefs.model.clone() }
+    let model = config.parse_child_model_ref(requested ?? parent.data.model,.Some(parent.data.provider)) ?? fail invalid("Invalid child model reference.")
+    if model.provider != parent.data.provider { fail invalid("A child cannot switch providers.") }
+    let name = checked_model(model.model)?
+    let effort = optional_word<protocol.ReasoningEffort>(if p.reasoning_effort.is_some() { p.reasoning_effort } else { prefs.reasoning_effort })?
+    let now = config.now_iso()
+    let nick = child_name(p.nickname)?
+    let current = parent.data.clone()
+    let prompt = child_prompt(role,selected,p.system_prompt_suffix,task)?
+    let state = storage.SessionData {
+        session_kind: .Agent, parent_session_id: .Some(parent.session_id.clone()), role: .Some(role_name(role)),
+        mode: .Some(if role == .Reviewer { "delegate" } else { "collaborative" }), depth: .Some(1),
+        nickname: nick.clone(), task_type: task.clone(), target_paths: paths, profile: stored,
+        requested_model: requested, effective_model: .Some(model.text()),
+        requested_reasoning_effort: effort.clone(), effective_reasoning_effort: effort,
+        execution_state: .Some(.PendingInit), title: nick ?? "${role_profile(role).display_name} agent",
+        provider: current.provider, model: name, working_directory: home.cwd.clone(),
+        output_directory: current.output_directory.clone(), uploads_directory: current.uploads_directory.clone(),
+        provider_options: current.provider_options.clone(), sandbox: .Some(settings), enable_mcp: current.enable_mcp,
+        created_at: now.clone(), updated_at: now, system_prompt: prompt,
+        provider_state: .Some(initial_state()),
+    }
+    child_context(mut state,current,mode,p)?
+    if turn_history(current) is .Some(history) && turn_history(state) is .Some(child) {
+        child.max_steps = history.max_steps
+        child.store(mut state)?
+    }
+    state
+}

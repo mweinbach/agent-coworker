@@ -8,14 +8,28 @@ priv const MAX_WINDOW: u64 = 8 * 1024 * 1024
 /// an empty directory or a dangling link, is ever adopted. Partial output is removed on error.
 /// This checks the archive format. Desktop callers use Session.stage to authenticate it first.
 pub fn unpack(file: str, dir: str, prefix: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    extract(file, dir, Layout { prefix: prefix.clone() })?
+}
+
+fn extract(file: str, dir: str, policy: Layout) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     errdefer { std.sys.Fs.remove_tree(dir) ?? () }
-    read_archive(file, .Some(dir.clone()), prefix)?
+    read_archive(file, .Some(dir.clone()), policy)?
 }
 
 /// Reads and validates the entire archive including link destinations, without creating a file.
 pub fn inspect(file: str, prefix: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    read_archive(file, .None, prefix)?
+    read_archive(file, .None, Layout { prefix: prefix.clone() })?
+}
+
+/// Apply the same rules with and without disk output. A preview can fail before staging starts.
+struct Layout {
+    prefix: str,
+    program: str = "",
+    executable: bool = false,
+    links: bool = true,
+    /// Bind inspection to the very bytes seen by the parser, even if a local caller replaces the file.
+    expected: Option<Target> = .None,
 }
 
 priv struct Leaf {
@@ -41,14 +55,17 @@ priv fn begin(dir: str, h: tar.Header) -> Leaf needs { std.sys.Fs } fails { std.
     if h.kind is .Regular { Leaf { path, executable: h.mode & 0o111 != 0 } } else { Leaf {} }
 }
 
-priv fn read_archive(file: str, dir: Option<str>, prefix: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+fn read_archive(file: str, dir: Option<str>, policy: Layout) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let fd = open_regular(file)?
     defer std.sys.Fs.close_quiet(move fd)
     let length = std.sys.Fs.size(fd)?
     if length < 4 || length > MAX_PAYLOAD { fail refused("Invalid archive length") }
+    if policy.expected is .Some(item) && item.size != length { fail refused("Archive size changed after verification") }
+    let hash = std.crypto.Sha256.new()
     let zstd = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(MAX_EXPANDED, MAX_WINDOW))
     let tape = tar.Reader.with_options(archive_options())
-    let index = Index.new(prefix)?
+    let index = Index.new(policy.prefix)?
+    let found = policy.program.is_empty()
     let leaf = Leaf {}
     let packed = std.bytes.Bytes.new()
     let (at, used) = (0u64, 0u64)
@@ -61,6 +78,10 @@ priv fn read_archive(file: str, dir: Option<str>, prefix: str) -> Stats needs { 
                     entry.path = entry.path[0..entry.path.len()-1].clone()
                 }
                 index.admit(entry)?
+                if !policy.links && entry.kind is .Symlink { fail refused("Windows updates cannot contain links") }
+                if entry.path == policy.program {
+                    found = entry.kind is .Regular && entry.size > 0 && (!policy.executable || entry.mode & 0o111 != 0)
+                }
                 if dir is .Some(root) { leaf = begin(root,entry)? }
             }
             .Data { at: from, len } => if !leaf.path.is_empty() {
@@ -79,6 +100,7 @@ priv fn read_archive(file: str, dir: Option<str>, prefix: str) -> Stats needs { 
                     let got = std.sys.Fs.read_at(fd, at, STEP, mut packed)?
                     if got > length - at { fail refused("Archive grew during extraction") }
                     if at == 0 && (got < 4 || !packed.view_of().starts_with(b"\x28\xb5\x2f\xfd")) { fail refused("Expected a Zstandard archive") }
+                    if policy.expected.is_some() { hash.update(packed) }
                     at += got
                 }
                 let result: Vec<u8> = []
@@ -99,6 +121,8 @@ priv fn read_archive(file: str, dir: Option<str>, prefix: str) -> Stats needs { 
         }
     }
     if zstd.frames() != 1 { fail refused("Missing Zstandard frame") }
+    if policy.expected is .Some(item) && std.enc.hex_str(hash.finish()) != item.sha256 { fail refused("Archive changed after verification") }
+    if !found { fail refused("Expected desktop program missing or not executable") }
     if dir is .Some(root) { index.write_links(root)? } else { index.validate()? }
     index.stats
 }

@@ -1,11 +1,28 @@
 /// Desktop updates, from a release feed and payloads supplied by the caller. The caller supplies the trusted
 /// Ed25519 public key out of band. Neither the feed nor an archive can choose a key or an installation path.
 ///
+/// Desktop callers start with [[initial]] and pass supplied feed text to [[check]]. A signed offer
+/// yields a [[Plan]] whose [[Plan.dry_run]] reads the selected artifact in a trusted local folder.
+/// Keep [[Plan.checkpoint]] in trusted storage as Config.floor for subsequent checks. Equal sequences
+/// must retain their target, version and digest. Never trust a checkpoint from update metadata.
+///
+/// To exercise the complete flow offline, create [[Session.new_in]] under a temporary parent,
+/// call check_for_updates, stage, then install with explicit consent. A failed final rename restores the old
+/// version. Previews aren't installed. The service verifies the bytes again and installs a fresh extraction.
+/// Rollback needs separate consent and keeps the signed sequence floor. Release the tree with Session.close.
+///
 /// Different from Rust on purpose:
 /// - No downloader, subprocess, changes to a running installation or quit callback. A packaged build can check an
 ///   offline feed and stage a signed update. Installation and rollback are confined to a fresh temporary tree.
 /// - Only Cowork's full schema 1 SHA-256 targets are accepted. A target signature does NOT cover the URL, release
 ///   notes or rollout. Treat notes as plain text. Pin the release directory before resolving an asset locally.
+/// - The full release must verify. A second target cannot conceal an unsigned offer. Desktop policy also
+///   pins the owner, repository and one of the two ordinary version tags. Use only caller-supplied local files.
+/// - For bundles, require explicit parents before children, one frame, one logical tar, regular files, directories
+///   and relative, resolvable in-bundle symlinks. Windows trees disallow links. AppImage and Debian packages
+///   are checked for signed size, hash and format magic and retained as inert regular files in the mock tree.
+/// - Session.high_water belongs to this instance. Cross-run trust storage, crash recovery, delta updates,
+///   OS signing policy and launching a production supervisor remain outside this offline implementation.
 /// - Limit metadata, paths, counts, the zstd window and expanded tar bytes. Refuse duplicate JSON members,
 ///   ambiguous file names and archive aliases. Never trust an executable mode beyond ordinary +x.
 /// - As elsewhere in the Blood port, std.crypto is pre-alpha and unaudited. Do not use this port to deploy updates.

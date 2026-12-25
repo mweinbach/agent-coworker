@@ -474,16 +474,18 @@ pub struct SessionModelSetResult {
 }
 
 /// `cowork/session/usageBudget/set`
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 pub struct SessionUsageBudgetSetResult {
     pub event: SessionUsageNotice,
 }
 
 /// `cowork/session/usage`
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 @wire.Json(open)
 pub struct SessionUsageNotice {
     @wire.Json(name: "type", always: "session_usage") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
+    @wire.Json(optional) pub usage: Option<SessionUsage> = .None,
 }
 
 /// `cowork/session/config/set`, `cowork/session/defaults/apply`
@@ -516,20 +518,23 @@ pub struct SessionFileUploadResult {
 @wire.Json(open)
 pub struct FileUploadedEvent {
     @wire.Json(name: "type", always: "file_uploaded") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
     @wire.Json(non_empty) pub filename: str,
     @wire.Json(non_empty) pub path: str,
 }
 
 /// `cowork/session/delete`
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 pub struct SessionDeleteResult {
     pub event: SessionDeletedEvent,
 }
 
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 @wire.Json(open)
 pub struct SessionDeletedEvent {
     @wire.Json(name: "type", always: "session_deleted") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
+    @wire.Json(optional, non_empty) pub target_session_id: Option<str> = .None,
 }
 
 /// `cowork/session/steerAccepted`

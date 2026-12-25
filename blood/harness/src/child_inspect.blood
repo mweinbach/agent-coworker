@@ -1,0 +1,184 @@
+/// Reports are data, never instructions. As in Rust, an explicit final report takes
+/// precedence over every other block. Legacy fenced and bare JSON are tried only when
+/// there is no marked report. Scan the bounded result once and parse strictly.
+namespace harness
+
+priv fn reported_execution(data: storage.SessionData) -> protocol.AgentExecution {
+    if data.status == .Closed { return .Closed }
+    if turn_history(data) is .Some(h) && !h.turns.is_empty() {
+        return match h.turns[h.turns.len()-1].status {
+            "inProgress" => .Running
+            "completed" => .Completed
+            _ => .Errored
+        }
+    }
+    match data.execution_state ?? .Interrupted {
+        .PendingInit => .PendingInit
+        .Running => .Running
+        .Completed => .Completed
+        .Interrupted | .Errored => .Errored
+        .Closed => .Closed
+    }
+}
+
+pub fn agent_snapshot(row: storage.SessionRecord) -> protocol.AgentSnapshot fails { protocol.Fault } {
+    let d = row.data.clone()
+    let role = role_of(d)?
+    let state = reported_execution(d)
+    let parent = d.parent_session_id ?? fail invalid("Agent has no parent.")
+    protocol.AgentSnapshot {
+        agent_id: row.session_id.clone(), parent_session_id: parent.clone(), role, depth: 1,
+        mode: if d.mode == .Some("delegate") { .Delegate } else { .Collaborative },
+        nickname: d.nickname.clone(), task_type: read_word<protocol.AgentTaskType>(d.task_type)?,
+        target_paths: d.target_paths.clone(), profile: snapshot_profile(d)?,
+        requested_model: d.requested_model.clone(), effective_model: d.effective_model.clone() ?? d.model.clone(),
+        requested_reasoning_effort: read_word<protocol.ReasoningEffort>(d.requested_reasoning_effort)?,
+        effective_reasoning_effort: read_word<protocol.ReasoningEffort>(d.effective_reasoning_effort)?,
+        title: d.title.clone(), provider: d.provider, created_at: d.created_at.clone(), updated_at: d.updated_at.clone(),
+        lifecycle_state: if d.status == .Closed { .Closed } else { .Active },
+        execution_state: state, busy: state is .PendingInit | .Running,
+        last_message_preview: d.last_message_preview.clone(), session_usage: .None, last_turn_usage: .None,
+    }
+}
+
+priv fn assistant_text(data: storage.SessionData) -> Option<str> {
+    let end = data.messages.len()
+    while end > 0 {
+        end -= 1
+        let row = data.messages[end]
+        if loose.string_at(row,"role") != .Some("assistant") { continue }
+        let .Ok(m) = try wire.decode<inference.Message>(row) else { continue }
+        let out: Vec<str> = []
+        for b in m.content { if b is .Text { text, .. } { out.push(text.clone()) } }
+        if !out.is_empty() { return .Some(std.text.join(out,"\n")) }
+    }
+    let turns = saved_turns(data)
+    end = turns.len()
+    while end > 0 {
+        end -= 1
+        let last: Vec<str> = []
+        for item in turns[end].items { if item is .AgentMessage { text, .. } { last.push(text.clone()) } }
+        if !last.is_empty() { return .Some(std.text.join(last,"\n")) }
+    }
+    .None
+}
+
+priv fn report_json(raw: str) -> Option<protocol.AgentReport> {
+    if raw.len() > 262_144 { return .None }
+    let parsed: Option<protocol.AgentReport> = try wire.parse<protocol.AgentReport>(raw.trim())
+    parsed
+}
+
+priv fn blocks(out: str, start: str, end: str) -> (u64, Option<protocol.AgentReport>) {
+    let folded = std.text.ascii_lower_str(out)
+    let from: u64 = 0
+    let count: u64 = 0
+    let last: Option<protocol.AgentReport> = .None
+    let body: Option<str> = .None
+    while from < folded.len() {
+        let .Ok(a) = try folded.find_from(start,from) else { break }
+        let inside = a + start.len()
+        let .Ok(b) = try folded.find_from(end,inside) else { break }
+        count += 1
+        from = b + end.len()
+        if start == end {
+            let offset = if folded[inside..b].starts_with("json") { inside+4 } else { inside }
+            if report_json(out[offset..b]) is .Some(r) { last = .Some(r.clone()) }
+        } else { body = .Some(out[inside..b].clone()) }
+    }
+    if body is .Some(raw) { last = report_json(raw) }
+    (count,last)
+}
+
+fn report_footer(text: Option<str>, required: bool) -> (u64,Option<protocol.AgentReport>,Option<str>) {
+    let reply = (text ?? "").trim()
+    if reply.len() > 1_048_576 { return (0,.None,.Some("Assistant message exceeds the 1 MiB inspection limit.")) }
+    let (count,report) = blocks(reply,"<agent_report>","</agent_report>")
+    if count > 0 {
+        let why: Option<str> = if report.is_none() { .Some("Invalid <agent_report> JSON or report fields.") }
+            else if count > 1 { .Some("Found $count <agent_report> blocks; parsed the final block.") } else { .None }
+        return (count,report,why)
+    }
+    let (_,old) = blocks(reply,"```","```")
+    if old.is_none() { old = report_json(reply) }
+    if old.is_none() && reply.ends_with("}") && (try reply.rfind("{")) is .Ok(index) {
+        old = report_json(reply[index..reply.len()])
+    }
+    if old.is_some() { return (0,old,.Some("Parsed legacy report without an <agent_report> footer.")) }
+    (0,.None,if required { .Some("Missing <agent_report> block in child agent final message.") } else { .None })
+}
+
+priv fn inspect_row(row: storage.SessionRecord) -> protocol.SessionAgentInspectEvent needs { std.sys.Clock } fails { protocol.Fault } {
+    let agent = agent_snapshot(row)?
+    let required = (agent.role != .Default || agent.task_type.is_some()) && row.data.system_prompt.contains("<agent_report>")
+    let text = assistant_text(row.data)
+    let (count,report,why) = report_footer(text,required)
+    let total: Option<protocol.SessionUsage> = .None
+    let last: Option<protocol.TurnUsage> = .None
+    if row.data.cost_tracker.is_some() {
+        let cost = usage(row)?.snapshot()
+        if !cost.turns.is_empty() { last = .Some(cost.turns[cost.turns.len()-1].usage.clone()) }
+        total = .Some(cost)
+    }
+    protocol.SessionAgentInspectEvent {
+        agent, latest_assistant_text: text, report_required: required, report_found: count > 0,
+        report_valid: report.is_some(), parsed_report: report, report_block_count: count, report_diagnostic: why,
+        session_usage: total, last_turn_usage: last,
+    }
+}
+
+pub fn inspect_child(home: Home, ids: protocol.ThreadIdAgentIdParams) -> protocol.SessionAgentInspectEvent needs { Disk } fails { protocol.Fault } {
+    inspect_row(child_record(home,ids.thread_id,ids.agent_id)?)?
+}
+
+pub fn child_status(home: Home, parent: str, id: str) -> protocol.AgentSnapshot needs { Disk } fails { protocol.Fault } {
+    agent_snapshot(child_record(home,parent,id)?)?
+}
+
+/// A nonblocking snapshot, so a server can await it without holding an RPC, session or
+/// worker lock. The caller chooses the deadline and overlays input that is waiting to run.
+pub fn child_wait_view(home: Home, p: protocol.SessionAgentWaitParams) -> protocol.SessionAgentWaitResultNotice needs { Disk } fails { protocol.Fault } {
+    if p.agent_ids.is_empty() || p.agent_ids.len() > 64 { fail invalid("Wait for one to 64 agents at a time.") }
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let _ = agent_parent(home,mut db,p.thread_id)?
+    let seen = std.BTreeSet.new<str>()
+    let mode = p.mode ?? protocol.SessionAgentWaitMode.Any
+    let full = p.include_final_message ?? false
+    let report = p.include_report ?? false
+    let out = protocol.SessionAgentWaitResultNotice {
+        session_id: p.thread_id.clone(), agent_ids: [], mode, timed_out: false, agents: [],
+        ready_agent_ids: [], errored_agent_ids: [], inspections: .None,
+    }
+    let details: Vec<protocol.AgentInspection> = []
+    let remaining: u64 = 8_388_608
+    for id in p.agent_ids {
+        if !seen.insert(id.clone()) { continue }
+        let row = child_by_id(home,mut db,p.thread_id,id)?
+        let summary = agent_snapshot(row)?
+        let used = wire.encode<protocol.AgentSnapshot>(summary).len()
+        if used > remaining { fail invalid("Agent wait response is too large.") }
+        remaining -= used
+        out.agent_ids.push(id.clone())
+        if !summary.busy { out.ready_agent_ids.push(id.clone()) }
+        if summary.execution_state == .Errored { out.errored_agent_ids.push(id.clone()) }
+        out.agents.push(summary)
+        if !full && !report { continue }
+        let detail = inspect_row(row)?
+        let item = protocol.AgentInspection {
+            agent_id: id.clone(), latest_assistant_text: if full { .Some(detail.latest_assistant_text.clone()) } else { .None },
+            parsed_report: if report { .Some(detail.parsed_report.clone()) } else { .None },
+            report_required: if report { .Some(detail.report_required) } else { .None },
+            report_found: if report { .Some(detail.report_found) } else { .None },
+            report_valid: if report { .Some(detail.report_valid) } else { .None },
+            report_block_count: if report { .Some(detail.report_block_count) } else { .None },
+            report_diagnostic: if report { .Some(detail.report_diagnostic.clone()) } else { .None },
+        }
+        let bytes = wire.encode<protocol.AgentInspection>(item).len()
+        if bytes > remaining { fail invalid("Agent wait response is too large.") }
+        remaining -= bytes
+        details.push(item)
+    }
+    if !details.is_empty() { out.inspections = .Some(details) }
+    out
+}

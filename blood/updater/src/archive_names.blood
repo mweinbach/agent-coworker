@@ -30,7 +30,6 @@ pub struct Index {
     priv folded: std.BTreeMap<str, bool> = std.BTreeMap.new(),
     priv links: std.BTreeMap<str, str> = std.BTreeMap.new(),
     priv bytes: u64 = 0,
-    priv overhead: u64 = 1024,
 }
 
 pub fn Index.new(prefix: str) -> Index fails { Error } {
@@ -49,6 +48,7 @@ pub fn Index.admit(mut index: Index, h: tar.Header) fails { Error } {
     let parts = path.split("/")
     if parts.len() > 64 { fail refused("Update path is too deep") }
     for part in parts { check_leaf(part)? }
+    if !(h.kind is .Symlink) && !h.link.is_empty() { fail refused("Unexpected link text on a regular member") }
     if h.mode & 0o7000 != 0 || h.size > MAX_FILE || h.size > MAX_PAYLOAD - index.stats.bytes { fail refused("Unsafe mode or file size") }
     if index.bytes + path.len() + h.link.len() > MAX_NAMES { fail refused("Too many archive path bytes") }
     index.bytes += path.len() + h.link.len()
@@ -77,7 +77,6 @@ pub fn Index.admit(mut index: Index, h: tar.Header) fails { Error } {
         }
         _ => fail refused("Hard links, devices and special archive members are unsupported")
     }
-    index.overhead += 512 + (512 - h.size % 512) % 512
 }
 
 /// A relative link can climb, but only as far as its containing bundle, and only before descent.

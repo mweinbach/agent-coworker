@@ -1,0 +1,32 @@
+namespace harness
+
+test "runtime diagnostics read a fresh journal snapshot and include only the public counters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("harness-health")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = settings_fixture(t.path())?
+        let .Some(.RuntimeDiagnosticsRead(first)) = command_route(home,.RuntimeDiagnosticsRead(protocol.NoParams {}))? else {
+            assert false
+            return
+        }
+        let raw = wire.encode<protocol.RuntimeDiagnosticsReadResult>(first)
+        let result = wire.parse<protocol.RuntimeDiagnosticsReadResult>(raw)?
+        assert result.diagnostics.startup.ready && result.diagnostics.startup.error.is_none()
+        assert result.diagnostics.send_queue.queue_depth_by_connection.is_empty()
+        assert result.diagnostics.journal.untrusted_thread_count == 0 && result.diagnostics.db_locks.wait_count == 0
+        assert !raw.contains(home.cwd) && !raw.contains(home.root) && !raw.contains("127.0.0.1")
+        assert command_route(home,.ThreadList(protocol.ThreadListParams {
+            cwd: .None, project_id: .None, limit: .None, offset: .None,
+        }))?.is_none()
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        db.write("journal_failure_test", |mut tx: bsqlite.Database| {
+            let _ = tx.exec("INSERT INTO thread_journal_failures VALUES ('other-thread',3,4,'2026-12-25T00:00:00Z','fixture-private-detail')")?
+        })?
+        let .RuntimeDiagnosticsRead(next) = runtime_diagnostics(home)? else { assert false; return }
+        assert next.diagnostics.journal.untrusted_thread_count == 1
+        assert next.diagnostics.journal.failed_write_count == 3 && next.diagnostics.journal.dropped_event_count == 4
+        let text = wire.encode<protocol.RuntimeDiagnosticsReadResult>(next)
+        assert !text.contains("other-thread") && !text.contains("fixture-private-detail")
+    }
+}

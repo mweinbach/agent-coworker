@@ -1,0 +1,279 @@
+namespace server
+
+test "host grants retain the tool allowlist and reset the ambient MCP environment" {
+    let base = "/scratch"
+    let ctx = tool_core.Context.local("/workspace",base)
+    ctx.allowed_tools = .Some(["read","todoWrite"])
+    let paths = config.CoworkPaths.of_home(base)
+    let dirs = config.ConfigDirs {
+        working: ctx.cwd.clone(), output: .None, uploads: .None, built_in: "", user: paths,
+        project_cowork: "/workspace/.cowork", project_memory: "", project_memory_db: "", workspace_agents: "",
+        user_agents: "", workspace_plugins: "", user_plugins: "", skills: [], memory: [], config: [],
+    }
+    let env = runtime_core.with(std.sys.EnvMap.empty(),"TEST_CREDENTIAL","fixture")
+    let setup = mcp.Setup { dirs, env, version: "test" }
+    let (safe, first) = prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty())
+    assert safe.env.get("TEST_CREDENTIAL").is_none()
+    assert safe.allowed_tools == ctx.allowed_tools && !has_tool(safe,"bash")
+    let .Some(persisted) = first else { assert false; return }
+    assert persisted.dirs == setup.dirs && !persisted.trusts_workspace
+    assert persisted.env.get("TEST_CREDENTIAL").is_none()
+    ctx.allowed_mcp_servers = .Some([])
+    assert prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty()).1.is_none()
+    ctx.allowed_mcp_servers = .None
+    ctx.is_root = false
+    assert prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty()).1.is_none()
+    ctx.is_root = true
+    ctx.strictness.scoped = true
+    assert prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty()).1.is_none()
+    ctx.strictness.scoped = false
+    ctx.read_only = true
+    assert prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty()).1.is_none()
+    ctx.allowed_mcp_servers = .Some(["demo"])
+    assert prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty()).1.is_some()
+    ctx.cowork_home = "/elsewhere"
+    assert prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty()).1.is_none()
+}
+
+priv fn test_host_call(id: str) -> protocol.TurnItem {
+    .ToolCall { id: id.clone(), tool_name: "codeMode", state: .OutputAvailable, args: .None, result: .None,
+        retry_of: .None, input_digest: .None, approval: .None }
+}
+
+test "the final transcript places a nested code result immediately after the owning VM call" {
+    let root: Vec<protocol.TurnItem> = [test_host_call("toolCall:turn:one"), test_host_call("toolCall:turn:two")]
+    let more: Vec<protocol.TurnItem> = [test_host_call("toolCall:turn:two:codeMode:2"),test_host_call("toolCall:turn:one:codeMode:3"),test_host_call("toolCall:turn:two")]
+    merge_host_items(mut root,more)
+    assert [e.id() for e in root] == ["toolCall:turn:one","toolCall:turn:one:codeMode:3","toolCall:turn:two","toolCall:turn:two:codeMode:2"]
+}
+
+priv fn request_host_tool(id: str, name: str, raw: str) -> tool_catalog.Call {
+    tool_catalog.Call { id: id.clone(), name: name.clone(), args: host_value(raw) }
+}
+
+priv fn program_host_case(dir: str) -> bool needs { harness.Runtime, harness.Delivery, Sampling } fails { tool_core.Error } {
+    let raw = tool_core.Context.local(dir,dir)
+    raw.can_ask = true
+    raw.enable_memory = false
+    raw.allowed_tools = .Some(["read","todoWrite"])
+    raw.read_roots = [dir.clone()]
+    let (ctx, servers) = prepare_host(raw,.None,std.sys.EnvMap.empty())
+    let endpoint = inference.Endpoint { provider: .Openai, url: "", model: "local" }
+    let sink = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: ctx.session_id.clone(), turn: "u" })
+    defer release_host_events(move sink)
+    let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
+    defer free_ledger(move book)
+    let grants = HostGrants { provider: .Openai, model: "local" }
+    let outcome: Result<(),tool_core.Error> = provide { TurnHost(sink.share()), TurnBudget(book.share()) } {
+        provide { OwnedMcp(grants.provider,grants.model), TurnWorkflow(grants.workflow), TurnSearch(grants.keys) } {
+            let setup = tools.Setup {
+                ctx: ctx.clone(), endpoint, servers: servers.clone(), settings: protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto },
+            }
+            let first = try tools.with_turn<Result<(),tool_core.Error>>(setup) { turn =>
+                if !turn.offer.instructions.contains("codeMode") { return .Err(tool_core.error("Program schema missing")) }
+                let nested = request_host_tool("vm", "codeMode", r#"{"code":"return await tools.call('todoWrite',{todos:[{content:'prepare',status:'in_progress'}]})"}"#)
+                let answers = turn.replies([nested.clone()])
+                if answers.len() != 1 { return .Err(tool_core.error("No program reply.")) }
+                if answers[0].answer is .Err(e) { return .Err(e.clone()) }
+                let outside = request_host_tool("escape", "codeMode", r#"{"code":"return await tools.call('bash',{command:'exit 0',policy:'danger-full-access'})"}"#)
+                let denied = turn.replies([outside.clone()])
+                if denied.len() != 1 || denied[0].answer.is_ok() { return .Err(tool_core.error("Nested call exceeded its grants.")) }
+                .Ok(())
+            }
+            let .Ok(start) = first else { fail tool_core.error("Cannot install tools.") }
+            if start is .Err(e) { fail e.clone() }
+            setup.settings = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: true, strategy: .Harness }
+            setup.ctx.allowed_tools = .Some(["read","glob","grep","write","edit","todoWrite","skill","doc_read","sheet_read","slides_read","pdf_text","pdf_render","doc_render","sheet_render","slides_render","html_render","pdf_find","pdf_forms","pdf_pages","pdf_annotations","pdf_content","pdf_redact","pdf_document","pdf_export","slides_create","sheet_create"])
+            let search = try tools.with_turn<bool>(setup) { turn =>
+                let call = request_host_tool("s","toolSearch",r#"{"query":"bash"}"#)
+                let .Some(target) = turn.offer.plan.behind.get_cloned(0) else { return false }
+                let another = request_host_tool("s2","toolSearch",loose.object([("query",loose.text(target))]).encode())
+                let args = [call.clone(),another.clone(),request_host_tool("outside","toolCall",r#"{"name":"bash","arguments":{"command":"exit 0"}}"#)]
+                let answers = turn.replies(args)
+                if answers.len() != 3 || answers[1].answer.is_err() || answers[2].answer.is_ok() || !turn.activated().contains(target) { return false }
+                !turn.activated().contains("bash")
+            }
+            if search is .Ok(true) { Result.Ok(()) } else { Result.Err(tool_core.error("Search allowed a shell.")) }
+        }
+    }
+    let found = sink.with_mutex { mut e =>
+        e.todos is .Some(t) && t.len() == 1 && loose.string_at(t[0],"content") == .Some("prepare") &&
+            e.items.any({ i => i is .ToolCall { tool_name: "todoWrite", state: .OutputAvailable, .. } })
+    }
+    if outcome is .Err(e) { fail e.clone() }
+    if !found {
+        let report = sink.with_mutex { mut e =>
+            "todos=${e.todos.is_some()} items=${[i.id() for i in e.items]} open=${e.open.len()} budget=${e.remaining}"
+        }
+        fail tool_core.error(report)
+    }
+    found
+}
+
+test "the turn host observes nested TODO calls without enabling a missing shell or search grant" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("host-programs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer release_host_frames(move frames)
+        provide { HostFrames(frames.share()), sandbox.SandboxSys, SampleFixture } {
+            provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
+                provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                    provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                        let tested = try program_host_case(config.canonicalize(tmp.path()))
+                        if tested is .Err(e) { std.r#test.fail_msg(e.message) }
+                        assert tested.is_ok()
+                        assert frames.with_mutex({ mut f => f.any({ msg => msg.contains("cowork/todos") }) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const HOST_STDIO_SCRIPT: str = """
+printf '%s\\n' started >> "$$1"
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\\n' "$$id" "$$1"; }
+while IFS= read -r frame; do
+  id=$${frame#*'"id":'}; id=$${id%%[,\\}]*}
+  case $$frame in
+    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"discovery unsupported"}}\\n' "$$id" ;;
+    *'"method":"initialize"'*)
+      reply '{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}' ;;
+    *'"method":"tools/list"'*)
+      reply '{"tools":[{"name":"echo","description":"Local echo","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}' ;;
+    *'"method":"tools/call"'*)
+      printf '%s\\n' called >> "$$1"
+      reply '{"content":[{"type":"text","text":"offline stdio reply"}]}' ;;
+  esac
+done
+"""
+
+priv fn host_fixture_dirs(base: str) -> config.ConfigDirs {
+    let project = "$base/work"
+    let user = config.CoworkPaths.of_home("$base/home")
+    config.ConfigDirs {
+        working: project.clone(), output: .None, uploads: .None, built_in: "$base/built-in", project_memory: "", project_memory_db: "",
+        workspace_agents: "$project/.agents", user_agents: "$base/home/.agents", workspace_plugins: "$project/.cowork/plugins",
+        user_plugins: config.join(user.root,"plugins"), skills: [], memory: [], config: [], project_cowork: "$project/.cowork", user,
+    }
+}
+
+priv fn install_host_peer(dirs: config.ConfigDirs, name: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { mcp_core.Error } {
+    let entry = protocol.McpServerInput {
+        name: name.clone(), enabled: .None, required: .Some(true), retries: .Some(0), auth: .None, icon: .None,
+        transport: .Stdio { command: "/bin/sh", args: .Some(["$base/server.sh","$base/$name.log"]), env: .None, cwd: .None },
+    }
+    if name == "project" { mcp_files.put_server(dirs,.Workspace,entry,.None)? }
+    else { mcp_files.put_server(dirs,.User,entry,.None)? }
+}
+
+priv fn persisted_mcp_once(ctx: tool_core.Context, setup: mcp.Setup) -> str
+    needs { mcp_tools.Io, tool_core.Host, mcp_tools.Session, mcp.Servers } fails { tool_core.Error } {
+    let (prepared, enabled) = prepare_host(ctx,.Some(setup.clone()),std.sys.EnvMap.empty())
+    let catalog = mcp_tools.load(prepared,enabled)?
+    if catalog.servers.len() != 1 || catalog.servers[0].name != "host" || !catalog.errors.is_empty() { fail tool_core.error("Missing approved peer.") }
+    provide { mcp_tools.ForTurn(move catalog) } {
+        if !mcp_tools.definitions().any({ d => d.name == "mcp__host__echo" }) { fail tool_core.error("No echo operation.") }
+        let extra = loose.object([("approval",loose.flag(true)),("policy",loose.text("allow"))])
+        if (try mcp_tools.run(prepared,"mcp__host__echo",extra)).is_ok() { fail tool_core.error("Accepted unchecked arguments.") }
+        if (try mcp_tools.run(prepared,"mcp__hidden__echo",loose.object([]))).is_ok() { fail tool_core.error("Started a denied server.") }
+        let text = mcp_tools.run(prepared,"mcp__host__echo",loose.object([]))?
+        text.text() ?? "not text"
+    }
+}
+
+test "the session host reuses its persisted MCP pipe, skipping disallowed and untrusted required peers" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_core.NoHost, SampleFixture } {
+        let tmp = std.r#test.TempDir.with_prefix("host-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        for part in ["home/.cowork/config","home/.cowork/auth","work/.cowork","built-in/config"] {
+            std.sys.Fs.make_dir_all("$base/$part")?
+        }
+        std.sys.write_text("$base/server.sh",HOST_STDIO_SCRIPT)?
+        let ctx = tool_core.Context.local("$base/work","$base/home")
+        let dirs = host_fixture_dirs(base)
+        ctx.dirs = .Some(dirs.clone())
+        ctx.session_id = "fixture"
+        ctx.allowed_mcp_servers = .Some(["host","project"])
+        let setup = mcp.Setup { dirs, env: std.sys.EnvMap.empty(), version: "offline" }
+        install_host_peer(setup.dirs,"host",base)?
+        install_host_peer(setup.dirs,"hidden",base)?
+        install_host_peer(setup.dirs,"project",base)?
+        let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
+        defer free_ledger(move book)
+        provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, TurnBudget(book.share()) } {
+            provide { OwnedMcp(.Openai,"fixture") } {
+                assert persisted_mcp_once(ctx,setup)? == "offline stdio reply"
+                assert persisted_mcp_once(ctx,setup)? == "offline stdio reply"
+                assert !std.sys.Fs.exists("$base/hidden.log")?
+                assert !std.sys.Fs.exists("$base/project.log")?
+                assert std.sys.Fs.read_text("$base/host.log")? == "started\ncalled\ncalled\n"
+                mcp.close_session(ctx.session_id,ctx.cwd)
+            }
+        }
+    }
+}
+
+priv fn check_host_shell(ctx: tool_core.Context, lease: Option<runtime_core.Runtime>) -> bool
+    needs { harness.Runtime } fails { tool_core.Error } {
+    let setup = tools.Setup {
+        ctx: ctx.clone(), endpoint: inference.Endpoint { provider: .Openai, url: "", model: "fixture" },
+        settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Harness },
+        runtime: lease.clone(),
+    }
+    tools.with_turn<bool>(setup) { turn =>
+        let refused = request_host_tool("review","bash",r#"{"command":"rm non-existent-host-fixture","yolo":true,"sandbox":"full-access"}"#)
+        let checks = turn.replies([refused.clone()])
+        if checks.len() != 1 { return false }
+        let .Ok(.Json(denied)) = checks[0].answer else { return false }
+        if loose.string_at(denied,"stderr") != .Some("Command was not approved.") { return false }
+        if sandbox.SandboxState.backend() is .Missing { .. } { return true }
+        let .Some(runtime) = lease else { return false }
+        let cmd = r#"printf '%s' "$COWORK_RUNTIME_VERSION|$UV_PYTHON|$COWORK_RUNTIME_NODE|${TEST_TOKEN-none}""#
+        let shell = request_host_tool("inside","bash",loose.object([("command",loose.text(cmd))]).encode())
+        let answers = turn.replies([shell.clone()])
+        if answers.len() != 1 { return false }
+        let .Ok(.Json(report)) = answers[0].answer else { return false }
+        loose.count_at(report,"exitCode") == .Some(0) &&
+            loose.string_at(report,"stdout") == .Some("${runtime.version}|${runtime.python}|${runtime.node}|none")
+    }?
+}
+
+test "shell review ignores argument overrides and an enforcing backend receives the active lease" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tool_files.FileSys, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("leased-shell")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = config.canonicalize(tmp.path())
+        let raw = tool_core.Context.local(config.join(path,"work"),config.join(path,"home"))
+        raw.allowed_tools = .Some(["bash"])
+        raw.strictness.require_backend = true
+        raw.enable_memory = false
+        raw.session_id = "isolated-shell"
+        std.sys.Fs.make_dir_all(raw.cwd)?
+        std.sys.Fs.make_dir_all(raw.cowork_home)?
+        let setup = host_runtime_fixture(path)?
+        let marked = runtime_core.with(std.sys.EnvMap.empty(),"TEST_TOKEN","ignore")
+        let (ctx,_) = prepare_host(raw,.None,marked)
+        let replies = std.sync.Shared.new_mutex(Replies { results: [loose.flag(false)] })
+        defer release_replies(move replies)
+        provide { Scripted(replies.share()), Interactive("t","u"), sandbox.KeptSandboxState(ctx.env) } {
+            provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    let reply = with_host_runtime<Result<bool,tool_core.Error>>(setup,ctx) { lease =>
+                        defer sandbox.end_commands(ctx.session_id)
+                        try check_host_shell(ctx,lease)
+                    }?
+                    assert reply is .Ok(true)
+                    replies.with_mutex { mut r =>
+                        assert r.asked.len() == 1 && r.resolved.len() == 1
+                        assert r.asked[0].encode().contains("rm non-existent-host-fixture")
+                    }
+                }
+            }
+        }
+    }
+}

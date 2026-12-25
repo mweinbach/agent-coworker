@@ -5,30 +5,55 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
-        Dep { name: "inference", caps: [.Clock, .Random] }
-        Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
-        Dep { name: "config_core" }
-        Dep { name: "providers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "codex_app_server", caps: [.Clock, .Random] }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "doc_files" }
+        Dep { name: "documents" }
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
         Dep { name: "harness", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
         Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "interactive_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "loose" }
         Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp_core" }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "memory_tools", caps: [.Clock, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "office_files" }
+        Dep { name: "office_previews" }
         Dep { name: "office_tools", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "presentations" }
         Dep { name: "protocol" }
+        Dep { name: "providers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "runtime_core" }
+        Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sandbox_core" }
+        Dep { name: "sheet_files" }
+        Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "slide_files" }
+        Dep { name: "slide_layout" }
+        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "tar" }
+        Dep { name: "tool_catalog", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "tools", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "web_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "wire" }
+        Dep { name: "workbooks" }
         Dep { name: "workflow_tools", caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler, .Process] }
     ]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["renameatx_np", "renameat2"] }
 }

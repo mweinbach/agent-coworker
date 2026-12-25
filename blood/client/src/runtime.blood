@@ -29,6 +29,17 @@ fn bootstrap(line: str) -> Endpoint fails { Error } {
     endpoint(ws,token)?
 }
 
+/// Attach using the exact JSON startup line emitted by our local sidecar. This keeps the
+/// per-launch access value off argv and out of connection strings.
+pub fn Options.attached(o: Options, line: str) -> Options fails { Error } {
+    let peer = bootstrap(line)?
+    if o.server != "" || o.port != 0 || o.yolo || o.url != "" { fail problem("Incompatible server launch and attachment options.") }
+    let settings = o.clone()
+    settings.url = peer.ws
+    settings.token = peer.token
+    settings
+}
+
 struct Runtime { argv0: str = "", env: std.sys.EnvMap = std.sys.EnvMap.empty() }
 
 fn Runtime.capture() -> Runtime needs { std.sys.Env } {

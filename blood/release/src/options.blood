@@ -78,7 +78,11 @@ fn parse(args: [str]) -> Options fails { updater.Error } {
             "--level" => parsed.level = std.num.parse_i32(value) catch {
                 std.Malformed { .. } | std.Overflow { .. } => fail updater.refused("Invalid value for '--level'")
             }
-            "--require-targets" => for k in value.split(",") { if !k.is_empty() { parsed.required.push(k.clone()) } }
+            "--require-targets" => for k in value.split(",") {
+                if k.is_empty() { continue }
+                if parsed.required.len() >= updater.MAX_TARGETS { fail updater.refused("Too many required targets") }
+                parsed.required.push(k.clone())
+            }
             _ => ()
         }
         parsed.values.insert(move key, move value)

@@ -1,0 +1,30 @@
+namespace harness
+
+/// Background root turns have the ordinary turn/start claim. Reload by its unguessable
+/// turn id, not by the most recent user message or a path the caller supplied.
+pub fn load_thread_job(home: Home, thread: str, turn: str, message: str) -> Job needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = agent_parent(home,mut db,thread)?
+    let .Some(h) = turn_history(row.data) else { fail invalid("Invalid background transcript.") }
+    if !h.active() || h.turns.is_empty() || h.turns[h.turns.len()-1].id != turn {
+        fail invalid("Background turn is no longer current.")
+    }
+    Job { record: row, id: turn.clone(), current_status: "inProgress", message: message.clone(), replay: false, no_tools: false }
+}
+
+/// A worktree path is returned by the checked Git service after user approval. A caller's
+/// cwd alone cannot relocate a stored thread. Only a fresh idle fork can be moved.
+pub fn move_managed_thread(home: Home, target: Home, id: str) needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = agent_parent(home,mut db,id)?
+    if home.root != target.root || !config.is_confined_below(config.join(home.root,"worktrees"),target.cwd) ||
+        row.revision != 1 || running(row.data) { fail invalid("This fork cannot move to the managed worktree.") }
+    row.data.working_directory = target.cwd.clone()
+    row.data.output_directory = .None
+    row.data.uploads_directory = .None
+    row.data.updated_at = config.now_iso()
+    let change = storage.SessionChange { session_id: id.clone(), data: row.data.clone(), event_type: "thread.worktree" }
+    if (db.save_session(change,.Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+}

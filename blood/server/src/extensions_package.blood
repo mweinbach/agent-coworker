@@ -1,0 +1,132 @@
+/// A local install takes one bounded snapshot. Hash, preview metadata and staged bytes
+/// all refer to the same content. Links, devices and old installation records are not copied.
+namespace server
+
+const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024
+const MAX_PACKAGE_FILE: u64 = 16 * 1024 * 1024
+
+struct ExtensionTree {
+    files: std.BTreeMap<str,Vec<u8>> = std.BTreeMap.new(),
+    entries: u64 = 0,
+    bytes: u64 = 0,
+}
+
+fn ExtensionTree.load(root: str) -> ExtensionTree needs { ExtensionIo } fails { protocol.Fault } {
+    if !extension_dir(root) || config.canonicalize(root) != root { fail harness.invalid("The extension source must be a local folder without links.") }
+    let tree = ExtensionTree {}
+    tree.collect(root,"",0)?
+    tree
+}
+
+priv fn ExtensionTree.collect(mut tree: ExtensionTree, root: str, rel: str, depth: u64) needs { ExtensionIo } fails { protocol.Fault } {
+    if depth > 32 || rel.len() > 2048 { fail extension_error("Extension folder nesting limit exceeded.") }
+    let folder = if rel == "" { root.clone() } else { config.join(root,rel) }
+    let names = extension_names(root,folder)?
+    if names.len() > MAX_EXTENSION_ENTRIES-tree.entries { fail extension_error("Too many files in extension.") }
+    tree.entries += names.len()
+    for name in names {
+        let sub = if rel == "" { name.clone() } else { "$rel/$name" }
+        if skip_extension_folder(name) || name == ".cowork-skill.json" || sub is ".cowork-plugin/install.json" | ".codex-plugin/install.json" { continue }
+        let _ = extension_leaf(name)?
+        let path = config.join(folder,name)
+        if !config.is_confined_below(root,path) { fail extension_error("Linked entries are not installable.") }
+        if extension_dir(path) { tree.collect(root,sub,depth+1)?; continue }
+        if !extension_file(path) { fail extension_error("Only regular files are installable.") }
+        let limit = std.num.min(MAX_PACKAGE_BYTES-tree.bytes, MAX_PACKAGE_FILE)
+        let data = interactive_tools.read_confined_file_bytes(root,path,.Some(limit)) catch { _ => fail extension_error("Could not read an extension file within its size limit.") }
+        tree.bytes += data.len()
+        tree.files.insert(sub,move data)
+    }
+}
+
+/// Compatible with cowork-harness's source_root_hash for regular files. The delimiter
+/// after every name and body is part of the persisted v1 hash format.
+fn ExtensionTree.digest(t: ExtensionTree) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("cowork-source-root-v1\0"))
+    for (name,data) in t.files.entries_cloned() {
+        h.update(std.bytes.of_str("file\0"))
+        h.update(std.bytes.of_str(name))
+        h.update([0])
+        h.update(data.view_of())
+        h.update([0])
+    }
+    "sha256:${std.enc.hex_32(h.finish())}"
+}
+
+fn ExtensionTree.text(t: ExtensionTree, key: str) -> str fails { protocol.Fault } {
+    let .Some(data) = t.files.get_view(key) else { fail extension_error("The extension is missing $key.") }
+    if data.len() > 1_048_576 { fail extension_error("Extension metadata exceeds 1 MiB.") }
+    std.bytes.to_str(data.view_of()) catch { _ => fail extension_error("Extension metadata must be UTF-8.") }
+}
+
+fn ExtensionTree.put_text(mut t: ExtensionTree, key: str, text: str) {
+    t.files.insert(key.clone(), std.bytes.of_str(text))
+}
+
+priv fn publish_error() -> protocol.Fault { extension_error("Could not stage or publish the extension.") }
+
+priv fn write_entry(dir: std.os.DirFd, path: str, data: [u8], depth: u64) needs { ExtensionIo } fails { protocol.Fault } {
+    if depth > 32 { fail publish_error() }
+    if (try path.find("/")) is .Ok(i) {
+        let name = extension_leaf(path[..i])?
+        if !dir.access_bytes(std.bytes.of_str(name),0) { dir.mkdir_at_bytes(std.bytes.of_str(name), config.PRIVATE_DIR_MODE) catch { _ => fail publish_error() } }
+        let child = dir.open_dir_at_nofollow(name) catch { _ => fail publish_error() }
+        defer std.os.DirFd.close_quiet(move child)
+        return write_entry(child,path[(i+1)..],data,depth+1)?
+    }
+    let leaf = extension_leaf(path)?
+    let flags = std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY
+    let fd = dir.open_at_bytes(std.bytes.of_str(leaf),flags,config.PRIVATE_FILE_MODE) catch { _ => fail publish_error() }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) catch { _ => fail publish_error() }
+    std.sys.Fs.sync(fd,.Stable) catch { _ => fail publish_error() }
+}
+
+/// The previous installation stays intact if any read, copy, validation or rename fails.
+fn ExtensionTree.publish(t: ExtensionTree, base: str, raw: str, overwrite: bool) needs { ExtensionIo } fails { protocol.Fault } {
+    let name = extension_leaf(raw)?
+    let dir = extension_folder(base,true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let id = harness.fresh_id()?
+    let stage = ".incoming-$id"
+    let backup = ".backup-$id"
+    dir.mkdir_at_bytes(std.bytes.of_str(stage), config.PRIVATE_DIR_MODE) catch { _ => fail publish_error() }
+    errdefer { let _ = try dir.remove_tree_at_bytes(std.bytes.of_str(stage)) }
+    let child = dir.open_dir_at_nofollow(stage) catch { _ => fail publish_error() }
+    defer std.os.DirFd.close_quiet(move child)
+    for (path,data) in t.files.entries_cloned() { write_entry(child,path,data.view_of(),0)? }
+    let exists = dir.access_bytes(std.bytes.of_str(name),0)
+    if exists {
+        let final_path = config.join(base,name)
+        if !overwrite || !extension_dir(final_path) || !config.is_confined_below(base,final_path) { fail extension_error("The installation already exists.") }
+        dir.rename_at_bytes(std.bytes.of_str(name),dir,std.bytes.of_str(backup)) catch { _ => fail publish_error() }
+    }
+    dir.rename_at_bytes(std.bytes.of_str(stage),dir,std.bytes.of_str(name)) catch { _ => {
+        if exists {
+            dir.rename_at_bytes(std.bytes.of_str(backup),dir,std.bytes.of_str(name)) catch { _ => fail extension_error("Could not restore the previous extension. The original has been preserved at ${config.join(base,backup)}.") }
+        }
+        fail publish_error()
+    } }
+    if exists {
+        dir.remove_tree_at_bytes(std.bytes.of_str(backup)) catch { _ => fail extension_error("The extension is installed but the previous folder could not be retired.") }
+    }
+}
+
+fn Extensions.local_source(x: Extensions, raw: str) -> str needs { ExtensionIo } fails { protocol.Fault } {
+    let src = raw.trim()
+    if src.starts_with("https://github.com/") { return x.resolve_snapshot(src)? }
+    if src == "" || src.len() > 4096 || src.contains("\0") || src.contains("\\") || src.contains("://") || src.contains(":")
+        || src.split("/").any({ part => part == ".." }) {
+        fail harness.invalid("Choose an extension folder in this workspace.")
+    }
+    let full = std.path.normalize_in(std.path.host_flavor(),config.resolve_lexically(x.home.cwd,src,std.path.host_flavor()))
+    if !config.is_confined_below(x.home.cwd,full) || config.is_inside(x.home.root,full) || full == x.home.cwd || !extension_dir(full) {
+        fail harness.invalid("The extension source must be a directory inside this workspace.")
+    }
+    for excluded in [".git",".cowork",".agents",".claude",".codex"] {
+        let root = config.join(x.home.cwd,excluded)
+        if config.is_inside(root,full) { fail harness.invalid("Choose an extension source outside the managed folders.") }
+    }
+    full
+}

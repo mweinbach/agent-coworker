@@ -1,0 +1,52 @@
+namespace server
+
+@derive(Copy)
+enum SkillEdit { Enable, Disable, Delete }
+
+/// Name operations use the highest-precedence writable installation. Id operations must
+/// resolve unambiguously even if two manifests claim the same installation id.
+fn Extensions.change_skill(x: Extensions, name: Option<str>, id: Option<str>, action: SkillEdit) needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let items = x.installations()?
+    let selected: Option<u64> = .None
+    for i in 0..items.len() {
+        let row = items[i]
+        if id is .Some(key) && key == row.installation_id {
+            if selected.is_some() { fail extension_error("This installation id is ambiguous.") }
+            selected = .Some(i)
+        } else if name is .Some(n) && n == row.name {
+            if !row.writable && row.plugin.is_none() { continue }
+            if action is .Delete && row.plugin.is_some() { continue }
+            if selected.is_none() || action is .Delete || (action is .Enable) != row.enabled { selected = .Some(i) }
+        }
+    }
+    let .Some(at) = selected else { fail harness.invalid("Skill installation not found.") }
+    let row = items[at]
+    if row.plugin is .Some(p) && !(action is .Delete) {
+        let raw = row.name[(p.name.len()+1)..].clone()
+        let key = mcp_core.override_key(p.plugin_id,raw)
+        let on = action is .Enable
+        mcp_files.change_overrides(x.cfg.dirs,p.scope) { mut o => o.skills.insert(key.clone(),on) } catch { e => fail extension_error(e.message) }
+        return
+    }
+    if !row.writable { fail extension_error("This skill is read-only.") }
+    if action is .Delete {
+        if row.skill_path.is_none() { fail extension_error("The folder has no SKILL.md. It cannot be deleted as a skill.") }
+        return remove_installation(row.root_dir)?
+    }
+    if row.enabled == (action is .Enable) { return }
+    let (folder,_) = extension_parts(row.root_dir)?
+    let (parent,_) = extension_parts(folder)?
+    move_installation(row.root_dir,config.join(parent,if action is .Enable { "skills" } else { "disabled-skills" }))?
+}
+
+fn Extensions.by_name(x: Extensions, name: str, what: SkillEdit) -> protocol.SkillsListResult needs { ExtensionIo } fails { protocol.Fault } {
+    x.change_skill(.Some(name.clone()),.None,what)?
+    x.skills_list()?
+}
+
+fn Extensions.by_id(x: Extensions, id: str, what: SkillEdit) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {
+    x.change_skill(.None,.Some(id.clone()),what)?
+    x.skills_catalog()?
+}

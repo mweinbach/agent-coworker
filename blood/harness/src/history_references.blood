@@ -1,0 +1,154 @@
+/// Explicit references win, then case-insensitive @mentions. The same filtered
+/// catalog drives discovery and lookup. No path or plugin id from the wire is opened.
+///
+/// Unlike Rust the plugin index here consists only of enabled, visible skills.
+/// A plugin with no such member supplies neither executable code nor instructions.
+/// Limit file loads, mention bytes and rendered context independently. Keep project
+/// procedures inside interactive_tools' untrusted frame, never in the system prompt.
+namespace harness
+
+priv const MAX_REFERENCE_HINT: u64 = 512
+priv const MAX_MENTIONS: u64 = 256
+priv const MAX_REFERENCED_TEXT: u64 = 256 * 1024
+
+priv fn mention_letter(c: u32) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.' | ':'
+}
+
+fn mention_tokens(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    let start = true
+    let idx: u64 = 0
+    let scanning = false
+    for c in text.chars() {
+        if scanning && !mention_letter(c) {
+            if idx > at && idx-at <= MAX_REFERENCE_HINT { names.push(text[at..idx].clone()) }
+            scanning = false
+            if names.len() == MAX_MENTIONS { return names }
+        }
+        if !scanning && c == '@' && start { scanning = true; at = idx+1 }
+        start = std.text.is_whitespace(c) || c == '('
+        idx += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    if scanning && idx > at && idx-at <= MAX_REFERENCE_HINT { names.push(text[at..idx].clone()) }
+    names
+}
+
+priv fn normal_mention(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end-1) is '.' | ',' | ':' | ';' | '!' | '?' | '-' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv struct ReferenceIndex {
+    by_name: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    plugins: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new(),
+    seen: std.BTreeSet<str> = std.BTreeSet.new(),
+    seen_plugins: std.BTreeSet<str> = std.BTreeSet.new(),
+    sections: Vec<str> = [],
+    bytes_left: u64 = MAX_REFERENCED_TEXT,
+}
+
+priv fn ReferenceIndex.name(index: ReferenceIndex, raw: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(raw)
+    let found = index.by_name.get_cloned(key)
+    if found.is_some() { return found }
+    if interactive_tools.current_skill_name(raw) is .Some(current) {
+        return index.by_name.get_cloned(std.text.ascii_lower_str(current))
+    }
+    .None
+}
+
+priv fn ReferenceIndex.skill(mut index: ReferenceIndex, raw: str, skills: std.BTreeMap<str,interactive_tools.DiscoveredSkill>) -> bool needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { protocol.Fault } {
+    let name = if skills.get_view(raw) is .Some(direct) && direct.enabled { raw.clone() }
+        else { index.name(raw) ?? return false }
+    if index.seen.contains(name) { return true }
+    let _ = index.seen.insert(name.clone())
+    if index.seen.len() > 32 { fail invalid("Too many referenced skills.") }
+    let .Some(skill) = skills.get_view(name) else { return false }
+    let .Ok(body) = try interactive_tools.render_skill_body_for_model(skill) else { return true }
+    if body.len() > index.bytes_left { fail invalid("Referenced skill text is too large.") }
+    let label = loose.text(skill.name).encode()
+    let framed = "<skill_context name=${label}>\n${body}\n</skill_context>"
+    if framed.len() > index.bytes_left { fail invalid("Referenced skill text is too large.") }
+    index.bytes_left -= framed.len()
+    index.sections.push(framed)
+    true
+}
+
+priv fn ReferenceIndex.plugin(mut index: ReferenceIndex, raw: str) fails { protocol.Fault } {
+    if index.name(raw).is_some() { return }
+    let key = std.text.ascii_lower_str(raw)
+    if !index.seen_plugins.insert(key.clone()) { return }
+    let .Some(members) = index.plugins.get_view(key) else { return }
+    let label = loose.text(key).encode()
+    let length: u64 = 0
+    for i in 0..members.len() {
+        let member = members[i]
+        if member.len()+2 > index.bytes_left-length { fail invalid("Referenced plugin index too large.") }
+        length += member.len()+2
+    }
+    let words = std.text.join(members, ", ")
+    let section = "<referenced_plugin name=${label}>\nEnabled skills: ${words}\n</referenced_plugin>"
+    if section.len() > index.bytes_left { fail invalid("Referenced plugin index is too large.") }
+    index.bytes_left -= section.len()
+    index.sections.push(move section)
+}
+
+fn resolved_references(
+    raw: [str], refs: [protocol.TurnReference], skills: std.BTreeMap<str,interactive_tools.DiscoveredSkill>,
+) -> str needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
+    let index = ReferenceIndex {}
+    for name in skills.keys_cloned() {
+        let .Some(s) = skills.get_view(name) else { continue }
+        if !s.enabled || name.len() > MAX_REFERENCE_HINT { continue }
+        let key = std.text.ascii_lower_str(name)
+        if !index.by_name.contains(key) { index.by_name.insert(key, name.clone()) }
+        if s.plugin_name is .Some(plugin) && plugin.len() <= 256 {
+            let display = plugin.clone()
+            let group = std.text.ascii_lower_str(display)
+            let items = index.plugins.remove(group) ?? []
+            items.push(name.clone())
+            index.plugins.insert(group,move items)
+        }
+    }
+    for r in refs {
+        if r.kind is .Skill { let _ = index.skill(r.name.trim(),skills)? }
+    }
+    for r in refs {
+        if r.kind is .Plugin { index.plugin(r.name.trim())? }
+    }
+    for token in raw {
+        let trimmed = normal_mention(token)
+        if trimmed.is_empty() { continue }
+        if index.skill(trimmed,skills)? || (token != trimmed && index.skill(token,skills)?) { continue }
+        index.plugin(trimmed)?
+    }
+    std.text.join(index.sections,"\n\n")
+}
+
+/// Used by both start and steer. The catalog only reads the roots granted to the
+/// active child or thread and reopens the entry in the same directory at use time.
+pub fn reference_prompt(text: str, refs: Vec<protocol.TurnReference>, ctx: tool_core.Context) -> str needs {
+    Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    if refs.len() > 32 || text.len() > INPUT_BYTES { fail invalid("Too much reference input.") }
+    if ctx.allowed_skills is .Some(names) && names.is_empty() { return "" }
+    for r in refs { if r.name.len() > MAX_REFERENCE_HINT || r.name.trim().is_empty() || bad_annotation_text(r.name) { fail invalid("Invalid reference name.") } }
+    let tokens = mention_tokens(text)
+    if tokens.is_empty() && refs.is_empty() { return "" }
+    provide { tool_core.NoHost } {
+        let catalog = interactive_tools.skills_for_turn(ctx) catch { _ => fail invalid("Could not read the turn's filtered skill list.") }
+        resolved_references(tokens,refs,catalog)?
+    }
+}
+
+pub fn TurnInput.apply_references(t: TurnInput, ctx: tool_core.Context, mut user: inference.Message) needs {
+    Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    let prompt = reference_prompt(t.text,t.references,ctx)?
+    if prompt != "" { user.content.push(.Text { text: prompt }) }
+}

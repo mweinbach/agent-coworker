@@ -1,0 +1,154 @@
+/// A model id never selects the network address or an account. Only the process can activate
+/// a provider, supply a program, or opt into the store under the server's private root.
+namespace harness
+
+/// Resolve a reference once. A Bedrock suffix like ":0" belongs to the model name.
+fn selection(
+    home: Home, fallback: protocol.ProviderId, explicit: Option<str>, requested: Option<str>,
+) -> (protocol.ProviderId,str) fails { protocol.Fault } {
+    let provider = if explicit is .Some(id) {
+        protocol.ProviderId.parse(id) ?? fail invalid("Unknown provider")
+    } else { fallback }
+    let model: Option<str> = .None
+    if requested is .Some(value) {
+        let name = checked_model(value)?
+        let .Some(r) = config.parse_child_model_ref(name,.Some(provider)) else { fail invalid("A model name is required.") }
+        if explicit.is_some() && provider != r.provider { fail invalid("The model reference names a different provider.") }
+        provider = r.provider
+        model = .Some(r.model.clone())
+    }
+    (provider,select_model(home,provider,model)?)
+}
+
+pub fn select_model(home: Home, provider: protocol.ProviderId, model: Option<str>) -> str fails { protocol.Fault } {
+    // A draft for the startup provider is useful even while offline.
+    if provider != home.provider { let _ = transport(home, provider)? }
+    if model is .Some(name) { return checked_model(name)? }
+    if provider == home.provider { return checked_model(home.model)? }
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let .Some(spec) = specs.get(provider) else { fail invalid("Unknown provider") }
+    checked_model(spec.default_model)?
+}
+
+pub fn enabled(home: Home, provider: protocol.ProviderId) -> bool {
+    home.profile is .Some(profile) && profile.enabled.contains(provider)
+}
+
+/// Keep the loopback parser stricter than the HTTP client's parser. Do not allow a second
+/// authority, percent encoding, query, fragment or userinfo. No routing data comes from RPC.
+pub fn is_loopback_endpoint(url: str) -> bool {
+    let prefix = "http://127.0.0.1:"
+    if url.len() > 256 || !url.starts_with(prefix) { return false }
+    let rest = url[prefix.len()..]
+    let end = rest.find("/") ?? rest.len()
+    if end == 0 || end > 5 { return false }
+    for i in 0..end { if rest.byte(i) < '0' || rest.byte(i) > '9' { return false } }
+    let port: Option<u64> = try std.num.parse_u64(rest[..end])
+    if (port ?? 0) == 0 || (port ?? 0) > 65_535 { return false }
+    for b in std.bytes.of_str(rest[end..]) {
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '/') { return false }
+    }
+    true
+}
+
+fn is_program(id: protocol.ProviderId) -> bool { id is .CodexCli | .ClaudeSdk | .AntigravityAcp }
+
+/// Custom endpoints are alternate transports only. They never inherit profile access, including
+/// AWS signing material. A malformed override fails closed, even when a connection is saved.
+fn transport(home: Home, id: protocol.ProviderId) -> Option<str> fails { protocol.Fault } {
+    let url: Option<str> = if home.provider == id { home.endpoint.clone() } else { .None }
+    if home.profile is .Some(p) {
+        for entry in p.loopback {
+            if entry.provider != id { continue }
+            if url.is_some() { fail invalid("Duplicate loopback model address.") }
+            url = .Some(entry.endpoint.clone())
+        }
+    }
+    if url is .Some(address) {
+        if is_program(id) || !is_loopback_endpoint(address) { fail invalid("Invalid loopback model address.") }
+        return url
+    }
+    if !enabled(home,id) { fail invalid("This provider isn't enabled by the server profile.") }
+    .None
+}
+
+priv fn connections(home: Home, p: Profile) -> config.ConnectionStore needs { Disk } fails { protocol.Fault } {
+    if p.paths is .Some(paths) {
+        if paths.root != home.root || p.saved.is_some() { fail invalid("The provider store must belong to this profile.") }
+        return config.read_connections(paths) catch { _ => fail invalid("The profile's provider connections are unavailable.") }
+    }
+    p.saved.clone() ?? config.ConnectionStore.empty()
+}
+
+/// Not printable or serializable. Never put this object into VM state, notices or history.
+struct Access {
+    url: Option<str> = .None,
+    key: Option<str> = .None,
+    aws: providers.AwsLogin = providers.AwsLogin {},
+    programs: providers.Programs = providers.Programs {},
+}
+
+fn Access.wipe(mut a: Access) {
+    let old = std.mem.replace(mut a.key,.None)
+    if old is .Some(k) {
+        let key = move k
+        std.text.zeroize(mut key)
+    }
+    a.aws.wipe()
+}
+
+fn access(home: Home, id: protocol.ProviderId) -> Access needs { Disk } fails { protocol.Fault } {
+    if transport(home,id)? is .Some(url) {
+        let local = Access { url: .Some(url.clone()), key: .Some("offline-loopback") }
+        if id == .Bedrock {
+            local.key = .None
+            local.aws.env.insert("AWS_ACCESS_KEY_ID","offline-loopback")
+            local.aws.env.insert("AWS_SECRET_ACCESS_KEY","offline-loopback")
+            local.aws.env.insert("AWS_REGION","us-east-1")
+        }
+        return local
+    }
+    let .Some(p) = home.profile else { fail invalid("A provider profile is required.") }
+    if id is .Lmstudio {
+        // A local server can be replaced while Cowork is offline. Never send it saved credentials.
+        return Access {}
+    }
+    if id is .ClaudeSdk {
+        let .Some(how) = p.programs.claude else { fail invalid("Select an installed Claude Code to use this provider.") }
+        return Access { programs: providers.Programs { claude: .Some(how.clone()) } }
+    }
+    if id is .CodexCli {
+        let .Some(how) = p.programs.codex else { fail invalid("Select an installed Codex command to use this provider.") }
+        if how.profile != .Cowork { fail invalid("This server uses only its own Codex profile.") }
+        return Access { programs: providers.Programs { codex: .Some(how.clone()) } }
+    }
+    // Fetch after opt-in and after loopback handling. Do it afresh for every new turn so an
+    // update or disconnection takes effect without restarting the server.
+    let saved = connections(home,p)?
+    if saved.services.get_view(id.text()) is .Some(connection) {
+        if connection.service != id { fail invalid("Invalid saved connection.") }
+    }
+    if id is .Bedrock {
+        let aws = providers.AwsLogin {}
+        aws.env.insert("AWS_EC2_METADATA_DISABLED","true")
+        let .Some(c) = saved.services.get_view(id.text()) else { fail invalid("Configure Bedrock credentials in this profile first.") }
+        if !(c.method_id is .Some("api_key") | .Some("aws_keys")) {
+            fail invalid("Bedrock requires a saved API key or access keys in this profile.")
+        }
+        if c.values is .Some(values) {
+            for value in values.values_view() { sign_in.check_key(value) catch { _ => fail invalid("Invalid provider configuration.") } }
+        }
+        if c.api_key is .Some(key) { sign_in.check_key(key) catch { _ => fail invalid("Invalid provider configuration.") } }
+        aws.use_saved(saved)
+        return Access { aws }
+    }
+    let key = saved.api_key(id)
+    if key is .Some(k) { sign_in.check_key(k) catch { _ => fail invalid("Invalid API key. For a subscription use the Claude Code sign-in.") } }
+    if id == .AntigravityAcp {
+        let .Some(how) = p.programs.antigravity else { fail invalid("Select an installed Antigravity command to use this provider.") }
+        if key.is_none() { fail invalid("Configure a provider API key for Antigravity.") }
+        return Access { key, programs: providers.Programs { antigravity: .Some(how.clone()) } }
+    }
+    if key.is_none() { fail invalid("Configure an API key for this provider.") }
+    Access { key }
+}

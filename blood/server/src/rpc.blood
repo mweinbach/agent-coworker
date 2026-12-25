@@ -13,6 +13,8 @@ struct Peer {
     ready: bool = false,
     muted: Vec<str> = [],
     selected: bool = false,
+    office: OfficeState = OfficeState {},
+    agent_owner: str = "",
     http: bool = false,
 }
 
@@ -36,7 +38,7 @@ fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> st
     }))
 }
 
-fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) -> Vec<str> needs { harness.Disk } {
+fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) -> Vec<str> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
     let incoming = protocol.read(std.bytes.of_str(raw)) catch {
         protocol.BadFrame { id, fault } => return [protocol.refuse(id,fault)]
     }
@@ -53,6 +55,13 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             if init && peer.initialized {
                 return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.ALREADY_INITIALIZED,"Already initialized"))]
             }
+            if method == "initialized" && peer.initialized {
+                if (try protocol.Request.of(method,params)).is_err() {
+                    return [protocol.refuse(.Some(id.clone()),harness.invalid("Invalid initialized parameters."))]
+                }
+                peer.ready = true
+                return [protocol.answer(id,.Ping(Map.new<str,std.json.Value>()))]
+            }
             if !init && !peer.ready {
                 return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.NOT_INITIALIZED,"Not initialized"))]
             }
@@ -60,6 +69,12 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             if init {
                 let reply = accept(mut peer,id,typed) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
                 return [reply]
+            }
+            if typed is .Ping(_) { return [protocol.answer(id,.Ping(Map.new<str,std.json.Value>()))] }
+            if typed is .TurnSteer(p) {
+                if peer.http { return [protocol.refuse(.Some(id.clone()), harness.invalid("Use a WebSocket for active turns."))] }
+                let answer = queue_steer(mut clients,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                return [protocol.answer(id,.TurnSteer(answer))]
             }
             if typed is .TurnInterrupt(p) {
                 let stopped = interrupt(mut clients,p)
@@ -71,20 +86,26 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                     return [protocol.refuse(.Some(id.clone()),harness.invalid("This socket already has an active turn."))]
                 }
                 let work = harness.reserve(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
-                let result = protocol.answer(id,work.reply())
-                if !work.replay {
-                    // Publish the id before acknowledging it, even to a different peer.
-                    clients.live.insert(p.thread_id.clone(),Active { id: work.id.clone() })
-                    clients.generation += 1
-                    if !peer.watches.any({ w => w.thread == p.thread_id }) { peer.watches.push(Cursor { thread: p.thread_id.clone(), after: 0 }) }
-                    peer.pending = .Some(work)
+                return activate(mut peer,mut clients,id,work,false)
+            }
+            if typed is .CommandExecute(p) {
+                if peer.http || peer.active.is_some() {
+                    return [protocol.refuse(.Some(id.clone()),harness.invalid("Use an idle WebSocket for slash commands."))]
                 }
-                return [result]
+                let work = harness.reserve_command(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
+                return activate(mut peer,mut clients,id,work,true)
             }
             if typed is .ThreadUnsubscribe(p) {
                 return detach(mut peer,id,p.thread_id,clients)
             }
-            let offline = provider_route(home,typed,harness.workspace_session_id(home)) catch {
+            if typed is .SessionDelete(r) && clients.live.contains(r.target_session_id) {
+                return [protocol.refuse(.Some(id.clone()),harness.invalid("End the running turn before deleting this thread."))]
+            }
+            let special = local_route(home,typed,mut peer,clients) catch {
+                e => return [protocol.refuse(.Some(id.clone()),e)]
+            }
+            if special is .Some(reply) { return synchronous_frames(mut peer,id,reply) }
+            let offline = offline_provider_route(home,typed,harness.workspace_session_id(home)) catch {
                 e => return [protocol.refuse(.Some(id.clone()),e)]
             }
             if offline is .Some(value) { return [protocol.answer(id,value)] }
@@ -94,6 +115,9 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                     if peer.http { return out }
                     if answer is .ThreadResume(ready) && typed is .ThreadResume(args) {
                         return attach(home,mut peer,id,ready,args)
+                    }
+                    if answer is .ThreadFork(copy) {
+                        follow(mut peer,copy.thread.id,copy.thread.last_event_seq)
                     }
                     if answer is .ThreadStart(started) {
                         follow(mut peer,started.thread.id,started.thread.last_event_seq)
@@ -105,9 +129,13 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
         }
         .Answer { id, answer } => {
-            if id is .Text(key) && peer.waiting is .Some(expected) && key == expected && peer.response.is_none() {
-                peer.waiting = .None
-                peer.response = .Some(answer)
+            if id is .Text(key) && !decide(mut clients,peer,key,answer) {
+                // An owner may have a private, non-turn request (for example a child).
+                // A second answer to a turn prompt must never take this fallback.
+                if peer.active.is_none() && peer.waiting == .Some(key.clone()) && peer.response.is_none() {
+                    peer.waiting = .None
+                    peer.response = .Some(answer)
+                }
             }
             []
         }
@@ -118,11 +146,12 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
 /// a client-chosen HTTP id. Refuse a new id if every slot is in use.
 struct Clients {
     generation: u64 = 0,
+    workspaces: Vec<protocol.Workspace> = [],
     live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
 }
 
-fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<str> needs { harness.Disk } {
+fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<str> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
     let old = clients.peers.get_cloned(id)
     if old.is_none() && clients.peers.len() >= 128 { return .None }
     let peer = old ?? Peer { http: true }
@@ -133,7 +162,14 @@ fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<s
 }
 
 /// A delayed interrupt for an older id can never stop the next turn on the same thread.
-struct Active { id: str, interrupted: bool = false }
+struct Active {
+    id: str,
+    interrupted: bool = false,
+    queue: Vec<harness.Steering> = [],
+    delivered: u64 = 0,
+    decision: Option<Offered> = .None,
+    bytes: u64 = 0,
+}
 
 fn interrupt(mut clients: Clients, p: protocol.TurnInterruptParams) -> bool {
     let .Some(active) = clients.live.get_cloned(p.thread_id) else { return false }
@@ -145,7 +181,7 @@ fn interrupt(mut clients: Clients, p: protocol.TurnInterruptParams) -> bool {
 }
 
 /// Every socket has its own pending requests. The registry contains no approval frames.
-fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str> needs { harness.Disk } {
+fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str> needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
     let state = peer.clone()
     let (next,frames) = sticky.with_mutex { mut clients =>
         let p = state.clone()
@@ -154,4 +190,35 @@ fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Sh
     }
     peer = next
     frames
+}
+
+/// Synchronous control requests have no worker. Enqueue their reply first, followed by
+/// any method-specific notice on this socket. HTTP returns exactly the response object.
+fn local_route(home: harness.Home, typed: protocol.Request, mut peer: Peer, clients: Clients) -> Option<protocol.Reply>
+    needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
+    if workspace_route(home,typed,clients)? is .Some(v) { return .Some(v.clone()) }
+    if office_route(home,typed,mut peer.office)? is .Some(v) { return .Some(v.clone()) }
+    if extensions_route(home,typed)? is .Some(v) { return .Some(v.clone()) }
+    .None
+}
+
+priv fn synchronous_frames(mut peer: Peer, id: protocol.FrameId, value: protocol.Reply) -> Vec<str> {
+    let result: Vec<str> = [protocol.answer(id,value)]
+    if std.mem.take(mut peer.office.changed) is .Some(event) && !peer.http && !suppressed(peer,"cowork/workspace/fileChanged") {
+        result.push(protocol.announce(.WorkspaceFileChanged(event.clone())))
+    }
+    result
+}
+
+priv fn activate(mut peer: Peer, mut clients: Clients, id: protocol.FrameId, work: harness.Job, command: bool) -> Vec<str> {
+    let thread = work.record.session_id
+    let result = protocol.answer(id,if command { harness.command_reply(work) } else { work.reply() })
+    if !work.replay {
+        // Publish the id before acknowledging it, even to a different peer.
+        clients.live.insert(thread.clone(),Active { id: work.id.clone() })
+        clients.generation += 1
+        if !peer.watches.any({ w => w.thread == thread }) { peer.watches.push(Cursor { thread: thread.clone(), after: 0 }) }
+        peer.pending = .Some(work.clone())
+    }
+    [result]
 }

@@ -1,0 +1,140 @@
+/// The connection serializes the requests of one editor. No open file handle or text survives an
+/// RPC, just a bounded path, authoring revision and content precondition per document generation.
+namespace server
+
+struct OpenCanvas { path: str, base: protocol.FileVersion, highest: u64 = 0, partial: bool = false }
+
+priv const NO_CANVAS: str = "The Canvas document session is no longer available."
+priv const MAX_CANVASES: u64 = 32
+
+priv fn canvas_key(id: str, generation: u64) -> str fails { protocol.Fault } {
+    if id.len() > 256 || id.trim().is_empty() { fail harness.invalid("Invalid Canvas document ID.") }
+    "$generation:$id"
+}
+
+fn canvas_open(ctx: tool_core.Context, p: protocol.DocumentOpenParams, mut state: OfficeState) -> protocol.DocumentOpenResult needs {
+    OfficeIo
+} fails { protocol.Fault } {
+    let key = canvas_key(p.document_id,p.generation)?
+    if p.path.len() > 4096 || p.path.trim().is_empty() { fail harness.invalid("Invalid Canvas path.") }
+    if p.max_bytes is .Some(n) && (n == 0 || n > OFFICE_TEXT_LIMIT) { fail harness.invalid("Invalid maxBytes.") }
+    if state.documents.len() >= MAX_CANVASES && !state.documents.contains(key) {
+        fail harness.invalid("Close a document before opening another.")
+    }
+    let cap = p.max_bytes ?? 262_144
+    let read = try {
+        let path = office_path(ctx,p.path)?
+        let file = office_read(ctx,path,cap,office_files.MAX_PACKAGE)?
+        let truncated = file.version.size > cap
+        let invalid_utf8 = (try std.bytes.to_str(file.data)).is_err() || office_files.is_zip(file.data) || office_files.is_compound(file.data)
+        // Bytes that the UI never received must not be lost by saving this preview in place.
+        let doc = OpenCanvas { path: path.clone(), base: file.version.clone(), partial: truncated || invalid_utf8 }
+        let snapshot = protocol.OpenDocument {
+            document_id: p.document_id.clone(), generation: p.generation, path, content: std.text.from_utf8_lossy(file.data),
+            truncated, revision: file.version,
+        }
+        state.documents.insert(key,doc)
+        snapshot
+    }
+    match read {
+        .Ok(document) => .Ok { document: document.clone() }
+        .Err(problem) => {
+            let kind: protocol.DocumentOpenErrorKind = match problem.kind {
+                .NotFound => .NotFound
+                .OutsideWorkspace => .OutsideWorkspace
+                _ => .ReadError
+            }
+            .Failed {
+                document_id: p.document_id.clone(), generation: p.generation, path: p.path.trim().clone(),
+                error: protocol.DocumentOpenError { kind, message: problem.message.clone() },
+            }
+        }
+    }
+}
+
+fn canvas_revision(ctx: tool_core.Context, p: protocol.DocumentIdGenerationParams, state: OfficeState) -> protocol.DocumentRevisionResult needs {
+    OfficeIo
+} fails { protocol.Fault } {
+    let key = canvas_key(p.document_id,p.generation)?
+    let document_id = p.document_id.clone()
+    let generation = p.generation
+    let .Some(doc) = state.documents.get_cloned(key) else {
+        return .Failed { document_id, generation, error: protocol.DocumentRevisionError { kind: .SessionNotFound, message: NO_CANVAS } }
+    }
+    let read = try {
+        let path = office_path(ctx,doc.path)?
+        office_read(ctx,path,0,office_files.MAX_PACKAGE)?
+    }
+    match read {
+        .Ok(disk) => .Ok { document_id, generation, path: doc.path.clone(), revision: disk.version.clone() }
+        .Err(problem) => {
+            let kind: protocol.DocumentRevisionErrorKind = if problem.kind == .OutsideWorkspace { .OutsideWorkspace } else { .ReadError }
+            .Failed { document_id, generation, error: protocol.DocumentRevisionError { kind, message: problem.message.clone() } }
+        }
+    }
+}
+
+fn canvas_close(p: protocol.DocumentIdGenerationParams, mut state: OfficeState) -> protocol.DocumentCloseResult fails { protocol.Fault } {
+    let key = canvas_key(p.document_id,p.generation)?
+    let _ = state.documents.remove(key)
+    protocol.DocumentCloseResult { document_id: p.document_id.clone(), generation: p.generation }
+}
+
+priv fn save_canvas(ctx: tool_core.Context, doc: OpenCanvas, target: Option<str>, text: str) -> (str,protocol.FileVersion) needs {
+    OfficeIo
+} fails { protocol.OfficeOpenError } {
+    let bytes = std.bytes.of_str(text)
+    if target is .Some(name) {
+        let path = office_destination(ctx,name)?
+        let version = office_publish(ctx,.None,path,bytes)?
+        return (path,version)
+    }
+    let path = office_path(ctx,doc.path) catch {
+        e => if e.kind == .NotFound { fail office_problem(.Conflict,OFFICE_CHANGED) } else { fail e }
+    }
+    if doc.partial { fail office_problem(.WriteError,"Reopen the complete UTF-8 file before saving, or use Save As.") }
+    let (snapshot,_) = office_source(ctx,path,doc.base,0)?
+    let version = office_publish(ctx,.Some(snapshot),path,bytes)?
+    (path,version)
+}
+
+fn canvas_save(
+    ctx: tool_core.Context, p: protocol.DocumentSaveParams, copy: Option<str>, mut state: OfficeState,
+) -> protocol.DocumentSaveResult needs { OfficeIo } fails { protocol.Fault } {
+    if p.content.len() > OFFICE_TEXT_LIMIT { fail harness.invalid("Canvas content exceeds 5 MiB.") }
+    let key = canvas_key(p.document_id,p.generation)?
+    let document_id = p.document_id.clone()
+    let (generation,edit_revision) = (p.generation,p.edit_revision)
+    let .Some(doc) = state.documents.get_cloned(key) else {
+        return .Failed { document_id, generation, edit_revision, path: .None, current_revision: .None,
+            error: protocol.DocumentSaveError { kind: .SessionNotFound, message: NO_CANVAS } }
+    }
+    if edit_revision < doc.highest {
+        return .Ok { document_id, generation, edit_revision, path: doc.path.clone(), revision: doc.base.clone(), status: .Superseded }
+    }
+    // Keep the newest requested edit even on conflict. An older autosave must not win later.
+    doc.highest = edit_revision
+    state.documents.insert(key.clone(),doc.clone())
+    match (try save_canvas(ctx,doc,copy,p.content)) {
+        .Ok((path,revision)) => {
+            let entry = OpenCanvas { path: path.clone(), base: revision.clone(), highest: edit_revision }
+            state.documents.insert(key,entry)
+            state.wrote(ctx,path,revision)
+            .Ok { document_id, generation, edit_revision, path: path.clone(), revision: revision.clone(), status: .Saved }
+        }
+        .Err(e) => {
+            let kind: protocol.DocumentSaveErrorKind = match e.kind {
+                .OutsideWorkspace => .OutsideWorkspace
+                .Conflict => .Conflict
+                _ => .WriteError
+            }
+            let path = copy.clone() ?? doc.path.clone()
+            let current_revision: Option<protocol.FileVersion> = .None
+            if kind == .Conflict && (try office_path(ctx,path)) is .Ok(checked) {
+                if (try office_read(ctx,checked,0,office_files.MAX_PACKAGE)) is .Ok(now) { current_revision = .Some(now.version.clone()) }
+            }
+            .Failed { document_id, generation, edit_revision, path: .Some(path), current_revision,
+                error: protocol.DocumentSaveError { kind, message: e.message.clone() } }
+        }
+    }
+}

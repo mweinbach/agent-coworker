@@ -1,0 +1,74 @@
+/// Additional non-executable platform fixtures. Byte count and SHA-256 are signed by the cached Rust CLI.
+namespace updater
+
+priv const WIN_FEED: str = r#"{
+  "schema": 1,
+  "app": "cowork",
+  "artifact": "desktop",
+  "channel": "stable",
+  "sequence": 43,
+  "release": {
+    "version": "1.5.0",
+    "rollout_percent": 100,
+    "targets": {
+      "windows-x86_64": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.5.0/Cowork_1.5.0_x64.tar.zst",
+        "size": 193,
+        "sha256": "6d52fa461785ae010c8a7dbb06301c1a6443a2cc1e6afcdad5c434d9de756972",
+        "signature": "pMAK2ai7XFo0skhslShTWJBQbnlzkNK+0XCcJ5dRuewizYvooy0Um8rTEhthd6uNz7PQD6yOTCG22OEAcTcJAA=="
+      }
+    }
+  }
+}"#
+priv const WIN_FRAME: str = "KLUv/WQADZ0FAGQGY293b3JrLWRlc2t0b3AuZXhlADA2NDQwMDIAMDExNDE3ACAwdXN0YXIAME1ad2luZG93cyBpbmVydCBzdHVicmVzb3VyY2VzLzc1NTA3NzU1ZG9jcy5tZDExMjIxbW9jayBoZWxwHAD9QQWjoALPX+gZA+oACA6Y70Bg2gCxARhQLwAEBlyQNzBAtsEuWHDuhHVABeKbMgQoIN6QGnyAFwbRXeCnNgABAOC9BgC3oyAMwucXeA=="
+
+test "the real Windows updater format stages a tar.zst with no app prefix" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let cfg = test_config()
+        cfg.target = "windows-x86_64"
+        let manager = Session.new_in(root.path(),cfg)?
+        defer manager.close()
+        let bytes = std.enc.base64_decode_vec(WIN_FRAME,.Standard)?
+        let service = check(cfg,WIN_FEED)?
+        let .Some(plan) = service.plan else { assert false; return }
+        std.sys.Fs.write(join(root.path(),plan.file_name()),bytes)?
+        assert plan.dry_run(root.path())?.files == 2
+        manager.check_for_updates(WIN_FEED)?
+        assert manager.stage(root.path())?.files == 2
+        assert manager.install(.Approve)?
+        assert std.sys.Fs.read_text(join(manager.root(),"current/cowork-desktop.exe"))? == "MZwindows inert stub"
+        assert std.sys.Fs.read_text(join(manager.root(),"current/resources/docs.md"))? == "mock help"
+        assert manager.rollback(.Approve)?
+        assert !std.sys.Fs.exists(join(manager.root(),"current/cowork-desktop.exe"))?
+    }
+}
+
+test "AppImage and deb targets are checked as regular files and never executed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cases: Vec<(str, str, Vec<u8>)> = [
+            ("linux-x86_64-appimage", "Cowork.AppImage", b"\x7FELF\x02\x01\x01\x00AI\x02\x00mock installation".to_vec()),
+            ("linux-x86_64-deb", "Cowork.deb", b"!<arch>\ndebian-binary   mock package".to_vec()),
+        ]
+        for (target, name, bytes) in cases {
+            let cfg = test_config()
+            cfg.target = target.clone()
+            let .Some(plan) = check(cfg,FULL_FEED)?.plan else { assert false; return }
+            std.sys.Fs.write(join(tmp.path(),plan.file_name()),bytes)?
+            assert plan.dry_run(tmp.path())?.bytes == bytes.len()
+            let service = Session.new_in(tmp.path(),cfg)?
+            defer service.close()
+            service.check_for_updates(FULL_FEED)?
+            assert service.stage(tmp.path())?.files == 1
+            assert service.install(.Approve)?
+            let installed = join(service.root(),"current/${name}")
+            assert std.sys.Fs.read(installed)? == bytes
+            if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(installed)?.mode & 0o111 == 0 }
+            assert service.rollback(.Approve)?
+            assert !std.sys.Fs.exists(installed)?
+        }
+    }
+}

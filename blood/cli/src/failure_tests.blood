@@ -1,0 +1,41 @@
+namespace cli
+
+test "a one-shot turn fails nonzero and interactive requests cannot borrow scripted stdin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        let address = "ws://127.0.0.1:${server.port}/ws"
+        let finished = std.sync.Atomic.new(false)
+        scope {
+            let fake = fork { server.serve { mut c => finished.store(run_mock(mut c,true),.Release) } }
+            defer fake.cancel()
+            provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text("yes\n")
+                assert run_cli(["--url",address,"fail locally"]) == 1
+                let diagnostic = std.sys.Stdio.Capture.stderr_text()?
+                assert diagnostic.contains("Turn failed")
+                assert !diagnostic.contains("\x1b") && std.sys.Stdio.Capture.stdin_left() == 4
+                assert finished.load(.Acquire)
+            }
+        }
+    }
+}
+
+test "malformed, excessive and empty launch flags fail without discovering a server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+            let settings = config_change("google","reasoning","none")?
+            assert part(part(settings,"providerOptions"),"google").is_object()
+            assert run_cli(["--port=70000"]) == 2
+            assert run_cli(["--attach","startup\nprivate","--port","0"]) == 2
+            assert run_cli(["-d",""]) == 2
+            assert run_cli(["--url","ws://127.0.0.1:0/ws","hello"]) == 1
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert !err.contains("private") && !err.contains("\x1b")
+            assert run_cli(["-h"]) == 0
+            assert run_cli(["--version"]) == 0
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("--attach FILE") && text.contains("cowork 0.1.0")
+        }
+    }
+}

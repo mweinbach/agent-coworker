@@ -1,0 +1,124 @@
+namespace server
+
+test "model steps absorb only the charges the harness has actually posted" {
+    provide { std.sys.Host } {
+        let ledger = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
+        defer free_ledger(move ledger)
+        provide { KeptHostCosts(ledger.share()), TurnBudget(ledger.share()) } {
+            harness.HostCosts.charge(0.5)
+            assert harness.HostCosts.charged() == 0.5
+            ToolBudget.add(0.25)
+            let snapshot = inference.CostTracker.new("turn",inference.Budget {}).snapshot()
+            snapshot.budget_status = host_status()
+            snapshot.budget_status.current_cost_usd = .Some(2.5)
+            harness.HostCosts.snapshot(snapshot)
+            assert ToolBudget.status().current_cost_usd == .Some(2.75)
+            assert harness.HostCosts.charged() == 0.75
+            snapshot.budget_status.current_cost_usd = .Some(3.25)
+            harness.HostCosts.snapshot(snapshot)
+            assert ToolBudget.status().current_cost_usd == .Some(3.25)
+            ToolBudget.add(0.75)
+            assert ToolBudget.status().stop_triggered
+        }
+    }
+}
+
+priv fn hosted_job(home: harness.Home) -> harness.Job
+    needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .ThreadStart(t) = harness.route(home,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail harness.busy() }
+    hosted_job_for_thread(home,t.thread.id)?
+}
+
+priv fn hosted_job_for_thread(home: harness.Home, id: str) -> harness.Job
+    needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    harness.reserve(home,protocol.TurnStartParams {
+        thread_id: id.clone(), client_message_id: .Some("local"), input: .Text("Test the isolated provider."),
+        references: .None, retry: .None, tools: .Some(.Nothing),
+    })?
+}
+
+/// A process fixture, no provider SDK, network, accounts, credentials or installed runtimes.
+test "a disabled tool turn still completes and saves using an isolated local model program" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("isolated-host-turn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = config.canonicalize(tmp.path())
+        let cwd = config.join(path,"work")
+        let root = config.join(path,"private")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(root)?
+        let script = r#"
+IFS= read -r init || exit 1
+IFS= read -r request || exit 2
+printf '%s\n' '{"type":"assistant","session_id":"fixture","message":{"id":"one","content":[{"type":"text","text":"Offline result."}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture","result":"","usage":{"input_tokens":2,"output_tokens":1}}'
+"#
+        let executable = providers.ClaudeCode {
+            command: "/bin/sh", args: ["-c", script], env: std.sys.EnvMap.empty(),
+            cwd: cwd.clone(), home: root.clone(), version: "1",
+        }
+        let home = harness.Home {
+            cwd, root, provider: .ClaudeSdk, model: "claude-sonnet-4-6",
+            profile: .Some(harness.Profile { enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(executable) } }),
+        }
+        let job = hosted_job(home)?
+        let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        let auth = access_for_turn(home,job,base)?
+        assert auth.servers.is_none() && auth.runtime.is_none() && !auth.ctx.can_ask
+        assert auth.ctx.allowed_tools == .Some([]) && !auth.ctx.enable_memory
+        assert !auth.features.mcp && !auth.features.can_run_code && !auth.features.can_wait
+        // The role, policy and operator must opt in separately, even with an injected key.
+        let trusted = home.clone()
+        trusted.provider = .Openai
+        trusted.endpoint = .Some("http://127.0.0.1:34567/v1")
+        let saved = config.ConnectionStore.empty()
+        saved.tool_api_keys = .Some(config.ToolApiKeys { exa: .Some("fixture-only") })
+        trusted.profile = .Some(harness.Profile { enabled: [.Openai], saved: .Some(saved) })
+        let enabled = job.clone()
+        enabled.record.data.provider = .Openai
+        enabled.no_tools = false
+        let role = auth.ctx
+        role.allowed_tools = .Some(["webSearch"])
+        role.allowed_mcp_servers = .Some(["fixture"])
+        role.can_ask = true
+        let offline = host_grants(trusted,enabled,role)
+        assert offline.keys.exa.is_none()
+        role.policy = .ReadOnly { network: true }
+        let grants = host_grants(trusted,enabled,role)
+        assert grants.keys.exa == .Some("fixture-only") && grants.sample
+        role.allowed_tools = .Some(["read"])
+        role.strictness.scoped = true
+        let narrowed = host_grants(trusted,enabled,role)
+        assert narrowed.keys.exa.is_none() && !narrowed.sample
+        let disabled = host_grants(trusted,job,role)
+        assert disabled.keys.exa.is_none() && !disabled.sample
+        let invalid = job.clone()
+        invalid.replay = true
+        assert (try access_for_turn(home,invalid,base)).is_err()
+        invalid.replay = false
+        invalid.record.data.working_directory = config.join(path,"other")
+        assert (try access_for_turn(home,invalid,base)).is_err()
+        let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer release_host_frames(move frames)
+        provide { sandbox.KeptSandboxState(std.sys.EnvMap.empty()), RuntimeResources(base), HostFrames(frames.share()), harness.NoSteering } {
+            provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
+                        let done = run_with_hosts(home,job)?
+                        assert done.result.success && done.result.text == "Offline result."
+                        assert done.result.usage is .Some(u) && u.total_tokens == 3
+                        assert !done.result.items.is_empty() && done.result.todos.is_none()
+                        assert frames.with_mutex({ mut f => !f.is_empty() })
+                        harness.save(home,job,done.result)?
+                        end_host_session(job.record.session_id,home.cwd)
+                        let replay = hosted_job_for_thread(home,job.record.session_id)?
+                        assert replay.replay && harness.usage(replay.record)?.snapshot().total_tokens == 3
+                    }
+                }
+            }
+        }
+    }
+}

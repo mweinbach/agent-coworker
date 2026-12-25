@@ -1,0 +1,73 @@
+namespace harness
+
+priv fn profile_request(home: Home, name: str, json: str) -> protocol.ProfileCatalog needs { Disk } fails { protocol.Fault } {
+    let p = std.json.Value.parse(json) catch { _ => fail invalid("Bad test JSON.") }
+    let req = protocol.Request.of("cowork/agentProfiles/$name", .Some(p))?
+    let .Some(reply) = profile_route(home,req)? else { fail invalid("Unhandled profile route.") }
+    match reply {
+        .AgentProfilesCatalogRead(s) | .AgentProfilesUpsert(s) | .AgentProfilesDelete(s) |
+            .AgentProfilesCopy(s) | .AgentProfilesWorkspaceAvailabilitySet(s) => s.event.catalog.clone()
+        _ => fail invalid("Wrong profile reply.")
+    }
+}
+
+test "built-ins and workspace overrides are scoped, locked, persistent and resolved with precedence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-profiles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { root: config.join(tmp.path(),"isolated"), cwd: config.join(tmp.path(),"project"), provider: .Openai, model: "offline" }
+        std.sys.Fs.make_dir_all(home.cwd)?
+        std.sys.Fs.make_dir_all(home.root)?
+        let before = profile_request(home,"catalog/read","{}")?
+        assert before.effective_profiles.len() == 5 && before.diagnostics.is_empty()
+        let saved = profile_request(home,"upsert",r#"{"profile":{"version":1,"scope":"global","id":"typed","displayName":"Typed","description":"","enabled":true,"baseRole":"reviewer","prompt":"Audit only","allowedBuiltInTools":["read"],"allowedMcpServers":[],"skillNames":[]}}"#)?
+        assert saved.effective_profiles.len() == 6
+        let snapshot = resolve_profile(home,"global:typed")?
+        let _ = profile_request(home,"delete",r#"{"scope":"global","id":"typed"}"#)?
+        assert snapshot.base_role == .Reviewer && snapshot.prompt == "Audit only"
+        assert (try resolve_profile(home,"typed")).is_err()
+        assert (try profile_request(home,"catalog/read",r#"{"cwd":"/wrong"}"#)).is_err()
+        let global = profile_request(home,"copy",r#"{"copy":{"sourceRef":"explorer","targetScope":"global","targetId":"qa"}} "#)?
+        assert global.effective_profiles.len() == 6
+        let _ = profile_request(home,"workspaceAvailability/set",r#"{"id":"qa","disabled":true}"#)?
+        assert (try resolve_profile(home,"global:qa")).is_err()
+        let _ = profile_request(home,"copy",r#"{"copy":{"sourceRef":"research","targetScope":"workspace","targetId":"qa","targetDisplayName":"Tester"}} "#)?
+        assert resolve_profile(home,"qa")?.base_role == .Research
+        let _ = profile_request(home,"workspaceAvailability/set",r#"{"id":"qa","disabled":false}"#)?
+        assert resolve_profile(home,"global:qa")?.base_role == .Explorer
+        let _ = profile_request(home,"delete",r#"{"scope":"workspace","id":"qa"}"#)?
+        assert resolve_profile(home,"qa")?.base_role == .Explorer
+        for id in ["default","workspace-overrides","../outside","..","Bad","bad\\path","other/workspace"] {
+            assert (try change_profile(home,.Workspace,id,.None,.None)).is_err()
+        }
+    }
+}
+
+test "legacy disk defaults decode without opening the wire or accepting linked and malformed files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { root: config.join(tmp.path(),"root"), cwd: config.join(tmp.path(),"cwd"), provider: .Openai, model: "fixture" }
+        std.sys.Fs.make_dir_all(home.root)?
+        std.sys.Fs.make_dir_all(home.cwd)?
+        let folder = profile_roots(home).workspace_dir
+        std.sys.Fs.make_dir_all(folder)?
+        let good = r#"{"id":"lab","displayName":"Reviewer","baseRole":"reviewer"}"#
+        config.write_text_atomic(config.join(folder,"lab.json"),good,.Some(config.PRIVATE_FILE_MODE))?
+        let snapshot = resolve_profile(home,"lab")?
+        assert snapshot.base_role == .Reviewer && snapshot.allowed_built_in_tools.is_empty()
+        let outside = config.join(tmp.path(),"outside.json")
+        config.write_text_atomic(outside,r#"{"id":"linked","displayName":"Linked"}"#,.None)?
+        std.sys.Fs.symlink(outside,config.join(folder,"linked.json"))?
+        config.write_text_atomic(config.join(folder,"invalid.json"),"{",.None)?
+        config.write_text_atomic(config.join(folder,"default.json"),good,.None)?
+        let catalog = profile_catalog(home)?
+        assert catalog.diagnostics.len() == 3
+        assert catalog.effective_profiles.len() == 6
+        assert (try resolve_profile(home,"workspace:linked")).is_err()
+        assert (try change_profile(home,.Workspace,"linked",.None,.None)).is_err()
+        assert config.read_text_bounded(outside,256)?.contains("Linked")
+        assert profile_file(r#"{"id":"x","id":"y","displayName":"dup"}"#).is_none()
+        assert profile_file(r#"{"id":"x","displayName":"x","enabled":"false"}"#).is_none()
+    }
+}

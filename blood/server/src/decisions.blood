@@ -1,5 +1,5 @@
-/// Decisions belong to a single turn on the socket that started it. The transport matches
-/// the id before returning the result. Errors and cancellation never grant permission.
+/// Pending prompts can be restored on another socket watching this exact thread. Their replies
+/// live only until the worker takes one. Errors and cancellation never grant permission.
 namespace server
 
 pub shareable service Decisions {

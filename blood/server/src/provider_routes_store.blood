@@ -1,0 +1,209 @@
+/// Cowork's settings are private to one explicitly started server, outside its workspace.
+/// Paths are startup data only. Check the root and its children again before using the stores.
+namespace server
+
+priv const MAX_NEW_MODELS: u64 = 256
+priv const MAX_SAVED_MODELS: u64 = 512
+priv const MAX_KEY_BYTES: u64 = 16_384
+
+fn provider_failed() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not read or update the private provider settings.")
+}
+
+fn provider_disabled() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "This provider is disabled in the server profile.")
+}
+
+fn provider_store(home: harness.Home, paths: config.CoworkPaths, cwd: Option<str>) needs { std.sys.Fs } fails { protocol.Fault } {
+    harness.check_scope(home, cwd)?
+    if paths.root != home.root || paths.root == "" || config.is_inside(home.cwd, paths.root) || config.is_inside(paths.root, home.cwd) {
+        fail provider_disabled()
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), paths.root) catch { _ => fail provider_disabled() }
+    if paths != config.CoworkPaths.of_home(parent) || config.has_link(paths.root) { fail provider_disabled() }
+    for path in [paths.codex_auth.clone(), config.join(paths.root, "cache/models"), config.join(paths.root, "locks/files")] {
+        if !config.is_confined_below(paths.root, path) { fail provider_failed() }
+    }
+    // Codex alone interprets the login file. Only check that its entry is private.
+    for name in ["auth.json", "config.toml"] {
+        let _ = store_file(paths.root, config.join(paths.codex_auth, name), 4_194_304)?
+    }
+    for path in [
+        paths.connections_file.clone(), config.join(paths.config, "model-preferences.json"), config.join(paths.config, "custom-models.json"),
+    ] {
+        if !store_file(paths.root, path, 2_097_152)? { continue }
+        let text = config.read_text_bounded(path, 2_097_152) catch { _ => fail provider_failed() }
+        if (try sign_in.check_key(text)).is_err() { fail provider_failed() }
+        let value = std.json.Value.parse(text) catch { _ => fail provider_failed() }
+        check_store_size(value, 0)?
+    }
+}
+
+priv fn store_file(root: str, path: str, most: u64) -> bool needs { std.sys.Fs } fails { protocol.Fault } {
+    if !config.is_confined_below(root, path) { fail provider_failed() }
+    let st = std.sys.Fs.lstat(path) catch { e => if e.kind is .NotFound { return false } else { fail provider_failed() } }
+    if st.kind != .File || st.nlink != 1 || st.len > most { fail provider_failed() }
+    true
+}
+
+/// Do this before the Rust-compatible stores decode objects to string-keyed maps. In
+/// particular a file full of repeated ids must not reach the catalog's quadratic merge.
+priv fn check_store_size(value: std.json.Value, depth: u64) fails { protocol.Fault } {
+    if depth > 6 { fail provider_failed() }
+    match value {
+        .Object { keys, values } => {
+            if keys.len() > 64 { fail provider_failed() }
+            let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+            for i in 0..keys.len() {
+                if keys[i].len() > 128 || seen.contains(keys[i]) { fail provider_failed() }
+                seen.insert(keys[i].clone(), true)
+                check_store_size(values[i], depth + 1)?
+            }
+        }
+        .List { items } => {
+            if items.len() > MAX_SAVED_MODELS { fail provider_failed() }
+            for i in 0..items.len() { check_store_size(items[i], depth + 1)? }
+        }
+        .Str { value: s } => if forbidden_key(s) { fail provider_failed() }
+        _ => {}
+    }
+}
+
+fn provider_can_call(home: harness.Home, profile: harness.Profile, id: protocol.ProviderId) -> bool {
+    if !harness.enabled(home, id) { return false }
+    // A local development endpoint is always keyless, even for a provider with a saved key.
+    if home.provider == id && home.endpoint.is_some() { return false }
+    !profile.loopback.any({ p => p.provider == id })
+}
+
+fn model_name(raw: str) -> str fails { protocol.Fault } {
+    if raw.len() > 2048 || raw.trim() == "" || forbidden_key(raw) { fail harness.invalid("Invalid model ID.") }
+    for c in raw.chars() { if c < 32 || (c >= 127 && c < 160) { fail harness.invalid("Invalid model ID.") } }
+    raw.trim()
+}
+
+/// The configuration package does the final validation and takes the same file locks as Rust.
+/// Bound the number of ids before its merge and the catalog's per-model preference scan.
+priv fn check_model_batch(
+    paths: config.CoworkPaths, provider: protocol.ProviderId, models: Vec<protocol.ModelToggle>,
+) needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    if models.is_empty() || models.len() > MAX_NEW_MODELS { fail harness.invalid("Expected 1 to 256 model settings.") }
+    let saved = config.read_model_preferences(paths) catch { _ => fail provider_failed() }
+    let ids: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for m in saved.providers.get_cloned(provider.text()) ?? [] { ids.insert(m.id.clone(), true) }
+    for m in models {
+        let key = model_name(m.id)?
+        ids.insert(key, true)
+        if ids.len() > MAX_SAVED_MODELS { fail harness.invalid("Too many saved model settings for this provider.") }
+    }
+}
+
+fn model_change(paths: config.CoworkPaths, asked: protocol.Request) needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    match asked {
+        .ProviderCustomModelAdd(p) => {
+            let id = model_name(p.model_id)?
+            let saved = config.read_custom_models(paths) catch { _ => fail provider_failed() }
+            if saved.providers.get_view(p.provider.text()) is .Some(all) && all.len() >= MAX_SAVED_MODELS && !saved.has(p.provider, id) {
+                fail harness.invalid("Too many custom models for this provider.")
+            }
+            let _ = config.add_custom_model(paths, p.provider, id) catch { _ => fail model_refused() }
+        }
+        .ProviderCustomModelDelete(p) => {
+            let id = model_name(p.model_id)?
+            config.delete_custom_model(paths, p.provider, id) catch { _ => fail model_refused() }
+        }
+        .ProviderModelSetEnabled(p) => {
+            check_model_batch(paths, p.provider, p.models)?
+            config.set_models_enabled(paths, p.provider, p.models) catch { _ => fail model_refused() }
+        }
+        .ProviderModelResetEnabled(p) => {
+            config.reset_model_preferences(paths, p.provider) catch { _ => fail model_refused() }
+        }
+        .ProviderModelSetCompaction(p) => {
+            let id = model_name(p.model)?
+            check_model_batch(paths, p.provider, [protocol.ModelToggle { id: id.clone(), enabled: true }])?
+            config.set_model_compaction(paths, p.provider, id, p.compaction) catch { _ => fail model_refused() }
+        }
+        _ => fail harness.invalid("Unsupported model setting.")
+    }
+}
+
+priv fn model_refused() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Could not save this model setting. Check the provider, model ID and settings file.")
+}
+
+fn private_connections(paths: config.CoworkPaths) -> config.ConnectionStore needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    let saved = config.read_connections(paths) catch { _ => fail provider_failed() }
+    for c in saved.services.values_view() {
+        if c.api_key is .Some(k) && forbidden_key(k) { fail provider_failed() }
+        if c.method_id is .Some(m) && m.len() > 64 { fail provider_failed() }
+        if c.values is .Some(values) {
+            if values.len() > 16 { fail provider_failed() }
+            for value in values.values_view() { if forbidden_key(value) { fail provider_failed() } }
+        }
+    }
+    if saved.tool_api_keys is .Some(t) {
+        for secret in [t.exa.clone(), t.parallel.clone(), t.perplexity.clone()] {
+            if secret is .Some(k) && forbidden_key(k) { fail provider_failed() }
+        }
+    }
+    saved
+}
+
+fn forbidden_key(key: str) -> bool { key.len() > MAX_KEY_BYTES || (try sign_in.check_key(key)).is_err() }
+
+/// An arbitrary method name could itself be a secret. Only a published method may be
+/// echoed in an authentication result.
+fn known_method(specs: config_core.ProviderSpecs, provider: protocol.ProviderId, id: str) -> protocol.AuthMethod fails { protocol.Fault } {
+    if id.len() > 64 || id.trim() != id { fail harness.invalid("Invalid sign-in method.") }
+    sign_in.find_method(specs.of(provider), id) ?? fail harness.invalid("Unknown sign-in method.")
+}
+
+fn check_auth_fields(specs: config_core.ProviderSpecs, asked: protocol.ProviderAuthSetConfigParams) fails { protocol.Fault } {
+    let m = known_method(specs, asked.provider, asked.method_id)?
+    if asked.values.len() > 16 { fail harness.invalid("Too many credential fields.") }
+    let fields = m.fields ?? []
+    for (name, value) in asked.values.entries() {
+        if name.len() > 64 || !fields.any({ f => f.id == name }) || value.len() > MAX_KEY_BYTES {
+            fail harness.invalid("Invalid credential field.")
+        }
+        if (try sign_in.check_key(value)).is_err() { fail harness.invalid(sign_in.NO_SUBSCRIPTION_TOKENS) }
+    }
+}
+
+/// Dispatch calls this on the JSON before deriving the wire value. `setConfig.values` is
+/// a schema map, so do not let an unbounded set of arbitrary field names reach its decoder.
+fn provider_params(method: str, params: Option<std.json.Value>) fails { protocol.Fault } {
+    if !method.starts_with("cowork/provider/") && !method.starts_with("cowork/connectors/openai-native/") { return }
+    let .Some(body) = params else { return }
+    let std.json.Value.Object { keys, values } = body else { return }
+    if keys.len() > 16 { fail harness.invalid("Too many provider parameters.") }
+    for i in 0..keys.len() {
+        if keys[i].len() > 64 { fail harness.invalid("Invalid provider parameter.") }
+        if method == "cowork/provider/auth/setConfig" && keys[i] == "values" {
+            let std.json.Value.Object { keys: names, values: given } = values[i] else { fail harness.invalid("Invalid credential fields.") }
+            if names.len() > 16 { fail harness.invalid("Too many credential fields.") }
+            let fields: std.BTreeMap<str, bool> = std.BTreeMap.new()
+            for j in 0..names.len() {
+                if names[j].len() > 64 || fields.contains(names[j]) { fail harness.invalid("Invalid credential field.") }
+                fields.insert(names[j].clone(), true)
+                if given[j].as_str() is .Some(value) && value.len() > MAX_KEY_BYTES { fail harness.invalid("Credential field too long.") }
+            }
+        }
+        if method == "cowork/provider/model/setEnabled" && keys[i] == "models" {
+            if values[i] is std.json.Value.List { items } && items.len() > MAX_NEW_MODELS {
+                fail harness.invalid("Expected at most 256 model settings.")
+            }
+        }
+    }
+}
+
+/// A discovery cache is another editable file. Bound it before its string maps or the
+/// preference merge see it, including when no request to the provider is planned.
+fn check_catalog_file(paths: config.CoworkPaths, provider: protocol.ProviderId, scope: Option<str>) needs { std.sys.Fs } fails { protocol.Fault } {
+    let file = config.discovery_cache_path(paths, provider, scope)
+    if !store_file(paths.root, file, 4_194_304)? { return }
+    let text = config.read_text_bounded(file, 4_194_304) catch { _ => fail provider_failed() }
+    let value = std.json.Value.parse(text) catch { _ => fail provider_failed() }
+    check_store_size(value, 0)?
+}

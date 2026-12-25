@@ -37,6 +37,70 @@ fn refused_archive(path: str, root: str, prefix: str) -> bool needs { std.sys.Fs
     got.is_none()
 }
 
+test "a single complete frame with a bounded window, an adequate executable and no smuggled data" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let archive = tmp.join("sample.tar.zst")?
+        let content = rust_payload()?
+        std.sys.Fs.write(archive, content)?
+        let unsigned_preview: Option<Stats> = try read_archive(archive, .None, Layout {
+            prefix: "Cowork.app", program: "Cowork.app/Contents/MacOS/Cowork", executable: true,
+        })
+        // This fixture deliberately contains a different program in an otherwise good bundle.
+        assert unsigned_preview.is_none()
+        let different = Target { url: "", file_name: "", size: content.len(), sha256: "0".repeat(64) }
+        let fresh = tmp.join("changed")?
+        let rebound: Option<Stats> = try extract(archive, fresh, Layout { prefix: "", expected: .Some(different) })
+        assert rebound.is_none() && !std.sys.Fs.exists(fresh)?
+        let bad = content.clone()
+        bad[bad.len()-1] ^= 1
+        std.sys.Fs.write(archive,bad)?
+        assert refused_archive(archive, tmp.join("corrupted")?, "")
+        assert !std.sys.Fs.exists(tmp.join("corrupted")?)?
+        let doubled = content.clone()
+        doubled.push_bytes(content)
+        std.sys.Fs.write(archive,doubled)?
+        assert refused_archive(archive, tmp.join("twice")?, "")
+        let raw: Vec<u8> = []
+        let w = tar.Writer.new()
+        w.write_entry(tar.Header.file("file",1),"x",mut raw)?
+        w.finish(mut raw)?
+        raw.push(1)
+        std.sys.Fs.write(archive,std.compress.zstd.compress(raw))?
+        assert refused_archive(archive, tmp.join("extra")?, "")
+        // Valid frame magic, unknown content size, window descriptor 0x70 asks for 16 MiB.
+        std.sys.Fs.write(archive,std.enc.hex_decode_vec("28b52ffd0070010000")?)?
+        assert refused_archive(archive, tmp.join("wide")?, "")
+    }
+}
+
+test "reasonable limits apply before writing any leaf" {
+    let table = Index.new("")?
+    let safe = tar.Header.file("one",1)
+    table.admit(safe)?
+    let large = tar.Header.file("big",MAX_FILE+1)
+    let setid = tar.Header.file("set-id",1)
+    setid.mode = 0o6755
+    let folder = tar.Header.dir("folder")
+    folder.size = 1
+    let ambiguous = tar.Header.file("alias",1)
+    ambiguous.link = "../outside"
+    assert (try table.admit(ambiguous)).is_err()
+    for h in [large,setid,folder,tar.Header.file("f".repeat(256),1),tar.Header.file("Aa/../file",1),tar.Header.file("one/child",1)] {
+        assert (try table.admit(h)).is_err()
+    }
+    let zero = Index.new("")?
+    zero.admit(tar.Header.dir("empty"))?
+    assert (try zero.validate()).is_err()
+    let entries = Index.new("")?
+    entries.stats.files = MAX_ENTRIES
+    assert (try entries.admit(safe)).is_err()
+    let expanded = Index.new("")?
+    expanded.stats.bytes = MAX_PAYLOAD
+    assert (try expanded.admit(safe)).is_err()
+}
+
 fn raw_update(entries: [(tar.Header, str)]) -> Vec<u8> fails { tar.Error } {
     let bytes: Vec<u8> = []
     let w = tar.Writer.with_options(tar.Options.raw())

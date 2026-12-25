@@ -5,7 +5,7 @@ priv fn test_session() -> harness.Home {
 }
 
 test "interrupt is targeted, immediate and idempotent across initialized peers" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
         let registry = Clients {}
         let home = test_session()
         let peer = Peer { initialized: true, ready: true, active: .Some("thread") }
@@ -28,7 +28,7 @@ test "interrupt is targeted, immediate and idempotent across initialized peers" 
 }
 
 test "a response can satisfy only the request displayed on the same socket, once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
         let registry = Clients {}
         let home = test_session()
         let peer = Peer { initialized: true, ready: true, waiting: .Some("this") }

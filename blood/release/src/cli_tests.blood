@@ -1,0 +1,88 @@
+/// Only the synthetic environment service is allowed to supply updater signing material.
+namespace release
+
+test "CLI flags, subcommand help and diagnostics never eat the next flag" {
+    for sub in ["keygen","public-key","manifest","verify","pack"] {
+        assert parse([sub.clone(),"--help"])?.help
+        assert parse([sub.clone(),"-h"])?.help
+        assert (try parse([sub.clone(),"--unknown"])).is_err()
+    }
+    let bad: Vec<Vec<str>> = [
+        [], ["?"], ["pack","--src","--out","/tmp/out"], ["verify","--manifest","a","--public-key"],
+        ["pack","--src","in","--out=x","--level","three"], ["pack","--src","in","--out=x","--level","2147483648"],
+        ["manifest","--unsigned=yes"], ["verify","--unsigned"], ["keygen","--notes=oops"], ["public-key","unexpected"],
+        ["manifest","--fragments-dir=./dir","--version=1","--tag=tag","--sequence=18446744073709551616","--out=out"],
+    ]
+    for args in bad { assert (try parse(args)).is_err() }
+    let opt = parse(["pack","--src","/tmp/in","--out=--odd","--level=-2"])?
+    assert opt.value("--out","") == "--odd" && opt.level == -2
+    let v = parse(["verify","--manifest=m","--public-key=abc==","--require-targets=a,,b,","--require-targets","c"])?
+    assert v.value("--public-key","") == "abc==" && v.required == ["a","b","c"]
+    let sequence = parse(["manifest","--fragments-dir=./dir","--version=1","--tag=tag","--sequence=18446744073709551615","--out=out"])?.sequence
+    assert sequence == std.u64.MAX
+}
+
+test "only fixed random bytes reach keygen, and only a test environment holds a signing key" {
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            assert run(["--help"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("cowork-release")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run(["manifest"]) == 2
+            assert run(["public-key"]) == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert run(["keygen"]) == 0
+            let doc = updater.document(std.sys.Stdio.Capture.stdout_text()?)?
+            let expected = updater.text_field(doc.root(),"publicKey")?
+            let seed = updater.text_field(doc.root(),"secretKey")?
+            defer seed.zeroize()
+            assert seed.len() == 44 && expected.len() == 44
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.set(SEED_ENV, seed)
+            assert run(["public-key"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.trim() == expected
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.set(SEED_ENV, "invalid-test-bytes")
+            assert run(["public-key"]) == 1
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("invalid-test-bytes")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "CLI writes an atomic local manifest and verifies without access to a seed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fragments = tmp.join("fragments")?
+        std.sys.Fs.create_dir(fragments)?
+        let path = tmp.join("latest.json")?
+        let pc = tmp.join("Win%.tar.zst")?
+        std.sys.write_text(tmp.join("fragments/updater-fragment-z.json")?, WIN)?
+        std.sys.write_text(tmp.join("fragments/updater-fragment-a.json")?, MAC)?
+        std.sys.write_text(tmp.join("Cowork 1.4.0.tar.zst")?, "mac")?
+        std.sys.write_text(pc, "windows")?
+        provide { std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let args: Vec<str> = [
+                "manifest","--fragments-dir",fragments.clone(),"--version","v1.4.0","--tag=v1.4.0","--sequence=1765000000","--notes=Fixes","--out",path.clone(),
+            ]
+            assert run(args.view_of()) == 1
+            assert !std.sys.Fs.exists(path)?
+            std.sys.Env.Test.set(SEED_ENV,std.enc.base64_str([7u8;32],.Standard))
+            assert run(args.view_of()) == 0
+            assert std.sys.Fs.read_text(path)? == RUST
+            std.sys.Env.Test.unset(SEED_ENV)
+            let pubkey = std.enc.base64_str(std.crypto.ed25519_public([7;32]),.Standard)
+            let verify: Vec<str> = [
+                "verify","--public-key",pubkey,"--manifest",path.clone(),"--require-targets=windows-x86_64,darwin-aarch64","--version","1.4.0","--tag=v1.4.0",
+            ]
+            assert run(verify.view_of()) == 0
+            std.sys.write_text(pc, "wind0ws")?
+            assert run(verify.view_of()) == 1
+            args.push("--unsigned")
+            assert run(args.view_of()) == 0
+            assert !std.sys.Fs.read_text(path)?.contains("signature")
+            assert run(verify.view_of()) == 1
+        }
+    }
+}

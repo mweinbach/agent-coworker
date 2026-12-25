@@ -1,0 +1,184 @@
+/// Scan in prompt precedence order. Disabled and malformed installations remain visible
+/// in settings, while only the winning valid entry is returned by skills/list and read.
+namespace server
+
+const MAX_EXTENSION_ENTRIES: u64 = 8192
+const MAX_CATALOG_BYTES: u64 = 16 * 1024 * 1024
+
+fn extension_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.lstat(path) else { return false }
+    s.kind is .Dir
+}
+
+fn extension_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.lstat(path) else { return false }
+    s.kind is .File && s.nlink == 1
+}
+
+fn extension_names(root: str, path: str) -> Vec<str> needs { ExtensionIo } fails { protocol.Fault } {
+    if !config.is_confined_below(root, path) || !extension_dir(path) { return [] }
+    let names = tool_files.list_names(path, MAX_EXTENSION_ENTRIES) catch { _ => fail extension_error("Could not list the extension folder within the entry limit.") }
+    names.sort()
+    names
+}
+
+priv fn catalog_scope(root: str, scope: protocol.SkillScope) -> protocol.CatalogScope needs { std.sys.Fs } {
+    let writable = scope != .BuiltIn
+    let dir = config.join(root, "skills")
+    protocol.CatalogScope {
+        scope, skills_dir: dir.clone(), disabled_skills_dir: if writable { .Some(config.join(root, "disabled-skills")) } else { .None },
+        writable, readable: writable && (scope is .Global || root.ends_with(".cowork")) || extension_dir(dir),
+    }
+}
+
+fn Extensions.skill_scopes(x: Extensions) -> Vec<protocol.CatalogScope> needs { std.sys.Fs } {
+    let d = x.cfg.dirs
+    [catalog_scope(d.built_in, .BuiltIn), catalog_scope(d.user.root, .Global), catalog_scope(d.user_agents, .User),
+     catalog_scope(d.project_cowork, .Project), catalog_scope(d.workspace_agents, .Project), catalog_scope(config.join(d.working, ".claude"), .Project)]
+}
+
+fn plugin_owner(p: mcp_files.Plugin) -> protocol.SkillPlugin {
+    protocol.SkillPlugin {
+        plugin_id: p.id.clone(), name: p.name.clone(), display_name: p.display_name.clone(), scope: p.scope,
+        discovery_kind: if p.is_from_marketplace { .Marketplace } else { .Direct }, root_dir: p.root.clone(),
+    }
+}
+
+struct ExtensionScan {
+    rows: Vec<protocol.SkillInstallation> = [],
+    winners: std.BTreeMap<str,(str,protocol.SkillScope,str)> = std.BTreeMap.new(),
+    left: u64 = MAX_EXTENSION_ENTRIES,
+    bytes: u64 = MAX_CATALOG_BYTES,
+}
+
+struct SkillFolder {
+    anchor: str,
+    active: str,
+    dir: str,
+    scope: protocol.SkillScope,
+    enabled: bool,
+    owner: Option<protocol.SkillPlugin> = .None,
+}
+
+fn Extensions.installations(x: Extensions) -> Vec<protocol.SkillInstallation> needs { ExtensionIo } fails { protocol.Fault } {
+    let scopes = x.skill_scopes()
+    let scan = ExtensionScan {}
+    for i in [0u64,2,1] { scan.standalone(x, scopes[i])? }
+    let plugins = mcp_files.find_plugins(x.cfg.dirs)
+    for scope in [protocol.InstallScope.User,.Workspace] {
+        let switches = mcp_files.saved_overrides(x.cfg.dirs, scope)
+        for p in plugins.plugins {
+            if p.scope != scope || p.name.len() > 256 || p.name.contains(":") || p.name.starts_with("@") { continue }
+            let owner = plugin_owner(p)
+            for dir in p.skills {
+                scan.folder(x.cfg, SkillFolder {
+                    anchor: p.root.clone(), active: dir.clone(), dir: dir.clone(), scope: if scope is .Workspace { .Project } else { .User },
+                    enabled: p.enabled, owner: .Some(owner.clone()),
+                }, switches)?
+            }
+        }
+    }
+    for i in [5u64,4,3] { scan.standalone(x, scopes[i])? }
+    for row in mut scan.rows {
+        if row.state is .Invalid { continue }
+        if !row.enabled { row.state = .Disabled; continue }
+        if scan.winners.get_cloned(row.name) is .Some((id, scope, root)) {
+            row.effective = root == row.root_dir
+            row.state = if row.effective { .Effective } else { .Shadowed }
+            if !row.effective {
+                row.shadowed_by_installation_id = .Some(id.clone())
+                row.shadowed_by_scope = .Some(scope)
+            }
+        }
+    }
+    scan.rows
+}
+
+priv fn ExtensionScan.standalone(mut s: ExtensionScan, x: Extensions, c: protocol.CatalogScope) needs { ExtensionIo } fails { protocol.Fault } {
+    let anchor = if c.scope is .Project { x.home.cwd.clone() } else { std.path.parent_in(std.path.host_flavor(), c.skills_dir) catch { NotFound => return } }
+    let src = SkillFolder { anchor, active: c.skills_dir.clone(), dir: c.skills_dir.clone(), scope: c.scope, enabled: true }
+    s.folder(x.cfg, src, mcp_core.Overrides {})?
+    if c.disabled_skills_dir is .Some(disabled) {
+        src.enabled = false
+        src.dir = disabled.clone()
+        s.folder(x.cfg, src, mcp_core.Overrides {})?
+    }
+}
+
+fn ExtensionScan.folder(mut s: ExtensionScan, cfg: config.AgentConfig, src: SkillFolder, switches: mcp_core.Overrides)
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let names = extension_names(src.anchor, src.dir)?
+    if names.len() > s.left { fail extension_error("Too many skill installations.") }
+    s.left -= names.len()
+    for leaf in names {
+        if leaf.starts_with(".") { continue }
+        let root = config.join(src.dir, leaf)
+        if !extension_dir(root) || !config.is_confined_below(src.anchor, root) { continue }
+        let path = config.join(root,"SKILL.md")
+        let raw = try interactive_tools.read_confined_text_file(root,path)
+        let parsed = try {
+            let text = raw?
+            if text.len() > s.bytes { s.bytes = 0; fail tool_core.error("Skill catalog is too large.") }
+            s.bytes -= text.len()
+            interactive_tools.parse_and_validate_skill_md(root, path, text, src.scope, src.scope != .BuiltIn)?
+        }
+        if s.bytes == 0 { fail extension_error("Skill catalog exceeds its size limit.") }
+        if src.scope is .BuiltIn && interactive_tools.is_builtin_skill_feature_gated(leaf,cfg) { continue }
+        let row = installation(src, root, leaf, parsed, switches)
+        if row.enabled && !(row.state is .Invalid) { s.winners.insert(row.name.clone(), (row.installation_id.clone(),row.scope,row.root_dir.clone())) }
+        s.rows.push(move row)
+    }
+}
+
+fn installation_id_for(scope: protocol.SkillScope, root: str) -> str {
+    let tag = interactive_tools.skill_scope_name(scope)
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$tag:$root")))
+    "adopted-${hex[..24]}"
+}
+
+fn installation(src: SkillFolder, dir: str, leaf: str, parsed: Result<interactive_tools.DiscoveredSkill,tool_core.Error>, switches: mcp_core.Overrides)
+    -> protocol.SkillInstallation needs { ExtensionIo } {
+    let path = config.join(dir,"SKILL.md")
+    let manifest_path = config.join(dir,".cowork-skill.json")
+    let manifest: Option<protocol.SkillManifest> = try {
+        let raw = interactive_tools.read_confined_text_file(dir,manifest_path)?
+        wire.parse<protocol.SkillManifest>(raw)?
+    }
+    let id = if manifest is .Some(m) && m.installation_id.len() <= 256 { m.installation_id.clone() }
+        else if src.scope is .BuiltIn { "built-in:$leaf" } else { installation_id_for(src.scope, config.join(src.active, leaf)) }
+    let row = protocol.SkillInstallation {
+        installation_id: id, name: leaf.clone(), description: "", scope: src.scope, enabled: src.enabled, writable: src.scope != .BuiltIn && src.owner.is_none(),
+        managed: manifest.is_some(), effective: false, state: .Invalid, root_dir: dir.clone(), skill_path: .Some(path.clone()),
+        manifest_path: if manifest.is_some() { .Some(manifest_path) } else { .None }, path: path.clone(), triggers: [], description_source: .Unknown, interface_value: .None,
+        diagnostics: [], origin: .None, manifest: manifest.clone(), shadowed_by_installation_id: .None, shadowed_by_scope: .None,
+        installed_at: .None, updated_at: .None, file_modified_at: .None, plugin: src.owner.clone(), installed_source_hash: .None,
+        latest_source_hash: .None, update_available: .Some(false), update_check_reason: .None,
+    }
+    if manifest is .Some(m) {
+        row.installed_at = .Some(m.installed_at.clone())
+        row.updated_at = .Some(m.updated_at.clone())
+        row.origin = m.origin.clone()
+        if m.origin is .Some(o) && o.source_hash is .Some(hash) && wire.Format.Sha256Uri.holds(hash) { row.installed_source_hash = .Some(hash.clone()) }
+    }
+    if !extension_file(path) { row.skill_path = .None; row.path = dir.clone() }
+    match parsed {
+        .Err(e) => row.diagnostics.push(protocol.InstallDiagnostic {
+            code: if row.skill_path.is_some() { "invalid_frontmatter" } else { "missing_skill_md" }, severity: .Error, message: e.message.clone(),
+        })
+        .Ok(skill) => {
+            row.name = skill.name.clone()
+            row.description = skill.description.clone()
+            row.triggers = skill.triggers.clone()
+            row.interface_value = skill.interface.clone()
+            row.description_source = .Frontmatter
+            row.state = .Disabled
+            if src.owner is .Some(p) {
+                let scope = if p.scope is .Workspace { "workspace" } else { "user" }
+                row.installation_id = "plugin:$scope:${p.plugin_id}:${skill.name}"
+                row.name = "${p.name}:${skill.name}"
+                row.enabled = src.enabled && (switches.skills.get_cloned(mcp_core.override_key(p.plugin_id, skill.name)) ?? true)
+            }
+        }
+    }
+    row
+}

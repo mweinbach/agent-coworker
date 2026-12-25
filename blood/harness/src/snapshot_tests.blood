@@ -106,7 +106,7 @@ test "a history beyond the projection bound cannot make a partial feed" {
 }
 
 test "workspace bootstrap shares the control events and excludes drafts and other workspaces" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-bootstrap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: "/here", root: tmp.path(), provider: .Openai, model: "local" }

@@ -103,8 +103,12 @@ pub fn check(config: Config, body: str) -> Check fails { Error } {
     if base.status == "disabled" { return Check { state: move base } }
     let manifest = verify_manifest(body,config.public_key,"")?
     let .Some(selected) = manifest.targets.get_cloned(config.target) else { return Check { state: unpublished(config) } }
-    let prefix = prefix(config.owner, config.repo, "v${manifest.version}")?
-    if selected.url != "${prefix}${asset_name(selected.file_name)?}" { fail refused("Unexpected payload location") }
+    // Both tag styles are published by scripts/assemble_rune_release.ts. The URL is outside
+    // the target signature. Restrict it to one encoded file in this exact repository and version.
+    let asset = asset_name(selected.file_name)?
+    let ordinary = prefix(config.owner, config.repo, "v${manifest.version}")?
+    let desktop = prefix(config.owner, config.repo, "desktop-rune-v${manifest.version}")?
+    if selected.url != "${ordinary}${asset}" && selected.url != "${desktop}${asset}" { fail refused("Unexpected payload location") }
     let mark = Checkpoint {
         target: config.target.clone(), sequence: manifest.sequence, sha256: selected.sha256.clone(), version: manifest.version.clone(),
     }

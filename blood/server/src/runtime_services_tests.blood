@@ -1,0 +1,87 @@
+namespace server
+
+test "shell and installer environments start empty and have separate authorities" {
+    provide { std.sys.Host } {
+        let dirty = std.sys.EnvMap.from([
+            ("PATH","/workspace/bin"), ("HOME","/outside"), ("NODE_OPTIONS","--require=/project/untrusted"),
+            ("TEST_TOKEN","ignored"), ("COWORK_RUNTIME_ALLOW_NETWORK","1"), ("COWORK_RUNTIME_DIR","relative"),
+            ("COWORK_RUNTIME_BASE_URL","https://invalid.test/"), ("COWORK_RUNTIME_VERSION","2026-01-01"),
+        ])?
+        let ctx = tool_core.Context.local("/fixture/work","/fixture/home")
+        let env = shell_env(ctx.home,ctx.cwd,dirty)
+        assert env.get("HOME") == .Some(ctx.home.clone()) && env.get("PWD") == .Some(ctx.cwd.clone())
+        assert env.get("PATH") != dirty.get("PATH")
+        for name in ["TEST_TOKEN","COWORK_RUNTIME_ALLOW_NETWORK","NODE_OPTIONS","COWORK_RUNTIME_DIR"] { assert env.get(name).is_none() }
+        let base = runtimes.Setup.of_host(ctx.cowork_home,runtime_env(dirty))
+        let offline = runtime_setup(base,ctx)
+        assert offline.env.get("COWORK_RUNTIME_VERSION") == .Some("2026-01-01")
+        assert config_core.env_flag(offline.env,"COWORK_RUNTIME_ALLOW_NETWORK") == .Some(false)
+        assert offline.home == ctx.cowork_home
+        for key in ["HOME","TEST_TOKEN","NODE_OPTIONS","COWORK_RUNTIME_DIR","COWORK_RUNTIME_BASE_URL"] { assert offline.env.get(key).is_none() }
+        ctx.policy = .ReadOnly { network: true }
+        assert config_core.env_flag(runtime_setup(base,ctx).env,"COWORK_RUNTIME_ALLOW_NETWORK") == .Some(true)
+        let host_default = runtimes.Setup.of_host(ctx.cowork_home,runtime_env(std.sys.EnvMap.empty()))
+        assert config_core.env_flag(runtime_setup(host_default,ctx).env,"COWORK_RUNTIME_ALLOW_NETWORK") == .Some(false)
+    }
+}
+
+test "shell preparation never widens the role allowlist" {
+    let ctx = tool_core.Context.local("/workspace","/fixture")
+    assert needs_shell(ctx)
+    ctx.allowed_tools = .Some(["todoWrite","read"])
+    assert !needs_shell(ctx)
+    ctx.allowed_tools = .Some(["bash"])
+    assert needs_shell(ctx)
+    ctx.targets = ["src"]
+    assert !needs_shell(ctx)
+    ctx.targets = []
+    ctx.strictness.scoped = true
+    assert !needs_shell(ctx)
+}
+
+priv fn host_runtime_fixture(dir: str) -> runtimes.Setup
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, runtime_core.Refused } {
+    let base = runtimes.Setup.of_host(config.join(dir,"home/.cowork"),runtime_env(std.sys.EnvMap.empty()))
+    base.keys = runtime_core.TrustedKeys.none()
+    base.keys.add(runtime_fixtures.KEY_ID,runtime_fixtures.public_key())?
+    let file = config.join(dir,"fixture.zip")
+    let archive = runtime_fixtures.signed_zip(runtime_fixtures.files(),runtime_fixtures.VERSION,base.host.asset()?)
+    std.sys.Fs.write(file,archive)?
+    base.env = runtime_core.with(base.env,"COWORK_RUNTIME_ARCHIVE_PATH",file)
+    base.env = runtime_core.with(base.env,"COWORK_RUNTIME_ARCHIVE_SHA256",std.enc.hex_str(runtime_fixtures.sha256(archive)))
+    base
+}
+
+test "signed local archive is leased throughout shell execution, with explicit disable and invalid signature paths" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tool_core.NoHost } {
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let tmp = std.r#test.TempDir.with_prefix("host-runtime")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = config.canonicalize(tmp.path())
+            let ctx = tool_core.Context.local(config.join(dir,"ws"),config.join(dir,"home"))
+            std.sys.Fs.make_dir_all(ctx.cwd)?
+            let s = host_runtime_fixture(dir)?
+            let bad = s.clone()
+            bad.keys = runtime_core.TrustedKeys.none()
+            assert (try with_host_runtime<bool>(bad,ctx,{ _ => true })).is_err()
+            let yes = with_host_runtime<bool>(s,ctx) { lease =>
+                let .Some(runtime) = lease else { return false }
+                let base = shell_env(ctx.home,ctx.cwd,s.env)
+                let env = runtime_core.ShellEnv {
+                    base, runtime: lease.clone(), is_sandboxed: true, cowork_home: .Some(ctx.cowork_home.clone()), scratch: dir.clone(),
+                }.build(std.os.target())
+                runtime.version == runtime_fixtures.VERSION
+                    && env.get("COWORK_RUNTIME_NODE") == .Some(runtime.node.clone())
+                    && env.get("UV_PYTHON") == .Some(runtime.python.clone())
+                    && runtime_core.split_paths(env.get("PATH") ?? "",std.os.target()).get_cloned(0) == .Some(runtime.bin.clone())
+            }?
+            assert yes
+            let off = s.clone()
+            off.env = runtime_core.with(s.env,"COWORK_DISABLE_RUNTIME","1")
+            assert with_host_runtime<bool>(off,ctx,{ r => r.is_none() })?
+            ctx.allowed_tools = .Some(["read"])
+            assert with_host_runtime<bool>(bad,ctx,{ r => r.is_none() })?
+        }
+    }
+}

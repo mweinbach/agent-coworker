@@ -1,0 +1,60 @@
+/// A thread may be open in two authenticated clients. Restore a pending decision only
+/// to a socket watching that thread. The runtime consumes the first reply once. Neither
+/// a request from the journal nor a sticky HTTP id can satisfy the live challenge.
+namespace server
+
+struct Offered {
+    id: str,
+    frame: str,
+    reply: Option<Result<std.json.Value,protocol.Fault>> = .None,
+}
+
+fn offer(mut clients: Clients, thread: str, id: str, frame: str) -> bool {
+    let .Some(a) = clients.live.get_cloned(thread) else { return false }
+    if a.interrupted || a.decision.is_some() { return false }
+    a.decision = .Some(Offered { id: id.clone(), frame: frame.clone() })
+    clients.live.insert(thread.clone(),move a)
+    clients.generation += 1
+    true
+}
+
+fn pending(clients: Clients, thread: str, previous: Option<str>) -> Option<Offered> {
+    let .Some(a) = clients.live.get_cloned(thread) else { return .None }
+    if a.interrupted { return .None }
+    let .Some(prompt) = a.decision else { return .None }
+    if prompt.reply.is_some() || previous == .Some(prompt.id.clone()) { return .None }
+    .Some(prompt)
+}
+
+priv fn settle(mut clients: Clients, thread: str, key: str, result: Result<std.json.Value,protocol.Fault>) -> bool {
+    let .Some(a) = clients.live.get_cloned(thread) else { return false }
+    let .Some(prompt) = a.decision else { return false }
+    if a.interrupted || prompt.id != key || prompt.reply.is_some() { return false }
+    prompt.reply = .Some(result.clone())
+    a.decision = .Some(move prompt)
+    clients.live.insert(thread.clone(),move a)
+    true
+}
+
+/// No search across the global prompt list: outside the submitting socket we consider only
+/// request ids that have actually been displayed to this peer, in still-attached threads.
+fn decide(mut clients: Clients, peer: Peer, key: str, result: Result<std.json.Value,protocol.Fault>) -> bool {
+    if !peer.ready || peer.http { return false }
+    if peer.active is .Some(thread) && peer.waiting == .Some(key.clone()) {
+        return settle(mut clients,thread,key,result)
+    }
+    for channel in peer.watches {
+        if channel.question == .Some(key.clone()) && settle(mut clients,channel.thread,key,result) { return true }
+    }
+    false
+}
+
+fn decision_for(mut clients: Clients, thread: str, key: str) -> Option<Result<std.json.Value,protocol.Fault>> {
+    let .Some(active) = clients.live.get_cloned(thread) else { return .None }
+    if active.interrupted { return .None }
+    let .Some(prompt) = active.decision else { return .None }
+    if prompt.id != key || prompt.reply.is_none() { return .None }
+    active.decision = .None
+    clients.live.insert(thread.clone(),move active)
+    prompt.reply.clone()
+}

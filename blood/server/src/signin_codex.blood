@@ -1,0 +1,269 @@
+/// Keep the app server that owns a challenge until callback, logout, replacement or shutdown.
+/// The client opens the validated page. We never run a browser command from the private home.
+namespace server
+
+/// A pending login owns a process. Its challenge cannot be resumed by another workspace or
+/// restarted by an arbitrary callback. A retry starts a fresh browser flow.
+pub linear struct PendingProviderLogin {
+    pub owner: str,
+    pub began_ns: u64,
+    pub login: providers.CodexLogin,
+}
+
+pub shareable service ProviderLogins {
+    fn exchange(move next: Option<PendingProviderLogin>) -> Option<PendingProviderLogin>;
+    fn installer() -> Option<agent_runtimes.Setup>;
+    fn claim() -> bool;
+    fn release();
+    fn logins() -> sign_in.Logins;
+    fn pending(owner: str) -> bool;
+    fn begin_edit() -> bool;
+    fn end_edit();
+    fn remember(has_account: bool);
+}
+
+/// Select the architecture before constructing the listener pool. Only the server can
+/// set the private install root. No environment variables are retained.
+fn installer_template() -> Option<agent_runtimes.Setup> needs { std.sys.Fs, std.sys.Env } {
+    try agent_runtimes.Setup.of_host("",std.sys.EnvMap.empty())
+}
+
+pub layer KeptProviderLogins(system: Option<agent_runtimes.Setup>): ProviderLogins needs { std.sys.Clock, std.sys.Process } {
+    let current: std.sync.Mutex<Option<PendingProviderLogin>> = std.sync.Mutex.new(.None)
+    let busy: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let signed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let editing: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    defer finish_pending(move current)
+
+    fn exchange(move next: Option<PendingProviderLogin>) -> Option<PendingProviderLogin> {
+        current.with { mut old => std.mem.replace(mut old, move next) }
+    }
+
+    fn installer() -> Option<agent_runtimes.Setup> { system.clone() }
+    fn claim() -> bool { busy.with { mut locked => !std.mem.replace(mut locked, true) } }
+    fn release() { busy.with { mut locked => locked = false } }
+    fn logins() -> sign_in.Logins { sign_in.Logins { has_codex_account: signed.with({ mut yes => yes }) } }
+    fn pending(owner: str) -> bool {
+        current.with { mut one => one is .Some(p) && p.owner == owner }
+    }
+    fn begin_edit() -> bool { editing.with { mut held => !std.mem.replace(mut held, true) } }
+    fn end_edit() { editing.with { mut held => held = false } }
+    fn remember(has_account: bool) { signed.with { mut yes => yes = has_account } }
+}
+
+priv fn finish_pending(move current: std.sync.Mutex<Option<PendingProviderLogin>>) needs { std.sys.Clock, std.sys.Process } {
+    close_pending(std.sync.Mutex.into_inner(move current))
+}
+
+priv fn close_pending(move pending: Option<PendingProviderLogin>) needs { std.sys.Clock, std.sys.Process } {
+    match move pending {
+        .Some(p) => { let PendingProviderLogin { login, .. } = move p; login.close() }
+        .None => {}
+    }
+}
+
+priv fn claim_signin() needs { ProviderLogins } fails { protocol.Fault } {
+    if !ProviderLogins.claim() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider sign-in is in progress.") }
+}
+
+/// The program and command line are startup settings. Login and connector requests always
+/// use the private server directory, including when turns were configured for another profile.
+fn private_codex(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> Option<providers.Codex> needs { std.sys.Fs } {
+    if !provider_can_call(home, profile, .CodexCli) { return .None }
+    let .Some(how) = profile.programs.codex else { return .None }
+    if how.home != paths.root || !trusted_program(home, how.command) { return .None }
+    let ours = how.clone()
+    ours.profile = .Cowork
+    let .Ok(private_env) = try std.sys.EnvMap.from([
+        ("HOME", paths.root.clone()), ("USERPROFILE", paths.root.clone()), ("PATH", "/usr/bin:/bin"),
+    ]) else { return .None }
+    ours.env = private_env
+    ours.setup.cwd = paths.root.clone()
+    .Some(ours)
+}
+
+priv fn codex_unavailable() -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "Enable an installed Codex app server in this profile first.")
+}
+
+fn authorize(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, specs: config_core.ProviderSpecs,
+    p: protocol.ProviderAuthorizeParams, id: str,
+) -> protocol.ProviderAuthorizeResult needs { ProviderEffects } fails { protocol.Fault } {
+    if p.provider == .ClaudeSdk && p.method_id == "oauth_client" {
+        if !provider_can_call(home, profile, .ClaudeSdk) || profile.programs.claude.is_none() { fail provider_disabled() }
+        return protocol.ProviderAuthorizeResult { event: .ProviderAuthChallenge {
+            session_id: .Some(id.clone()), provider: .ClaudeSdk, method_id: "oauth_client",
+            challenge: protocol.ProviderAuthChallenge {
+                method: .Auto, instructions: "Sign in with /login inside the installed Claude Code, then refresh provider status. Cowork never asks for a subscription token.",
+                url: .None, command: .None,
+            },
+        } }
+    }
+    let method = known_method(specs, p.provider, p.method_id)?
+    if p.provider != .CodexCli || method.id != "oauth_cli" { fail harness.invalid("This method does not use browser sign-in.") }
+    let codex = private_codex(home, profile, paths) ?? fail codex_unavailable()
+    claim_signin()?
+    defer ProviderLogins.release()
+    close_pending(ProviderLogins.exchange(.None))
+    let login = providers.CodexLogin.start(codex) catch { _ => fail codex_unavailable() }
+    if login.url().len() > 8192 || forbidden_key(login.url()) {
+        login.close()
+        fail codex_unavailable()
+    }
+    let event = login.event(id)
+    let active = PendingProviderLogin { owner: id.clone(), began_ns: std.sys.Clock.now(), login }
+    close_pending(ProviderLogins.exchange(.Some(active)))
+    protocol.ProviderAuthorizeResult { event }
+}
+
+fn complete_login(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, p: protocol.ProviderAuthCallbackParams, id: str,
+) -> protocol.ProviderAuthResult needs { ProviderEffects } fails { protocol.Fault } {
+    if p.code is .Some(code) && !code.trim().is_empty() { fail harness.invalid("Pasted authorization codes are not accepted.") }
+    if p.provider == .ClaudeSdk && p.method_id == "oauth_client" {
+        if !provider_can_call(home, profile, .ClaudeSdk) { fail provider_disabled() }
+        let ok = claude_signed_in(home, profile, paths)
+        return protocol.ProviderAuthResult { event: protocol.ProviderAuthResultEvent {
+            session_id: .Some(id.clone()), provider: .ClaudeSdk, method_id: "oauth_client", ok,
+            mode: if ok { .Some(.Oauth) } else { .None },
+            message: if ok { "Signed in through Claude Code." } else { "Sign in with /login inside Claude Code." },
+        } }
+    }
+    if p.provider != .CodexCli || p.method_id.trim() != "oauth_cli" { fail harness.invalid("Unsupported sign-in callback.") }
+    let _ = private_codex(home, profile, paths) ?? fail codex_unavailable()
+    claim_signin()?
+    defer ProviderLogins.release()
+    let .Some(active) = ProviderLogins.exchange(.None) else { fail harness.invalid("No active sign-in challenge.") }
+    if active.owner != id {
+        close_pending(ProviderLogins.exchange(.Some(active)))
+        fail harness.invalid("No active sign-in challenge.")
+    }
+    let PendingProviderLogin { login, began_ns, .. } = move active
+    let now = std.sys.Clock.now()
+    let elapsed = if now >= began_ns { (now - began_ns) / 1_000_000 } else { providers.LOGIN_WAIT_MS }
+    if elapsed >= providers.LOGIN_WAIT_MS {
+        login.close()
+        fail harness.invalid("Sign-in expired. Start a new challenge.")
+    }
+    let ok = (try login.finish(providers.LOGIN_WAIT_MS - elapsed)).is_ok()
+    if ok { ProviderLogins.remember(true) }
+    protocol.ProviderAuthResult { event: protocol.ProviderAuthResultEvent {
+        session_id: .Some(id.clone()), provider: .CodexCli, method_id: "oauth_cli", ok,
+        mode: if ok { .Some(.Oauth) } else { .None },
+        message: if ok { "Signed in through Codex." } else { "Sign-in did not finish. Start again." },
+    } }
+}
+
+fn logout(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, specs: config_core.ProviderSpecs, provider: protocol.ProviderId, id: str,
+) -> protocol.ProviderAuthResult needs { ProviderEffects } fails { protocol.Fault } {
+    if provider == .CodexCli {
+        claim_signin()?
+        close_pending(ProviderLogins.exchange(.None))
+        ProviderLogins.remember(false)
+    }
+    defer { if provider == .CodexCli { ProviderLogins.release() } }
+    let codex: Option<providers.Codex> = if provider == .CodexCli { private_codex(home, profile, paths) } else { .None }
+    let gone = providers.disconnect(paths, specs, provider, [], codex, id) catch { _ => fail provider_failed() }
+    if !gone.event.ok { gone.event.message = "Could not finish signing out. Check the provider's own settings." }
+    else if provider == .ClaudeSdk { gone.event.message = "Disconnected. Only Claude Code itself can sign out its own account." }
+    else if !gone.left_over.is_empty() { gone.event.message = "Disconnected. Some saved provider preferences could not be removed." }
+    protocol.ProviderAuthResult { event: gone.event }
+}
+
+fn native_apps(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, id: str, refresh: bool, change: Option<protocol.ConnectorsOpenaiNativeSetEnabledParams>,
+) -> protocol.OpenaiNativeConnectorsResult needs { ProviderEffects } fails { protocol.Fault } {
+    if change is .Some(p) {
+        if p.connector_id.len() > 256 || (try codex_app_server.turn_connector(p.connector_id, p.enabled)).is_err() {
+            fail harness.invalid("Invalid connector ID.")
+        }
+    }
+    let event = if profile.connectors && private_codex(home, profile, paths) is .Some(codex) {
+        let got = if change is .Some(p) {
+            try providers.set_connector(codex, id, p.connector_id, p.enabled)
+        } else {
+            try providers.read_connectors(codex, id, refresh)
+        }
+        let .Ok(ready) = got else { fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not access the Codex connectors.") }
+        ready
+    } else {
+        let none = codex_app_server.no_connectors(id)
+        if !profile.connectors { none.message = .Some("OpenAI native connectors are disabled.") }
+        none
+    }
+    if event.connectors.len() > 512 || event.enabled_connector_ids.len() > 512 { fail provider_failed() }
+    // No raw app blobs: only the typed, public fields an owner sees in settings.
+    for item in mut event.connectors {
+        if item.id.len() > 256 || item.name.len() > 1024 || forbidden_key(item.id) || forbidden_key(item.name) { fail provider_failed() }
+        item.app_metadata = .None
+        item.labels = .None
+        if item.description is .Some(text) && forbidden_key(text) { item.description = .None }
+    }
+    protocol.OpenaiNativeConnectorsResult { event }
+}
+
+/// The only question we ask of an explicitly installed Claude Code is its own sign-in
+/// status. Do not pass API keys or subscription tokens, or return its output to the client.
+fn claude_signed_in(home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !provider_can_call(home, profile, .ClaudeSdk) { return false }
+    let .Some(program) = profile.programs.claude else { return false }
+    if program.home != paths.root || !trusted_program(home, program.command) { return false }
+    let entries: Vec<str> = ["HOME=${paths.root}", "PATH=/usr/bin:/bin", "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"]
+    if program.env.get("CLAUDE_CONFIG_DIR") is .Some(dir) && !dir.trim().is_empty() {
+        if !config.is_confined_below(paths.root, dir) { return false }
+        entries.push("CLAUDE_CONFIG_DIR=${dir}")
+    }
+    let args = program.args.clone()
+    for arg in ["--setting-sources", "", "auth", "status"] { args.push(arg.clone()) }
+    let cmd = std.sys.Command {
+        program: program.command.clone(), args, cwd: paths.root.clone(), env: .Some(entries), stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000,
+    }
+    let io = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let until = std.sys.Clock.now() + cmd.timeout_ns
+    let .Ok(child) = try std.sys.spawn_io(cmd, io) else { return false }
+    let status = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { child.abort(); return false }
+        let .Ok(count) = try child.read_stdout_within(mut status, until - now) else { child.abort(); return false }
+        if count == 0 { break }
+        if status.len() > 16_384 { child.abort(); return false }
+    }
+    // A wrapper may close its output and keep running. The deadline covers both phases.
+    let now = std.sys.Clock.now()
+    let .Ok(.Some(_)) = try child.wait_within(if now < until { until - now } else { 0 }) else { child.abort(); return false }
+    let .Ok(exit) = try child.wait() else { return false }
+    exit is .Code { code: 0 } && sign_in.is_claude_signed_in(std.text.from_utf8_lossy(status))
+}
+
+/// The general login search also asks the user's own installations. A server profile
+/// can only ask programs the operator supplied, and only about the authorized private home.
+fn refreshed_accounts(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, only: Option<protocol.ProviderId>,
+) -> sign_in.Logins needs { ProviderEffects } {
+    if (only ?? .CodexCli) == .CodexCli && private_codex(home, profile, paths) is .Some(app) &&
+       (std.sys.Fs.exists(paths.codex_auth) ?? false) && ProviderLogins.claim() {
+        defer ProviderLogins.release()
+        if codex_account(app) is .Some(has_account) { ProviderLogins.remember(has_account) }
+    }
+    let logins = ProviderLogins.logins()
+    if (only ?? .ClaudeSdk) == .ClaudeSdk && claude_signed_in(home, profile, paths) { let _ = logins.own.insert(.ClaudeSdk) }
+    logins
+}
+
+/// Recheck an existing private login on refresh, including after server restart. Only
+/// the CLI handles storage. Never ask it for a token, or expose its account object.
+priv fn codex_account(program: providers.Codex) -> Option<bool> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let env: Option<std.sys.EnvMap> = try agent_runtimes.codex_env(program.home, program.env, program.home)
+    let ask = agent_program.Launch {
+        name: "Codex", command: program.command.clone(), args: program.args.clone(), cwd: program.home.clone(), env: env?,
+    }
+    let .Ok(peer) = try agent_program.Peer.start(ask, false) else { return .None }
+    defer peer.close()
+    let _ = (try peer.call("initialize", codex_app_server.hello(program.version), 3_000)).ok()?
+    let _ = (try peer.tell("initialized", loose.object([]))).ok()?
+    let account = (try peer.call("account/read", loose.object([("refreshToken", loose.flag(false))]), 3_000)).ok()?
+    .Some(sign_in.Account.read(account).is_some())
+}

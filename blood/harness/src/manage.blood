@@ -1,0 +1,49 @@
+/// The development home owns exactly one workspace. Unlike the multi-workspace Rust
+/// server it cannot install or switch to a second checkout. Closing a running chat is
+/// an explicit interrupt followed by a delete, never an implicit cancellation here.
+/// Imports are bounded, explicit exports or confined test profiles, never ambient
+/// home discovery. Memory backfill accepts user directives offline. Backup snapshots
+/// exclude live configuration and require ordinary files and directories.
+namespace harness
+
+/// The caller schedules a queued fork prompt after committing and announcing the new
+/// thread. The new thread starts with its own revision, journal and client receipts.
+pub fn manage(home: Home, req: protocol.Request) -> Option<protocol.Reply> needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    match req {
+        .ThreadFork(p) => .Some(fork_local(home,p)?)
+        .SessionDelete(p) => .Some(remove_session(home,p)?)
+        .ConversationImportSourcesList(p) => .Some(conversation_sources(home,p)?)
+        .ConversationImportPreview(p) => .Some(conversation_preview(home,p)?)
+        .ConversationImportWorkspaceMappingsValidate(p) => .Some(conversation_validate(home,p)?)
+        .ConversationImportImport(p) => .Some(conversation_apply(home,p)?)
+        .BackupsWorkspaceRead(_) | .BackupsWorkspaceDeltaRead(_) | .BackupsWorkspaceCheckpoint(_) |
+        .BackupsWorkspaceRestore(_) | .BackupsWorkspaceDeleteCheckpoint(_) | .BackupsWorkspaceDeleteEntry(_) =>
+            .Some(workspace_backups(home,req)?)
+        .MemoryList(_) | .MemoryUpsert(_) | .MemoryDelete(_) | .MemoryAdvancedList(_) |
+        .MemoryAdvancedUpsert(_) | .MemoryAdvancedDelete(_) | .MemoryAdvancedGenerate(_) |
+        .MemoryAdvancedFolderList(_) | .MemoryAdvancedFolderUpsert(_) | .MemoryAdvancedFolderDelete(_) |
+        .MemoryAdvancedFolderGenerate(_) => .Some(memory_rpc(home,req)?)
+        _ => .None
+    }
+}
+
+fn management_db(home: Home) -> storage.SessionDb needs { Disk } fails { protocol.Fault } {
+    for leaf in ["locks","sessions","sessions.db"] { managed_path(home.root,config.join(home.root,leaf))? }
+    checked_db_files(config.join(home.root,"sessions.db"),1_073_741_824)?
+    storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+}
+
+fn settled_session(data: storage.SessionData) fails { protocol.Fault } {
+    if running(data) || (data.execution_state ?? .Completed).needs_owner() || data.has_pending_ask || data.has_pending_approval {
+        fail invalid("Finish the pending turn or decision first.")
+    }
+}
+
+/// Check every component starting at the server's own directory. Do not expand user home
+/// variables or normalize a client-supplied parent component into an allowed request.
+fn managed_path(root: str, path: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    if path.len() > 4096 || path.contains("\0") || !std.path.is_abs_in(std.path.host_flavor(),path)
+        || config.absolute(path) != path || !config.is_confined_below(root,path) {
+        fail invalid("The path must be inside the configured directory without links.")
+    }
+}

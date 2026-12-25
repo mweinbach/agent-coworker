@@ -1,8 +1,18 @@
 /// Offline desktop release tools. No transport, publishing or subprocesses.
+///
+/// Build release.main as cowork-release. [[run]] receives the arguments after the program name.
+/// The shipping keygen, public-key, pack, manifest and verify CLI forms work. Only public-key and signed
+/// manifest consult COWORK_UPDATER_SIGNING_KEY. Verification takes an independent --public-key.
+/// A fragment comes from scripts/desktop_rune_release_manifest.ts. [[assemble]] signs the pinned
+/// rune-update-v1 bytes and emits the same pretty-printed schema 1 latest.json in target order.
+/// updater.verify checks the files and updater.unpack reads one .tar.zst in a new directory.
 /// Different from Rust on purpose:
 /// - The updater is a separate package. Only this command-line tool can take a signing seed.
 /// - Archives use Blood's streaming tar and Zstandard writers. The format is shared, though the compression
-///   choices and therefore the bytes can differ. No executable, shell, or system archiver is run.
+///   choices and therefore the bytes can differ. --level tunes the encoder's window (17 to 23 bits)
+///   because this version of Blood has no libzstd preset selector. No system archiver or shell is run.
+/// - Reject an archive path inside the source tree, duplicate names under case folding and dangling links.
+///   Use a temporary output and publish the completed file by rename. Source and output parents are trusted.
 /// - Reject ambiguous metadata and unsafe names before writing an output. Bound the number and size of fragments.
 /// - Blood's own Ed25519 and SHA-256 primitives have not been audited. Use only disposable test keys in this port.
 namespace release

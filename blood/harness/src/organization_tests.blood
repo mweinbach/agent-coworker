@@ -1,0 +1,47 @@
+namespace harness
+
+test "a project section round trips over the session API, rejects a second root and clears the thread on delete" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("store-view")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = journal_home(tmp.path())
+        let project = project_id(h.cwd)
+        let .ThreadStart(created) = route(h,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .Some(h.cwd.clone()), provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let id = created.thread.id.clone()
+        let p = protocol.ThreadSectionUpsertParams {
+            cwd: .None, project_id: project.clone(), section_id: "research", name: "Research", position: .None,
+        }
+        let .ThreadSectionUpsert(made) = route(h,.ThreadSectionUpsert(p.clone()))? else { assert false; return }
+        assert made.section.project_id == project && made.section.name == "Research"
+        p.name = "Invoices"
+        let .ThreadSectionUpsert(renamed) = route(h,.ThreadSectionUpsert(p.clone()))? else { assert false; return }
+        assert renamed.section.id == "research" && renamed.section.name == "Invoices"
+        let assign = protocol.ThreadSectionSetParams { thread_id: id.clone(), section_id: .Some("research") }
+        let .ThreadSectionSet(assigned) = route(h,.ThreadSectionSet(assign.clone()))? else { assert false; return }
+        assert assigned.thread.section_id == .Some(.Some("research"))
+        let unread = protocol.ThreadUnreadSetParams { thread_id: id.clone(), unread: true }
+        let .ThreadUnreadSet(flag) = route(h,.ThreadUnreadSet(unread.clone()))? else { assert false; return }
+        assert flag.thread.unread
+        let list = protocol.ThreadListParams { cwd: .None,project_id: .Some(project.clone()), limit: .None, offset: .None }
+        let .ThreadList(page) = route(h,.ThreadList(list.clone()))? else { assert false; return }
+        assert page.sections.len() == 1 && page.sections[0].name == "Invoices" && page.project_id == .Some(project.clone())
+        p.project_id = "unknown"
+        assert (try route(h,.ThreadSectionUpsert(p.clone()))).is_err()
+        p.project_id = project.clone()
+        p.cwd = .Some("/elsewhere")
+        assert (try route(h,.ThreadSectionUpsert(p.clone()))).is_err()
+        p.cwd = .None
+        p.position = .Some(std.u64.MAX)
+        assert (try route(h,.ThreadSectionUpsert(p.clone()))).is_err()
+        let remove = protocol.ThreadSectionDeleteParams { cwd: .None, project_id: project.clone(), section_id: "research" }
+        let .ThreadSectionDelete(deleted) = route(h,.ThreadSectionDelete(remove))? else { assert false; return }
+        assert deleted.deleted
+        let .ThreadList(empty) = route(h,.ThreadList(list.clone()))? else { assert false; return }
+        assert empty.sections.is_empty()
+        assert (try route(h,.ThreadSectionSet(assign.clone()))).is_err()
+        let .ThreadUnreadSet(plain) = route(h,.ThreadUnreadSet(unread.clone()))? else { assert false; return }
+        assert plain.thread.section_id == .Some(.None)
+    }
+}

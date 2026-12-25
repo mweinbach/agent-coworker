@@ -1,0 +1,248 @@
+/// RPCs for the editable grid. Work on the checked source under the private server home, then
+/// publish through the same checked, optimistic write as the text and Office editors. This keeps
+/// a renamed ancestor or a new link from directing the sheet engine into a different workspace.
+namespace server
+
+priv fn sheet_clock() -> workbooks.Clock needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    workbooks.Clock { seconds: now / 1_000_000_000, seed: std.num.max(now,0).to_u64() }
+}
+
+priv fn sheet_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { protocol.OfficeOpenError } {
+    let path = office_path(ctx,raw)?
+    if spreadsheet_files.read_kind(path).is_none() { fail office_problem(.UnsupportedFormat,"Choose a spreadsheet file.") }
+    path
+}
+
+fn office_sheet_version(ctx: tool_core.Context, raw: str) -> protocol.SpreadsheetVersionResult needs { OfficeIo } {
+    let version = try {
+        let path = sheet_path(ctx,raw)?
+        checked_version(ctx,path)?
+    } catch {
+        e => {
+            let kind: protocol.SpreadsheetVersionErrorKind = match e.kind {
+                .OutsideWorkspace => .OutsideWorkspace
+                .NotFound => .NotFound
+                .UnsupportedFormat => .UnsupportedFormat
+                _ => .ParseError
+            }
+            return .Failed { error: protocol.SpreadsheetVersionError { kind, message: e.message.clone() }, warnings: [] }
+        }
+    }
+    protocol.SpreadsheetVersionResult.Ok { version }
+}
+
+fn office_workbook(ctx: tool_core.Context, p: protocol.SpreadsheetWorkbookParams) -> protocol.SpreadsheetWorkbookResult needs {
+    OfficeIo
+} {
+    let (path,before) = try {
+        let path = sheet_path(ctx,p.path)?
+        let version = checked_version(ctx,path)?
+        (path,version)
+    } catch {
+        e => {
+            let kind: protocol.SpreadsheetWorkbookErrorKind = match e.kind {
+                .OutsideWorkspace => .OutsideWorkspace
+                .NotFound => .NotFound
+                .UnsupportedFormat => .UnsupportedFormat
+                _ => .ParseError
+            }
+            return .Failed { error: protocol.SpreadsheetWorkbookError { kind, message: e.message.clone() }, warnings: [] }
+        }
+    }
+    let result = spreadsheet_files.read_snapshot(ctx.cwd,path,p.sheet_name,office_files.Progress.new())
+    if result is .Ok { workbook } {
+        // A path is not a stable read capability. Discard the entire reply if the sheet reader
+        // saw a different entry or the handle's metadata changed before delivery.
+        let steady = (try checked_version(ctx,path)) is .Ok(after) && after.fingerprint == before.fingerprint
+        if !steady || before.fingerprint != workbook.file_version.fingerprint {
+            return .Failed { error: protocol.SpreadsheetWorkbookError { kind: .ParseError, message: OFFICE_CHANGED }, warnings: [] }
+        }
+        // The local grid is allowed a larger snapshot than the server can send. Count one
+        // cell at a time so a repeated long string cannot expand into one huge JSON allocation.
+        let budget: u64 = OFFICE_WIRE_LIMIT - 65_536
+        for s in workbook.sheets {
+            for cell in s.cells {
+                let count = wire.encode(cell).len() + 1
+                if count > budget { return sheet_too_large() }
+                budget -= count
+            }
+            let count = wire.encode(s.merged_cells).len() + wire.encode(s.column_widths).len()
+                + wire.encode(s.tables).len() + wire.encode(s.charts).len() + 2 * wire.encode(s.name).len() + 512
+            if count > budget { return sheet_too_large() }
+            budget -= count
+        }
+        if wire.encode(workbook.warnings).len() > budget { return sheet_too_large() }
+    }
+    result
+}
+
+priv fn sheet_too_large() -> protocol.SpreadsheetWorkbookResult {
+    .Failed { error: protocol.SpreadsheetWorkbookError { kind: .ParseError, message: OFFICE_LARGE }, warnings: [] }
+}
+
+priv fn sheet_error(kind: protocol.SpreadsheetPatchErrorKind, message: str) -> protocol.SpreadsheetPatchError {
+    protocol.SpreadsheetPatchError { kind, message: message.clone() }
+}
+
+priv fn sheet_io_problem(e: protocol.OfficeOpenError) -> protocol.SpreadsheetPatchError {
+    let kind: protocol.SpreadsheetPatchErrorKind = match e.kind {
+        .NotFound => .NotFound
+        .OutsideWorkspace => .OutsideWorkspace
+        .UnsupportedFormat => .UnsupportedFormat
+        .Conflict => .AlreadyExists
+        .WriteError => .WriteError
+        _ => .ParseError
+    }
+    sheet_error(kind,e.message)
+}
+
+/// The app can ask for an ordinary operation. No wire operation supplies a write password,
+/// disables the author's rules or lets the sheet engine open arbitrary photos or workbooks.
+priv fn check_sheet_operations(ops: [protocol.SpreadsheetOperation]) fails { protocol.Fault } {
+    if ops.len > spreadsheet_files.MAX_OPERATIONS { fail harness.invalid("Too many spreadsheet operations.") }
+    for i in 0..ops.len {
+        match ops[i] {
+            .Cell { sheet_name, address, .. } => {
+                if address.trim().is_empty() || address.len() > 64 || (sheet_name is .Some(s) && s.trim().is_empty()) {
+                    fail harness.invalid("Invalid cell address or sheet name.")
+                }
+            }
+            .Format { sheet_name, range, .. } | .Merge { sheet_name, range, .. } => {
+                if range.trim().is_empty() || range.len() > 256 || (sheet_name is .Some(s) && s.trim().is_empty()) {
+                    fail harness.invalid("Invalid range or sheet name.")
+                }
+            }
+            .ColumnWidth { sheet_name, col, width_px } => {
+                if (sheet_name is .Some(s) && s.trim().is_empty()) || col >= office_previews.MAX_COLUMNS
+                    || (width_px is .Some(width) && !(width > 0.0 && width <= office_previews.MAX_COLUMN_PIXELS)) {
+                    fail harness.invalid("Invalid column or width.")
+                }
+            }
+            .Edit { operation } => {
+                let op = operation.op
+                if op.len() > 128 || op.trim().is_empty() || operation.args.len() > 128 { fail harness.invalid("Invalid spreadsheet edit.") }
+                if op is "unprotect_sheet" | "unprotect_workbook" | "allow_edits" | "remove_edit_range" || operation.args.contains("password")
+                    || operation.args.contains("override") || operation.args.contains("overrideRestrictions") {
+                    fail harness.invalid("Only the user can authorize changes to workbook restrictions.")
+                }
+            }
+            .Restore { content } => if ops.len != 1 || content.len() > OFFICE_WIRE_LIMIT { fail harness.invalid("Invalid spreadsheet restore.") }
+            .Replace { path, size } => if ops.len != 1 || path.len() > 4096 || size > spreadsheet_files.MAX_CSV_BYTES {
+                fail harness.invalid("Invalid spreadsheet replacement.")
+            }
+        }
+    }
+}
+
+/// A whole-file operation does not go through the edit engine. Do not let it bypass the checks
+/// that individual edits have to pass, even if it is called "undo".
+priv fn allow_sheet_restore(bytes: [u8], path: str) fails { protocol.SpreadsheetPatchError } {
+    if spreadsheet_files.read_kind(path) != .Some(.Xlsx) { return }
+    let book = workbooks.read(bytes.to_vec(),path,workbooks.Clock {},office_files.Progress.new()) catch {
+        workbooks.Error { message } => fail sheet_error(.ParseError,message)
+    }
+    if !workbooks.restrictions(book).is_empty() {
+        fail sheet_error(.WriteError,"A whole-file restore cannot replace an author-restricted workbook.")
+    }
+}
+
+/// This engine only sees a private scratch copy. The real file keeps its metadata at publication.
+priv layer SheetScratch: spreadsheet_files.FileTraits {
+    fn keep(_old: str, _new: str) -> bool { true }
+}
+
+/// Read the app's prepared file through a verified handle. Patch consumes only a private
+/// duplicate. The original stays available to retry if the workspace changed during the save.
+priv fn prepared_sheet(ctx: tool_core.Context, pending: str, size: u64) -> Vec<u8> needs {
+    OfficeIo
+} fails { protocol.SpreadsheetPatchError } {
+    let folder = config.join(ctx.cowork_home,"spreadsheet-saves")
+    let denied = sheet_error(.OutsideWorkspace,OFFICE_OUTSIDE)
+    if (std.path.parent(pending) ?? "") != folder || config.has_link(pending) { fail denied }
+    let prepared = std.path.file_name(pending) catch { NotFound => fail denied }
+    if !prepared.ends_with(".part") || (try std.Uuid.parse(prepared[0..prepared.len() - 5])).is_err() { fail denied }
+    let st = std.sys.Fs.lstat(pending) catch { _ => fail sheet_error(.ParseError,"The prepared file does not exist.") }
+    if st.kind != .File || st.nlink != 1 || st.len != size { fail denied }
+    let fd = std.sys.Fs.open(pending,.ReadNonBlockNoFollow) catch { _ => fail denied }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(st) || (try tool_files.opened_file_real_path(fd,pending)) != .Ok(pending.clone()) {
+        fail denied
+    }
+    tool_files.from_fd(fd,size) catch { _ => fail denied }
+}
+
+priv fn patch_bytes(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, path: str, bytes: Vec<u8>) -> Vec<u8> needs {
+    harness.Disk, OfficeIo
+} fails { protocol.SpreadsheetPatchError } {
+    let name = std.path.file_name(path) catch { NotFound => fail sheet_error(.ParseError,"Missing filename.") }
+    if p.operations[0] is .Restore { .. } || p.operations[0] is .Replace { .. } { allow_sheet_restore(bytes,name)? }
+    let write = sheet_error(.WriteError,OFFICE_WRITE)
+    let unique = harness.fresh_id() catch { _ => fail write }
+    let folder = config.join(ctx.cowork_home,"sheet-edit-$unique")
+    std.sys.Fs.create_dir(folder) catch { _ => fail write }
+    // Keep engine locks here as well. Otherwise a lock named after a unique scratch file
+    // would leave one database in the real lock directory after every edit.
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    if !config.set_mode(folder,config.PRIVATE_DIR_MODE) || config.has_link(folder) { fail write }
+    let workspace = config.join(folder,"work")
+    std.sys.Fs.create_dir(workspace) catch { _ => fail write }
+    let input = config.join(workspace,name)
+    let output = if p.save_as is .Some(other) { config.join(workspace,other) } else { input.clone() }
+    std.sys.Fs.write(input,bytes) catch { _ => fail write }
+    let operations = p.operations.clone()
+    if p.operations[0] is .Replace { path: pending, size } {
+        let checked = prepared_sheet(ctx,pending,size)?
+        let staged = spreadsheet_files.stage(folder,checked) catch { _ => fail write }
+        operations[0] = .Replace { path: staged, size }
+    }
+    let request = spreadsheet_files.PatchRequest {
+        cwd: workspace, cowork_home: folder.clone(), path: input.clone(), operations, save_as: p.save_as.clone(),
+        permission: workbooks.Permission {},
+    }
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let result = provide { SheetScratch, drawing_fonts.FontFiles.Nothing } {
+        spreadsheet_files.patch(request,sheet_clock(),office_files.Progress.new(),mut fonts)
+    }
+    if result is .Failed { error } { fail error.clone() }
+    let fd = std.sys.Fs.open(output,.ReadNonBlockNoFollow) catch { _ => fail write }
+    defer std.sys.Fs.close_quiet(move fd)
+    tool_files.from_fd(fd,spreadsheet_files.MAX_CSV_BYTES) catch { _ => fail write }
+}
+
+priv fn patch_sheet(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, mut state: OfficeState) -> Option<protocol.FileVersion> needs {
+    harness.Disk, OfficeIo
+} fails { protocol.SpreadsheetPatchError } {
+    let path = sheet_path(ctx,p.path) catch { e => fail sheet_io_problem(e) }
+    let destination = path.clone()
+    if p.save_as is .Some(name) {
+        let .Some(copy) = spreadsheet_files.beside(path,name) else { fail sheet_error(.ParseError,"saveAs must be a filename beside the workbook.") }
+        destination = office_destination(ctx,copy) catch { e => fail sheet_io_problem(e) }
+    }
+    if p.operations.is_empty() { return .None }
+    let limit = if spreadsheet_files.read_kind(path) == .Some(.Csv) { spreadsheet_files.MAX_CSV_BYTES } else { office_files.MAX_PACKAGE }
+    let original = tool_files.snapshot(ctx,path,limit) catch { _ => fail sheet_error(.OutsideWorkspace,OFFICE_OUTSIDE) }
+    if original.truncated || original.path != path || !original.exists { fail sheet_error(.ParseError,OFFICE_LARGE) }
+    if p.expected_file_version is .Some(expected) {
+        let current = checked_version(ctx,path) catch { _ => fail sheet_error(.WriteError,OFFICE_CHANGED) }
+        if current.fingerprint != expected.fingerprint { fail sheet_error(.WriteError,spreadsheet_files.FILE_CHANGED) }
+    }
+    if p.save_as.is_none() && !spreadsheet_files.can_write(path) { fail sheet_error(.WriteError,spreadsheet_files.FILE_READ_ONLY) }
+    let .Some(bytes) = std.mem.take(mut original.bytes) else { fail sheet_error(.NotFound,OFFICE_MISSING) }
+    let changed = patch_bytes(ctx,p,path,bytes)?
+    let version = office_publish(ctx,.Some(original),destination,changed) catch { e => fail sheet_io_problem(e) }
+    let stat = checked_version(ctx,destination) catch { _ => fail sheet_error(.WriteError,OFFICE_WRITE) }
+    if p.operations[0] is .Replace { path: prior, .. } { spreadsheet_files.discard(ctx.cowork_home,prior) }
+    state.wrote(ctx,destination,version)
+    .Some(stat)
+}
+
+fn office_patch(ctx: tool_core.Context, p: protocol.SpreadsheetPatchParams, mut state: OfficeState) -> protocol.SpreadsheetPatchResult needs {
+    harness.Disk, OfficeIo
+} fails { protocol.Fault } {
+    check_sheet_operations(p.operations)?
+    match (try patch_sheet(ctx,p,mut state)) {
+        .Ok(version) => .Ok { version: version.clone() }
+        .Err(error) => .Failed { error: error.clone() }
+    }
+}

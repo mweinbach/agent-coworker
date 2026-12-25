@@ -8,7 +8,7 @@ priv const MAX_PAGE: u64 = 200
 /// copy only those on the page. The client's offset and limit can each be u64.MAX.
 pub fn thread_page(cwd: str, p: protocol.ThreadListParams, rows: Vec<storage.RootThread>) -> protocol.ThreadListResult fails { protocol.Fault } {
     if p.cwd is .Some(path) && path != cwd { fail invalid("This server belongs to another workspace.") }
-    if p.project_id.is_some() { fail invalid("Project selection isn't available on this server.") }
+    if p.project_id is .Some(id) && project_id(cwd) != id { fail invalid("Unknown workspace.") }
     if p.limit == .Some(0) { fail invalid("thread/list limit must be greater than 0") }
 
     let offset = p.offset ?? 0
@@ -21,7 +21,7 @@ pub fn thread_page(cwd: str, p: protocol.ThreadListParams, rows: Vec<storage.Roo
         if total >= offset && threads.len() < limit { threads.push(stored_thread(row)) }
         total += 1
     }
-    protocol.ThreadListResult { threads, total, project_id: .None, sections: [] }
+    protocol.ThreadListResult { threads, total, project_id: p.project_id.clone(), sections: [] }
 }
 
 /// Like the Rust registry, hide untouched drafts. Archived chats are still listed.

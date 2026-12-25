@@ -15,9 +15,9 @@ fn Repl.turn_params(s: Repl, text: str) -> std.json.Value needs { std.sys.Random
 fn Repl.run_turn(mut s: Repl, w: client.Worker, method: str, params: std.json.Value) needs { Rpc } fails { Error } {
     s.turn = Stream { active: true }
     defer { s.turn.newline(); s.turn.active = false }
-    let id = s.begin(w,method,params)?
     let signals = std.sys.Signals.open([.Int]) catch { _ => fail fatal("Could not listen for Ctrl+C.") }
     defer { if (try signals.close()).is_err() { error_line("Could not restore the interrupt handler.") } }
+    let id = s.begin(w,method,params)?
     let started = std.sys.Clock.now()
     let last = started
     let interrupted_at: Option<u64> = .None
@@ -38,6 +38,10 @@ fn Repl.run_turn(mut s: Repl, w: client.Worker, method: str, params: std.json.Va
         let .Some(event) = w.wait(75) else { continue }
         if s.consume(w,event,id)? is .Some(reply) {
             let started_turn = part(reply,"turn")
+            // A workspace extension can handle a command without starting a model turn.
+            // In that case there will never be a turn/completed event to await.
+            if started_turn.is_null() && method == "command/execute" { return }
+            if !started_turn.is_object() { fail fatal("The server returned an invalid turn receipt.") }
             let new_id = as_text(started_turn,"id")
             if s.turn.id != "" && new_id != "" && s.turn.id != new_id { fail fatal("The server reported two different turn ids.") }
             if new_id != "" { s.turn.id = new_id.clone() }

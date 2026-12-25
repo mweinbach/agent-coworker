@@ -1,0 +1,126 @@
+/// Deliberate differences from Rust. Worktrees need a workspace registration and
+/// a Git host. This server authorizes only its startup cwd. Turn receipts belong to
+/// the source, so a retry key in the fork starts a genuinely new request.
+namespace harness
+
+fn fork_selection(raw: str, current: protocol.ProviderId) -> (protocol.ProviderId,str) fails { protocol.Fault } {
+    let selection = checked_model(raw)?
+    if (try selection.find(":")) is .Ok(at) {
+        if protocol.ProviderId.parse(selection[0..at]) is .Some(provider) {
+            return (provider,checked_model(selection[at+1..selection.len()])?)
+        }
+    }
+    (current,selection)
+}
+
+/// Convert the retained, visible part of a Rust transcript when it predates harnessTurns.
+/// No upstream cursors, encrypted state, tool authorizations or model usage are inherited.
+priv fn plain_history(messages: Vec<std.json.Value>, fallback: str) -> (TurnHistory,Vec<std.json.Value>) fails { protocol.Fault } {
+    let normalized: Vec<std.json.Value> = []
+    let h = TurnHistory { turns: [], receipts: [] }
+    let bytes: u64 = 0
+    if messages.len() > 4096 { fail invalid("This conversation is too long to copy.") }
+    for i in 0..messages.len() {
+        let m = messages[i]
+        bytes += m.encode().len()
+        if bytes > 8_388_608 { fail invalid("This conversation is too large to copy.") }
+        // The runner expects canonical messages. Retain a provider-independent copy
+        // of older Rust/TypeScript rows in the fork and leave the original unchanged.
+        let .Some(message) = inference.stored_message(m,i,.Some(fallback.clone())) else {
+            fail invalid("Cannot safely convert an unsupported message in the saved transcript.")
+        }
+        let packed = wire.encode<inference.Message>(message)
+        normalized.push(std.json.Value.parse(packed) catch { _ => fail busy() })
+        if !(message.role is .User || message.role is .Assistant) { continue }
+        let parts: Vec<str> = []
+        for block in message.content {
+            if block is .Text { text: segment, .. } { parts.push(segment.clone()) }
+        }
+        let text = std.text.join(parts,"\n")
+        if text.is_empty() { continue }
+        let id = "message-${i+1}"
+        if message.role is .User || h.turns.is_empty() {
+            if h.turns.len() >= 1024 { fail invalid("Too many turns to copy.") }
+            h.turns.push(protocol.Turn { id: "turn-${i+1}", status: "completed", items: [] })
+        }
+        let item: protocol.TurnItem = if message.role is .User {
+            .UserMessage { id, content: [protocol.TextPart { text }], client_message_id: .None, steer_request_id: .None, annotations: .None }
+        } else { .AgentMessage { id, text, annotations: .None } }
+        h.turns[h.turns.len()-1].items.push(item)
+    }
+    (h,normalized)
+}
+
+pub fn fork_local(home: Home, p: protocol.ThreadForkParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    if p.environment is .Some(.Worktree { .. }) { fail invalid("This server can only fork into its configured workspace.") }
+    if p.prompt is .Some(text) && (text.trim().is_empty() || text.len() > 256 * 1024) {
+        fail invalid("A fork prompt must be non-blank and at most 256 KiB.")
+    }
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = require(mut db,home,p.thread_id.trim())?
+    let src = row.data.clone()
+    settled_session(src)?
+    if !(src.session_kind is .Root) || src.role.is_some() { fail invalid("Only root threads can be forked.") }
+    let manual = config_core.non_empty(p.title.clone() ?? "")
+    let title = manual.clone() ?? "Fork of ${src.title}"
+    if title.len() > 4096 { fail invalid("Fork title is too long.") }
+    let model_hint = config_core.non_empty(p.model.clone() ?? "")
+    let (provider, model) = if model_hint is .Some(value) { fork_selection(value,src.provider)? } else { (src.provider,src.model.clone()) }
+    let thinking = config_core.non_empty(p.thinking.clone() ?? "")
+    if thinking is .Some(word) && !config_core.is_reasoning_effort(word) {
+        fail invalid("Unknown reasoning effort.")
+    }
+    let effort: Option<str> = if thinking.is_some() { thinking.clone() } else { src.requested_reasoning_effort.clone() }
+    let now = config.now_iso()
+    let data = storage.SessionData {
+        provider, model, title, title_source: if manual.is_some() { .Manual } else { .Heuristic },
+        working_directory: home.cwd.clone(), created_at: now.clone(), updated_at: now,
+        requested_reasoning_effort: effort.clone(), effective_reasoning_effort: effort,
+        last_message_preview: src.last_message_preview.clone(), sandbox: src.sandbox, enable_mcp: src.enable_mcp,
+        todos: src.todos.clone(), harness_context: src.harness_context.clone(),
+        last_memory_generated_index: src.last_memory_generated_index, messages: src.messages.clone(),
+        provider_options: if provider == src.provider { src.provider_options.clone() } else { .None },
+    }
+    let history = if turn_history(src) is .Some(saved) { saved.clone() } else {
+        if src.provider_state is .Some(v) && loose.member(v,"harnessTurns").is_some() {
+            fail invalid("This thread's saved history is incomplete.")
+        }
+        let (turns,messages) = plain_history(src.messages,src.updated_at)?
+        data.messages = move messages
+        turns
+    }
+    history.receipts = []
+    history.store(mut data)?
+    let id = fresh_id()?
+    let change = storage.SessionChange { session_id: id.clone(), event_type: "thread/started", data }
+    if (db.save_session(change,.Some(0)) catch { _ => fail busy() }).is_none() { fail busy() }
+    let persisted = require(mut db,home,id)?
+    .ThreadFork(protocol.ThreadForkResult {
+        source_thread_id: row.session_id.clone(), thread: summary(mut db,persisted)?,
+        queued: p.prompt.is_some(), environment: .Local { cwd: home.cwd.clone() },
+    })
+}
+
+/// The store validates ifArchivedAt *inside* the delete transaction and tombstones the
+/// entire tree. The preflight is for ownership and live-turn checks, not the archive test.
+fn remove_session(home: Home, p: protocol.SessionDeleteParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    check_scope(home,p.cwd)?
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = require(mut db,home,p.target_session_id)?
+    settled_session(row.data)?
+    let children = db.descendants(row.session_id) catch { _ => fail busy() }
+    for id in children {
+        let .Some(child) = db.session(id) catch { _ => fail busy() } else { fail busy() }
+        if child.data.working_directory != home.cwd { fail invalid("This tree includes another workspace.") }
+        settled_session(child.data)?
+    }
+    let _ = db.delete_tree(row.session_id,p.if_archived_at) catch {
+        storage.Error.Conflict { .. } => fail invalid("The session is no longer archived at ifArchivedAt.")
+        _ => fail busy()
+    }
+    .SessionDelete(protocol.SessionDeleteResult { event: protocol.SessionDeletedEvent {
+        session_id: .Some(workspace_session_id(home)), target_session_id: .Some(row.session_id.clone()),
+    } })
+}

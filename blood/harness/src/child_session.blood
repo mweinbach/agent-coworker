@@ -1,0 +1,219 @@
+/// Execution is a regular harness turn on a separate, durable session. Reserve the initial
+/// turn and its child in the same revision. Recovery retires an abandoned claim without
+/// replaying its tool calls. We cap stored children per parent as well as running children
+/// so listing and selecting them never require reading an unbounded collection of transcripts.
+namespace harness
+
+priv const FAMILY_LIMIT: u64 = 128
+priv const ACTIVE_LIMIT: u64 = 16
+
+fn agent_db(home: Home) -> storage.SessionDb needs { Disk } fails { protocol.Fault } {
+    storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+}
+
+fn agent_parent(home: Home, mut db: storage.SessionDb, id: str) -> storage.SessionRecord needs { std.sys.Fs } fails { protocol.Fault } {
+    if id.trim() != id || id.len() > 128 || id == "" { fail invalid("Invalid parent thread id.") }
+    let row = require(mut db,home,id)?
+    if !(row.data.session_kind is .Root) || (row.data.depth ?? 0) != 0 || row.data.status != .Active {
+        fail invalid("Agent calls require an active root chat.")
+    }
+    row
+}
+
+pub fn check_agent_parent(home: Home, id: str) needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let _ = agent_parent(home,mut db,id)?
+}
+
+priv fn child_by_id(home: Home, mut db: storage.SessionDb, parent: str, id: str) -> storage.SessionRecord
+    needs { std.sys.Fs } fails { protocol.Fault } {
+    if id == "" || id.len() > 128 || id.trim() != id { fail invalid("Invalid agent id.") }
+    let .Some(row) = db.session(id) catch { _ => fail busy() } else { fail invalid("Agent not found.") }
+    if !(row.data.session_kind is .Agent) || row.data.parent_session_id != .Some(parent.clone()) ||
+        row.data.depth != .Some(1) || row.data.working_directory != home.cwd { fail invalid("Agent not found.") }
+    if (db.metadata(id) catch { _ => fail busy() }) is .Some(m) && m.project_path is .Some(dir) && dir != home.cwd {
+        fail invalid("Agent not found.")
+    }
+    row
+}
+
+priv fn known_children(mut db: storage.SessionDb, parent: str) -> Vec<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    let names = db.read(|mut tx: bsqlite.Database| -> Vec<str> {
+        let rows = tx.query_params(
+            "SELECT session_id FROM sessions WHERE parent_session_id = ?1 AND session_kind = 'agent' ORDER BY created_at, rowid LIMIT 129",
+            [bsqlite.OwnedVal.text(parent)],
+        )?
+        let ids: Vec<str> = []
+        for i in 0..rows.len() {
+            let .Some(v) = rows.cell(i,0) else { continue }
+            ids.push(v.as_str() ?? "")
+        }
+        ids
+    }) catch { _ => fail busy() }
+    if names.len() > FAMILY_LIMIT { fail invalid("Too many saved child agents in this thread.") }
+    names
+}
+
+priv fn admission(mut db: storage.SessionDb, parent: str, creating: bool) needs { std.sys.Fs } fails { protocol.Fault } {
+    let (total,live) = db.read(|mut tx: bsqlite.Database| -> (i64,i64) {
+        let rows = tx.query_params(
+            "SELECT COUNT(*), SUM(CASE WHEN execution_state IN ('pending_init','running') THEN 1 ELSE 0 END)
+             FROM sessions WHERE session_kind = 'agent' AND parent_session_id = ?1",
+            [bsqlite.OwnedVal.text(parent)],
+        )?
+        let .Some(n) = rows.cell(0,0) else { return (0,0) }
+        let .Some(k) = rows.cell(0,1) else { return (0,0) }
+        (n.as_i64() ?? 0,k.as_i64() ?? 0)
+    }) catch { _ => fail busy() }
+    if live >= ACTIVE_LIMIT.to_i64() { fail invalid("Wait for an agent before starting another. At most 16 may run at once.") }
+    if creating && total >= FAMILY_LIMIT.to_i64() { fail invalid("The parent has reached its saved agent limit.") }
+}
+
+pub fn child_record(home: Home, parent: str, id: str) -> storage.SessionRecord needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let _ = agent_parent(home,mut db,parent)?
+    child_by_id(home,mut db,parent,id)?
+}
+
+pub fn agent_list(home: Home, parent: str) -> protocol.SessionAgentListNotice needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let _ = agent_parent(home,mut db,parent)?
+    let ids = known_children(mut db,parent)?
+    let agents: Vec<protocol.AgentSnapshot> = []
+    for id in ids {
+        let agent = agent_snapshot(child_by_id(home,mut db,parent,id)?)?
+        if agent.lifecycle_state == .Active { agents.push(agent) }
+    }
+    protocol.SessionAgentListNotice { session_id: parent.clone(), agents }
+}
+
+/// A Job always refers to the exact revision bearing the durable claim. An old job cannot
+/// commit over a close, an interrupt, a resumed session or another writer's results.
+priv fn claim_child(mut db: storage.SessionDb, session: str, revision: u64, move state: storage.SessionData, raw: str)
+    -> Job needs { Disk } fails { protocol.Fault } {
+    let message = child_text(raw)?
+    let .Some(history) = turn_history(state) else { fail invalid("Unrecognized child transcript.") }
+    if history.active() || history.turns.len() >= 1024 { fail invalid("This child is full or already running.") }
+    if state.status is .Closed { fail invalid("Resume this child before sending input.") }
+    if state.has_pending_approval || state.has_pending_ask { fail invalid("A decision is pending in this child session.") }
+    let used = system_prompt(state)?.len() + message.len() + state.system_prompt.len() + wire.encode<TurnHistory>(history).len()
+    for data in state.messages {
+        used += data.encode().len()
+        if used > 16_777_216 { fail invalid("This child session is full.") }
+    }
+    if used > 16_777_216 { fail invalid("This child session is full.") }
+    let id = fresh_id()?
+    history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [] })
+    history.store(mut state)?
+    state.execution_state = .Some(.Running)
+    let event = if revision == 0 { "agent_spawned" } else { "agent_input" }
+    let change = storage.SessionChange { session_id: session.clone(), event_type: event,
+        journal: [started(session,id,config.now_iso())?], data: state.clone() }
+    let .Some(next) = db.save_session(change,.Some(revision)) catch { _ => fail busy() } else { fail busy() }
+    let record = storage.SessionRecord { session_id: session.clone(), revision: next, message_count: state.messages.len(), data: state }
+    Job { record, id, current_status: "inProgress", message, replay: false, no_tools: false }
+}
+
+pub fn spawn_child(home: Home, p: protocol.SessionAgentSpawnParams, limits: ChildLimits) -> Job needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let parent = agent_parent(home,mut db,p.thread_id)?
+    admission(mut db,p.thread_id,true)?
+    let data = child_data(home,parent,p,limits)?
+    claim_child(mut db,fresh_id()?,0,move data,p.message)?
+}
+
+pub fn send_child(home: Home, p: protocol.SessionAgentInputSendParams) -> Job needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let _ = agent_parent(home,mut db,p.thread_id)?
+    let row = child_by_id(home,mut db,p.thread_id,p.agent_id)?
+    admission(mut db,p.thread_id,false)?
+    claim_child(mut db,row.session_id,row.revision,row.data.clone(),p.message)?
+}
+
+/// Validate both links once more at execution time. In particular deletion of a parent is
+/// never an instruction to run a now-detached job.
+pub struct ChildClaim {
+    pub parent: str,
+    pub agent: str,
+    pub turn: str,
+    pub message: str,
+}
+
+pub fn load_child_job(home: Home, claim: ChildClaim) -> Job needs { Disk } fails { protocol.Fault } {
+    let parent = claim.parent
+    let agent = claim.agent
+    let turn = claim.turn
+    let message = claim.message
+    let row = child_record(home,parent,agent)?
+    let .Some(h) = turn_history(row.data) else { fail invalid("Invalid child history.") }
+    if h.turns.is_empty() || !h.active() || h.turns[h.turns.len()-1].id != turn || row.data.status == .Closed {
+        fail invalid("This agent turn has ended.")
+    }
+    Job { record: row, id: turn.clone(), current_status: "inProgress", message: message.clone(), replay: false, no_tools: false }
+}
+
+pub fn set_child_closed(home: Home, ids: protocol.ThreadIdAgentIdParams, close: bool)
+    -> protocol.AgentSnapshot needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let _ = agent_parent(home,mut db,ids.thread_id)?
+    let row = child_by_id(home,mut db,ids.thread_id,ids.agent_id)?
+    if (row.data.status == .Closed) == close { return agent_snapshot(row)? }
+    if running(row.data) { fail invalid("Interrupt and join the running turn before closing the agent.") }
+    let .Some(_history) = turn_history(row.data) else { fail invalid("Cannot reopen this child session.") }
+    row.data.execution_state = .Some(if close { .Closed } else { .Completed })
+    row.data.status = if close { .Closed } else { .Active }
+    row.data.updated_at = config.now_iso()
+    let change = storage.SessionChange { session_id: row.session_id.clone(), data: row.data.clone(),
+        event_type: if close { "agent_closed" } else { "agent_resumed" } }
+    let .Some(_) = db.save_session(change,.Some(row.revision)) catch { _ => fail busy() } else { fail busy() }
+    agent_snapshot(row)?
+}
+
+/// An unacknowledged tool may already have run. Like root recovery, never replay its prompt.
+pub fn recover_children(home: Home) needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    // One pool holds at most 64 live claims. Scan owners rather than loading every root
+    // and every child transcript in the workspace. Storage reconciliation may already
+    // have marked an abandoned owner as errored before the harness transcript is closed.
+    let claims = db.read(|mut tx: bsqlite.Database| -> Vec<(str,str)> {
+        let rows = tx.query_params(
+            """
+            SELECT s.parent_session_id,s.session_id FROM sessions s
+              JOIN sessions p ON p.session_id=s.parent_session_id
+              LEFT JOIN thread_metadata m ON m.thread_id=p.session_id
+              JOIN session_state st ON st.session_id=s.session_id
+            WHERE s.session_kind='agent' AND p.session_kind='root'
+              AND s.working_directory=?1 AND p.working_directory=?1
+              AND (m.project_path IS NULL OR m.project_path=?1)
+              AND (s.execution_state IN ('pending_init','running') OR
+                   (s.execution_state IN ('errored','interrupted') AND instr(st.provider_state_json,'inProgress') > 0))
+            ORDER BY s.updated_at DESC, s.rowid LIMIT 1025
+            """,
+            [bsqlite.OwnedVal.text(home.cwd)],
+        )?
+        let ids: Vec<(str,str)> = []
+        for i in 0..rows.len() {
+            let .Some(parent) = rows.cell(i,0) else { continue }
+            let .Some(child) = rows.cell(i,1) else { continue }
+            ids.push((parent.as_str() ?? "",child.as_str() ?? ""))
+        }
+        ids
+    }) catch { _ => fail busy() }
+    if claims.len() > 1024 { fail invalid("Too many unowned child sessions to recover in one workspace.") }
+    for (parent,id) in claims {
+        let row = child_by_id(home,mut db,parent,id)?
+        let .Some(history) = turn_history(row.data) else { continue }
+        if history.active() {
+            let state = row.data.clone()
+            state.execution_state = .Some(.Interrupted)
+            finish(mut db,row,move state,move history,"interrupted")?
+        }
+    }
+}

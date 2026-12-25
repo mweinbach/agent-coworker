@@ -100,6 +100,9 @@ pub struct MemoryListResult {
 pub struct MemoryListEvent {
     @wire.Json(name: "type", always: "memory_list") pub kind: () = (),
     @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    @wire.Json(optional) pub scope: Option<InstallScope> = .None,
+    @wire.Json(optional) pub entry: Option<Memory> = .None,
+    @wire.Json(optional) pub deleted: Option<bool> = .None,
     pub memories: Vec<Memory>,
 }
 
@@ -127,6 +130,7 @@ pub struct AdvancedMemoryListEvent {
     pub folder: str,
     pub folders: Vec<str>,
     pub memories: Vec<AdvancedMemory>,
+    @wire.Json(optional) pub global_entries: Option<Vec<AdvancedMemory>> = .None,
 }
 
 @derive(wire.Json)

@@ -1,0 +1,188 @@
+/// Build the settings view from the same manifests and switches used by MCP and the
+/// prompt. A catalog read never opens an MCP connection.
+namespace server
+
+fn plugin_route(home: harness.Home, req: protocol.Request) -> Option<protocol.Reply> needs { ExtensionIo } fails { protocol.Fault } {
+    match req {
+        .PluginsCatalogRead(p) => .Some(.PluginsCatalogRead(Extensions.of(home,p.cwd)?.plugin_catalog()?))
+        .PluginsRead(p) => .Some(.PluginsRead(Extensions.of(home,p.cwd)?.plugin_read(p.plugin_id,p.scope)?))
+        .PluginsEnable(p) => .Some(.PluginsEnable(Extensions.of(home,p.cwd)?.plugin_edit(p,.Enable)?))
+        .PluginsDisable(p) => .Some(.PluginsDisable(Extensions.of(home,p.cwd)?.plugin_edit(p,.Disable)?))
+        .PluginsDelete(p) => .Some(.PluginsDelete(Extensions.of(home,p.cwd)?.plugin_edit(p,.Delete)?))
+        .PluginsInstallPreview(p) => .Some(.PluginsInstallPreview(Extensions.of(home,p.cwd)?.plugin_preview_result(p)?))
+        .PluginsInstall(p) => .Some(.PluginsInstall(Extensions.of(home,p.cwd)?.plugin_install(p)?))
+        .PluginsCheckUpdate(p) => .Some(.PluginsCheckUpdate(Extensions.of(home,p.cwd)?.plugin_check(p)?))
+        .PluginsUpdate(p) => .Some(.PluginsUpdate(Extensions.of(home,p.cwd)?.plugin_update(p)?))
+        .ImportPlugin(p) => .Some(.ImportPlugin(Extensions.of(home,p.cwd)?.import_plugin(p)?))
+        _ => marketplace_route(home,req)?
+    }
+}
+
+fn Extensions.plugin_root(x: Extensions, scope: protocol.InstallScope) -> str {
+    if scope is .Workspace { x.cfg.dirs.workspace_plugins.clone() } else { x.cfg.dirs.user_plugins.clone() }
+}
+
+fn Extensions.named_plugin(x: Extensions, key: str, wanted: Option<protocol.InstallScope>) -> Option<mcp_files.Plugin> needs { std.sys.Fs } {
+    for p in mcp_files.find_plugins(x.cfg.dirs).plugins {
+        if p.id == key && (wanted.is_none() || wanted == .Some(p.scope)) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+fn Extensions.plugin_catalog(x: Extensions) -> protocol.PluginsCatalogReadResult needs { ExtensionIo } fails { protocol.Fault } {
+    let found = mcp_files.find_plugins(x.cfg.dirs)
+    if found.plugins.len() > 1024 { fail extension_error("Too many installed plugins.") }
+    let skills: std.BTreeMap<str,Vec<protocol.PluginSkill>> = std.BTreeMap.new()
+    for row in x.installations()? {
+        let .Some(owner) = row.plugin else { continue }
+        if row.state is .Invalid { continue }
+        let raw = row.name[(owner.name.len()+1)..].clone()
+        let it = protocol.PluginSkill {
+            name: row.name.clone(), raw_name: raw, description: row.description.clone(), enabled: row.enabled,
+            root_dir: row.root_dir.clone(), skill_path: row.path.clone(), triggers: row.triggers.clone(), interface_value: row.interface_value.clone(), replaced_by: .None,
+        }
+        let group = skills.remove(owner.root_dir) ?? []
+        group.push(move it)
+        skills.insert(owner.root_dir.clone(),move group)
+    }
+    let catalog = protocol.PluginsCatalog { plugins: [], available_plugins: [], warnings: found.warnings.clone() }
+    let servers = mcp_files.read_catalog(x.cfg.dirs)
+    let left = MAX_CATALOG_BYTES
+    for p in found.plugins {
+        let entry = installed_plugin(p,skills.remove(p.root) ?? [],servers)?
+        let size = wire.encode<protocol.CatalogPlugin>(entry).len()
+        if size > left { fail extension_error("Plugin catalog exceeds its size limit.") }
+        left -= size
+        catalog.plugins.push(move entry)
+    }
+    let (_,available,partial) = x.market_packages(false)?
+    catalog.available_plugins = available
+    let event = protocol.PluginsCatalogEvent {
+        catalog, session_id: .Some(x.id.clone()), available_plugins_partial: if partial { .Some(true) } else { .None }, cleared_mutation_pending_keys: .None,
+    }
+    protocol.PluginsCatalogReadResult { event }
+}
+
+priv fn installed_plugin(p: mcp_files.Plugin, skills: Vec<protocol.PluginSkill>, servers: mcp_files.Catalog)
+    -> protocol.CatalogPlugin needs { ExtensionIo } fails { protocol.Fault } {
+    let owner = plugin_owner(p)
+    let m = extension_json(p.root,p.manifest)?
+    let ui: Option<protocol.PluginInterface> = try wire.decode<protocol.PluginInterface>(loose.member(m,"interface") ?? .Null)
+    let marketplace: Option<protocol.PluginMarketplace> = if p.marketplace is .Some(name) {
+        .Some(protocol.PluginMarketplace {
+            name: name.clone(), display_name: .None, category: .None, installation_policy: .None, authentication_policy: .None, source_hash: .None,
+        })
+    } else { .None }
+    let entry = protocol.CatalogPlugin {
+        id: p.id.clone(), name: p.name.clone(), display_name: p.display_name.clone(), description: p.description.clone(), scope: p.scope, discovery_kind: owner.discovery_kind,
+        enabled: p.enabled, root_dir: p.root.clone(), manifest_path: p.manifest.clone(), skills_path: p.skills[0].clone(), mcp_path: .None, app_path: .None,
+        version: p.version.clone(), author_name: config_core.either(ext_string(loose.member(m,"author") ?? .Null,"name"),ext_string(m,"author")), homepage: ext_string(m,"homepage"),
+        repository: ext_string(m,"repository"), license: ext_string(m,"license"), keywords: try wire.decode<Vec<str>>(loose.member(m,"keywords") ?? .Null),
+        interface_value: ui, marketplace, install_source: .None, installed_source_hash: .None, latest_source_hash: .None, update_available: .None, update_check_reason: .None,
+        skills: skills.clone(), mcp_servers: [], apps: [], warnings: [],
+    }
+    for s in servers.merged.winners {
+        if s.plugin is .Some(origin) && origin.id == p.id && origin.scope == p.scope { entry.mcp_servers.push(s.server.name.clone()) }
+    }
+    for f in servers.files {
+        if f.plugin_id == .Some(p.id.clone()) && f.plugin_scope == .Some(p.scope) {
+            entry.mcp_path = .Some(f.path.clone())
+            if f.parse_error is .Some(msg) { entry.warnings.push(msg.clone()) }
+        }
+    }
+    if entry.mcp_path.is_none() && config.is_confined_below(p.root,config.join(p.root,p.mcp_file)) && extension_file(config.join(p.root,p.mcp_file)) {
+        entry.mcp_path = .Some(config.join(p.root,p.mcp_file))
+    }
+    if (try extension_json(p.root,config.join(p.root,".cowork-plugin/install.json"))) is .Ok(install) {
+        entry.install_source = ext_string(install,"installSource")
+        if ext_string(install,"sourceHash") is .Some(hash) && wire.Format.Sha256Uri.holds(hash) { entry.installed_source_hash = .Some(hash.clone()) }
+    }
+    let apps = ext_string(m,"apps") ?? ".app.json"
+    if plugin_relative(apps) {
+        let file = config.join(p.root,apps)
+        if (try extension_json(p.root,file)) is .Ok(value) {
+            entry.app_path = .Some(file)
+            let records = config_core.object_of(loose.member(value,"apps") ?? value.clone()) ?? Map.new()
+            let keys = [name.clone() for name in records.keys_view()]
+            keys.sort()
+            for key in keys {
+                if key.trim() == "" || entry.apps.len() >= 256 { continue }
+                let raw = records.get_cloned(key) ?? .Null
+                entry.apps.push(protocol.PluginApp {
+                    id: key.clone(), display_name: ext_string(raw,"displayName") ?? key.clone(), description: ext_string(raw,"description"), auth_type: ext_string(raw,"authType"),
+                })
+            }
+        }
+    }
+    entry
+}
+
+fn plugin_relative(raw: str) -> bool {
+    raw.len() <= 1024 && raw != "" && !raw.starts_with("/") && !raw.contains(":") && !raw.contains("\\") && !raw.contains("\0")
+        && !raw.split("/").any({ part => part == ".." })
+}
+
+fn Extensions.plugin_read(x: Extensions, id: str, scope: Option<protocol.InstallScope>) -> protocol.PluginsReadResult needs { ExtensionIo } fails { protocol.Fault } {
+    let event = protocol.PluginDetailEvent { session_id: .Some(x.id.clone()), plugin: .None }
+    let cat = x.plugin_catalog()?.event.catalog
+    for row in cat.plugins {
+        if row.id == id && (scope.is_none() || scope == .Some(row.scope)) {
+            event.plugin = .Some(.Ok(row.clone()))
+            return protocol.PluginsReadResult { event }
+        }
+    }
+    if scope.is_none() {
+        for row in cat.available_plugins { if row.id == id { event.plugin = .Some(.Failed(row.clone())); break } }
+    }
+    protocol.PluginsReadResult { event }
+}
+
+@derive(Copy)
+enum PluginEdit { Enable, Disable, Delete }
+
+fn Extensions.plugin_edit(x: Extensions, p: protocol.PluginsReadParams, change: PluginEdit) -> protocol.PluginOrCatalogEventsResult
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let plugin = x.named_plugin(p.plugin_id,p.scope) ?? fail harness.invalid("Plugin not found.")
+    let key = plugin.id.clone()
+    if change is .Delete {
+        // A marketplace can name nested folders. Never remove a shared directory or
+        // the marketplace itself in response to a plugin id.
+        let (dir,leaf) = extension_parts(plugin.root)?
+        if dir != x.plugin_root(plugin.scope) || leaf != key || !config.is_confined_below(dir,plugin.root) || extension_manifest(plugin.root) != .Some(plugin.manifest.clone()) {
+            fail extension_error("This plugin is managed outside the installation directory.")
+        }
+        remove_installation(plugin.root)?
+    }
+    let on = change is .Enable
+    let clear = change is .Delete
+    mcp_files.change_overrides(x.cfg.dirs,plugin.scope) { mut o =>
+        if clear {
+            let _ = o.plugins.shift_remove(key)
+            let prefix = "$key:"
+            for k in [name.clone() for name in o.skills.keys_view()] { if k.starts_with(prefix) { let _ = o.skills.shift_remove(k) } }
+            for k in [name.clone() for name in o.mcp_servers.keys_view()] { if k.starts_with(prefix) { let _ = o.mcp_servers.shift_remove(k) } }
+            if mcp_core.default_plugin(key) is .Some(id) && !o.removed_defaults.contains(id) { o.removed_defaults.push(id.clone()) }
+        } else {
+            o.plugins.insert(key.clone(),on)
+        }
+    } catch { e => fail extension_error(e.message) }
+    x.plugin_change_events()?
+}
+
+fn Extensions.plugin_change_events(x: Extensions) -> protocol.PluginOrCatalogEventsResult needs { ExtensionIo } fails { protocol.Fault } {
+    let plugins = x.plugin_catalog()?.event
+    let skills = x.skills_catalog()?.event
+    let list = x.skills_event(skills.catalog.installations)
+    let mcp = x.mcp_snapshot().event
+    protocol.PluginOrCatalogEventsResult { events: [.PluginsCatalog(plugins),.SkillsCatalog(skills),.SkillsList(list),.McpServers(mcp)] }
+}
+
+fn Extensions.plugin_installed_events(x: Extensions) -> protocol.PluginOrSkillsEventsResult needs { ExtensionIo } fails { protocol.Fault } {
+    let plugins = x.plugin_catalog()?.event
+    let skills = x.skills_catalog()?.event
+    let list = x.skills_event(skills.catalog.installations)
+    let mcp = x.mcp_snapshot().event
+    protocol.PluginOrSkillsEventsResult { events: [.PluginsCatalog(plugins),.SkillsCatalog(skills),.SkillsList(list),.McpServers(mcp)] }
+}

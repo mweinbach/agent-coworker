@@ -1,0 +1,36 @@
+/// The host decides what a turn can call. Model and provider settings cannot give a session
+/// a filesystem grant, a shell, workspace trust or an additional MCP server.
+namespace harness
+
+pub struct ToolAccess {
+    pub ctx: tool_core.Context,
+    pub prompt: str = "",
+    pub features: tool_catalog.Features = tool_catalog.Features {},
+    pub runtime: Option<runtime_core.Runtime> = .None,
+    pub servers: Option<mcp.Setup> = .None,
+}
+
+pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { protocol.Fault } {
+    let ctx = tool_core.Context.local(home.cwd, home.root)
+    ctx.cowork_home = home.root.clone()
+    ctx.uploads = j.record.data.uploads_directory.clone() ?? config.join(home.cwd,"uploads")
+    ctx.output = j.record.data.output_directory.clone() ?? config.join(home.cwd,"output")
+    ctx.session_id = j.record.session_id.clone()
+    ctx.provider = j.record.data.provider.text().clone()
+    ctx.model = j.record.data.model.clone()
+    ctx.read_roots = [home.cwd.clone()]
+    ctx.strictness.yolo = home.sandboxed_writes
+    ctx.can_ask = !j.no_tools
+    ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.local_tools { .None } else {
+        .Some(["read","write","edit","grep","glob","AskUserQuestion"])
+    }
+    ctx.workflows_enabled = home.local_tools && !j.no_tools
+    apply_child_rules(j,mut ctx)?
+    let features = tool_catalog.Features {
+        threads: home.local_tools && ctx.is_root && !j.no_tools,
+        agents: home.local_tools && ctx.is_root && !j.no_tools,
+        mcp: home.enable_mcp && j.record.data.enable_mcp && !j.no_tools &&
+            (ctx.is_root || (ctx.allowed_mcp_servers is .Some(ids) && !ids.is_empty())),
+    }
+    ToolAccess { ctx, features }
+}

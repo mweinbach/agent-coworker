@@ -1,0 +1,207 @@
+/// The snapshot and metadata use Rust's v1 tar_gz records. Differences by design:
+/// one configured store with no ambient temporary fallback, smaller eager decode limits,
+/// regular files and real directories only. Links and special entries reject a capture
+/// or restore before publishing. The root scratchpad and recovery folders are excluded
+/// like Rust. Never replace the server's database, workspace configuration or Git host.
+namespace harness
+
+priv const MAX_BACKUP_ITEMS: u64 = 8192
+priv const MAX_BACKUP_FILE: u64 = 16 * 1024 * 1024
+priv const MAX_BACKUP_CONTENT: u64 = 32 * 1024 * 1024
+priv const MAX_BACKUP_TAR: u64 = 64 * 1024 * 1024
+const MAX_BACKUP_GZ: u64 = 48 * 1024 * 1024
+priv const MAX_BACKUP_PATHS: u64 = 2 * 1024 * 1024
+
+struct BackupFile {
+    path: str,
+    kind: protocol.WorkspaceBackupDeltaFileKind,
+    mode: u32,
+    contents: Vec<u8> = [],
+}
+
+struct BackupImage {
+    files: Vec<BackupFile> = [],
+    paths: u64 = 0,
+    bytes: u64 = 0,
+}
+
+fn backup_reserved(name: str) -> bool {
+    let key = std.text.lower(name)
+    key == ".modelscratchpad" || key == ".git" || key == ".cowork" || key.starts_with(".restore-rollback-")
+}
+
+fn backup_recovery(name: str) -> bool { std.text.lower(name).starts_with(".restore-rollback-") }
+
+priv fn safe_member(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 2048 || raw.starts_with("/") || raw.ends_with("/") { return false }
+    let parts = raw.split("/")
+    if parts.len() > 48 { return false }
+    for piece in parts { if !managed_leaf(piece) { return false } }
+    !backup_reserved(parts[0])
+}
+
+priv fn BackupImage.check_size(im: BackupImage, rel: str, bytes: u64) fails { protocol.Fault } {
+    if !safe_member(rel) { fail invalid("Invalid or reserved backup member.") }
+    if im.files.len() >= MAX_BACKUP_ITEMS || im.paths + rel.len() > MAX_BACKUP_PATHS {
+        fail invalid("Too many files or path components in this backup.")
+    }
+    if bytes > MAX_BACKUP_FILE || im.bytes + bytes > MAX_BACKUP_CONTENT {
+        fail invalid("Checkpoint limit is 16 MiB per file and 32 MiB per workspace.")
+    }
+}
+
+priv fn BackupImage.add_file(mut im: BackupImage, move f: BackupFile) fails { protocol.Fault } {
+    im.check_size(f.path,f.contents.len())?
+    im.paths += f.path.len()
+    im.bytes += f.contents.len()
+    im.files.push(move f)
+}
+
+fn backup_workspace(root: str) -> BackupImage needs { ManagementFiles } fails { protocol.Fault } {
+    let im = BackupImage {}
+    backup_visit(root,"",.None,true,mut im)?
+    im
+}
+
+/// An older directory-format backup needs a bounded walk for size reporting,
+/// but listing the workspace must never read all of its saved file contents.
+fn backup_directory_bytes(root: str) -> u64 needs { ManagementFiles } fails { protocol.Fault } {
+    let stats = BackupImage {}
+    backup_visit(root,"",.None,false,mut stats)?
+    stats.bytes
+}
+
+/// Siblings in UTF-8 order, pre-order traversal. No open follows a directory entry or link.
+/// Charge each directory before descending and cap both path lengths and recursion depth.
+fn backup_visit_after_restore(root: str, stage: str, mut im: BackupImage) needs { ManagementFiles } fails { protocol.Fault } {
+    backup_visit(root,"",.Some(stage.clone()),true,mut im)?
+}
+
+priv fn backup_visit(root: str, prefix: str, ignore: Option<str>, capture: bool, mut im: BackupImage) needs { ManagementFiles } fails { protocol.Fault } {
+    let dir = if prefix.is_empty() { root.clone() } else { config.join(root,prefix) }
+    let names = managed_names(root,dir,MAX_BACKUP_ITEMS+16)?
+    for name in names {
+        if prefix.is_empty() {
+            if ignore == .Some(config.join(root,name)) { continue }
+            if backup_recovery(name) { fail invalid("Resolve the interrupted restore before editing backups.") }
+            if backup_reserved(name) { continue }
+        }
+        if !managed_leaf(name) { fail invalid("Invalid name in a backup directory.") }
+        let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        im.check_size(rel,0)?
+        let path = config.join(root,rel)
+        managed_path(root,path)?
+        let .Some(meta) = managed_stat(path)? else { fail invalid("A workspace entry moved while checkpointing.") }
+        let mode = meta.mode.to_u32() & 0o777
+        match meta.kind {
+            .Dir => {
+                im.add_file(BackupFile { path: rel.clone(), kind: .Directory, mode })?
+                backup_visit(root,rel,.None,capture,mut im)?
+            }
+            .File => {
+                im.check_size(rel,meta.len)?
+                if !capture {
+                    if meta.nlink != 1 { fail invalid("Linked files cannot be counted in directory backups.") }
+                    im.add_file(BackupFile { path: rel, kind: .File, mode })?
+                    im.bytes += meta.len
+                    continue
+                }
+                let contents = managed_bytes(root,path,meta.len)?
+                if (try std.sys.Fs.lstat(path)) != .Ok(meta) { fail invalid("A file changed while creating the checkpoint.") }
+                im.add_file(BackupFile { path: rel, kind: .File, mode, contents })?
+            }
+            _ => fail invalid("Backups require regular files and directories without symbolic links.")
+        }
+    }
+}
+
+fn BackupFile.hash(file: BackupFile) -> str {
+    if file.kind is .Directory { return "" }
+    std.enc.hex_32(std.crypto.sha256(file.contents))
+}
+
+/// Rust's session-backup-workspace-v3 digest includes file mode as well as content.
+fn BackupImage.fingerprint(im: BackupImage) -> str {
+    let input = "session-backup-workspace-v3\n"
+    for file in im.files {
+        let path = std.json.encode(file.path)
+        if file.kind is .Directory { input.push("[\"directory\",${path},${file.mode}]\n") }
+        else { input.push("[\"file\",${path},${file.mode},\"${file.hash()}\"]\n") }
+    }
+    management_hash(input)
+}
+
+priv fn invalid_image() -> protocol.Fault {
+    invalid("Snapshot is damaged, exceeds the backup budget, or contains unsupported entries.")
+}
+
+fn BackupImage.pack(im: BackupImage) -> Vec<u8> fails { protocol.Fault } {
+    let writer = tar.Writer.new()
+    let archive: Vec<u8> = []
+    for file in im.files {
+        let h = if file.kind is .Directory { tar.Header.dir(file.path) } else { tar.Header.file(file.path,file.contents.len()) }
+        h.mode = file.mode & 0o777
+        writer.write_entry(h,file.contents,mut archive) catch { _ => fail invalid_image() }
+        if archive.len() > MAX_BACKUP_TAR-1024 { fail invalid_image() }
+    }
+    writer.finish(mut archive) catch { _ => fail invalid_image() }
+    let packed = std.compress.gzip.compress(archive)
+    if packed.len() > MAX_BACKUP_GZ { fail invalid_image() }
+    packed
+}
+
+/// Parse into a bounded in-memory image before any filesystem change. Never stage raw
+/// names, entries with duplicate leaves, links, device nodes or privilege bits.
+fn unpack_backup(packed: [u8]) -> BackupImage fails { protocol.Fault } {
+    if packed.len > MAX_BACKUP_GZ { fail invalid_image() }
+    let raw = std.compress.gzip.decompress(packed,MAX_BACKUP_TAR) catch { _ => fail invalid_image() }
+    let opts = tar.Options.extract()
+    opts.max_entry_bytes = MAX_BACKUP_FILE
+    opts.max_tracked_paths = MAX_BACKUP_ITEMS * 2
+    opts.max_tracked_path_bytes = MAX_BACKUP_PATHS * 2
+    opts.max_path_bytes = 2048
+    let reader = tar.Reader.with_options(opts)
+    reader.push(raw)
+    reader.finish()
+    let im = BackupImage {}
+    let current: Option<BackupFile> = .None
+    loop {
+        let part = reader.next() catch { _ => fail invalid_image() }
+        match part {
+            .Entry(h) => {
+                let path = h.path.clone()
+                if h.kind is .Directory && path.ends_with("/") { path = path[0..path.len()-1].clone() }
+                if !(h.kind is .Regular || h.kind is .Directory) || !h.link.is_empty() || h.size > MAX_BACKUP_FILE {
+                    fail invalid_image()
+                }
+                im.check_size(path,h.size)?
+                current = .Some(BackupFile {
+                    path, kind: if h.kind is .Directory { .Directory } else { .File }, mode: h.mode & 0o777,
+                })
+            }
+            .Data { at, len } => {
+                let .Some(file) = move current else { fail invalid_image() }
+                if file.contents.len() + len > MAX_BACKUP_FILE { fail invalid_image() }
+                for byte in reader.buffer()[at..at+len] { file.contents.push(byte) }
+                current = .Some(move file)
+            }
+            .EntryEnd => {
+                let .Some(file) = move current else { fail invalid_image() }
+                im.add_file(move file)?
+                current = .None
+            }
+            .End => break
+            .NeedMore => fail invalid_image()
+        }
+    }
+    reader.expect_end() catch { _ => fail invalid_image() }
+    // Rust fingerprints a sorted depth-first walk. A valid external tar may use a
+    // different order. NUL cannot occur in a member and sorts before any sibling.
+    im.files.sort_by { a,b => a.path.replace("/","\0").cmp(b.path.replace("/","\0")) }
+    im
+}
+
+fn open_backup_snapshot(dir: str, path: str) -> BackupImage needs { ManagementFiles } fails { protocol.Fault } {
+    let archive = managed_bytes(dir,config.join(dir,path),MAX_BACKUP_GZ)?
+    unpack_backup(archive)?
+}

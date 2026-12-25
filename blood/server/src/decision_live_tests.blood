@@ -1,0 +1,31 @@
+namespace server
+
+test "only a subscriber that has received the pending request can answer, and first reply wins" {
+    let registry = Clients {}
+    registry.live.insert("thread",Active { id: "t1" })
+    let peer = Peer { initialized: true, ready: true }
+    let result: Result<std.json.Value,protocol.Fault> = .Ok(loose.flag(true))
+    assert offer(mut registry,"thread","q","approval-frame")
+    assert !decide(mut registry,peer,"q",result)
+    follow(mut peer,"thread",12)
+    assert !decide(mut registry,peer,"q",result)
+    let .Some(ask) = pending(registry,"thread",.None) else { assert false; return }
+    assert ask.id == "q" && ask.frame == "approval-frame"
+    peer.watches[0].question = .Some(ask.id.clone())
+    assert pending(registry,"thread",peer.watches[0].question).is_none()
+    assert !decide(mut registry,peer,"another",result)
+    let http = peer.clone()
+    http.http = true
+    assert !decide(mut registry,http,"q",result)
+    assert decide(mut registry,peer,"q",result)
+    assert !decide(mut registry,peer,"q",result)
+    assert pending(registry,"thread",.None).is_none()
+    assert decision_for(mut registry,"thread","q") is .Some(.Ok(value)) && value == loose.flag(true)
+    assert decision_for(mut registry,"thread","q").is_none()
+    registry.live.insert("thread",Active { id: "t2" })
+    assert offer(mut registry,"thread","fresh","rpc")
+    assert !decide(mut registry,peer,"q",result)
+    assert interrupt(mut registry,protocol.TurnInterruptParams { thread_id: "thread", turn_id: .Some("t2"), include_subagents: .None })
+    assert pending(registry,"thread",.None).is_none()
+    assert !decide(mut registry,peer,"fresh",result)
+}

@@ -1,0 +1,539 @@
+/// A brand new, private home. No runtime search, inherited environment or network.
+namespace server
+
+priv fn settings_home(root: str) -> harness.Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = config.canonicalize(root)
+    let cwd = config.join(parent, "work")
+    std.sys.Fs.create_dir(cwd)?
+    let paths = config.CoworkPaths.of_home(config.join(parent, "private"))
+    paths.create()?
+    harness.Home {
+        root: paths.root.clone(), cwd, provider: .Openai, model: "gpt-5.4",
+        profile: .Some(harness.Profile { paths: .Some(paths) }),
+    }
+}
+
+priv fn settings_call(home: harness.Home, method: str, json: str) -> protocol.Reply needs { ProviderEffects } fails { protocol.Fault } {
+    let body = std.json.Value.parse(json) catch { _ => fail harness.invalid("Bad fixture.") }
+    provider_params("cowork/${method}", .Some(body.clone()))?
+    let typed = protocol.Request.of("cowork/${method}", .Some(body))?
+    provider_route(home, typed, "workspace-id")? ?? fail protocol.Fault.new(-32601, "Missing method.")
+}
+
+priv fn setting(home: harness.Home, method: str, json: str) -> protocol.Reply needs { ProviderEffects } fails { protocol.Fault } {
+    settings_call(home, "provider/${method}", json)?
+}
+
+priv fn provider_env_test(root: str) -> config.CoworkPaths {
+    config.CoworkPaths.of_home(config.join(root, "private"))
+}
+
+test "only the server may activate settings and choose the store" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("rpc-provider")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let write = r#"{"provider":"openai","methodId":"api_key","apiKey":"fictional"}"#
+            let other = home.clone()
+            other.root = home.cwd.clone()
+            let mixed = home.clone()
+            mixed.profile = .Some(harness.Profile { paths: .Some(paths.clone()), saved: .Some(config.ConnectionStore.empty()) })
+            assert (try setting(mixed, "auth/setApiKey", write)).is_err()
+            assert (try setting(offline_home(), "auth/setApiKey", write)).is_err()
+            assert (try setting(other, "auth/setApiKey", write)).is_err()
+            assert (try setting(home, "auth/setApiKey", r#"{"cwd":"/outside","provider":"openai","methodId":"api_key","apiKey":"fictional"}"#)).is_err()
+            assert (try setting(home, "customModel/add", r#"{"cwd":"/outside","provider":"openai","modelId":"other"}"#)).is_err()
+            assert (try settings_call(home, "connectors/openai-native/list", r#"{"cwd":"/outside"}"#)).is_err()
+            assert !(std.sys.Fs.exists(paths.connections_file) ?? false)
+            let .ProviderAuthSetApiKey(result) = setting(home,"auth/setApiKey",write)? else { assert false; return }
+            assert result.event.ok && result.event.session_id == .Some("workspace-id") && result.event.mode == .Some(.ApiKey)
+            assert config.read_connections(paths)?.api_key(.Openai) == .Some("fictional")
+            let .ProviderStatusRefresh(status) = setting(home,"status/refresh","{}")? else { assert false; return }
+            let row = status.event.providers[protocol.ProviderId.Openai.index()]
+            assert row.authorized && !row.verified && row.mode == .ApiKey
+            assert !wire.encode<protocol.ProviderStatusRefreshResult>(status).contains("fictional")
+            let .ProviderAuthLogout(out) = setting(home,"auth/logout",r#"{"provider":"openai"}"#)? else { assert false; return }
+            assert out.event.ok && config.read_connections(paths)?.api_key(.Openai).is_none()
+        }
+    }
+}
+
+test "API keys, OAuth methods and structured credentials are not interchangeable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-fields")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let .ProviderAuthSetApiKey(key) = setting(home, "auth/setApiKey", r#"{"provider":"openai","methodId":"api_key","apiKey":"fixture-provider-key"}"#)? else { assert false; return }
+            assert key.event.ok
+            let .ProviderAuthSetConfig(wrong) = setting(home, "auth/setConfig", r#"{"provider":"openai","methodId":"api_key","values":{}}"#)? else { assert false; return }
+            assert !wrong.event.ok && config.read_connections(paths)?.api_key(.Openai) == .Some("fixture-provider-key")
+            let .ProviderAuthSetApiKey(oauth) = setting(home,"auth/setApiKey",r#"{"provider":"codex-cli","methodId":"oauth_cli","apiKey":"never-saved"}"#)? else { assert false; return }
+            assert !oauth.event.ok
+            let .ProviderAuthSetConfig(aws) = setting(home, "auth/setConfig", r#"{"provider":"bedrock","methodId":"aws_keys","values":{"accessKeyId":"test-access","secretAccessKey":"test-secret","region":"us-west-2"}}"#)? else { assert false; return }
+            assert aws.event.ok && aws.event.mode == .Some(.Credentials)
+            let .ProviderStatusRefresh(status) = setting(home,"status/refresh",r#"{"refreshBedrockDiscovery":true}"#)? else { assert false; return }
+            let said = wire.encode<protocol.ProviderStatusRefreshResult>(status)
+            assert !said.contains("test-secret") && !said.contains("fixture-provider-key")
+            let .ProviderAuthSetApiKey(source) = setting(home, "auth/setApiKey",r#"{"provider":"opencode-go","methodId":"api_key","apiKey":"fake-go"}"#)? else { assert false; return }
+            assert source.event.ok
+            let pair = r#"{"provider":"opencode-zen","sourceProvider":"opencode-go"}"#
+            let .ProviderAuthCopyApiKey(copy) = setting(home,"auth/copyApiKey",pair)? else { assert false; return }
+            assert copy.event.ok && config.read_connections(paths)?.api_key(.OpencodeZen) == .Some("fake-go")
+            let .ProviderAuthCopyApiKey(again) = setting(home,"auth/copyApiKey",pair)? else { assert false; return }
+            assert !again.event.ok
+            let .ProviderAuthCopyApiKey(cross) = setting(home,"auth/copyApiKey",r#"{"provider":"openai","sourceProvider":"opencode-go"}"#)? else { assert false; return }
+            assert !cross.event.ok && config.read_connections(paths)?.api_key(.Openai) == .Some("fixture-provider-key")
+        }
+    }
+}
+
+test "subscriptions never enter settings, even as another service's key, a field or pasted code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-refusals")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let token = "sk-ant-oat01-refused-fixture"
+            for name in ["google", "anthropic", "openai"] {
+                let .ProviderAuthSetApiKey(answer) = setting(home,"auth/setApiKey","{\"provider\":\"${name}\",\"methodId\":\"api_key\",\"apiKey\":\"${token}\"}")? else { assert false; return }
+                assert !answer.event.ok && !answer.event.message.contains(token)
+            }
+            assert (try setting(home, "auth/setApiKey", r#"{"provider":"claude-sdk","methodId":"api_key","apiKey":"fixture-key"}"#)).is_err()
+            assert (try setting(home, "auth/setConfig", r#"{"provider":"bedrock","methodId":"api_key","values":{"apiKey":"sk-ant-oat01-test","region":"us-west-2"}}"#)).is_err()
+            assert (try setting(home, "auth/callback", r#"{"provider":"codex-cli","methodId":"oauth_cli","code":"never-print"}"#)).is_err()
+            assert (try setting(home, "auth/authorize", r#"{"provider":"codex-cli","methodId":"oauth_cli"}"#)).is_err()
+            assert (try setting(home, "auth/callback", r#"{"provider":"codex-cli","methodId":"oauth_cli"}"#)).is_err()
+            assert !(std.sys.Fs.exists(paths.connections_file) ?? false)
+            let .ProviderAuthMethodsRead(methods) = setting(home,"authMethods/read","{}")? else { assert false; return }
+            let .Some(all) = methods.event.methods.get_view("claude-sdk") else { assert false; return }
+            assert all.len() == 1 && all[0].kind == .Oauth && all[0].fields.is_none()
+        }
+    }
+}
+
+priv fn in_catalog(event: protocol.ProviderCatalogEvent, p: protocol.ProviderId, id: str) -> Option<protocol.CatalogModel> {
+    for row in event.all {
+        if row.id != p { continue }
+        for m in row.models { if m.id == id { return .Some(m.clone()) } }
+    }
+    .None
+}
+
+test "an edit returns the saved catalog on the same workspace and survives another Home" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-choices")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let input = r#"{"provider":"openai","modelId":" fixture/model "}"#
+            let .ProviderCustomModelAdd(added) = setting(home,"customModel/add",input)? else { assert false; return }
+            let .Some(before) = in_catalog(added.event,.Openai,"fixture/model") else { assert false; return }
+            assert before.enabled != .Some(false) && added.event.session_id == .Some("workspace-id")
+            let patch = r#"{"provider":"openai","models":[{"id":"fixture/model","enabled":false}]}"#
+            let .ProviderModelSetEnabled(changed) = setting(home,"model/setEnabled",patch)? else { assert false; return }
+            assert in_catalog(changed.event,.Openai,"fixture/model") is .Some(m) && m.enabled == .Some(false)
+            let .ProviderCatalogRead(saved) = setting(home,"catalog/read",r#"{"provider":"openai","refresh":true}"#)? else { assert false; return }
+            assert saved.event.all.len() == protocol.ALL_PROVIDERS.len()
+            assert in_catalog(saved.event,.Openai,"fixture/model") is .Some(m) && m.enabled == .Some(false)
+            let compaction = r#"{"provider":"google","model":"gemini-test","compaction":"auto"}"#
+            let .ProviderModelSetCompaction(change) = setting(home, "model/setCompaction", compaction)? else { assert false; return }
+            assert change.event.session_id == .Some("workspace-id")
+            assert config.saved_compaction(paths.root,.Google,"gemini-test") == .Auto
+            let _ = setting(home, "model/resetEnabled", r#"{"provider":"google"}"#)?
+            assert config.saved_compaction(paths.root,.Google,"gemini-test") == .Disabled
+            let .ProviderModelResetEnabled(reset) = setting(home, "model/resetEnabled", r#"{"provider":"openai"}"#)? else { assert false; return }
+            assert in_catalog(reset.event,.Openai,"fixture/model") is .Some(m) && m.enabled != .Some(false)
+            let .ProviderCustomModelDelete(deleted) = setting(home, "customModel/delete", input)? else { assert false; return }
+            assert in_catalog(deleted.event,.Openai,"fixture/model").is_none()
+            assert !config.read_custom_models(paths)?.has(.Openai,"fixture/model")
+        }
+    }
+}
+
+test "hostile model IDs and oversized batches fail atomically" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-ids")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let items = [r#"{"id":"m","enabled":false}"# for _ in 0..257]
+            let huge = "{\"provider\":\"openai\",\"models\":[${std.text.join(items,",")}]}"
+            assert (try setting(home, "model/setEnabled", huge)).is_err()
+            for text in [
+                r#"{"provider":"openai","models":[{"id":"one","enabled":true},{"id":"bad\u0000name","enabled":true}]}"#,
+                r#"{"provider":"openai","models":[{"id":"   ","enabled":true}]}"#,
+                r#"{"provider":"lmstudio","models":[{"id":"a","enabled":true}]}"#,
+            ] {
+                assert (try setting(home,"model/setEnabled",text)).is_err()
+            }
+            assert (try setting(home, "customModel/add", r#"{"provider":"claude-sdk","modelId":"any"}"#)).is_err()
+            assert (try setting(home, "model/setCompaction", r#"{"provider":"openai","model":"gpt-5.4","compaction":"auto"}"#)).is_err()
+            assert config.read_model_preferences(paths)?.providers.is_empty() && config.read_custom_models(paths)?.providers.is_empty()
+        }
+    }
+}
+
+test "a URL hint is never an authority, even on loopback, with a refresh and a saved key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-policy")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let _ = setting(home,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"fixture-key"}"#)?
+            let .Some(p) = home.profile else { assert false; return }
+            let active = p.clone()
+            active.enabled = [.Openai]
+            home.profile = .Some(active)
+            let .ProviderCapabilitiesCheck(static) = setting(home,"capabilities/check", r#"{"refresh":true,"provider":"openai","baseUrl":"http://127.0.0.1:1/v1"}"#)? else { assert false; return }
+            assert static.capabilities.source == .StaticClassifier && static.capabilities.checked_at_ms.is_none()
+            assert (try setting(home,"lmstudio/local/status",r#"{"baseUrl":"https://example.com"}"#)).is_err()
+            assert (try setting(home,"lmstudio/local/start",r#"{"baseUrl":"http://127.0.0.1:1234@evil.example"}"#)).is_err()
+            let .ProviderLmstudioLocalStatus(local) = setting(home,"lmstudio/local/status","{}")? else { assert false; return }
+            assert !local.status.running && !local.status.can_auto_start && local.status.cli_path.is_none()
+            let .ProviderRuntimeUpdate(app) = setting(home,"runtime/update",r#"{"provider":"claude-sdk","force":true}"#)? else { assert false; return }
+            assert !app.status.available && app.status.command.is_none()
+            let .ConnectorsOpenaiNativeList(apps) = settings_call(home, "connectors/openai-native/list", "{}")? else { assert false; return }
+            assert !apps.event.authenticated && apps.event.connectors.is_empty()
+            assert (try settings_call(home,"connectors/openai-native/setEnabled",r#"{"connectorId":"x.enabled","enabled":true}"#)).is_err()
+        }
+    }
+}
+
+/// Only a shell in this temporary home is used. It understands app-server framing and
+/// never reads a real profile. Raw JSON and credentials never go to a test log.
+priv const ACCOUNT_SERVER: str = r#"
+[ "$CODEX_HOME" = "$PWD/auth/codex-cli" ] || exit 53
+[ -z "$OPENAI_API_KEY" ] && [ -z "$CODEX_API_KEY" ] || exit 54
+answer() { printf '{"id":%s,"result":%s}\n' "$seq" "$1"; }
+while IFS= read -r line; do
+  seq=${line#\{\"id\":}; seq=${seq%%,*}
+  case "$line" in
+    *'"method":"initialized"'*) ;;
+    *account/login/start*)
+      answer '{"type":"chatgpt","loginId":"one","authUrl":"https://example.test/authorize"}'
+      printf '%s\n' '{"method":"account/login/completed","params":{"loginId":"one","success":true}}' ;;
+    *account/read*) answer '{"account":{"type":"chatgpt","email":"no-return@example.test","planType":"plus"}}' ;;
+    *account/logout*) answer '{}' ;;
+    *config/value/write*) case "$line" in
+        *apps.calendar.enabled*) printf yes > changed; answer '{}' ;;
+        *) exit 55 ;;
+      esac ;;
+    *config/read*) if [ -f changed ]; then answer '{"config":{"apps":{"calendar":{"enabled":false}}}}'; else answer '{}'; fi ;;
+    *mcpServerStatus/list*) answer '{"data":[]}' ;;
+    *app/list*) answer '{"data":[{"id":"calendar","name":"Calendar"}]}' ;;
+    *) answer '{}' ;;
+  esac
+done
+"#
+
+priv fn app_fixture(tmp: str) -> harness.Home needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let h = settings_home(tmp)?
+    let codex = providers.Codex {
+        command: "/bin/sh", args: ["-c", ACCOUNT_SERVER.clone()], version: "fixture", home: h.root.clone(),
+        profile: .Own, setup: codex_app_server.Setup { cwd: h.cwd.clone() },
+        env: std.sys.EnvMap.from([("HOME", h.root.clone()), ("PATH", "/bin:/usr/bin"), ("OPENAI_API_KEY", "must-be-stripped")])?,
+    }
+    let .Some(p) = h.profile else { return h }
+    h.profile = .Some(harness.Profile {
+        paths: p.paths.clone(), programs: providers.Programs { codex: .Some(codex) }, enabled: [.CodexCli], connectors: true,
+    })
+    h
+}
+
+test "the Codex challenge stays alive for one matching callback and never returns account details" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-codex")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = app_fixture(tmp.path())?
+            let login = r#"{"provider":"codex-cli","methodId":"oauth_cli"}"#
+            let .ProviderAuthAuthorize(start) = setting(home, "auth/authorize", login)? else { assert false; return }
+            let .ProviderAuthChallenge { challenge, session_id, .. } = start.event else { assert false; return }
+            assert challenge.url == .Some("https://example.test/authorize") && session_id == .Some("workspace-id")
+            assert ProviderLogins.pending("workspace-id")
+            let .ProviderStatusRefresh(waiting) = setting(home, "status/refresh","{}")? else { assert false; return }
+            assert waiting.event.providers[protocol.ProviderId.CodexCli.index()].mode == .OauthPending
+            let other = protocol.ProviderAuthCallbackParams { provider: .CodexCli, method_id: "oauth_cli", cwd: .None, code: .None }
+            assert (try provider_route(home, .ProviderAuthCallback(other), "another-workspace")).is_err()
+            assert ProviderLogins.pending("workspace-id")
+            assert (try setting(home,"auth/callback",r#"{"provider":"codex-cli","methodId":"oauth_cli","code":"pasted-code"}"#)).is_err()
+            let .ProviderAuthCallback(answer) = setting(home,"auth/callback",login)? else { assert false; return }
+            assert answer.event.ok && answer.event.mode == .Some(.Oauth)
+            assert !wire.encode<protocol.ProviderAuthResult>(answer).contains("no-return@example.test")
+            assert (try setting(home,"auth/callback",login)).is_err()
+            let .ProviderStatusRefresh(rows) = setting(home,"status/refresh","{}")? else { assert false; return }
+            let row = rows.event.providers[protocol.ProviderId.CodexCli.index()]
+            assert row.authorized && row.verified && row.mode == .Oauth
+            let _ = setting(home, "auth/authorize", login)?
+            let .ProviderAuthLogout(out) = setting(home, "auth/logout",r#"{"provider":"codex-cli"}"#)? else { assert false; return }
+            assert out.event.ok && (try setting(home, "auth/callback", login)).is_err()
+            assert !ProviderLogins.logins().has_codex_account
+        }
+    }
+}
+
+test "the private Codex is the only owner of the connector list and config changes" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-connectors")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = app_fixture(tmp.path())?
+            let prefix = "connectors/openai-native"
+            let .ConnectorsOpenaiNativeList(first) = settings_call(home,"${prefix}/list","{}")? else { assert false; return }
+            assert first.event.authenticated && first.event.enabled_connector_ids == ["calendar"]
+            let .ConnectorsOpenaiNativeRefresh(fresh) = settings_call(home,"${prefix}/refresh","{}")? else { assert false; return }
+            assert fresh.event.session_id == "workspace-id" && fresh.event.connectors.len() == 1
+            let input = r#"{"connectorId":"calendar","enabled":false}"#
+            let .ConnectorsOpenaiNativeSetEnabled(last) = settings_call(home,"${prefix}/setEnabled",input)? else { assert false; return }
+            assert last.event.authenticated && last.event.enabled_connector_ids.is_empty() && !last.event.connectors[0].is_enabled
+            assert std.sys.Fs.exists(config.join(home.root, "changed"))?
+            assert !std.sys.Fs.exists(config.join(home.cwd, "changed"))?
+        }
+    }
+}
+
+test "Claude status is from the explicitly installed CLI and only returns a boolean" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-claude")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let .Some(p) = home.profile else { assert false; return }
+            let cli = providers.ClaudeCode {
+                command: "/bin/sh", args: ["-c", r#"
+                    [ "$HOME" = "$PWD" ] || exit 3
+                    [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 4
+                    [ "$1" = --setting-sources ] && [ "$2" = '' ] && [ "$3" = auth ] && [ "$4" = status ] || exit 5
+                    printf '%s\n' '{"loggedIn":true,"email":"fixture@no-return.test","authMethod":"claude.ai"}'
+                "#, "fake-claude"], version: "fixture", home: home.root.clone(), cwd: home.cwd.clone(),
+                env: std.sys.EnvMap.from([("ANTHROPIC_API_KEY","made-up")])?,
+            }
+            home.profile = .Some(harness.Profile {
+                paths: p.paths.clone(), enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(cli.clone()) },
+            })
+            let request = r#"{"provider":"claude-sdk","methodId":"oauth_client"}"#
+            let .ProviderAuthAuthorize(began) = setting(home,"auth/authorize",request)? else { assert false; return }
+            assert began.event is .ProviderAuthChallenge { challenge, .. } && challenge.url.is_none() && challenge.command.is_none()
+            let .ProviderAuthCallback(end) = setting(home,"auth/callback",request)? else { assert false; return }
+            assert end.event.ok && !end.event.message.contains("fixture@")
+            let .ProviderStatusRefresh(status) = setting(home,"status/refresh","{}")? else { assert false; return }
+            let row = status.event.providers[protocol.ProviderId.ClaudeSdk.index()]
+            assert row.authorized && row.verified && row.mode == .Oauth && row.account.is_none()
+            assert !wire.encode<protocol.ProviderStatusRefreshResult>(status).contains("fixture@no-return.test")
+            // A successful-looking answer is insufficient when the wrapper hangs after EOF.
+            cli.args = ["-c", r#"printf '%s\n' '{"loggedIn":true}'; exec 1>&-; exec sleep 9"#, "hang-after-status"]
+            home.profile = .Some(harness.Profile {
+                paths: p.paths.clone(), enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(cli) },
+            })
+            let .ProviderAuthCallback(hung) = setting(home,"auth/callback",request)? else { assert false; return }
+            assert !hung.event.ok
+        }
+    }
+}
+
+test "the settings boundary rejects broken, oversized or linked private stores without rewriting them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-inputs")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let h = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let custom = config.join(paths.config, "custom-models.json")
+            let insert = r#"{"provider":"openai","modelId":"fixture"}"#
+            let objects = [r#"{"id":"same"}"# for _ in 0..513]
+            for body in [
+                "not-JSON",
+                r#"{"services":{},"services":{}}"#,
+                "{\"providers\":{\"openai\":[${std.text.join(objects,",")}]}}",
+                "x".repeat(2_097_153),
+            ] {
+                std.sys.write_text(custom, body)?
+                assert (try setting(h, "customModel/add", insert)).is_err()
+                assert std.sys.Fs.read_text(custom)? == body
+            }
+            std.sys.Fs.remove(custom)?
+            let cache = config.discovery_cache_path(paths,.Openai,.None)
+            config.ensure_private_dir(config.join(paths.root,"cache/models"))?
+            std.sys.write_text(cache, "{\"models\":[${std.text.join(objects,",")}]}")?
+            assert (try setting(h,"catalog/read","{}")).is_err()
+            assert (try setting(h,"customModel/add",insert)).is_err()
+            assert !(std.sys.Fs.exists(custom) ?? false)
+            std.sys.Fs.remove(cache)?
+            let weird = r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","services":{"openai":{"service":"openai","apiKey":"sk-ant-\u006fat01-fixture","mode":"api_key","updatedAt":"2026-01-01T00:00:00Z"}}}"#
+            std.sys.write_text(paths.connections_file, weird)?
+            assert (try setting(h,"status/refresh","{}")).is_err()
+            assert (try setting(h,"catalog/read","{}")).is_err()
+            assert (try setting(h,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"fake-value"}"#)).is_err()
+            assert std.sys.Fs.read_text(paths.connections_file)? == weird
+            if std.os.target() is .Windows { return }
+            let decoy = config.join(h.cwd,"decoy")
+            std.sys.write_text(decoy,"offline-test")?
+            std.sys.Fs.remove(paths.connections_file)?
+            std.sys.Fs.symlink(decoy,paths.connections_file)?
+            assert (try setting(h,"status/refresh","{}")).is_err()
+            assert (try setting(h,"auth/logout",r#"{"provider":"openai"}"#)).is_err()
+            assert std.sys.Fs.read_text(decoy)? == "offline-test"
+        }
+    }
+}
+
+test "an installed program in the workspace cannot become a trusted provider helper" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-programs")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let h = settings_home(tmp.path())?
+            let .Some(old) = h.profile else { assert false; return }
+            let cli = config.join(h.cwd, "bin")
+            std.sys.write_text(cli,"fixture")?
+            let p = old.clone()
+            p.enabled = [.Lmstudio, .CodexCli, .ClaudeSdk, .AntigravityAcp]
+            p.lmstudio_cli = .Some(cli.clone())
+            h.profile = .Some(p)
+            assert !trusted_program(h, cli)
+            assert !trusted_program(h, "./bin")
+            assert !trusted_program(h, "")
+            if !(std.os.target() is .Windows) {
+                let link = config.join(h.root, "alias")
+                std.sys.Fs.symlink(cli, link)?
+                assert !trusted_program(h, link)
+            }
+            assert (try setting(h,"lmstudio/local/start",r#"{"baseUrl":"http://127.0.0.1:9999"}"#)).is_err()
+            let .ProviderRuntimeStatus(agent) = setting(h,"runtime/status",r#"{"provider":"antigravity-acp","checkLatest":true}"#)? else { assert false; return }
+            assert !agent.status.available && agent.status.command.is_none()
+            assert (try setting(h,"runtime/update",r#"{"provider":"openai"}"#)).is_err()
+        }
+    }
+}
+
+test "the RPC refuses invalid credential names, control characters and callback data without echoing them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-input")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let h = settings_home(tmp.path())?
+            for (method, body) in [
+                ("auth/setApiKey", r#"{"provider":"openai","methodId":"fixture-program-secret","apiKey":"made-up"}"#),
+                ("auth/setConfig", r#"{"provider":"bedrock","methodId":"aws_keys","values":{"secretAccessKey":"fixture-program-secret","key":"bad"}}"#),
+                ("auth/callback", r#"{"provider":"codex-cli","methodId":"oauth_cli","code":"fixture-program-secret"}"#),
+                ("auth/authorize", r#"{"provider":"openai","methodId":"fixture-program-secret"}"#),
+            ] {
+                let .Err(e) = try setting(h,method,body) else { assert false; return }
+                assert !e.message.contains("fixture-program-secret") && e.data.is_none()
+            }
+            assert (try setting(h,"catalog/read",r#"{"cwd":"../../elsewhere"}"#)).is_err()
+            assert (try setting(h,"auth/logout",r#"{"provider":"google","cwd":"../../elsewhere"}"#)).is_err()
+        }
+    }
+}
+
+priv fn studio_fixture(loopback: model_http.Loopback, marker: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    loopback.serve { mut client =>
+        let .Some(ask) = client.head() ?? .None else { return }
+        let _ = try std.sys.write_text(marker, if ask.bearer().is_none() { ask.path.clone() } else { "unexpected header" })
+        client.answer(200, [("Content-Type", "application/json")], r#"{"data":[{"id":"demo-model"}]}"#)
+    }
+}
+
+test "LM Studio status can use just the startup port and sends no saved key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-lm")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let listener = model_http.Loopback.open()?
+            defer model_http.Loopback.close(move listener)
+            let marker = config.join(home.root, "lm-request")
+            let base = "http://127.0.0.1:${listener.port}"
+            let .Some(p) = home.profile else { assert false; return }
+            home.profile = .Some(harness.Profile {
+                enabled: [.Lmstudio], paths: p.paths.clone(),
+                loopback: [harness.Loopback { provider: .Lmstudio, endpoint: "${base}/v1" }],
+            })
+            let startup = home.clone()
+            startup.provider = .Lmstudio
+            startup.endpoint = .Some("${base}/v1")
+            assert (try studio_address(startup,p,.None)) is .Ok(address) && address == base
+            let .Some(conflict) = home.profile else { assert false; return }
+            assert (try studio_address(startup,conflict,.None)).is_err()
+            let _ = setting(home, "auth/setApiKey", r#"{"provider":"lmstudio","methodId":"api_key","apiKey":"fixture-lm-key"}"#)?
+            let .Some(paths) = p.paths else { assert false; return }
+            assert config.read_connections(paths)?.api_key(.Lmstudio) == .Some("fixture-lm-key")
+            scope {
+                let worker = fork { studio_fixture(listener, marker) }
+                let status = try setting(home, "lmstudio/local/status","{}")
+                let start = try setting(home, "lmstudio/local/start","{}")
+                let live = try setting(home, "catalog/read",r#"{"provider":"lmstudio","refresh":true}"#)
+                let info = try setting(home, "status/refresh","{}")
+                worker.cancel()
+                let .Ok(.ProviderLmstudioLocalStatus(row)) = status else { assert false; return }
+                assert row.status.base_url == base && row.status.running
+                let .Ok(.ProviderLmstudioLocalStart(answer)) = start else { assert false; return }
+                assert answer.status.ok && answer.status.running
+                let .Ok(.ProviderCatalogRead(list)) = live else { assert false; return }
+                assert in_catalog(list.event, .Lmstudio, "demo-model").is_some()
+                let .Ok(.ProviderStatusRefresh(state)) = info else { assert false; return }
+                let lm = state.event.providers[protocol.ProviderId.Lmstudio.index()]
+                assert lm.authorized && lm.verified
+            }
+            assert std.sys.Fs.read_text(marker)? == "/v1/models"
+            let .ProviderCatalogRead(cached) = setting(home, "catalog/read","{}")? else { assert false; return }
+            assert in_catalog(cached.event,.Lmstudio,"demo-model").is_some()
+            assert (try setting(home, "model/setEnabled", r#"{"provider":"lmstudio","models":[{"id":"demo-model","enabled":false}]}"#)).is_err()
+            assert (try setting(home, "lmstudio/local/status", r#"{"baseUrl":"http://127.0.0.1:1234/v1"}"#)).is_err()
+        }
+    }
+}
+
+test "provider runtimes do not publish commands, application arguments or login paths" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-runtime")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = app_fixture(tmp.path())?
+            let .ProviderRuntimeStatus(installed) = setting(home, "runtime/status", r#"{"provider":"codex-cli"}"#)? else { assert false; return }
+            assert installed.status.available && installed.status.source == .Override
+            let report = wire.encode<protocol.ProviderStatusResult>(installed)
+            assert !report.contains("/bin/sh") && !report.contains(home.root) && !report.contains("must-be-stripped")
+            let .ProviderCodexAppServerUpdate(same) = setting(home, "codexAppServer/update", r#"{"force":true}"#)? else { assert false; return }
+            assert same.status.available && same.status.args.is_none() && same.status.command.is_none()
+            assert !std.sys.Fs.exists(config.join(home.root,"changed"))?
+            let .Some(s) = home.profile else { assert false; return }
+            s.enabled = []
+            home.profile = .Some(s)
+            assert (try setting(home,"auth/authorize",r#"{"provider":"codex-cli","methodId":"oauth_cli"}"#)).is_err()
+        }
+    }
+}
+
+test "connection errors carry neither values nor a file path and hostile method keys are bounded before decoding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model_http.AppleTlsSys, tool_files.FileSys } {
+        provide { model_http.SystemTls, model_http.KeptConnections, KeptProviderLogins(installer_template()) } {
+            let tmp = std.r#test.TempDir.with_prefix("provider-methods")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home = settings_home(tmp.path())?
+            let paths = provider_env_test(config.canonicalize(tmp.path()))
+            let fields = std.json.object()
+            for i in 0..17 { fields.push("key${i}",loose.text("not-for-the-client")) }
+            let bad = loose.object([("values",fields.finish())])
+            let .Err(too_many) = try provider_params("cowork/provider/auth/setConfig",.Some(bad)) else { assert false; return }
+            assert !too_many.message.contains("not-for-the-client") && too_many.data.is_none()
+            let malformed = r#"{"installer":"must-never-return","version":1}"#
+            std.sys.write_text(paths.connections_file, malformed)?
+            let .Err(fault) = try setting(home,"auth/setApiKey",r#"{"provider":"openai","methodId":"api_key","apiKey":"not-for-the-client"}"#) else { assert false; return }
+            assert fault.data.is_none() && !fault.message.contains("must-never-return") && !fault.message.contains(home.root) && !fault.message.contains("not-for-the-client")
+            assert std.sys.Fs.read_text(paths.connections_file)? == malformed
+        }
+    }
+}

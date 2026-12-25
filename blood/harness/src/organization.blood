@@ -1,0 +1,95 @@
+/// The workspace id is Rust's FNV-1a hash over UTF-16 units. It selects a view
+/// inside the authenticated root. An id alone cannot grant access to another directory.
+/// Switching to another authorized project requires connecting to that listener.
+namespace harness
+
+@overflow(wrap)
+pub fn project_id(path: str) -> str {
+    let h: u32 = 0x811c9dc5
+    for c in path.chars() {
+        if c <= 0xffff {
+            h = (h ^ c) * 0x01000193
+        } else {
+            let n = c - 0x10000
+            h = (h ^ (0xd800 + (n >> 10))) * 0x01000193
+            h = (h ^ (0xdc00 + (n & 1023))) * 0x01000193
+        }
+    }
+    let word = std.bytes.Bytes.new()
+    word.push_u32_be(h)
+    "server-${std.enc.hex_str(word.view_of())}"
+}
+
+
+fn project_page(cwd: str, params: protocol.ThreadListParams, rows: Vec<storage.RootThread>, mut db: storage.SessionDb)
+    -> protocol.ThreadListResult needs { std.sys.Fs } fails { protocol.Fault } {
+    let page = thread_page(cwd,params,rows)?
+    let project = project_id(cwd)
+    let sections = db.sections(cwd) catch { _ => fail busy() }
+    for row in sections { page.sections.push(public_section(row,project)) }
+    page
+}
+
+priv fn public_section(row: storage.ThreadSection, project: str) -> protocol.ThreadSection {
+    protocol.ThreadSection {
+        id: row.section_id.clone(), project_id: project.clone(), name: row.name.clone(), position: row.position,
+    }
+}
+
+priv fn project_scope(home: Home, cwd: Option<str>, id: str) fails { protocol.Fault } {
+    check_scope(home,cwd)?
+    if id != project_id(home.cwd) { fail invalid("Unknown project") }
+}
+
+fn upsert_section(home: Home, mut db: storage.SessionDb, p: protocol.ThreadSectionUpsertParams)
+    -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    project_scope(home,p.cwd,p.project_id)?
+    if p.position is .Some(x) && x > 9_223_372_036_854_775_807 { fail invalid("Position exceeds i64::MAX.") }
+    let row = db.save_section(home.cwd,p.section_id,p.name,p.position) catch {
+        storage.Error.Validation { message, .. } => fail invalid(message)
+        storage.Error.Conflict { message } => fail invalid(message)
+        _ => fail busy()
+    }
+    .ThreadSectionUpsert(protocol.ThreadSectionUpsertResult { section: public_section(row,p.project_id) })
+}
+
+fn delete_section(home: Home, mut db: storage.SessionDb, p: protocol.ThreadSectionDeleteParams)
+    -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    project_scope(home,p.cwd,p.project_id)?
+    let deleted = db.delete_section(home.cwd,p.section_id) catch {
+        storage.Error.Validation { message, .. } => fail invalid(message)
+        storage.Error.Conflict { message } => fail invalid(message)
+        _ => fail busy()
+    }
+    .ThreadSectionDelete(protocol.ThreadSectionDeleteResult { section_id: p.section_id.clone(), deleted })
+}
+
+fn set_section(home: Home, mut db: storage.SessionDb, p: protocol.ThreadSectionSetParams)
+    -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let row = require(mut db,home,p.thread_id)?
+    let patch = storage.MetadataPatch {
+        section_id: if p.section_id is .Some(id) { .Set { value: id.clone() } } else { .Clear },
+    }
+    let _ = db.update_metadata(p.thread_id,patch) catch {
+        storage.Error.Validation { message, .. } => fail invalid(message)
+        storage.Error.Conflict { message } => fail invalid(message)
+        _ => fail busy()
+    }
+    .ThreadSectionSet(protocol.ThreadResult { thread: summary(mut db,row)? })
+}
+
+fn set_project(home: Home, mut db: storage.SessionDb, p: protocol.ThreadProjectSetParams)
+    -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    project_scope(home,.None,p.project_id)?
+    let row = require(mut db,home,p.thread_id)?
+    let meta = db.metadata(p.thread_id) catch { _ => fail busy() }
+    let previous_project_id: Option<str> = if meta is .Some(m) { m.project_id.clone() } else { .None }
+    // Selecting the original execution root clears the display override, as on the shipping client.
+    // Never change a working directory or its approval scope through a sidebar operation.
+    if previous_project_id.is_some() {
+        let _ = db.update_metadata(p.thread_id, storage.MetadataPatch {
+            project_id: .Clear, project_path: .Clear, section_id: .Clear,
+        }) catch { _ => fail busy() }
+    }
+    .ThreadProjectSet(protocol.ThreadProjectSetResult { thread: summary(mut db,row)?, previous_project_id })
+}

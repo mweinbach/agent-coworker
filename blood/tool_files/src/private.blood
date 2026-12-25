@@ -2,13 +2,14 @@
 /// apply to these callers. Each supplies an internal name and holds its own lock and approvals.
 namespace tool_files
 
-/// Only the directories used by the memory, workflow and HTML tools.
+/// Only the directories used for memories, attachments, workflows and HTML.
 @derive(Copy, Eq)
-pub enum PrivateRoot { Memories, ProjectMemory, HtmlRenders, ProjectWorkflows, UserWorkflows, WorkflowInputs }
+pub enum PrivateRoot { Memories, ProjectMemory, Uploads, HtmlRenders, ProjectWorkflows, UserWorkflows, WorkflowInputs }
 
 pub fn PrivateRoot.folder(root: PrivateRoot, ctx: tool_core.Context) -> str needs { std.sys.Fs } {
     let project = if ctx.dirs is .Some(d) { d.project_cowork.clone() } else { config.project_memory_dir(ctx.cwd, ctx.home) }
     match root {
+        .Uploads => ctx.uploads.clone(),
         .Memories => config.join(ctx.cowork_home, "memories"),
         .ProjectMemory => if ctx.dirs is .Some(d) { d.project_memory.clone() } else { config.join(project, "memory") },
         .HtmlRenders => config.join(ctx.cowork_home, "html-renders"),
@@ -29,7 +30,7 @@ pub fn PrivateRoot.checked(root: PrivateRoot, ctx: tool_core.Context, path: str)
     }
     // The spelling of /var and /tmp may differ on macOS. Trust only the anchor above Cowork,
     // never a link in the workspace such as project/.cowork -> ~/.cowork.
-    let anchor = if root == .WorkflowInputs { ctx.cwd.clone() } else if root is .ProjectMemory | .ProjectWorkflows {
+    let anchor = if root is .WorkflowInputs | .Uploads { ctx.cwd.clone() } else if root is .ProjectMemory | .ProjectWorkflows {
         parent(parent(base)?)?
     } else { parent(ctx.cowork_home)? }
     let .Some(parts) = config.LexicalPath.parse(path, std.path.host_flavor()).names_below(

@@ -1,0 +1,74 @@
+namespace server
+
+priv fn send_attachment(home: harness.Home, mut state: OfficeState, filename: str, content: str) -> protocol.FileUploadedEvent needs {
+    harness.Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    let p = protocol.SessionFileUploadParams { cwd: .Some(home.cwd.clone()), filename: filename.clone(), content_base64: content.clone() }
+    let .Some(.SessionFileUpload(result)) = office_route(home,.SessionFileUpload(p),mut state)? else { fail harness.invalid("Upload response missing.") }
+    result.event.clone()
+}
+
+test "upload accepts base64 and data URLs, preserves binary bytes and makes a fresh private workspace file" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-upload-rpc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let sent = send_attachment(home,mut peer,"../../words.txt","data:text/plain;base64,aGVs\nbG8=")?
+        assert sent.filename == "words.txt" && sent.path.ends_with("-words.txt")
+        assert std.path.parent(sent.path)? == config.join(home.cwd,"uploads")
+        assert std.sys.Fs.read_text(sent.path)? == "hello"
+        let st = std.sys.Fs.lstat(sent.path)?
+        assert st.kind == .File && st.nlink == 1 && (st.mode & 0o077) == 0
+        assert peer.changed is .Some(.Changed { path, .. }) && path == sent.path
+        let again = send_attachment(home,mut peer," C:\\Users\\me\\words.txt ","_wA")?
+        assert again.filename == "words.txt" && again.path != sent.path
+        assert std.sys.Fs.read(again.path)? == [255,0]
+        assert std.sys.Fs.read_text(sent.path)? == "hello"
+        assert send_attachment(home,mut peer,"a:b\u{1}.txt","TQ==")?.filename == "a_b_.txt"
+        let frame = protocol.answer(.Number(7),.SessionFileUpload(protocol.SessionFileUploadResult { event: sent.clone() }))
+        assert frame.contains("file_uploaded") && frame.contains("-words.txt") && frame.contains(harness.workspace_session_id(home))
+    }
+}
+
+test "upload rejects invalid payload, filename and cwd before publication" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-upload-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        for name in [""," ",".","..","a/","a/..","b\\",std.text.repeat("a",256)] {
+            assert (try send_attachment(home,mut peer,name,"eA==")).is_err()
+        }
+        for bytes in ["?", " ", "A","AA=", "x…","data:x;base64,","\0","A=== "] {
+            assert (try send_attachment(home,mut peer,"denied.bin",bytes)).is_err()
+        }
+        let cwd = protocol.SessionFileUploadParams { cwd: .Some(config.join(home.cwd,"..")),filename: "bad",content_base64: "YQ==" }
+        assert (try office_route(home,.SessionFileUpload(cwd),mut peer)).is_err()
+        assert peer.changed.is_none() && (try std.sys.Fs.lstat(config.join(home.cwd,"uploads"))).is_err()
+    }
+}
+
+test "upload refuses a linked directory, a dangling link and an ordinary file called uploads" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-upload-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let dir = config.join(home.cwd,"uploads")
+        let foreign = config.join(config.canonicalize(tmp.path()),"other")
+        let peer = OfficeState {}
+        std.sys.Fs.symlink(foreign,dir)?
+        assert (try send_attachment(home,mut peer,"x.bin","eA==")).is_err()
+        assert (try std.sys.Fs.lstat(foreign)).is_err()
+        std.sys.Fs.create_dir(foreign)?
+        assert (try send_attachment(home,mut peer,"y.bin","eA==")).is_err()
+        assert std.sys.Fs.list(foreign)?.is_empty() && peer.changed.is_none()
+        std.sys.Fs.remove(dir)?
+        std.sys.write_text(dir,"mine")?
+        assert (try send_attachment(home,mut peer,"z.bin","eA==")).is_err()
+        assert std.sys.Fs.read_text(dir)? == "mine"
+    }
+}

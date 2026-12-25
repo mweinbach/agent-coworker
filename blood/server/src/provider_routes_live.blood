@@ -1,0 +1,104 @@
+/// Policy for the explicitly enabled provider settings. Never derive a path, program, URL,
+/// environment variable or permission from the request.
+namespace server
+
+fn provider_settings(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, request: protocol.Request, id: str,
+) -> Option<protocol.Reply> needs { ProviderEffects } fails { protocol.Fault } {
+    let cwd = match request {
+        .ProviderCatalogRead(p) => p.cwd.clone()
+        .ProviderAuthMethodsRead(p) => p.cwd.clone()
+        .ProviderStatusRefresh(p) => p.cwd.clone()
+        .ProviderAuthSetApiKey(p) => p.cwd.clone()
+        .ProviderAuthSetConfig(p) => p.cwd.clone()
+        .ProviderAuthCopyApiKey(p) => p.cwd.clone()
+        .ProviderAuthAuthorize(p) => p.cwd.clone()
+        .ProviderAuthCallback(p) => p.cwd.clone()
+        .ProviderAuthLogout(p) => p.cwd.clone()
+        .ProviderCustomModelAdd(p) | .ProviderCustomModelDelete(p) => p.cwd.clone()
+        .ProviderModelSetEnabled(p) => p.cwd.clone()
+        .ProviderModelSetCompaction(p) => p.cwd.clone()
+        .ProviderModelResetEnabled(p) => p.cwd.clone()
+        .ProviderCapabilitiesCheck(p) => p.cwd.clone()
+        .ProviderRuntimeStatus(p) => p.cwd.clone()
+        .ProviderRuntimeUpdate(p) => p.cwd.clone()
+        .ProviderCodexAppServerStatus(p) => p.cwd.clone()
+        .ProviderCodexAppServerUpdate(p) => p.cwd.clone()
+        .ProviderLmstudioLocalStatus(p) => p.cwd.clone()
+        .ProviderLmstudioLocalStart(p) => p.cwd.clone()
+        .ConnectorsOpenaiNativeList(p) | .ConnectorsOpenaiNativeRefresh(p) => p.cwd.clone()
+        .ConnectorsOpenaiNativeSetEnabled(p) => p.cwd.clone()
+        _ => return .None
+    }
+    let edits = match request {
+        .ProviderAuthSetApiKey(_) | .ProviderAuthSetConfig(_) | .ProviderAuthCopyApiKey(_) | .ProviderAuthLogout(_) |
+        .ProviderCustomModelAdd(_) | .ProviderCustomModelDelete(_) | .ProviderModelSetEnabled(_) |
+        .ProviderModelSetCompaction(_) | .ProviderModelResetEnabled(_) => true
+        _ => false
+    }
+    if edits && !ProviderLogins.begin_edit() { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, "A provider settings change is in progress.") }
+    defer { if edits { ProviderLogins.end_edit() } }
+    if profile.saved.is_some() { fail provider_disabled() }
+    provider_store(home, paths, cwd)?
+    let specs = provider_specs()?
+    match request {
+        .ProviderCatalogRead(p) => {
+            let event = profile_catalog(home, profile, paths, specs, id, p.provider, p.refresh ?? false, .None)?
+            .Some(.ProviderCatalogRead(protocol.ProviderCatalogResult { event }))
+        }
+        .ProviderAuthMethodsRead(_) => {
+            let methods = sign_in.all_methods(specs)
+            // There is no key or subscription-token input for the installed Claude Code.
+            methods.insert(protocol.ProviderId.ClaudeSdk.text(), [protocol.AuthMethod {
+                id: "oauth_client", kind: .Oauth, label: "Use your sign-in in Claude Code", oauth_mode: .Some(.Auto), fields: .None,
+            }])
+            .Some(.ProviderAuthMethodsRead(protocol.ProviderAuthMethodsReadResult {
+                event: protocol.ProviderAuthMethodsEvent { session_id: .Some(id.clone()), methods },
+            }))
+        }
+        .ProviderStatusRefresh(p) => {
+            let event = profile_status(home, profile, paths, specs, id, p.refresh_bedrock_discovery ?? false)?
+            .Some(.ProviderStatusRefresh(protocol.ProviderStatusRefreshResult { event }))
+        }
+        .ProviderAuthSetApiKey(p) => {
+            let _ = known_method(specs, p.provider, p.method_id)?
+            if p.provider == .ClaudeSdk { fail harness.invalid("Sign in through the installed Claude Code.") }
+            if p.api_key.len() > MAX_KEY_BYTES { fail harness.invalid("API key too long.") }
+            let event = providers.save_api_key(paths, specs, p, id) catch { _ => fail provider_failed() }
+            .Some(.ProviderAuthSetApiKey(protocol.ProviderAuthResult { event }))
+        }
+        .ProviderAuthSetConfig(p) => {
+            check_auth_fields(specs, p)?
+            let event = providers.save_credentials(paths, specs, p, id) catch { _ => fail provider_failed() }
+            .Some(.ProviderAuthSetConfig(protocol.ProviderAuthResult { event }))
+        }
+        .ProviderAuthCopyApiKey(p) => {
+            let saved = private_connections(paths)?
+            if saved.api_key(p.source_provider) is .Some(key) && forbidden_key(key) { fail harness.invalid(sign_in.NO_SUBSCRIPTION_TOKENS) }
+            let event = providers.copy_api_key(paths, p.provider, p.source_provider, id) catch { _ => fail provider_failed() }
+            .Some(.ProviderAuthCopyApiKey(protocol.ProviderAuthResult { event }))
+        }
+        .ProviderAuthLogout(p) => .Some(.ProviderAuthLogout(logout(home, profile, paths, specs, p.provider, id)?))
+        .ProviderAuthAuthorize(p) => .Some(.ProviderAuthAuthorize(authorize(home, profile, paths, specs, p, id)?))
+        .ProviderAuthCallback(p) => .Some(.ProviderAuthCallback(complete_login(home, profile, paths, p, id)?))
+        .ProviderCustomModelAdd(_) | .ProviderCustomModelDelete(_) | .ProviderModelSetEnabled(_) |
+        .ProviderModelSetCompaction(_) | .ProviderModelResetEnabled(_) => {
+            let event = profile_catalog(home, profile, paths, specs, id, .None, false, .Some(request.clone()))?
+            let answer = protocol.ProviderCatalogResult { event }
+            match request {
+                .ProviderCustomModelAdd(_) => .Some(.ProviderCustomModelAdd(answer))
+                .ProviderCustomModelDelete(_) => .Some(.ProviderCustomModelDelete(answer))
+                .ProviderModelSetEnabled(_) => .Some(.ProviderModelSetEnabled(answer))
+                .ProviderModelSetCompaction(_) => .Some(.ProviderModelSetCompaction(answer))
+                _ => .Some(.ProviderModelResetEnabled(answer))
+            }
+        }
+        .ConnectorsOpenaiNativeList(_) => .Some(.ConnectorsOpenaiNativeList(native_apps(home, profile, paths, id, false, .None)?))
+        .ConnectorsOpenaiNativeRefresh(_) => .Some(.ConnectorsOpenaiNativeRefresh(native_apps(home, profile, paths, id, true, .None)?))
+        .ConnectorsOpenaiNativeSetEnabled(p) => {
+            .Some(.ConnectorsOpenaiNativeSetEnabled(native_apps(home, profile, paths, id, true, .Some(p.clone()))?))
+        }
+        .ProviderCapabilitiesCheck(p) => .Some(.ProviderCapabilitiesCheck(profile_capabilities(home, profile, paths, p)?))
+        _ => runtime_request(home, profile, request)?
+    }
+}

@@ -1,0 +1,160 @@
+/// Generate local memory only after a successful, authorized turn. This package never
+/// consults provider credentials or opens a model connection. An explicit extractor can
+/// consume the same bounded user-only batches through [[memory_batches]].
+///
+/// Different from Rust on purpose
+/// - Reject writes for read-only contexts, approval-gated stores, disabled or missing
+///   grants and an unknown cursor. An automatic note cannot be an approval workaround.
+/// - Consult only the user's own text. Tool output, injected skill bodies and file
+///   notes are not evidence that the user asked to remember anything.
+/// - Identities are content-derived. On a conflict retry only at a new unused name.
+///   Ignore no storage error and never checkpoint beyond an unsaved note.
+namespace harness
+
+priv const NOTE_CHARS: u64 = 300
+priv const TITLE_CHARS: u64 = 40
+priv const MAX_PENDING_NOTES: u64 = 128
+priv const MAX_MEMORY_DELTA: u64 = 16 * 1024 * 1024
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let at: u64 = 0
+    for _i in 0..count {
+        if at == text.len() { break }
+        at += std.text.decode_char(text,at).len
+    }
+    text[0..at].clone()
+}
+
+fn explicit_note(text: str) -> Option<str> {
+    for line in text.lines() {
+        let clean = line.trim()
+        if clean.len() < 12 { continue }
+        let lower = std.text.ascii_lower_str(first_chars(clean,14))
+        for start in ["remember:", "remember that ", "always use ", "never use ", "convention:"] {
+            if lower.starts_with(start) { return .Some(first_chars(clean, NOTE_CHARS)) }
+        }
+    }
+    .None
+}
+
+/// The visible client text is always first. Everything injected by the harness is
+/// a separate block or follows the first attachment annotation.
+fn raw_user_words(raw: std.json.Value) -> Option<str> {
+    if loose.text_at(raw,"role") != .Some("user") { return .None }
+    let .Some(content) = raw.get_view("content") else { return .None }
+    let text = if content.as_str() is .Some(s) {
+        if s.len() > INPUT_BYTES { return .None }
+        s.clone()
+    } else {
+        let .List { items } = content else { return .None }
+        if items.len() == 0 { return .None }
+        let first = items[0]
+        if loose.text_at(first,"type") is .Some(kind) && !(kind is "text" | "input_text" | "inputText") { return .None }
+        let .Some(value) = first.get_view("text") else { return .None }
+        let .Some(s) = value.as_str() else { return .None }
+        if s.len() > INPUT_BYTES + 65536 { return .None }
+        s.clone()
+    }
+    let end = text.len()
+    for marker in ["\n\n[Attached ", "\n\n[System: The user uploaded ", "\n\n[System: For large ", "<skill_context ", "<referenced_plugin "] {
+        if (try text.find(marker)) is .Ok(at) && at < end { end = at }
+    }
+    // New multimodal messages distinguish the client-authored prefix by byte
+    // length as well. Retain the conservative fallback for old journal formats.
+    if raw.get_view("providerMeta") is .Some(meta) && meta.get_view("extra") is .Some(extra) {
+        if extra.get_view(ACCEPTED_TEXT_BYTES) is .Some(raw_len) {
+            let .Some(n) = raw_len.as_u64() else { return .None }
+            if n > text.len() || !text.is_char_boundary(n) { return .None }
+            end = std.num.min(end,n)
+        }
+    }
+    if end == 0 || end > INPUT_BYTES { return .None }
+    .Some(text[0..end].clone())
+}
+
+
+fn memory_digest(body: str) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body.trim())))
+    digest[0..8].clone()
+}
+
+/// Bounded by the number of distinct names. Never pick a different user's note
+/// just because its title, name prefix or eight-character digest collided.
+fn memory_identity(base: str, claimed: std.BTreeSet<str>) -> Option<str> {
+    let key = std.text.ascii_lower_str(base)
+    if !claimed.contains(key) { return .Some(base.clone()) }
+    if claimed.len() > 8192 { return .None }
+    for i in 2..claimed.len()+3 {
+        let next = "${key}-$i"
+        if !claimed.contains(next) { return .Some("${base}-$i") }
+    }
+    .None
+}
+
+priv fn save_legacy_note(home: Home, body: str) -> bool needs { Disk } {
+    let .Ok(db) = try memory_store(home) else { return false }
+    let existing: Option<Vec<storage.Memory>> = try db.list(.Some(.Workspace))
+    let .Some(found) = existing else { return false }
+    if found.len() > 8192 { return false }
+    let occupied = std.BTreeSet.new<str>()
+    for row in found {
+        if row.content.trim() == body { return true }
+        let _ = occupied.insert(std.text.ascii_lower_str(row.id))
+    }
+    let .Some(id) = memory_identity("auto-${memory_digest(body)}", occupied) else { return false }
+    let saved: Option<storage.Memory> = try db.save(.Workspace,.Some(id),body,false)
+    saved.is_some()
+}
+
+fn save_advanced_note(home: Home, folder: Option<str>, body: str) -> bool needs { Disk, tool_files.FileSys, tool_core.Host } {
+    let store = advanced_memory_store(home)
+    let .Ok(dir) = try store.resolve_scope_dir("workspace",folder) else { return false }
+    let .Ok(existing) = try store.list_entries_in_dir(dir,"workspace") else { return false }
+    let occupied = std.BTreeSet.new<str>()
+    for e in existing {
+        if e.body.trim() == body { return true }
+        let _ = occupied.insert(std.text.ascii_lower_str(e.slug))
+    }
+    let title = first_chars(body,TITLE_CHARS)
+    let .Some(slug) = memory_identity("${memory_tools.slugify_memory_name(title)}-${memory_digest(body)}",occupied) else { return false }
+    let fields = memory_tools.AdvancedMemoryInput {
+        name: title, description: "Auto-extracted conversation preference", memory_type: "feedback", body: body.clone(),
+    }
+    (try store.upsert_entry("workspace",folder,slug,fields)).is_ok()
+}
+
+fn may_capture_memory(ctx: tool_core.Context) -> bool {
+    if !ctx.enable_memory || !ctx.targets.is_empty() || ctx.read_only || ctx.memory_require_approval || !ctx.is_root { return false }
+    if ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. } { return false }
+    let .Some(granted) = ctx.allowed_tools else { return true }
+    granted.contains(if ctx.advanced_memory { "manageMemory" } else { "memory" })
+}
+
+/// A memory update failing cannot turn an otherwise completed conversation into
+/// a failed turn. Return true only when a new, durable cursor can be committed.
+pub fn update_turn_memory(ctx: tool_core.Context, mut data: storage.SessionData) -> bool needs { Disk, tool_files.FileSys } {
+    if !may_capture_memory(ctx) || ctx.cwd != data.working_directory { return false }
+    let .Some(start) = data.last_memory_generated_index else { return false }
+    let n = data.messages.len()
+    if start > n || n - start < 2 || n > MAX_HISTORY_MESSAGES { return false }
+    let through = start
+    let budget = MAX_MEMORY_DELTA
+    let seen = std.BTreeSet.new<str>()
+    for i in start..n {
+        let words = raw_user_words(data.messages[i]) ?? ""
+        if words.len() > budget { break }
+        budget -= words.len()
+        if explicit_note(words) is .Some(note) && seen.insert(note.clone()) {
+            if seen.len() > MAX_PENDING_NOTES { break }
+            let home = memory_home(ctx)
+            let ok = if ctx.advanced_memory {
+                provide { tool_core.NoHost } { save_advanced_note(home,.None,note) }
+            } else { save_legacy_note(home,note) }
+            if !ok { break }
+        }
+        through = i + 1
+    }
+    if through == start { return false }
+    data.last_memory_generated_index = .Some(through)
+    true
+}

@@ -1,0 +1,60 @@
+/// A steer belongs to a single, already-running turn. Retries match the original payload,
+/// even after the worker has taken it. A stale request cannot enter the next turn's queue.
+/// Input is consumed only between model steps, never by the question or approval channel.
+namespace server
+
+fn queue_steer(mut clients: Clients, p: protocol.TurnSteerParams) -> protocol.TurnSteerResult
+    needs { std.sys.Random } fails { protocol.Fault } {
+    let .Some(a) = clients.live.get_cloned(p.thread_id) else { fail harness.invalid("No active turn in this thread.") }
+    if p.turn_id is .Some(t) && t != a.id { fail harness.invalid("That turn is no longer running.") }
+    if a.interrupted { fail harness.invalid("This turn has been interrupted.") }
+    let input = harness.decode_steer(p.input)?.with_references(p.references)?
+    let text = input.text.trim()
+    let key_input = p.clone()
+    // Omitting a turn id and supplying its exact value identify the same turn.
+    key_input.turn_id = .Some(a.id.clone())
+    let captured = wire.encode<protocol.TurnSteerParams>(key_input)
+    if p.client_message_id is .Some(k) {
+        if k.len() > 256 { fail harness.invalid("Message id is too long.") }
+        for entry in a.queue {
+            if entry.message_id != p.client_message_id { continue }
+            let .Some(saved) = entry.payload else { fail harness.busy() }
+            if wire.encode<protocol.TurnSteerParams>(saved) != captured {
+                fail protocol.Fault.new(-32600,"Message id already used for different input")
+            }
+            return protocol.TurnSteerResult {
+                turn_id: a.id.clone(), steer_request_id: entry.id.clone(), replayed: .Some(true),
+            }
+        }
+    }
+    // Scope receipts to the running turn. Bound both the number and total size of queued inputs.
+    if a.queue.len() >= 1024 || text.len() > 262_144 || captured.len() > 2_097_152 || a.bytes > 2_097_152 - captured.len() {
+        fail harness.invalid("There is no room for another instruction in this turn.")
+    }
+    let key = harness.fresh_id()?
+    let result = protocol.TurnSteerResult { turn_id: a.id.clone(), steer_request_id: key.clone(), replayed: .Some(false) }
+    a.bytes += captured.len()
+    a.queue.push(harness.Steering { id: key.clone(), message_id: p.client_message_id.clone(), text, payload: .Some(key_input.clone()) })
+    clients.live.insert(p.thread_id.clone(),move a)
+    result
+}
+
+fn receive_steer(mut clients: Clients, thread: str, turn: str) -> Option<harness.Steering> {
+    let .Some(active) = clients.live.get_cloned(thread) else { return .None }
+    if active.id != turn || active.interrupted || active.delivered >= active.queue.len() { return .None }
+    let message: harness.Steering = active.queue[active.delivered].clone()
+    active.delivered += 1
+    clients.live.insert(thread.clone(),move active)
+    .Some(move message)
+}
+
+priv fn detach_input(move sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
+    std.sync.Shared.release_mutex(move sticky)
+}
+
+layer LiveInput(move sticky: std.sync.Shared<std.sync.Mutex<Clients>>, thread: str, turn: str): harness.SteeringInput {
+    defer detach_input(move sticky)
+    fn steering() -> Option<harness.Steering> {
+        sticky.with_mutex { mut clients => receive_steer(mut clients,thread,turn) }
+    }
+}

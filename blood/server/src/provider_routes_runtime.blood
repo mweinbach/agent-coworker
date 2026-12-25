@@ -1,0 +1,234 @@
+/// The owner chooses the available programs and loopback ports before the server listens.
+/// Different from Rust: only an owner-selected binary may run and only an owner-enabled managed agent may update.
+/// Runtime arguments can contain owner-private options. Return only availability and version.
+namespace server
+
+fn runtime_request(
+    home: harness.Home, profile: harness.Profile, request: protocol.Request,
+) -> Option<protocol.Reply> needs { ProviderEffects } fails { protocol.Fault } {
+    match request {
+        .ProviderRuntimeStatus(p) => {
+            let status = runtime_info(home, profile, p.provider, .Status { latest: p.check_latest ?? false })?
+            .Some(.ProviderRuntimeStatus(protocol.ProviderStatusResult { provider: p.provider, status }))
+        }
+        .ProviderRuntimeUpdate(p) => {
+            let status = runtime_info(home, profile, p.provider, .Update { force: p.force ?? false })?
+            .Some(.ProviderRuntimeUpdate(protocol.ProviderStatusResult { provider: p.provider, status }))
+        }
+        .ProviderCodexAppServerStatus(_) => {
+            .Some(.ProviderCodexAppServerStatus(protocol.StatusResult { status: runtime_info(home, profile, .CodexCli, .Status { latest: false })? }))
+        }
+        .ProviderCodexAppServerUpdate(_) => {
+            .Some(.ProviderCodexAppServerUpdate(protocol.StatusResult { status: runtime_info(home, profile, .CodexCli, .Update { force: false })? }))
+        }
+        .ProviderLmstudioLocalStatus(p) => {
+            let address = studio_address(home, profile, p.base_url)?
+            let cli = studio_program(home, profile)
+            let running = studio_listing(home, address, 1_500).is_some()
+            let status = protocol.LmstudioStatus {
+                installed: running || cli.is_some(), running, base_url: address, can_auto_start: cli.is_some(), cli_path: .None,
+                message: if running { .None } else { .Some("LM Studio is not running at the configured address.") },
+                checked_at: config.now_iso(),
+            }
+            .Some(.ProviderLmstudioLocalStatus(protocol.ProviderLmstudioLocalStatusResult { status }))
+        }
+        .ProviderLmstudioLocalStart(p) => {
+            let address = studio_address(home, profile, p.base_url)?
+            let cli = studio_program(home, profile)
+            let running = start_studio(home, cli, address, p.timeout_ms ?? 15_000)
+            let status = protocol.ProviderLmstudioLocalStartStatus {
+                ok: running, installed: running || cli.is_some(), running, base_url: address,
+                message: if running { .None } else { .Some("Start LM Studio on the configured port and try again.") },
+            }
+            .Some(.ProviderLmstudioLocalStart(protocol.ProviderLmstudioLocalStartResult { status }))
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv enum RuntimeAction { Status { latest: bool }, Update { force: bool } }
+
+priv fn runtime_info(
+    home: harness.Home, profile: harness.Profile, id: protocol.ProviderId, action: RuntimeAction,
+) -> protocol.CodexStatus needs { ProviderEffects } fails { protocol.Fault } {
+    let launched = match id {
+        .CodexCli => profile.programs.codex is .Some(p) && p.home == home.root && trusted_program(home, p.command)
+        .ClaudeSdk => profile.programs.claude is .Some(p) && p.home == home.root && trusted_program(home, p.command)
+        .AntigravityAcp => profile.programs.antigravity is .Some(p) && p.home == home.root && trusted_program(home, p.command)
+        _ => fail harness.invalid("This provider does not use a managed runtime.")
+    }
+    if profile.programs.antigravity.is_none() && id == .AntigravityAcp && profile.runtime_updates && provider_can_call(home, profile, id) {
+        return managed_runtime(home, action)?
+    }
+    let info = offline_runtime()
+    info.available = launched && provider_can_call(home, profile, id)
+    if info.available {
+        info.source = .Override
+        info.message = "An installed runtime was supplied when the server started."
+    } else { info.message = "No installed runtime was enabled in this profile." }
+    if action is .Update { .. } { info.message = "Update the installed program on this computer and restart the server." }
+    info
+}
+
+/// Match a caller's hint only to a numeric loopback address already supplied by startup.
+/// No saved key goes even to that address. Do not follow redirects, discover a CLI or probe
+/// the user's machine by default.
+fn studio_address(home: harness.Home, profile: harness.Profile, requested: Option<str>) -> str fails { protocol.Fault } {
+    let address = "http://127.0.0.1:1234"
+    let seen = false
+    if home.provider == .Lmstudio && home.endpoint is .Some(url) {
+        address = config_core.normalize_lmstudio_url(url)
+        seen = true
+    }
+    for entry in profile.loopback {
+        if entry.provider != .Lmstudio { continue }
+        if seen { fail harness.invalid("Only one LM Studio address may be selected.") }
+        address = config_core.normalize_lmstudio_url(entry.endpoint)
+        seen = true
+    }
+    let prefix = "http://127.0.0.1:"
+    if !address.starts_with(prefix) || address.len() > prefix.len() + 5 { fail harness.invalid("Invalid local provider endpoint.") }
+    let digits = address[prefix.len()..]
+    for n in std.bytes.of_str(digits) { if n < '0' || n > '9' { fail harness.invalid("Invalid local provider port.") } }
+    let port = std.num.parse_u64(digits) catch { _ => fail harness.invalid("Invalid local provider port.") }
+    if port == 0 || port > 65535 { fail harness.invalid("Invalid local provider port.") }
+    if requested is .Some(raw) && (raw.len() > 256 || config_core.normalize_lmstudio_url(raw) != address) {
+        fail harness.invalid("Use the LM Studio address selected at startup.")
+    }
+    address
+}
+
+/// The catalog, connection status and launcher use the same bounded keyless probe. This
+/// endpoint supplies ids only and cannot choose a new address, an auth method or a CLI.
+fn studio_listing(home: harness.Home, address: str, timeout_ms: u64) -> Option<Vec<config.CachedModel>> needs { ProviderEffects } {
+    if timeout_ms == 0 || !harness.enabled(home, .Lmstudio) { return .None }
+    let query = model_http.Ask { url: "${address}/v1/models", headers_timeout_ms: timeout_ms, follows: false, resends: false }
+    let .Ok(response) = try model_http.fetch(query, 1_048_576) else { return .None }
+    if !response.is_ok() { return .None }
+    let .Ok(json) = try std.json.Value.parse(std.text.from_utf8_lossy(response.body)) else { return .None }
+    let .Some(std.json.Value.List { items }) = json.get_view("data") else { return .None }
+    if items.len() > 512 { return .None }
+    for i in 0..items.len() {
+        let .Some(std.json.Value.Str { value: id }) = items[i].get_view("id") else { return .None }
+        if id.len() > 512 || (try model_name(id)).is_err() { return .None }
+    }
+    .Some(model_catalog.lmstudio_models(.Some(json), .None))
+}
+
+fn studio_status(home: harness.Home, profile: harness.Profile) -> sign_in.LocalServer needs { ProviderEffects } {
+    if harness.enabled(home, .Lmstudio) && (try studio_address(home, profile, .None)) is .Ok(address) {
+        if studio_listing(home, address, 1_500) is .Some(models) {
+            return .Reached { url: address.clone(), models: models.len() }
+        }
+        return .Failed { message: "LM Studio is unavailable on the configured port." }
+    }
+    .Failed { message: "No explicitly configured LM Studio server." }
+}
+
+fn profile_capabilities(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, p: protocol.ProviderCapabilitiesCheckParams,
+) -> protocol.ProviderCapabilitiesCheckResult needs { ProviderEffects } fails { protocol.Fault } {
+    let args = p.clone()
+    let base = home.clone()
+    if p.thread_id is .Some(thread_id) {
+        if thread_id.len() > 128 || thread_id.trim() == "" { fail harness.invalid("Invalid thread id.") }
+        let read = protocol.ThreadReadParams { thread_id: thread_id.clone(), include_turns: .Some(false) }
+        let .ThreadRead(snapshot) = harness.route(home, .ThreadRead(read))? else { fail provider_failed() }
+        let chosen = protocol.ProviderId.parse(snapshot.thread.model_provider) ?? fail provider_failed()
+        if chosen != home.provider { base.endpoint = .None }
+        base.provider = chosen
+        base.model = snapshot.thread.model.clone()
+        args.thread_id = .None
+    }
+    let result = offline_capabilities(base, args)?
+    // Do not even look up a key when the RPC supplied a URL. Report static facts for that URL.
+    if p.base_url.is_some() || p.refresh != .Some(true) { return result }
+    let provider = protocol.ProviderId.parse(result.provider) ?? fail harness.invalid("Unknown provider.")
+    if !provider_can_call(home, profile, provider) { return result }
+    let endpoint = inference.Endpoint.of(provider_specs()?.of(provider), .None, result.model)
+    if !endpoint.can_be_asked() || !endpoint.url.starts_with("https://") { return result }
+    let saved = private_connections(paths)?
+    if saved.api_key(provider).is_none() { return result }
+    let check = providers.check_endpoint(endpoint, saved.api_key(provider), model_http.ProxySettings.none())
+    let known = inference.KnownEndpoints.new()
+    known.learn_check(endpoint, check)
+    let now = std.sys.Clock.wall().ns.div_floor(1_000_000)
+    result.capabilities = known.report(endpoint, result.strategy, now)
+    // Do not reflect a provider's text in a client result.
+    result.capabilities.detail = .None
+    result
+}
+
+/// Only an explicit installed program, never a relative path or one supplied by the project.
+fn trusted_program(home: harness.Home, command: str) -> bool needs { std.sys.Fs } {
+    let os = std.path.host_flavor()
+    if command.len() > 4096 || !std.path.is_abs_in(os, command) || command.contains("\0") { return false }
+    let file = config.canonicalize_physical(command)
+    for root in [home.cwd.clone(), config.canonicalize_physical(home.cwd)] {
+        if config.is_inside(root, file) || command == root || std.path.is_under_in(os, command, root) { return false }
+    }
+    (try std.sys.Fs.stat(file)) is .Ok(s) && s.kind == .File
+}
+
+/// The managed installer verifies releases. Its home and even the policy variables are built
+/// here, not merged with the process, PATH, address overrides or an inherited release mirror.
+priv fn managed_runtime(home: harness.Home, action: RuntimeAction) -> protocol.CodexStatus needs { ProviderEffects } fails { protocol.Fault } {
+    let profile = config.join(home.root, "antigravity-acp")
+    if !config.is_confined_below(home.root, config.join(profile, "current")) ||
+       !config.is_confined_below(home.root, config.join(profile, "versions")) ||
+       !config.is_confined_below(home.root, config.join(profile, "manifests")) { fail provider_failed() }
+    let env = std.sys.EnvMap.from([("COWORK_ANTIGRAVITY_ACP_RUNTIME", "managed")]) catch { _ => fail provider_failed() }
+    let setup = ProviderLogins.installer() ?? fail provider_failed()
+    setup.home = home.root.clone()
+    let known = agent_runtimes.KnownVersions.none()
+    let status = match action {
+        .Status { latest } => {
+            if latest {
+                agent_runtimes.refresh_antigravity(setup, env) catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not check for a managed provider update.") }
+            }
+            agent_runtimes.antigravity_status(setup, env, [home.cwd.clone()], mut known)
+        }
+        .Update { force } => {
+            agent_runtimes.update_antigravity(setup, env, [home.cwd.clone()], mut known, force) catch {
+                _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "The managed provider update did not complete.")
+            }
+        }
+    }
+    status.command = .None
+    status.args = .None
+    status.managed_path = .None
+    status.message = if status.available { "Managed Antigravity is available." } else { "Managed Antigravity is not installed." }
+    status
+}
+
+priv fn studio_program(home: harness.Home, profile: harness.Profile) -> Option<str> needs { std.sys.Fs } {
+    if !harness.enabled(home, .Lmstudio) { return .None }
+    let cli = profile.lmstudio_cli.clone()?
+    if trusted_program(home, cli) { .Some(cli) } else { .None }
+}
+
+priv fn start_studio(
+    home: harness.Home, cli: Option<str>, address: str, timeout_ms: u64,
+) -> bool needs { ProviderEffects } {
+    let deadline = std.sys.Clock.now() + std.num.min(timeout_ms, 60_000) * 1_000_000
+    if studio_listing(home, address, std.num.min(800, timeout_ms)).is_some() { return true }
+    let .Some(program) = cli else { return false }
+    let port = address["http://127.0.0.1:".len()..].clone()
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let cmd = std.sys.Command {
+        program: program.clone(), args: ["server","start","--port",port], cwd: home.root.clone(),
+        env: .Some(["HOME=${home.root}", "PATH=/usr/bin:/bin"]), stdout: .Null, stderr: .Null,
+        timeout_ns: std.num.min(deadline - now, 10_000_000_000),
+    }
+    let .Ok(ran) = try std.sys.run_bytes(cmd, 4096) else { return false }
+    if ran.timed_out || !(ran.status is .Code { code: 0 }) { return false }
+    for _ in 0..120 {
+        let moment = std.sys.Clock.now()
+        if moment >= deadline || std.tasks.scope_cancelled() { break }
+        if studio_listing(home, address, std.num.min((deadline - moment) / 1_000_000, 700)).is_some() { return true }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    false
+}

@@ -1,0 +1,32 @@
+/// Startup is synchronous and offline. Blood saves journal entries in the same
+/// transaction as the session. There is no write-behind thread or delta send queue.
+namespace harness
+
+fn local_startup() -> protocol.RuntimeStartup {
+    protocol.RuntimeStartup { ready: true, error: .None, progress: .Some(.None) }
+}
+
+priv fn read_health(home: Home) -> storage.JournalTotals needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    db.journal_totals() catch { _ => fail busy() }
+}
+
+fn runtime_diagnostics(home: Home) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let totals = read_health(home)?
+    let journal = protocol.JournalStats {
+        untrusted_thread_count: totals.failed_threads, failed_write_count: totals.failed_writes,
+        dropped_event_count: totals.dropped_events, pending_thread_count: 0,
+    }
+    // Neither the send path nor the SQLite wrapper currently collects per-connection
+    // or process-wide timing counters. Never expose socket ids, paths or journal errors.
+    let send_queue = protocol.SendQueueStats {
+        queued_sends: 0, dropped_deltas: 0, dropped_important: 0, serialization_failures: 0, send_failures: 0,
+        external_sink_failures: 0, max_queue_depth: 0, queue_depth_by_connection: Map.new(),
+    }
+    let db_locks = protocol.DbLockStats {
+        wait_count: 0, timeout_count: 0, sqlite_lock_error_count: 0, stale_recovery_count: 0, last_wait_ms: 0, max_wait_ms: 0,
+    }
+    let diagnostics = protocol.RuntimeDiagnostics { startup: local_startup(), send_queue, journal, db_locks }
+    .RuntimeDiagnosticsRead(protocol.RuntimeDiagnosticsReadResult { diagnostics })
+}

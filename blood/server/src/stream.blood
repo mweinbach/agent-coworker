@@ -2,18 +2,18 @@
 /// processing requests, including interrupts. A closed or cancelled channel can never grant access.
 namespace server
 
-priv enum Event {
+enum Event {
     Frame(str),
     Question { id: str, frame: str },
 }
 
-priv struct Stream {
+struct Stream {
     frames: std.sync.Channel<Event>,
     answers: std.sync.Channel<Result<std.json.Value,str>>,
     stop: std.sync.Atomic<bool>,
 }
 
-priv fn stream_for() -> std.sync.Shared<Stream> {
+fn stream_for() -> std.sync.Shared<Stream> {
     std.sync.Shared.new<Stream>(Stream {
         frames: std.sync.Channel.new<Event>(16),
         answers: std.sync.Channel.new<Result<std.json.Value,str>>(1),
@@ -21,7 +21,7 @@ priv fn stream_for() -> std.sync.Shared<Stream> {
     })
 }
 
-priv fn release_stream(move stream: std.sync.Shared<Stream>) {
+fn release_stream(move stream: std.sync.Shared<Stream>) {
     std.sync.Shared.release_with(move stream) { move s =>
         let Stream { frames, answers, .. } = move s
         std.sync.Channel.release(move frames)
@@ -51,7 +51,7 @@ priv layer Publish(move out: std.sync.Shared<Stream>): harness.Delivery, Decisio
     }
 }
 
-priv fn close_delivery(s: std.sync.Shared<Stream>) {
+fn close_delivery(s: std.sync.Shared<Stream>) {
     s.with { d =>
         d.answers.close()
         d.frames.close()
@@ -60,40 +60,51 @@ priv fn close_delivery(s: std.sync.Shared<Stream>) {
 
 /// The worker owns the model and every tool. The socket remains available for approvals,
 /// interruption and control traffic. Cancel only the inner turn scope.
-priv fn worker(home: harness.Home, work: harness.Job, delivery: std.sync.Shared<Stream>) -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime } {
+fn worker(home: harness.Home, work: harness.Job, delivery: std.sync.Shared<Stream>,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, owner: str)
+    -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime, RuntimeSettings, AgentPool } {
     defer close_delivery(delivery)
     provide { Publish(delivery.share()) } {
         provide { Interactive(work.record.session_id.clone(),work.id.clone()) } {
-            try harness.run(home,work)
+            let thread = work.record.session_id
+            provide { LiveInput(sticky.share(),thread.clone(),work.id.clone()) } {
+                provide { AgentHostsFor(home.clone(),thread.clone(),owner.clone()), ThreadHostsFor(home.clone(),thread.clone(),owner.clone()) } {
+                    try run_with_hosts(home,work)
+                }
+            }
         }
     }
 }
 
 priv fn handle_input(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home, mut peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk } {
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc, LiveEffects } {
     match c.poll_message(mut decoder,2_097_152) {
         .Closed => false
         .Idle | .Control => true
         .Text(raw) => {
-            let frames = serve_frame(home,mut peer,raw,sticky)
+            let frames = live_frame(home,mut peer,raw,sticky)
             for f in frames { if !send_text(c,f) { return false } }
-            if std.mem.take(mut peer.response) is .Some(a) {
-                let result: Result<std.json.Value,str> = match a {
-                    .Ok(value) => .Ok(value)
-                    .Err(_) => .Err("Client declined the request.")
-                }
-                if !delivery.with({ d => d.answers.try_send(result.clone()).is_ok() }) { return false }
-            }
             true
         }
     }
 }
 
 priv fn pump(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home, mut peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk } {
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc, LiveEffects } {
     loop {
         if !handle_input(mut c,mut decoder,home,mut peer,sticky,delivery) { return false }
-        if !flush_live(c,home,mut peer,sticky) { return false }
+        if peer.active is .Some(thread) && peer.waiting is .Some(key) {
+            let a = sticky.with_mutex { mut registry => decision_for(mut registry,thread,key) }
+            if a is .Some(answer) {
+                peer.waiting = .None
+                let result: Result<std.json.Value,str> = match answer {
+                    .Ok(raw) => .Ok(raw)
+                    .Err(_) => .Err("Client declined the request.")
+                }
+                if !delivery.with({ d => d.answers.try_send(result.clone()).is_ok() }) { return false }
+            }
+        }
+        if !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky) { return false }
         if peer.active is .Some(t) && sticky.with_mutex({ mut peers => peers.live.get_cloned(t) is .Some(a) && a.interrupted }) { return true }
         match delivery.with({ d => d.frames.recv_timeout(10_000_000) }) {
             .Err(.Closed) => return true
@@ -105,6 +116,8 @@ priv fn pump(mut c: model_http.Caller, mut decoder: model_http.Messages, home: h
             }
             .Ok(.Question { id, frame }) => {
                 if peer.waiting.is_some() { return false }
+                let .Some(whose) = peer.active else { return false }
+                if !sticky.with_mutex({ mut registry => offer(mut registry,whose,id,frame) }) { return false }
                 peer.waiting = .Some(id.clone())
                 if !send_text(c,frame) { return false }
             }
@@ -113,7 +126,7 @@ priv fn pump(mut c: model_http.Caller, mut decoder: model_http.Messages, home: h
 }
 
 fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home, work: harness.Job, mut peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Runtime } {
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Runtime, LiveEffects } {
     let thread_id = work.record.session_id.clone()
     let id = work.id.clone()
     peer.active = .Some(thread_id.clone())
@@ -123,11 +136,20 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
         return false
     }
 
+    // Reservation already committed these notices. Publishing them again through the
+    // journal writer would duplicate the user item on every reconnect.
+    for n in work.prompt_frames() {
+        if !suppressed(peer,n.method()) && !send_text(c,protocol.announce(n)) {
+            abandon(home,work,sticky)
+            return false
+        }
+    }
     let connected = true
     let delivery = stream_for()
     defer release_stream(move delivery)
+    let owner = peer.agent_owner.clone()
     let (done,cancelled) = scope {
-        let run = fork { worker(home,work,delivery) }
+        let run = fork { worker(home,work,delivery,sticky,owner) }
         if !pump(mut c,mut decoder,home,mut peer,sticky,delivery) { connected = false }
         let stopped = sticky.with_mutex { mut peers =>
             let old = peers.live.remove(thread_id)

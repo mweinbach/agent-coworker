@@ -1,0 +1,119 @@
+/// Slash commands are prompt templates. They have no interpreter, permission grant or
+/// privileged execution path. Neither listing nor resolving a command starts a program.
+namespace harness
+
+priv const MAX_PROMPT: u64 = 256 * 1024
+
+@derive(wire.Json)
+@wire.Json(open)
+priv struct PromptTemplate {
+    @wire.Json(non_empty) template: str,
+    @wire.Json(optional) description: Option<str> = .None,
+    source: protocol.CommandSource,
+}
+
+priv struct SlashPrompt {
+    name: str,
+    description: Option<str>,
+    template: str,
+}
+
+priv fn valid_command_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 { return false }
+    for b in std.bytes.of_str(name) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b is '_' | '-' | ':' | '.') { return false }
+    }
+    name != "." && name != ".."
+}
+
+priv fn prompt_catalog(home: Home) -> std.BTreeMap<str,SlashPrompt> needs { std.sys.Fs } fails { protocol.Fault } {
+    let all = std.BTreeMap.new<str,SlashPrompt>()
+    all.insert("init",SlashPrompt {
+        name: "init", description: .Some("create/update AGENTS.md"),
+        template: "Create or update the repository's AGENTS.md guidance file.\n\nConstraints:\n- Reflect the current project structure and tooling.\n- Keep guidance actionable and concise.\n- Preserve any existing important instructions unless they are clearly outdated.\n\nAdditional user instructions:\n$$ARGUMENTS",
+    })
+    all.insert("review",SlashPrompt {
+        name: "review", description: .Some("review changes [commit|branch|pr], defaults to uncommitted"),
+        template: "Review the requested code changes and focus on bugs, regressions, and missing tests.\n\nTarget:\n$$ARGUMENTS\n\nOutput format:\n- Findings ordered by severity.\n- Each finding includes file path and concise rationale.\n- If no issues are found, state that explicitly and call out residual risk.",
+    })
+    // A prompt must come from the operator's explicit root. Never read a repository's
+    // .cowork/config.json, environment, login, or a name supplied as a filesystem path.
+    if config.is_inside(home.cwd,home.root) { return all }
+    let file = config.join(config.join(home.root,"config"),"config.json")
+    let .Some(raw) = control_text(home,file,MAX_PROMPT)? else { return all }
+    let doc = std.json.Value.parse(raw) catch { _ => fail invalid("Invalid slash prompt catalog.") }
+    let .Some(section) = loose.member(doc,"command") else { return all }
+    let .Object { keys, values } = section else { fail invalid("Expected a slash prompt catalog.") }
+    if keys.len() > 128 { fail invalid("Too many slash prompts.") }
+    for i in 0..keys.len() {
+        // Decode only the trusted prompt section. MCP servers and skills have their own
+        // host checks. A file cannot impersonate either source or shadow a built-in.
+        let .Ok(t) = try wire.decode<PromptTemplate>(values[i]) else { continue }
+        if t.source != .Command || !valid_command_name(keys[i]) || t.template.len() > 32_768 || t.template.contains("\0") { continue }
+        if t.description is .Some(note) && note.len() > 1_024 { continue }
+        if t.template.trim().is_empty() || (try prompt_slots(t.template)).is_err() { continue }
+        let key = std.text.ascii_lower_str(keys[i])
+        if all.contains(key) { continue }
+        all.insert(key,SlashPrompt { name: keys[i].clone(), description: t.description.clone(), template: t.template.trim() })
+    }
+    all
+}
+
+priv fn catalog_for_thread(home: Home, thread: str) -> std.BTreeMap<str,SlashPrompt> needs { Disk } fails { protocol.Fault } {
+    if thread.len() > 512 { fail invalid("Invalid thread id.") }
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let _ = require(mut db,home,thread)?
+    prompt_catalog(home)?
+}
+
+priv fn command_list(home: Home, thread: str) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let all = catalog_for_thread(home,thread)?
+    let commands: Vec<protocol.CommandInfo> = []
+    for name in all.keys_cloned() {
+        let .Some(t) = all.get_view(name) else { continue }
+        let hints = if name == "init" { [] } else { prompt_hints(t.template)? }
+        commands.push(protocol.CommandInfo {
+            name: t.name.clone(), description: t.description.clone(), source: .Command, hints,
+        })
+    }
+    .CommandList(protocol.CommandListResult { commands })
+}
+
+/// Use the standard turn receipt for the expanded prompt. Keep the literal slash label for the transcript.
+/// Approval checks, interruption and tool policy all remain those of a normal turn.
+pub fn reserve_command(home: Home, p: protocol.CommandExecuteParams) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if p.name.len() > 96 || p.arguments is .Some(raw) && raw.len() > MAX_PROMPT { fail invalid("The slash command is too long.") }
+    let wanted = p.name.trim()
+    if !valid_command_name(wanted) { fail invalid("Invalid command name.") }
+    let catalog = catalog_for_thread(home,p.thread_id)?
+    let .Some(cmd) = catalog.get_view(std.text.ascii_lower_str(wanted)) else { fail invalid("Unknown command.") }
+    let args = (p.arguments ?? "").trim()
+    let expanded = expand_prompt(cmd.template,args)?
+    let label = if args.is_empty() { "/${cmd.name}" } else { "/${cmd.name} ${args}" }
+    if label.len() > MAX_PROMPT { fail invalid("The slash command is too long.") }
+    let turn = protocol.TurnStartParams {
+        thread_id: p.thread_id.clone(), client_message_id: p.client_message_id.clone(), input: .Text(expanded),
+        references: .None, retry: .None, tools: .None,
+    }
+    let job = reserve(home,turn)?
+    job.display = .Some(label)
+    job
+}
+
+pub fn command_reply(job: Job) -> protocol.Reply {
+    let .TurnStart(result) = job.reply() else { return job.reply() }
+    .CommandExecute(result)
+}
+
+/// The WebSocket dispatcher calls reserve_command before answering and runs the claimed
+/// job after answering. A request that cannot drive the turn must never leave a claim.
+fn command_route(home: Home, typed: protocol.Request) -> Option<protocol.Reply> needs { Disk } fails { protocol.Fault } {
+    match typed {
+        .CommandList(p) => .Some(command_list(home,p.thread_id)?)
+        .CommandExecute(_) => fail invalid("Use a WebSocket for slash commands.")
+        .CreationPreflight(p) => .Some(preflight(home,p)?)
+        .RuntimeDiagnosticsRead(_) => .Some(runtime_diagnostics(home)?)
+        _ => .None
+    }
+}

@@ -1,0 +1,116 @@
+/// A root is a launch-time grant. Switching returns its descriptor, as in Rust. It never
+/// changes another client's socket, session scope, file explorer or tool permissions.
+/// Unlike Rust, a browser cannot add a root by writing a desktop state file.
+namespace server
+
+const MAX_SIDECARS: u64 = 8
+
+struct Roots {
+    primary: protocol.Workspace,
+    projects: Vec<protocol.Workspace>,
+    container: Option<str> = .None,
+    base: str,
+    // Launch spellings can differ from resolved paths, for example /tmp on macOS.
+    aliases: Vec<(str,str)> = [],
+}
+
+/// Match the desktop's server-<fnv1a32> id over UTF-16 code units. The hash labels a
+/// workspace. It never authorizes a path, and duplicate ids are rejected at startup.
+fn project(path: str) -> protocol.Workspace {
+    let name = std.path.file_name(path) ?? path.clone()
+    protocol.Workspace {
+        id: harness.project_id(path), path: path.clone(), name, workspace_kind: .Project,
+        created_at: .None, last_opened_at: .None, default_provider: .None, default_model: .None,
+        default_enable_mcp: .None, yolo: .None,
+    }
+}
+
+priv fn folder(raw: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.trim() == "" || raw.len() > 4096 || raw.contains("\0") { return .None }
+    let physical = std.sys.Fs.resolve(raw) ?? return .None
+    let path = config.canonicalize(physical)
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return .None }
+    if path == "" || path == "/" || path.len() > 4096 || st.kind != .Dir { return .None }
+    .Some(path)
+}
+
+priv fn overlaps(path: str, root: str) -> bool needs { std.sys.Fs } {
+    config.is_inside(root,path) || config.is_inside(path,root)
+}
+
+fn launch_roots(args: Args, base: str) -> Option<Roots> needs { std.sys.Fs } {
+    if base == "/" || base.is_empty() { return .None }
+    let .Some(cwd) = folder(args.cwd) else { return .None }
+    if overlaps(cwd,base) { return .None }
+    let primary = project(cwd)
+    let projects: Vec<protocol.Workspace> = [primary.clone()]
+    let aliases: Vec<(str,str)> = []
+    for item in args.allowed {
+        let .Some(path) = folder(item) else { return .None }
+        if overlaps(path,base) || projects.any({ w => overlaps(w.path,path) }) { return .None }
+        let entry = project(path)
+        if projects.any({ w => w.id == entry.id }) { return .None }
+        aliases.push((config.absolute(item),path.clone()))
+        projects.push(entry)
+    }
+    let container: Option<str> = .None
+    if args.container is .Some(raw) {
+        let .Some(dir) = folder(raw) else { return .None }
+        // An approved container means its immediate children, never the container itself.
+        // A launcher may grant a fresh test container with a sibling development home.
+        if config.is_inside(base,dir) || config.is_inside(cwd,dir) { return .None }
+        aliases.push((config.absolute(raw),dir.clone()))
+        container = .Some(dir)
+    }
+    .Some(Roots { primary, projects, container, aliases, base: base.clone() })
+}
+
+/// Only an exact launch path or an immediate real child can become a second workspace.
+/// Validate again at start. Even an old approved path might now name a link.
+fn approved_root(roots: Roots, raw: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if !std.path.is_abs(raw) || raw.len() > 4096 || raw.contains("\0") || raw.contains("\\") { fail bad_path() }
+    let parts = raw.split("/")
+    if parts.len() > 256 || parts.any({ s => s == ".." }) { fail bad_path() }
+    // Match operator-approved spellings before touching disk. A request for an unrelated
+    // client-supplied path is not even a filesystem metadata query.
+    let real = config.absolute(raw)
+    let base = std.path.parent(real) ?? fail outside()
+    let leaf = std.path.file_name(real) ?? fail outside()
+    for (spelling,grant) in roots.aliases {
+        if real == spelling { real = grant.clone(); break }
+        if base == spelling && roots.container == .Some(grant.clone()) { real = config.join(grant,leaf); break }
+    }
+    if real == roots.primary.path { fail outside() }
+    if !roots.projects.any({ w => w.path == real }) {
+        let .Some(dir) = roots.container else { fail outside() }
+        if (try std.path.parent(real)) != .Ok(dir.clone()) || leaf.starts_with(".") { fail outside() }
+        if roots.projects.any({ w => overlaps(w.path,real) }) || overlaps(real,roots.base) { fail outside() }
+    }
+    // A launch grant does not follow a folder that is replaced by a link later.
+    let .Ok(st) = try std.sys.Fs.lstat(real) else { fail bad_path() }
+    if st.kind != .Dir || folder(real) != .Some(real.clone()) { fail outside() }
+    real
+}
+
+fn workspace_route(home: harness.Home, request: protocol.Request, clients: Clients) -> Option<protocol.Reply> fails { protocol.Fault } {
+    if !(request is .WorkspaceList(_) | .WorkspaceSwitch(_)) { return .None }
+    let items = clients.workspaces.clone()
+    if items.is_empty() { items.push(project(home.cwd)) }
+    match request {
+        .WorkspaceList(_) => {
+            let id = harness.project_id(home.cwd)
+            for w in items { if w.path == home.cwd { id = w.id.clone(); break } }
+            .Some(.WorkspaceList(protocol.WorkspaceListResult { workspaces: items, active_workspace_id: .Some(id) }))
+        }
+        .WorkspaceSwitch(params) => {
+            if params.workspace_id.len() > 256 { fail harness.invalid("Invalid workspace id") }
+            for w in items {
+                if w.id == params.workspace_id {
+                    return .Some(.WorkspaceSwitch(protocol.WorkspaceSwitchResult { workspace_id: w.id.clone(), name: w.name.clone(), path: w.path.clone() }))
+                }
+            }
+            fail harness.invalid("Unknown workspace: ${params.workspace_id}")
+        }
+        _ => .None
+    }
+}

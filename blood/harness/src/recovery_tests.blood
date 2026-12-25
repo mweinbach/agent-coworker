@@ -1,6 +1,6 @@
 namespace harness
 
-priv fn request(home: Home) -> protocol.TurnStartParams needs { Disk } fails { protocol.Fault } {
+priv fn request(home: Home) -> protocol.TurnStartParams needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     let .ThreadStart(made) = route(home,.ThreadStart(protocol.ThreadStartParams {
         cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
     }))? else { fail busy() }
@@ -27,7 +27,7 @@ priv fn replace_record(home: Home, job: Job, data: storage.SessionData) needs { 
 }
 
 test "a lost claim becomes interrupted once, keeps its receipt and cannot be finished by a stale writer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-cold")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = local(tmp.path())
@@ -48,13 +48,16 @@ test "a lost claim becomes interrupted once, keeps its receipt and cannot be fin
         assert latest_event(home,p.thread_id)? == "turn.interrupted"
         let .TurnStart(reply) = retry.reply() else { assert false; return }
         assert reply.replayed == .Some(true) && reply.turn.id == .Some(lost.id.clone())
-        assert reply.turn.status == "interrupted" && reply.turn.items.is_empty()
+        // A crash can lose an unsaved model response. The reservation already owns the user item.
+        assert reply.turn.status == "interrupted" && reply.turn.items.len() == 1
+        assert reply.turn.items[0].encode().contains("save the file")
         let .ThreadRead(read) = route(home,.ThreadRead(protocol.ThreadReadParams {
             thread_id: p.thread_id.clone(), include_turns: .Some(true),
         }))? else { assert false; return }
         let .Some(turns) = read.thread.turns else { assert false; return }
         assert read.thread.status.kind == "idle" && read.thread.message_count == 0
         assert turns.len() == 1 && turns[0].id == lost.id && turns[0].status == "interrupted"
+        assert turns[0].items.len() == 1 && turns[0].items[0] is .UserMessage { .. }
         let different = p.clone()
         different.input = .Text("change the file")
         assert (try reserve(home,different)).is_err()
@@ -76,7 +79,7 @@ test "a lost claim becomes interrupted once, keeps its receipt and cannot be fin
 }
 
 test "a cold start only closes the current workspace's harness reservations" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-scope")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = local(tmp.path())
@@ -108,7 +111,7 @@ test "a cold start only closes the current workspace's harness reservations" {
 }
 
 test "ambiguous receipts cannot be rewritten or used to run a second call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-claim")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = local(tmp.path())
@@ -130,7 +133,7 @@ test "ambiguous receipts cannot be rewritten or used to run a second call" {
 }
 
 test "live interruption preserves the committed items and can be replayed after startup" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-live")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = local(tmp.path())
@@ -144,7 +147,8 @@ test "live interruption preserves the committed items and can be replayed after 
         assert retry.replay && retry.current_status == "interrupted" && retry.id == job.id
         assert retry.record.revision == job.record.revision + 1
         let .TurnStart(reply) = retry.reply() else { assert false; return }
-        assert reply.turn.items.len() == 1 && reply.turn.items[0].encode().contains("Partial")
+        assert reply.turn.items.len() == 2 && reply.turn.items[0].encode().contains("save the file")
+        assert reply.turn.items[1].encode().contains("Partial")
         assert latest_event(home,p.thread_id)? == "turn.interrupted"
     }
 }

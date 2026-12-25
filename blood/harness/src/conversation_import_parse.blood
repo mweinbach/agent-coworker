@@ -1,0 +1,287 @@
+/// Import only visible messages as conversation text. A tool or reasoning summary is
+/// counted for the preview and the historical fingerprint but is not executable state.
+/// Per-request byte, entry, depth, line and item budgets reject oversized inputs early.
+/// Never decode credentials, provider settings or binary attachments as transcript text.
+namespace harness
+
+const IMPORT_EPOCH: str = "1970-01-01T00:00:00.000Z"
+priv const MAX_IMPORT_MESSAGES: u64 = 2048
+priv const MAX_IMPORT_RECORDS: u64 = 32_768
+priv const MAX_IMPORT_RECORD: u64 = 1_048_576
+priv const MAX_IMPORT_TEXT: u64 = 80_000
+
+struct ImportIndexRow {
+    id: str,
+    title: str = "",
+    cwd: Option<str> = .None,
+    model: Option<str> = .None,
+    provider: Option<str> = .None,
+    start: str = "",
+    end: str = "",
+}
+
+struct ImportChat {
+    source: protocol.ConversationSource,
+    path: str,
+    head: ImportIndexRow,
+    fingerprint: str = "",
+    messages: u64 = 0,
+    tools: u64 = 0,
+    warnings: Vec<protocol.ConversationWarning> = [],
+    items: Vec<ImportLine> = [],
+    size: u64 = 0,
+}
+
+struct ImportLine {
+    role: str,
+    id: str,
+    at: str,
+    text: str,
+    order: u64,
+}
+
+fn ImportChat.warn(mut chat: ImportChat, code: protocol.ConversationWarningCode, message: str) {
+    if !chat.warnings.any({ w => w.code == code }) { chat.warnings.push(protocol.ConversationWarning { code, message: message.clone() }) }
+}
+
+fn import_time(raw: str, fallback: str) -> str {
+    if raw.len() > 64 || raw.len() < 10 { return fallback.clone() }
+    let .Ok(time) = try std.time.parse_rfc3339(raw) else { return fallback.clone() }
+    config_core.iso_millis(time)
+}
+
+/// Skip continuation tokens anywhere in a pasted line, including tokens embedded in JSON.
+/// Scanning the bytes once avoids repeatedly applying a regex to a long base64 line.
+fn import_redact(raw: str) -> str {
+    let start: u64 = 0
+    let cursor: u64 = 0
+    let output = std.bytes.Bytes.new()
+    while cursor < raw.len() {
+        let b = raw.byte(cursor)
+        if !(('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') ||
+            b == '_' || b == '-' || b == '+' || b == '/' || b == '=') { cursor += 1; continue }
+        let stop = cursor + 1
+        while stop < raw.len() {
+            let v = raw.byte(stop)
+            if !(('a' <= v && v <= 'z') || ('A' <= v && v <= 'Z') || ('0' <= v && v <= '9') ||
+                v == '_' || v == '-' || v == '+' || v == '/' || v == '=') { break }
+            stop += 1
+        }
+        let word = raw[cursor..stop]
+        let sensitive = word.len() >= 160
+        for prefix in ["call_","toolu_","resp_","response_","thread_","run_","msg_","gAAAAA","sk-"] {
+            if word.contains(prefix) { sensitive = true; break }
+        }
+        if sensitive {
+            output.push_str(raw[start..cursor])
+            output.push_str("[redacted-provider-token]")
+            start = stop
+        }
+        cursor = stop
+    }
+    if start == 0 { return raw.clone() }
+    output.push_str(raw[start..raw.len()])
+    output.into_str_lossy()
+}
+
+fn import_clip(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let end = s.floor_char_boundary(limit)
+    s[0..end].clone()
+}
+
+priv fn import_normal(raw: str) -> str { raw.replace("\r\n","\n").replace("\r","\n").trim() }
+
+fn visible_import_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(text) { return import_normal(text) }
+    if loose.string_at(content,"text") is .Some(text) { return import_normal(text) }
+    let parts: Vec<str> = []
+    for part in loose.items_of(content) {
+        if part.as_str() is .Some(text) { parts.push(text.clone()); continue }
+        let kind = loose.string_at(part,"type") ?? "text"
+        if kind != "text" && kind != "input_text" && kind != "output_text" && kind != "summary_text" { continue }
+        for key in ["text","input_text","inputText","content"] {
+            if loose.string_at(part,key) is .Some(t) { parts.push(t.clone()); break }
+        }
+    }
+    import_normal(std.text.join(parts,"\n"))
+}
+
+/// Rust and TypeScript hash a JSON object in insertion order. Avoid building a keyed
+/// object and reordering the members alphabetically. JSON string values are quoted once.
+fn import_item_id(source: protocol.ConversationSource, src: str, index: u64, kind: str, seed: str) -> str {
+    let raw = "{\"sourceId\":${std.json.encode(src)},\"index\":${index},\"kind\":${std.json.encode(kind)},\"seed\":${seed}}"
+    let sha = management_hash(raw)
+    "import-${source_tag(source)}-${sha[0..16]}"
+}
+
+priv fn ImportLine.as_seed(m: ImportLine) -> str {
+    let key = if m.role == "tool" { "name" } else { "text" }
+    "{\"kind\":${std.json.encode(m.role)},\"id\":${std.json.encode(m.id)},\"ts\":${std.json.encode(m.at)},\"${key}\":${std.json.encode(m.text)}}"
+}
+
+fn import_fingerprint(chat: ImportChat) -> str {
+    let raw = "{\"source\":${std.json.encode(source_tag(chat.source))},\"sourceId\":${std.json.encode(chat.head.id)},\"sourcePath\":${std.json.encode(chat.path)},\"createdAt\":${std.json.encode(chat.head.start)},\"updatedAt\":${std.json.encode(chat.head.end)},\"count\":${chat.items.len()}"
+    if !chat.items.is_empty() {
+        raw.push(",\"first\":${chat.items[0].as_seed()},\"last\":${chat.items[chat.items.len()-1].as_seed()}")
+    }
+    raw.push("}")
+    management_hash(raw)
+}
+
+fn ImportChat.append(mut chat: ImportChat, role: str, raw: str, stamp: str, seed: Option<str>) fails { protocol.Fault } {
+    chat.append_at(chat.items.len(),role,raw,stamp,seed)?
+}
+
+/// Cowork's legacy fallback uses the original array position, including skipped rows.
+/// Other adapters count transcript items as they emit them.
+fn ImportChat.append_at(mut chat: ImportChat, index: u64, role: str, raw: str, stamp: str, seed: Option<str>) fails { protocol.Fault } {
+    if chat.items.len() >= MAX_IMPORT_MESSAGES { fail invalid("A conversation contains too many messages.") }
+    let text = import_normal(raw)
+    if text.is_empty() { return }
+    if text.len() > MAX_IMPORT_TEXT {
+        chat.warn(.Truncated,"A long transcript entry was shortened.")
+        text = import_clip(text,MAX_IMPORT_TEXT)
+    }
+    let id = import_item_id(chat.source,chat.head.id,index,role,seed.clone() ?? std.json.encode(text))
+    let at = import_time(stamp,chat.head.end)
+    chat.size += text.len() + id.len() + at.len()
+    if chat.size > 4_194_304 { fail invalid("A conversation is too large to import safely.") }
+    if role == "user" || role == "assistant" {
+        chat.messages += 1
+        if chat.head.title.is_empty() && role == "user" { chat.head.title = import_clip(text,180) }
+    } else if role == "tool" {
+        chat.tools += 1
+        chat.warn(.ToolProtocolRedacted,"Tool calls are retained only as inert activity names.")
+    }
+    chat.items.push(ImportLine { role: role.clone(), id, text, at, order: index })
+}
+
+fn ImportChat.complete(mut chat: ImportChat) {
+    chat.items.sort_by { a,b =>
+        let date = a.at.cmp(b.at)
+        if date is .Equal { a.order.cmp(b.order) } else { date }
+    }
+    if chat.head.start.is_empty() {
+        chat.head.start = if chat.items.is_empty() { IMPORT_EPOCH } else { chat.items[0].at.clone() }
+    }
+    if chat.head.end.is_empty() {
+        chat.head.end = if chat.items.is_empty() { chat.head.start.clone() } else { chat.items[chat.items.len()-1].at.clone() }
+    }
+    if chat.head.cwd.is_none() { chat.warn(.MissingCwd,"The source did not specify a working directory.") }
+    chat.head.title = import_clip(import_redact(chat.head.title.trim()),180)
+    if chat.head.title.is_empty() { chat.head.title = "Imported chat" }
+    chat.fingerprint = import_fingerprint(chat)
+}
+
+priv fn codex_line(mut chat: ImportChat, record: std.json.Value, seed: Option<ImportIndexRow>) fails { protocol.Fault } {
+    let kind = loose.string_at(record,"type") ?? ""
+    let payload = loose.member(record,"payload") ?? .Null
+    let at = loose.string_at(record,"timestamp") ?? ""
+    let ty = loose.string_at(payload,"type") ?? ""
+    if kind == "session_meta" {
+        if seed.is_none() && chat.items.is_empty() && loose.text_at(payload,"id") is .Some(id) && id.len() <= 512 {
+            chat.head.id = id.clone()
+        }
+        if chat.head.cwd.is_none() { chat.head.cwd = loose.text_at(payload,"cwd") }
+        if chat.head.model.is_none() { chat.head.model = loose.text_at(payload,"model") }
+        if loose.text_at(payload,"model_provider") is .Some(provider) { chat.head.provider = .Some(provider.clone()) }
+    } else if kind == "turn_context" {
+        if chat.head.cwd.is_none() { chat.head.cwd = loose.text_at(payload,"cwd") }
+        if chat.head.model.is_none() { chat.head.model = loose.text_at(payload,"model") }
+    } else if kind == "event_msg" && ty == "user_message" {
+        chat.append("user",visible_import_text(loose.member(payload,"message") ?? .Null),at,.None)?
+    } else if kind == "response_item" {
+        match ty {
+            "message" => {
+                let role = loose.string_at(payload,"role") ?? ""
+                if role == "assistant" || (role == "user" && chat.messages == 0) {
+                    chat.append(role,visible_import_text(loose.member(payload,"content") ?? .Null),at,.None)?
+                }
+            }
+            "reasoning" => chat.warn(.ReasoningRedacted,"Hidden reasoning and provider state were omitted.")
+            "function_call" | "custom_tool_call" | "web_search_call" => {
+                chat.append("tool",loose.text_at(payload,"name") ?? "tool",at,.Some(payload.encode()))?
+            }
+            "function_call_output" | "custom_tool_call_output" =>
+                chat.warn(.ToolProtocolRedacted,"Raw tool output and call identifiers were omitted.")
+            _ => {}
+        }
+    }
+}
+
+priv fn claude_line(mut chat: ImportChat, record: std.json.Value) fails { protocol.Fault } {
+    let kind = loose.string_at(record,"type") ?? ""
+    if chat.head.cwd.is_none() { chat.head.cwd = loose.text_at(record,"cwd") }
+    if kind == "ai-title" && loose.text_at(record,"aiTitle") is .Some(t) { chat.head.title = import_clip(t,180) }
+    if kind != "assistant" && kind != "user" { return }
+    let message = loose.member(record,"message") ?? .Null
+    let at = loose.string_at(record,"timestamp") ?? ""
+    if chat.head.model.is_none() { chat.head.model = loose.text_at(message,"model") }
+    let content = loose.member(message,"content") ?? .Null
+    if kind == "user" {
+        let seed: Option<str> = if loose.value_at(record,"uuid") is .Some(v) { .Some(v.encode()) } else { .None }
+        chat.append("user",visible_import_text(content),at,seed)?
+    }
+    let parts = loose.items_of(content)
+    if parts.is_empty() && content.as_str().is_some() { parts.push(content.clone()) }
+    for part in parts {
+        let ty = loose.text_at(part,"type") ?? ""
+        match ty {
+            "thinking" | "redacted_thinking" => chat.warn(.ReasoningRedacted,"Hidden reasoning and signatures were omitted.")
+            "tool_use" => chat.append("tool",loose.text_at(part,"name") ?? "tool",at,.Some(part.encode()))?
+            "tool_result" => chat.warn(.ToolProtocolRedacted,"Tool output and continuation identifiers were omitted.")
+            _ => if kind == "assistant" && (ty == "text" || part.as_str().is_some()) {
+                chat.append("assistant",visible_import_text(part),at,.Some(part.encode()))?
+            }
+        }
+    }
+}
+
+fn parse_rollout(source: protocol.ConversationSource, path: str, raw: str, seed: Option<ImportIndexRow>)
+    -> Option<ImportChat> fails { protocol.Fault } {
+    let name = std.path.file_name(path) catch { NotFound => fail invalid("Missing transcript file name.") }
+    if !name.ends_with(".jsonl") { return .None }
+    let is_claude = source == .ClaudeCode
+    let fallback = if is_claude { name[0..name.len()-6].clone() } else { name.clone() }
+    let head = seed.clone() ?? ImportIndexRow { id: fallback, provider: .Some(if is_claude { "anthropic" } else { "openai" }) }
+    let chat = ImportChat { source, head, path: path.clone() }
+    let count: u64 = 0
+    let start: u64 = 0
+    let identified = false
+    while start < raw.len() {
+        count += 1
+        if count > MAX_IMPORT_RECORDS { fail invalid("Too many lines in conversation.") }
+        let stop = (raw[start..raw.len()].find("\n") catch { NotFound => raw.len()-start }) + start
+        if stop - start > MAX_IMPORT_RECORD { fail invalid("A conversation record exceeds 1 MiB.") }
+        let line = raw[start..stop].trim()
+        start = stop + 1
+        if line.is_empty() { continue }
+        let .Ok(row) = try std.json.Value.parse(line) else {
+            chat.warn(.ParsePartial,"One or more invalid records were skipped.")
+            continue
+        }
+        if is_claude && !identified && loose.string_at(row,"type").is_some() {
+            // Claude's source id is settled by the first record, even if the
+            // initial summary has no sessionId. A later row cannot rename it.
+            if loose.text_at(row,"sessionId") is .Some(id) && id.len() <= 512 { chat.head.id = id.clone() }
+            identified = true
+        }
+        if is_claude && loose.string_at(row,"type") != .Some("user") && loose.string_at(row,"type") != .Some("assistant")
+            && loose.string_at(row,"type") != .Some("ai-title") && loose.string_at(row,"type") != .Some("summary") { continue }
+        if is_claude && !(loose.member(row,"message").is_some() || loose.member(row,"sessionId").is_some() ||
+            loose.member(row,"aiTitle").is_some()) { continue }
+        if !is_claude && loose.member(row,"payload").is_none() { continue }
+        if is_claude && loose.text_at(row,"timestamp") is .Some(t) {
+            if chat.head.start.is_empty() { chat.head.start = import_time(t,IMPORT_EPOCH) }
+            chat.head.end = import_time(t,IMPORT_EPOCH)
+        }
+        if is_claude { claude_line(mut chat,row)? } else { codex_line(mut chat,row,seed)? }
+    }
+    if chat.items.is_empty() { return .None }
+    if chat.head.cwd is .Some(at) && at.len() > 4096 { chat.head.cwd = .None }
+    if chat.head.model is .Some(s) && s.len() > 512 { chat.head.model = .None }
+    if chat.head.provider is .Some(s) && s.len() > 128 { chat.head.provider = .None }
+    chat.complete()
+    .Some(chat)
+}

@@ -1,0 +1,64 @@
+/// Deltas compare the two saved trees, not the active workspace. Keep all counts and
+/// return the first 200 changed paths in UTF-8 order, like Rust.
+namespace harness
+
+priv struct SavedFileState {
+    kind: protocol.WorkspaceBackupDeltaFileKind,
+    sha: str,
+}
+
+priv fn BackupImage.index_by_path(im: BackupImage) -> std.BTreeMap<str,SavedFileState> {
+    let table = std.BTreeMap.new<str,SavedFileState>()
+    for file in im.files {
+        table.insert(file.path.clone(),SavedFileState { kind: file.kind, sha: file.hash() })
+    }
+    table
+}
+
+fn backup_delta(home: Home, dir: str, meta: BackupIndex, key: str)
+    -> protocol.BackupsWorkspaceDeltaReadResult needs { ManagementFiles } fails { protocol.Fault } {
+    let i = meta.checkpoint_index(key)?
+    let before = if i == 0 { meta.original_snapshot.clone() } else { meta.checkpoints[i-1].snapshot.clone() }
+    let after = meta.checkpoints[i].snapshot
+    let event = protocol.WorkspaceBackupDeltaEvent {
+        session_id: .Some(workspace_session_id(home)), target_session_id: meta.session_id.clone(),
+        checkpoint_id: meta.checkpoints[i].id.clone(),
+        baseline_label: if i == 0 { "Original snapshot" } else { meta.checkpoints[i-1].id.clone() },
+        current_label: meta.checkpoints[i].id.clone(),
+        counts: protocol.BackupDeltaCounts { added: 0, modified: 0, deleted: 0 }, files: [], truncated: false,
+    }
+    let expected = if i == 0 { meta.original_fingerprint.clone() } else { Option.Some(meta.checkpoints[i-1].fingerprint.clone()) }
+    let now = meta.checkpoints[i].fingerprint
+    if before.kind == after.kind && before.path == after.path {
+        if expected is .Some(prev) && prev != now { fail invalid("Conflicting fingerprints for a shared backup.") }
+        let _ = before.verified_image(dir,.Some(now.clone()))?
+        return protocol.BackupsWorkspaceDeltaReadResult { event }
+    }
+    let prior = before.verified_image(dir,expected)?.index_by_path()
+    let later = after.verified_image(dir,.Some(now.clone()))?.index_by_path()
+    let keys = std.BTreeSet.new<str>()
+    prior.for_each { name,_ => let _ = keys.insert(name.clone()) }
+    later.for_each { name,_ => let _ = keys.insert(name.clone()) }
+    keys.for_each { name =>
+        let pair = (prior.get_cloned(name),later.get_cloned(name))
+        let changed: Option<protocol.WorkspaceBackupDeltaFile> = match pair {
+            (.Some(old),.Some(new)) => if old.kind != new.kind || old.sha != new.sha {
+                event.counts.modified += 1
+                .Some(protocol.WorkspaceBackupDeltaFile { path: name.clone(), kind: new.kind, change: .Modified })
+            } else { .None }
+            (.Some(old),.None) => {
+                event.counts.deleted += 1
+                .Some(protocol.WorkspaceBackupDeltaFile { path: name.clone(), kind: old.kind, change: .Deleted })
+            }
+            (.None,.Some(new)) => {
+                event.counts.added += 1
+                .Some(protocol.WorkspaceBackupDeltaFile { path: name.clone(), kind: new.kind, change: .Added })
+            }
+            _ => .None
+        }
+        if changed is .Some(f) {
+            if event.files.len() < 200 { event.files.push(f.clone()) } else { event.truncated = true }
+        }
+    }
+    protocol.BackupsWorkspaceDeltaReadResult { event }
+}

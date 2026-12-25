@@ -1,0 +1,226 @@
+/// Build the message to persist and replay. A media block owns its bytes and is
+/// independent of later changes to the uploaded file. The path in the note lets a
+/// text-only provider work with the file via its ordinary, approved tools.
+///
+/// As in Rust, send a path in place of oversized uploaded audio. Unlike Rust,
+/// validate every payload before the first publication. Keep the wire note and
+/// MIME type canonical even when a client supplies a data URL or an extension.
+namespace harness
+
+@derive(Copy)
+struct InputCaps { images: bool, google: bool }
+
+priv fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sys.Fs } {
+    let google = data.provider is .Google
+    let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp
+    // Never consult the ambient environment, logins or the network during reservation.
+    let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
+    let catalog: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
+    if specs is .Some(specs) && catalog is .Some(catalog) {
+        if catalog.model(specs.of(data.provider), data.model) is .Some(known) { images = known.takes_input("image") }
+    }
+    // A server-selected model can be known only to its own API. Read just
+    // that explicit development cache, and never resolve a local URL or a key.
+    if home.profile is .Some(profile) && profile.paths is .Some(paths) {
+        if config.find_discovered_model(paths,data.provider,data.model) is .Some(found) && found.supports_image_input is .Some(capable) {
+            images = capable
+        }
+    }
+    InputCaps { images, google }
+}
+
+priv fn by_suffix(filename: str) -> Option<(inference.MediaKind, str)> {
+    let .Ok(dot) = try filename.rfind(".") else { return .None }
+    match std.text.ascii_lower_str(filename[dot+1..filename.len()].clone()) {
+        "png" => .Some((.Image, "image/png"))
+        "jpg" | "jpeg" => .Some((.Image, "image/jpeg"))
+        "gif" => .Some((.Image, "image/gif"))
+        "webp" => .Some((.Image, "image/webp"))
+        "pdf" => .Some((.Document, "application/pdf"))
+        "mp3" => .Some((.Audio, "audio/mpeg"))
+        "wav" => .Some((.Audio, "audio/wav"))
+        "ogg" => .Some((.Audio, "audio/ogg"))
+        "m4a" => .Some((.Audio, "audio/mp4"))
+        "aac" => .Some((.Audio, "audio/aac"))
+        "flac" => .Some((.Audio, "audio/flac"))
+        "mp4" => .Some((.Video, "video/mp4"))
+        "webm" => .Some((.Video, "video/webm"))
+        "mov" => .Some((.Video, "video/quicktime"))
+        "avi" => .Some((.Video, "video/x-msvideo"))
+        "mkv" => .Some((.Video, "video/x-matroska"))
+        _ => .None
+    }
+}
+
+fn InputCaps.classify(caps: InputCaps, mime_type: str, filename: str) -> Option<(inference.MediaKind, str)> {
+    let mime = std.text.ascii_lower_str(mime_type.trim())
+    if mime.starts_with("image/") && !caps.images { return .None }
+    if mime is "image/png" | "image/jpeg" | "image/gif" | "image/webp" { return .Some((.Image,mime)) }
+    if mime == "application/pdf" { return if caps.google { .Some((.Document,mime)) } else { .None } }
+    if mime.starts_with("audio/") { return if caps.google { .Some((.Audio,mime)) } else { .None } }
+    if mime.starts_with("video/") { return if caps.google { .Some((.Video,mime)) } else { .None } }
+    let .Some((kind,hint)) = by_suffix(filename) else { return .None }
+    if (if kind is .Image { caps.images } else { caps.google }) { .Some((kind,hint)) } else { .None }
+}
+
+priv const LARGE_OUTPUT: str = "[System: For large audio, video, or PDF transcription/extraction tasks, do not stream the full transcript, extracted text, or detailed summary in chat. The uploaded media is already attached to this message, so do not call read on the uploaded media path just to inspect, transcribe, or summarize it. Create the requested file in the workspace with the write tool. Use mode=\"overwrite\" for the first chunk and mode=\"append\" for later chunks, keeping each chunk bounded. Return only the file path and a concise summary in chat.]"
+
+priv fn large_output(s: str) -> bool {
+    let word = ""
+    for c in s.chars() {
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c is '_' || c >= '0' && c <= '9' || c >= 128 {
+            if word.len() < 20 { let _ = word.push_scalar(c) }
+        } else {
+            if oversized_output_word(word) { return true }
+            word = ""
+        }
+    }
+    oversized_output_word(word)
+}
+
+priv fn oversized_output_word(word: str) -> bool {
+    std.text.ascii_lower_str(word) is "transcribe" | "transcribed" | "transcribing" | "transcript" | "transcription" |
+        "markdown" | "file" | "document" | "extract" | "extraction" | "extracting" | "ocr" | "caption" | "captions" |
+        "subtitle" | "subtitles" | "srt" | "notes" | "minutes"
+}
+
+priv struct PreparedFile {
+    path: str,
+    mime: str,
+    size: u64,
+    inline: bool,
+    bytes: Vec<u8>,
+    media: Option<(inference.MediaKind,str)>,
+    audio_note: bool,
+}
+
+fn too_much_media() -> protocol.Fault { invalid("Uploaded multimedia attachments too large to send to the model (max 25MB combined)") }
+
+/// Validate the entire batch before any mutation. At most 25 MiB of uploaded media
+/// and 25 MiB of inline bytes are retained. A saved path-only upload costs no bytes.
+priv fn plan_files(ctx: tool_core.Context, input: TurnInput, caps: InputCaps) -> Vec<PreparedFile> needs {
+    Disk, tool_core.Host, tool_files.FileSys
+} fails { protocol.Fault } {
+    let files: Vec<PreparedFile> = []
+    let (inline_left, media_left) = (MAX_INLINE, MAX_INLINE)
+    for file in input.files {
+        let inline = file.source is .Inline(_)
+        let name = if inline { staged_name(file.filename) } else { upload_name(file.filename) ?? "attachment.bin" }
+        let mime = if file.mime.trim().is_empty() { "application/octet-stream" } else { file.mime.trim() }
+        let media = caps.classify(mime, name)
+        let (path, size, bytes) = match file.source {
+            .Inline(raw) => {
+                let data = inline_bytes(raw)?
+                let n = data.len()
+                if n > inline_left { fail invalid("Inline attachments too large in total (max 25MB combined)") }
+                inline_left -= n
+                (name.clone(), n, move data)
+            }
+            .Uploaded(raw) => {
+                let kind: Option<inference.MediaKind> = if media is .Some((k,_)) { .Some(k) } else { .None }
+                uploaded_bytes(ctx, raw, kind, media_left)?
+            }
+        }
+        let audio_note = !inline && size > MAX_INLINE && (std.text.ascii_lower_str(mime).starts_with("audio/") || media is .Some((.Audio,_)))
+        if audio_note { media = .None }
+        if media.is_some() {
+            if size > media_left { fail too_much_media() }
+            media_left -= size
+        }
+        files.push(PreparedFile { path, size, bytes, mime, media, inline, audio_note })
+    }
+    files
+}
+
+priv fn PreparedFile.note(file: PreparedFile, guidance: bool) -> str {
+    let (path, mime, count) = (file.path.clone(), file.mime.clone(), file.size)
+    if file.audio_note {
+        return "[System: The user uploaded an audio file which has been saved to ${path}. It is larger than the 25MB model attachment limit, so it is not attached as audio content. Do not call read on this uploaded audio path because read will not return audio bytes. Use a dedicated transcription workflow or local audio tooling if transcription is needed, and write any large requested output file in the workspace.]"
+    }
+    if file.media is .Some((kind,canonical)) {
+        if guidance && !(kind is .Image) {
+            return "[System: The user uploaded a file which has been saved to ${path}. The file is already attached as ${kind.text()} content below; do not call read on this uploaded media path just to inspect, transcribe, or summarize it. Use the attached media content and write the requested output file directly.]"
+        }
+        if file.inline { return "[Attached ${kind.text()}: ${path} (${canonical}, ${count} bytes)]" }
+    }
+    if file.inline { "[Attached file saved to: ${path} (${mime}, ${count} bytes)]" } else {
+        "[Attached uploaded file: ${path} (${mime}, ${count} bytes)]"
+    }
+}
+
+pub fn TurnInput.as_text(t: TurnInput, id: str) -> inference.Message needs { std.sys.Clock } fails { protocol.Fault } {
+    t.validate()?
+    if !t.files.is_empty() { fail invalid("This steer contains files. Resolve its attachments first.") }
+    inference.Message { id: id.clone(), role: .User, created_at: config.now_iso(), content: [.Text { text: t.text.clone() }] }
+}
+
+/// Files made for a start or steer remain provisional until the persistence or
+/// queue owner accepts it. The rollback capability is never serialized into model
+/// history. Deleting a user-provided path, or a replacement file, is impossible here.
+pub struct PreparedInput {
+    pub user: inference.Message,
+    workspace: Option<tool_core.Context> = .None,
+    staged: Vec<Staged> = [],
+}
+
+pub fn PreparedInput.discard(p: PreparedInput) needs { std.sys.Fs, tool_files.FileSys } {
+    let .Some(ctx) = p.workspace else { return }
+    provide { tool_core.NoHost } { for file in p.staged { file.undo(ctx) } }
+}
+
+fn materialize(ctx: tool_core.Context, input: TurnInput, caps: InputCaps, id: str) -> PreparedInput needs {
+    Disk, tool_core.Host, tool_files.FileSys
+} fails { protocol.Fault } {
+    let files = plan_files(ctx, input, caps)?
+    let published: Vec<Staged> = []
+    errdefer { for s in published { s.undo(ctx) } }
+    let notes: Vec<str> = []
+    let show_guidance = caps.google && large_output(input.text)
+    let included = false
+    let content: Vec<inference.ContentBlock> = [.Text { text: "" }]
+    let files_for_ui: Vec<std.json.Value> = []
+    for file in mut files {
+        if file.inline {
+            let saved = stage_inline(ctx,file.path,file.bytes)?
+            file.path = saved.path.clone()
+            published.push(move saved)
+        }
+        if file.media is .Some((kind,mime)) {
+            if show_guidance && !included && !(kind is .Image) { notes.push(LARGE_OUTPUT.clone()); included = true }
+            content.push(.Media { kind, source: .Base64 { mime_type: mime.clone(), data: std.enc.base64_str(file.bytes, .Standard) } })
+        }
+        files_for_ui.push(file_hint(input.files[files_for_ui.len()],file))
+        notes.push(file.note(show_guidance))
+        file.bytes.clear()
+    }
+    let text = input.text.clone()
+    if text != "" && !notes.is_empty() { text.push("\n\n") }
+    text.push(std.text.join(notes, "\n"))
+    content[0] = .Text { text }
+    let msg = inference.Message { id: id.clone(), role: .User, created_at: config.now_iso(), content }
+    msg.provider_meta.extra.insert(ACCEPTED_FILES.clone(),loose.list(files_for_ui))
+    msg.provider_meta.extra.insert(ACCEPTED_TEXT_BYTES.clone(),std.json.Value.Number {
+        value: std.json.Number { text: "${input.text.len()}" }
+    })
+    PreparedInput { user: msg, workspace: .Some(ctx.clone()), staged: move published }
+}
+
+pub fn prepare_input_at(home: Home, data: storage.SessionData, input: TurnInput, id: str) -> PreparedInput needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if data.working_directory != home.cwd { fail invalid("The turn belongs to another workspace.") }
+    input.validate()?
+    if input.files.is_empty() { return PreparedInput { user: input.as_text(id)? } }
+    let ctx = upload_ctx(home,data.uploads_directory)?
+    provide { tool_core.NoHost } {
+        materialize(ctx,input,input_caps(home,data),id)?
+    }
+}
+
+pub fn resolve_input_at(home: Home, data: storage.SessionData, input: TurnInput, id: str) -> inference.Message needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let input_for_turn = prepare_input_at(home, data, input, id)?
+    move input_for_turn.user
+}
+
+pub fn resolve_input(data: storage.SessionData, input: TurnInput, id: str) -> inference.Message needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let home = Home { cwd: data.working_directory.clone(), root: config.join(data.working_directory,".cowork"), provider: data.provider, model: data.model.clone() }
+    resolve_input_at(home,data,input,id)?
+}

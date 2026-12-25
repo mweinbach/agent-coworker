@@ -1,0 +1,196 @@
+/// Offline update transaction. Only a newly minted, privately owned mock tree can participate.
+/// There is no call accepting the location of a running app and no path from a mock session to process execution.
+namespace updater
+
+/// The caller asks for consent after protecting unsaved work.
+@derive(Copy, Eq)
+pub enum Consent { Approve, Cancel }
+
+/// One scratch installation, an optional previous version and an authenticated offer. A linear owner has to close it.
+pub linear struct Session {
+    priv dir: std.test.TempDir,
+    priv config: Config,
+    priv state: State,
+    priv candidate: Option<Plan> = .None,
+    priv previous: Option<str> = .None,
+}
+
+/// The only way to create an installation. Even with a real application in base we always use a fresh child.
+/// The original consists of a version marker. Staged files are never started, including in the end-to-end test.
+pub fn Session.new_in(base: str, config: Config) -> Session needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new_in(base, "mock-update")?
+    errdefer std.test.TempDir.close_quiet(move dir)
+    std.sys.Fs.create_dir_mode(dir.join("current")?,0o700)?
+    std.sys.write_text(dir.join("current/initial-version")?, config.current_version)?
+    Session { dir: move dir, config: config.clone(), state: initial(config) }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Fs } {
+    let Session { dir, .. } = move s
+    std.test.TempDir.close_quiet(move dir)
+}
+
+/// Only for tests and the offline preview.
+pub fn Session.root(s: Session) -> str { s.dir.path() }
+
+pub fn Session.view(s: Session) -> State { s.state.clone() }
+
+pub fn Session.high_water(s: Session) -> Option<Checkpoint> { s.config.floor.clone() }
+
+/// Check the local feed and remember the highest authenticated sequence for this target.
+pub fn Session.check_for_updates(mut s: Session, body: str) fails { Error } {
+    if s.state.status == "downloaded" && s.candidate.is_some() { fail refused("Finish or discard the pending update first") }
+    s.candidate = .None
+    s.state = State { status: "checking", ..initial(s.config) }
+    errdefer { s.state = problem(s.config) }
+    let result = check(s.config,body)?
+    if result.plan is .Some(offer) { s.config.floor = .Some(offer.checkpoint()) }
+    s.state = result.state
+    s.candidate = result.plan
+}
+
+/// Only full release artifacts. Linux packages are retained as files and never handed to a system installer.
+@derive(Copy)
+priv enum Format { Bundle, WindowsTree, AppImage, Debian }
+
+priv fn Plan.format(p: Plan) -> Format fails { Error } {
+    match p.mark.target {
+        "darwin-aarch64" | "darwin-x86_64" => .Bundle
+        "windows-x86_64" | "windows-aarch64" => .WindowsTree
+        "linux-x86_64-appimage" | "linux-aarch64-appimage" => .AppImage
+        "linux-x86_64-deb" | "linux-aarch64-deb" => .Debian
+        _ => fail refused("Unsupported update target")
+    }
+}
+
+priv fn Format.layout(kind: Format) -> Layout {
+    if kind is .Bundle {
+        Layout { prefix: "Cowork.app", program: "Cowork.app/Contents/MacOS/Cowork", executable: true }
+    } else {
+        Layout { prefix: "", program: "cowork-desktop.exe", links: false }
+    }
+}
+
+/// Dry-run checks the selected file, its signature-bound digest and the entire archive without writing anything.
+pub fn Plan.dry_run(p: Plan, dir: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let kind = p.format()?
+    let path = join(dir,p.selected.file_name)
+    verify_file(p.selected,path)?
+    match kind {
+        .Bundle | .WindowsTree => read_archive(path,.None,Layout { expected: .Some(p.selected.clone()), ..kind.layout() })?
+        .AppImage | .Debian => check_installer(path,p.selected.size,kind)?
+    }
+}
+
+priv fn check_installer(path: str, size: u64, kind: Format) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_regular(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd,0,16,mut header)?
+    let data = header.view_of()
+    let ok = match kind {
+        .Debian => n >= 8 && data.starts_with(b"!<arch>\n")
+        .AppImage => n >= 11 && data.starts_with(b"\x7FELF") && data[8..11] == b"AI\x02"
+        _ => false
+    }
+    if !ok { fail refused("Unexpected Linux package type") }
+    Stats { files: 1, bytes: size }
+}
+
+priv fn Plan.populate(p: Plan, file: str, tree: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let kind = p.format()?
+    if kind is .Bundle | .WindowsTree {
+        let policy = Layout { expected: .Some(p.selected.clone()), ..kind.layout() }
+        let result = extract(file, tree, policy)?
+        let executable = std.sys.Fs.lstat(join(tree,policy.program))?
+        if !(executable.kind is .File) || executable.len == 0 { fail refused("Update has no desktop program") }
+        if kind is .Bundle && !(std.os.target() is .Windows) && executable.mode & 0o111 == 0 { fail refused("Application isn't executable") }
+        return result
+    }
+    let result = check_installer(file,p.selected.size,kind)?
+    std.sys.Fs.create_dir_mode(tree,0o700)?
+    check_file(p.selected,file,.Some(join(tree,if kind is .AppImage { "Cowork.AppImage" } else { "Cowork.deb" })))?
+    result
+}
+
+/// Re-read the verified offer, materialize a private copy and check the actual layout before announcing readiness.
+/// A failed transfer leaves the same plan retryable. Nothing is opened through a link supplied by the archive.
+pub fn Session.stage(mut s: Session, dir: str) -> Stats needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(p) = s.candidate else { fail refused("Check for a signed release first") }
+    if s.state.status == "downloaded" { fail refused("Already staged") }
+    let staging = s.dir.join("stage")?
+    let payload = s.dir.join("stage/payload")?
+    s.state = p.progress(0,.None)
+    errdefer { s.state = problem(s.config) }
+    std.sys.Fs.create_dir_mode(staging,0o700)?
+    errdefer { std.sys.Fs.remove_tree(staging) ?? () }
+    check_file(p.selected,join(dir,p.selected.file_name),.Some(payload.clone()))?
+    let stats = p.populate(payload,s.dir.join("stage/preview")?)?
+    s.state = p.ready()
+    stats
+}
+
+/// Declining a restart preserves the ready payload. With consent, recreate the tree from the checked
+/// bytes in a fresh private directory. Preview paths, link targets and file modes are never trusted on return.
+pub fn Session.install(mut s: Session, consent: Consent) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.state.status != "downloaded" || consent is .Cancel { return false }
+    let .Some(plan) = s.candidate else { return false }
+    let current = s.dir.join("current")?
+    let stage = s.dir.join("stage")?
+    let old = s.dir.join("previous")?
+    let next = s.dir.join("next")?
+    let copy = s.dir.join("checked")?
+    s.state = State { status: "installing", ..plan.ready() }
+    errdefer { s.state = problem(s.config) }
+    if !(std.sys.Fs.lstat(stage)?.kind is .Dir) || !(std.sys.Fs.lstat(current)?.kind is .Dir) {
+        fail refused("The installation or staging area changed")
+    }
+    errdefer { std.sys.Fs.remove_tree(stage) ?? () }
+    let from = join(stage,"payload")
+    check_file(plan.selected,from,.Some(copy.clone()))?
+    defer { std.sys.Fs.remove(copy) ?? () }
+    let _ = plan.populate(copy,next)?
+    errdefer { std.sys.Fs.remove_tree(next) ?? () }
+    if s.previous.is_some() { std.sys.Fs.remove_tree(old)?; s.previous = .None }
+    swap(current,old,next)?
+    s.previous = .Some(s.config.current_version.clone())
+    s.config.current_version = plan.mark.version.clone()
+    s.state = State { status: "downloaded", current_version: s.config.current_version.clone(), ..plan.ready() }
+    s.candidate = .None
+    // The transaction is committed. Cleanup cannot turn that success into an apparent failed swap.
+    std.sys.Fs.remove_tree(stage) ?? ()
+    true
+}
+
+/// The old tree stays untouched until the last two sibling renames. Restore it even if the second fails.
+fn swap(current: str, back: str, next: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(current,back)?
+    std.sys.Fs.rename(next,current) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.rename(back,current)?
+            fail std.sys.io(kind,path)
+        }
+    }
+}
+
+/// Roll back one local installation. Only explicit consent can step back. The signed high-water mark stays put.
+pub fn Session.rollback(mut s: Session, consent: Consent) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(version) = s.previous.clone() else { return false }
+    if consent is .Cancel || s.candidate.is_some() { return false }
+    let old = s.dir.join("previous")?
+    let current = s.dir.join("current")?
+    let aside = s.dir.join("removed")?
+    if !(std.sys.Fs.lstat(old)?.kind is .Dir) { fail refused("Missing previous mock installation") }
+    swap(current,aside,old)?
+    s.previous = .None
+    s.config.current_version = version.clone()
+    s.state = initial(s.config)
+    std.sys.Fs.remove_tree(aside) ?? ()
+    true
+}
+
+pub fn Session.discard(mut s: Session) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.candidate.is_some() { std.sys.Fs.remove_tree(s.dir.join("stage")?)? }
+    s.candidate = .None
+    s.state = initial(s.config)
+}

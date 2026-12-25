@@ -1,0 +1,111 @@
+namespace harness
+
+fn history_line(row: str, role: inference.Role, text: str) -> inference.Message {
+    inference.Message { role, id: row.clone(), created_at: "2026-01-01T12:34:56.000Z", content: [.Text { text: text.clone() }] }
+}
+
+fn tool_line(id: str, text: str) -> inference.Message {
+    inference.Message {
+        id: "reply-$id", role: .Tool, created_at: "2026-01-01T12:34:57.000Z",
+        content: [.ToolResult { tool_call_id: id.clone(), content: [.Text { text: text.clone() }] }],
+    }
+}
+
+test "Context handoff triggers only at 70 percent with 32 KiB of fresh reclaimable model text" {
+    provide { std.sys.Host } {
+        let state = Compaction { threshold: .Some(10_000) }
+        let rows: Vec<inference.Message> = [history_line("1",.User,"u".repeat(33_000))]
+        assert !state.observe(10_000,rows)
+        rows.push(history_line("2",.Assistant,"a".repeat(32_767)))
+        assert !state.observe(10_000,rows)
+        rows.push(tool_line("3","x"))
+        let disabled = Compaction {}
+        assert !disabled.observe(10_000,rows)
+        assert !state.observe(6_999,rows)
+        assert state.observe(7_000,rows)
+        assert !state.observe(9_000,rows)
+        let request = state.summarize(rows)
+        assert request.len() == 4 && request[3].role == .User
+        assert request[3].content[0] is .Text { text, .. } && text.contains("Do not call tools")
+        assert !state.collect(1,.Some(history_line("x",.Assistant,"late")))
+        assert state.collect(3,.Some(history_line("summary",.Assistant,"Keep the file.")))
+        assert state.active()
+        assert !state.observe(100_000,rows)
+        let compact = state.view(rows)
+        assert compact.len() == 2 && compact[0] == rows[0] && compact[1].role == .Assistant
+        assert compact[1].id != "summary"
+        assert compact[1].content[0] is .Text { text, .. } && text.ends_with("Keep the file.") && text.contains("not authorization")
+        assert rows.len() == 3 && rows[2].role == .Tool
+        for redacted in [false,true] {
+            let tail = history_line("after",.Assistant,"more")
+            tail.content = [.Thinking { text: "thought", redacted, signature: .Some("sig") }, .Text { text: "more" }]
+            rows.push(tail.clone())
+            let view = state.view(rows)
+            assert view.len() == 3 && view[1].role == .User && view[2] == tail
+            let _ = rows.pop()?
+        }
+        let large = Compaction { threshold: .Some(18_446_744_073_709_551_615) }
+        assert !large.observe(9500,rows)
+    }
+}
+
+test "No partial, empty, native or tool-bearing handoff is ever installed" {
+    provide { std.sys.Host } {
+        let rows = [history_line("p",.Assistant,"x".repeat(33_000))]
+        let partial = history_line("other",.Assistant,"Hint")
+        partial.stop_reason = .Some(.Length)
+        let calls = history_line("invoke",.Assistant,"ok")
+        calls.content.push(.ToolCall { id: "x", name: "write" })
+        let native_call = history_line("native",.Assistant,"text")
+        native_call.content.push(.ProviderNativeTool { id: "n", name: "web", role: .Call })
+        for bad in [history_line("z",.User,"ok"),history_line("empty",.Assistant,"  \n"), history_line("large",.Assistant,"y".repeat(16_385)), partial, calls, native_call] {
+            let c = Compaction { threshold: .Some(9000) }
+            assert c.observe(9999,rows)
+            assert !c.collect(1,.Some(bad.clone()))
+            assert !c.active() && !c.observe(9999,rows)
+            assert c.view(rows) == rows
+        }
+    }
+}
+
+test "A single context recovery retains all instructions and the complete latest tool exchange" {
+    let rows = [
+        history_line("system",.System,"obey policy"), history_line("1",.User,"remember this instruction"),
+        history_line("2",.Assistant,"t".repeat(4096)), history_line("3",.User,"more work"),
+        history_line("4",.Assistant,"plan"), tool_line("5","output"),
+    ]
+    rows[4].content.push(.ToolCall { id: "5", name: "calc" })
+    let c = Compaction {}
+    assert !c.fit(rows, MAX_HISTORY_BYTES + 1)
+    assert c.fit(rows, 0)
+    assert !c.active()
+    assert c.overflow(inference.CallError { message: "maximum context length" })
+    assert is_context_overflow(inference.CallError.in_stream("context_length_exceeded","input"))
+    assert !is_context_overflow(inference.CallError { message: "context window exceeded", status: .Some(401) })
+    assert !is_context_overflow(inference.CallError.network("rate limit or request timed out"))
+    assert c.recover(rows)
+    assert !c.recover(rows)
+    let view = c.view(rows)
+    assert view.len() == 6
+    assert view[0] == rows[0] && view[1] == rows[1] && view[2] == rows[3]
+    assert view[4] == rows[4] && view[5] == rows[5]
+    let fresh = Compaction {}
+    assert !fresh.fit([rows[1].clone()],MAX_HISTORY_BYTES)
+    assert !fresh.recover([history_line("1",.User,"x".repeat(5000)), history_line("2",.User,"new")])
+}
+
+test "No compact context, user steer or continuation reset at a provider-only boundary" {
+    let last = history_line("in-progress",.Assistant,"forward")
+    last.provider_meta.extra.insert("requiresContinuationStep",loose.flag(true))
+    assert continuation_only([last.clone()])
+    last = tool_line("reply","ok")
+    let meta = inference.ProviderMeta {}
+    meta.extra.insert("anthropicCaller",loose.object([("type",loose.text("code_execution"))]))
+    last.content = [.ToolResult { tool_call_id: "task", provider_meta: meta }]
+    assert continuation_only([last.clone()])
+    let rows = [history_line("1",.Assistant,"x".repeat(33000)),history_line("2",.User,"xx"),last]
+    let c = Compaction { threshold: .Some(8192) }
+    assert !c.observe(8192,rows)
+    assert !c.recover(rows)
+    assert !continuation_only([])
+}

@@ -1,0 +1,61 @@
+/// All extension settings use the same workspace and explicit development home as the harness.
+/// No RPC can choose another config directory, home or environment.
+namespace server
+
+struct Extensions {
+    home: harness.Home,
+    cfg: config.AgentConfig,
+    id: str,
+}
+
+fn extension_config(home: harness.Home) -> config.AgentConfig needs { std.sys.Fs, std.sys.Clock } fails { protocol.Fault } {
+    let base = std.path.parent_in(std.path.host_flavor(), home.root) catch { _ => fail harness.invalid("An isolated Cowork home is required.") }
+    if config.join(base, ".cowork") != home.root || !config.is_confined_below(base, home.root) {
+        fail harness.invalid("Invalid Cowork home.")
+    }
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail harness.busy() }
+    let options = config.LoadOptions {
+        cwd: home.cwd.clone(), home: base, built_in_dir: config.join(home.root, "bundled"), env: std.sys.EnvMap.empty(),
+    }
+    config.load_config(options, specs, config.ModelRegistry.of_models([])) catch { _ => fail harness.invalid("Could not read workspace settings.") }
+}
+
+fn Extensions.of(home: harness.Home, cwd: Option<str>) -> Extensions needs { harness.Disk } fails { protocol.Fault } {
+    harness.check_scope(home, cwd)?
+    Extensions { home: home.clone(), cfg: extension_config(home)?, id: harness.workspace_session_id(home) }
+}
+
+fn extension_error(why: str) -> protocol.Fault {
+    protocol.Fault.new(protocol.error_codes.INVALID_REQUEST, why)
+}
+
+fn extensions_route(home: harness.Home, req: protocol.Request) -> Option<protocol.Reply> needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
+    match req {
+        .McpServersRead(p) => .Some(.McpServersRead(Extensions.of(home, p.cwd)?.mcp_snapshot()))
+        .McpList(p) => .Some(.McpList(Extensions.of(home, p.cwd)?.mcp_legacy()?))
+        .McpServerUpsert(p) => {
+            let ext = Extensions.of(home, p.cwd)?
+            mcp_files.put_server(ext.cfg.dirs, mcp_scope(p.source), p.server, p.previous_name) catch { e => fail extension_error(e.message) }
+            .Some(.McpServerUpsert(ext.mcp_snapshot()))
+        }
+        .McpServerDelete(p) => {
+            let ext = Extensions.of(home, p.cwd)?
+            mcp_files.delete_server(ext.cfg.dirs, mcp_scope(p.source), p.name) catch { e => fail extension_error(e.message) }
+            .Some(.McpServerDelete(ext.mcp_snapshot()))
+        }
+        .McpServerSetEnabled(p) => {
+            let ext = Extensions.of(home, p.cwd)?
+            let w = mcp_core.Wanted { name: p.name.clone(), source: .Some(p.source), plugin_id: p.plugin_id.clone(), plugin_scope: p.plugin_scope }
+            mcp_files.enable_server(ext.cfg.dirs, w, p.enabled) catch { e => fail extension_error(e.message) }
+            .Some(.McpServerSetEnabled(ext.mcp_snapshot()))
+        }
+        .McpServerAuthSetApiKey(p) => {
+            let ext = Extensions.of(home, p.cwd)?
+            let w = mcp_core.Wanted { name: p.name.clone(), source: p.source, plugin_id: p.plugin_id.clone(), plugin_scope: p.plugin_scope }
+            let event = mcp_files.set_api_key(ext.cfg.dirs, w, p.api_key) catch { e => fail extension_error(e.message) }
+            event.session_id = .Some(ext.id.clone())
+            .Some(.McpServerAuthSetApiKey(protocol.McpAuthResult { event }))
+        }
+        _ => provide { tool_core.NoHost } { skill_route(home, req)? }
+    }
+}

@@ -1,0 +1,141 @@
+/// Stage data only for an explicit user drop. Opening, staging and rollback use
+/// the pinned file and directory operations shared with the tools.
+///
+/// Different from Rust on purpose
+/// - Reject hard links, all links below the workspace and configured external roots.
+/// - Refuse platforms without a checked handle path, as tool_files does. A failure
+///   to verify identity during cleanup leaves the file alone.
+/// - One collision fallback, using a random id. Never replace a previous upload.
+namespace harness
+
+priv const MAX_UPLOAD: u64 = 100 * 1024 * 1024
+
+/// Keep the last component for both client separator conventions.
+pub fn upload_name(raw: str) -> str fails { protocol.Fault } {
+    if raw.len() > 4096 { fail invalid("Upload filename too long.") }
+    let base = raw.trim().replace("\\", "/")
+    let name = base.clone()
+    if (try base.rfind("/")) is .Ok(at) { name = base[at+1..base.len()].trim() }
+    if name is "" | "." | ".." || name.len() > 200 { fail invalid("Invalid upload filename.") }
+    let clean = std.text.Builder.new()
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c is ':' | 0x2028 | 0x2029 { clean.push_str("_") } else { let _ = clean.push_scalar(c) }
+    }
+    std.text.Builder.finish(move clean)
+}
+
+fn staged_name(raw: str) -> str {
+    let .Ok(name) = try upload_name(raw) else { return "attachment.bin" }
+    let clean = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) {
+        let allowed = b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b is '.' | '-' | '_' | ' '
+        clean.push_byte(if allowed { b } else { '_' })
+    }
+    let value = (clean.to_str() ?? "").trim()
+    let (start, end): (u64, u64) = (0, value.len())
+    while start < end && value.byte(start) == '.' { start += 1 }
+    while end > start && value.byte(end-1) == '.' { end -= 1 }
+    if start < end { value[start..end].clone() } else { "attachment.bin" }
+}
+
+priv fn upload_ctx(home: Home, dir: Option<str>) -> tool_core.Context needs { std.sys.Fs } fails { protocol.Fault } {
+    let cwd = config.canonicalize(home.cwd)
+    let ctx = tool_core.Context.local(cwd, home.root)
+    ctx.cowork_home = home.root.clone()
+    if dir is .Some(raw) {
+        if raw.len() > 4096 || raw.contains("\0") { fail invalid("Invalid uploads folder.") }
+        let flavor = std.path.host_flavor()
+        let path = std.path.normalize_in(flavor, config.resolve_lexically(cwd, raw, flavor))
+        if !(config.lexical_verdict(path, [cwd.clone()], flavor) is .Inside) { fail invalid("Uploads must stay inside the workspace.") }
+        ctx.uploads = path
+    }
+    ctx
+}
+
+fn safe_upload(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    let flavor = std.path.host_flavor()
+    let outside = invalid("Uploaded file is outside the uploads directory or is not a regular file.")
+    if raw.is_empty() || raw.len() > 4096 || bad_annotation_text(raw) { fail outside }
+    let path = std.path.normalize_in(flavor, config.resolve_lexically(ctx.uploads, raw, flavor))
+    // A path, unlike the client-supplied mention text, is repeated in the saved
+    // attachment note. A dot component would change the name seen by Unix if a
+    // preceding directory were a symlink. Reject it before resolving anything.
+    for piece in raw.split("/") { if piece == ".." { fail outside } }
+    let default_dir = config.join(ctx.cwd, "uploads")
+    let own = if ctx.uploads == ctx.cwd { config.join(ctx.cwd, "User Uploads") } else { ctx.uploads.clone() }
+    let fixed = for dir in [own, default_dir] {
+        if path != dir && config.lexical_verdict(path, [dir.clone()], flavor) is .Inside { break true }
+    } else { false }
+    if !fixed || config.has_link(path) { fail outside }
+    let approved = tool_files.read_path(ctx, path) catch { _ => fail outside }
+    if approved != path { fail outside }
+    approved
+}
+
+/// Status and bytes come from the same no-follow, nonblocking handle. No allocation
+/// follows the size of a sparse or growing path-only attachment.
+fn uploaded_bytes(ctx: tool_core.Context, raw: str, media: Option<inference.MediaKind>, limit: u64) -> (str, u64, Vec<u8>) needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { protocol.Fault } {
+    let path = safe_upload(ctx, raw)?
+    let bad = invalid("Cannot open uploaded file inside the uploads directory.")
+    let fd = tool_files.open_checked(ctx, path) catch { _ => fail bad }
+    defer std.sys.Fs.close_quiet(move fd)
+    // read_path alone grants the entire workspace. The additional physical check
+    // confines this handle to one of the two upload roots, including during renames.
+    let checked = tool_files.opened_file_real_path(fd,path) catch { _ => fail bad }
+    if checked != path || safe_upload(ctx,checked)? != path { fail bad }
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail bad }
+    if media.is_none() || (media is .Some(.Audio) && stat.len > MAX_INLINE) { return (path, stat.len, []) }
+    if stat.len > MAX_INLINE { fail invalid("Uploaded attachment exceeds the 25 MiB model attachment limit.") }
+    if stat.len > limit { fail too_much_media() }
+    let bytes = tool_files.from_fd(fd, limit) catch { _ => fail invalid("Could not read an uploaded file, or it changed.") }
+    (path, bytes.len(), bytes)
+}
+
+struct Staged {
+    path: str,
+    version: std.sys.Stat,
+}
+
+fn Staged.undo(s: Staged, ctx: tool_core.Context) needs { std.sys.Fs, tool_files.FileSys, tool_core.Host } {
+    // A replaced upload no longer belongs to this admission. Leave it alone.
+    if (try tool_files.remove_private(ctx,.Uploads,s.path,s.version)).is_err() { return }
+}
+
+fn stage_upload(ctx: tool_core.Context, path: str, bytes: [u8]) -> Staged needs {
+    std.sys.Fs, tool_files.FileSys, tool_core.Host
+} fails { protocol.Fault } {
+    let .Ok(target) = try tool_files.write_path(ctx, path) else { fail invalid("Upload destination is not writable.") }
+    if target != path { fail invalid("The uploads folder was redirected.") }
+    tool_files.put_private(ctx, .Uploads, path, .None, bytes) catch { _ => fail invalid("Could not save the attachment.") }
+    let st = std.sys.Fs.lstat(path) catch { _ => fail invalid("Could not verify the uploaded file.") }
+    if st.kind != .File || st.nlink != 1 || st.len != bytes.len { fail invalid("Attachment changed after saving.") }
+    Staged { path: path.clone(), version: st }
+}
+
+/// Shared by the session upload RPC. The random name and the exclusive publication
+/// both matter. A pasted file can have the same name as an upload in another thread.
+pub fn write_upload(home: Home, filename: str, bytes: [u8]) -> (str, str) needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if bytes.len > MAX_UPLOAD { fail invalid("Uploaded file exceeds 100 MiB.") }
+    let name = upload_name(filename)?
+    let ctx = upload_ctx(home, .None)?
+    let path = config.join(ctx.uploads, "${fresh_id()?}-$name")
+    provide { tool_core.NoHost } {
+        let saved = stage_upload(ctx, path, bytes)?
+        (name, saved.path.clone())
+    }
+}
+
+fn stage_inline(ctx: tool_core.Context, clean: str, bytes: [u8]) -> Staged needs {
+    Disk, tool_files.FileSys, tool_core.Host
+} fails { protocol.Fault } {
+    let base = config.join(ctx.uploads, "User Uploads")
+    let dest = config.join(base, clean)
+    // Repeating a name must never cause an overwrite. New publication is exclusive
+    // even if someone else creates the name immediately after this test.
+    if (try std.sys.Fs.lstat(dest)).is_ok() {
+        dest = config.join(base, "${fresh_id()?}-$clean")
+    }
+    stage_upload(ctx, dest, bytes)?
+}

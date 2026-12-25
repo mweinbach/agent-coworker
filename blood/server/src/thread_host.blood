@@ -1,0 +1,257 @@
+/// Unlike Rust's desktop bridge this server lists a single project. An explicit cwd is a
+/// lookup in that project, not an instruction to mount a new workspace. A managed worktree
+/// requires an interactive approval and is owned by the thread the host created for it.
+/// A send claims a normal durable turn before reporting queued=true, never steers a busy chat.
+namespace server
+
+priv fn project_list(home: harness.Home) -> std.json.Value {
+    let label = std.path.file_name(home.cwd) ?? home.cwd.clone()
+    let project = loose.object([
+        ("projectId",loose.text(harness.workspace_session_id(home))),("name",loose.text(label)),
+        ("path",loose.text(home.cwd)),("hostId",loose.text("local")),("active",loose.flag(true)),
+        ("defaultProvider",loose.text(home.provider.text())),("defaultModel",loose.text(home.model)),
+    ])
+    loose.object([("projects",loose.list([project]))])
+}
+
+priv fn threaded_reply<T: wire.Json>(reply: T) -> std.json.Value fails { protocol.Fault } {
+    std.json.Value.parse(wire.encode<T>(reply)) catch { _ => fail harness.busy() }
+}
+
+priv fn busy_send(id: str, turn: str) -> std.json.Value {
+    loose.object([
+        ("threadId",loose.text(id)),("hostId",loose.text("local")),("queued",loose.flag(false)),("busy",loose.flag(true)),
+        ("activeTurnId",loose.text(turn)),
+    ])
+}
+
+priv fn background_prompt(raw: str) -> str fails { protocol.Fault } {
+    if raw.is_empty() || raw.len() > 256*1024 || raw.trim() == "" { fail harness.invalid("Expected a non-empty background prompt of at most 256 KiB.") }
+    raw.trim()
+}
+
+priv fn thread_arg(args: std.json.Value, key: str) -> str fails { protocol.Fault } {
+    let value = loose.text_at(args,key) ?? fail harness.invalid("Missing $key.")
+    if value.len() > 4096 || value.trim() == "" { fail harness.invalid("Invalid $key.") }
+    value.trim()
+}
+
+priv struct ThreadRecipient { id: str, caller: str, owner: str }
+
+priv fn queue_thread(home: harness.Home, target: ThreadRecipient, prompt: str)
+    -> std.json.Value needs { harness.Disk, AgentPool,tool_files.FileSys } fails { protocol.Fault } {
+    let initial = background_prompt(prompt)?
+    let id = target.id
+    let owner = target.owner
+    let parent = target.caller
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        if q.active.get_cloned(id) is .Some(slot) { return busy_send(id,slot.turn) }
+        q.capacity()?
+        let p = protocol.TurnStartParams {
+            thread_id: id.clone(), input: .Text(initial.clone()), client_message_id: .None, references: .None, retry: .None, tools: .None,
+        }
+        let claim = harness.reserve(home,p) catch { e => {
+            if harness.active_turn_id(home,id)? is .Some(own) { return busy_send(id,own) }
+            fail e
+        } }
+        q.enqueue(claim,owner,parent,true)
+        let receipt = claim.reply()
+        let .TurnStart(started) = receipt else { fail harness.busy() }
+        loose.object([
+            ("threadId",loose.text(id)),("hostId",loose.text("local")),("queued",loose.flag(true)),
+            ("turn",threaded_reply<protocol.TurnReplayedTurn>(started.turn)?),
+        ])
+    }
+}
+
+priv fn send_to_thread(home: harness.Home, id: str, owner: str, parent: str, args: std.json.Value)
+    -> std.json.Value needs { harness.Disk, AgentPool,tool_files.FileSys } fails { protocol.Fault } {
+    let prompt = background_prompt(loose.string_at(args,"prompt") ?? fail harness.invalid("Missing prompt."))?
+    if harness.active_turn_id(home,id)? is .Some(turn) { return busy_send(id,turn) }
+    harness.thread_options(home,id,loose.text_at(args,"model"),loose.text_at(args,"thinking"))?
+    queue_thread(home,ThreadRecipient { id: id.clone(), caller: parent.clone(), owner: owner.clone() },prompt)?
+}
+
+priv fn thread_environment(args: std.json.Value) -> protocol.ForkEnvironment fails { protocol.Fault } {
+    let .Some(raw) = loose.member(args,"environment") else { return .Local }
+    if raw is .Str { value } {
+        if value == "local" { return .Local }
+        if value == "worktree" { return .Worktree { ref: .None, branch_name: loose.text_at(args,"branchName"), starting_state: .None } }
+        fail harness.invalid("Invalid thread environment.")
+    }
+    wire.decode<protocol.ForkEnvironment>(raw) catch { _ => fail harness.invalid("Invalid thread environment.") }
+}
+
+priv fn thread_home(home: harness.Home, environment: protocol.ForkEnvironment, title: Option<str>, owner: str)
+    -> (harness.Home,protocol.ForkedEnvironment) needs { agent_tools.GitHost } fails { protocol.Fault } {
+    let .Worktree { ref, branch_name, starting_state } = environment else {
+        return (home.clone(),.Local { cwd: home.cwd.clone() })
+    }
+    if owner.trim() == "" { fail harness.invalid("Use an interactive socket to approve the worktree.") }
+    let ctx = tool_core.Context.local(home.cwd,home.root)
+    ctx.session_id = "worktree"
+    ctx.project = .Some(home.cwd.clone())
+    ctx.cowork_home = home.root.clone()
+    ctx.strictness.require_backend = true
+    let base = ref.clone()
+    let branch = branch_name.clone()
+    if starting_state is .Some(s) {
+        if s.ref.is_some() { base = s.ref.clone() }
+        if s.branch_name.is_some() { branch = s.branch_name.clone() }
+    }
+    let tree = agent_tools.create_worktree(ctx,agent_tools.WorktreeOptions {
+        base_ref: base, branch_name: branch, title_hint: title.clone(),
+    }) catch { tool_core.Error { message } => fail harness.invalid(message) }
+    if !config.is_confined_below(home.root,tree.path) || !config.is_inside(agent_tools.worktrees_root(ctx),tree.path) {
+        fail harness.invalid("Unsafe worktree location.")
+    }
+    let target = home.clone()
+    target.cwd = tree.path.clone()
+    (target,.Worktree { cwd: tree.path.clone(), branch_name: tree.branch_name.clone(), base_ref: tree.base_ref.clone(), base_commit: tree.base_commit.clone() })
+}
+
+priv fn create_tool_thread(home: harness.Home, caller: str, owner: str, args: std.json.Value, forked: bool)
+    -> std.json.Value needs { harness.Disk, agent_tools.GitHost, AgentPool,tool_files.FileSys } fails { protocol.Fault } {
+    let title = loose.text_at(args,"title")
+    let model = loose.text_at(args,"model")
+    let thinking = loose.text_at(args,"thinking")
+    let prompt = loose.text_at(args,"prompt")
+    if !forked && prompt.is_none() { fail harness.invalid("A new thread requires a prompt.") }
+    if title is .Some(t) && (t.trim() == "" || t.len() > 4096) { fail harness.invalid("Invalid title.") }
+    if prompt is .Some(s) {
+        let _ = background_prompt(s)?
+        let shared = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move shared)
+        shared.with_mutex { mut q => q.capacity()? }
+    }
+    harness.check_scope(home,loose.string_at(args,"cwd"))?
+    let source = loose.text_at(args,"threadId") ?? caller.clone()
+    let target = thread_environment(args)?
+    if forked { let _ = harness.root_for_tool(home,source)? }
+    let (project,env) = thread_home(home,target,title,owner)?
+    let thread = if forked {
+        let p = protocol.ThreadForkParams { thread_id: source.clone(), environment: .Some(.Local), title: title.clone(),
+            prompt: .None, model: model.clone(), thinking: thinking.clone() }
+        let .ThreadFork(copy) = harness.fork_local(home,p)? else { fail harness.invalid("The thread could not be forked.") }
+        if project.cwd != home.cwd { harness.move_managed_thread(home,project,copy.thread.id)? }
+        copy.thread.clone()
+    } else {
+        let .ThreadStart(made) = harness.route(project,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, client_thread_id: .None, provider: .None, model: .None, creation_key: .None,
+        }))? else { fail harness.busy() }
+        harness.thread_options(project,made.thread.id,model,thinking)?
+        if title is .Some(t) {
+            let _ = harness.route(project,.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: made.thread.id.clone(), title: t.clone() }))?
+        }
+        made.thread.clone()
+    }
+    if project.cwd != home.cwd { register_isolated_thread(home,thread.id,project.cwd)? }
+    let queued = false
+    if prompt is .Some(text) {
+        let started = queue_thread(project,ThreadRecipient { id: thread.id.clone(), caller: caller.clone(), owner: owner.clone() },text)?
+        queued = loose.member(started,"queued") is .Some(.Bool { value: true })
+        if !queued { fail harness.invalid("The new thread is busy.") }
+    }
+    let fresh = harness.tool_thread(project,thread.id)?
+    let out = std.json.object()
+    out.push("thread",threaded_reply<protocol.Thread>(fresh)?)
+    out.push("queued",loose.flag(queued))
+    if forked { out.push("sourceThreadId",loose.text(source)); out.push("forked",loose.flag(true)) }
+    if forked || project.cwd != home.cwd { out.push("environment",threaded_reply<protocol.ForkedEnvironment>(env)?) }
+    out.finish()
+}
+
+fn thread_control(home: harness.Home, parent: str, owner: str, action: agent_tools.ThreadAction, args: std.json.Value)
+    -> std.json.Value needs { harness.Disk, AgentPool,agent_tools.GitHost, tool_files.FileSys } fails { protocol.Fault } {
+    harness.check_agent_parent(home,parent)?
+    if args.encode().len() > 512*1024 { fail harness.invalid("Thread request is too large.") }
+    // A scheduled root can use readers and delegate a child. It cannot chain prompts
+    // into fresh root threads indefinitely without another user-initiated turn.
+    if action == .Send || ((action is .Create | .Fork) && loose.member(args,"prompt").is_some()) {
+        let shared = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move shared)
+        let worker = shared.with_mutex { mut q => q.active.get_view(parent) is .Some(slot) && slot.root }
+        if worker { fail harness.invalid("A background turn cannot start another background thread turn.") }
+    }
+    if action == .Projects {
+        let name = project_list(home)
+        return name
+    }
+    if action == .Threads { return harness.describe_threads(home,args)? }
+    if action == .Create { return create_tool_thread(home,parent,owner,args,false)? }
+    let id = if args.get_view("threadId").is_none() { parent.clone() } else { thread_arg(args,"threadId")? }
+    let target = approved_thread_home(home,id)?
+    let _ = harness.root_for_tool(target,id)?
+    match action {
+        .Read => harness.background_transcript(target,id,args)?
+        .Send => send_to_thread(target,id,owner,parent,args)?
+        .Fork => create_tool_thread(target,parent,owner,args,true)?
+        .Title => {
+            let params = protocol.SessionTitleSetParams { thread_id: id.clone(), title: thread_arg(args,"title")? }
+            let .SessionTitleSet(changed) = harness.route(target,.SessionTitleSet(params))? else { fail harness.busy() }
+            threaded_reply<protocol.SessionInfoNotice>(changed.event)?
+        }
+        .Pinned | .Archived => {
+            let req = if action == .Pinned { protocol.Request.ThreadPinnedSet(protocol.ThreadPinnedSetParams {
+                thread_id: id.clone(), pinned: (loose.member(args,"pinned") ?? .Null).as_bool() ?? fail harness.invalid("pinned is required."),
+            }) } else { protocol.Request.ThreadArchivedSet(protocol.ThreadArchivedSetParams {
+                thread_id: id.clone(), archived: (loose.member(args,"archived") ?? .Null).as_bool() ?? fail harness.invalid("archived is required."),
+            }) }
+            match harness.route(target,req)? {
+                .ThreadPinnedSet(s) | .ThreadArchivedSet(s) => threaded_reply<protocol.ThreadResult>(s)?
+                _ => fail harness.busy()
+            }
+        }
+        .Projects | .Threads | .Create => fail harness.busy()
+    }
+}
+
+/// Save only paths returned by the worktree service. Re-entering via cwd (from JSON) is
+/// deliberately unavailable on this single-project host. Disconnect cannot register a path.
+priv fn register_isolated_thread(home: harness.Home, id: str, cwd: str) needs { AgentPool,std.sys.Fs } fails { protocol.Fault } {
+    let root = config.join(home.root,"worktrees")
+    if !config.is_confined_below(root,cwd) || !config.is_strictly_inside(root,cwd) {
+        fail harness.invalid("Invalid managed worktree.")
+    }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        if q.managed.len() >= 128 { fail harness.invalid("Managed worktree limit reached.") }
+        q.managed.insert(id.clone(),cwd.clone())
+    }
+}
+
+fn approved_thread_home(home: harness.Home, id: str) -> harness.Home needs { AgentPool,std.sys.Fs } fails { protocol.Fault } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let authorized = shared.with_mutex { mut q => q.managed.get_cloned(id) }
+    let .Some(cwd) = authorized else { return home.clone() }
+    if !config.is_confined_below(config.join(home.root,"worktrees"),cwd) || config.canonicalize(cwd) != cwd {
+        fail harness.invalid("The registered worktree has changed.")
+    }
+    let adjusted = home.clone()
+    adjusted.cwd = cwd.clone()
+    adjusted
+}
+
+/// Admit the prompt before announcing the fork. A background root may outlive its
+/// creator. Reopening the fork follows the same journal as a foreground turn.
+fn fork_with_turn(home: harness.Home, request: protocol.ThreadForkParams, prompt: str, owner: str)
+    -> protocol.ThreadForkResult needs { harness.Disk, AgentPool, tool_files.FileSys } fails { protocol.Fault } {
+    let message = background_prompt(prompt)?
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        q.capacity()?
+        let .ThreadFork(forked) = harness.fork_local(home,request)? else { fail harness.busy() }
+        let turn = protocol.TurnStartParams {
+            thread_id: forked.thread.id.clone(), input: .Text(message.clone()), client_message_id: .None,
+            references: .None, retry: .None, tools: .None,
+        }
+        let work = harness.reserve(home,turn)?
+        q.enqueue(work,owner,request.thread_id,true)
+        forked
+    }
+}

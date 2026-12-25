@@ -1,8 +1,30 @@
-/// Offline provider settings for the loopback server. A refresh can only rebuild the answer
-/// from bundled metadata. These reads have no filesystem, environment, process or network effects.
+/// Provider and connector settings for the authenticated loopback server.
+///
+/// Different from Rust on purpose:
+/// - Metadata is offline unless startup selected a private store for this workspace. Saving a key
+///   never grants permission to use it. Only explicitly enabled providers may contact their
+///   built-in addresses. No inherited environment, proxy, workspace options or ambient login.
+/// - Subscription sign-in stays in Claude Code. No subscription token input, OAuth variables
+///   or pasted codes. Codex keeps the account in Cowork's folder and the client opens the page.
+/// - Runtime helpers and managed updates must be enabled explicitly by the server owner.
+/// - Model lists refresh on request. Editing a preference never starts discovery or a paid probe.
+/// - Logout touches the private store only. A workspace config is never modified by sign-out.
 namespace server
 
-fn provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { std.sys.Clock } fails { protocol.Fault } {
+pub bundle ProviderEffects = {
+    harness.Disk, tool_files.FileSys, std.tasks.Tasks, model_http.Tls, model_http.Connections, std.sys.Dns,
+    std.sys.Net, std.sys.Poll, ProviderLogins,
+}
+
+fn provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { ProviderEffects } fails { protocol.Fault } {
+    if home.profile is .Some(profile) && profile.paths is .Some(paths) {
+        if provider_settings(home, profile, paths, request, id)? is .Some(out) { return .Some(out) }
+    }
+    offline_provider_route(home, request, id)?
+}
+
+/// These reads have no filesystem, environment, process or network effects, including refresh.
+fn offline_provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { std.sys.Clock } fails { protocol.Fault } {
     match request {
         .ProviderCatalogRead(p) => {
             harness.check_scope(home, p.cwd)?
@@ -44,7 +66,7 @@ priv fn provider_specs() -> config_core.ProviderSpecs fails { protocol.Fault } {
     config_core.ProviderSpecs.bundled() catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Invalid bundled providers.") }
 }
 
-priv fn offline_catalog(home: harness.Home, specs: config_core.ProviderSpecs) -> protocol.ProviderCatalogEvent fails { protocol.Fault } {
+priv fn provider_catalog_source(specs: config_core.ProviderSpecs) -> (config.ModelRegistry, config_core.ModelsDevSnapshot) fails { protocol.Fault } {
     let known = config_core.ModelsDevSnapshot.bundled() catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Invalid bundled models.") }
     // The standalone server has no trusted config/models directory. Use the shipped defaults
     // as the curated list and let models.dev supply their names, capabilities and successors.
@@ -57,6 +79,11 @@ priv fn offline_catalog(home: harness.Home, specs: config_core.ProviderSpecs) ->
         })
     }
     let registry = config.ModelRegistry.of_overlays(defaults, specs, known)
+    (registry, known)
+}
+
+priv fn offline_catalog(home: harness.Home, specs: config_core.ProviderSpecs) -> protocol.ProviderCatalogEvent fails { protocol.Fault } {
+    let (registry, known) = provider_catalog_source(specs)?
     let all: Vec<protocol.CatalogProvider> = []
     for spec in specs.all() {
         let entry = model_catalog.Provider.of(specs, registry, spec.id).bundled(known)

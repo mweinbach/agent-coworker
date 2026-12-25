@@ -1,0 +1,207 @@
+/// The defaults for one explicit workspace live in the private store. A checkout cannot
+/// choose a provider, replace a slash prompt, grant an approval or read another profile.
+namespace harness
+
+priv const SETTINGS_BYTES: u64 = 131_072
+
+/// Store a typed patch, not the effective config. In particular a missing setting inherits
+/// the current host's default and an explicit null output limit survives a restart.
+@derive(wire.Json)
+priv struct WorkspaceDefaults {
+    @wire.Json(optional) provider: Option<protocol.ProviderId> = .None,
+    @wire.Json(optional) model: Option<str> = .None,
+    @wire.Json(optional) enable_mcp: Option<bool> = .None,
+    @wire.Json(optional) config: Option<protocol.SessionDefaults> = .None,
+}
+
+priv fn settings_path(home: Home) -> str {
+    let key = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(home.cwd)))
+    config.join(config.join(home.root,"workspaces"),"${key}.json")
+}
+
+/// This applies also to the trusted command catalog. Refuse other kinds of files before
+/// opening them, including links to an otherwise valid config or a pipe with no writer.
+fn control_text(home: Home, path: str, limit: u64) -> Option<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    if !config.is_confined_below(home.root,path) { fail invalid("Untrusted settings path.") }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail busy(),
+    }
+    if config.is_inside(home.cwd,home.root) || st.kind != .File || st.nlink != 1 || st.len > limit { fail invalid("Invalid settings file.") }
+    .Some(config.read_text_bounded(path,limit) catch { _ => fail busy() })
+}
+
+priv fn read_defaults(text: Option<str>) -> WorkspaceDefaults fails { protocol.Fault } {
+    let .Some(raw) = text else { return WorkspaceDefaults {} }
+    let saved = wire.parse<WorkspaceDefaults>(raw) catch { _ => fail invalid("Invalid saved workspace settings.") }
+    if saved.provider.is_some() != saved.model.is_some() { fail invalid("Incomplete workspace model selection.") }
+    if saved.provider is .Some(id) && saved.model is .Some(model) {
+        let name = checked_model(model)?
+        let .Some(ref) = config.parse_child_model_ref(name,.Some(id)) else { fail invalid("Invalid saved model name.") }
+        if ref.provider != id { fail invalid("Invalid saved model provider.") }
+    }
+    if saved.config is .Some(p) { saved.config = .Some(merge_defaults(.None,p)?) }
+    saved
+}
+
+/// The startup address belongs to the original provider. Moving the default never moves
+/// that address or enables a second provider. Existing threads can still use it.
+priv fn resolve_defaults(home: Home, saved: WorkspaceDefaults) -> Home fails { protocol.Fault } {
+    let out = home.clone()
+    if saved.enable_mcp == .Some(true) && !home.enable_mcp { fail invalid("MCP is disabled by the host.") }
+    if saved.provider is .Some(id) && saved.model is .Some(model) {
+        // The name was normalized when selected. Never strip a second provider prefix
+        // from a name persisted by an older caller.
+        let name = select_model(home,id,.Some(model.clone()))?
+        if id != home.provider && home.endpoint is .Some(url) {
+            let p = home.profile.clone() ?? Profile {}
+            p.loopback.push(Loopback { provider: home.provider, endpoint: url.clone() })
+            out.profile = .Some(p)
+            out.endpoint = .None
+        }
+        out.provider = id
+        out.model = name
+    }
+    out.enable_mcp = saved.enable_mcp ?? home.enable_mcp
+    if saved.config.is_some() || saved.provider.is_some() {
+        let patch = saved.config.clone() ?? (wire.parse<protocol.SessionDefaults>("{}") catch { _ => fail busy() })
+        let fields = patch_fields<protocol.SessionDefaults>(patch)?
+        // SessionDefaults has a partial patch. SessionConfig requires the resolved strategy
+        // and both toggles, filled from the host below.
+        let _ = fields.shift_remove("toolCalling")
+        let state = wire.decode<protocol.SessionConfig>(config.object_value(fields)) catch { _ => fail busy() }
+        if patch.tool_calling is .Some(t) {
+            out.tool_calling = .Some(apply_tool_defaults(home.tool_calling,t))
+        }
+        out.provider_options = merged_options(home.provider_options,patch.provider_options)?
+        let routing = config.normalize_child_routing(out.provider,out.model,state.child_model_routing_mode ?? .SameProvider,
+            if state.preferred_child_model_ref.is_some() { state.preferred_child_model_ref.clone() } else { state.preferred_child_model.clone() },state.allowed_child_model_refs.clone() ?? [])
+        state.child_model_routing_mode = .Some(routing.mode)
+        state.preferred_child_model = .Some(routing.preferred_model)
+        state.preferred_child_model_ref = .Some(routing.preferred_ref)
+        state.allowed_child_model_refs = .Some(routing.allowed_refs)
+        state.default_tool_output_overflow_chars = state.tool_output_overflow_chars
+        if state.tool_output_overflow_chars.is_none() { state.tool_output_overflow_chars = .Some(.Some(config.DEFAULT_TOOL_OUTPUT_LIMIT.to_i64())) }
+        state.workflow_max_concurrent_agents = .Some(state.workflow_max_concurrent_agents ?? config.DEFAULT_WORKFLOW_AGENTS)
+        out.workspace_settings = .Some(state)
+    }
+    out
+}
+
+/// Always start with the server's original selection and policy. Do not feed a previously
+/// resolved copy back as the source of inherited values after a clear.
+pub fn workspace_home(home: Home) -> Home needs { std.sys.Fs } fails { protocol.Fault } {
+    let text = control_text(home,settings_path(home),SETTINGS_BYTES)?
+    resolve_defaults(home,read_defaults(text)?)?
+}
+
+priv fn target_defaults(
+    home: Home, move target: (storage.SessionRecord, TurnHistory), p: protocol.SessionDefaultsApplyParams,
+    mut state: protocol.SessionConfig,
+) -> storage.SessionRecord needs { std.sys.Clock } fails { protocol.Fault } {
+    let (row,history) = move target
+    let previous_mcp = row.data.enable_mcp
+    let (previous,model) = (row.data.provider,row.data.model.clone())
+    if p.provider.is_some() {
+        row.data.provider = home.provider
+        row.data.model = home.model.clone()
+    }
+    if p.enable_mcp.is_some() { row.data.enable_mcp = home.enable_mcp }
+    let provider = row.data.provider
+    let changed = previous != provider || row.data.model != model
+    let config = p.config
+    let update_options = config is .Some(c) && (c.provider_options.is_some() || c.clear_provider_options == .Some(true))
+    let update_tools = config is .Some(c) && (c.tool_calling.is_some() || c.clear_tool_calling == .Some(true))
+    let own = safe_patch(row.data.provider_options,provider)?
+    if update_options || changed {
+        let base: Option<protocol.ProviderOptions> = if own is .Some(v) {
+            .Some(wire.decode<protocol.ProviderOptions>(v) catch { _ => fail busy() })
+        } else { .None }
+        let options = if config is .Some(c) && c.clear_provider_options == .Some(true) { home.provider_options.clone() }
+            else { merged_options(home.provider_options,base)? }
+        if config is .Some(c) && c.provider_options.is_some() { options = merged_options(options,c.provider_options)? }
+        row.data.provider_options = safe_patch(provider_value(options)?,provider)?
+    }
+    if config is .Some(c) && c.clear_tool_calling == .Some(true) { history.tool_calling = home.tool_calling }
+    if config is .Some(c) && c.tool_calling is .Some(t) {
+        history.tool_calling = .Some(apply_tool_defaults(history.tool_calling,t))
+    }
+    if changed || update_options || update_tools || previous_mcp != row.data.enable_mcp { history.runtime = .None }
+    if config is .Some(c) && c.backups_enabled.is_some() { row.data.backups_enabled_override = c.backups_enabled }
+    if row.data.backups_enabled_override.is_some() { state.backups_enabled = row.data.backups_enabled_override }
+    state.max_steps = .Some(history.max_steps ?? home.max_steps)
+    if history.tool_calling.is_some() { state.tool_calling = history.tool_calling }
+    state.provider_options = if safe_patch(row.data.provider_options,provider)? is .Some(value) {
+        .Some(wire.decode<protocol.ProviderOptions>(value) catch { _ => fail busy() })
+    } else { .None }
+    history.store(mut row.data)?
+    row
+}
+
+/// Serialize read/modify/write across clients. Check the target before touching the file,
+/// then use its revision in the session store. Undo the atomic replace on a lost revision.
+fn defaults(home: Home, mut db: storage.SessionDb, p: protocol.SessionDefaultsApplyParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    check_scope(home,p.cwd)?
+    if p.provider.is_some() != p.model.is_some() { fail invalid("Provider and model must be supplied together.") }
+    let path = settings_path(home)
+    let locks = config.file_lock_root(home.root)
+    if config.is_inside(home.cwd,home.root) || !config.is_confined_below(home.root,locks) || !config.is_confined_below(home.root,path) {
+        fail invalid("Untrusted workspace settings path.")
+    }
+    let lock = config.FileLock.acquire(path,locks,config.FileLockOptions { timeout_ms: 1_000 }) catch { _ => fail busy() }
+    defer config.FileLock.release(move lock)
+    let before = control_text(home,path,SETTINGS_BYTES)?
+    let saved = read_defaults(before)?
+    let target: Option<(storage.SessionRecord,TurnHistory)> = .None
+    if p.thread_id is .Some(id) { target = .Some(editable(home,mut db,id)?) }
+    if p.provider is .Some(provider) {
+        let (_,model) = selection(home,provider,.Some(provider.text()),p.model)?
+        // A same-provider preference belongs to the provider it was selected on.
+        // A child that followed the main model keeps following it across switches.
+        if saved.config is .Some(old) && (old.child_model_routing_mode ?? .SameProvider) == .SameProvider {
+            let prior = saved.provider ?? home.provider
+            let preferred = old.preferred_child_model_ref.clone() ?? (old.preferred_child_model.clone() ?? "")
+            let child = config.parse_child_model_ref(preferred,.Some(prior))
+            if prior != provider || child is .Some(c) && c.model == (saved.model.clone() ?? home.model.clone()) {
+                let reset = old.clone()
+                reset.preferred_child_model = .None
+                reset.preferred_child_model_ref = .None
+                saved.config = .Some(reset)
+            }
+        }
+        saved.provider = .Some(provider)
+        saved.model = .Some(model)
+    }
+    if p.enable_mcp.is_some() { saved.enable_mcp = p.enable_mcp }
+    if p.config is .Some(settings) { saved.config = .Some(merge_defaults(saved.config,settings)?) }
+    let effective = resolve_defaults(home,saved)?
+    let state = settings_config(effective)?
+    if saved.config is .Some(c) && (c.preferred_child_model.is_some() || c.preferred_child_model_ref.is_some()
+        || c.child_model_routing_mode.is_some() || c.allowed_child_model_refs.is_some()) {
+        let normalized = c.clone()
+        normalized.preferred_child_model = state.preferred_child_model.clone()
+        normalized.preferred_child_model_ref = state.preferred_child_model_ref.clone()
+        normalized.child_model_routing_mode = state.child_model_routing_mode
+        normalized.allowed_child_model_refs = state.allowed_child_model_refs.clone()
+        saved.config = .Some(normalized)
+    }
+    let id = p.thread_id.clone() ?? workspace_session_id(home)
+    let row: Option<storage.SessionRecord> = .None
+    if move target is .Some(pair) { row = .Some(target_defaults(effective,move pair,p,mut state)?) }
+    let text = wire.encode<WorkspaceDefaults>(saved)
+    if text.len() > SETTINGS_BYTES { fail invalid("Workspace settings are too large.") }
+    let write = before != .Some(text.clone()) && text != "{}"
+    if write { config.write_text_atomic(path,text,.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail busy() } }
+    if move row is .Some(next) {
+        if (try commit_settings(mut db,move next,"session_config")).is_err() {
+            if write {
+                if before is .Some(old) {
+                    config.write_text_atomic(path,old,.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail busy() }
+                } else { let _ = config.removed(path) }
+            }
+            fail busy()
+        }
+    }
+    let event = protocol.SessionConfigNotice { session_id: id, config: state }
+    .SessionDefaultsApply(protocol.SessionConfigSnapshot { event })
+}

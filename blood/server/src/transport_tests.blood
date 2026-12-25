@@ -1,0 +1,131 @@
+namespace server
+
+priv const TOKEN: str = "test-only-opaque-token"
+
+priv fn sample_request() -> model_http.Asked {
+    model_http.Asked { method: .Get, path: "/cowork/health", query: .None, headers: [("host","127.0.0.1:2222")] }
+}
+
+priv fn status(req: model_http.Asked) -> u16 {
+    match (try gate(req,2222,TOKEN)) {
+        .Err(e) => e.status
+        .Ok(_) => 200
+    }
+}
+
+test "browser gate handles loopback renderers and rejects duplicate headers before routing" {
+    let r = sample_request()
+    assert status(r) == 401
+    r.headers.push(("x-cowork-browser-token",TOKEN))
+    assert status(r) == 200
+    for s in ["http://127.0.0.1:14330","http://localhost","https://LOCALHOST:65535","http://[::1]:1","https://[::ffff:127.0.0.1]:80"] {
+        let x = r.clone()
+        x.headers.push(("origin",s.clone()))
+        assert gate(x,2222,TOKEN)? == s
+        assert cors_headers(s).contains(("Access-Control-Allow-Origin",s.clone()))
+        x.headers.push(("origin",s.clone()))
+        assert status(x) == 403
+        assert status(sample_request()) == 401
+    }
+    for s in ["https://untrusted.example","http://localhost.other","http://user@localhost","http://127.0.0.1#attacker",
+        "http://localhost:65536","http://localhost:0","http://localhost:12?x","http://localhost:8/res","localhost","http://127.0.0.1:é","nullx"] {
+        let x = r.clone()
+        x.headers.push(("origin",s.clone()))
+        assert status(x) == 403
+        assert !cors_headers(s).any({ pair => pair.0 == "Access-Control-Allow-Origin" })
+    }
+    r.headers.push(("host","localhost:2222"))
+    assert status(r) == 403
+    for invalid in ["localhost:3333","127.0.0.1:0","0.0.0.0:2222","evil.example","someone@127.0.0.1:2222","localhost.evil:2222"] {
+        let x = sample_request()
+        x.headers = [("host",invalid.clone()),("x-cowork-browser-token",TOKEN)]
+        assert status(x) == 403
+    }
+}
+
+test "preflight is public only to a trusted origin and conveys no data" {
+    let req = sample_request()
+    req.method = .Options
+    req.headers.push(("origin","http://localhost:5173"))
+    assert status(req) == 200
+    let preflight = preflight_headers("http://localhost:5173")
+    assert preflight.any({ h => h.0 == "Access-Control-Allow-Headers" && h.1.contains("X-Cowork-Browser-Token") })
+    assert !preflight.any({ h => h.1.contains(TOKEN) })
+    req.method = .Get
+    assert status(req) == 401
+    req.headers.push(("x-cowork-browser-token",TOKEN))
+    assert status(req) == 200
+    req.headers.push(("x-cowork-browser-token",TOKEN))
+    assert status(req) == 401
+}
+
+test "token in a URL is decoded once, not echoed, and never overrides the header" {
+    let q = sample_request()
+    q.query = .Some("path=one%20two&cowork%42rowserToken=test-only-opaque-token")
+    assert status(q) == 200
+    q.headers.push(("x-cowork-browser-token","incorrect"))
+    assert status(q) == 401
+    q = sample_request()
+    for field in ["coworkBrowserToken=%", "coworkBrowserToken=", "coworkBrowserToken=$TOKEN&coworkBrowserToken=$TOKEN", "a=1&".repeat(65)] {
+        q.query = .Some(field.clone())
+        assert status(q) == 400
+    }
+    q.path = "/ws"
+    for field in ["protocol=v1&coworkBrowserToken=$TOKEN","coworkBrowserToken=$TOKEN&%70rotocol=legacy"] {
+        q.query = .Some(field.clone())
+        assert status(q) == 400
+    }
+    q.query = .Some("x=1&coworkBrowserToken=$TOKEN")
+    assert status(q) == 200
+}
+
+test "WebSocket negotiation handles token lists and preserves lite envelope strictness" {
+    let r = sample_request()
+    r.path = "/ws"
+    r.headers.push(("connection","keep-alive, Upgrade"))
+    r.headers.push(("upgrade","WebSocket"))
+    r.headers.push(("sec-websocket-key","dGhlIHNhbXBsZSBub25jZQ=="))
+    r.headers.push(("sec-websocket-version","13"))
+    assert negotiation(r) is .Some(h) && !h.selected
+    r.headers.push(("sec-websocket-protocol","obsolete, unknown"))
+    assert negotiation(r).is_none()
+    r.headers.push(("sec-websocket-protocol","cowork.jsonrpc.v1, final"))
+    assert negotiation(r) is .Some(s) && s.selected
+    r.headers.push(("sec-websocket-version","13"))
+    assert negotiation(r).is_none()
+}
+
+test "HTTP accepts only an optional JSON RPC 2.0 version and a valid lite frame" {
+    for raw in [r#"{"id":1,"method":"workspace/list"}"#,r#"{"method":"initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":"answer","result":null}"#,r#"{"method":"initialize","jsonrpc":"2.0","id":7}"#] {
+        let .Some(msg) = http_frame(std.bytes.of_str(raw)) else { assert false; return }
+        assert !msg.contains("jsonrpc")
+        assert (try protocol.read(std.bytes.of_str(msg))).is_ok()
+    }
+    for raw in ["","[1]","{}","{",r#"{"method":17,"id":1}"#,r#"{"jsonrpc":"1.0","id":2,"method":"workspace/list"}"#,
+        r#"{"method":"workspace/list","id":2,"extra":false}"#,r#"{"id":"k","result":true,"error":{}}"#] {
+        assert http_frame(std.bytes.of_str(raw)).is_none()
+    }
+    assert http_frame([255]).is_none()
+}
+
+test "CLI grants require values and reject public listeners or duplicate argument aliases" {
+    let .Some(args) = options(["-jyH127.0.0.1","-d=/scratch/work","-p=0","--allow-workspace","/scratch/two",
+        "--enable-provider","openai","--enable-provider=anthropic","--allow-provider-settings"]) else { assert false; return }
+    assert args.cwd == "/scratch/work" && args.port == 0 && args.yolo
+    assert args.providers.len() == 2 && args.allow_provider_settings && args.allowed.len() == 1
+    let .Some(port) = options(["--dir=/workspace","--port=65535","--host=localhost"]) else { assert false; return }
+    assert port.port == 65535
+    assert options(["--dir","--port"]).is_none() && options(["--dir",""]).is_none()
+    assert options(["--dir=/workspace","--dir=/elsewhere"]).is_none()
+    assert options(["--dir=/workspace","--enable-provider","unknown"]).is_none()
+    assert options(["--dir=/workspace","--host","127.0.0.1","-H","localhost"]).is_none()
+    for bad in ["0.0.0.0","10.0.0.1","localhost:0","localhost.","::","http://localhost"] {
+        assert options(["--dir","/scratch/work","--host",bad.clone()]).is_none()
+    }
+    for bad in ["-1","65536","18446744073709551616","1_000","12x","é"] {
+        assert options(["--dir","/scratch/work","--port",bad.clone()]).is_none()
+    }
+    assert !valid_token("short") && !valid_token("a".repeat(257)) && !valid_token("a bad token with spaces")
+    assert valid_token(TOKEN)
+}

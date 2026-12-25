@@ -1,0 +1,194 @@
+namespace server
+
+fn editor_home(folder: str) -> harness.Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = config.canonicalize(folder)
+    let cwd = config.join(root,"work")
+    let home = harness.Home { cwd, root: config.join(root,"home/.cowork"), provider: .Openai, model: "local" }
+    std.sys.Fs.create_dir(home.cwd)?
+    config.ensure_private_dir(home.root)?
+    home
+}
+
+fn editor_rpc(home: harness.Home, mut state: OfficeState, method: str, params: str) -> protocol.Reply needs {
+    harness.Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    let json = std.json.Value.parse(params) catch { _ => fail harness.invalid("Invalid office test parameters.") }
+    let typed = protocol.Request.of(method,.Some(json))?
+    let .Some(answer) = office_route(home,typed,mut state)? else { fail harness.invalid("Unhandled route: $method") }
+    answer
+}
+
+priv const OPEN_NOTE: str = r#"{"path":"plan.txt","documentId":"draft","generation":3}"#
+priv const WHICH_NOTE: str = r#"{"documentId":"draft","generation":3}"#
+priv const SAVE_NOTE: str = r#"{"documentId":"draft","generation":3,"editRevision":2,"content":"two"}"#
+
+priv fn canvas_test(home: harness.Home, mut state: OfficeState, what: str, raw: str) -> protocol.Reply needs {
+    harness.Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    editor_rpc(home,mut state,"cowork/workspace/document/$what",raw)?
+}
+
+test "office canvas open revision save supersession conflict saveAs close and owner" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-office-canvas")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let path = config.join(home.cwd,"plan.txt")
+        std.sys.write_text(path,"one")?
+        let peer = OfficeState {}
+        let other = OfficeState {}
+        let read = canvas_test(home,mut peer,"open",OPEN_NOTE)?
+        let .WorkspaceDocumentOpen(.Ok { document }) = read else { assert false; return }
+        assert document.content == "one" && !document.truncated && document.path == path
+        assert document.revision.fingerprint == "sha256:${std.enc.hex_str(std.crypto.sha256(b"one"))}"
+        assert peer.changed.is_none() && peer.documents.len() == 1
+        let wrong = canvas_test(home,mut other,"save",SAVE_NOTE)?
+        assert wrong is .WorkspaceDocumentSave(.Failed { .. })
+        assert std.sys.Fs.read_text(path)? == "one"
+        assert canvas_test(home,mut peer,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Ok { status: .Saved, .. })
+        assert std.sys.Fs.read_text(path)? == "two"
+        let .Some(.Changed { path: notice, cwd, .. }) = peer.changed else { assert false; return }
+        assert notice == path && cwd == home.cwd
+        let older = r#"{"documentId":"draft","generation":3,"editRevision":1,"content":"one"}"#
+        assert canvas_test(home,mut peer,"save",older)? is .WorkspaceDocumentSave(.Ok { status: .Superseded, .. })
+        assert peer.changed.is_none() && std.sys.Fs.read_text(path)? == "two"
+
+        std.sys.write_text(path,"another writer")?
+        let .WorkspaceDocumentRevision(.Ok { revision: disk, .. }) = canvas_test(home,mut peer,"revision",WHICH_NOTE)? else { assert false; return }
+        let conflict = canvas_test(home,mut peer,"save",SAVE_NOTE)?
+        let .WorkspaceDocumentSave(.Failed { error, current_revision: .Some(now), .. }) = conflict else { assert false; return }
+        assert error.kind == .Conflict && now.fingerprint == disk.fingerprint
+        assert std.sys.Fs.read_text(path)? == "another writer" && peer.changed.is_none()
+        let copy = r#"{"documentId":"draft","generation":3,"editRevision":4,"content":"copy","path":"new.txt"}"#
+        let fresh = config.join(home.cwd,"new.txt")
+        assert canvas_test(home,mut peer,"saveAs",copy)? is .WorkspaceDocumentSaveAs(.Ok { .. })
+        assert std.sys.Fs.read_text(fresh)? == "copy" && std.sys.Fs.read_text(path)? == "another writer"
+        assert canvas_test(home,mut peer,"saveAs",copy)? is .WorkspaceDocumentSaveAs(.Failed { .. })
+        assert canvas_test(home,mut peer,"revision",WHICH_NOTE)? is .WorkspaceDocumentRevision(.Ok { path: current, .. }) && current == fresh
+        assert canvas_test(home,mut peer,"close",WHICH_NOTE)? is .WorkspaceDocumentClose(_)
+        assert peer.documents.is_empty() && peer.changed.is_none()
+        assert canvas_test(home,mut peer,"revision",WHICH_NOTE)? is .WorkspaceDocumentRevision(.Failed { .. })
+        assert canvas_test(home,mut peer,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Failed { .. })
+    }
+}
+
+test "office canvas truncation hashes the full file and never loses the unread tail" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-office-prefix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"plan.txt")
+        let body = "a🚲${std.text.repeat("x",73_001)}"
+        std.sys.write_text(path,body)?
+        let small = r#"{"documentId":"draft","generation":3,"path":"plan.txt","maxBytes":2}"#
+        let .WorkspaceDocumentOpen(.Ok { document: p }) = canvas_test(home,mut peer,"open",small)? else { assert false; return }
+        assert p.truncated && p.content == "a�" && p.revision.size == body.len()
+        assert p.revision.fingerprint == "sha256:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body)))}"
+        assert canvas_test(home,mut peer,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Failed { .. })
+        assert std.sys.Fs.read_text(path)? == body
+        assert canvas_test(home,mut peer,"open",OPEN_NOTE)? is .WorkspaceDocumentOpen(.Ok { .. })
+        assert canvas_test(home,mut peer,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Ok { .. })
+        assert std.sys.Fs.read_text(path)? == "two"
+        assert (try canvas_test(home,mut peer,"open",r#"{"documentId":"x","generation":1,"path":"plan.txt","maxBytes":0}"#)).is_err()
+        assert (try canvas_test(home,mut peer,"open",r#"{"documentId":"x","generation":1,"path":"plan.txt","maxBytes":5242881}"#)).is_err()
+    }
+}
+
+test "office canvas rejects aliases, traversal, wrong roots, guessed generations and state growth" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-office-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let state = OfficeState {}
+        let path = config.join(home.cwd,"plan.txt")
+        std.sys.write_text(path,"mine")?
+        let outside = config.join(std.path.parent(home.cwd) ?? "","elsewhere.txt")
+        std.sys.write_text(outside,"outside")?
+        std.sys.Fs.symlink(outside,config.join(home.cwd,"alias"))?
+        for bad in ["alias","../elsewhere.txt","./../elsewhere.txt","/etc/hosts"] {
+            let params = protocol.DocumentOpenParams { path: bad.clone(), document_id: "draft", generation: 3, max_bytes: .None }
+            let result = office_route(home,.WorkspaceDocumentOpen(params),mut state)?
+            assert result is .Some(.WorkspaceDocumentOpen(.Failed { error, .. })) && error.kind == .OutsideWorkspace
+        }
+        assert state.documents.is_empty()
+        for n in 0..32 {
+            let params = protocol.DocumentOpenParams { path: "plan.txt", document_id: "draft", generation: n, max_bytes: .None }
+            assert office_route(home,.WorkspaceDocumentOpen(params),mut state)? is .Some(.WorkspaceDocumentOpen(.Ok { .. }))
+        }
+        assert state.documents.len() == 32
+        let over = protocol.DocumentOpenParams { path: "plan.txt", document_id: "draft", generation: 33, max_bytes: .None }
+        assert (try office_route(home,.WorkspaceDocumentOpen(over),mut state)).is_err()
+        assert canvas_test(home,mut state,"close",WHICH_NOTE)? is .WorkspaceDocumentClose(_)
+        assert state.documents.len() == 31
+        assert canvas_test(home,mut state,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Failed { .. })
+        assert std.sys.Fs.read_text(path)? == "mine" && std.sys.Fs.read_text(outside)? == "outside"
+    }
+}
+
+test "office editors reject a sparse giant, broken UTF8, workspace state and unsafe destinations without publishing" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-office-size")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let path = config.join(home.cwd,"draft.docx")
+        let name = config.join(home.cwd,"plan.txt")
+        let s = OfficeState {}
+        std.sys.write_text(path,"x")?
+        let fd = std.sys.Fs.open(path,.ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd,office_files.MAX_PACKAGE + 1)?
+        for full in [true,false] {
+            let p = protocol.OfficeOpenParams { cwd: .None, path: path.clone(), include_file: .Some(full) }
+            let reply = office_route(home,.WorkspaceOfficeOpen(p),mut s)?
+            assert reply is .Some(.WorkspaceOfficeOpen(.Failed { error })) && error.kind == .TooLarge
+        }
+        let large = protocol.DocumentOpenParams { document_id: "budget", generation: 1, path: path.clone(), max_bytes: .None }
+        assert office_route(home,.WorkspaceDocumentOpen(large),mut s)? is .Some(.WorkspaceDocumentOpen(.Failed { .. }))
+        assert s.documents.is_empty()
+        std.sys.Fs.write(name,[0x62,0xfe,0x0a])?
+        assert canvas_test(home,mut s,"open",OPEN_NOTE)? is .WorkspaceDocumentOpen(.Ok { .. })
+        assert canvas_test(home,mut s,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Failed { .. })
+        assert std.sys.Fs.read(name)? == [0x62,0xfe,0x0a]
+        let oversized = protocol.DocumentSaveParams {
+            document_id: "draft", generation: 3, edit_revision: 99, content: std.text.repeat("a",OFFICE_TEXT_LIMIT + 1),
+        }
+        assert (try office_route(home,.WorkspaceDocumentSave(oversized),mut s)).is_err()
+        for denied in ["../out","foo/../out","sub\\..\\out","\0.txt",".cowork/files","/.","../../","./files/.","uploads/../x"] {
+            let params = protocol.DocumentSaveAsParams {
+                document_id: "draft", generation: 3, edit_revision: 20, content: "new", path: denied.clone(),
+            }
+            assert office_route(home,.WorkspaceDocumentSaveAs(params),mut s)? is .Some(.WorkspaceDocumentSaveAs(.Failed { .. }))
+        }
+        assert s.changed.is_none() && std.sys.Fs.read(name)? == [0x62,0xfe,0x0a]
+    }
+}
+
+test "office route keeps the document table private to a peer and the server-selected workspace" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-office-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let other = harness.Home { root: config.join(config.canonicalize(tmp.path()),"other-home"), ..home.clone() }
+        let s = OfficeState {}
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"plan.txt")
+        std.sys.write_text(path,"mine")?
+        assert canvas_test(home,mut s,"open",OPEN_NOTE)? is .WorkspaceDocumentOpen(.Ok { .. })
+        assert canvas_test(home,mut peer,"revision",WHICH_NOTE)? is .WorkspaceDocumentRevision(.Failed { .. })
+        assert canvas_test(other,mut s,"revision",WHICH_NOTE)? is .WorkspaceDocumentRevision(.Failed { .. })
+        assert s.documents.is_empty()
+        assert canvas_test(home,mut s,"save",SAVE_NOTE)? is .WorkspaceDocumentSave(.Failed { .. })
+        assert std.sys.Fs.read_text(path)? == "mine"
+        let guessed = r#"{"path":"plan.txt","documentId":"draft","generation":3,"owner":"spoof","sessionId":"other"}"#
+        assert (try canvas_test(home,mut peer,"open",guessed)).is_err()
+        assert peer.documents.is_empty()
+        let oversized = protocol.DocumentIdGenerationParams { document_id: std.text.repeat("z",257), generation: 99 }
+        assert (try office_route(home,.WorkspaceDocumentClose(oversized),mut peer)).is_err()
+    }
+}

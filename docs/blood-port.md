@@ -34,7 +34,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
-| 8 | `cowork-harness`, `cowork-server`. Started. Step 8c adds replay, workspace snapshots and session settings | 183,400 |
+| 8 | `cowork-harness`, `cowork-server`. 8d adds session management, provider and tool hosts, subagents and workspace services | 183,400 |
 | 9 | `cowork-cli`, `cowork-release`. Standalone binaries and offline update reader | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
@@ -364,7 +364,13 @@ The 61 built-in entries include separate thread operations and both memory confi
 - `server` keeps an independent cursor per socket and thread. Starting or resuming a thread follows it. Unsubscribing and muting affect only that socket. A reconnect can receive a decision receipt even if the cursor has passed that event. A pending question or approval stays on its original socket. HTTP has no live subscriptions. An owner disconnect interrupts the turn as in 8b.
 - `cowork/workspace/bootstrap`, `cowork/session/state/read`, the offline provider catalog, authentication methods and status routes work without a profile, SDK process or network probe. Session harness context, a loopback OpenAI model and `maxSteps` persist and affect subsequent runs. Changing them mid-turn fails. Credentials stay outside this server. The [development instructions](../blood/README.md#try-the-local-server) cover local verification.
 
-**Next.** Connect the sign-in and provider runtimes, the remaining tool hosts and child sessions. Add multi-client decision handoff, finish filesystem, workspace and browser routes, then exercise the desktop and mobile clients. Keep durable Task mode out of the port.
+**8d. Run the rest of the session on the same store.** The protocol already has the wire types. Keep the turn owner, the workspace and the client that answers a decision separate.
+
+- The harness reserves all typed user inputs and client message ids once. The journal and the saved turn use the same prompt item. Replay shows it even after a crash. The model history holds accepted media. Uploads, mentions, references and saved prompts are limited to the owning workspace. The harness also manages usage limits, defaults, child roles, memory, exports, imports, local forks and agent profiles.
+- The server creates a tool host and cost ledger for each job. Agent turns run in a bounded pool per listener. A pending decision may also be answered by a client that has subscribed and received it. The first valid decision wins. A socket that disconnects cannot answer approvals for background work.
+- A socket owns its subscriptions, Office edits, request ids and agent notices. The listener owns the workspace grants. Runtime, provider and MCP calls run outside the live turn registry lock. No project can enable a provider, choose an arbitrary address for a stored key, enable a runtime download or trust its own MCP servers.
+- Authenticated control routes cover workspace files and Office, skills, plugins, marketplaces, MCP, sign-in, provider settings and additional workspaces named by the launcher. A second workspace has its own loopback listener and browser token. Cold startup claims the development home once, recovers orphaned jobs and reopens the journal.
+- Keep the deprecated Task routes out of this milestone. Use the Rust tests and real clients for all other routes. A branch in a dispatcher is not evidence that the client can use it. Track mobile and native distribution separately until the release tests below pass.
 
 This is where Blood takes over. We build a complete Blood `cowork-server` from the packages in steps 2 to 7 and swap the whole program.
 

@@ -11,7 +11,7 @@ priv fn no_session() -> protocol.Fault { invalid("Thread not found") }
 pub fn busy() -> protocol.Fault { protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Could not save or read session state.") }
 
 pub fn check_scope(h: Home, requested: Option<str>) fails { protocol.Fault } {
-    if requested is .Some(path) && path != h.cwd { fail invalid("This server belongs to another workspace.") }
+    if requested is .Some(path) && path != h.cwd && h.launch_path != .Some(path.clone()) { fail invalid("This server belongs to another workspace.") }
 }
 
 /// Prove the store works before publishing the port.
@@ -58,16 +58,33 @@ fn read_back(t: protocol.Thread, turns: Option<Vec<protocol.Turn>>, row: storage
 
 priv fn start(home: Home, mut db: storage.SessionDb, p: protocol.ThreadStartParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
     check_scope(home, p.cwd)?
-    if p.client_thread_id.is_some() { fail invalid("Client-selected ids aren't supported yet.") }
+    // A client id is an idempotency key, never a path or a server-generated session id.
+    // Match the Rust key byte for byte so a restart in either implementation can retry it.
+    let receipt = p.creation_key.clone()
+    if p.client_thread_id is .Some(raw) {
+        let key = raw.trim()
+        if !key.is_empty() { receipt = .Some("${home.cwd}\0${key}") }
+    } else if receipt is .Some(other) && other.contains("\0") {
+        fail invalid("Invalid thread creation key.")
+    }
+    if receipt is .Some(key) && key.len() > 8192 { fail invalid("Thread creation key too long.") }
     let id = fresh_id()?
     let now = config.now_iso()
-    let provider = home.provider
-    if p.provider is .Some(requested) { provider = protocol.ProviderId.parse(requested) ?? fail invalid("Unknown provider") }
-    if provider != .Openai { fail invalid("The offline server supports OpenAI Responses only.") }
-    let data = storage.SessionData { provider_state: .Some(initial_state()), provider, title: "New thread", model: checked_model(p.model.clone() ?? home.model.clone())?,
-        working_directory: home.cwd.clone(), created_at: now.clone(), updated_at: now.clone(), enable_mcp: false }
+    let (provider,model) = selection(home, home.provider, p.provider, p.model)?
+    let data = storage.SessionData { provider_state: .Some(initial_state()), provider, title: "New thread", model,
+        uploads_directory: .Some(config.join(home.cwd,"uploads")),
+        working_directory: home.cwd.clone(), created_at: now.clone(), updated_at: now.clone(), enable_mcp: home.enable_mcp }
+    let .Some(history) = turn_history(data) else { fail busy() }
+    if home.max_steps == 0 || home.max_steps > 16 { fail invalid("Invalid default step limit.") }
+    history.max_steps = .Some(home.max_steps)
+    history.tool_calling = home.tool_calling
+    if home.provider_options is .Some(options) {
+        let raw = std.json.Value.parse(wire.encode<protocol.ProviderOptions>(options)) catch { _ => fail busy() }
+        data.provider_options = safe_patch(.Some(raw),provider)?
+    }
+    history.store(mut data)?
     let change = storage.SessionChange { session_id: id.clone(), event_type: "session.created", data }
-    if p.creation_key is .Some(key) {
+    if receipt is .Some(key) {
         let made = db.create_once(key, change) catch { _ => fail busy() }
         id = made.thread_id.clone()
     } else {
@@ -81,20 +98,25 @@ priv fn start(home: Home, mut db: storage.SessionDb, p: protocol.ThreadStartPara
 priv fn list(home: Home, mut db: storage.SessionDb, p: protocol.ThreadListParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
     check_scope(home, p.cwd)?
     let rows = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
-    .ThreadList(thread_page(home.cwd, p, rows.threads)?)
+    .ThreadList(project_page(home.cwd,p,rows.threads,mut db)?)
 }
 
-pub fn route(home: Home, request: protocol.Request) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+pub fn route(home: Home, request: protocol.Request) -> protocol.Reply needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if command_route(home,request)? is .Some(reply) { return reply.clone() }
+    if profile_route(home,request)? is .Some(reply) { return reply.clone() }
+    if manage(home,request)? is .Some(reply) { return reply.clone() }
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     match request {
+        .SessionUsageBudgetSet(p) => budget_set(home,mut db,p)?
         .SessionModelSet(p) => set_model(home,mut db,p)?
         .SessionConfigSet(p) => set_config(home,mut db,p)?
-        .SessionStateRead(p) => session_state(home,p)?
+        .SessionDefaultsApply(p) => defaults(home,mut db,p)?
+        .SessionStateRead(p) => session_state(workspace_home(home)?,p)?
         .WorkspaceBootstrap(p) => workspace_bootstrap(home,mut db,p)?
         .SessionHarnessContextGet(p) => get_context(home,mut db,p.thread_id)?
         .SessionHarnessContextSet(p) => set_context(home,mut db,p)?
-        .ThreadStart(p) => start(home, mut db, p)?
+        .ThreadStart(p) => start(workspace_home(home)?, mut db, p)?
         .ThreadList(p) => list(home, mut db, p)?
         .ThreadRead(p) => read_thread(mut db,home,p.thread_id,p.include_turns,.None,false)?
         .ThreadHydrate(p) => read_thread(mut db,home,p.thread_id,p.include_turns,p.after_seq,true)?
@@ -104,6 +126,15 @@ pub fn route(home: Home, request: protocol.Request) -> protocol.Reply needs { Di
             let health = replay_health(mut db,p.thread_id,p.after_seq ?? 0,thread.last_event_seq)?
             .ThreadResume(protocol.ThreadResumeResult { thread, replay_health: .Some(health) })
         }
+        .ThreadUnreadSet(p) => {
+            let row = require(mut db, home, p.thread_id)?
+            let _ = db.update_metadata(p.thread_id, storage.MetadataPatch { unread: .Some(p.unread) }) catch { _ => fail busy() }
+            .ThreadUnreadSet(protocol.ThreadResult { thread: summary(mut db, row)? })
+        }
+        .ThreadProjectSet(p) => set_project(home,mut db,p)?
+        .ThreadSectionSet(p) => set_section(home,mut db,p)?
+        .ThreadSectionUpsert(p) => upsert_section(home,mut db,p)?
+        .ThreadSectionDelete(p) => delete_section(home,mut db,p)?
         .ThreadPinnedSet(p) => {
             let row = require(mut db, home, p.thread_id)?
             let _ = db.update_metadata(p.thread_id, storage.MetadataPatch { pinned: .Some(p.pinned) }) catch { _ => fail busy() }

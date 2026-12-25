@@ -1,0 +1,97 @@
+/// File explorer mutations. Unlike Rust, if the filesystem lacks an atomic no-replace
+/// operation, return a conflict. A later check followed by rename could lose another file.
+/// Sources with link aliases are refused just like the read routes. No recursive deletes.
+namespace server
+
+@derive(wire.Json)
+struct RenameEntry { path: str, new_name: str }
+
+@derive(wire.Json)
+struct TrashEntry { path: str }
+
+/// Only two OS entry points. Both descriptors remain open until the call returns, each
+/// C string holds one checked leaf, and neither function follows links in parent paths.
+pub shareable extern service MoveSys {
+    @target(os: "macos")
+    priv fn rename_mac(old_fd: i32, from: std.ffi.CStr, new_fd: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+    @target(os: "linux")
+    priv fn rename_linux(old_fd: i32, from: std.ffi.CStr, new_fd: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+fn entry_name(raw: str) -> str fails { WorkspaceError } {
+    let name = raw.trim()
+    if name is "" | "." | ".." || name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains("\0") {
+        fail WorkspaceError { status: 400, message: "Invalid file or directory name" }
+    }
+    name
+}
+
+/// False only when another entry already owns the destination name.
+priv fn claim_name(src: std.os.DirFd, leaf: str, dst: std.os.DirFd, name: str) -> bool needs { WorkspaceIo } fails { WorkspaceError } {
+    if std.os.target() is .Windows { fail outside() }
+    if entry_name(leaf)? != leaf || entry_name(name)? != name { fail bad_path() }
+    provide { std.mem.Arena } {
+        let from = std.ffi.CStr.from_str(leaf) catch { std.Malformed { .. } => fail bad_path() }
+        let to = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail bad_path() }
+        let _ = try {
+            if std.os.target() is .MacOs {
+                MoveSys.rename_mac(src.raw_fd(), from, dst.raw_fd(), to, std.os.RENAME_EXCL)?
+            } else {
+                MoveSys.rename_linux(src.raw_fd(), from, dst.raw_fd(), to, std.os.RENAME_NOREPLACE)?
+            }
+        } catch {
+            e => {
+                if e.code == std.os.EEXIST { return false }
+                if e.code == std.os.ENOENT { fail WorkspaceError { status: 404, message: "Source entry does not exist" } }
+                fail WorkspaceError { status: 409, message: "Could not move the entry without replacing a file" }
+            }
+        }
+    }
+    true
+}
+
+priv fn write_location(ctx: tool_core.Context, path: str) needs { std.sys.Fs } fails { WorkspaceError } {
+    let allowed = tool_files.write_path(ctx, path) catch { tool_core.Error { .. } => fail outside() }
+    if allowed != path || path == ctx.cwd { fail outside() }
+}
+
+fn move_entry(ctx: tool_core.Context, raw: str, rename: Option<str>) needs { WorkspaceIo, std.sys.Clock } fails { WorkspaceError } {
+    let path = workspace_path(ctx,raw)?
+    if path == ctx.cwd { fail WorkspaceError { status: 400, message: "Cannot rename or trash a workspace root" } }
+    write_location(ctx,path)?
+    let base = std.path.parent(path) ?? fail bad_path()
+    let name = std.path.file_name(path) ?? fail bad_path()
+    let parent = pin_directory(base)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let original = parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => fail WorkspaceError { status: 404, message: "Source entry does not exist" }
+    }
+    let entry = std.sys.stat_meta(original)
+    if !(entry.kind == .Dir || (entry.kind == .File && entry.nlink == 1)) { fail outside() }
+    if rename is .Some(wanted) {
+        let new_name = entry_name(wanted)?
+        write_location(ctx,config.join(base,new_name))?
+        if !claim_name(parent,name,parent,new_name)? {
+            fail WorkspaceError { status: 409, message: "An entry with that name already exists" }
+        }
+        return
+    }
+    let trash = config.join(ctx.cwd,".cowork-trash")
+    if path == trash || std.path.is_under_in(std.path.host_flavor(),path,trash) { fail bad_path() }
+    write_location(ctx,trash)?
+    let anchor = pin_directory(ctx.cwd)?
+    defer std.os.DirFd.close_quiet(move anchor)
+    anchor.mkdir_at_bytes(".cowork-trash",config.PRIVATE_DIR_MODE) catch {
+        e => if e.code != std.os.EEXIST { fail outside() }
+    }
+    let dir = anchor.open_dir_at_nofollow(".cowork-trash") catch { std.os.Errno { .. } => fail outside() }
+    defer std.os.DirFd.close_quiet(move dir)
+    let stamp = config.now_iso().replace(":","-").replace(".","-")
+    // Bounded even under contention. Truncate only at a character boundary.
+    let suffix = name[0..name.floor_char_boundary(std.num.min(name.len(),216))]
+    for n in 0..64 {
+        let label = if n == 0 { "$stamp-$suffix" } else { "$stamp-$suffix-$n" }
+        if claim_name(parent,name,dir,label)? { return }
+    }
+    fail changed()
+}

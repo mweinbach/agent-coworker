@@ -1,0 +1,135 @@
+/// One child level, as in Rust. Session edits and tools use the resolved profile snapshot
+/// saved at spawn. A profile may take away a role's tools. It cannot add any. Direct RPC
+/// spawns take the same path checks as model spawns. Revalidate that scope on every turn.
+/// This server also limits a worker to the project even when the parent has full access.
+namespace harness
+
+priv fn role_of(data: storage.SessionData) -> protocol.AgentRole fails { protocol.Fault } {
+    let raw = data.role ?? fail invalid("Missing agent role.")
+    wire.decode<protocol.AgentRole>(loose.text(raw)) catch { _ => fail invalid("Invalid stored agent role.") }
+}
+
+fn snapshot_profile(data: storage.SessionData) -> Option<protocol.AgentSnapshotProfile> fails { protocol.Fault } {
+    let .Some(raw) = data.profile else { return .None }
+    let p = wire.decode<protocol.AgentSnapshotProfile>(raw) catch { _ => fail invalid("Invalid stored agent profile.") }
+    if p.base_role != role_of(data)? { fail invalid("Agent role and profile disagree.") }
+    .Some(p)
+}
+
+fn only_reads(role: protocol.AgentRole) -> bool { role is .Explorer | .Research | .Reviewer }
+
+priv fn checked_targets(ctx: tool_core.Context, paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    if paths.len() == 0 || paths.len() > 256 { fail invalid("Use one to 256 target paths.") }
+    agent_tools.resolve_targets(ctx, loose.list([loose.text(p) for p in paths])) catch {
+        tool_core.Error { message } => fail invalid(message)
+    }
+}
+
+pub struct ChildLimits {
+    pub policy: sandbox_core.Policy,
+    pub strictness: sandbox_core.Strictness = sandbox_core.Strictness {},
+    pub read_only: bool = false,
+}
+
+pub fn local_limits(home: Home) -> ChildLimits {
+    ChildLimits { policy: tool_core.Context.local(home.cwd,home.root).policy.clone() }
+}
+
+fn child_scope(home: Home, parent: storage.SessionData, requested: Option<Vec<str>>, limits: ChildLimits, role: protocol.AgentRole)
+    -> (Option<Vec<str>>,config.Sandbox) needs { std.sys.Fs } fails { protocol.Fault } {
+    let conf = parent.sandbox ?? config.Sandbox {}
+    let read_only = limits.read_only || only_reads(role) || conf.mode == .ReadOnly ||
+        limits.policy is .ReadOnly { .. } | .NoProjectWrite { .. }
+    conf.mode = if read_only { .ReadOnly } else { .WorkspaceWrite }
+    conf.network = conf.network && limits.policy.allows_network()
+    conf.require_backend = conf.require_backend || limits.strictness.require_backend
+    if limits.strictness.scoped && requested.is_none() { fail invalid("A scoped session cannot start an unscoped child.") }
+    let .Some(paths) = requested else {
+        if !read_only && limits.policy is .WorkspaceWrite { roots, .. } &&
+            !roots.any({ root => config.is_inside(root.path,home.cwd) }) {
+            fail invalid("A restricted parent must pass its target paths.")
+        }
+        return (.None,conf)
+    }
+    let ctx = tool_core.Context.local(home.cwd,home.root)
+    ctx.read_roots = [home.cwd.clone()]
+    let resolved = checked_targets(ctx,paths)?
+    if !read_only && limits.policy is .WorkspaceWrite { roots, .. } {
+        for path in resolved {
+            if !roots.any({ root => config.is_inside(root.path,path) }) {
+                fail invalid("Agent target would exceed the parent write scope.")
+            }
+        }
+    }
+    (.Some(resolved),conf)
+}
+
+priv fn narrowed_tools(ctx: tool_core.Context, role: protocol.AgentRole, profile: Option<protocol.AgentSnapshotProfile>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in role_tools(role) {
+        if profile is .Some(p) && !p.allowed_built_in_tools.contains(name) { continue }
+        if ctx.allowed_tools is .Some(parent) && !parent.contains(name) { continue }
+        if name == "bash" && (!ctx.targets.is_empty() || ctx.read_only) { continue }
+        if ctx.read_only && (name is "write" | "edit" | "todoWrite" | "manageMemory") { continue }
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn under_parent(entries: Vec<str>, ceiling: Option<Vec<str>>) -> Vec<str> {
+    if ceiling is .Some(list) { [s.clone() for s in entries if list.contains(s)] } else { entries.clone() }
+}
+
+/// Last step before building the offer. Fail closed if a saved restriction is malformed,
+/// the project moved, or a target no longer resolves to its saved path.
+pub fn apply_child_rules(job: Job, mut ctx: tool_core.Context) needs { std.sys.Fs } fails { protocol.Fault } {
+    let data = job.record.data
+    if data.session_kind is .Root && data.parent_session_id.is_none() { return }
+    if !(data.session_kind is .Agent) || data.parent_session_id.is_none() || data.depth != .Some(1) ||
+        data.working_directory != ctx.cwd || job.record.session_id != ctx.session_id {
+        fail invalid("Invalid agent session or workspace.")
+    }
+    let role = role_of(data)?
+    let profile = snapshot_profile(data)?
+    let .Some(settings) = data.sandbox else { fail invalid("Missing agent sandbox policy.") }
+    let read_only = ctx.read_only || only_reads(role) || settings.mode == .ReadOnly || ctx.policy is .ReadOnly { .. } | .NoProjectWrite { .. }
+    let network = settings.network && ctx.policy.allows_network()
+    ctx.strictness.require_backend = ctx.strictness.require_backend || settings.require_backend
+    ctx.strictness.yolo = false
+    ctx.is_root = false
+    ctx.read_only = read_only
+    ctx.can_ask = false
+    ctx.workflows_enabled = false
+    ctx.enable_memory = false
+    ctx.advanced_memory = false
+    ctx.read_roots = [ctx.cwd.clone()]
+    ctx.project = .Some(ctx.cwd.clone())
+    ctx.allowed_skills = if profile is .Some(p) { .Some(under_parent(p.skill_names,ctx.allowed_skills)) } else { .Some([]) }
+    ctx.allowed_mcp_servers = if profile is .Some(p) { .Some(under_parent(p.allowed_mcp_servers,ctx.allowed_mcp_servers)) } else { .Some([]) }
+    if data.target_paths is .Some(saved) {
+        let actual = checked_targets(ctx,saved)?
+        if actual != saved { fail invalid("The agent's target paths have changed.") }
+        ctx.targets = actual
+        ctx.strictness.scoped = true
+        ctx.allowed_mcp_servers = .Some([])
+    }
+    let scope = sandbox.Scope {
+        cwd: ctx.cwd.clone(), project: .Some(ctx.cwd.clone()), targets: ctx.targets.clone(),
+        settings: config.Sandbox {
+            mode: if read_only { .ReadOnly } else { .WorkspaceWrite }, network, require_backend: ctx.strictness.require_backend,
+        },
+    }
+    let policy = scope.policy()
+    if policy is .WorkspaceWrite { roots, .. } {
+        if !ctx.targets.is_empty() && roots.is_empty() { fail invalid("Agent target paths are no longer safe.") }
+        if ctx.policy is .WorkspaceWrite { roots: ceiling, .. } {
+            for root in roots {
+                if !ceiling.any({ p => config.is_inside(p.path, root.path) }) {
+                    fail invalid("Agent write access would exceed the workspace.")
+                }
+            }
+        }
+    } else if !read_only { fail invalid("Could not enforce the agent policy.") }
+    ctx.policy = policy
+    ctx.allowed_tools = .Some(narrowed_tools(ctx,role,profile))
+}

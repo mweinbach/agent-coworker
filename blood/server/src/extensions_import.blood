@@ -1,0 +1,169 @@
+/// Discovery and import share exactly one resolver. Paths sent back by the settings page
+/// are untrusted, and a link below the external app's folder is never a second grant.
+namespace server
+
+fn Extensions.external_root(x: Extensions, source: protocol.ImportListSource) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    let base = std.path.parent_in(std.path.host_flavor(),x.home.root) catch { _ => fail harness.invalid("Expected an explicit home.") }
+    let at = config.join(base, if source is .Claude { ".claude" } else { ".codex" })
+    if !config.is_confined_below(base,at) { fail harness.invalid("The import folder must be inside the development home.") }
+    at
+}
+
+priv struct DiscoveryWalk {
+    paths: Vec<str> = [],
+    remaining: u64 = MAX_EXTENSION_ENTRIES,
+}
+
+fn extension_manifest(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in [".cowork-plugin",".codex-plugin",".claude-plugin"] {
+        let file = config.join(config.join(dir,folder),"plugin.json")
+        if config.is_confined_below(dir,file) && extension_file(file) { return .Some(file) }
+    }
+    .None
+}
+
+fn extension_json(root: str, path: str) -> std.json.Value needs { ExtensionIo } fails { protocol.Fault } {
+    if !config.is_confined_below(root,path) || !extension_file(path) { fail harness.invalid("Invalid extension metadata path.") }
+    let raw = interactive_tools.read_confined_text_file(root,path) catch { _ => fail extension_error("Could not read the extension metadata.") }
+    let value = std.json.Value.parse(raw) catch { _ => fail extension_error("The extension metadata is not valid JSON.") }
+    if !value.is_object() { fail extension_error("The extension metadata must be a JSON object.") }
+    value
+}
+
+fn ext_string(v: std.json.Value, key: str) -> Option<str> {
+    let s = (loose.string_at(v,key) ?? "").trim()
+    if s.is_empty() || s.len() > 4096 { .None } else { .Some(s.clone()) }
+}
+
+fn skip_extension_folder(leaf: str) -> bool {
+    leaf is ".git" | "node_modules" | ".DS_Store" || leaf.starts_with("plugin-backup-") || leaf.starts_with("plugin-install-")
+        || leaf.starts_with(".incoming-") || leaf.starts_with(".backup-")
+}
+
+priv fn DiscoveryWalk.scan(mut d: DiscoveryWalk, root: str, here: str, kind: protocol.ImportListKind, depth: u64)
+    needs { ExtensionIo } fails { protocol.Fault } {
+    if depth > 8 || !extension_dir(here) || !config.is_confined_below(root,here) { return }
+    if if kind is .Plugin { extension_manifest(here).is_some() } else { extension_file(config.join(here,"SKILL.md")) } {
+        if d.paths.len() >= 1024 { fail extension_error("Too many installable extensions.") }
+        d.paths.push(here.clone())
+        return
+    }
+    let children = extension_names(root,here)?
+    if children.len() > d.remaining { fail extension_error("Too many extension source folders.") }
+    d.remaining -= children.len()
+    for child in children {
+        if skip_extension_folder(child) || (kind is .Skill && child.starts_with(".")) { continue }
+        d.scan(root, config.join(here,child), kind, depth+1)?
+    }
+}
+
+/// Returns either the supplied package, packages from a monorepo, or a bounded external
+/// catalog. Callers never enumerate an entire home or an arbitrary absolute directory.
+fn extension_candidates(root: str, sources: Vec<str>, kind: protocol.ImportListKind) -> Vec<str>
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let walk = DiscoveryWalk {}
+    for path in sources { walk.scan(root,path,kind,0)? }
+    walk.paths
+}
+
+fn inspect_import(path: str, source: protocol.ImportListSource, kind: protocol.ImportListKind) -> protocol.ImportItem needs { ExtensionIo } fails { protocol.Fault } {
+    let (_,leaf) = extension_parts(path)?
+    let item = protocol.ImportItem {
+        source, kind, id: leaf.clone(), display_name: leaf.clone(), description: "", version: .None, source_path: path.clone(),
+        already_installed_global: false, already_installed_workspace: false, diagnostics: [], conversion_required: .None,
+    }
+    if kind is .Skill {
+        let parsed = try {
+            let text = interactive_tools.read_confined_text_file(path,config.join(path,"SKILL.md"))?
+            let (head, _) = interactive_tools.split_yaml_frontmatter(text)
+            interactive_tools.parse_skill_frontmatter(head ?? "")?
+        }
+        if parsed is .Ok(h) && h.name is .Some(name) && h.description is .Some(desc) && !desc.trim().is_empty() {
+            item.description = desc.trim().clone()
+            if name != leaf || !interactive_tools.is_valid_skill_slug(name) {
+                item.diagnostics.push(protocol.ImportDiagnostic { code: "name_mismatch", message: "The skill name must match its directory." })
+            }
+        } else {
+            item.description = "Invalid skill source"
+            item.diagnostics.push(protocol.ImportDiagnostic { code: "invalid_frontmatter", message: "Invalid or missing SKILL.md frontmatter." })
+        }
+    } else {
+        let file = extension_manifest(path) ?? fail harness.invalid("Missing plugin manifest.")
+        let convert = file == config.join(path,".claude-plugin/plugin.json")
+        item.conversion_required = .Some(convert)
+        let plugin = extension_json(path,file) catch { protocol.Fault { .. } => .Null }
+        let name = ext_string(plugin,"name")
+        let desc = ext_string(plugin,"description")
+        if name.is_none() || (!convert && desc.is_none()) {
+            item.description = "Invalid plugin bundle"
+            item.diagnostics.push(protocol.ImportDiagnostic { code: "invalid_plugin_manifest", message: "Invalid or unreadable plugin manifest." })
+        } else {
+            item.id = name ?? leaf.clone()
+            item.display_name = ext_string(loose.member(plugin,"interface") ?? .Null,"displayName") ?? item.id.clone()
+            item.description = desc ?? item.id.clone()
+            item.version = ext_string(plugin,"version")
+            if !interactive_tools.is_valid_skill_slug(item.id) {
+                item.diagnostics.push(protocol.ImportDiagnostic { code: "invalid_plugin_name", message: "The plugin name must be a lowercase identifier." })
+            }
+        }
+    }
+    item
+}
+
+fn Extensions.import_list(x: Extensions, source: protocol.ImportListSource, kind: protocol.ImportListKind) -> protocol.ImportListResult
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let root = x.external_root(source)?
+    let event = protocol.ImportListEvent {
+        session_id: .Some(x.id.clone()), source, kind, home_exists: extension_dir(root), items: [],
+    }
+    if !event.home_exists { return protocol.ImportListResult { event } }
+    let installed = (std.BTreeSet.new<str>(), std.BTreeSet.new<str>())
+    if kind is .Skill {
+        for row in x.installations()? {
+            if row.plugin.is_some() { continue }
+            if row.scope is .Project { let _ = installed.1.insert(row.name.clone()) }
+            if row.scope is .Global { let _ = installed.0.insert(row.name.clone()) }
+        }
+    } else {
+        for p in mcp_files.find_plugins(x.cfg.dirs).plugins {
+            if p.scope is .Workspace { let _ = installed.1.insert(p.id.clone()) } else { let _ = installed.0.insert(p.id.clone()) }
+        }
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let items: Vec<str> = []
+    if kind is .Skill {
+        let folder = config.join(root,"skills")
+        for name in extension_names(root,folder)? {
+            let path = config.join(folder,name)
+            if !name.starts_with(".") && extension_dir(path) && config.is_confined_below(root,path) && extension_file(config.join(path,"SKILL.md")) { items.push(path) }
+        }
+    } else {
+        let paths: Vec<str> = [config.join(root,"plugins/cache")]
+        if source is .Claude { paths.push(config.join(root,"plugins/marketplaces")) }
+        items = extension_candidates(root, paths, kind)?
+    }
+    let left = MAX_CATALOG_BYTES
+    for path in items {
+        let item = inspect_import(path,source,kind)?
+        let n = item.description.len() + item.display_name.len() + item.source_path.len()
+        if event.items.len() >= 1024 || n > left { fail extension_error("The external catalog is too large.") }
+        left -= n
+        if !seen.insert(item.id.clone()) && item.diagnostics.is_empty() { continue }
+        item.already_installed_global = installed.0.contains(item.id)
+        item.already_installed_workspace = installed.1.contains(item.id)
+        event.items.push(move item)
+    }
+    protocol.ImportListResult { event }
+}
+
+fn Extensions.import_source(x: Extensions, source: protocol.ImportListSource, kind: protocol.ImportListKind, path: str)
+    -> protocol.ImportItem needs { ExtensionIo } fails { protocol.Fault } {
+    let root = x.external_root(source)?
+    if path.len() > 4096 || path.contains("\0") || !config.is_confined_below(root,path) { fail harness.invalid("Import path is outside the selected source.") }
+    // Do not accept an account file, the account root itself, or even another extension
+    // in a subfolder that was never offered by import/list.
+    for row in x.import_list(source,kind)?.event.items {
+        if row.source_path == path && row.diagnostics.is_empty() { return row.clone() }
+    }
+    fail harness.invalid("Select a valid installation from import/list.")
+}

@@ -1,0 +1,58 @@
+/// Explicitly approved reverse requests may ask the session's local model for a single answer.
+/// They never see the thread, agent program, provider state, configured programs or any saved key.
+namespace harness
+
+priv layer Silent: inference.StreamOutput { fn send(_event: inference.StreamEvent) {} }
+
+fn isolated(home: Home, j: Job, sample: mcp_tools.Sample) -> inference.StepRequest needs { std.sys.Clock } fails { protocol.Fault } {
+    let d = j.record.data
+    let .Some(url) = transport(home,d.provider)? else { fail invalid("Sampling requires an explicit loopback provider.") }
+    if !sampling_enabled(home,d.provider) || sample.messages.is_empty() || sample.messages.len() > 1024 || sample.max_tokens == 0 || sample.max_tokens > 16_384 {
+        fail invalid("Invalid sampling request.")
+    }
+    let size = (sample.system_prompt ?? "").len()
+    let ask = inference.StepRequest {
+        turn_id: j.id.clone(), model: d.model.clone(), base_url: .Some(url), api_key: .Some("offline-loopback"),
+        system_prompt: sample.system_prompt.clone() ?? "", allowed_tools: .Some([]),
+        policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(120_000) },
+    }
+    ask.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
+    ask.options.insert("maxTokens", std.json.Value.from_u64(sample.max_tokens))
+    if sample.temperature is .Some(t) && t >= 0.0 && t <= 2.0 { ask.options.insert("temperature", std.json.Value.from_f64(t)) }
+    if !sample.stop_sequences.is_empty() {
+        if sample.stop_sequences.len() > 128 { fail invalid("Too many stop sequences.") }
+        for stop in sample.stop_sequences { size += stop.len() }
+        ask.options.insert("stopSequences",loose.list([loose.text(x) for x in sample.stop_sequences]))
+    }
+    for m in sample.messages {
+        size += m.text.len()
+        if size > 4_194_304 { fail invalid("Sampling request too large.") }
+        ask.messages.push(message("sample-${ask.messages.len()}", if m.assistant { .Assistant } else { .User }, .Text { text: m.text.clone() }))
+    }
+    ask
+}
+
+pub fn sample(home: Home, j: Job, request: mcp_tools.Sample) -> Result<mcp_tools.Completion,str>
+    needs { Disk, std.tasks.Tasks, std.sys.Dns, std.sys.Poll, std.sys.Net, model_http.Tls, model_http.Connections } {
+    let id = j.record.data.provider
+    let .Ok(ask) = try isolated(home,j,request) else { return .Err("Sampling is not available for this request.") }
+    let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
+    let .Some(specs) = specs else { return .Err("Missing provider specifications.") }
+    let .Some(spec) = specs.get(id) else { return .Err("Unknown provider.") }
+    let catalog: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
+    let .Some(catalog) = catalog else { return .Err("Missing model catalog.") }
+    let result = provide { Silent, agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
+        try providers.step(spec, ask, catalog, model_http.ProxySettings.none(), mut providers.AwsLogin {}, providers.Programs {})
+    }
+    let .Ok(answer) = result else { return .Err("Model request failed.") }
+    let text = ""
+    for block in answer.message.content {
+        if block is .Text { text: fragment, .. } { text.push(fragment) }
+    }
+    let why = if answer.message.stop_reason is .Some(.Length) { "maxTokens" } else { "endTurn" }
+    .Ok(mcp_tools.Completion { text, model: ask.model.clone(), usage: answer.usage.clone(), stop_reason: why })
+}
+
+pub fn sampling_enabled(home: Home, provider: protocol.ProviderId) -> bool {
+    (try transport(home,provider)) is .Ok(.Some(_)) && provider != .Bedrock
+}

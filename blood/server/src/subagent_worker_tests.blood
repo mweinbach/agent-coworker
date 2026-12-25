@@ -1,0 +1,82 @@
+namespace server
+
+/// A test-only loopback provider. Limit both the HTTP request and the response. No external
+/// model, home discovery, proxy or login participates in this test.
+priv fn serve_agent_fixture(socket: model_http.Loopback) -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let .Some(caller) = socket.next() else { return false }
+    defer model_http.Caller.close(move caller)
+    let .Ok(.Some(_)) = try caller.head() else { return false }
+    let .Ok(payload) = try caller.body(1_048_576) else { return false }
+    let body = std.text.from_utf8_lossy(payload)
+    let page = ""
+    for event in [
+        r#"{"type":"response.created","response":{"id":"agent_local"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"answer"}}"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Offline result"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"answer","content":[{"type":"output_text","text":"Offline result"}]}}"#,
+        r#"{"type":"response.completed","response":{"id":"agent_local","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}"#,
+    ] { page.push("data: $event\n\n") }
+    caller.answer(200,[("content-type","text/event-stream")],page)
+    body.contains("check the file") && body.contains("Role: Explorer") && !body.contains("spawnAgent") && !body.contains("threadManagement")
+}
+
+priv fn close_agent_clients(move sockets: std.sync.Shared<std.sync.Mutex<Clients>>) { std.sync.Shared.release_mutex(move sockets) }
+
+test "background worker runs a child on the real harness and a loopback-only provider, persists its answer and releases the slot" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,model_http.AppleTlsSys, tool_files.FileSys, sandbox.SandboxSys, KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("job-runs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let caller = parent_for_agents(home)?
+        let listener = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move listener)
+        let port = listener.port
+        home.endpoint = .Some("http://127.0.0.1:${port}/v1")
+        let sockets = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move sockets)
+        let ticket = queue_job(home,caller,"watch")?
+        let shared = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move shared)
+        shared.with_mutex { mut q => q.work.push(ticket.clone()) }
+        let answered = std.sync.Atomic.new<bool>(false)
+        let accepted = std.sync.Atomic.new<bool>(false)
+        let waiting = protocol.SessionAgentWaitParams {
+            thread_id: caller.clone(), agent_ids: [ticket.agent.clone()], timeout_ms: .Some(10_000), mode: .Some(.Any),
+            include_final_message: .Some(true), include_report: .None,
+        }
+        let settings = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        let valid = provide { RuntimeResources(settings),tool_core.NoHost, sandbox.KeptSandboxState(std.sys.EnvMap.empty()) } {
+            provide { model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers,mcp_tools.NoSession,web_tools.Session(config.ToolApiKeys {}) } {
+                provide { harness.DenyNativeTools, agent_program.NoRunningTurn, providers.NoCodexServers, tools.NoWorkflow,
+                    agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    scope {
+                        let sample = fork {
+                            accepted.store(serve_agent_fixture(listener),.Release)
+                            answered.store(true,.Release)
+                        }
+                        let workers = fork { agent_workers(home,sockets) }
+                        let done = try wait_agents(home,waiting)
+                        let idle = done is .Ok(snapshot) && !snapshot.timed_out && snapshot.ready_agent_ids == [ticket.agent.clone()]
+                        workers.cancel()
+                        if answered.load(.Acquire) { sample.join_ok() } else { sample.cancel() }
+                        idle && accepted.load(.Acquire)
+                    }
+                }
+            }
+        }
+        assert valid
+        let summary = harness.inspect_child(home,protocol.ThreadIdAgentIdParams { thread_id: caller.clone(), agent_id: ticket.agent.clone() })?
+        assert !summary.agent.busy && summary.agent.execution_state == .Completed
+        assert summary.latest_assistant_text == .Some("Offline result")
+        assert summary.session_usage is .Some(u) && u.total_tokens == 11
+        assert summary.last_turn_usage is .Some(t) && t.prompt_tokens == 8
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move sticky)
+        let peer = Peer { agent_owner: "watch", ready: true, initialized: true }
+        let frames = agent_events(home,mut peer,sticky)
+        assert frames.any({ raw => raw.contains("agentStatus") && raw.contains("completed") })
+        assert frames.any({ raw => raw.contains("turn/completed") })
+        assert agent_events(home,mut peer,sticky).is_empty()
+    }
+}

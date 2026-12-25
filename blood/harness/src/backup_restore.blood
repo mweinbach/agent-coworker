@@ -1,0 +1,137 @@
+/// Restore is staged on the workspace volume. Decode and verify every member, build a
+/// complete staging tree, save a safety checkpoint, then move top-level entries. Each
+/// successful rename is recorded for reversal. An interrupted rollback is never erased
+/// by finally/defer cleanup and blocks all subsequent mutations, just as in Rust.
+namespace harness
+
+priv fn restore_guard_name(id: str) -> str { ".restore-rollback-${id}" }
+
+priv fn empty_restore_dir(root: str, path: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    managed_path(root,path)?
+    if managed_stat(path)?.is_some() { fail invalid("Restore staging path already exists.") }
+    std.sys.Fs.create_dir_mode(path,0o700) catch { _ => fail invalid("Unable to allocate the restore staging directory.") }
+    if !config.set_mode(path,0o700) { fail busy() }
+}
+
+priv fn remove_stage(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Paths have been checked by the tar reader *and* against the server's protected names.
+/// Only private, freshly created subdirectories are eligible as staging targets.
+priv fn BackupImage.stage(im: BackupImage, root: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    let directories = std.BTreeSet.new<str>()
+    for file in im.files {
+        let dest = config.join(root,file.path)
+        managed_path(root,dest)?
+        let parent = std.path.parent(dest) catch { NotFound => fail invalid("Invalid archive entry.") }
+        if parent != root && !directories.contains(parent) { fail invalid("Missing archive parent directory.") }
+        if file.kind == .Directory {
+            empty_restore_dir(root,dest)?
+            directories.insert(dest.clone())
+        } else { backup_new_file(root,dest,file.contents,file.mode)? }
+    }
+    // Apply restrictive permissions after the last descendant has been written.
+    let i = im.files.len()
+    while i > 0 {
+        i -= 1
+        let entry = im.files[i]
+        if entry.kind != .Directory { continue }
+        let dir = config.join(root,entry.path)
+        managed_path(root,dir)?
+        if !config.set_mode(dir,entry.mode & 0o777) { fail busy() }
+    }
+}
+
+priv fn restore_swap(from: str, to: str, name: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    if !managed_leaf(name) || backup_reserved(name) { fail invalid("Invalid top-level restore file.") }
+    let a = config.join(from,name)
+    let b = config.join(to,name)
+    managed_path(from,a)?
+    managed_path(to,b)?
+    let .Some(node) = managed_stat(a)? else { fail invalid("Source moved during restore.") }
+    if !(node.kind is .Dir || (node.kind is .File && node.nlink == 1)) || managed_stat(b)?.is_some() {
+        fail invalid("Workspace changed during restore.")
+    }
+    std.sys.Fs.rename(a,b) catch { _ => fail invalid("Could not move a workspace entry during restore.") }
+}
+
+priv fn undo_swaps(root: str, previous: str, replacement: str, saved: Vec<str>, installed: Vec<str>) -> bool needs { std.sys.Fs } {
+    let safe = true
+    for name in installed {
+        if (try restore_swap(root,replacement,name)).is_err() { safe = false }
+    }
+    for name in saved {
+        if (try restore_swap(previous,root,name)).is_err() { safe = false }
+    }
+    safe
+}
+
+priv struct RestoreStage { root: str, disposable: str, before: str, after: str }
+
+priv fn install_restore(paths: RestoreStage, original: BackupImage, wanted: BackupImage)
+    needs { ManagementFiles } fails { protocol.Fault } {
+    let RestoreStage { root, disposable: stage, before, after } = paths.clone()
+    let saved: Vec<str> = []
+    let placed: Vec<str> = []
+    let committed = try {
+        // Moving folders as units keeps the original files, ACLs and handles together.
+        // No removal can strand a partially extracted file in the live tree.
+        for name in managed_names(root,root,8210)? {
+            if backup_reserved(name) { continue }
+            restore_swap(root,before,name)?
+            saved.push(name.clone())
+        }
+        if backup_workspace(before)?.fingerprint() != original.fingerprint() {
+            fail invalid("Workspace changed after the safety snapshot. Restore cancelled.")
+        }
+        for name in managed_names(stage,after,8192)? {
+            restore_swap(after,root,name)?
+            placed.push(name.clone())
+        }
+        let live = BackupImage {}
+        backup_visit_after_restore(root,stage,mut live)?
+        if live.fingerprint() != wanted.fingerprint() { fail invalid("The restored files failed verification.") }
+    }
+    if committed is .Err(reason) {
+        if !undo_swaps(root,before,after,saved,placed) {
+            fail invalid("Restore failed and rollback could not finish. Inspect ${stage} before changing this workspace.")
+        }
+        let _ = remove_stage(stage)
+        fail reason
+    }
+    if !remove_stage(stage) { fail invalid("Restored files are in place. The rollback directory needs attention.") }
+}
+
+fn restore_checkpoint(
+    home: Home, base: str, dir: str, meta: BackupIndex, row: Option<storage.SessionRecord>, requested: Option<str>,
+) needs { ManagementFiles } fails { protocol.Fault } {
+    check_recovery(home.cwd)?
+    let key = (requested.clone() ?? "").trim()
+    let (target,expected) = if key.is_empty() || key == "original" {
+        (meta.original_snapshot.clone(),meta.original_fingerprint.clone())
+    } else {
+        let cp = meta.checkpoints[meta.checkpoint_index(key)?]
+        (cp.snapshot.clone(),Option.Some(cp.fingerprint.clone()))
+    }
+    let desired = target.verified_image(dir,expected)?
+    let original = backup_workspace(home.cwd)?
+    let guard = config.join(home.cwd,restore_guard_name(fresh_id()?))
+    let stage = config.join(guard,"after")
+    let recovery = config.join(guard,"before")
+    empty_restore_dir(home.cwd,guard)?
+    let prepared = try {
+        empty_restore_dir(guard,stage)?
+        empty_restore_dir(guard,recovery)?
+        desired.stage(stage)?
+        if backup_workspace(stage)?.fingerprint() != desired.fingerprint() {
+            fail invalid("Could not verify all restored paths and file modes.")
+        }
+        let _ = checkpoint(home,base,row,.Some(meta.clone()),original)?
+    }
+    if prepared is .Err(reason) {
+        let _ = remove_stage(guard)
+        fail reason
+    }
+    install_restore(RestoreStage { root: home.cwd.clone(), disposable: guard, before: recovery, after: stage },original,desired)?
+}

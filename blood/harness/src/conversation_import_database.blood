@@ -1,0 +1,152 @@
+/// SQLite conversation sources are bounded, immutable images. We deliberately do not
+/// attach ambient WALs or create a lock beside an untrusted export. Checkpoint a live
+/// source first. All statements are fixed and never evaluate conversation text as SQL.
+namespace harness
+
+priv fn import_column(rows: bsqlite.RowSet, row: u64, key: str) -> Option<str> {
+    for i in 0..rows.columns.len() {
+        if rows.columns[i].name != key { continue }
+        let .Some(cell) = rows.cell(row,i) else { return .None }
+        let .Some(value) = cell.as_str() else { return .None }
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn import_unix(rows: bsqlite.RowSet, row: u64, key: str) -> str {
+    let milliseconds = "${key}_ms"
+    let ts = ""
+    for i in 0..rows.columns.len() {
+        let name = rows.columns[i].name
+        if name != key && name != milliseconds { continue }
+        let .Some(value) = rows.cell(row,i) else { continue }
+        if value.as_i64() is .Some(n) {
+            if n < 0 || n > 9_223_372_036_854 || (name == key && n > 9_223_372_036) { continue }
+            let millis = if name == milliseconds { n } else { n * 1000 }
+            ts = config_core.iso_millis(std.time.Timestamp { ns: millis * 1_000_000 })
+            if name == milliseconds { break }
+        } else if value.as_str() is .Some(raw) { ts = import_time(raw,ts) }
+    }
+    ts
+}
+
+priv fn import_json_cell(rows: bsqlite.RowSet, at: u64, column: str) -> std.json.Value {
+    let .Some(text) = import_column(rows,at,column) else { return .Null }
+    if text.len() > 4_194_304 { return .Null }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn cowork_row(rows: bsqlite.RowSet, at: u64, path: str) -> Option<ImportChat> fails { protocol.Fault } {
+    let .Some(id) = import_column(rows,at,"session_id") else { return .None }
+    if id.trim().is_empty() || id.len() > 512 { return .None }
+    let start = import_time(import_column(rows,at,"created_at") ?? "",IMPORT_EPOCH)
+    let updated = import_time(import_column(rows,at,"updated_at") ?? "",start)
+    let chat = ImportChat {
+        source: .Cowork, path: path.clone(), head: ImportIndexRow {
+            id, cwd: import_column(rows,at,"working_directory"), title: import_column(rows,at,"title") ?? "",
+            model: import_column(rows,at,"model"), provider: import_column(rows,at,"provider"), start, end: updated.clone(),
+        },
+    }
+    let snapshot = import_json_cell(rows,at,"snapshot_json")
+    let feed = loose.items_of(loose.member(snapshot,"feed") ?? .Null)
+    if feed.len() > 4096 { fail invalid("Too many events in imported conversation.") }
+    for v in feed {
+        let stamp = loose.text_at(v,"ts") ?? updated
+        let .Some(key) = loose.text_at(v,"id") else { continue }
+        let seed = std.json.encode(key.trim())
+        match (loose.text_at(v,"kind") ?? "") {
+            "message" => {
+                let role = loose.text_at(v,"role") ?? ""
+                if role == "user" || role == "assistant" { chat.append(role,loose.text_at(v,"text") ?? "",stamp,.Some(seed))? }
+            }
+            "tool" => chat.append("tool",loose.text_at(v,"name") ?? "tool",stamp,.Some(seed))?
+            "reasoning" => chat.warn(.ReasoningRedacted,"Reasoning data was excluded.")
+            _ => {}
+        }
+    }
+    if chat.messages == 0 {
+        let saved = loose.items_of(import_json_cell(rows,at,"messages_json"))
+        if saved.len() > 4096 { fail invalid("Too many messages in imported conversation.") }
+        for i in 0..saved.len() {
+            let v = saved[i]
+            let role = loose.text_at(v,"role") ?? ""
+            if role != "user" && role != "assistant" { continue }
+            chat.append_at(i,role,visible_import_text(loose.member(v,"content") ?? .Null),updated,.None)?
+        }
+    }
+    if chat.messages == 0 { return .None }
+    chat.complete()
+    .Some(chat)
+}
+
+priv fn codex_db_row(root: str, path: str, rows: bsqlite.RowSet, at: u64, mut scan: ConversationScan)
+    needs { ManagementFiles } fails { protocol.Fault } {
+    let id = import_column(rows,at,"id") ?? import_column(rows,at,"thread_id") ?? ""
+    let .Some(raw) = import_column(rows,at,"rollout_path") else { return }
+    let base = std.path.parent(path) catch { NotFound => fail invalid("No parent folder for a Codex source.") }
+    if id.len() > 512 || id.trim().is_empty() || raw.len() > 4096 || raw.contains("\0") || !raw.ends_with(".jsonl") { return }
+    let absolute = std.path.is_abs_in(std.path.host_flavor(),raw)
+    let paths: Vec<str> = if absolute { [raw.clone()] } else {
+        [config.join(base,raw),config.join(config.join(base,"sessions"),raw),config.join(config.join(base,"archived_sessions"),raw)]
+    }
+    for file in paths {
+        if !file.starts_with("${base}/") || !import_candidate(root,file) || (try managed_path(root,file)).is_err() { continue }
+        let .Some(meta) = managed_stat(file)? else { continue }
+        if !(meta.kind is .File) || meta.nlink != 1 { continue }
+        let head = ImportIndexRow {
+            id: id.clone(), cwd: import_column(rows,at,"cwd"), title: import_column(rows,at,"title") ?? "",
+            provider: .Some(import_column(rows,at,"model_provider") ?? "openai"), model: import_column(rows,at,"model"),
+            start: import_unix(rows,at,"created_at"), end: import_unix(rows,at,"updated_at"),
+        }
+        scan.read_rollout(root,file,.Codex,.Some(head))?
+        return
+    }
+}
+
+fn conversation_database(home: Home, root: str, path: str, kind: protocol.ConversationSource, archived: bool, mut scan: ConversationScan)
+    needs { ManagementFiles } fails { protocol.Fault } {
+    if path == config.join(home.root,"sessions.db") { fail invalid("Cannot import the current database.") }
+    // An immutable image must be self-contained. Silently ignoring an active
+    // writer's sidecar would make a preview omit the latest messages.
+    for suffix in ["-wal","-journal"] {
+        if managed_stat("${path}${suffix}")? is .Some(side) && (side.len != 0 || !(side.kind is .File) || side.nlink != 1) {
+            fail invalid("Use a closed, checkpointed SQLite export.")
+        }
+    }
+    let image = managed_bytes(root,path,std.num.min(32 * 1024 * 1024,scan.remaining))?
+    scan.charge(image.len())?
+    if image.len() < 100 { fail invalid("This is not a conversation database.") }
+    let key = std.crypto.SipKey.random() catch { _ => fail busy() }
+    let db = bsqlite.Database.open_memory_with_key(image,.Reader,key) catch { _ => fail invalid("Cannot open the exported conversation database.") }
+    defer bsqlite.Database.close(move db)
+    // Table names in an export do not authorize evaluating stored view queries.
+    // Also restrict joined snapshots to a unique result per thread.
+    let required: Vec<str> = if kind == .Codex { ["threads"] } else { ["sessions","session_state","session_snapshots"] }
+    for name in required {
+        let tables = db.query_params("SELECT type FROM sqlite_master WHERE name=?1 LIMIT 2",[bsqlite.OwnedVal.text(name)]) catch { _ => fail invalid("Unsupported database schema.") }
+        if tables.len() != 1 || import_column(tables,0,"type") != .Some("table") {
+            fail invalid("Expected an ordinary exported conversation table.")
+        }
+    }
+    if kind == .Codex {
+        let all = "SELECT * FROM threads LIMIT 1001"
+        let sql = if archived { all } else { "SELECT * FROM threads WHERE archived=0 LIMIT 1001" }
+        let rows = db.query(sql) catch { _ => db.query(all) catch { _ => fail invalid("Missing Codex threads table.") } }
+        if rows.len() > 1000 { fail invalid("Select a smaller Codex export.") }
+        for i in 0..rows.len() { codex_db_row(root,path,rows,i,mut scan)? }
+    } else {
+        let rows = db.query("SELECT s.session_id, s.title, s.provider, s.model, s.working_directory,
+                s.created_at, s.updated_at, st.messages_json, snap.snapshot_json
+            FROM sessions s JOIN session_state st ON st.session_id = s.session_id
+            LEFT JOIN session_snapshots snap ON snap.session_id = s.session_id
+            WHERE COALESCE(s.session_kind,'root') = 'root' LIMIT 1001") catch { _ => fail invalid("Expected a Cowork sessions database.") }
+        if rows.len() > 1000 { fail invalid("Select a smaller Cowork export.") }
+        let unique = std.BTreeSet.new<str>()
+        for i in 0..rows.len() {
+            if cowork_row(rows,i,path)? is .Some(chat) {
+                if !unique.insert(chat.head.id.clone()) { fail invalid("Duplicate state rows for an exported thread.") }
+                scan.add(chat.clone())?
+            }
+        }
+    }
+}

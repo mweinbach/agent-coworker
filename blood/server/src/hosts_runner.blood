@@ -1,0 +1,124 @@
+/// The host owns one service graph for the whole session step, including provider programs.
+/// Keep all offers and callbacks under the same lexical handlers as tool execution. The
+/// process owns the shared MCP and sandbox state. A turn owns its lease, decisions and sink.
+namespace server
+
+/// A tool step can run concurrently with an isolated provider or a workflow child. A
+/// provider snapshot includes only charges it has already read. Never subtract a later
+/// charge from that snapshot, or re-add a charge already present in the next one.
+layer KeptHostCosts(move book: std.sync.Shared<std.sync.Mutex<ToolLedger>>): harness.HostCosts {
+    defer free_ledger(move book)
+    fn charge(usd: f64) { book.with_mutex { mut t => t.charge(usd) } }
+    fn charged() -> f64 {
+        book.with_mutex { mut t =>
+            t.reported = t.additional
+            t.reported
+        }
+    }
+    fn snapshot(usage: protocol.SessionUsage) { book.with_mutex { mut t => t.update(usage.budget_status) } }
+}
+
+priv layer LocalSampling(home: harness.Home, job: harness.Job, allowed: bool): Sampling
+    needs { harness.Disk, std.tasks.Tasks, std.sys.Dns, std.sys.Poll, std.sys.Net, model_http.Tls, model_http.Connections } {
+    fn enabled() -> bool { allowed }
+    fn once(request: mcp_tools.Sample) -> Result<mcp_tools.Completion,str> {
+        if !allowed { return .Err("Sampling is disabled.") }
+        harness.sample(home,job,request)
+    }
+}
+
+priv fn host_grants(home: harness.Home, j: harness.Job, ctx: tool_core.Context) -> HostGrants {
+    let provider = j.record.data.provider
+    let model = j.record.data.model
+    let settings = workflow_tools.Settings {
+        max_concurrent_agents: config.DEFAULT_WORKFLOW_AGENTS,
+        routing: .Some(config.normalize_child_routing(provider,model,.SameProvider,.None,[])),
+    }
+    let grants = HostGrants { provider, model: model.clone(), workflow: settings }
+    if j.no_tools || ctx.allowed_tools is .Some(allowed) && allowed.is_empty() { return grants }
+    if home.profile is .Some(profile) {
+        grants.sample = profile.enabled.contains(provider) && ctx.can_ask && ctx.is_root && !ctx.strictness.scoped &&
+            ctx.targets.is_empty() && mcp_tools.access_enabled(ctx) &&
+            harness.sampling_enabled(home,provider)
+        if ctx.policy.allows_network() && has_tool(ctx,"webSearch") && profile.paths.is_none() &&
+            profile.saved is .Some(saved) && saved.tool_api_keys is .Some(keys) {
+            grants.keys = keys.clone()
+        }
+    }
+    grants
+}
+
+/// No action before the job and grants agree on the workspace and session. A read-only child
+/// stays read-only. An empty tool set must not trigger discovery, startup or a background lease.
+priv fn access_for_turn(home: harness.Home, j: harness.Job, base: runtimes.Setup) -> harness.ToolAccess
+    needs { harness.Disk } fails { protocol.Fault } {
+    if j.replay || j.id.trim_view().is_empty() || j.record.session_id.trim_view().is_empty() ||
+        home.cwd != j.record.data.working_directory { fail harness.invalid("This turn cannot use the current workspace.") }
+    let access = harness.tool_access(home,j)?
+    let ctx = access.ctx
+    if home.local_tools || access.features.mcp {
+        let cfg = extension_config(home)?
+        ctx.dirs = .Some(cfg.dirs.clone())
+        if access.features.mcp {
+            // Trust is a separate server-owned choice, independent of discovery.
+            access.servers = .Some(mcp.Setup { dirs: cfg.dirs.clone(), env: std.sys.EnvMap.empty(),
+                version: "0.1.0", trusts_workspace: cfg.trust_workspace_mcp })
+        }
+    }
+    if ctx.session_id != j.record.session_id || ctx.cwd != home.cwd || (base.home != home.root && base.home != ctx.cowork_home) {
+        fail harness.invalid("Unexpected tool context.")
+    }
+    if j.no_tools {
+        ctx.allowed_tools = .Some([])
+        ctx.allowed_mcp_servers = .Some([])
+        ctx.can_ask = false
+        ctx.enable_memory = false
+        access.features = tool_catalog.Features { can_run_code: false, can_wait: false }
+        access.servers = .None
+    }
+    access.runtime = .None
+    let (prepared, clients) = prepare_host(ctx,access.servers,base.env)
+    access.ctx = prepared
+    access.servers = clients
+    if !access.features.mcp { access.servers = .None }
+    if access.servers.is_none() { access.features.mcp = false }
+    access
+}
+
+pub fn run_with_hosts(home: harness.Home, j: harness.Job) -> harness.Completion
+    needs { HostEffects } fails { protocol.Fault } {
+    let base = RuntimeSettings.setup()
+    let access = access_for_turn(home,j,base)?
+    let ctx = access.ctx
+    let grants = host_grants(home,j,ctx)
+    if !(home.profile is .Some(profile) && profile.runtime_updates) {
+        base.env = runtime_core.with(base.env,"COWORK_RUNTIME_ALLOW_NETWORK","0")
+    }
+    let cost = harness.usage(j.record)?
+    let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: cost.budget_status() })
+    defer free_ledger(move book)
+    let sink = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: ctx.session_id.clone(), turn: j.id.clone() })
+    defer release_host_events(move sink)
+    let result = provide {
+        TurnHost(sink.share()), TurnBudget(book.share()), KeptHostCosts(book.share()), LocalSampling(home,j,grants.sample)
+    } {
+        provide {
+            TurnSearch(grants.keys), TurnWorkflow(grants.workflow), OwnedMcp(grants.provider,grants.model)
+        } {
+            if !j.no_tools { access.prompt.push(session_prompt(ctx,j.record.data.todos.view_of())) }
+            with_host_runtime<Result<harness.Completion,protocol.Fault>>(base,ctx) { runtime =>
+                let active = access.clone()
+                active.runtime = runtime.clone()
+                defer sandbox.end_commands(ctx.session_id)
+                try harness.run_with_access(home,j,active)
+            }?
+        }
+    }
+    sink.with_mutex { mut events => events.finish() }
+    let done = result?
+    sink.with_mutex { mut events =>
+        if events.todos.is_some() { done.result.todos = events.todos.clone() }
+        merge_host_items(mut done.result.items,events.items)
+    }
+    done
+}

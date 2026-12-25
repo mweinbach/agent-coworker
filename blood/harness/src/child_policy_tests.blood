@@ -1,0 +1,50 @@
+namespace harness
+
+test "child roles and workspace limits can only narrow the turn's grants" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-policy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let (paths,settings) = child_scope(home,storage.SessionData {
+            provider: home.provider, title: "Parent", model: home.model.clone(), working_directory: home.cwd.clone(),
+            created_at: config.now_iso(), updated_at: config.now_iso(),
+        },.Some(["code/"]),local_limits(home),.Worker)?
+        let narrow = local_limits(home)
+        narrow.policy = .WorkspaceWrite { roots: [sandbox_core.Root { path: config.join(home.cwd,"code") }], network: false }
+        let original = storage.SessionData {
+            provider: home.provider, title: "Parent", model: home.model.clone(), working_directory: home.cwd.clone(),
+            created_at: config.now_iso(), updated_at: config.now_iso(),
+        }
+        assert (try child_scope(home,original,.None,narrow,.Worker)).is_err()
+        assert (try child_scope(home,original,.Some(["unrelated.txt"]),narrow,.Worker)).is_err()
+        assert child_scope(home,original,.Some(["code/"]),narrow,.Worker)?.0 == paths
+        let child = storage.SessionRecord {
+            session_id: "child", revision: 1, message_count: 0,
+            data: storage.SessionData { session_kind: .Agent, parent_session_id: .Some("root"), depth: .Some(1),
+                role: .Some("worker"), title: "child", model: "offline", provider: .Openai,
+                working_directory: home.cwd.clone(), created_at: config.now_iso(), updated_at: config.now_iso(),
+                target_paths: paths, sandbox: .Some(settings),
+            }
+        }
+        let job = Job { record: child, id: "turn", message: "", replay: false, current_status: "inProgress", no_tools: false }
+        let ctx = tool_core.Context.local(home.cwd,home.root)
+        ctx.session_id = "child"
+        ctx.strictness.yolo = true
+        ctx.allowed_tools = .Some(["bash","read","write","spawnAgent","threadManagement"])
+        apply_child_rules(job,mut ctx)?
+        assert !ctx.is_root && !ctx.strictness.yolo && ctx.strictness.scoped && !ctx.can_ask
+        let .Some(allowed) = ctx.allowed_tools else { assert false; return }
+        assert allowed == ["read","write"]
+        assert !ctx.policy.allows_network() && !ctx.targets.is_empty()
+        assert agent_tools.agent_definitions(ctx).is_empty() && agent_tools.thread_definitions(ctx).is_empty()
+        job.record.data.role = .Some("reviewer")
+        apply_child_rules(job,mut ctx)?
+        assert ctx.read_only && ctx.policy is .ReadOnly { .. }
+        assert ctx.allowed_tools == .Some(["read"])
+        job.record.data.role = .Some("unknown")
+        assert (try apply_child_rules(job,mut ctx)).is_err()
+        job.record.data.role = .Some("worker")
+        job.record.data.target_paths = .Some(["../outside"])
+        assert (try apply_child_rules(job,mut ctx)).is_err()
+    }
+}

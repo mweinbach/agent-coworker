@@ -1,0 +1,295 @@
+/// Rust keeps a controller per thread. This server has a single bounded scheduler for the
+/// lifetime of the workspace. A job owns its revision, cancel signal and approval route.
+/// Nothing from a model ever supplies a socket owner. Background turns outlive their
+/// parent's model step. Disconnect revokes the socket's decision rights immediately.
+namespace server
+
+const AGENT_WORKERS: u64 = 8
+priv const MAX_JOBS: u64 = 64
+priv const MAX_PENDING: u64 = 16
+priv const MAX_FRAMES: u64 = 96
+priv const OWNER_BYTES: u64 = 4_194_304
+
+struct AgentTicket {
+    parent: str,
+    agent: str,
+    turn: str,
+    message: str,
+    root: bool = false,
+    workspace: Option<str> = .None,
+}
+
+priv struct PendingInput { message: str, owner: str }
+
+priv struct AgentQuestion {
+    id: str,
+    frame: Option<str>,
+    answer: Option<Result<std.json.Value,str>> = .None,
+}
+
+priv struct ActiveAgent {
+    owner: str,
+    parent: str,
+    turn: str,
+    root: bool = false,
+    stop: bool = false,
+    closing: bool = false,
+    owner_gone: bool = false,
+    pending: Vec<PendingInput> = [],
+    question: Option<AgentQuestion> = .None,
+}
+
+priv struct AgentMail {
+    frames: Vec<str> = [],
+    used: u64 = 0,
+}
+
+priv struct AgentWait {
+    id: protocol.FrameId,
+    request: protocol.SessionAgentWaitParams,
+    expires: u64,
+    next_read: u64,
+}
+
+struct AgentState {
+    managed: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    active: std.BTreeMap<str,ActiveAgent> = std.BTreeMap.new(),
+    work: Vec<AgentTicket> = [],
+    running_roots: u64 = 0,
+    events: std.BTreeMap<str,AgentMail> = std.BTreeMap.new(),
+    waits: std.BTreeMap<str,Vec<AgentWait>> = std.BTreeMap.new(),
+}
+
+pub shareable service AgentPool {
+    fn shared() -> std.sync.Shared<std.sync.Mutex<AgentState>>;
+}
+
+priv fn close_agents(move table: std.sync.Shared<std.sync.Mutex<AgentState>>) {
+    std.sync.Shared.release_mutex(move table)
+}
+
+/// Provide once per server process, above the socket pool and background worker scope.
+pub layer KeptAgents: AgentPool {
+    let table: std.sync.Shared<std.sync.Mutex<AgentState>> = std.sync.Shared.new_mutex<AgentState>(AgentState {})
+    defer close_agents(move table)
+    fn shared() -> std.sync.Shared<std.sync.Mutex<AgentState>> { table.share() }
+}
+
+fn AgentState.capacity(q: AgentState) fails { protocol.Fault } {
+    if q.active.len() >= MAX_JOBS || q.work.len() >= MAX_JOBS || std.tasks.scope_cancelled() {
+        fail harness.invalid("The background turn queue is full or stopping.")
+    }
+}
+
+/// Admission and durable reservation are serialized. Store the claim id, not another copy of
+/// the transcript in the work list. No provider or decision holds this mutex.
+fn AgentState.enqueue(mut q: AgentState, work: harness.Job, owner: str, parent: str, root: bool) {
+    let id = work.record.session_id.clone()
+    q.active.insert(id.clone(),ActiveAgent { owner: owner.clone(), parent: parent.clone(), turn: work.id.clone(), root })
+    q.work.push(AgentTicket { parent: parent.clone(), agent: id, turn: work.id.clone(), message: work.message.clone(),
+        root, workspace: .Some(work.record.data.working_directory.clone()) })
+}
+
+fn submit_spawn(home: harness.Home, p: protocol.SessionAgentSpawnParams, limits: harness.ChildLimits, owner: str)
+    -> protocol.AgentSnapshot needs { harness.Disk, AgentPool } fails { protocol.Fault } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        q.capacity()?
+        let work = harness.spawn_child(home,p,limits)?
+        let result = harness.agent_snapshot(work.record)?
+        q.enqueue(work,owner,p.thread_id,false)
+        result
+    }
+}
+
+fn submit_child_input(home: harness.Home, p: protocol.SessionAgentInputSendParams, owner: str)
+    -> protocol.AgentSnapshot needs { harness.Disk, AgentPool } fails { protocol.Fault } {
+    let text = harness.child_text(p.message)?
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        if q.active.get_cloned(p.agent_id) is .Some(a) {
+            if a.parent != p.thread_id || a.closing { fail harness.invalid("Agent not available for input.") }
+            if a.pending.len() >= MAX_PENDING { fail harness.invalid("Too many queued messages for this agent.") }
+            let status = harness.child_status(home,p.thread_id,p.agent_id)?
+            if status.lifecycle_state == .Closed { fail harness.invalid("Resume this agent before sending input.") }
+            a.pending.push(PendingInput { message: text.clone(), owner: owner.clone() })
+            if p.interrupt == .Some(true) {
+                a.stop = true
+                a.question = .None
+            }
+            q.active.insert(p.agent_id.clone(),move a)
+            status.busy = true
+            status.execution_state = .Running
+            return status
+        }
+        q.capacity()?
+        let job = harness.send_child(home,p)?
+        let result = harness.agent_snapshot(job.record)?
+        q.enqueue(job,owner,p.thread_id,false)
+        result
+    }
+}
+
+fn agent_halted(ticket: AgentTicket) -> bool needs { AgentPool } {
+    if std.tasks.scope_cancelled() { return true }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        let .Some(a) = q.active.get_view(ticket.agent) else { return true }
+        a.turn != ticket.turn || a.stop
+    }
+}
+
+fn agent_stop(ticket: AgentTicket) needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        if q.active.get_cloned(ticket.agent) is .Some(a) && a.turn == ticket.turn {
+            a.stop = true
+            a.question = .None
+            q.active.insert(ticket.agent.clone(),move a)
+        }
+    }
+}
+
+/// Reject stale turn ids before looking at children. The primary turn can live on
+/// the socket or in the thread scheduler. Neither mode may cancel a later claim.
+fn interrupt_agent_work(request: protocol.TurnInterruptParams, primary: bool) -> bool needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        let current = q.active.get_view(request.thread_id)
+        let matches = current is .Some(a) && (request.turn_id.is_none() || request.turn_id == .Some(a.turn.clone()))
+        if request.turn_id.is_some() && !matches && !primary { return false }
+        let stopped = primary
+        for id in q.active.keys_cloned() {
+            let .Some(job) = q.active.get_view(id) else { continue }
+            let child = request.include_subagents == .Some(true) && !job.root && job.parent == request.thread_id
+            if job.stop || !(child || (matches && id == request.thread_id)) { continue }
+            let .Some(owned) = q.active.remove(id) else { continue }
+            owned.stop = true
+            owned.question = .None
+            q.active.insert(id.clone(),move owned)
+            stopped = true
+        }
+        stopped
+    }
+}
+
+fn agent_take() -> Option<AgentTicket> needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    // Keep lanes for children even if every running background root is waiting for one.
+    shared.with_mutex { mut q =>
+        for i in 0..q.work.len() {
+            let root = q.work[i].root
+            if root && q.running_roots >= AGENT_WORKERS/2 { continue }
+            let .Ok(ticket) = try q.work.remove(i) else { return .None }
+            if root { q.running_roots += 1 }
+            return .Some(ticket)
+        }
+        .None
+    }
+}
+
+fn agent_owner(ticket: AgentTicket) -> str needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        if q.active.get_view(ticket.agent) is .Some(a) && a.turn == ticket.turn { a.owner.clone() } else { "" }
+    }
+}
+
+fn AgentState.tell(mut q: AgentState, peer: str, frame: str) -> bool {
+    if peer.is_empty() { return true }
+    if !q.events.contains(peer) && q.events.len() >= 128 { return false }
+    let mail = q.events.remove(peer) ?? AgentMail {}
+    let room = mail.frames.len() < MAX_FRAMES && frame.len() <= OWNER_BYTES - mail.used
+    if room {
+        mail.used += frame.len()
+        mail.frames.push(frame.clone())
+    }
+    q.events.insert(peer.clone(),move mail)
+    room
+}
+
+fn notify_agent_peer(ticket: AgentTicket, data: str) -> bool needs { AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        let .Some(a) = q.active.get_view(ticket.agent) else { return false }
+        if a.turn != ticket.turn { return false }
+        let recipient = a.owner.clone()
+        q.tell(recipient,data)
+    }
+}
+
+/// Do not release the reservation until the provider has stopped and its transcript has
+/// been committed. Resume the next queued message with the policy and history on disk.
+fn agent_done(home: harness.Home, ticket: AgentTicket) -> Option<AgentTicket> needs { harness.Disk, AgentPool } fails { protocol.Fault } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        if !(q.active.get_view(ticket.agent) is .Some(current) && current.turn == ticket.turn) { return .None }
+        let .Some(a) = q.active.remove(ticket.agent) else { return .None }
+        if ticket.root {
+            if q.running_roots > 0 { q.running_roots -= 1 }
+            return .None
+        }
+        let status = harness.child_status(home,ticket.parent,ticket.agent)?
+        if !a.closing && !std.tasks.scope_cancelled() && !a.pending.is_empty() && !status.busy && status.lifecycle_state == .Active {
+            let .Ok(input) = try a.pending.remove(0) else { fail harness.busy() }
+            let message = protocol.SessionAgentInputSendParams {
+                thread_id: ticket.parent.clone(), agent_id: ticket.agent.clone(), message: input.message.clone(), interrupt: .None,
+            }
+            let job = harness.send_child(home,message)?
+            a.owner = input.owner.clone()
+            a.owner_gone = input.owner.is_empty()
+            a.turn = job.id.clone()
+            a.stop = false
+            a.question = .None
+            q.active.insert(ticket.agent.clone(),move a)
+            return .Some(AgentTicket { agent: ticket.agent.clone(), parent: ticket.parent.clone(), turn: job.id.clone(), message: job.message.clone(), workspace: ticket.workspace.clone() })
+        }
+        let _ = q.tell(a.owner,status_frame(ticket.parent,status))
+        .None
+    }
+}
+
+fn status_frame(thread: str, status: protocol.AgentSnapshot) -> str {
+    protocol.announce(.SessionAgentStatus(protocol.SessionAgentStatusNotice {
+        session_id: thread.clone(), agent: status.clone(),
+    }))
+}
+
+fn agent_lifecycle(home: harness.Home, ids: protocol.ThreadIdAgentIdParams, close: bool)
+    -> protocol.AgentSnapshot needs { AgentPool,harness.Disk,std.tasks.Tasks } fails { protocol.Fault } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let until = std.sys.Clock.now()/1_000_000 + 10_000
+    loop {
+        let result: Option<protocol.AgentSnapshot> = shared.with_mutex { mut q =>
+            if q.active.get_cloned(ids.agent_id) is .Some(a) {
+                if a.parent != ids.thread_id { fail harness.invalid("Agent not found.") }
+                let current = harness.child_status(home,ids.thread_id,ids.agent_id)?
+                if !close && !a.closing { return .Some(current) }
+                if close {
+                    a.stop = true
+                    a.closing = true
+                    a.pending.clear()
+                    a.question = .None
+                    q.active.insert(ids.agent_id.clone(),move a)
+                }
+                return .None
+            }
+            .Some(harness.set_child_closed(home,ids,close)?)
+        }
+        if result is .Some(snapshot) { return snapshot.clone() }
+        if std.sys.Clock.now()/1_000_000 >= until || std.tasks.scope_cancelled() {
+            fail harness.invalid("Agent has not yet stopped.")
+        }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => fail harness.invalid("Agent session interrupted.") }
+    }
+}

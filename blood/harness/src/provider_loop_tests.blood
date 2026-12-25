@@ -1,0 +1,219 @@
+/// Fake inference only. Listen on an ephemeral IPv4 loopback port. A scoped listener exits
+/// even if the client fails before connecting, so a provider regression cannot hang CI.
+namespace harness
+
+priv layer KeptFrames: Delivery {
+    fn publish(_method: str, _frame: str) -> bool { true }
+}
+
+priv fn runtime_input(home: Home) -> protocol.TurnStartParams needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .ThreadStart(made) = route(home,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail busy() }
+    protocol.TurnStartParams { thread_id: made.thread.id.clone(), client_message_id: .Some("save"),
+        input: .Text("save the file"), references: .None, retry: .None, tools: .None }
+}
+
+priv fn read_request(socket: model_http.Loopback, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(c) = socket.next() else { return "" }
+    defer model_http.Caller.close(move c)
+    let .Ok(.Some(req)) = try c.head() else { return "" }
+    let .Ok(payload) = try c.body(2_097_152) else { return "" }
+    let raw = std.text.from_utf8_lossy(payload)
+    c.answer(200,[("content-type","text/event-stream")],body)
+    "${req.path}\n${req.bearer() ?? ""}\n${raw}"
+}
+
+priv fn on_wire(server: model_http.Loopback, bodies: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let requests = ""
+    for body in bodies { requests.push(read_request(server,body)) }
+    requests
+}
+
+priv fn fixture_step(home: Home, j: Job, body: Vec<str>, server: model_http.Loopback) -> (Result<Completion,protocol.Fault>,str)
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks, tool_files.FileSys, tool_core.Host, sandbox.SandboxSys } {
+    let full = tool_core.Context.local(home.cwd,home.root)
+    let out = scope {
+        let serve = fork { on_wire(server,body) }
+        let answer = provide { sandbox.KeptSandboxState(full.env) } {
+            provide { model_http.SystemTls, model_http.KeptConnections, mcp.KeptServers, mcp_tools.NoSession, web_tools.Session(config.ToolApiKeys {}) } {
+                provide { tools.NoWorkflow, agent_tools.NoAgents, agent_tools.NoThreads, html_tools.NoPreview, office_tools.NoAccess } {
+                    provide { agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers, KeptFrames } {
+                        try run(home,j)
+                    }
+                }
+            }
+        }
+        let raw = if answer is .Ok(done) && done.result.success && (body.len() == 1 || done.result.messages.len() == 4) {
+            serve.join_ok()
+        } else {
+            serve.cancel()
+            ""
+        }
+        (answer,raw)
+    }
+    out
+}
+
+priv fn http_answer(id: str) -> str {
+    let text = r#"{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Hi"}]}"#
+    let events = ""
+    for e in [
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"${id}\"}}",
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1"}}"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Hi"}"#,
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${text}}",
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"${id}\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}",
+    ] { events.push("data: ${e}\n\n") }
+    events
+}
+
+test "Responses resumes after reconnect and discards the continuation on a model change" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-provider")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "gpt-5.4" }
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        h.endpoint = .Some("http://127.0.0.1:${server.port}/v1")
+        let saved = config.ConnectionStore.empty()
+        saved.services.insert("openai",config.StoredConnection {
+            service: .Openai, mode: .ApiKey, api_key: .Some("fixture-never-forwarded"), updated_at: config.now_iso(),
+        })
+        h.profile = .Some(Profile { enabled: [.Openai], saved: .Some(saved) })
+        let p = runtime_input(h)?
+        p.tools = .Some(.Nothing)
+        let job = reserve(h,p)?
+        let connected = reserve(h,p)?
+        assert connected.replay && connected.current_status == "inProgress" && connected.id == job.id
+        assert (try route(h,.SessionModelSet(protocol.SessionModelSetParams {
+            thread_id: p.thread_id.clone(), provider: .None, model: "other",
+        }))).is_err()
+        let (completion,body) = fixture_step(h,job,[http_answer("resp_1")],server)
+        let .Ok(done) = completion else { assert false; return }
+        assert done.result.success && done.result.text == "Hi"
+        assert body.contains("/v1/responses") && body.contains("offline-loopback")
+        assert !body.contains("fixture-never-forwarded") && !body.contains("previous_response_id")
+        assert done.result.usage is .Some(u) && u.total_tokens == 5
+        save(h,job,done.result)?
+        let replayed = reserve(h,p)?
+        assert replayed.replay
+        let .Some(hist) = turn_history(replayed.record.data) else { assert false; return }
+        assert hist.runtime is .Some(v) && v.continuation is .Some(.Openai { response_id, .. }) && response_id == "resp_1"
+        assert usage(replayed.record)?.snapshot().total_tokens == 5
+        p.client_message_id = .Some("two")
+        p.input = .Text("another message")
+        let next = reserve(h,p)?
+        let (later,asked) = fixture_step(h,next,[http_answer("resp_2")],server)
+        let .Ok(again) = later else { assert false; return }
+        assert again.result.success && asked.contains("previous_response_id") && asked.contains("resp_1")
+        assert again.result.usage is .Some(u) && u.total_turns == 2 && u.total_tokens == 10
+        save(h,next,again.result)?
+        let _ = route(h,.SessionModelSet(protocol.SessionModelSetParams { thread_id: p.thread_id.clone(), provider: .None, model: "local-other" }))?
+        p.client_message_id = .Some("three")
+        let changed = reserve(h,p)?
+        let .Some(s) = turn_history(changed.record.data) else { assert false; return }
+        assert s.runtime.is_none() && changed.record.data.messages.len() == 4
+        assert usage(changed.record)?.snapshot().total_turns == 2
+    }
+}
+
+priv fn anthropic_response(use_tool: bool) -> str {
+    let parts: Vec<str> = [
+        r#"{"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}"#,
+    ]
+    if use_tool {
+        parts.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c_1","name":"read","input":{}}}"#)
+        parts.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"sample.txt\"}"}}"#)
+        parts.push(r#"{"type":"content_block_stop","index":0}"#)
+        parts.push(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#)
+    } else {
+        parts.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#)
+        parts.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#)
+        parts.push(r#"{"type":"content_block_stop","index":0}"#)
+        parts.push(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#)
+    }
+    parts.push(r#"{"type":"message_stop"}"#)
+    let body = ""
+    for item in parts { body.push("data: ${item}\n\n") }
+    body
+}
+
+priv fn chat_response() -> str {
+    let t = r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Local"}}]}"#
+    let u = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":2,"total_tokens":8}}"#
+    "data: ${t}\n\ndata: ${u}\n\ndata: [DONE]\n\n"
+}
+
+test "Anthropic tools receive native results and model switching keeps compatible history for chat completions" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-loop-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let url = "http://127.0.0.1:${server.port}/v1"
+        let h = Home {
+            cwd: tmp.path(), root: tmp.path(), provider: .Anthropic, model: "claude-sonnet-4-6", endpoint: .Some(url.clone()),
+            profile: .Some(Profile { loopback: [Loopback { provider: .Together, endpoint: url.clone() }] }),
+        }
+        std.sys.Fs.write(config.join(h.cwd,"sample.txt"),b"proof from workspace read")?
+        let p = runtime_input(h)?
+        let job = reserve(h,p)?
+        let (completion,posted) = fixture_step(h,job,[anthropic_response(true),anthropic_response(false)],server)
+        let .Ok(done) = completion else { assert false; return }
+        assert done.result.success && done.result.text == "Hi"
+        assert posted.contains("/v1/messages") && posted.contains("tool_result") && posted.contains("proof from workspace read")
+        assert posted.contains("tool_use_id") && posted.contains("c_1")
+        assert done.result.messages.len() == 4 && done.result.messages[2].role is .Tool
+        assert done.result.usage is .Some(u) && u.total_turns == 1 && u.total_tokens == 10
+        save(h,job,done.result)?
+        let _ = route(h,.SessionModelSet(protocol.SessionModelSetParams {
+            thread_id: p.thread_id.clone(), provider: .Some("together"), model: "loop-model",
+        }))?
+        p.client_message_id = .Some("after-change")
+        p.input = .Text("use the same evidence")
+        let next = reserve(h,p)?
+        let (later,asked) = fixture_step(h,next,[chat_response()],server)
+        let .Ok(again) = later else { assert false; return }
+        assert again.result.success && again.result.text == "Local"
+        assert asked.contains("/v1/chat/completions") && asked.contains("loop-model")
+        assert asked.contains("proof from workspace read") && !asked.contains("previous_response_id")
+        assert again.result.usage is .Some(u) && u.total_turns == 2 && u.total_tokens == 18 && u.by_model.len() == 2
+        save(h,next,again.result)?
+    }
+}
+
+/// A local fixture speaks the program's line protocol. It only reads two input lines and
+/// emits an answer. It has no key, no provider SDK and no access to a user's login.
+test "the approved Claude Code program owns its runtime and continuation without a provider secret" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-agent-runtime")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = r#"
+IFS= read -r initial || exit 7
+IFS= read -r question || exit 8
+printf '%s\n' '{"type":"assistant","session_id":"fixture-local","message":{"id":"m1","content":[{"type":"text","text":"Local agent"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture-local","result":"","usage":{"input_tokens":3,"output_tokens":2}}'
+"#
+        let launch = providers.ClaudeCode {
+            command: "/bin/sh", args: ["-c", script], env: std.sys.EnvMap.empty(),
+            cwd: tmp.path(), home: tmp.path(), version: "1",
+        }
+        let h = Home {
+            cwd: tmp.path(), root: tmp.path(), provider: .ClaudeSdk, model: "claude-sonnet-4-6",
+            profile: .Some(Profile { enabled: [.ClaudeSdk], programs: providers.Programs { claude: .Some(launch) } }),
+        }
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let p = runtime_input(h)?
+        p.tools = .Some(.Nothing)
+        let job = reserve(h,p)?
+        let (completion,posted) = fixture_step(h,job,[],server)
+        let .Ok(done) = completion else { assert false; return }
+        assert done.result.success && done.result.text == "Local agent" && posted.is_empty()
+        assert done.result.runtime is .Some(v) && v.continuation is .Some(.ClaudeSdk { session_id, .. }) && session_id == "fixture-local"
+        assert done.result.usage is .Some(u) && u.total_tokens == 5
+        save(h,job,done.result)?
+        assert reserve(h,p)?.replay
+    }
+}

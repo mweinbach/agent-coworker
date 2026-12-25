@@ -1,0 +1,29 @@
+/// A client that already drew the pending message uses the same id for its acknowledgement,
+/// live feed and replay. No file can be opened, uploaded or executed when regenerating a notice.
+namespace harness
+
+pub fn user_notices(thread: str, turn: str, item: protocol.TurnItem) -> Vec<protocol.Notice> {
+    let p = protocol.ItemStartedNotice { thread_id: thread.clone(), turn_id: .Some(turn.clone()), item: item.clone() }
+    [.ItemStarted(p.clone()), .ItemCompleted(p.clone())]
+}
+
+fn begin_entries(thread: str, turn: str, at: str, initial: protocol.TurnItem) -> Vec<storage.JournalEvent>
+    fails { protocol.Fault } {
+    let entries: Vec<storage.JournalEvent> = [started(thread,turn,at)?]
+    for n in user_notices(thread,turn,initial) {
+        entries.push(recorded(thread,turn,at,n)?)
+    }
+    entries
+}
+
+/// Preserve the accepted message on every exit including a disconnect before the model's
+/// first delta. Keep the input separately from the model's output and charge it only once.
+fn accepted(history: TurnHistory, id: str) -> Option<protocol.TurnItem> {
+    for i in 0..history.turns.len() {
+        if history.turns[i].id != id || history.turns[i].items.is_empty() { continue }
+        let first = history.turns[i].items[0]
+        if first is .UserMessage { .. } { return .Some(first.clone()) }
+        break
+    }
+    .None
+}

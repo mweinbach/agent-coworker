@@ -1,0 +1,24 @@
+/// Binding is per live root turn. No outstanding socket approvals are inherited by a
+/// child. Both ids are host-owned. Do the ownership check even for an in-process workflow.
+namespace server
+
+pub layer AgentHostsFor(home: harness.Home, parent: str, owner: str): agent_tools.AgentControl
+    needs { harness.Disk, AgentPool, std.tasks.Tasks } {
+    fn call(request: agent_tools.AgentRequest) -> Result<std.json.Value,str> {
+        match (try agent_bridge(home,parent,owner,request)) {
+            .Ok(value) => .Ok(value.clone())
+            .Err(f) => .Err(f.message.clone())
+        }
+    }
+}
+
+pub layer ThreadHostsFor(home: harness.Home, parent: str, owner: str): agent_tools.ThreadControl
+    needs { harness.Disk, AgentPool, agent_tools.GitHost, tool_files.FileSys } {
+    fn call(session_id: str, action: agent_tools.ThreadAction, args: std.json.Value) -> Result<std.json.Value,str> {
+        if session_id != parent || parent.is_empty() { return .Err("Thread request is for another session.") }
+        match (try thread_control(home,parent,owner,action,args)) {
+            .Ok(value) => .Ok(value.clone())
+            .Err(f) => .Err(f.message.clone())
+        }
+    }
+}

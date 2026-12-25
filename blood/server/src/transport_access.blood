@@ -1,0 +1,134 @@
+/// The browser guard runs before filesystem, RPC, sidecar and WebSocket dispatch. Unlike
+/// Rust, do not enable nonlocal hosts or reflect opaque origins in a CORS header.
+namespace server
+
+fn fresh_token() -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) ?? return .None
+    .Some(std.enc.hex_str(raw))
+}
+
+/// A launcher can pin a token. Keep it printable, opaque and safe to put in a URL.
+fn valid_token(token: str) -> bool {
+    if token.len() < 16 || token.len() > 256 { return false }
+    for n in 0..token.len() {
+        let b = token.byte(n)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+fn one(req: model_http.Asked, key: str) -> Option<str> {
+    let value: Option<str> = .None
+    for (name, sent) in req.headers {
+        if name != key { continue }
+        if value.is_some() { return .None }
+        value = .Some(sent.clone())
+    }
+    value
+}
+
+priv fn token_matches(expected: str, sent: str) -> bool {
+    if expected.len() != sent.len() || expected.is_empty() { return false }
+    let x: u8 = 0
+    for i in 0..expected.len() { x |= expected.byte(i) ^ sent.byte(i) }
+    x == 0
+}
+
+fn trusted_authority(raw: str, port: Option<u16>) -> bool {
+    let authority = std.text.ascii_lower_str(raw)
+    for name in ["127.0.0.1","localhost","[::1]","[::ffff:127.0.0.1]"] {
+        if port is .Some(n) {
+            if authority == "${name}:$n" || (n == 80 && authority == name) { return true }
+            continue
+        }
+        if authority == name { return true }
+        if !authority.starts_with("${name}:") { continue }
+        let p = authority[name.len()+1..]
+        if p.is_empty() || p.len() > 5 { return false }
+        for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return false } }
+        let n = std.num.parse_u64(p) ?? return false
+        return n > 0 && n <= 65535
+    }
+    false
+}
+
+/// Authority only. No username, fragment, encoded separators or trailing path.
+fn browser_origin(s: str) -> bool {
+    let value = std.text.ascii_lower_str(s)
+    for scheme in ["http://", "https://"] {
+        if value.starts_with(scheme) { return trusted_authority(value[scheme.len()..],.None) }
+    }
+    false
+}
+
+fn cors_headers(origin: str) -> Vec<(str,str)> {
+    let headers: Vec<(str,str)> = [
+        ("Cache-Control","no-store"), ("Referrer-Policy","no-referrer"), ("X-Content-Type-Options","nosniff"),
+    ]
+    if browser_origin(origin) {
+        headers.push(("Access-Control-Allow-Origin",origin.clone()))
+        headers.push(("Vary","Origin"))
+        headers.push(("Access-Control-Expose-Headers","X-Cowork-File-Path, X-Cowork-Byte-Length, X-Cowork-Truncated, X-Cowork-File-Modified-At, X-Cowork-File-Change-Time, X-Cowork-File-Size, X-Cowork-File-Fingerprint"))
+    }
+    headers
+}
+
+fn preflight_headers(origin: str) -> Vec<(str,str)> {
+    let headers = cors_headers(origin)
+    headers.push(("Access-Control-Allow-Methods","GET, POST, PATCH, DELETE, OPTIONS"))
+    headers.push(("Access-Control-Allow-Headers","Authorization, Content-Type, Idempotency-Key, Sec-WebSocket-Protocol, X-Cowork-Browser-Token, X-Cowork-Client-Id"))
+    headers.push(("Access-Control-Max-Age","86400"))
+    headers
+}
+
+priv struct BrowserQuery {
+    sent: Option<str> = .None,
+    legacy: bool = false,
+}
+
+/// The WS client adds its token to an existing URL. Decode each key once and reject
+/// ambiguous credentials. Keep paths and all unrelated query values out of logs.
+priv fn browser_query(raw: str) -> Option<BrowserQuery> {
+    if raw.len() > 32_768 { return .None }
+    let out = BrowserQuery {}
+    let count: u64 = 0
+    for pair in raw.split("&") {
+        count += 1
+        if count > 64 { return .None }
+        let at = pair.find("=") ?? pair.len()
+        let key = pair[0..at].clone().replace("+"," ")
+        let name = ""
+        std.url.decode_component(key, mut name) catch { std.Malformed { .. } => return .None }
+        if !(name is "coworkBrowserToken" | "protocol") { continue }
+        if at == pair.len() { return .None }
+        let value = ""
+        std.url.decode_component(pair[at+1..].clone().replace("+"," "), mut value) catch { std.Malformed { .. } => return .None }
+        if name == "protocol" { out.legacy = out.legacy || value.trim() != ""; continue }
+        if out.sent.is_some() || value.is_empty() { return .None }
+        out.sent = .Some(move value)
+    }
+    .Some(out)
+}
+
+struct AccessDenied { status: u16, reason: str }
+
+fn gate(req: model_http.Asked, port: u16, token: str) -> str fails { AccessDenied } {
+    let host = one(req,"host") ?? ""
+    if !trusted_authority(host,.Some(port)) { fail AccessDenied { status: 403, reason: "Forbidden host" } }
+    let origin = one(req,"origin") ?? ""
+    if req.headers.any({ h => h.0 == "origin" }) && !browser_origin(origin) &&
+        origin != "null" && origin != "file://" {
+        fail AccessDenied { status: 403, reason: "Forbidden origin" }
+    }
+    if req.method is .Options { return origin }
+    let .Some(query) = browser_query(req.query ?? "") else { fail AccessDenied { status: 400, reason: "Invalid query" } }
+    if req.path == "/ws" && query.legacy { fail AccessDenied { status: 400, reason: "Use the cowork.jsonrpc.v1 WebSocket subprotocol" } }
+    let sent = if req.headers.any({ h => h.0 == "x-cowork-browser-token" }) {
+        one(req,"x-cowork-browser-token") ?? ""
+    } else { query.sent ?? "" }
+    if !token_matches(token,sent) {
+        let browser = origin != "" || req.headers.any({ h => h.0 == "sec-fetch-site" && std.text.ascii_lower_str(h.1) == "cross-site" })
+        fail AccessDenied { status: 401, reason: if browser { "Unauthorized browser access" } else { "Unauthorized server access" } }
+    }
+    origin
+}

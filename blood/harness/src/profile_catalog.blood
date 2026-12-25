@@ -1,0 +1,234 @@
+/// Agent profiles use Rust's JSON files and override list. This server has a single explicit
+/// home and project. A file name must agree with its id and a link anywhere under either
+/// root is refused. These checks keep a bad workspace profile from redirecting edits.
+/// Read the built-ins from the program, never a project-supplied prompt folder.
+namespace harness
+
+priv const PROFILE_OVERRIDE: str = "workspace-overrides"
+priv const PROFILE_BYTES: u64 = 1_048_576
+priv const PROFILE_COUNT: u64 = 128
+
+@derive(wire.Json)
+priv struct DisabledProfiles {
+    @wire.Json(always_json: "1") version: () = (),
+    @wire.Json(max_items: 512) disabled_global_profile_ids: Vec<str>,
+}
+
+pub fn role_name(role: protocol.AgentRole) -> str {
+    match role {
+        .Default => "default"
+        .Explorer => "explorer"
+        .Research => "research"
+        .Worker => "worker"
+        .Reviewer => "reviewer"
+    }
+}
+
+fn role_tools(role: protocol.AgentRole) -> Vec<str> {
+    match role {
+        .Default | .Worker => [
+            "bash","read","write","edit","html_render","html_preview","glob","grep","webSearch","webFetch",
+            "todoWrite","skill","memory","recallMemory","readPastConversation","manageMemory",
+        ]
+        .Explorer | .Reviewer => ["bash","read","glob","grep"]
+        .Research => ["read","webSearch","webFetch"]
+    }
+}
+
+fn role_profile(role: protocol.AgentRole) -> protocol.AgentProfile {
+    let (display_name, description) = match role {
+        .Default => ("Default","General-purpose collaborative sub-agent.")
+        .Explorer => ("Explorer","Fast read-only codebase explorer.")
+        .Research => ("Research","Read-only web and documentation researcher.")
+        .Worker => ("Worker","Focused implementation and verification worker.")
+        .Reviewer => ("Reviewer","Read-only code and contract reviewer.")
+    }
+    protocol.AgentProfile {
+        id: role_name(role), display_name, description, enabled: true, base_role: role, prompt: "",
+        allowed_built_in_tools: role_tools(role), allowed_mcp_servers: [], skill_names: [],
+        model: .None, reasoning_effort: .None, default_task_type: .None,
+        default_context_mode: if role == .Default { .Some(.Full) } else { .None },
+    }
+}
+
+priv fn profile_roots(home: Home) -> protocol.ProfileRoots {
+    protocol.ProfileRoots {
+        global_dir: config.join(home.root,"agent-profiles"),
+        workspace_dir: config.join(config.join(home.cwd,".cowork"),"agent-profiles"),
+    }
+}
+
+priv fn profile_dir(roots: protocol.ProfileRoots, scope: protocol.ProfileScope) -> str {
+    if scope == .Global { roots.global_dir.clone() } else { roots.workspace_dir.clone() }
+}
+
+priv fn safe_profile(home: Home, scope: protocol.ProfileScope, path: str) -> bool needs { std.sys.Fs } {
+    config.is_confined_below(if scope == .Global { home.root } else { home.cwd },path)
+}
+
+priv fn profile_id(id: str) -> bool {
+    id.len() <= 80 && wire.Format.Slug.holds(id) && id != PROFILE_OVERRIDE && id != "default"
+}
+
+priv fn profile_path(home: Home, scope: protocol.ProfileScope, id: str) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    if !profile_id(id) { fail invalid("Invalid or reserved agent profile id.") }
+    let path = config.join(profile_dir(profile_roots(home),scope),"${id}.json")
+    if !safe_profile(home,scope,path) { fail invalid("Unsafe agent profile path.") }
+    path
+}
+
+priv fn profile_valid(p: protocol.AgentProfile) -> bool {
+    profile_id(p.id) && p.allowed_built_in_tools.len() <= 256 && p.skill_names.len() <= 256 &&
+        p.allowed_mcp_servers.len() <= 256 && (p.model ?? "").len() <= 512
+}
+
+priv fn profile_problem(mut catalog: protocol.ProfileCatalog, scope: protocol.ProfileScope, path: str, why: str) {
+    catalog.diagnostics.push(protocol.ProfileDiagnostic { scope, path: path.clone(), severity: .Error, message: why.clone() })
+}
+
+priv fn read_disabled(home: Home, path: str) -> Vec<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    if !safe_profile(home,.Workspace,path) { fail invalid("Unsafe workspace profile overrides path.") }
+    let text = config.read_text_bounded(path,65_536) catch {
+        e => if e.kind is .NotFound { return [] } else { fail invalid("Cannot read workspace profile overrides.") }
+    }
+    let overrides = wire.parse<DisabledProfiles>(text) catch { _ => fail invalid("Invalid workspace profile overrides.") }
+    let ids: Vec<str> = []
+    for id in overrides.disabled_global_profile_ids {
+        if !profile_id(id) { fail invalid("Invalid id in workspace profile overrides.") }
+        if !ids.contains(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// Rust supplies defaults while decoding files. Keep the RPC schema strict and fill in only
+/// missing members on disk. Validate the resulting object with the same codec as a full file.
+priv fn profile_file(text: str) -> Option<protocol.AgentProfile> {
+    let .Ok(value) = try std.json.Value.parse(text) else { return .None }
+    let .Object { keys, values } = value else { return .None }
+    if keys.len() > 32 { return .None }
+    let out = std.json.object()
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..keys.len() {
+        if seen.contains(keys[i]) { return .None }
+        seen.insert(keys[i].clone())
+        out.push(keys[i],values[i])
+    }
+    if !seen.contains("version") { out.push("version",std.json.Value.from_u64(1)) }
+    if !seen.contains("enabled") { out.push("enabled",loose.flag(true)) }
+    if !seen.contains("baseRole") { out.push("baseRole",loose.text("default")) }
+    for key in ["description","prompt"] { if !seen.contains(key) { out.push(key,loose.text("")) } }
+    for key in ["allowedBuiltInTools","allowedMcpServers","skillNames"] {
+        if !seen.contains(key) { out.push(key,loose.list([])) }
+    }
+    let parsed: Option<protocol.AgentProfile> = try wire.decode<protocol.AgentProfile>(out.finish())
+    parsed
+}
+
+/// A corrupt file contributes a diagnostic, never a partial definition or permission.
+priv fn read_profiles(home: Home, scope: protocol.ProfileScope, mut cat: protocol.ProfileCatalog, mut bytes: u64)
+    -> Vec<protocol.ProfileEntry> needs { std.sys.Fs } fails { protocol.Fault } {
+    let dir = profile_dir(cat.roots,scope)
+    if !safe_profile(home,scope,dir) {
+        profile_problem(mut cat,scope,dir,"Unsafe profile directory.")
+        return []
+    }
+    let files = std.sys.Fs.list(dir) catch { e => {
+        if !(e.kind is .NotFound) { profile_problem(mut cat,scope,dir,"Cannot read agent profile folder.") }
+        return []
+    } }
+    if files.len() > 1024 { fail invalid("Too many files in the agent profile folder.") }
+    files.sort_by { a,b => a.name.cmp(b.name) }
+    let out: Vec<protocol.ProfileEntry> = []
+    for file in files {
+        if !file.name.ends_with(".json") || file.name == "workspace-overrides.json" { continue }
+        let path = config.join(dir,file.name)
+        if !safe_profile(home,scope,path) {
+            profile_problem(mut cat,scope,path,"Cannot read a linked agent profile.")
+            continue
+        }
+        let text = config.read_text_bounded(path,PROFILE_BYTES) catch { problem => {
+            let why = if problem.kind is .NotFound { "Profile disappeared while reading the catalog." } else { "Expected a regular UTF-8 file of at most 1 MiB." }
+            profile_problem(mut cat,scope,path,why)
+            continue
+        } }
+        if text.len() > bytes { fail invalid("Agent profile catalog is too large.") }
+        bytes -= text.len()
+        let .Some(p) = profile_file(text) else {
+            profile_problem(mut cat,scope,path,"Invalid agent profile JSON.")
+            continue
+        }
+        if !profile_valid(p) || file.name != "${p.id}.json" {
+            profile_problem(mut cat,scope,path,"Invalid, reserved or mismatched agent profile id or profile limits exceeded.")
+            continue
+        }
+        if out.len() >= PROFILE_COUNT { fail invalid("Too many profiles in this scope.") }
+        out.push(protocol.ProfileEntry {
+            scope, path: .Some(path), built_in: .Some(false), locked: .Some(false),
+            effective: p.enabled, shadowed: false, workspace_disabled: .None, profile: p,
+        })
+    }
+    out
+}
+
+pub fn profile_catalog(home: Home) -> protocol.ProfileCatalog needs { std.sys.Fs } fails { protocol.Fault } {
+    let cat = protocol.ProfileCatalog { profiles: [], effective_profiles: [], diagnostics: [], roots: profile_roots(home) }
+    let overrides = config.join(cat.roots.workspace_dir,"workspace-overrides.json")
+    let disabled: Vec<str> = read_disabled(home,overrides) catch { e => {
+        profile_problem(mut cat,.Workspace,overrides,e.message)
+        // Broken overrides cannot silently grant a disabled global capability.
+        let unavailable: Vec<str> = ["*"]
+        unavailable
+    } }
+    let remaining: u64 = 2_097_152
+    let global = read_profiles(home,.Global,mut cat,mut remaining)?
+    let workspace = read_profiles(home,.Workspace,mut cat,mut remaining)?
+    for role in [protocol.AgentRole.Default,.Explorer,.Research,.Worker,.Reviewer] {
+        let p = role_profile(role)
+        if global.any({ e => e.profile.id == p.id }) { continue }
+        cat.profiles.push(protocol.ProfileEntry {
+            scope: .Global, path: .None, built_in: .Some(true), locked: .Some(role == .Default),
+            effective: true, shadowed: false, workspace_disabled: .None, profile: p,
+        })
+    }
+    for entry in global { cat.profiles.push(entry.clone()) }
+    for e in mut cat.profiles {
+        let id = e.profile.id.clone()
+        e.shadowed = workspace.any({ w => w.profile.id == id })
+        let off = id != "default" && (disabled.contains("*") || disabled.contains(id))
+        if off { e.workspace_disabled = .Some(true) }
+        e.effective = e.profile.enabled && !e.shadowed && !off
+    }
+    for e in workspace { cat.profiles.push(e.clone()) }
+    for e in cat.profiles { if e.effective { cat.effective_profiles.push(e.clone()) } }
+    cat
+}
+
+priv fn profile_entry(cat: protocol.ProfileCatalog, reference: str) -> protocol.ProfileEntry fails { protocol.Fault } {
+    let name = reference.trim()
+    if name.is_empty() || name.len() > 96 { fail invalid("Invalid profile reference.") }
+    for scope in [protocol.ProfileScope.Workspace,.Global] {
+        let prefix = if scope == .Global { "global" } else { "workspace" }
+        for entry in cat.profiles {
+            if entry.scope != scope { continue }
+            let id = entry.profile.id
+            if name == id || name == "$prefix:$id" { return entry.clone() }
+        }
+    }
+    fail invalid("Agent profile not found.")
+}
+
+pub fn resolve_profile(home: Home, reference: str) -> protocol.AgentSnapshotProfile needs { std.sys.Fs, std.sys.Clock } fails { protocol.Fault } {
+    let selected = profile_entry(profile_catalog(home)?,reference)?
+    if !selected.profile.enabled || selected.workspace_disabled == .Some(true) {
+        fail invalid("Agent profile is disabled in this workspace.")
+    }
+    let p = selected.profile
+    let prefix = if selected.scope == .Global { "global" } else { "workspace" }
+    protocol.AgentSnapshotProfile {
+        id: p.id.clone(), ref: "$prefix:${p.id}", scope: selected.scope, display_name: p.display_name.clone(),
+        description: p.description.clone(), base_role: p.base_role, prompt: p.prompt.clone(),
+        allowed_built_in_tools: p.allowed_built_in_tools.clone(), allowed_mcp_servers: p.allowed_mcp_servers.clone(),
+        skill_names: p.skill_names.clone(), model: p.model.clone(), reasoning_effort: p.reasoning_effort,
+        default_task_type: p.default_task_type, default_context_mode: p.default_context_mode, resolved_at: config.now_iso(),
+    }
+}

@@ -1,0 +1,113 @@
+/// With private settings, catalog snapshots include saved choices and only explicit refresh
+/// may perform discovery. A client cannot supply a host or proxy here.
+namespace server
+
+fn profile_catalog(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, specs: config_core.ProviderSpecs,
+    id: str, only: Option<protocol.ProviderId>, refresh: bool, edit: Option<protocol.Request>,
+) -> protocol.ProviderCatalogEvent needs { ProviderEffects } fails { protocol.Fault } {
+    let (registry, known) = provider_catalog_source(specs)?
+    let source = providers.ModelSources {
+        paths: paths.clone(), specs: specs.clone(), registry, catalog: known, env: std.sys.EnvMap.empty(),
+        options: Map.new(), proxies: model_http.ProxySettings.none(),
+    }
+    let aws = providers.AwsLogin {}
+    defer aws.wipe()
+    let saved = private_connections(paths)?
+    for p in protocol.ALL_PROVIDERS {
+        if p != .Lmstudio { check_catalog_file(paths, p, .None)?; continue }
+        let address = studio_address(home, profile, .None)?
+        let trusted: Map<str, std.json.Value> = Map.new()
+        trusted.insert("baseUrl", .Str { value: address.clone() })
+        source.options.insert("lmstudio", config.object_value(trusted))
+        // A saved key contributes to the local cache filename only. Model discovery uses
+        // the same keyless probe as status, irrespective of any LM Studio credential.
+        let endpoint = config.lmstudio_endpoint(source.env, source.options, saved.api_key(p))
+        let scope: Option<str> = .Some(endpoint.cache_scope())
+        check_catalog_file(paths, p, scope)?
+        if refresh && (only ?? p) == p && studio_listing(home, address, 1_500) is .Some(models) {
+            let found = config.Discovered { source: .LocalHttp, models }
+            let _ = config.write_discovery_cache(paths, p, scope, found, 0) catch { _ => fail provider_failed() }
+        }
+    }
+    // Preflight every store before changing a preference. A corrupt catalog file must not
+    // cause the RPC to report failure for an edit that already reached disk.
+    if edit is .Some(request) { model_change(paths, request)? }
+    let own = if refresh { refreshed_accounts(home, profile, paths, only).connected() } else { ProviderLogins.logins().connected() }
+    let commands = providers.Programs { codex: private_codex(home, profile, paths) }
+    let event = providers.saved_models(source, own, mut aws)
+    let connected = own.clone()
+    for name in event.connected { if protocol.ProviderId.parse(name) is .Some(p) { let _ = connected.insert(p) } }
+    if refresh {
+        for p in protocol.ALL_PROVIDERS {
+            if (only ?? p) != p || !provider_can_call(home, profile, p) { continue }
+            if p == .ClaudeSdk || p == .Lmstudio || p == .AntigravityAcp { continue }
+            if p == .Bedrock && !static_aws(saved) { continue }
+            if p == .CodexCli && commands.codex.is_none() { continue }
+            let question = providers.ModelsQuestion {
+                refresh: true, only: .Some(p), programs: commands.clone(), own_logins: own.clone(), timeout_ms: 5_000,
+            }
+            let next = providers.read_models(source, question, mut aws)
+            if next.connected.contains(p.text()) { let _ = connected.insert(p) }
+            else { let _ = connected.remove(p) }
+            for i in 0..event.all.len() {
+                if event.all[i].id == p {
+                    for row in next.all { if row.id == p { event.all[i] = row.clone() } }
+                    // A backend's failure might contain a header, response body or account name.
+                    if event.all[i].message.is_some() { event.all[i].message = .Some("Could not refresh the model list. Showing available models.") }
+                }
+            }
+        }
+    }
+    event.connected = [p.text() for p in protocol.ALL_PROVIDERS if connected.contains(p)]
+    for item in event.all { event.default.insert(item.id.text(), item.default_model.clone()) }
+    model_catalog.prefer_model(mut event, home.provider, home.model)
+    event.session_id = .Some(id.clone())
+    event
+}
+
+priv fn static_aws(saved: config.ConnectionStore) -> bool {
+    let .Some(c) = saved.services.get_view("bedrock") else { return false }
+    c.mode == .ApiKey || (c.mode == .Credentials && c.method_id is .Some("aws_keys" | "api_key"))
+}
+
+fn profile_status(
+    home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, specs: config_core.ProviderSpecs, id: str, refresh: bool,
+) -> protocol.ProviderStatusEvent needs { ProviderEffects } fails { protocol.Fault } {
+    let saved = private_connections(paths)?
+    let signins = refreshed_accounts(home, profile, paths, .None)
+    let bedrock: Option<sign_in.BedrockLogin> = .None
+    if refresh && provider_can_call(home, profile, .Bedrock) && static_aws(saved) {
+        let aws = providers.AwsLogin {}
+        defer aws.wipe()
+        aws.use_saved(saved)
+        bedrock = providers.find_bedrock_login(model_http.ProxySettings.none(), mut aws)
+    }
+    let facts = sign_in.Facts {
+        saved, checked_at: config.now_iso(), logins: signins, bedrock,
+        lmstudio: studio_status(home, profile),
+    }
+    let rows = sign_in.statuses(specs, facts)
+    for row in mut rows {
+        if row.provider == .CodexCli && ProviderLogins.pending(id) {
+            row.mode = .OauthPending
+            row.message = "Complete sign-in in your browser."
+            row.method_id = .Some("oauth_cli")
+            row.authorized = false
+            row.verified = false
+        }
+        if row.method_id is .Some(raw) && sign_in.find_method(specs.of(row.provider), raw).is_none() && raw != "oauth_client" {
+            row.method_id = .None
+        }
+        if row.saved_field_masks is .Some(shown) {
+            // Unlike Rust, don't echo short access ids or free-text fields such as a profile
+            // name unmasked. A stored field name is not necessarily a field of the method.
+            let masks: Map<str,str> = Map.new()
+            if row.method_id is .Some(key) && sign_in.find_method(specs.of(row.provider), key) is .Some(m) {
+                for f in m.fields ?? [] { if shown.contains(f.id) { masks.insert(f.id.clone(), "****") } }
+            }
+            row.saved_field_masks = if masks.is_empty() { .None } else { .Some(masks) }
+        }
+    }
+    protocol.ProviderStatusEvent { session_id: .Some(id.clone()), providers: rows }
+}

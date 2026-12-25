@@ -1,0 +1,127 @@
+namespace harness
+
+fn managed(home: Home, req: protocol.Request) -> protocol.Reply needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    manage(home,req)? ?? fail invalid("Not a management request.")
+}
+
+fn management_fixture(base: str) -> Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cwd = config.join(base,"workspace")
+    let root = config.join(base,"test-home")
+    std.sys.Fs.make_dir_all(cwd)?
+    std.sys.Fs.make_dir_all(root)?
+    Home { cwd, root, provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+}
+
+fn managed_start(home: Home) -> str needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .ThreadStart(created) = route(home,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail busy() }
+    created.thread.id.clone()
+}
+
+test "fork persists a separate root without continuation or receipts, deletion respects the archive timestamp" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-fork")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let p = protocol.ThreadForkParams { thread_id: id.clone(), title: .Some("Branch"), prompt: .None, environment: .None, model: .None, thinking: .None }
+        let a = protocol.TurnStartParams { thread_id: id.clone(), input: .Text("before"),
+            references: .None, retry: .None, tools: .None, client_message_id: .Some("key") }
+        let job = reserve(home,a)?
+        assert (try managed(home,.ThreadFork(p.clone()))).is_err()
+        let del = protocol.SessionDeleteParams { cwd: .None, target_session_id: id.clone(), if_archived_at: .None }
+        assert (try managed(home,.SessionDelete(del.clone()))).is_err()
+        save(home,job,Finished { text: "visible", messages: [], success: true,
+            items: [.AgentMessage { id: "msg", text: "visible", annotations: .None }] })?
+        let .ThreadFork(made) = managed(home,.ThreadFork(p))? else { assert false; return }
+        assert made.thread.id != id && !made.queued && made.thread.title == "Branch"
+        let forked = a.clone()
+        forked.thread_id = made.thread.id.clone()
+        let .ThreadRead(read) = route(home,.ThreadRead(protocol.ThreadReadParams {
+            thread_id: made.thread.id.clone(), include_turns: .Some(true),
+        }))? else { assert false; return }
+        assert read.thread.turns.is_some() && read.thread.turns.clone().unwrap_or([]).len() == 1
+        let next = reserve(home,forked)?
+        assert !next.replay && next.id != job.id
+        save(home,next,Finished { text: "", messages: [], success: false })?
+        assert reserve(home,a)?.replay
+        let .ThreadArchivedSet(saved) = route(home,.ThreadArchivedSet(protocol.ThreadArchivedSetParams { thread_id: id.clone(), archived: true }))?
+            else { assert false; return }
+        del.if_archived_at = .Some("wrong")
+        assert (try managed(home,.SessionDelete(del.clone()))).is_err()
+        del.if_archived_at = saved.thread.archived_at.clone() ?? .None
+        assert del.if_archived_at.is_some()
+        let .SessionDelete(removed) = managed(home,.SessionDelete(del))? else { assert false; return }
+        assert removed.event.target_session_id == .Some(id.clone())
+        assert (try reserve(home,a)).is_err()
+        assert reserve(home,forked)?.replay
+        let outside = home.clone()
+        outside.cwd = tmp.path()
+        assert (try managed(outside,.SessionDelete(protocol.SessionDeleteParams {
+            cwd: .None, target_session_id: made.thread.id.clone(), if_archived_at: .None,
+        }))).is_err()
+        assert reserve(home,forked)?.replay
+    }
+}
+
+test "fork refuses linked session data instead of repairing or journaling the link target" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let temp = std.r#test.TempDir.with_prefix("rpc-storage-path")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = management_fixture(temp.path())?
+        let foreign = config.join(temp.path(),"preserve.db")
+        std.sys.write_text(foreign,"private")?
+        std.sys.Fs.symlink(foreign,config.join(home.root,"sessions.db"))?
+        let p = protocol.ThreadForkParams {
+            thread_id: "foreign", title: .None, prompt: .None, environment: .None, model: .None, thinking: .None,
+        }
+        assert (try fork_local(home,p)).is_err()
+        assert std.sys.Fs.read_text(foreign)? == "private"
+    }
+}
+
+test "a local fork returns a durable queued root and deletion validates the whole tree before tombstoning it" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-delete-tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let p = protocol.ThreadForkParams {
+            thread_id: id.clone(), environment: .Some(.Local), title: .None, prompt: .Some("Next"),
+            model: .Some("openai:branch-model"), thinking: .Some("invalid"),
+        }
+        assert (try fork_local(home,p)).is_err()
+        p.thinking = .Some("high")
+        let .ThreadFork(reply) = fork_local(home,p)? else { assert false; return }
+        assert reply.queued && reply.source_thread_id == id && reply.thread.id != id
+        let db = management_db(home)?
+        defer storage.SessionDb.close(move db)
+        let clone = require(mut db,home,reply.thread.id)?
+        assert clone.data.model == "branch-model" && clone.data.requested_reasoning_effort == .Some("high")
+        assert clone.data.parent_session_id.is_none() && clone.data.messages.is_empty() && !running(clone.data)
+        assert db.root_threads(.Some(home.cwd.clone()))?.threads.len() == 2
+        let child_id = fresh_id()?
+        let data = clone.data.clone()
+        data.parent_session_id = .Some(id.clone())
+        data.session_kind = .Agent
+        data.role = .Some("explorer")
+        data.execution_state = .Some(.Running)
+        let spawn = storage.SessionChange { session_id: child_id.clone(), event_type: "thread/started", data: data.clone() }
+        let .Some(rev) = db.save_session(spawn,.Some(0))? else { assert false; return }
+        let del = protocol.SessionDeleteParams { target_session_id: id.clone(), cwd: .None, if_archived_at: .None }
+        assert (try managed(home,.SessionDelete(del.clone()))).is_err()
+        assert db.session(id)?.is_some() && db.session(child_id)?.is_some()
+        data.execution_state = .Some(.Completed)
+        data.working_directory = tmp.path()
+        let moved = storage.SessionChange { session_id: child_id.clone(), event_type: "turn.completed", data: data.clone() }
+        let .Some(v) = db.save_session(moved,.Some(rev))? else { assert false; return }
+        assert (try managed(home,.SessionDelete(del.clone()))).is_err()
+        data.working_directory = home.cwd.clone()
+        let back = storage.SessionChange { session_id: child_id.clone(), event_type: "turn.completed", data: data.clone() }
+        let _ = db.save_session(back,.Some(v))?
+        let _ = managed(home,.SessionDelete(del))?
+        assert db.is_deleted(id)? && db.is_deleted(child_id)? && db.session(child_id)?.is_none()
+        assert db.session(reply.thread.id)?.is_some()
+    }
+}

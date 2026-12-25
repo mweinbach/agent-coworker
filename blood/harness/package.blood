@@ -6,18 +6,33 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config_core" }
+        Dep { name: "html_tools", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "interactive_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "loose" }
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "memory_tools", caps: [.Clock, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "office_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "protocol" }
         Dep { name: "providers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "runtime_core", caps: [] }
+        Dep { name: "runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sandbox_core" }
+        Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "tar" }
         Dep { name: "tool_catalog", caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio] }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "tool_files", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "tools", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "web_tools", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "wire" }
     ]
     test_caps: [.Env]

@@ -1,0 +1,126 @@
+namespace server
+
+fn agent_home(tmp: str) -> harness.Home {
+    harness.Home { cwd: tmp.clone(), root: config.join(tmp,"dev"), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+}
+
+fn parent_for_agents(home: harness.Home) -> str needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .ThreadStart(result) = harness.route(home,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail harness.invalid("Expected a root chat.") }
+    result.thread.id.clone()
+}
+
+fn agent_params(parent: str, raw: str) -> protocol.SessionAgentSpawnParams fails { protocol.Fault } {
+    let .Ok(v) = try std.json.Value.parse(raw) else { fail harness.invalid("Invalid test data.") }
+    let .Object { keys,values } = v else { fail harness.invalid("Expected an object.") }
+    let o = std.json.object()
+    o.push("threadId",loose.text(parent))
+    for i in 0..keys.len() { o.push(keys[i],values[i].clone()) }
+    wire.decode<protocol.SessionAgentSpawnParams>(o.finish()) catch { _ => fail harness.invalid("Invalid test request.") }
+}
+
+priv fn queue_job(home: harness.Home, parent: str, owner: str) -> AgentTicket needs { harness.Disk,AgentPool,std.tasks.Tasks } fails { protocol.Fault } {
+    let spawn = agent_params(parent,r#"{"message":"check the file","role":"explorer","nickname":"reader"}"#)?
+    let .Some(frames) = subagent_route_for(home,.SessionAgentSpawn(spawn),.Number(2),owner)? else { fail harness.busy() }
+    assert frames.len() == 3 && frames[0].contains("result") && frames[1].contains("agentSpawned") && frames[2].contains("agentList")
+    let .Some(ticket) = agent_take() else { fail harness.busy() }
+    ticket
+}
+
+test "all public child methods share a durable owner and a bounded turn queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptAgents, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("server-agent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let parent = parent_for_agents(home)?
+        let ticket = queue_job(home,parent,"socket-a")?
+        let ids = protocol.ThreadIdAgentIdParams { thread_id: parent.clone(), agent_id: ticket.agent.clone() }
+        let inspect = protocol.Request.SessionAgentInspect(ids.clone())
+        let .Some(result) = subagent_route(home,inspect,.Text("a"))? else { assert false; return }
+        assert result.len() == 1 && result[0].contains("latestAssistantText")
+        let waited = protocol.SessionAgentWaitParams {
+            thread_id: parent.clone(), agent_ids: [ticket.agent.clone()], timeout_ms: .Some(0), mode: .Some(.Any),
+            include_final_message: .Some(true), include_report: .Some(true),
+        }
+        let timed = wait_agents(home,waited)?
+        assert timed.timed_out && timed.ready_agent_ids.is_empty() && timed.agents.len() == 1
+        let delayed = waited.clone()
+        delayed.timeout_ms = .Some(15_000)
+        let .Some(deferred) = subagent_route_for(home,.SessionAgentWait(delayed.clone()),.Number(30),"socket-a")?
+            else { assert false; return }
+        assert deferred.is_empty()
+        assert (try subagent_route_for(home,.SessionAgentWait(delayed),.Number(30),"socket-a")).is_err()
+        let stale = protocol.TurnInterruptParams { thread_id: parent.clone(), turn_id: .Some("old"), include_subagents: .Some(true) }
+        assert !interrupt_agent_work(stale,false) && !agent_halted(ticket)
+        stale.turn_id = .None
+        stale.include_subagents = .Some(false)
+        assert interrupt_agent_work(stale,true) && !agent_halted(ticket)
+        stale.include_subagents = .Some(true)
+        assert interrupt_agent_work(stale,true) && agent_halted(ticket)
+        let follow_up = protocol.SessionAgentInputSendParams {
+            thread_id: parent.clone(), agent_id: ticket.agent.clone(), message: "Inspect once more", interrupt: .Some(true),
+        }
+        let .Some(_) = subagent_route(home,.SessionAgentInputSend(follow_up),.Number(3))? else { assert false; return }
+        assert agent_halted(ticket)
+        let original = harness.load_child_job(home,harness.ChildClaim { parent: parent.clone(), agent: ticket.agent.clone(), turn: ticket.turn.clone(), message: ticket.message.clone() })?
+        harness.save(home,original,harness.Finished { messages: [], text: "", success: false, interrupted: true })?
+        let .Some(second) = agent_done(home,ticket)? else { assert false; return }
+        assert !agent_halted(second) && agent_halted(ticket) && second.turn != ticket.turn
+        assert second.message == "Inspect once more"
+        let other = harness.load_child_job(home,harness.ChildClaim { parent: parent.clone(), agent: ticket.agent.clone(), turn: second.turn.clone(), message: second.message.clone() })?
+        harness.save(home,other,harness.Finished { messages: [], text: "Done", success: true })?
+        assert agent_done(home,second)?.is_none()
+        let sticky = std.sync.Shared.new_mutex<Clients>(Clients {})
+        defer close_agent_clients(move sticky)
+        let peer = Peer { agent_owner: "socket-a", ready: true, initialized: true }
+        let received = agent_events(home,mut peer,sticky)
+        assert received.any({ frame => frame.contains("agentWaitResult") && frame.contains("completed") })
+        assert agent_events(home,mut peer,sticky).is_empty()
+        let available = wait_agents(home,waited)?
+        assert !available.timed_out && available.ready_agent_ids == [ticket.agent.clone()]
+        let .Some(closed) = subagent_route(home,.SessionAgentClose(ids.clone()),.Number(4))? else { assert false; return }
+        assert closed.len() == 3 && closed[1].contains("closed")
+        let .Some(resumed) = subagent_route(home,.SessionAgentResume(ids.clone()),.Number(5))? else { assert false; return }
+        assert resumed.len() == 3 && resumed[1].contains("active")
+        let .Some(list) = subagent_route(home,.SessionAgentList(protocol.ThreadIdParams { thread_id: parent.clone() }),.Number(6))?
+            else { assert false; return }
+        assert list.len() == 2 && list[1].contains(ticket.agent)
+        assert (try subagent_route(home,.SessionAgentList(protocol.ThreadIdParams { thread_id: ticket.agent.clone() }),.Number(7))).is_err()
+        assert subagent_route(home,.ThreadRead(protocol.ThreadReadParams { thread_id: parent.clone(), include_turns: .None }),.Number(8))?.is_none()
+        let .Some(catalog) = subagent_route(home,.AgentProfilesCatalogRead(protocol.LooseCwdParams { cwd: .None }),.Number(9))?
+            else { assert false; return }
+        assert catalog.len() == 1 && catalog[0].contains("agent_profiles_catalog")
+        let _ = agent_disconnect("socket-a")
+    }
+}
+
+test "decision answers are socket, turn and delivery scoped and cannot be consumed twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptAgents, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("owner-only")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let parent = parent_for_agents(home)?
+        let ticket = queue_job(home,parent,"socket-a")?
+        let table = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move table)
+        let key = "req_cmd_${ticket.turn}_0"
+        let reply: Result<std.json.Value,protocol.Fault> = .Ok(loose.flag(true))
+        assert table.with_mutex({ mut q => q.place_question(ticket,key,"prompt") })
+        assert !agent_answer("socket-a",key,reply)
+        assert table.with_mutex({ mut q => q.drain_events("socket-b") }).is_empty()
+        assert table.with_mutex({ mut q => q.drain_events("socket-a") }) == ["prompt"]
+        assert !agent_answer("socket-b",key,reply)
+        assert agent_answer("socket-a",key,reply)
+        assert !agent_answer("socket-a",key,reply)
+        assert table.with_mutex({ mut q => q.take_answer(ticket,key,false) }) is .Some(.Ok(.Bool { value: true }))
+        assert table.with_mutex({ mut q => q.take_answer(ticket,key,false) }) is .Some(.Err(_))
+        let id = "req_cmd_${ticket.turn}_1"
+        assert table.with_mutex({ mut q => q.place_question(ticket,id,"other") })
+        agent_disconnect("socket-a")
+        assert !agent_answer("socket-a",id,reply)
+        assert table.with_mutex({ mut q => q.take_answer(ticket,id,false) }) is .Some(.Err(_))
+    }
+}

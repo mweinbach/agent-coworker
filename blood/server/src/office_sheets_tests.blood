@@ -1,0 +1,141 @@
+namespace server
+
+priv fn workbook_rpc(home: harness.Home, mut state: OfficeState, method: str, raw: str) -> protocol.Reply needs {
+    harness.Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    editor_rpc(home,mut state,"cowork/workspace/spreadsheet/$method",raw)?
+}
+
+priv const SHEET_REQUEST: str = r#"{"path":"grid.xlsx"}"#
+
+test "office spreadsheet patch recalculates real cells, reports the written version and rejects stale and escaped edits" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-editor-sheet")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"grid.xlsx")
+        let fresh = sheet_files.blank_xlsx(["Costs"])?
+        std.sys.Fs.write(path,fresh)?
+        let version = workbook_rpc(home,mut peer,"version",SHEET_REQUEST)?
+        let .WorkspaceSpreadsheetVersion(.Ok { version: before }) = version else { assert false; return }
+        let read = workbook_rpc(home,mut peer,"workbook",SHEET_REQUEST)?
+        let .WorkspaceSpreadsheetWorkbook(.Ok { workbook }) = read else { assert false; return }
+        assert workbook.path == path && workbook.file_version.fingerprint == before.fingerprint
+        assert workbook.sheets.len() == 1 && workbook.sheets[0].name == "Costs"
+        let change = r#"[{"type":"edit","operation":{"op":"set","range":"Costs!A1","values":[[2],["=A1*3"]]}},{"type":"columnWidth","sheetName":"Costs","col":0,"widthPx":180}]"#
+        let params = "{\"path\":\"grid.xlsx\",\"expectedFileVersion\":${wire.encode(before)},\"operations\":$change}"
+        let done = workbook_rpc(home,mut peer,"patch",params)?
+        let .WorkspaceSpreadsheetPatch(.Ok { version: .Some(now) }) = done else {
+            std.sys.Stdio.eprintln(protocol.answer(.Number(1),done))
+            assert false
+            return
+        }
+        assert now.fingerprint != before.fingerprint
+        let .Some(.Changed { path: notice, .. }) = peer.changed else { assert false; return }
+        assert notice == path
+        let data = std.sys.Fs.read(path)?
+        assert data != fresh
+        let opened = workbook_rpc(home,mut peer,"workbook",SHEET_REQUEST)?
+        let .WorkspaceSpreadsheetWorkbook(.Ok { workbook: current }) = opened else { assert false; return }
+        assert current.file_version.fingerprint == now.fingerprint && peer.changed.is_none()
+        let grid = current.sheets[0]
+        assert grid.cells.any({ cell => cell.address == "A2" && cell.value == "6" })
+        assert !grid.column_widths.is_empty()
+        let stale = workbook_rpc(home,mut peer,"patch",params)?
+        let .WorkspaceSpreadsheetPatch(.Failed { error }) = stale else { assert false; return }
+        assert error.kind == .WriteError && error.message == spreadsheet_files.FILE_CHANGED
+        assert std.sys.Fs.read(path)? == data && peer.changed.is_none()
+
+        let copy = r#"{"path":"grid.xlsx","saveAs":"copy.xlsx","operations":[{"type":"cell","address":"A1","rawInput":"17"}]}"#
+        assert workbook_rpc(home,mut peer,"patch",copy)? is .WorkspaceSpreadsheetPatch(.Ok { .. })
+        assert peer.changed is .Some(.Changed { path: output, .. }) && output == config.join(home.cwd,"copy.xlsx")
+        assert workbook_rpc(home,mut peer,"patch",copy)? is .WorkspaceSpreadsheetPatch(.Failed { error: why }) && why.kind == .AlreadyExists
+        assert peer.changed.is_none() && std.sys.Fs.read(path)? == data
+        let wrong = copy.replace("copy.xlsx","../other.xlsx")
+        assert workbook_rpc(home,mut peer,"patch",wrong)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
+        assert (try workbook_rpc(home,mut peer,"version",r#"{"cwd":"/","path":"grid.xlsx"}"#)).is_err()
+        for method in ["workbook","version"] {
+            let failure = workbook_rpc(home,mut peer,method,r#"{"path":"../other.xlsx"}"#)?
+            assert protocol.answer(.Number(3),failure).contains("outside_workspace")
+        }
+    }
+}
+
+test "office CSV cell edit and restore are atomic and no request supplies an arbitrary staged path or restriction exception" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-editor-csv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"costs.csv")
+        let csv = "Name,Budget\nArt,24\n"
+        std.sys.write_text(path,csv)?
+        let cell = r#"{"path":"costs.csv","operations":[{"type":"cell","address":"B2","rawInput":"80"}]}"#
+        assert workbook_rpc(home,mut peer,"patch",cell)? is .WorkspaceSpreadsheetPatch(.Ok { .. })
+        assert std.sys.Fs.read_text(path)?.contains("Art,80")
+        let undo = "{\"path\":\"costs.csv\",\"operations\":[{\"type\":\"restore\",\"content\":\"${std.enc.base64_str(std.bytes.of_str(csv),.Standard)}\"}]}"
+        assert workbook_rpc(home,mut peer,"patch",undo)? is .WorkspaceSpreadsheetPatch(.Ok { .. })
+        assert std.sys.Fs.read_text(path)? == csv
+        let other = config.join(config.canonicalize(tmp.path()),"mine.csv")
+        std.sys.write_text(other,"keep")?
+        let foreign = "{\"path\":\"costs.csv\",\"operations\":[{\"type\":\"replace\",\"path\":${wire.encode(other)},\"size\":4}]}"
+        assert workbook_rpc(home,mut peer,"patch",foreign)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
+        let bad = r#"{"path":"costs.csv","operations":[{"type":"cell","address":"B2","rawInput":"2"},{"type":"cell","address":"A","rawInput":"4"}]}"#
+        assert workbook_rpc(home,mut peer,"patch",bad)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
+        let protected = r#"{"path":"costs.csv","operations":[{"type":"edit","operation":{"op":"unprotect_sheet","password":"no"}}]}"#
+        assert (try workbook_rpc(home,mut peer,"patch",protected)).is_err()
+        let huge = r#"{"path":"costs.csv","operations":[{"type":"columnWidth","col":18446744073709551615,"widthPx":1}]}"#
+        assert (try workbook_rpc(home,mut peer,"patch",huge)).is_err()
+        assert std.sys.Fs.read_text(path)? == csv && std.sys.Fs.read_text(other)? == "keep"
+        assert peer.changed.is_none()
+    }
+}
+
+test "office workbook authored protections remain in force for patches and restores" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-sheet-authors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"grid.xlsx")
+        let initial = sheet_files.blank_xlsx(["Costs"])?
+        std.sys.Fs.write(path,initial)?
+        let locked = r#"{"path":"grid.xlsx","operations":[{"type":"edit","operation":{"op":"protect_sheet","sheet":"Costs"}}]}"#
+        assert workbook_rpc(home,mut peer,"patch",locked)? is .WorkspaceSpreadsheetPatch(.Ok { .. })
+        let saved = std.sys.Fs.read(path)?
+        let raw = r#"{"path":"grid.xlsx","operations":[{"type":"cell","address":"B2","rawInput":"smuggled"}]}"#
+        assert workbook_rpc(home,mut peer,"patch",raw)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
+        let whole = "{\"path\":\"grid.xlsx\",\"operations\":[{\"type\":\"restore\",\"content\":\"${std.enc.base64_str(initial,.Standard)}\"}]}"
+        assert workbook_rpc(home,mut peer,"patch",whole)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
+        assert peer.changed.is_none() && std.sys.Fs.read(path)? == saved
+    }
+}
+
+test "office replacement consumes only the application's staged workbook under its private home" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-editor-replace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"grid.xlsx")
+        std.sys.Fs.write(path,sheet_files.blank_xlsx(["Before"])?)?
+        let bytes = sheet_files.blank_xlsx(["After"])?
+        let pending = spreadsheet_files.stage(home.root,bytes)?
+        let prepared = protocol.SpreadsheetPatchParams {
+            cwd: .Some(home.cwd.clone()), path: path.clone(), operations: [.Replace { path: pending.clone(), size: bytes.len() }],
+            expected_file_version: .None, save_as: .None,
+        }
+        let reply = office_route(home,.WorkspaceSpreadsheetPatch(prepared.clone()),mut peer)?
+        let .Some(.WorkspaceSpreadsheetPatch(.Ok { version: .Some(version) })) = reply else { assert false; return }
+        assert !std.sys.Fs.exists(pending)? && std.sys.Fs.read(path)? == bytes
+        let .Some(.Changed { version: announced, .. }) = peer.changed else { assert false; return }
+        assert announced.fingerprint == version.fingerprint
+        assert office_route(home,.WorkspaceSpreadsheetPatch(prepared),mut peer)? is .Some(.WorkspaceSpreadsheetPatch(.Failed { .. }))
+        assert peer.changed.is_none() && std.sys.Fs.read(path)? == bytes
+    }
+}

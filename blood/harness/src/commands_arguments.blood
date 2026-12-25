@@ -1,0 +1,115 @@
+/// One scan to collect the hints and one to substitute. Only ASCII delimiters split the
+/// original strings, even for a command containing multibyte text and empty quotes.
+namespace harness
+
+@derive(Copy)
+priv struct PromptSlot { start: u64, end: u64, index: Option<u64> }
+
+priv fn prompt_slots(template: str) -> Vec<PromptSlot> fails { protocol.Fault } {
+    if template.len() > 32_768 { fail invalid("The slash prompt is too long.") }
+    let out: Vec<PromptSlot> = []
+    let at: u64 = 0
+    while at < template.len() {
+        let start = at
+        at += 1
+        if template.byte(start) != '$' { continue }
+        if template[at..].starts_with("ARGUMENTS") {
+            at += 9
+            out.push(PromptSlot { start,end: at,index: .None })
+        } else {
+            let digits = at
+            while at < template.len() && '0' <= template.byte(at) && template.byte(at) <= '9' { at += 1 }
+            if at == digits { continue }
+            let n: Option<u64> = try std.num.parse_u64(template[digits..at])
+            out.push(PromptSlot { start,end: at,index: .Some(n ?? 0) })
+        }
+        if out.len() > 512 { fail invalid("Too many slash prompt placeholders.") }
+    }
+    out
+}
+
+priv fn prompt_hints(template: str) -> Vec<str> fails { protocol.Fault } {
+    let positions = std.BTreeMap.new<u64,bool>()
+    let entire = false
+    for entry in prompt_slots(template)? {
+        if entry.index is .Some(n) {
+            if n > 0 && n <= 4_294_967_295 && template.byte(entry.start+1) != '0' { positions.insert(n,true) }
+        } else { entire = true }
+    }
+    let out: Vec<str> = []
+    for n in positions.keys_cloned() { out.push("$$${n}") }
+    if entire { out.push("$$ARGUMENTS") }
+    out
+}
+
+priv fn prompt_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn image_token(t: str, start: u64) -> Option<u64> {
+    if t.len()-start < 9 { return .None }
+    // `start+6` could be inside a scalar when an ordinary word starts with '['.
+    for i in 1..6 { if (t.byte(start+i) | 32) != "[image".byte(i) { return .None } }
+    let i = start+6
+    if !prompt_space(t.byte(i)) { return .None }
+    while i < t.len() && prompt_space(t.byte(i)) { i += 1 }
+    let first = i
+    while i < t.len() && '0' <= t.byte(i) && t.byte(i) <= '9' { i += 1 }
+    if i == first || i == t.len() || t.byte(i) != ']' { return .None }
+    .Some(i + 1)
+}
+
+/// Only split for positional arguments. No shell escapes, substitutions or recursive
+/// interpolation. Limit both token count and the total expanded size before allocation.
+priv fn prompt_tokens(s: str) -> Vec<str> fails { protocol.Fault } {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        if prompt_space(s.byte(at)) { at += 1; continue }
+        if parts.len() >= 8_192 { fail invalid("Too many slash command arguments.") }
+        if s.byte(at) == '[' && image_token(s,at) is .Some(end) {
+            parts.push(s[at..end].clone())
+            at = end
+            continue
+        }
+        let first = at
+        if s.byte(at) is '"' | '\'' {
+            let quote = s.byte(at)
+            at += 1
+            while at < s.len() && s.byte(at) != quote { at += 1 }
+            if at == s.len() { fail invalid("Unclosed quote in command arguments.") }
+            parts.push(s[first+1..at].clone())
+            at += 1
+        } else {
+            while at < s.len() && !prompt_space(s.byte(at)) && !(s.byte(at) is '"' | '\'') { at += 1 }
+            parts.push(s[first..at].clone())
+        }
+    }
+    parts
+}
+
+fn expand_prompt(template: str, arguments: str) -> str fails { protocol.Fault } {
+    if arguments.len() > MAX_PROMPT || arguments.contains("\0") { fail invalid("Invalid command arguments.") }
+    let args = arguments.trim()
+    let slots = prompt_slots(template)?
+    let highest: u64 = 0
+    for slot in slots { highest = std.num.max(highest,slot.index ?? 0) }
+    let tokens = if highest == 0 { [] } else { prompt_tokens(args)? }
+    let tail = if highest > 0 && highest <= tokens.len() {
+        std.text.join(tokens.slice(highest-1,tokens.len())," ")
+    } else { "" }
+    let out = ""
+    let start: u64 = 0
+    for slot in slots {
+        let word = match slot.index {
+            .None => args,
+            .Some(n) => if n == 0 || n > tokens.len() { "" } else if n == highest { tail } else { tokens[n-1].clone() },
+        }
+        if out.len()+slot.start-start+word.len() > MAX_PROMPT { fail invalid("The expanded slash prompt is too long.") }
+        out.push(template[start..slot.start])
+        out.push(word)
+        start = slot.end
+    }
+    out.push(template[start..])
+    if slots.is_empty() && !args.is_empty() { out.push("\n\n${args}") }
+    if out.len() > MAX_PROMPT { fail invalid("The expanded slash prompt is too long.") }
+    config_core.non_empty(out) ?? fail invalid("The command expanded to an empty prompt.")
+}

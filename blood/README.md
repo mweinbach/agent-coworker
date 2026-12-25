@@ -225,19 +225,20 @@ The registry test compares 61 built-in entries across the roles, including the n
 
 ## Try the local server
 
-Step 8c is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
+Step 8d is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 scratch=$(mktemp -d)
 (cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
 COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" bun run test \
-  --test-name-pattern='serves /cowork/health|serves /cowork/fs|enforces WebSocket subprotocol|supports sticky loopback|streams turn/start|disables tools' \
+  --test-name-pattern='serves /cowork/health|serves /cowork/fs|enforces WebSocket subprotocol|supports sticky loopback|streams turn/start|disables tools|discovers workspace skills|round-trips spreadsheet' \
+  ./test/rust-server.extensions-and-office.integration.test.ts \
   ./test/rust-server.http-and-rpc.integration.test.ts \
   ./test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
 ```
 
-The six tests cover workspace files, traversal rejection, the Origin gate, negotiation and malformed messages, HTTP session isolation, streaming an actual write with a cold restart, and tool suppression and replay. Remove the temporary binary and directory afterwards. To start a server yourself, keep standard input open. EOF shuts it down.
+The eight tests cover skills, MCP settings, spreadsheet edits, backups, imports, workspace files, traversal rejection, the Origin gate, negotiation and malformed messages, HTTP session isolation, streaming an actual write with a cold restart, and tool suppression and replay. Remove the temporary binary and directory afterwards. To start a server yourself, keep standard input open. EOF shuts it down.
 
 ```sh
 mkdir "$scratch/work" "$scratch/home"
@@ -250,13 +251,21 @@ The server keeps one socket per client. Start a turn on a WebSocket. Keep the so
 
 To stop a turn, send `turn/interrupt` with the `threadId` and `turnId` you received. The response says whether this request stopped a running turn. Read `turn/completed` on the original socket for the final status. Disconnect also interrupts the turn. After a restart, retry its original `turn/start` with the same `clientMessageId` and arguments to read the receipt without repeating the operation. This works even with the mock provider offline.
 
-The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read`, `/cowork/fs/preview` and `POST /cowork/fs/create-directory`. Use an encoded workspace path and a separate development home. The server refuses traversal, symbolic links and multiply linked files. It does not support a second browser workspace, public binds, rename, trash, open or reveal yet.
+The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read`, `/cowork/fs/preview` and `POST /cowork/fs/create-directory`. Use an encoded workspace path and a separate development home. The server refuses traversal, symbolic links and multiply linked files. Use `--allow-workspace DIR` for a second root, or `--allow-workspace-container DIR` to allow its immediate children. Only the launching process can grant access. Symbolic links never enlarge that set. For browser-managed sidecars, start with `COWORK_WEB_DESKTOP_SERVICE=1` and call the desktop workspace start, status and stop endpoints with the original token. Each sidecar has its own token.
+
+### Process permissions
+
+The default allows local file tools and questions. `--enable-tools` adds the full local catalog, including the sandboxed command and program hosts and the thread and agent tools. A child role can narrow those capabilities. `tools: "none"` applies to the whole turn. `--enable-mcp` separately enables the saved MCP settings, subject to workspace trust and the session policy. The server filters the inherited environment before starting tools. A workspace can list and edit settings without turning a server on for a model.
+
+Offline catalog and status queries work with a new home. `--allow-provider-settings` opens the private development settings store. `--enable-provider NAME` opts a specific provider into use. A connection by itself cannot activate a provider. These are startup choices. Leave them off for a fixture run. Sign in to Claude Code through its own application. Do not submit a Claude subscription token to Cowork.
+
+The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers. A manually started server remains available until you stop the process.
 
 ### Reconnect to a thread
 
 Use `thread/hydrate` with `includeTurns: true` to read a snapshot, turns and `journalTailSeq` without changing subscriptions. The cursor is per thread. Send it as `afterSeq` in `thread/resume` on the new WebSocket. A positive cursor replays the events strictly after it, then follows new events. An absent or zero cursor attaches at the current head. Check `replayHealth` before using a suffix. If `snapshotRequired` is true, replace your view with a fresh hydration. Use `thread/unsubscribe` to stop following that thread on one connection.
 
-Decisions stay with the initiating socket. The server can replay a resolution, never a request that could approve a tool. An owner disconnect still interrupts the turn. The workspace and provider reads use only the development profile and bundled catalog. No login or credential probe runs. Use `cowork/session/harnessContext/set` before the next turn, `cowork/session/model/set` for the local model and `cowork/session/config/set` for `maxSteps` (1 to 16). These changes persist in the separate home.
+The journal replays the resolution of a decision. A second client can answer only after it has subscribed to that thread and received the still-open request. The first answer settles it. An owner disconnect still interrupts the turn. The workspace and provider reads use only the development profile and bundled catalog. No login or credential probe runs. Use `cowork/session/harnessContext/set` before the next turn, `cowork/session/model/set` for the local model and `cowork/session/config/set` for `maxSteps` (1 to 16). These changes persist in the separate home.
 
 ## Try the Blood CLI
 

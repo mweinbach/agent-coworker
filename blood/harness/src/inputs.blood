@@ -1,0 +1,172 @@
+/// Turn/start and turn/steer share one decoder and one attachment budget. A dropped
+/// path is an @mention. It never authorizes opening that path.
+///
+/// Differences from Rust on purpose
+/// - Bound the number of parts, metadata bytes and total text before joining or decoding.
+/// - A mention containing a line break cannot add a second apparent attachment note.
+/// - Preserve the exact client text for replay, even on a files-only turn.
+namespace harness
+
+const INPUT_BYTES: u64 = 256 * 1024
+const MAX_PARTS: u64 = 4096
+const MAX_FILES: u64 = 8
+const MAX_INLINE: u64 = 25 * 1024 * 1024
+const MAX_ENCODED: u64 = ((MAX_INLINE + 2) / 3) * 4
+
+struct Attachment {
+    filename: str,
+    mime: str,
+    source: AttachmentSource,
+}
+
+enum AttachmentSource { Inline(str), Uploaded(str) }
+
+/// Decoding is side effect free. Only a newly admitted turn may materialize its files.
+pub struct TurnInput {
+    pub text: str = "",
+    pub references: Vec<protocol.TurnReference> = [],
+    files: Vec<Attachment> = [],
+    encoded: u64 = 0,
+}
+
+/// A client-supplied name must stay on the one line where we render it. In
+/// particular, no attachment path or MIME can manufacture another apparent note.
+fn bad_annotation_text(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c is 0x2028 | 0x2029 { return true }
+    }
+    false
+}
+
+priv fn TurnInput.add_text(mut t: TurnInput, s: str, mention: bool) fails { protocol.Fault } {
+    if s.len() > INPUT_BYTES || t.text.len() + s.len() + (if mention { 1 } else { 0 }) > INPUT_BYTES {
+        fail invalid("The message is too long.")
+    }
+    if mention && (s.trim().is_empty() || bad_annotation_text(s)) {
+        fail invalid("Invalid file mention.")
+    }
+    if !t.text.is_empty() { t.text.push("\n") }
+    if mention { t.text.push("@") }
+    t.text.push(s)
+    if t.text.len() > INPUT_BYTES { fail invalid("The message is too long.") }
+}
+
+priv fn TurnInput.add_file(mut t: TurnInput, filename: str, mime: str, source: AttachmentSource) fails { protocol.Fault } {
+    if t.files.len() >= MAX_FILES { fail invalid("Too many file attachments (max 8)") }
+    if filename.len() > 4096 || mime.len() > 255 || filename.is_empty() || mime.is_empty() {
+        fail invalid("Invalid attachment name or MIME type.")
+    }
+    if bad_annotation_text(mime) { fail invalid("Invalid attachment MIME type.") }
+    match source {
+        .Inline(encoded) => {
+            if encoded.is_empty() { fail invalid("Invalid base64 file attachment.") }
+            if encoded.len() > MAX_ENCODED { fail invalid("File too large to send inline (max 25MB)") }
+            if encoded.len() > MAX_ENCODED - t.encoded {
+                fail invalid("Inline attachments too large in total (max 25MB combined)")
+            }
+            t.encoded += encoded.len()
+        }
+        .Uploaded(path) => if path.len() > 4096 || path.trim() == "" || bad_annotation_text(path) {
+            fail invalid("Invalid uploaded file path.")
+        }
+    }
+    t.files.push(Attachment { filename: filename.clone(), mime: mime.clone(), source: source.clone() })
+}
+
+priv fn TurnInput.inline_file(mut t: TurnInput, f: protocol.FileContent) fails { protocol.Fault } {
+    if f.content_base64.len() > MAX_ENCODED { fail invalid("File too large to send inline (max 25MB)") }
+    t.add_file(f.filename, f.mime_type, .Inline(f.content_base64.clone()))?
+}
+
+priv fn TurnInput.uploaded_file(mut t: TurnInput, f: protocol.UploadedFile) fails { protocol.Fault } {
+    if f.path.len() > 4096 { fail invalid("Invalid uploaded file path.") }
+    t.add_file(f.filename, f.mime_type, .Uploaded(f.path.clone()))?
+}
+
+fn TurnInput.validate(t: TurnInput) fails { protocol.Fault } {
+    if t.text.trim().is_empty() && t.files.is_empty() { fail invalid("Turn input must include non-empty text or attachments.") }
+}
+
+pub fn decode_input(input: protocol.TurnStartInputs) -> TurnInput fails { protocol.Fault } {
+    let out = TurnInput {}
+    match input {
+        .Text(s) => out.add_text(s, false)?
+        .List(parts) => {
+            if parts.len() > MAX_PARTS { fail invalid("Too many input parts.") }
+            for part in parts {
+                match part {
+                    .Text(p) => out.add_text(p.text, false)?
+                    .InputText(p) => out.add_text(p.text, false)?
+                    .InputText2 { text } => out.add_text(text, false)?
+                    .Mention { path } => out.add_text(path, true)?
+                    .File(.FilePath(p)) => out.add_text(p.path, true)?
+                    .File(.FileContent(f)) => out.inline_file(f)?
+                    .UploadedFile(f) => out.uploaded_file(f)?
+                }
+            }
+        }
+    }
+    out.validate()?
+    out
+}
+
+pub fn decode_steer(input: protocol.TurnSteerInputs) -> TurnInput fails { protocol.Fault } {
+    let out = TurnInput {}
+    match input {
+        .Text(s) => out.add_text(s, false)?
+        .List(parts) => {
+            if parts.len() > MAX_PARTS { fail invalid("Too many input parts.") }
+            for part in parts {
+                match part {
+                    .Text(p) => out.add_text(p.text, false)?
+                    .InputText(p) => out.add_text(p.text, false)?
+                    .File(f) => out.inline_file(f)?
+                    .UploadedFile(f) => out.uploaded_file(f)?
+                }
+            }
+        }
+    }
+    out.validate()?
+    out
+}
+
+/// Decode once. Both storage and the model see precisely these bytes. Standard padded
+/// and unpadded data are accepted, but not junk after padding or the URL alphabet.
+fn inline_bytes(raw: str) -> Vec<u8> fails { protocol.Fault } {
+    if raw.len() > MAX_ENCODED { fail invalid("File too large to send inline (max 25MB)") }
+    let sep = ";base64,"
+    let payload = if raw.trim().starts_with("data:") {
+        let .Ok(offset) = try raw.find(sep) else { fail invalid("Invalid attachment data URL.") }
+        if offset > 4096 { fail invalid("Invalid attachment data URL header.") }
+        raw[offset + sep.len()..raw.len()]
+    } else { raw[0..raw.len()] }
+    let compact = std.bytes.Bytes.with_capacity(payload.len())
+    for c in payload.chars() {
+        if c == ' ' || (c >= 9 && c <= 13) { continue }
+        if c > 127 { fail invalid("Invalid base64 file attachment.") }
+        compact.push_byte(c.to_u8())
+    }
+    if compact.is_empty() { fail invalid("Invalid base64 file attachment.") }
+    let alphabet = if compact.view_of()[compact.len()-1] == '=' { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+    let bytes = std.enc.base64_decode_vec(compact.view_of(), alphabet) catch { _ => fail invalid("Invalid base64 file attachment.") }
+    if bytes.len() > MAX_INLINE { fail invalid("File too large to send inline (max 25MB)") }
+    bytes
+}
+
+pub fn TurnInput.with_references(t: TurnInput, refs: Option<Vec<protocol.TurnReference>>) -> TurnInput fails { protocol.Fault } {
+    let .Some(all) = refs else { return t.clone() }
+    if all.len() > 32 || t.references.len() + all.len() > 32 { fail invalid("A turn can have at most 32 references.") }
+    let copy = t.clone()
+    for r in all {
+        if r.name.len() > 512 || r.name.trim() == "" || bad_annotation_text(r.name) { fail invalid("Each reference requires a non-empty name.") }
+        copy.references.push(protocol.TurnReference { kind: r.kind, name: r.name.trim() })
+    }
+    copy
+}
+
+/// The first text block includes the exact attachment notes used in the model request.
+/// Keep bytes out of the visible feed and of accepted-user notices.
+pub fn input_text(user: inference.Message) -> str {
+    if user.role is .User && user.content.get_view(0) is .Some(.Text { text, .. }) { return text.clone() }
+    ""
+}

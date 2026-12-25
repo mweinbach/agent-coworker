@@ -1,0 +1,168 @@
+/// Unlike Rust, neither memory store consults a process home or a login. "user" is the
+/// private server root. The legacy workspace database stays in the workspace's .cowork.
+/// Manual generation extracts explicit user-authored reminders locally. No unstated
+/// preference is inferred or sent to a provider. No empty backfill advances a cursor.
+namespace harness
+
+fn memory_store(home: Home) -> storage.MemoryStore needs { std.sys.Fs } fails { protocol.Fault } {
+    let project = config.join(home.cwd,".cowork")
+    managed_path(home.cwd,project)?
+    let workspace_db = config.join(project,config.MEMORY_DB_NAME)
+    let user_db = config.join(home.root,config.MEMORY_DB_NAME)
+    checked_db_files(workspace_db,64 * 1024 * 1024)?
+    checked_db_files(user_db,64 * 1024 * 1024)?
+    storage.MemoryStore { workspace_db, user_db }
+}
+
+fn advanced_memory_store(home: Home) -> memory_tools.AdvancedMemoryStore {
+    memory_tools.AdvancedMemoryStore.new(home.root,home.cwd,config.join(home.root,"chats"))
+}
+
+priv fn store_scope(scope: protocol.InstallScope) -> storage.MemoryScope {
+    match scope { .User => .User, .Workspace => .Workspace }
+}
+
+priv fn memory_item(item: storage.Memory) -> protocol.Memory {
+    protocol.Memory {
+        id: item.id.clone(), scope: if item.scope is .Workspace { .Workspace } else { .User },
+        content: item.content.clone(), created_at: item.created_at.clone(), updated_at: item.updated_at.clone(),
+    }
+}
+
+priv fn memory_list(home: Home, db: storage.MemoryStore, scope: Option<protocol.InstallScope>)
+    -> protocol.MemoryListResult needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let filter: Option<storage.MemoryScope> = if scope is .Some(chosen) { .Some(store_scope(chosen)) } else { .None }
+    let saved = db.list(filter) catch { _ => fail busy() }
+    let memories: Vec<protocol.Memory> = []
+    let size: u64 = 0
+    for item in saved {
+        size += item.content.len() + item.id.len()
+        if size > 16_777_216 || memories.len() >= 4096 { fail invalid("Too many memories to display at once.") }
+        memories.push(memory_item(item))
+    }
+    protocol.MemoryListResult { event: protocol.MemoryListEvent { memories, scope, session_id: .Some(workspace_session_id(home)) } }
+}
+
+priv fn saved_memory(home: Home, p: protocol.MemoryUpsertParams) -> protocol.MemoryListResult needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    check_scope(home,p.cwd)?
+    if p.content.len() > 1_048_576 || (p.id.clone() ?? "").len() > 512 { fail invalid("Memory content or id too long.") }
+    if p.content.trim().is_empty() { fail invalid("Memory content cannot be blank.") }
+    let db = memory_store(home)?
+    let saved = db.save(store_scope(p.scope),p.id,p.content,p.mode != .Some(.Create)) catch {
+        storage.Error.Conflict { .. } => fail invalid("A memory with this id already exists.")
+        _ => fail busy()
+    }
+    let reply = memory_list(home,db,.None)?
+    reply.event.scope = .Some(p.scope)
+    reply.event.entry = .Some(memory_item(saved))
+    reply
+}
+
+priv fn removed_memory(home: Home, p: protocol.MemoryDeleteParams) -> protocol.MemoryListResult needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    check_scope(home,p.cwd)?
+    if p.id.trim().is_empty() || p.id.len() > 512 { fail invalid("A valid memory id is required.") }
+    let db = memory_store(home)?
+    let removed = db.remove(store_scope(p.scope),p.id.trim()) catch { _ => fail busy() }
+    let reply = memory_list(home,db,.None)?
+    reply.event.scope = .Some(p.scope)
+    reply.event.deleted = .Some(removed)
+    reply
+}
+
+priv enum MemoryEdit {
+    Read,
+    Save { slug: Option<str>, note: memory_tools.AdvancedMemoryInput },
+    Remove(str),
+    Generate(str),
+}
+
+priv fn wire_note(note: memory_tools.AdvancedMemoryEntry) -> protocol.AdvancedMemory {
+    protocol.AdvancedMemory {
+        slug: note.slug.clone(), name: note.name.clone(), description: note.description.clone(), kind: note.memory_type.clone(),
+        body: note.body.clone(), updated_at: note.updated_at.clone(), origin_session_id: note.origin_session_id.clone(),
+    }
+}
+
+/// Use the checked directory and entry operations (including lock and index refresh)
+/// of the same store the model sees. Only the harness can select a folder explicitly.
+priv fn notes(home: Home, cwd: Option<str>, folder: Option<str>, action: MemoryEdit)
+    -> protocol.AdvancedMemoryListResult needs { Disk, tool_files.FileSys, tool_core.Host } fails { protocol.Fault } {
+    check_scope(home,cwd)?
+    let store = advanced_memory_store(home)
+    let label = if folder is .Some(given) { given.trim() } else { store.workspace_folder_key() }
+    if label.is_empty() || label.len() > 255 { fail invalid("Choose a memory folder.") }
+    let dir = store.resolve_scope_dir("workspace",folder) catch { _ => fail invalid("Invalid memory folder.") }
+    managed_path(home.root,dir)?
+    match action {
+        .Save { slug, note } => {
+            let target = config_core.non_empty(slug.clone() ?? "") ?? note.name.trim()
+            if target.is_empty() || target.len() > 512 { fail invalid("A memory needs a name or slug.") }
+            let _ = store.upsert_entry("workspace",folder,target,note) catch { e => fail invalid(e.message) }
+        }
+        .Remove(slug) => {
+            if slug.len() > 512 || slug.trim().is_empty() { fail invalid("A valid slug is required.") }
+            let _ = store.delete_entry("workspace",folder,slug.trim()) catch { e => fail invalid(e.message) }
+        }
+        .Generate(id) => {
+            let db = management_db(home)?
+            defer storage.SessionDb.close(move db)
+            let row = require(mut db,home,id.trim())?
+            settled_session(row.data)?
+            // This is full-history backfill, regardless of the automatic writeback
+            // cursor. Writes are idempotent if a turn claims the revision mid-save.
+            let through = generate_memory_history(home,row,folder)?
+            if through > row.data.messages.len() { fail busy() }
+            if label == store.workspace_folder_key() && through > (row.data.last_memory_generated_index ?? 0) {
+                row.data.last_memory_generated_index = .Some(through)
+                let change = storage.SessionChange {
+                    session_id: row.session_id.clone(), event_type: "advanced_memory_generate", data: row.data.clone(),
+                }
+                if (db.save_session(change,.Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+            }
+        }
+        .Read => {}
+    }
+    let entries = store.list_entries_in_dir(dir,"workspace") catch { e => fail invalid(e.message) }
+    let folders = store.list_folders() catch { e => fail invalid(e.message) }
+    let memories: Vec<protocol.AdvancedMemory> = []
+    let shared: Vec<protocol.AdvancedMemory> = []
+    for note in entries { memories.push(wire_note(note)) }
+    // The desktop's globalEntries are the visible chats and global notes, excluding
+    // the directory that was just listed. Never consult the process's home.
+    for (scope,other) in store.readable_scope_dirs() {
+        if scope == memory_tools.WORKSPACE_SCOPE_LABEL || other == dir { continue }
+        let .Ok(list) = try store.list_entries_in_dir(other,scope) else { continue }
+        for note in list { shared.push(wire_note(note)) }
+    }
+    protocol.AdvancedMemoryListResult { event: protocol.AdvancedMemoryListEvent {
+        session_id: .Some(workspace_session_id(home)), folder: label, folders, memories, global_entries: .Some(shared),
+    } }
+}
+
+priv fn note_input(slug: Option<str>, name: str, description: str, kind: Option<str>, body: str) -> MemoryEdit {
+    .Save { slug: slug.clone(), note: memory_tools.AdvancedMemoryInput {
+        name: name.clone(), description: description.clone(), memory_type: kind.clone() ?? "", body: body.clone(),
+    } }
+}
+
+fn memory_rpc(home: Home, req: protocol.Request) -> protocol.Reply needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    provide { tool_core.NoHost } {
+        match req {
+            .MemoryList(p) => {
+                check_scope(home,p.cwd)?
+                .MemoryList(memory_list(home,memory_store(home)?,p.scope)?)
+            }
+            .MemoryUpsert(p) => .MemoryUpsert(saved_memory(home,p)?)
+            .MemoryDelete(p) => .MemoryDelete(removed_memory(home,p)?)
+            .MemoryAdvancedList(p) => .MemoryAdvancedList(notes(home,p.cwd,.None,.Read)?)
+            .MemoryAdvancedUpsert(p) => .MemoryAdvancedUpsert(notes(home,p.cwd,.None,note_input(p.slug,p.name,p.description,p.kind,p.body))?)
+            .MemoryAdvancedDelete(p) => .MemoryAdvancedDelete(notes(home,p.cwd,.None,.Remove(p.slug.clone()))?)
+            .MemoryAdvancedGenerate(p) => .MemoryAdvancedGenerate(notes(home,p.cwd,.None,.Generate(p.thread_id.clone()))?)
+            .MemoryAdvancedFolderList(p) => .MemoryAdvancedFolderList(notes(home,p.cwd,.Some(p.folder.clone()),.Read)?)
+            .MemoryAdvancedFolderUpsert(p) => .MemoryAdvancedFolderUpsert(notes(home,p.cwd,.Some(p.folder.clone()),note_input(p.slug,p.name,p.description,p.kind,p.body))?)
+            .MemoryAdvancedFolderDelete(p) => .MemoryAdvancedFolderDelete(notes(home,p.cwd,.Some(p.folder.clone()),.Remove(p.slug.clone()))?)
+            .MemoryAdvancedFolderGenerate(p) => .MemoryAdvancedFolderGenerate(notes(home,p.cwd,.Some(p.folder.clone()),.Generate(p.thread_id.clone()))?)
+            _ => fail busy()
+        }
+    }
+}

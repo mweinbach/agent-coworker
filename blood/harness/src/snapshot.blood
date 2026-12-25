@@ -1,4 +1,4 @@
-/// Read the public state of the offline workspace and project committed turns for hydration.
+/// Project the workspace's effective settings and committed turns for hydration.
 namespace harness
 
 /// Clients join workspace notices by this control id. It never identifies a stored chat.
@@ -10,7 +10,7 @@ pub fn workspace_session_id(home: Home) -> str {
 
 fn session_state(home: Home, p: protocol.CwdParams) -> protocol.Reply fails { protocol.Fault } {
     check_scope(home, p.cwd)?
-    .SessionStateRead(workspace_state(home))
+    .SessionStateRead(workspace_state(home)?)
 }
 
 /// Use the exact same root-thread scope, draft filtering and first-page bound as thread/list.
@@ -22,7 +22,8 @@ fn workspace_bootstrap(
     let roots = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
     let page = thread_page(home.cwd,params,roots.threads)?
     let state: Vec<std.json.Value> = []
-    for event in workspace_state(home).events {
+    let current = workspace_home(home)?
+    for event in workspace_state(current)?.events {
         state.push(std.json.Value.parse(wire.encode<protocol.SessionStateEvent>(event)) catch { _ => fail busy() })
     }
     .WorkspaceBootstrap(protocol.WorkspaceBootstrapResult {
@@ -30,29 +31,40 @@ fn workspace_bootstrap(
     })
 }
 
-/// Only report settings that the local turn runner implements. Do not consult a user's
-/// profile, provider credentials or workspace config for a service that ignores them.
-priv fn workspace_state(home: Home) -> protocol.SessionStateReadResult {
+/// Control reads, notices and defaults replies use one projection. The process owns
+/// write policy and the step ceiling. Neither is a workspace preference.
+fn default_calling() -> protocol.ToolCallingConfig {
+    protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
+}
+
+fn settings_config(home: Home) -> protocol.SessionConfig fails { protocol.Fault } {
+    let tools = home.tool_calling ?? default_calling()
+    let config = home.workspace_settings.clone() ?? (wire.parse<protocol.SessionConfig>("{}") catch { _ => fail busy() })
+    config.yolo = .Some(home.sandboxed_writes)
+    config.observability_enabled = .Some(false)
+    config.backups_enabled = .Some(config.backups_enabled ?? false)
+    config.default_backups_enabled = config.backups_enabled
+    config.enable_memory = .Some(false)
+    config.memory_require_approval = .Some(true)
+    config.advanced_memory = .Some(config.advanced_memory ?? false)
+    config.skill_improvement_enabled = .Some(config.skill_improvement_enabled ?? false)
+    config.max_steps = .Some(home.max_steps)
+    config.provider_options = home.provider_options.clone()
+    config.tool_calling = .Some(tools)
+    config.default_tool_calling = .Some(.Some(tools))
+    config
+}
+
+fn workspace_state(home: Home) -> protocol.SessionStateReadResult fails { protocol.Fault } {
     let id = workspace_session_id(home)
     let updated = protocol.SessionConfigUpdatedConfig {
         provider: home.provider.text().clone(), model: home.model.clone(), working_directory: home.cwd.clone(),
         output_directory: .None, uploads_directory: .None,
     }
     let settings = protocol.SessionSettingsNotice {
-        session_id: id.clone(), enable_mcp: false, enable_memory: false, memory_require_approval: true,
+        session_id: id.clone(), enable_mcp: home.enable_mcp, enable_memory: false, memory_require_approval: true,
     }
-    let tools = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
-    let config = protocol.SessionConfig {
-        yolo: .Some(home.sandboxed_writes), observability_enabled: .Some(false), backups_enabled: .Some(false),
-        default_backups_enabled: .Some(false), enable_memory: .Some(false), memory_require_approval: .Some(true),
-        advanced_memory: .Some(false), memory_generation_model: .None, skill_improvement_enabled: .Some(false),
-        skill_improvement_model: .None, skill_improvement_scope: .None, skill_improvement_excluded_skills: .None,
-        preferred_child_model: .None, child_model_routing_mode: .None, preferred_child_model_ref: .None,
-        allowed_child_model_refs: .None, max_steps: .Some(16), workflow_max_concurrent_agents: .None,
-        tool_output_overflow_chars: .None, default_tool_output_overflow_chars: .None, provider_options: .None,
-        user_name: .None, user_profile: .None, feature_flags: .None,
-        tool_calling: .Some(tools), default_tool_calling: .Some(.Some(tools)),
-    }
+    let config = settings_config(home)?
     protocol.SessionStateReadResult { events: [
         .ConfigUpdated(protocol.SessionConfigUpdatedNotice { session_id: id.clone(), config: updated }),
         .SessionSettings(settings),

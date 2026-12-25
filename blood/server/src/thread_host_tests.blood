@@ -1,0 +1,80 @@
+namespace server
+
+test "agent and thread services are real turn-bound hosts and read only local root threads" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys,sandbox.KeptSandboxState(std.sys.EnvMap.empty()),tool_core.NoHost,KeptAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("thread-host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = agent_home(tmp.path())
+        harness.check(home)?
+        let caller = parent_for_agents(home)?
+        let second = parent_for_agents(home)?
+        let fields = loose.object([("threadId",loose.text(second))])
+        provide { AgentHostsFor(home.clone(),caller.clone(),"a"),ThreadHostsFor(home.clone(),caller.clone(),"a") } {
+            let cli = tool_core.Context.local(home.cwd,home.root)
+            let agent = agent_tools.AgentRequest { session_id: caller.clone(), action: .List, args: loose.object([]), policy: cli.policy.clone(), strictness: cli.strictness }
+            let .Ok(children) = agent_tools.AgentControl.call(agent) else { assert false; return }
+            assert loose.member(children,"agents") == .Some(loose.list([]))
+            agent.session_id = second.clone()
+            assert agent_tools.AgentControl.call(agent).is_err()
+            assert agent_tools.ThreadControl.call(second,.Read,fields).is_err()
+            let summary = host_op(caller,.Projects,loose.object([]))
+            assert summary.encode().contains(home.cwd) && !summary.encode().contains("auth")
+            assert !host_op(caller,.Read,fields).is_null()
+            assert host_op(caller,.Read,loose.object([("threadId",loose.text(second)), ("cursor",loose.text("%%%%"))])).is_null()
+            assert host_op(caller,.Create,loose.object([("cwd",loose.text("/another")),("prompt",loose.text("text"))])).is_null()
+            let title = host_op(caller,.Title,loose.object([("threadId",loose.text(second)),("title",loose.text("A test"))]))
+            assert loose.string_at(title,"title") == .Some("A test")
+            let pinned = host_op(caller,.Pinned,loose.object([("threadId",loose.text(second)),("pinned",loose.flag(true))]))
+            assert pinned.encode().contains(r#""pinned":true"#)
+            let roots = host_op(caller,.Threads,loose.object([]))
+            assert loose.count_at(roots,"total") == .Some(1) && roots.encode().contains(second)
+            let archived = host_op(caller,.Archived,loose.object([("threadId",loose.text(second)),("archived",loose.flag(true))]))
+            assert archived.encode().contains(r#""archived":true"#)
+            assert loose.count_at(host_op(caller,.Threads,loose.object([])),"total") == .Some(0)
+            let matches = host_op(caller,.Threads,loose.object([("query",loose.text("a test"))]))
+            assert loose.count_at(matches,"total") == .Some(1)
+            let clone = host_op(caller,.Fork,loose.object([("threadId",loose.text(caller)),("title",loose.text("Branch"))]))
+            assert loose.member(clone,"forked") == .Some(loose.flag(true))
+            assert loose.string_at(clone,"sourceThreadId") == .Some(caller.clone())
+            let .Some(forked) = loose.member(clone,"thread") else { assert false; return }
+            let .Some(fork_id) = loose.string_at(forked,"id") else { assert false; return }
+            assert fork_id != caller && harness.tool_thread(home,fork_id)?.title == "Branch"
+            let created = host_op(caller,.Create,loose.object([("prompt",loose.text("Work in the background")),("title",loose.text("New background turn"))]))
+            assert loose.member(created,"queued") == .Some(loose.flag(true))
+            let .Some(ticket) = agent_take() else { assert false; return }
+            assert ticket.root && ticket.parent == caller
+            provide { ThreadHostsFor(home.clone(),ticket.agent.clone(),"a") } {
+                assert host_op(ticket.agent,.Create,loose.object([("prompt",loose.text("Nested prompt"))])).is_null()
+            }
+            let send = loose.object([("threadId",loose.text(ticket.agent)),("prompt",loose.text("later"))])
+            let busy = host_op(caller,.Send,send)
+            assert loose.string_at(busy,"activeTurnId") == .Some(ticket.turn.clone())
+            let job = harness.load_thread_job(home,ticket.agent,ticket.turn,ticket.message)?
+            harness.save(home,job,harness.Finished { messages: [], text: "complete", success: true })?
+            let _ = agent_done(home,ticket)?
+            let now = host_op(caller,.Send,send)
+            assert loose.member(now,"queued") == .Some(loose.flag(true))
+            let .Some(next) = agent_take() else { assert false; return }
+            assert next.agent == ticket.agent && next.turn != ticket.turn
+            assert host_op(caller,.Create,loose.object([
+                ("prompt",loose.text("test")),("environment",loose.text("worktree")),
+            ])).is_null()
+            let req = agent_tools.AgentRequest {
+                session_id: caller.clone(), action: .Spawn,
+                args: loose.object([("message",loose.text("model message")),("threadId",loose.text(second))]), policy: cli.policy.clone(), strictness: cli.strictness,
+            }
+            let .Ok(child) = agent_tools.AgentControl.call(req) else { assert false; return }
+            assert loose.string_at(child,"parentSessionId") == .Some(caller.clone())
+            let .Some(agent_id) = loose.text_at(child,"agentId") else { assert false; return }
+            assert (try thread_control(home,agent_id,"",.Projects,loose.object([]))).is_err()
+            assert host_op(caller,.Read,loose.object([("threadId",loose.text(agent_id))])).is_null()
+            let rogue = agent_tools.AgentRequest { session_id: agent_id.clone(), action: .List, args: loose.object([]), policy: cli.policy.clone(), strictness: cli.strictness }
+            provide { AgentHostsFor(home.clone(),agent_id.clone(),"a") } { assert agent_tools.AgentControl.call(rogue).is_err() }
+        }
+    }
+}
+
+priv fn host_op(caller: str, a: agent_tools.ThreadAction, x: std.json.Value) -> std.json.Value needs { agent_tools.ThreadControl } {
+    let .Ok(out) = agent_tools.ThreadControl.call(caller,a,x) else { return .Null }
+    out
+}

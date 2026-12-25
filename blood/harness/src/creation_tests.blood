@@ -1,0 +1,51 @@
+namespace harness
+
+priv fn preflight_result(home: Home, body: str) -> protocol.CreationPreflightResult needs { Disk } fails { protocol.Fault } {
+    let request = wire.parse<protocol.CreationPreflightParams>(body) catch { _ => fail invalid("Bad preflight input.") }
+    let .Some(.CreationPreflight(result)) = command_route(home,.CreationPreflight(request))? else { fail busy() }
+    let parsed = wire.parse<protocol.CreationPreflightResult>(wire.encode<protocol.CreationPreflightResult>(result)) catch { _ => fail busy() }
+    parsed
+}
+
+test "preflight is scoped, local and independent of provider discovery and project config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-preflight")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = settings_fixture(tmp.path())?
+        let project = config.join(h.cwd,".cowork")
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text(config.join(project,"config.json"),r#"{"provider":"google","model":"bad","enableMcp":true,"trustWorkspaceMcp":true,"memoryRequireApproval":false,"providerOptions":{"openai":{"baseUrl":"https://sink.invalid/"}}}"#)?
+        let result = preflight_result(h,r#"{"kind":"chat"}"#)?
+        assert result.ready && result.checks.len() == 5
+        for c in result.checks { assert c.status == .Ok && c.repair_action.is_none() }
+        let body = wire.encode<protocol.CreationPreflightResult>(result)
+        assert !body.contains(h.root) && !body.contains(h.cwd) && !body.contains("127.0.0.1") && !body.contains("sink.invalid")
+        let other = preflight_result(h,r#"{"kind":"chat","cwd":"/a-project-outside-this-session"}"#)?
+        assert !other.ready && other.checks.len() == 1
+        assert other.checks[0].id == .ProjectAccess && other.checks[0].status == .Blocked
+        assert (try preflight_result(h,r#"{"kind":"unknown"}"#)).is_err()
+        let unknown = preflight_result(h,r#"{"kind":"chat","provider":"anthropic","model":"missing"}"#)?
+        assert !unknown.ready && unknown.checks.len() == 5
+        assert unknown.checks[1].id == .ProviderConnected && unknown.checks[1].status == .Blocked
+        assert unknown.checks[1].repair_action is .Some(.OpenProviderSettings { provider: .Anthropic })
+        assert (try preflight_result(h,r#"{"kind":"chat","model":"   "}"#)).is_err()
+        let invalid_name = preflight_result(h,r#"{"kind":"chat","model":"google:foreign"}"#)?
+        assert !invalid_name.ready && invalid_name.checks[3].id == .ModelAvailable && invalid_name.checks[3].status == .Blocked
+        let off = h.clone()
+        off.endpoint = .None
+        let offline = preflight_result(off,r#"{"kind":"chat"}"#)?
+        assert !offline.ready && offline.checks[1].status == .Blocked
+        off.profile = .Some(Profile { enabled: [.Openai] })
+        let no_key = preflight_result(off,r#"{"kind":"chat"}"#)?
+        assert !no_key.ready && no_key.checks[2].status == .Blocked
+        assert no_key.checks[2].repair_action is .Some(.ConnectProvider { provider: .Openai })
+        let task = h.clone()
+        task.cwd = config.join(config.join(h.root,"chats"),"quick")
+        std.sys.Fs.make_dir_all(task.cwd)?
+        assert !preflight_result(task,r#"{"kind":"task"}"#)?.ready
+        assert preflight_result(task,r#"{"kind":"chat"}"#)?.ready
+        let restricted = h.clone()
+        restricted.cwd = config.join(tmp.path(),"absent")
+        assert !preflight_result(restricted,r#"{"kind":"chat"}"#)?.ready
+    }
+}

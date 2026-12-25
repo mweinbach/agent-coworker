@@ -39,10 +39,7 @@ priv fn pin_directory(path: str) -> std.os.DirFd from {} needs { std.os.Libc, st
 }
 
 fn create_directory(ctx: tool_core.Context, parent: str, raw: str) needs { WorkspaceIo } fails { WorkspaceError } {
-    let name = raw.trim()
-    if name is "" | "." | ".." || name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains("\0") {
-        fail WorkspaceError { status: 400, message: "Invalid file or directory name" }
-    }
+    let name = entry_name(raw)?
     let path = config.join(parent, name)
     let allowed = tool_files.write_path(ctx, path) catch { tool_core.Error { .. } => fail outside() }
     if allowed != path { fail outside() }
@@ -63,7 +60,7 @@ struct WorkspaceEntry {
     modified_at_ms: Option<i64>,
 }
 
-fn list_directory(ctx: tool_core.Context, path: str, hidden: bool) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+fn directory_entries(ctx: tool_core.Context, path: str, hidden: bool) -> Vec<WorkspaceEntry> needs { WorkspaceIo } fails { WorkspaceError } {
     let dir = pin_directory(path)?
     defer std.os.DirFd.close_quiet(move dir)
     let entries: Vec<WorkspaceEntry> = []
@@ -93,7 +90,7 @@ fn list_directory(ctx: tool_core.Context, path: str, hidden: bool) -> WorkspaceR
         let by_name = std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
         if by_name is .Equal { a.name.cmp(b.name) } else { by_name }
     }
-    workspace_json(wire.encode(entries))
+    entries
 }
 
 /// Use the same nonblocking, regular-file-only checked open as a tool call. Sample the opened
@@ -127,7 +124,7 @@ fn read_file(ctx: tool_core.Context, path: str, limit: u64, preview: bool) -> Wo
     let truncated = if cap < st.len { "1" } else { "0" }
     WorkspaceReply {
         headers: [
-            ("Content-Type", "application/octet-stream"), ("Cache-Control","no-store"),
+            ("Content-Type", "application/octet-stream"),
             ("X-Cowork-File-Path", encoded), ("X-Cowork-Byte-Length","$cap"), ("X-Cowork-Truncated",truncated),
             ("X-Cowork-File-Modified-At","$mtime"), ("X-Cowork-File-Change-Time","$ctime"),
             ("X-Cowork-File-Size","${st.len}"), ("X-Cowork-File-Fingerprint","${st.dev}:${st.inode}:$mtime:$ctime:${st.len}"),

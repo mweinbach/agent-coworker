@@ -15,6 +15,7 @@ struct Repl {
     input: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: MAX_INPUT }),
     history: History = History {},
     thread: str = "",
+    resume_target: str = "",
     provider: str = "",
     model: str = "",
     catalog: std.json.Value = .Null,
@@ -159,13 +160,18 @@ priv fn Repl.choose(mut s: Repl, p: std.json.Value) -> str needs { Terminal } fa
     let question = as_text(p,"question")
     let choices = part(p,"options")
     if question.trim() == "" || question.len() > 65_536 || choices.len() > 128 { return SKIP.clone() }
-    line("[question] ${field(question)}")
+    let heading = as_text(p,"header")
+    let caption = if heading == "" { "" } else { "${field(heading)}: " }
+    line("[question] $caption${field(question)}")
     let labels: Vec<str> = []
     for choice in loose.items_of(choices) {
         let label = choice.as_str() ?? as_text(choice,"label")
         if label.len() > 4096 { return SKIP.clone() }
         labels.push(label.clone())
-        line("  ${labels.len()}. ${field(label)}")
+        let detail = loose.text_at(choice,"description") ?? ""
+        if detail.len() > 4096 { return SKIP.clone() }
+        let suffix = if detail == "" { "" } else { " - ${field(detail)}" }
+        line("  ${labels.len()}. ${field(label)}$suffix")
     }
     let secret = part(p,"isSecret").as_bool() ?? part(p,"secret").as_bool() ?? false
     let value = s.response_text(secret)?

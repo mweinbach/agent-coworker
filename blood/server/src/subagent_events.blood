@@ -1,0 +1,228 @@
+/// Questions are private to the initiating socket and this exact running turn. The shared
+/// journal may carry a resolution, never a frame another client could use to grant access.
+/// A decision has to have been delivered before the same socket can consume it once.
+namespace server
+
+priv const DECISION_MS: u64 = 300_000
+
+priv fn agent_clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now()/1_000_000 }
+
+fn AgentState.place_question(mut q: AgentState, work: AgentTicket, id: str, raw: str) -> bool {
+    let .Some(a) = q.active.get_cloned(work.agent) else { return false }
+    if a.turn != work.turn || a.stop || a.owner == "" || a.owner_gone || a.question.is_some() ||
+        id.len() > 320 || !id.contains(work.turn) || raw.len() > 2_097_152 { return false }
+    a.question = .Some(AgentQuestion { id: id.clone(), frame: .Some(raw.clone()) })
+    q.active.insert(work.agent.clone(),move a)
+    true
+}
+
+fn AgentState.take_answer(mut q: AgentState, work: AgentTicket, key: str, expired: bool) -> Option<Result<std.json.Value,str>> {
+    let denied = Result<std.json.Value,str>.Err("Agent decision expired or interrupted.")
+    let .Some(a) = q.active.get_view(work.agent) else { return .Some(denied) }
+    if a.turn != work.turn { return .Some(denied) }
+    let .Some(slot) = a.question else { return .Some(denied) }
+    if slot.id != key { return .Some(denied) }
+    if !expired && !a.stop && !a.owner_gone && slot.answer.is_none() { return .None }
+    let answer = if expired || a.stop || a.owner_gone { denied.clone() } else { slot.answer.clone() ?? denied.clone() }
+    let .Some(current) = q.active.remove(work.agent) else { return .Some(denied) }
+    current.question = .None
+    q.active.insert(work.agent.clone(),move current)
+    .Some(answer)
+}
+
+fn ask_agent(work: AgentTicket, key: str, frame: str) -> Result<std.json.Value,str> needs { AgentPool,std.sys.Clock,std.tasks.Tasks } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    if !shared.with_mutex({ mut q => q.place_question(work,key,frame) }) { return .Err("No decision owner for this background turn.") }
+    let until = agent_clock()+DECISION_MS
+    loop {
+        let expired = std.tasks.scope_cancelled() || agent_clock() >= until
+        let result = shared.with_mutex { mut q => q.take_answer(work,key,expired) }
+        if result is .Some(r) { return r.clone() }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => return .Err("Interrupted.") }
+    }
+}
+
+fn agent_answer(owner: str, id: str, answer: Result<std.json.Value,protocol.Fault>) -> bool needs { AgentPool } {
+    if owner == "" || id.len() > 320 || id.is_empty() { return false }
+    if answer is .Ok(value) && value.encode().len() > 2_097_152 { return false }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        for key in q.active.keys_cloned() {
+            let .Some(current) = q.active.get_view(key) else { continue }
+            if current.stop || current.owner != owner { continue }
+            let .Some(open) = current.question else { continue }
+            if open.id != id || open.frame.is_some() || open.answer.is_some() { continue }
+            let .Some(a) = q.active.get_cloned(key) else { return false }
+            let .Some(slot) = a.question else { return false }
+            slot.answer = .Some(match answer {
+                .Ok(value) => .Ok(value.clone())
+                .Err(_) => .Err("Client refused this decision.")
+            })
+            a.question = .Some(slot)
+            q.active.insert(key.clone(),move a)
+            return true
+        }
+        false
+    }
+}
+
+fn agent_disconnect(owner: str) needs { AgentPool } {
+    if owner == "" { return }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        let _ = q.events.remove(owner)
+        let _ = q.waits.remove(owner)
+        for key in q.active.keys_cloned() {
+            let .Some(a) = q.active.get_cloned(key) else { continue }
+            if a.owner == owner {
+                a.owner = ""
+                a.owner_gone = true
+                a.question = .None
+            }
+            for pending in mut a.pending { if pending.owner == owner { pending.owner = "" } }
+            q.active.insert(key.clone(),move a)
+        }
+    }
+}
+
+fn AgentState.drain_events(mut q: AgentState, owner: str) -> Vec<str> {
+    let mail = q.events.remove(owner) ?? AgentMail {}
+    for key in q.active.keys_cloned() {
+        let .Some(current) = q.active.get_view(key) else { continue }
+        if current.owner != owner || current.stop { continue }
+        let .Some(visible) = current.question else { continue }
+        let .Some(raw) = visible.frame else { continue }
+        // Limit each socket write to one pending approval; cancellation drops it in place.
+        if raw.len() > OWNER_BYTES - mail.used { break }
+        mail.frames.push(raw.clone())
+        let .Some(a) = q.active.get_cloned(key) else { break }
+        let .Some(slot) = a.question else { break }
+        slot.frame = .None
+        a.question = .Some(slot)
+        q.active.insert(key.clone(),move a)
+        break
+    }
+    mail.frames
+}
+
+fn agent_events(home: harness.Home, mut peer: Peer, _sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str>
+    needs { harness.Disk, AgentPool } {
+    if peer.agent_owner.is_empty() || !peer.ready || peer.http { return [] }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let frames = shared.with_mutex { mut q => q.drain_events(peer.agent_owner) }
+    let out: Vec<str> = []
+    for frame in frames {
+        // Lifecycle notifications can be muted. Questions and replies cannot.
+        let parsed: Option<std.json.Value> = if peer.muted.is_empty() { .None } else { try std.json.Value.parse(frame) }
+        if parsed is .Some(v) && v.get_view("id").is_none() && loose.string_at(v,"method") is .Some(name) && suppressed(peer,name) { continue }
+        out.push(frame.clone())
+    }
+    for result in finished_waits(home,peer.agent_owner) { out.push(result.clone()) }
+    out
+}
+
+fn agent_wait_expiry(params: protocol.SessionAgentWaitParams) -> u64 needs { std.sys.Clock } fails { protocol.Fault } {
+    if params.agent_ids.is_empty() || params.agent_ids.len() > 64 { fail harness.invalid("Wait for one to 64 agents at a time.") }
+    let timeout = params.timeout_ms ?? 30_000
+    if timeout > 300_000 { fail harness.invalid("timeoutMs must be between zero and 300000.") }
+    agent_clock()+timeout
+}
+
+fn wait_resolved(view: protocol.SessionAgentWaitResultNotice) -> bool {
+    if view.mode == .All { view.ready_agent_ids.len() == view.agent_ids.len() } else { !view.ready_agent_ids.is_empty() }
+}
+
+/// A queued follow-up can span two claims. Avoid reporting an idle child in that interval.
+fn agent_view(home: harness.Home, p: protocol.SessionAgentWaitParams) -> protocol.SessionAgentWaitResultNotice
+    needs { harness.Disk, AgentPool } fails { protocol.Fault } {
+    let view = harness.child_wait_view(home,p)?
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    shared.with_mutex { mut q =>
+        let result = view.clone()
+        result.ready_agent_ids.clear()
+        result.errored_agent_ids.clear()
+        for agent in mut result.agents {
+            if q.active.contains(agent.agent_id) { agent.busy = true; agent.execution_state = .Running }
+            if !agent.busy { result.ready_agent_ids.push(agent.agent_id.clone()) }
+            if agent.execution_state == .Errored { result.errored_agent_ids.push(agent.agent_id.clone()) }
+        }
+        result
+    }
+}
+
+fn wait_agents(home: harness.Home, p: protocol.SessionAgentWaitParams) -> protocol.SessionAgentWaitResultNotice
+    needs { harness.Disk, std.tasks.Tasks, AgentPool } fails { protocol.Fault } {
+    let end = agent_wait_expiry(p)?
+    loop {
+        let current = agent_view(home,p)?
+        if wait_resolved(current) { return current }
+        let now = agent_clock()
+        if now >= end { current.timed_out = true; return current }
+        if std.tasks.scope_cancelled() { fail harness.invalid("Wait interrupted.") }
+        std.tasks.sleep(std.time.millis(std.num.min(100,end-now).to_i64())) catch { _ => fail harness.invalid("Wait interrupted.") }
+    }
+}
+
+fn wait_frames(id: protocol.FrameId, data: protocol.SessionAgentWaitResultNotice) -> Vec<str> {
+    [protocol.answer(id,.SessionAgentWait(protocol.NoParams {})),protocol.announce(.SessionAgentWaitResult(data.clone()))]
+}
+
+/// Wait requests on a socket must leave its reader free for approvals and close requests.
+fn defer_wait(home: harness.Home, owner: str, id: protocol.FrameId, request: protocol.SessionAgentWaitParams) -> Vec<str>
+    needs { harness.Disk, AgentPool,std.tasks.Tasks } fails { protocol.Fault } {
+    if owner.is_empty() { return wait_frames(id,wait_agents(home,request)?) }
+    let expires = agent_wait_expiry(request)?
+    let state = agent_view(home,request)?
+    if wait_resolved(state) || expires <= agent_clock() {
+        state.timed_out = !wait_resolved(state)
+        return wait_frames(id,state)
+    }
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let accepted = shared.with_mutex { mut q =>
+        if q.waits.len() >= 128 && !q.waits.contains(owner) { return false }
+        let pending = q.waits.remove(owner) ?? []
+        let ok = pending.len() < 8 && !pending.any({ w => w.id == id })
+        if ok { pending.push(AgentWait { id: id.clone(), request: request.clone(), expires, next_read: 0 }) }
+        q.waits.insert(owner.clone(),move pending)
+        ok
+    }
+    if !accepted { fail harness.invalid("Too many waits or duplicate wait request id.") }
+    []
+}
+
+priv fn finished_waits(home: harness.Home, owner: str) -> Vec<str> needs { harness.Disk, AgentPool } {
+    let shared = AgentPool.shared()
+    defer std.sync.Shared.release_mutex(move shared)
+    let now = agent_clock()
+    let due = shared.with_mutex { mut q =>
+        let .Some(all) = q.waits.get_view(owner) else { return [] }
+        if !all.any({ w => w.next_read <= now }) { return [] }
+        q.waits.remove(owner) ?? []
+    }
+    let remaining: Vec<AgentWait> = []
+    let frames: Vec<str> = []
+    for wait in due {
+        let next = wait.clone()
+        if wait.next_read > now { remaining.push(wait.clone()); continue }
+        match (try agent_view(home,wait.request)) {
+            .Err(e) => frames.push(protocol.refuse(.Some(wait.id.clone()),e))
+            .Ok(data) => {
+                if wait_resolved(data) || now >= wait.expires {
+                    data.timed_out = !wait_resolved(data)
+                    for frame in wait_frames(wait.id,data) { frames.push(frame.clone()) }
+                } else {
+                    next.next_read = std.num.min(now+100,wait.expires)
+                    remaining.push(next)
+                }
+            }
+        }
+    }
+    if !remaining.is_empty() { shared.with_mutex { mut q => q.waits.insert(owner.clone(),remaining.clone()) } }
+    frames
+}

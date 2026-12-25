@@ -1,0 +1,112 @@
+/// Browser open and reveal use the same root as list/read, including for an "Up one level"
+/// link. Keep a token out of HTML, logs, referers and generated links. Unlike Rust, /open
+/// uses bounded HTTP chunks. Do not serve executable markup with the listener's privileges.
+namespace server
+
+fn open_route(c: model_http.Caller, home: harness.Home, req: model_http.Asked, origin: str) needs {
+    Socket, WorkspaceIo
+} fails { WorkspaceError } {
+    let ctx = workspace_context(home)
+    let query = file_query(req.query ?? "")?
+    let path = workspace_path(ctx,query.path)?
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail changed() }
+    if !(st.kind == .Dir || (st.kind == .File && st.nlink == 1)) {
+        fail WorkspaceError { status: 400, message: "Path is not a single regular file or directory" }
+    }
+    if st.kind != .Dir && req.path == "/cowork/fs/reveal" {
+        if path == ctx.cwd { fail outside() }
+        let parent = std.path.parent(path) ?? fail outside()
+        path = workspace_path(ctx,parent)?
+    } else if st.kind != .Dir {
+        stream_file(c,ctx,path,origin)?
+        return
+    }
+    let items = directory_entries(ctx,path,true)?
+    let page = listing(ctx.cwd,path,items)
+    let headers = cors_headers(origin)
+    headers.push(("Content-Type","text/html; charset=utf-8"))
+    headers.push(("Content-Security-Policy","default-src 'none'; base-uri 'none'; object-src 'none'; style-src 'unsafe-inline'"))
+    c.answer(200,headers,std.bytes.of_str(page))
+}
+
+fn stream_file(c: model_http.Caller, ctx: tool_core.Context, path: str, origin: str) needs {
+    Socket, WorkspaceIo
+} fails { WorkspaceError } {
+    let fd = tool_files.open_checked(ctx,path) catch { tool_core.Error { .. } => fail outside() }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail changed() }
+    let headers = download_headers(path,origin)
+    let piece = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let until = std.sys.Clock.now() + 300_000_000_000
+    // Caller.begin owns the response after success. Never append an error to an existing
+    // response. Closing without finish makes a short or changed stream detectably incomplete.
+    if !c.begin(200,headers) { return }
+    while at < st.len {
+        if std.sys.Clock.now() >= until || (try tool_core.check_cancelled()).is_err() { return }
+        let n = std.num.min(131_072, st.len - at)
+        piece.clear()
+        if (try std.sys.Fs.read_at(fd,at,n,mut piece)) != .Ok(n) { return }
+        if (try std.sys.Fs.stat_fd(fd)) != .Ok(st) || !c.send(piece.view_of()) { return }
+        at += n
+    }
+    if (try tool_files.opened_file_real_path(fd,path)) == .Ok(path.clone()) { c.finish() }
+}
+
+fn download_headers(path: str, origin: str) -> Vec<(str,str)> {
+    let headers = cors_headers(origin)
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    let mime = match ext {
+        "txt" | "md" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml" | "rs" => "text/plain; charset=utf-8"
+        "html" | "htm" => "text/html; charset=utf-8"
+        "xhtml" => "application/xhtml+xml"
+        "xml" => "application/xml"
+        "svg" => "image/svg+xml"
+        "json" => "application/json"
+        "png" => "image/png"
+        "jpeg" | "jpg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "pdf" => "application/pdf"
+        _ => "application/octet-stream"
+    }
+    let mode = if ext is "html" | "htm" | "xml" | "svg" | "xhtml" { "attachment" } else { "inline" }
+    let filename = ""
+    std.url.encode_component(mut filename,std.path.file_name(path) ?? "file")
+    headers.push(("Content-Type",mime))
+    headers.push(("Content-Disposition","$mode; filename*=UTF-8''$filename"))
+    headers.push(("Content-Security-Policy","sandbox; default-src 'none'"))
+    headers
+}
+
+priv fn html_text(s: str) -> str {
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+
+priv fn href(path: str) -> str {
+    let url = "/cowork/fs/open?path="
+    std.url.encode_component(mut url,path)
+    html_text(url)
+}
+
+fn listing(root: str, path: str, entries: [WorkspaceEntry]) -> str {
+    let title = html_text(std.path.file_name(path) ?? path.clone())
+    let text = std.bytes.Bytes.new()
+    text.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    text.push_str("<title>$title</title><style>:root{color-scheme:dark light;font:1rem system-ui}main{max-width:56rem;margin:2rem auto;overflow-wrap:anywhere}.entry-link{display:flex;justify-content:space-between;padding:.75rem 0;border-bottom:1px solid gray}.entry-meta{font-size:.85rem}.badge{margin-left:.4rem;opacity:.8}</style></head>")
+    text.push_str("<body><main><h1>$title</h1><p class=\"path\">${html_text(path)}</p>")
+    if path != root && (try std.path.parent(path)) is .Ok(parent) {
+        if parent == root || std.path.is_under_in(std.path.host_flavor(),parent,root) {
+            text.push_str("<a class=\"parent-link\" href=\"${href(parent)}\">Up one level</a>")
+        }
+    }
+    if entries.len == 0 { text.push_str("<div class=\"empty\">This directory is empty.</div>") }
+    for e in entries {
+        let label = if e.is_directory { "Folder" } else { "File" }
+        text.push_str("<a class=\"entry-link\" href=\"${href(e.path)}\"><span class=\"entry-title\">${html_text(e.name)}</span><span class=\"entry-meta\">$label")
+        if e.is_hidden { text.push_str("<span class=\"badge\">hidden</span>") }
+        text.push_str("</span></a>")
+    }
+    text.push_str("</main></body></html>")
+    std.text.from_utf8_lossy(text.view_of())
+}

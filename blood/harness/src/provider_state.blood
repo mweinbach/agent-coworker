@@ -1,0 +1,69 @@
+/// Private, per-model runtime state. Keep it in the same revision as the transcript. A
+/// provider cookie without the message it answers is never a valid place to resume.
+namespace harness
+
+@derive(wire.Json)
+pub struct ProviderState {
+    pub provider: protocol.ProviderId,
+    pub model: str,
+    pub address: str,
+    @wire.Json(optional) pub continuation: Option<inference.Continuation> = .None,
+    @wire.Json(optional) pub notes: Option<inference.ModelNotes> = .None,
+    @wire.Json(default_json: "false", skip_default) pub refused_search: bool = false,
+    @wire.Json(default_json: "false", skip_default) pub refused_code: bool = false,
+}
+
+fn remembered(data: storage.SessionData, endpoint: inference.Endpoint) -> ProviderState fails { protocol.Fault } {
+    let .Some(history) = turn_history(data) else { fail invalid("Invalid thread history.") }
+    if history.runtime is .Some(s) && s.address == endpoint.url && s.model == endpoint.model && s.provider == endpoint.provider {
+        if s.continuation is .Some(c) && (c.model() != s.model || c.provider() != s.provider) {
+            fail invalid("Invalid provider continuation.")
+        }
+        return s.clone()
+    }
+    ProviderState { provider: endpoint.provider, model: endpoint.model.clone(), address: endpoint.url.clone() }
+}
+
+/// One resume path for the UI, child sessions and the turn runner. Never reset a corrupt or
+/// unrelated budget to unlimited. Keep within the bounds the tracker itself writes.
+pub fn usage(row: storage.SessionRecord) -> inference.CostTracker needs { std.sys.Clock } fails { protocol.Fault } {
+    let .Some(raw) = row.data.cost_tracker else { return inference.CostTracker.new(row.session_id,inference.Budget {}) }
+    let .Ok(cost) = try wire.decode<protocol.SessionUsage>(raw) else { fail invalid("Invalid session usage.") }
+    if cost.session_id != row.session_id || cost.total_turns > 1024 || cost.turns.len() > 512 || cost.by_model.len() > 1024 {
+        fail invalid("Invalid session usage.")
+    }
+    for m in cost.by_model { if m.turns > 1024 { fail invalid("Invalid model usage.") } }
+    inference.CostTracker.resume(cost)
+}
+
+pub fn store_usage(mut data: storage.SessionData, snapshot: protocol.SessionUsage) fails { protocol.Fault } {
+    let raw = wire.encode<protocol.SessionUsage>(snapshot)
+    if raw.len() > 2_097_152 { fail invalid("Session usage is too large.") }
+    data.cost_tracker = .Some(std.json.Value.parse(raw) catch { _ => fail busy() })
+}
+
+/// Extra charges for approved services in this turn, such as workflows. Live snapshots include
+/// model steps and previous committed usage. The host also sees its own additional costs.
+pub shareable service HostCosts {
+    fn charge(usd: f64);
+    fn charged() -> f64;
+    fn snapshot(usage: protocol.SessionUsage);
+}
+
+pub layer ZeroHostCosts: HostCosts {
+    fn charge(_usd: f64) {}
+    fn charged() -> f64 { 0.0 }
+    fn snapshot(_usage: protocol.SessionUsage) {}
+}
+
+/// The live queue retains only bounded, decoded inputs. File handles belong to the
+/// consuming turn. The serialized request is the receipt for idempotent steer retries.
+pub struct Steering {
+    pub id: str,
+    pub message_id: Option<str>,
+    pub text: str,
+    pub payload: Option<protocol.TurnSteerParams> = .None,
+}
+
+pub shareable service SteeringInput { fn steering() -> Option<Steering>; }
+pub layer NoSteering: SteeringInput { fn steering() -> Option<Steering> { .None } }

@@ -1,0 +1,493 @@
+/// The control channel only sees a workspace and a separate disposable home.
+namespace server
+
+fn extension_request(method: str, params: str) -> protocol.Request fails { protocol.Fault } {
+    let body = std.json.Value.parse(params) catch { _ => fail harness.invalid("Malformed test input.") }
+    protocol.Request.of("cowork/$method", .Some(body))?
+}
+
+fn ext_reply(home: harness.Home, method: str, params: str) -> protocol.Reply needs { harness.Disk, tool_files.FileSys, std.os.Libc } fails { protocol.Fault } {
+    let request = extension_request(method, params)?
+    let result = extensions_route(home, request)? ?? fail harness.invalid("Unhandled extension method.")
+    // Exercise the generated reply codec in every fixture. Typed matches alone won't
+    // catch a missing wire mapping, an invalid discriminant or an open-result field.
+    let raw = protocol.answer(.Number(1),result)
+    let value = std.json.Value.parse(raw) catch { _ => fail harness.invalid("Invalid wire response.") }
+    if loose.member(value,"result").is_none() { fail harness.invalid("Missing result from typed reply.") }
+    result
+}
+
+test "MCP settings round trip without starting the program and reject a foreign workspace" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-mcp-routes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let previous = r#"{"source":"workspace","server":{"name":"echo-stdio","transport":{"type":"stdio","command":"never-start-me","args":["hello"]},"enabled":false}}"#
+        let .McpServerUpsert(saved) = ext_reply(home,"mcp/server/upsert",previous)? else { assert false; return }
+        assert saved.event.session_id == .Some(harness.workspace_session_id(home))
+        assert saved.event.servers.len() == 1 && saved.event.servers[0].enabled == .Some(false)
+        let .McpServersRead(snapshot) = ext_reply(home,"mcp/servers/read","{}")? else { assert false; return }
+        assert snapshot.event.servers[0].name == "echo-stdio" && snapshot.event.servers[0].source is .Workspace
+        let .McpServerSetEnabled(next) = ext_reply(home,"mcp/server/setEnabled",r#"{"name":"echo-stdio","source":"workspace","enabled":true}"#)? else { assert false; return }
+        assert next.event.servers[0].enabled == .Some(true)
+        let .McpList(legacy) = ext_reply(home,"mcp/list","{}")? else { assert false; return }
+        assert legacy.servers.len() == 1 && legacy.event.contains("servers")
+        assert (try ext_reply(home,"mcp/server/delete",r#"{"cwd":"/elsewhere","source":"workspace","name":"echo-stdio"}"#)).is_err()
+        let .McpServerDelete(after) = ext_reply(home,"mcp/server/delete",r#"{"source":"workspace","name":"echo-stdio"}"#)? else { assert false; return }
+        assert after.event.servers.is_empty()
+    }
+}
+
+fn ext_fixture(root: str, rel: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let file = config.join(root, rel)
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(),file)?)?
+    std.sys.write_text(file, data)?
+}
+
+fn sample_skill(name: str, desc: str) -> str {
+    "---\nname: $name\ndescription: \"$desc\"\n---\n\n# $name\nUse in integration tests.\n"
+}
+
+test "workspace skill discovery, content, shadowing, installation ids and improvement status are coherent" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("extension-skills")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let sample = sample_skill("custom-wire-skill", "Verifies Rust skill discovery over JSON-RPC")
+        ext_fixture(home.cwd,".cowork/skills/custom-wire-skill/SKILL.md",sample)?
+        ext_fixture(home.root,"skills/custom-wire-skill/SKILL.md",sample_skill("custom-wire-skill","Global"))?
+        ext_fixture(home.cwd,".agents/skills/empty/SKILL.md","---\nname: zero")?
+        let .SkillsList(first) = ext_reply(home,"skills/list","{}")? else { assert false; return }
+        assert first.event.skills.len() == 1 && first.event.skills[0].name == "custom-wire-skill" && first.event.skills[0].source is .Project
+        let .SkillsRead(shown) = ext_reply(home,"skills/read",r#"{"skillName":"custom-wire-skill"}"#)? else { assert false; return }
+        assert shown.event.content == sample && shown.event.skill.description == "Verifies Rust skill discovery over JSON-RPC"
+        assert (try ext_reply(home,"skills/read",r#"{"skillName":"../custom-wire-skill"}"#)).is_err()
+        let .SkillsCatalogRead(read) = ext_reply(home,"skills/catalog/read","{}")? else { assert false; return }
+        assert read.event.catalog.installations.len() == 3 && read.event.catalog.effective_skills.len() == 1
+        let id = read.event.catalog.effective_skills[0].installation_id
+        assert read.event.catalog.installations[0].shadowed_by_installation_id == .Some(id.clone())
+        assert read.event.catalog.installations[1].state is .Invalid
+        let .SkillsInstallationRead(one) = ext_reply(home,"skills/installation/read",loose.object([("installationId",loose.text(id))]).encode())? else { assert false; return }
+        assert one.event.content == .Some(.Some(sample.clone()))
+        let .SkillsImprovementStatus(status) = ext_reply(home,"skills/improvement/status","{}")? else { assert false; return }
+        assert status.event.pending_jobs.is_empty() && status.event.skills.len() == 3
+    }
+}
+
+test "skill toggles preserve both contents and identity and deletion reveals the next layer" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-toggle-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let sample = sample_skill("one", "A project skill")
+        ext_fixture(home.cwd,".cowork/skills/one/SKILL.md",sample)?
+        ext_fixture(home.root,"skills/one/SKILL.md",sample_skill("one","A global skill"))?
+        let .SkillsCatalogRead(before) = ext_reply(home,"skills/catalog/read","{}")? else { assert false; return }
+        let id = before.event.catalog.effective_skills[0].installation_id
+        let by_id = loose.object([("installationId",loose.text(id))]).encode()
+        let by_name = r#"{"skillName":"one"}"#
+        let .SkillsDisable(disabled) = ext_reply(home,"skills/disable",by_name)? else { assert false; return }
+        assert disabled.event.skills.len() == 1 && disabled.event.skills[0].source is .Global
+        assert std.sys.Fs.read_text(config.join(home.cwd,".cowork/disabled-skills/one/SKILL.md"))? == sample
+        let .SkillsInstallationEnable(on) = ext_reply(home,"skills/installation/enable",by_id)? else { assert false; return }
+        assert on.event.catalog.effective_skills[0].installation_id == id
+        let .SkillsInstallationDisable(off) = ext_reply(home,"skills/installation/disable",by_id)? else { assert false; return }
+        assert off.event.catalog.effective_skills[0].scope is .Global
+        let .SkillsEnable(back) = ext_reply(home,"skills/enable",by_name)? else { assert false; return }
+        assert back.event.skills[0].source is .Project
+        let .SkillsInstallationDelete(gone) = ext_reply(home,"skills/installation/delete",by_id)? else { assert false; return }
+        assert gone.event.catalog.installations.len() == 1
+        assert (try ext_reply(home,"skills/installation/delete",by_id)).is_err()
+        let .SkillsDelete(last) = ext_reply(home,"skills/delete",by_name)? else { assert false; return }
+        assert last.event.skills.is_empty()
+    }
+}
+
+test "empty external catalogs stay within the explicit home and report invalid frontmatter" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-import-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let query = r#"{"source":"codex","kind":"skill"}"#
+        let .ImportList(before) = ext_reply(home,"import/list",query)? else { assert false; return }
+        assert !before.event.home_exists && before.event.items.is_empty()
+        let base = config.join(tmp.path(),"home")
+        ext_fixture(base,".codex/skills/one/SKILL.md",sample_skill("one","Import example"))?
+        ext_fixture(base,".codex/skills/bad/SKILL.md","not a skill")?
+        ext_fixture(base,".codex/auth/SKILL.md",sample_skill("auth","Not a skill folder"))?
+        ext_fixture(home.cwd,".cowork/skills/one/SKILL.md",sample_skill("one","Project copy"))?
+        let .ImportList(after) = ext_reply(home,"import/list",query)? else { assert false; return }
+        assert after.event.home_exists && after.event.items.len() == 2
+        assert after.event.items[0].diagnostics.len() == 1
+        assert after.event.items[1].id == "one" && after.event.items[1].already_installed_workspace
+        assert !after.event.items[1].already_installed_global
+    }
+}
+
+test "skill preview, install, check, update and copy share a bounded source snapshot and identity" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-install-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,"samples/garden/SKILL.md",sample_skill("garden","First version"))?
+        ext_fixture(home.cwd,"samples/garden/ref/file.txt","Supporting material")?
+        ext_fixture(home.cwd,"samples/house/SKILL.md",sample_skill("house","Other"))?
+        let preview = r#"{"sourceInput":"samples","targetScope":"project"}"#
+        let .SkillsInstallPreview(before) = ext_reply(home,"skills/install/preview",preview)? else { assert false; return }
+        assert before.event.preview.candidates.len() == 2 && before.event.preview.candidates[0].name == "garden"
+        assert !extension_dir(config.join(home.cwd,".cowork/skills"))
+        let chosen = r#"{"sourceInput":"samples","targetScope":"project","selectedSkillNames":["garden"],"overwrite":false}"#
+        let .SkillsInstall(saved) = ext_reply(home,"skills/install",chosen)? else { assert false; return }
+        assert saved.event.catalog.installations.len() == 1 && saved.event.catalog.effective_skills[0].managed
+        assert (try ext_reply(home,"skills/install",chosen)).is_err()
+        let installed = saved.event.catalog.effective_skills[0]
+        let identity = loose.object([("installationId",loose.text(installed.installation_id))]).encode()
+        assert std.sys.Fs.read_text(config.join(installed.root_dir,"ref/file.txt"))? == "Supporting material"
+        let .SkillsInstallationCheckUpdate(first) = ext_reply(home,"skills/installation/checkUpdate",identity)? else { assert false; return }
+        assert !first.event.result.can_update && first.event.result.installed_source_hash == first.event.result.latest_source_hash
+        ext_fixture(home.cwd,"samples/garden/SKILL.md",sample_skill("garden","Second version"))?
+        let .SkillsInstallationCheckUpdate(second) = ext_reply(home,"skills/installation/checkUpdate",identity)? else { assert false; return }
+        assert second.event.result.can_update && second.event.result.installed_source_hash != second.event.result.latest_source_hash
+        let .SkillsInstallationUpdate(updated) = ext_reply(home,"skills/installation/update",identity)? else { assert false; return }
+        assert updated.event.catalog.effective_skills[0].installation_id == installed.installation_id
+        assert updated.event.catalog.effective_skills[0].description == "Second version"
+        let copy = loose.object([("installationId",loose.text(installed.installation_id)),("targetScope",loose.text("global"))]).encode()
+        let .SkillsInstallationCopy(copied) = ext_reply(home,"skills/installation/copy",copy)? else { assert false; return }
+        assert copied.event.catalog.installations.len() == 2
+        assert copied.event.catalog.installations[0].installation_id != installed.installation_id
+        assert (try ext_reply(home,"skills/install/preview",r#"{"sourceInput":"../other","targetScope":"project"}"#)).is_err()
+    }
+}
+
+test "skill import resolves a discovered source again and never uses arbitrary home files" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-import-skill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let base = config.join(tmp.path(),"home/.claude")
+        ext_fixture(base,"skills/one/SKILL.md",sample_skill("one","A Claude skill"))?
+        ext_fixture(base,"private/not-a-skill/SKILL.md",sample_skill("not-a-skill","Private"))?
+        let params = r#"{"source":"claude","kind":"skill"}"#
+        let .ImportList(source) = ext_reply(home,"import/list",params)? else { assert false; return }
+        assert source.event.items.len() == 1
+        let file = source.event.items[0].source_path
+        let selection = loose.object([("source",loose.text("claude")), ("sourcePath",loose.text(file)), ("targetScope",loose.text("user"))]).encode()
+        let bad = selection.replace("skills/one","private/not-a-skill")
+        assert (try ext_reply(home,"import/skill",bad)).is_err()
+        let .ImportSkill(done) = ext_reply(home,"import/skill",selection)? else { assert false; return }
+        assert done.event.catalog.effective_skills.len() == 1 && done.event.catalog.effective_skills[0].scope is .Global
+        assert !extension_file(config.join(file,".cowork-skill.json"))
+        let .ImportList(after) = ext_reply(home,"import/list",params)? else { assert false; return }
+        assert after.event.items[0].already_installed_global
+    }
+}
+
+test "plugin details and switches affect skills and MCP snapshots together" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-plugin-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let dir = config.join(home.cwd,".cowork/plugins/fixture")
+        ext_fixture(dir,".cowork-plugin/plugin.json",r#"{"name":"fixture","description":"Test bundle","version":"1.2.3","interface":{"displayName":"My Fixture"}}"#)?
+        ext_fixture(dir,"skills/format/SKILL.md",sample_skill("format","Document formatter"))?
+        ext_fixture(dir,".mcp.json",r#"{"mcpServers":{"safe":{"command":"no-such-program","args":[]}}}"#)?
+        let .PluginsCatalogRead(shown) = ext_reply(home,"plugins/catalog/read","{}")? else { assert false; return }
+        let entries = shown.event.catalog.plugins
+        assert entries.len() == 1 && entries[0].id == "fixture" && entries[0].display_name == "My Fixture"
+        assert entries[0].scope is .Workspace && entries[0].skills.len() == 1
+        let plugin = r#"{"pluginId":"fixture","scope":"workspace"}"#
+        let .PluginsRead(detail) = ext_reply(home,"plugins/read",plugin)? else { assert false; return }
+        assert detail.event.plugin.is_some()
+        let .PluginsDisable(off) = ext_reply(home,"plugins/disable",plugin)? else { assert false; return }
+        assert off.events.len() == 4
+        let .SkillsList(hidden) = ext_reply(home,"skills/list","{}")? else { assert false; return }
+        assert hidden.event.skills.is_empty()
+        let .PluginsEnable(on) = ext_reply(home,"plugins/enable",plugin)? else { assert false; return }
+        assert on.events.len() == 4
+        let .SkillsList(active) = ext_reply(home,"skills/list","{}")? else { assert false; return }
+        assert active.event.skills.len() == 1 && active.event.skills[0].name == "fixture:format"
+        assert active.event.skills[0].plugin.is_some()
+        let .SkillsDisable(inactive) = ext_reply(home,"skills/disable",r#"{"skillName":"fixture:format"}"#)? else { assert false; return }
+        assert inactive.event.skills.is_empty()
+        let .PluginsDelete(after) = ext_reply(home,"plugins/delete",plugin)? else { assert false; return }
+        assert after.events.len() == 4 && !extension_dir(dir)
+    }
+}
+
+test "plugin lifecycle validates through preview, reads staged metadata, and detects local version changes" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-plugin-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,"bundle/.cowork-plugin/plugin.json",r#"{"name":"bundle","description":"First","version":"1.0"}"#)?
+        ext_fixture(home.cwd,"bundle/skills/write/SKILL.md",sample_skill("write","Example"))?
+        let params = r#"{"sourceInput":"bundle","targetScope":"workspace"}"#
+        let .PluginsInstallPreview(preview) = ext_reply(home,"plugins/install/preview",params)? else { assert false; return }
+        assert preview.event.preview.candidates.len() == 1 && preview.event.preview.candidates[0].plugin_id == "bundle"
+        let .PluginsInstall(added) = ext_reply(home,"plugins/install",params)? else { assert false; return }
+        assert added.events.len() >= 3 && extension_dir(config.join(home.cwd,".cowork/plugins/bundle"))
+        let key = r#"{"pluginId":"bundle","scope":"workspace"}"#
+        let .PluginsCheckUpdate(before) = ext_reply(home,"plugins/checkUpdate",key)? else { assert false; return }
+        assert !before.event.result.can_update && before.event.result.installed_source_hash.is_some()
+        ext_fixture(home.cwd,"bundle/.cowork-plugin/plugin.json",r#"{"name":"bundle","description":"Second","version":"2.0"}"#)?
+        let .PluginsCheckUpdate(after) = ext_reply(home,"plugins/checkUpdate",key)? else { assert false; return }
+        assert after.event.result.can_update && after.event.result.latest_source_hash != before.event.result.installed_source_hash
+        let .PluginsUpdate(installed) = ext_reply(home,"plugins/update",key)? else { assert false; return }
+        assert installed.events.len() >= 3
+        let .PluginsRead(detail) = ext_reply(home,"plugins/read",key)? else { assert false; return }
+        let .Some(.Ok(record)) = detail.event.plugin else { assert false; return }
+        assert record.description == "Second" && record.version == .Some("2.0")
+        assert record.skills.len() == 1 && record.skills[0].raw_name == "write"
+    }
+}
+
+test "Claude bundles convert into the target alone and are not imported with forged conversion flags" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-plugin-external")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let other = config.join(tmp.path(),"home/.claude/plugins/cache/samples/demo/1")
+        let source = r#"{"name":"demo","commands":["remove"],"hooks":{},"agents":[],"mcpServers":{"test":"should-be-stripped"}}"#
+        ext_fixture(other,".claude-plugin/plugin.json",source)?
+        ext_fixture(other,"skills/demo/SKILL.md",sample_skill("demo","Test skill"))?
+        let .ImportList(list) = ext_reply(home,"import/list",r#"{"source":"claude","kind":"plugin"}"#)? else { assert false; return }
+        assert list.event.items.len() == 1 && list.event.items[0].conversion_required == .Some(true)
+        let p = loose.object([
+            ("source",loose.text("claude")), ("sourcePath",loose.text(list.event.items[0].source_path)),
+            ("conversionRequired",loose.flag(true)), ("targetScope",loose.text("workspace")),
+        ]).encode()
+        assert (try ext_reply(home,"import/plugin",p.replace("true","false"))).is_err()
+        let .ImportPlugin(done) = ext_reply(home,"import/plugin",p)? else { assert false; return }
+        assert done.events.len() >= 3
+        let native = config.join(home.cwd,".cowork/plugins/demo/.cowork-plugin/plugin.json")
+        let manifest = std.sys.Fs.read_text(native)?
+        assert !manifest.contains("commands") && !manifest.contains("mcpServers") && manifest.contains("description")
+        assert std.sys.Fs.read_text(config.join(other,".claude-plugin/plugin.json"))? == source
+        let .SkillsList(installed) = ext_reply(home,"skills/list","{}")? else { assert false; return }
+        assert installed.event.skills.len() == 1 && installed.event.skills[0].name == "demo:demo"
+    }
+}
+
+test "marketplace registry round trips legacy user entries and never rewrites malformed data on a failed edit" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-marketplace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let legacy = r#"{"version":1,"marketplaces":[{"repo":"Acme/Tools","ref":"features/offline","marketplacePath":".agents/plugins/marketplace.json","addedAt":"2026-01-01T00:00:00.000Z"}]}"#
+        ext_fixture(home.root,"config/marketplaces.json",legacy)?
+        let file = config.join(home.root,"config/marketplaces.json")
+        let .MarketplacesRead(list) = ext_reply(home,"marketplaces/read","{}")? else { assert false; return }
+        assert list.event.marketplaces.len() == 2 && list.event.marketplaces[0].built_in
+        assert list.event.marketplaces[1].id == "acme/tools" && list.event.marketplaces[1].ref == "features/offline"
+        assert std.sys.Fs.read_text(file)? == legacy
+        let .MarketplacesDetail(info) = ext_reply(home,"marketplaces/detail",r#"{"id":"ACME/tools"}"#)? else { assert false; return }
+        assert info.event.detail.source.fetch_error.is_some()
+        let .MarketplacesAdd(added) = ext_reply(home,"marketplaces/add",r#"{"sourceInput":"https://github.com/example/registry.git"}"#)? else { assert false; return }
+        assert added.event.marketplaces.len() == 3 && added.event.marketplaces[2].id == "example/registry"
+        let .MarketplacesRead(saved) = ext_reply(home,"marketplaces/read","{}")? else { assert false; return }
+        assert saved.event.marketplaces.len() == 3 && saved.event.marketplaces[2].added_at.is_some()
+        let .MarketplacesRemove(removed) = ext_reply(home,"marketplaces/remove",r#"{"id":"example/registry"}"#)? else { assert false; return }
+        assert removed.event.marketplaces.len() == 2
+        assert (try ext_reply(home,"marketplaces/add",r#"{"sourceInput":"Acme/tools"}"#)).is_err()
+        assert (try ext_reply(home,"marketplaces/add",r#"{"sourceInput":"hooks/../private"}"#)).is_err()
+        let builtin = removed.event.marketplaces[0].id
+        assert (try ext_reply(home,"marketplaces/remove",loose.object([("id",loose.text(builtin))]).encode())).is_err()
+        ext_fixture(home.root,"config/marketplaces.json","{malformed")?
+        assert (try ext_reply(home,"marketplaces/add",r#"{"sourceInput":"another/repo"}"#)).is_err()
+        assert std.sys.Fs.read_text(file)? == "{malformed"
+    }
+}
+
+test "catalog snapshots expose detail and filter installed entries without outbound I/O" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-marketplace-src")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let .MarketplacesRead(read) = ext_reply(home,"marketplaces/read","{}")? else { assert false; return }
+        let marked = read.event.marketplaces[0]
+        let dir = config.join(home.root,"bundled/marketplaces/${marked.id}")
+        let data = r#"{"displayName":"Example store","plugins":[{"name":"study","displayName":"Study tools","mcpServers":["sample"]}],"skills":[{"name":"take-notes","category":"general"},{"name":"../nope"}]}"#
+        ext_fixture(dir,marked.marketplace_path,data)?
+        let .MarketplacesDetail(detail) = ext_reply(home,"marketplaces/detail",loose.object([("id",loose.text(marked.id))]).encode())? else { assert false; return }
+        let info = detail.event.detail
+        assert info.plugins.len() == 1 && info.skills.len() == 1 && info.connectors.len() == 1
+        assert info.source.display_name == .Some("Example store") && info.plugins[0].name == "study"
+        let .PluginsCatalogRead(plugins) = ext_reply(home,"plugins/catalog/read","{}")? else { assert false; return }
+        assert plugins.event.catalog.available_plugins.len() == 1
+        let .SkillsCatalogRead(skills) = ext_reply(home,"skills/catalog/read","{}")? else { assert false; return }
+        assert skills.event.catalog.available_skills.len() == 1
+        let path = config.join(dir,"skills/take-notes/SKILL.md")
+        ext_fixture(dir,"skills/take-notes/SKILL.md",sample_skill("take-notes","Take notes"))?
+        let src = skills.event.catalog.available_skills[0].install_source
+        let input = loose.object([("sourceInput",loose.text(src)),("targetScope",loose.text("global"))]).encode()
+        let .SkillsInstall(done) = ext_reply(home,"skills/install",input)? else { assert false; return }
+        assert done.event.catalog.available_skills.is_empty() && done.event.catalog.effective_skills.len() == 1
+        assert extension_file(path)
+    }
+}
+
+test "MCP live validation refuses an untrusted workspace program before considering transport" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-mcp-validation")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let settings = r#"{"source":"workspace","server":{"name":"never-run","transport":{"type":"stdio","command":"must-not-be-executed"},"enabled":false}}"#
+        let .McpServerUpsert(_) = ext_reply(home,"mcp/server/upsert",settings)? else { assert false; return }
+        let query = r#"{"name":"never-run","source":"workspace"}"#
+        let request = extension_request("mcp/server/validate",query)?
+        assert !extension_mcp_setup(home)?.trusts_workspace
+        assert (try ext_reply(home,"mcp/server/validate",query)).is_err()
+        let req = extension_request("mcp/server/auth/authorize",query)?
+        provide { model_http.AppleTlsSys,model_http.SystemTls,model_http.KeptConnections,mcp.KeptServers } {
+            let .Some(.McpServerValidate(result)) = mcp_live_route(home,request)? else { assert false; return }
+            assert result.event.name == "never-run" && !result.event.ok && result.event.session_id == .Some(harness.workspace_session_id(home))
+            let .Some(.McpServerAuthAuthorize(auth)) = mcp_live_route(home,req)? else { assert false; return }
+            let .McpServerAuthResult(r) = auth.event else { assert false; return }
+            assert !r.ok && r.mode == .Some(.Error)
+            let challenge = extension_request("mcp/server/auth/callback",query)?
+            let .Some(.McpServerAuthCallback(pasted)) = mcp_live_route(home,challenge)? else { assert false; return }
+            assert !pasted.event.ok
+            assert mcp_live_route(home,extension_request("skills/list","{}")?)?.is_none()
+        }
+    }
+}
+
+test "improvement status decodes pending jobs and rejects backups outside the profile" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-improvement-status")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,".cowork/skills/once/SKILL.md",sample_skill("once","Example"))?
+        let state = r#"{"version":1,"pendingJobs":{"once":{"skillName":"once","runAt":"2026-01-01T00:00:00Z","lastUsageAt":"2026-01-01T00:00:00Z","status":"running","usageEvents":[{"kind":"tool","source":"skill-tool"}]}},"backups":{"unsafe":{"key":"unsafe","skillName":"once","sourceRootDir":"/wrong","backupRootDir":"/foreign","createdAt":"2025-03-03T00:00:00Z","restoreMode":"copy-back"}},"runHistory":[]}"#
+        ext_fixture(home.root,"skill-improvement/state.json",state)?
+        let .SkillsImprovementStatus(status) = ext_reply(home,"skills/improvement/status","{}")? else { assert false; return }
+        assert status.event.pending_jobs.len() == 1 && status.event.pending_jobs[0].skill_name == "once"
+        assert status.event.pending_jobs[0].usage_count == 1 && status.event.backups.is_empty()
+        assert status.event.busy && status.event.pending_jobs[0].status is .Some(.Running)
+        assert (try ext_reply(home,"skills/improvement/restore",r#"{"skillName":"once"}"#)).is_err()
+        assert (try ext_reply(home,"skills/improvement/run",r#"{"skillName":"once"}"#)).is_err()
+        assert std.sys.Fs.read_text(config.join(home.root,"skill-improvement/state.json"))? == state
+    }
+}
+
+test "improvement history records no-evidence runs without invoking providers" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-improvement-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,".cowork/skills/no-usage/SKILL.md",sample_skill("no-usage","Nothing yet"))?
+        let args = r#"{"skillName":"no-usage"}"#
+        let .SkillsImprovementRun(result) = ext_reply(home,"skills/improvement/run",args)? else { assert false; return }
+        assert result.event.run_history.len() == 1 && result.event.run_history[0].status is .Skipped
+        assert result.event.pending_jobs.is_empty()
+        let .SkillsImprovementStatus(saved) = ext_reply(home,"skills/improvement/status","{}")? else { assert false; return }
+        assert saved.event.run_history[0].id == result.event.run_history[0].id
+    }
+}
+
+test "restore binds the backup to the installation, validates it, and publishes only the validated copy" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-restore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let live = config.join(home.cwd,".cowork/skills/demo")
+        let key = "demo-0000000000000000"
+        let original = config.join(home.root,"skill-improvement/originals/$key")
+        let md = sample_skill("demo","Installed")
+        ext_fixture(live,"SKILL.md",md)?
+        ext_fixture(original,"SKILL.md",sample_skill("different","Wrong copy"))?
+        let backup = loose.object([
+            ("key",loose.text(key)), ("skillName",loose.text("demo")), ("restoreMode",loose.text("copy-back")),
+            ("sourceRootDir",loose.text(live)), ("backupRootDir",loose.text(original)), ("createdAt",loose.text("2025-01-01T00:00:00Z")),
+        ])
+        let state = loose.object([("version",std.json.Value.from_u64(1)),("backups",loose.object([(key,backup)]))])
+        ext_fixture(home.root,"skill-improvement/state.json",state.encode())?
+        let args = r#"{"skillName":"demo"}"#
+        assert (try ext_reply(home,"skills/improvement/restore",args)).is_err()
+        assert std.sys.Fs.read_text(config.join(live,"SKILL.md"))? == md
+        ext_fixture(original,"SKILL.md",sample_skill("demo","Original"))?
+        let .SkillsImprovementRestore(done) = ext_reply(home,"skills/improvement/restore",args)? else { assert false; return }
+        assert done.event.backups.is_empty()
+        assert std.sys.Fs.read_text(config.join(live,"SKILL.md"))? == sample_skill("demo","Original")
+        assert (try ext_reply(home,"skills/improvement/restore",args)).is_err()
+    }
+}
+
+test "untrusted input cannot select an external source, traverse an installation id, or delete an unrelated folder" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-owned")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        ext_fixture(home.cwd,".cowork/skills/notes/not-a-skill.txt","Preserved content")?
+        ext_fixture(home.cwd,".cowork/skills/owned/SKILL.md",sample_skill("owned","Owned entry"))?
+        ext_fixture(home.cwd,".cowork/config.json","{}")?
+        let before = ext_reply(home,"skills/catalog/read","{}")?
+        let .SkillsCatalogRead(catalog) = before else { assert false; return }
+        let row = catalog.event.catalog.installations[0]
+        let key = loose.object([("installationId",loose.text(row.installation_id))]).encode()
+        assert (try ext_reply(home,"skills/installation/delete",key)).is_err()
+        assert (try ext_reply(home,"skills/installation/delete",r#"{"installationId":"../../anything"}"#)).is_err()
+        assert (try ext_reply(home,"plugins/delete",r#"{"pluginId":"../skills"}"#)).is_err()
+        assert (try ext_reply(home,"skills/install",r#"{"sourceInput":"../../","targetScope":"project"}"#)).is_err()
+        assert (try ext_reply(home,"skills/install",r#"{"sourceInput":"/etc","targetScope":"global"}"#)).is_err()
+        assert (try ext_reply(home,"plugins/install",r#"{"sourceInput":"https://github.com/not-configured/elsewhere","targetScope":"workspace"}"#)).is_err()
+        assert (try ext_reply(home,"skills/disable",r#"{"cwd":"/other","skillName":"owned"}"#)).is_err()
+        assert std.sys.Fs.read_text(config.join(home.cwd,".cowork/skills/notes/not-a-skill.txt"))? == "Preserved content"
+        assert extension_file(config.join(home.cwd,".cowork/skills/owned/SKILL.md"))
+    }
+}
+
+test "extension operations ignore directory links and reject linked data and stale import sources" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let foreign = config.join(tmp.path(),"outsider")
+        ext_fixture(foreign,"SKILL.md",sample_skill("outside","This is private"))?
+        ext_fixture(foreign,"confined.txt","External fixture")?
+        ext_fixture(home.cwd,".cowork/skills/valid/SKILL.md",sample_skill("valid","In the project"))?
+        std.sys.Fs.symlink(foreign,config.join(home.cwd,".cowork/skills/linked"))?
+        let .SkillsList(list) = ext_reply(home,"skills/list","{}")? else { assert false; return }
+        assert list.event.skills.len() == 1 && list.event.skills[0].name == "valid"
+        let target = config.join(home.cwd,"samples/from-project")
+        ext_fixture(target,"SKILL.md",sample_skill("from-project","Install me"))?
+        std.sys.Fs.symlink(config.join(foreign,"confined.txt"),config.join(target,"hidden.md"))?
+        let source = r#"{"sourceInput":"samples/from-project","targetScope":"project"}"#
+        assert (try ext_reply(home,"skills/install",source)).is_err()
+        assert !extension_dir(config.join(home.cwd,".cowork/skills/from-project"))
+        assert !extension_file(config.join(home.cwd,".cowork/skills/valid/hidden.md"))
+        let standalone = config.join(tmp.path(),"home/.codex/skills")
+        ext_fixture(standalone,"report/SKILL.md",sample_skill("report","Original"))?
+        let .ImportList(imports) = ext_reply(home,"import/list",r#"{"source":"codex","kind":"skill"}"#)? else { assert false; return }
+        assert imports.event.items.len() == 1
+        let old = imports.event.items[0].source_path
+        let key = loose.object([("sourcePath",loose.text(old)),("source",loose.text("codex")),("targetScope",loose.text("workspace"))]).encode()
+        std.sys.Fs.rename(old,"$old.saved")?
+        std.sys.Fs.symlink(foreign,old)?
+        assert (try ext_reply(home,"import/skill",key)).is_err()
+        assert !extension_dir(config.join(home.cwd,".cowork/skills/report"))
+        assert std.sys.Fs.read_text(config.join(foreign,"confined.txt"))? == "External fixture"
+    }
+}
+
+test "an extension fixture does not bypass method validation or scope checks and unknown RPCs fall through" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ext-switch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let cases = [
+            ("skills/list",r#"{"cwd":"elsewhere"}"#),("skills/catalog/read",r#"{"cwd":"elsewhere"}"#),
+            ("plugins/catalog/read",r#"{"cwd":"elsewhere"}"#),("marketplaces/read",r#"{"cwd":"elsewhere"}"#),
+            ("import/list",r#"{"cwd":"elsewhere","source":"claude","kind":"plugin"}"#),
+            ("mcp/servers/read",r#"{"cwd":"elsewhere"}"#),("skills/improvement/status",r#"{"cwd":"elsewhere"}"#),
+        ]
+        for (route,args) in cases { assert (try ext_reply(home,route,args)).is_err() }
+        let req = extension_request("provider/catalog/read","{}")?
+        assert extensions_route(home,req)?.is_none()
+        assert (try ext_reply(home,"skills/read",r#"{"skillName":"","extra":true}"#)).is_err()
+        assert (try ext_reply(home,"mcp/server/delete",r#"{"name":"bad","source":"system"}"#)).is_err()
+        assert (try ext_reply(home,"skills/install",r#"{"sourceInput":"../../malformed","targetScope":"project"}"#)).is_err()
+        assert !extension_file(config.join(home.cwd,".cowork/mcp-servers.json"))
+    }
+}

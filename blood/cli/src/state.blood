@@ -51,6 +51,17 @@ fn Store.lookup(s: Store, dir: str) -> Option<str> needs { std.sys.Fs } {
     entries.get_cloned(config.canonicalize(dir))
 }
 
+/// A workspace server may refuse a resume outside the project it owns. Use the last-session
+/// index to find that other project, then verify the exact id again on its own server.
+fn Store.workspace(s: Store, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_id(id) { return .None }
+    let entries = sessions(read_store(s.state) ?? return .None) ?? return .None
+    for (path,stored) in entries.entries_cloned() {
+        if stored == id && std.path.is_abs(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
 /// Acquire the same short-lived lock as Cowork's settings writer before a read-modify-write.
 priv fn Store.lock(s: Store, path: str) -> config.FileLock needs { Disk } fails { Error } {
     config.FileLock.acquire(path,config.file_lock_root(s.root),config.FileLockOptions { timeout_ms: 500 }) catch { _ => fail error("CLI state is busy or unavailable.") }

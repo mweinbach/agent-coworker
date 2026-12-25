@@ -1,0 +1,278 @@
+/// A skill is looked up by name or installation id in a fresh, workspace-owned catalog.
+/// Never turn a client-supplied name or id directly into a path.
+namespace server
+
+bundle ExtensionIo = { harness.Disk, tool_core.Host, tool_files.FileSys, std.os.Libc }
+
+fn skill_route(home: harness.Home, req: protocol.Request) -> Option<protocol.Reply> needs { ExtensionIo } fails { protocol.Fault } {
+    match req {
+        .SkillsList(p) => .Some(.SkillsList(Extensions.of(home,p.cwd)?.skills_list()?))
+        .SkillsRead(p) => .Some(.SkillsRead(Extensions.of(home,p.cwd)?.skill_content(p.skill_name)?))
+        .SkillsCatalogRead(p) => .Some(.SkillsCatalogRead(Extensions.of(home,p.cwd)?.skills_catalog()?))
+        .SkillsInstallationRead(p) => .Some(.SkillsInstallationRead(Extensions.of(home,p.cwd)?.installation_read(p.installation_id)?))
+        .SkillsImprovementRun(p) => .Some(.SkillsImprovementRun(Extensions.of(home,p.cwd)?.improvement_dispatch(p.skill_name)?))
+        .SkillsImprovementRestore(p) => .Some(.SkillsImprovementRestore(Extensions.of(home,p.cwd)?.restore_improvement(p.skill_name)?))
+        .SkillsImprovementStatus(p) => .Some(.SkillsImprovementStatus(Extensions.of(home,p.cwd)?.improvement_status()?))
+        .SkillsEnable(p) => .Some(.SkillsEnable(Extensions.of(home,p.cwd)?.by_name(p.skill_name,.Enable)?))
+        .SkillsDisable(p) => .Some(.SkillsDisable(Extensions.of(home,p.cwd)?.by_name(p.skill_name,.Disable)?))
+        .SkillsDelete(p) => .Some(.SkillsDelete(Extensions.of(home,p.cwd)?.by_name(p.skill_name,.Delete)?))
+        .SkillsInstallationEnable(p) => .Some(.SkillsInstallationEnable(Extensions.of(home,p.cwd)?.by_id(p.installation_id,.Enable)?))
+        .SkillsInstallationDisable(p) => .Some(.SkillsInstallationDisable(Extensions.of(home,p.cwd)?.by_id(p.installation_id,.Disable)?))
+        .SkillsInstallationDelete(p) => .Some(.SkillsInstallationDelete(Extensions.of(home,p.cwd)?.by_id(p.installation_id,.Delete)?))
+        .ImportList(p) => .Some(.ImportList(Extensions.of(home,p.cwd)?.import_list(p.source,p.kind)?))
+        .SkillsInstallPreview(p) => {
+            let x = Extensions.of(home,p.cwd)?
+            let event = protocol.SkillInstallPreviewEvent {
+                session_id: .Some(x.id.clone()), preview: x.skill_preview(p.source_input,p.target_scope)?, from_user_preview_request: .Some(true),
+            }
+            .Some(.SkillsInstallPreview(protocol.SkillsInstallPreviewResult { event }))
+        }
+        .SkillsInstall(p) => .Some(.SkillsInstall(Extensions.of(home,p.cwd)?.install_skills(p)?))
+        .SkillsInstallationCopy(p) => .Some(.SkillsInstallationCopy(Extensions.of(home,p.cwd)?.copy_skill(p)?))
+        .SkillsInstallationCheckUpdate(p) => .Some(.SkillsInstallationCheckUpdate(Extensions.of(home,p.cwd)?.check_skill(p.installation_id)?))
+        .SkillsInstallationUpdate(p) => .Some(.SkillsInstallationUpdate(Extensions.of(home,p.cwd)?.update_skill(p.installation_id)?))
+        .ImportSkill(p) => .Some(.ImportSkill(Extensions.of(home,p.cwd)?.import_skill(p)?))
+        _ => plugin_route(home, req)?
+    }
+}
+
+fn Extensions.skills_list(x: Extensions) -> protocol.SkillsListResult needs { ExtensionIo } fails { protocol.Fault } {
+    let rows = x.installations()?
+    protocol.SkillsListResult { event: x.skills_event(rows) }
+}
+
+fn Extensions.skills_event(x: Extensions, rows: Vec<protocol.SkillInstallation>) -> protocol.SkillsListEvent {
+    let skills = [skill_summary(row) for row in rows if row.effective]
+    protocol.SkillsListEvent { session_id: .Some(x.id.clone()), skills }
+}
+
+priv fn skill_summary(row: protocol.SkillInstallation) -> protocol.SkillSummary {
+    protocol.SkillSummary {
+        name: row.name.clone(), path: row.path.clone(), source: row.scope, enabled: row.enabled, triggers: row.triggers.clone(),
+        description: row.description.clone(), interface_value: row.interface_value.clone(), plugin: row.plugin.clone(),
+    }
+}
+
+priv fn skill_text(row: protocol.SkillInstallation) -> str needs { ExtensionIo } fails { protocol.Fault } {
+    let file = row.skill_path ?? fail harness.invalid("Skill has no SKILL.md.")
+    interactive_tools.read_confined_text_file(row.root_dir, file) catch { e => fail extension_error(e.message) }
+}
+
+fn Extensions.skill_content(x: Extensions, name: str) -> protocol.SkillsReadResult needs { ExtensionIo } fails { protocol.Fault } {
+    for row in x.installations()? {
+        if row.effective && row.name == name {
+            return protocol.SkillsReadResult { event: protocol.SkillContentEvent {
+                session_id: .Some(x.id.clone()), skill: skill_summary(row), content: skill_text(row)?,
+            } }
+        }
+    }
+    fail harness.invalid("Skill not found.")
+}
+
+fn Extensions.installation_read(x: Extensions, id: str) -> protocol.SkillsInstallationReadResult needs { ExtensionIo } fails { protocol.Fault } {
+    let event = protocol.SkillInstallationEvent { session_id: .Some(x.id.clone()), installation: .None, content: .Some(.None) }
+    for row in x.installations()? {
+        if row.installation_id != id { continue }
+        let content: Option<str> = try skill_text(row)
+        event.installation = .Some(row.clone())
+        event.content = .Some(content)
+        break
+    }
+    protocol.SkillsInstallationReadResult { event }
+}
+
+fn Extensions.skills_catalog(x: Extensions) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {
+    let rows = x.installations()?
+    let (available,_,partial) = x.market_packages(true)?
+    let catalog = protocol.SkillsCatalog {
+        scopes: x.skill_scopes(), effective_skills: [r.clone() for r in rows if r.effective], installations: move rows, available_skills: available,
+    }
+    let event = protocol.SkillsCatalogEvent {
+        session_id: .Some(x.id.clone()), catalog, available_skills_partial: if partial { .Some(true) } else { .None }, mutation_blocked: false,
+        cleared_mutation_pending_keys: .None, mutation_blocked_reason: .None,
+    }
+    protocol.SkillsCatalogResult { event }
+}
+
+fn Extensions.improvement_status(x: Extensions) -> protocol.SkillImprovementStatusResult needs { ExtensionIo } fails { protocol.Fault } {
+    let excluded = x.cfg.skill_improvement_excluded_skills.clone()
+    let skills: Vec<protocol.SkillImprovement> = []
+    for row in x.installations()? {
+        let skip = excluded.contains(row.name)
+        let eligible = row.effective && row.enabled && row.writable && row.plugin.is_none()
+        let kind: protocol.SkillSourceKind = if row.plugin.is_some() { .Plugin } else if row.state is .Invalid { .Invalid }
+            else if row.scope is .BuiltIn { .BuiltIn } else if row.origin is .Some(o) && o.kind is .Github | .SkillsSh { .Marketplace } else { .User }
+        skills.push(protocol.SkillImprovement {
+            skill_name: row.name.clone(), installation_id: row.installation_id.clone(), scope: row.scope, enabled: row.enabled,
+            effective: row.effective, eligible, included: eligible && !skip, excluded: skip, writable: row.writable, source_kind: kind,
+            reason: if eligible { .None } else { .Some("Skill is disabled, shadowed, invalid or read-only.") },
+            root_dir: row.root_dir.clone(), skill_path: row.path.clone(), has_backup: false,
+            plugin_name: if row.plugin is .Some(plugin) { .Some(plugin.name.clone()) } else { .None },
+        })
+    }
+    let event = protocol.SkillImprovementStatusEvent {
+        session_id: .Some(x.id.clone()), enabled: x.cfg.skill_improvement_enabled, model: x.cfg.skill_improvement_model.clone(),
+        scope: x.cfg.skill_improvement_scope, excluded_skills: excluded, busy: false, block_reason: .None,
+        pending_jobs: [], run_history: [], backups: [], skills,
+    }
+    x.improvement_records(x.improvement_state()?,mut event)
+    protocol.SkillImprovementStatusResult { event }
+}
+
+fn Extensions.improvement_state_path(x: Extensions) -> str { config.join(x.home.root,"skill-improvement/state.json") }
+
+fn Extensions.improvement_state(x: Extensions) -> std.json.Value needs { ExtensionIo } fails { protocol.Fault } {
+    let file = x.improvement_state_path()
+    if !config.is_confined_below(x.home.root,file) { fail extension_error("Skill history must be within this home.") }
+    if !extension_file(file) {
+        if (try std.sys.Fs.lstat(file)) is .Ok(_) { fail extension_error("Invalid skill history path.") }
+        return loose.object([])
+    }
+    extension_json(x.home.root,file)?
+}
+
+priv fn state_rows(state: std.json.Value, key: str) -> Vec<(str,std.json.Value)> {
+    let model = loose.member(state,key) ?? .Null
+    let entries: Vec<(str,std.json.Value)> = []
+    let .Some(obj) = config_core.object_of(model) else { return entries }
+    for (k,v) in obj.entries() {
+        if entries.len() >= 512 { break }
+        entries.push((k.clone(),v.clone()))
+    }
+    entries
+}
+
+priv fn pending_skill(key: str, raw: std.json.Value) -> Option<protocol.PendingJob> {
+    let .Some(name) = ext_string(raw,"skillName") else { return .None }
+    let .Some(run_at) = ext_string(raw,"runAt") else { return .None }
+    let usages = loose.items_of(loose.member(raw,"usageEvents") ?? .Null)
+    let kinds: Vec<protocol.PendingJobKind> = []
+    let sources: Vec<protocol.PendingJobSource> = []
+    for u in usages {
+        let src: Option<protocol.PendingJobSource> = try wire.decode<protocol.PendingJobSource>(loose.member(u,"source") ?? .Null)
+        let kind: Option<protocol.PendingJobKind> = try wire.decode<protocol.PendingJobKind>(loose.member(u,"kind") ?? .Null)
+        if src is .Some(s) && !sources.contains(s) { sources.push(s) }
+        if kind is .Some(k) && !kinds.contains(k) { kinds.push(k) }
+    }
+    let status: Option<protocol.PendingJobStatus> = try wire.decode<protocol.PendingJobStatus>(loose.member(raw,"status") ?? .Null)
+    .Some(protocol.PendingJob {
+        key: key.clone(), skill_name: name, run_at, last_usage_at: ext_string(raw,"lastUsageAt") ?? "", usage_count: usages.len(),
+        status, sources, kinds,
+    })
+}
+
+/// The queue and backups are shared with Rust. Project jobs are not portable to a
+/// second workspace just because it has a skill with the same name.
+fn Extensions.improvement_records(x: Extensions, state: std.json.Value, mut event: protocol.SkillImprovementStatusEvent) needs { ExtensionIo } {
+    let existing: std.BTreeSet<str> = std.BTreeSet.new()
+    for entry in event.skills { let _ = existing.insert(entry.skill_name.clone()) }
+    for (key,raw) in state_rows(state,"pendingJobs") {
+        if ext_string(raw,"workingDirectory") is .Some(cwd) && cwd != x.home.cwd { continue }
+        if pending_skill(key,raw) is .Some(value) {
+            if value.status is .Some(.Running) { event.busy = true }
+            event.pending_jobs.push(move value)
+        }
+    }
+    event.pending_jobs.sort_by { a,b => a.run_at.cmp(b.run_at) }
+    for raw in loose.items_of(loose.member(state,"runHistory") ?? .Null) {
+        if event.run_history.len() >= 100 { break }
+        if (try wire.decode<protocol.RunHistory>(raw)) is .Ok(row) { event.run_history.push(move row) }
+    }
+    for (key,raw) in state_rows(state,"backups") {
+        let .Ok(row) = try wire.decode<protocol.SkillBackup>(raw) else { continue }
+        if row.key != key || !existing.contains(row.skill_name) { continue }
+        if !config.is_confined_below(x.home.root,row.backup_root_dir) { continue }
+        let root = config.join(x.home.root,"skill-improvement/originals")
+        if !config.is_confined_below(root,row.backup_root_dir) { continue }
+        event.backups.push(row.clone())
+    }
+    for row in mut event.skills {
+        row.has_backup = event.backups.any({ b => b.skill_name == row.skill_name })
+    }
+    if event.busy { event.block_reason = .Some("Skill improvement is already running.") }
+}
+
+fn Extensions.improvement_dispatch(x: Extensions, skill: Option<str>) -> protocol.SkillImprovementStatusResult
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let current = x.improvement_status()?
+    let .Some(raw) = skill else {
+        if current.event.pending_jobs.is_empty() { return current }
+        fail extension_error("Improvement jobs need an active model session.")
+    }
+    let name = raw.trim()
+    if name.is_empty() || name.len() > 256 { fail harness.invalid("Invalid skill name.") }
+    let jobs = [j.clone() for j in current.event.pending_jobs if j.skill_name == name]
+    if !jobs.is_empty() { fail extension_error("Skill improvement needs an active model session. Pending usage has been retained.") }
+    // A manual request with no usage is a skipped run on the wire as well as in
+    // the persisted history. No job is synthesized and no model is contacted.
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let now = config.now_iso()
+    let job = protocol.RunHistory {
+        id: harness.fresh_id()?, skill_name: name.clone(), status: .Skipped, started_at: now.clone(), finished_at: now,
+        message: "No recorded usage evidence for this skill yet. Use it in a turn first.", usage_count: 0, error: .None,
+    }
+    let state = x.improvement_state()?
+    let root = config_core.object_of(state) ?? fail extension_error("Could not read skill improvement history.")
+    let history: Vec<std.json.Value> = [std.json.Value.parse(wire.encode<protocol.RunHistory>(job)) catch { _ => fail harness.busy() }]
+    for old in loose.items_of(loose.member(state,"runHistory") ?? .Null) {
+        if history.len() == 100 { break }
+        history.push(old.clone())
+    }
+    let _ = root.insert("runHistory",loose.list(history))
+    let _ = root.insert("version",std.json.Value.from_u64(1))
+    let body = config_core.object_value(root)
+    let path = x.improvement_state_path()
+    config.write_text_atomic(path,body.encode(),.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not save improvement history.") }
+    x.improvement_status()?
+}
+
+/// Restoration accepts no path from the connection. Match recorded roots against
+/// the current catalog and private backup store before opening either of them.
+fn Extensions.restore_improvement(x: Extensions, name: str) -> protocol.SkillImprovementStatusResult needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let found = x.improvement_status()?.event
+    if found.busy { fail extension_error("A skill improvement is running.") }
+    let jobs: Vec<protocol.SkillBackup> = []
+    for row in found.backups { if row.skill_name == name { jobs.push(row.clone()) } }
+    if jobs.len() != 1 { fail extension_error("Choose one skill that has a single backup in this workspace.") }
+    let b = jobs[0]
+    let root = config.join(x.home.root,"skill-improvement/originals")
+    if !config.is_confined_below(x.home.root,b.backup_root_dir) || !(b.backup_root_dir == config.join(root,extension_leaf(b.key)?)) {
+        fail extension_error("This backup does not belong to this skill.")
+    }
+    let state = x.improvement_state()?
+    let dirs: Vec<str> = []
+    for skill in found.skills {
+        if skill.skill_name == name && skill.writable && skill.plugin_name.is_none() && skill.root_dir == b.source_root_dir {
+            dirs.push(skill.root_dir.clone())
+        }
+    }
+    if dirs.len() != 1 { fail extension_error("The original skill is no longer installed in this workspace.") }
+    let src = dirs[0]
+    if b.restore_mode is .CopyBack {
+        let text = interactive_tools.read_confined_text_file(b.backup_root_dir,config.join(b.backup_root_dir,"SKILL.md")) catch { _ => fail extension_error("The backup is incomplete.") }
+        let (header,_) = interactive_tools.split_yaml_frontmatter(text)
+        let head = interactive_tools.parse_skill_frontmatter(header ?? "") catch { _ => fail extension_error("The backup is not a valid skill.") }
+        if head.name != .Some(name.clone()) { fail extension_error("The backup contains a different skill.") }
+        let tree = ExtensionTree.load(b.backup_root_dir)?
+        let (dir,leaf) = extension_parts(src)?
+        tree.publish(dir,leaf,true)?
+    } else {
+        let .Some(shadow) = b.shadow_root_dir else { fail extension_error("No shadow was recorded.") }
+        let own = config.join(x.skill_destination(.Project),extension_leaf(name)?)
+        if shadow != own || shadow == src || !config.is_confined_below(x.home.cwd,shadow) { fail extension_error("The shadow is outside this project.") }
+        if extension_dir(own) {
+            if !extension_file(config.join(own,"SKILL.md")) { fail extension_error("A different directory is in the way.") }
+            remove_installation(own)?
+        }
+    }
+    let event = config_core.object_of(state) ?? fail extension_error("Could not read backup metadata.")
+    let records = config_core.object_of(loose.member(state,"backups") ?? .Null) ?? fail extension_error("Could not read backup list.")
+    let _ = records.shift_remove(b.key)
+    event.insert("backups",config_core.object_value(records))
+    let out = config_core.object_value(event)
+    config.write_text_atomic(x.improvement_state_path(),out.encode(),.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not retire the backup record.") }
+    x.improvement_status()?
+}

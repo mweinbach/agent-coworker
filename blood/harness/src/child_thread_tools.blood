@@ -1,0 +1,88 @@
+/// These are local Cowork controls. Only the project's registered root sessions qualify.
+/// Querying another project's cwd, even one already present in the same database, never
+/// extends this server's authority. List results are bounded and omit child records.
+namespace harness
+
+pub fn root_for_tool(home: Home, id: str) -> storage.SessionRecord needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    agent_parent(home, mut db, id)?
+}
+
+pub fn tool_thread(home: Home, id: str) -> protocol.Thread needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = agent_parent(home, mut db, id)?
+    summary(mut db,row)?
+}
+
+pub fn active_turn_id(home: Home, id: str) -> Option<str> needs { Disk } fails { protocol.Fault } {
+    let row = root_for_tool(home,id)?
+    let .Some(h) = turn_history(row.data) else { return .None }
+    if h.turns.is_empty() || !h.active() { return .None }
+    .Some(h.turns[h.turns.len()-1].id.clone())
+}
+
+pub fn describe_threads(home: Home, args: std.json.Value) -> std.json.Value needs { Disk } fails { protocol.Fault } {
+    check_scope(home,loose.string_at(args,"cwd"))?
+    let query = std.text.lower((loose.string_at(args,"query") ?? "").trim())
+    if query.len() > 1024 { fail invalid("Thread search term too long.") }
+    let all = loose.member(args,"includeArchived") is .Some(.Bool { value: true })
+    let cap = std.num.clamp(loose.count_at(args,"limit") ?? 50,1,200)
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let roots = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
+    let hits: Vec<u64> = []
+    for i in 0..roots.threads.len() {
+        let row = roots.threads[i]
+        if row.working_directory != home.cwd || row.project_path != home.cwd { continue }
+        let s = row.session
+        if s.message_count == 0 && s.title_source == .Default && !s.has_pending_approval && !s.has_pending_ask &&
+            !(row.execution_state ?? .Completed).needs_owner() { continue }
+        if query.is_empty() && row.metadata.archived && !all { continue }
+        if !query.is_empty() && ![s.session_id.clone(), s.title.clone(), row.last_message_preview.clone(), s.model.clone(), home.cwd.clone()].any({
+            raw => std.text.lower(raw).contains(query)
+        }) { continue }
+        hits.push(i)
+    }
+    hits.sort_by { i,j =>
+        let a = roots.threads[i]
+        let b = roots.threads[j]
+        let exact = (!query.is_empty() && std.text.lower(b.session.session_id) == query).cmp(!query.is_empty() && std.text.lower(a.session.session_id) == query)
+        if !(exact is .Equal) { return exact }
+        let pin = b.metadata.pinned.cmp(a.metadata.pinned)
+        if !(pin is .Equal) { return pin }
+        b.session.updated_at.cmp(a.session.updated_at)
+    }
+    let items: Vec<std.json.Value> = []
+    let remaining: u64 = 4_194_304
+    for i in hits {
+        if items.len() == cap { break }
+        let record = stored_thread(roots.threads[i])
+        let raw = wire.encode<protocol.Thread>(record)
+        if raw.len() > remaining { break }
+        remaining -= raw.len()
+        let value = std.json.Value.parse(raw) catch { _ => fail busy() }
+        items.push(value)
+    }
+    loose.object([("threads",loose.list(items)),("total",std.json.Value.from_u64(hits.len()))])
+}
+
+pub fn thread_options(home: Home, id: str, model: Option<str>, thinking: Option<str>) needs { Disk } fails { protocol.Fault } {
+    if model.is_none() && thinking.is_none() { return }
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let (row,_) = editable(home,mut db,id)?
+    if model is .Some(raw) {
+        let .Some(selection) = config.parse_child_model_ref(raw,.Some(row.data.provider)) else { fail invalid("Invalid model.") }
+        if selection.provider != row.data.provider { fail invalid("Thread tools cannot switch providers.") }
+        row.data.model = checked_model(selection.model)?
+    }
+    if thinking is .Some(raw) {
+        let effort = wire.decode<protocol.ReasoningEffort>(loose.text(raw.trim())) catch { _ => fail invalid("Invalid reasoning effort.") }
+        row.data.effective_reasoning_effort = optional_word<protocol.ReasoningEffort>(.Some(effort))?
+        row.data.requested_reasoning_effort = row.data.effective_reasoning_effort.clone()
+    }
+    row.data.updated_at = config.now_iso()
+    commit_settings(mut db,move row,"thread_tool.options")?
+}

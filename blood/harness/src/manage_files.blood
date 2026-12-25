@@ -1,0 +1,53 @@
+/// The same checked open is used for source files, SQLite images and archives. Bind
+/// authorization to the regular single-link handle before consuming bytes. A FIFO,
+/// symlink, oversized file or moving target always fails closed.
+namespace harness
+
+bundle ManagementFiles = { Disk, tool_files.FileSys, tool_core.Host }
+
+fn managed_bytes(root: str, path: str, limit: u64) -> Vec<u8> needs { ManagementFiles } fails { protocol.Fault } {
+    managed_path(root,path)?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) catch { _ => fail invalid("Could not open a regular file.") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let real = tool_files.opened_file_real_path(fd,path) catch { _ => fail invalid("Cannot read a linked file.") }
+    if real != path { fail invalid("The file moved outside the selected directory.") }
+    tool_files.from_fd(fd,limit) catch { _ => fail invalid("File changed or exceeds the read limit.") }
+}
+
+fn managed_text(root: str, path: str, limit: u64) -> str needs { ManagementFiles } fails { protocol.Fault } {
+    let bytes = managed_bytes(root,path,limit)?
+    std.bytes.to_str(bytes) catch { _ => fail invalid("A source file is not valid UTF-8.") }
+}
+
+fn managed_names(root: str, dir: str, limit: u64) -> Vec<str> needs { ManagementFiles } fails { protocol.Fault } {
+    managed_path(root,dir)?
+    let names = tool_files.list_names(dir, limit) catch { _ => fail invalid("Could not safely list directory or too many entries.") }
+    names.sort()
+    names
+}
+
+fn managed_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { protocol.Fault } {
+    let node = std.sys.Fs.lstat(path) catch {
+        e => if e.kind is .NotFound { return .None } else { fail invalid("Could not inspect a requested file.") }
+    }
+    .Some(node)
+}
+
+fn managed_leaf(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 || name.contains("/")
+        || name.contains("\\") || name.contains(":") { return false }
+    for c in name.chars() { if c < 32 || (127 <= c && c < 160) { return false } }
+    true
+}
+
+fn management_hash(raw: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))
+}
+
+fn checked_db_files(path: str, maximum: u64) needs { std.sys.Fs } fails { protocol.Fault } {
+    for suffix in ["","-wal","-shm","-journal"] {
+        if managed_stat("${path}${suffix}")? is .Some(st) {
+            if !(st.kind is .File) || st.nlink != 1 || st.len > maximum { fail invalid("Unsafe or oversized database file.") }
+        }
+    }
+}

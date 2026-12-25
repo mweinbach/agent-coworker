@@ -1,8 +1,8 @@
-/// Session-local settings that the loopback runner actually uses.
+/// The provider, model and inference settings belong to one thread. Settings writes use
+/// the same idle-session revision check as changes to the task contract.
 namespace harness
 
-/// A local Responses server can use names outside the bundled catalog. Keep the same
-/// byte limit as thread/start and reject empty names and control characters.
+/// Local processes and compatible providers can have names outside the bundled catalog.
 fn checked_model(name: str) -> str fails { protocol.Fault } {
     if name.len() > 512 { fail invalid("Model name too long.") }
     for c in name.chars() {
@@ -12,13 +12,16 @@ fn checked_model(name: str) -> str fails { protocol.Fault } {
 }
 
 fn set_model(home: Home, mut db: storage.SessionDb, p: protocol.SessionModelSetParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
-    let (row,_) = editable(home,mut db,p.thread_id)?
-    if row.data.provider != .Openai || protocol.ProviderId.parse(p.provider.clone() ?? "openai") != .Some(.Openai) {
-        fail invalid("The offline server supports only the openai provider on a loopback endpoint.")
+    let (row,history) = editable(home,mut db,p.thread_id)?
+    let (provider,model) = selection(home,row.data.provider,p.provider,.Some(p.model.clone()))?
+    if provider != row.data.provider || model != row.data.model {
+        history.runtime = .None
+        row.data.provider = provider
+        row.data.model = model
+        row.data.provider_options = safe_patch(row.data.provider_options,provider)?
+        history.store(mut row.data)?
     }
-    row.data.model = checked_model(p.model)?
     row.data.updated_at = config.now_iso()
-    // No inference continuation survives a turn here. Keep the turn receipts in provider_state.
     let event = protocol.SessionConfigUpdatedNotice {
         session_id: row.session_id.clone(), config: protocol.SessionConfigUpdatedConfig {
             provider: row.data.provider.text().clone(), model: row.data.model.clone(),
@@ -30,24 +33,84 @@ fn set_model(home: Home, mut db: storage.SessionDb, p: protocol.SessionModelSetP
     .SessionModelSet(protocol.SessionModelSetResult { event })
 }
 
-/// Clients can reduce the existing step limit, but cannot raise the local runner's ceiling.
+/// Clients can reduce the step limit, but cannot raise the runner's ceiling.
 fn max_steps(data: storage.SessionData) -> u64 fails { protocol.Fault } {
     let .Some(history) = turn_history(data) else { fail invalid("Invalid turn history.") }
     history.max_steps ?? 16
 }
 
+/// Session options are input to the payload codec, never a source of endpoints, headers,
+/// credentials, commands, profile paths or native MCP servers. Validate again on a cold read.
+/// A typed round-trip also removes open extension keys before they reach a program.
+pub fn safe_patch(raw: Option<std.json.Value>, provider: protocol.ProviderId) -> Option<std.json.Value> fails { protocol.Fault } {
+    let .Some(value) = raw else { return .None }
+    if value.encode().len() > 32_768 { fail invalid("Provider options are too large.") }
+    let typed = wire.decode<protocol.ProviderOptions>(value) catch { _ => fail invalid("Invalid provider options.") }
+    if typed.lmstudio is .Some(local) && local.base_url.is_some() {
+        fail invalid("Only the server operator can set a model address.")
+    }
+    let parsed = std.json.Value.parse(wire.encode<protocol.ProviderOptions>(typed)) catch { _ => fail busy() }
+    let own = loose.member(parsed,provider.text()) ?? { return .None }
+    let map = config_core.object_of(loose.object([(provider.text(),own)])) ?? fail busy()
+    let result = config.strip_endpoints(map)
+    if config_core.object_value(result) != config_core.object_value(map) { fail invalid("Transport settings must be configured by the server.") }
+    .Some(config_core.object_value(result))
+}
+
+fn options_for(data: storage.SessionData) -> Map<str,std.json.Value> fails { protocol.Fault } {
+    let .Some(v) = safe_patch(data.provider_options,data.provider)? else { return Map.new() }
+    config_core.object_of(v) ?? fail invalid("Invalid provider options.")
+}
+
+/// The default for a known model comes from the bundled catalog. Unknown models inherit
+/// only compatible options, never a discovered provider's endpoint or an account override.
+fn tuned_options(
+    d: storage.SessionData, specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot,
+) -> Map<str,std.json.Value> fails { protocol.Fault } {
+    let registry = config.ModelRegistry.of_overlays([],specs,catalog)
+    let defaults = if registry.get(d.provider,d.model) is .Some(m) {
+        m.provider_options_defaults.clone()
+    } else {
+        let usual = registry.default_for(specs,d.provider)
+        config.borrowed_option_defaults(d.provider,d.model,usual.provider_options_defaults,.None)
+    }
+    let options = options_for(d)?
+    let section = config_core.section(options,d.provider.text()) ?? Map.new()
+    let merged = config.merge_objects(defaults,section)
+    if !merged.is_empty() { options.insert(d.provider.text(),config_core.object_value(merged)) }
+    config.reconcile_reasoning_options(options,d.provider,defaults)
+}
+
 fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSetParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
     let (row,history) = editable(home,mut db,p.thread_id)?
-    if p.config.len() != 1 || !p.config.contains("maxSteps") {
-        fail invalid("The offline server supports only maxSteps in a session config patch.")
+    if p.config.is_empty() { fail invalid("Missing session settings.") }
+    for key in p.config.keys_view() {
+        if !(key is "maxSteps" | "providerOptions" | "toolCalling") { fail invalid("Unsupported session setting.") }
     }
-    let config = wire.decode<protocol.SessionConfig>(config_core.object_value(p.config)) catch {
-        _ => fail invalid("maxSteps must be an integer from 1 to 16.")
+    let patch = wire.decode<protocol.SessionConfig>(config_core.object_value(p.config)) catch {
+        _ => fail invalid("Invalid session settings.")
     }
-    let steps = config.max_steps ?? 0
-    if steps == 0 || steps > 16 { fail invalid("maxSteps must be an integer from 1 to 16.") }
-    history.max_steps = .Some(steps)
+    if p.config.contains("maxSteps") {
+        let steps = patch.max_steps ?? 0
+        if steps == 0 || steps > 16 { fail invalid("maxSteps must be an integer from 1 to 16.") }
+        history.max_steps = .Some(steps)
+    }
+    if p.config.get_view("providerOptions") is .Some(raw) {
+        if patch.provider_options.is_none() { fail invalid("Expected a provider options object.") }
+        let patch = safe_patch(.Some(raw.to_owned()),row.data.provider)?
+        let prior = options_for(row.data)?
+        row.data.provider_options = if patch is .Some(raw) {
+            let .Some(more) = config_core.object_of(raw) else { fail invalid("Invalid provider options.") }
+            .Some(config_core.object_value(config.merge_objects(prior,more)))
+        } else { .None }
+        history.runtime = .None
+    }
+    if p.config.contains("toolCalling") {
+        if patch.tool_calling.is_none() { fail invalid("Expected tool calling settings.") }
+        history.tool_calling = patch.tool_calling
+        history.runtime = .None
+    }
     history.store(mut row.data)?
     commit_settings(mut db,move row,"session_config")?
-    .SessionConfigSet(protocol.SessionConfigSnapshot { event: protocol.SessionConfigNotice { session_id: p.thread_id.clone(), config } })
+    .SessionConfigSet(protocol.SessionConfigSnapshot { event: protocol.SessionConfigNotice { session_id: p.thread_id.clone(), config: patch } })
 }

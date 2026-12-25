@@ -1,0 +1,92 @@
+namespace harness
+
+/// Upsert, remove and workspace availability use the same single-file lock as the Rust app.
+/// Recheck the location under the lock. Never turn the id in a delete or override into a path
+/// without checking the slug, even when the request already went through wire.decode.
+priv fn change_profile(home: Home, scope: protocol.ProfileScope, id: str, change: Option<str>, disabled: Option<bool>)
+    needs { Disk } fails { protocol.Fault } {
+    let path = profile_path(home,scope,id)?
+    if disabled.is_some() {
+        if scope != .Workspace { fail invalid("Availability is a workspace setting.") }
+        path = config.join(profile_roots(home).workspace_dir,"workspace-overrides.json")
+    }
+    if !safe_profile(home,scope,path) { fail invalid("Unsafe agent profile path.") }
+    let lock = config.FileLock.acquire(path,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 1500 }) catch {
+        _ => fail busy()
+    }
+    defer config.FileLock.release(move lock)
+    if !safe_profile(home,scope,path) { fail invalid("Agent profile path changed while editing.") }
+    if disabled is .Some(off) {
+        let ids = read_disabled(home,path)?
+        let next = [s.clone() for s in ids if s != id]
+        if off { next.push(id.clone()) }
+        if next.len() > 512 { fail invalid("Too many disabled agent profiles.") }
+        next.sort()
+        let raw = wire.encode<DisabledProfiles>(DisabledProfiles { disabled_global_profile_ids: next })
+        config.write_text_atomic(path,"$raw\n",.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail busy() }
+    } else if change is .Some(raw) {
+        config.write_text_atomic(path,"$raw\n",.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail busy() }
+    } else {
+        let st = std.sys.Fs.lstat(path) catch {
+            e => if e.kind is .NotFound { return } else { fail busy() }
+        }
+        if !(st.kind is .File) { fail invalid("Expected a regular agent profile file.") }
+        std.sys.Fs.remove(path) catch { _ => fail busy() }
+    }
+}
+
+priv fn save_profile(home: Home, scope: protocol.ProfileScope, p: protocol.AgentProfile) needs { Disk } fails { protocol.Fault } {
+    if !profile_valid(p) { fail invalid("Invalid or reserved profile id, or profile limits exceeded.") }
+    let raw = wire.encode<protocol.AgentProfile>(p)
+    let checked: Option<protocol.AgentProfile> = try wire.parse<protocol.AgentProfile>(raw)
+    if raw.len() >= PROFILE_BYTES || checked.is_none() { fail invalid("Invalid profile.") }
+    change_profile(home,scope,p.id,.Some(raw),.None)?
+}
+
+priv fn catalog_event(home: Home) -> protocol.AgentProfilesCatalogSnapshot needs { std.sys.Fs } fails { protocol.Fault } {
+    .{ event: protocol.AgentProfilesCatalogNotice { session_id: workspace_session_id(home), catalog: profile_catalog(home)? } }
+}
+
+pub fn profile_route(home: Home, request: protocol.Request) -> Option<protocol.Reply> needs { Disk } fails { protocol.Fault } {
+    match request {
+        .AgentProfilesCatalogRead(p) => {
+            check_scope(home,p.cwd)?
+            .Some(.AgentProfilesCatalogRead(catalog_event(home)?))
+        }
+        .AgentProfilesUpsert(p) => {
+            check_scope(home,p.cwd)?
+            let src = p.profile
+            let profile = protocol.AgentProfile {
+                id: src.id.clone(), display_name: src.display_name.clone(), description: src.description.clone(),
+                enabled: src.enabled, base_role: src.base_role, prompt: src.prompt.clone(),
+                allowed_built_in_tools: src.allowed_built_in_tools.clone(), allowed_mcp_servers: src.allowed_mcp_servers.clone(),
+                skill_names: src.skill_names.clone(), model: src.model.clone(), reasoning_effort: src.reasoning_effort,
+                default_task_type: src.default_task_type, default_context_mode: src.default_context_mode,
+            }
+            save_profile(home,src.scope,profile)?
+            .Some(.AgentProfilesUpsert(catalog_event(home)?))
+        }
+        .AgentProfilesDelete(p) => {
+            check_scope(home,p.cwd)?
+            change_profile(home,p.scope,p.id,.None,.None)?
+            .Some(.AgentProfilesDelete(catalog_event(home)?))
+        }
+        .AgentProfilesCopy(p) => {
+            check_scope(home,p.cwd)?
+            let copy = p.copy
+            let source = profile_entry(profile_catalog(home)?,copy.source_ref)?
+            let profile = source.profile.clone()
+            if copy.target_id is .Some(id) { profile.id = id.clone() }
+            if copy.target_display_name is .Some(name) { profile.display_name = name.clone() }
+            profile.enabled = true
+            save_profile(home,copy.target_scope,profile)?
+            .Some(.AgentProfilesCopy(catalog_event(home)?))
+        }
+        .AgentProfilesWorkspaceAvailabilitySet(p) => {
+            check_scope(home,p.cwd)?
+            change_profile(home,.Workspace,p.id,.None,.Some(p.disabled))?
+            .Some(.AgentProfilesWorkspaceAvailabilitySet(catalog_event(home)?))
+        }
+        _ => .None
+    }
+}

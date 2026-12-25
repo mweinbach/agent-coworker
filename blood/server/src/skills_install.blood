@@ -1,0 +1,189 @@
+namespace server
+
+priv fn skill_scope(target: protocol.SkillInstallScope) -> protocol.SkillScope { if target is .Project { .Project } else { .Global } }
+
+fn Extensions.skill_destination(x: Extensions, target: protocol.SkillInstallScope) -> str {
+    if target is .Project { config.join(x.cfg.dirs.project_cowork, "skills") } else { x.cfg.dirs.user.skills.clone() }
+}
+
+priv fn higher_skill(scope: protocol.SkillScope, target: protocol.SkillInstallScope) -> bool {
+    target is .Global && scope is .Project | .User
+}
+
+priv fn skill_candidate(root: str, dir: str, target: protocol.SkillInstallScope, rows: Vec<protocol.SkillInstallation>)
+    -> protocol.SkillInstallPreviewCandidate needs { ExtensionIo } fails { protocol.Fault } {
+    let (_,leaf) = extension_parts(dir)?
+    let rel = if root == dir { "." } else { dir[(root.len()+1)..].clone() }
+    let cand = protocol.SkillInstallPreviewCandidate {
+        name: leaf.clone(),description: "",relative_root_path: rel, conflicts_with_installation_id: .None, conflicts_with_scope: .None,
+        would_be_effective: true, shadowed_installation_ids: [], diagnostics: [],
+    }
+    let path = config.join(dir,"SKILL.md")
+    let checked = try {
+        let text = interactive_tools.read_confined_text_file(dir,path)?
+        interactive_tools.parse_and_validate_skill_md(dir,path,text,skill_scope(target),true)?
+    }
+    match checked {
+        .Err(e) => {
+            cand.diagnostics.push(protocol.InstallDiagnostic { code: "invalid_frontmatter", severity: .Error, message: e.message.clone() })
+            cand.would_be_effective = false
+        }
+        .Ok(skill) => {
+            cand.name = skill.name.clone()
+            cand.description = skill.description.clone()
+            for row in rows {
+                if row.name != cand.name || row.plugin.is_some() { continue }
+                if row.scope == skill_scope(target) {
+                    cand.conflicts_with_installation_id = .Some(row.installation_id.clone())
+                    cand.conflicts_with_scope = .Some(row.scope)
+                }
+                if !row.effective { continue }
+                if higher_skill(row.scope,target) { cand.would_be_effective = false }
+                else { cand.shadowed_installation_ids.push(row.installation_id.clone()) }
+            }
+        }
+    }
+    cand
+}
+
+fn Extensions.skill_preview(x: Extensions, raw: str, target: protocol.SkillInstallScope) -> protocol.SkillInstallPreview needs { ExtensionIo } fails { protocol.Fault } {
+    let root = x.local_source(raw)?
+    let source = protocol.SkillInstallPreviewSource {
+        kind: .LocalPath, raw: raw.clone(), display_source: root.clone(), url: .None, repo: .None, ref: .None,
+        subdir: .None, ref_path: .None, local_path: .Some(root.clone()), requested_skill_name: .None,
+    }
+    let rows = x.installations()?
+    let candidates: Vec<protocol.SkillInstallPreviewCandidate> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for dir in extension_candidates(root,[root.clone()],.Skill)? {
+        let c = skill_candidate(root,dir,target,rows)?
+        if !seen.insert(c.name.clone()) { fail extension_error("More than one candidate uses the same name.") }
+        candidates.push(move c)
+    }
+    if candidates.is_empty() { fail extension_error("No SKILL.md files were found in this source.") }
+    protocol.SkillInstallPreview { source, target_scope: target, candidates, warnings: [] }
+}
+
+priv fn writable_source(root: str, name: str, target: protocol.SkillInstallScope) -> ExtensionTree
+    needs { ExtensionIo } fails { protocol.Fault } {
+    if !interactive_tools.is_valid_skill_slug(name) { fail extension_error("Invalid skill name.") }
+    let tree = ExtensionTree.load(root)?
+    let raw = tree.text("SKILL.md")?
+    let skill = interactive_tools.parse_and_validate_skill_md(root,config.join(root,"SKILL.md"),raw,skill_scope(target),true) catch { e => fail extension_error(e.message) }
+    if skill.name != name { fail extension_error("Skill name changed after the preview.") }
+    tree
+}
+
+/// Preserve a previous installation's identity, never copy one from untrusted source.
+priv fn Extensions.install_one_skill(x: Extensions, root: str, name: str, target: protocol.SkillInstallScope, overwrite: bool, remember: bool)
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let base = x.skill_destination(target)
+    let dir = config.join(base,extension_leaf(name)?)
+    if config.is_inside(root,dir) || config.is_inside(dir,root) { fail extension_error("Cannot install a skill over its own source.") }
+    let tree = writable_source(root,name,target)?
+    let original = config.join(dir,".cowork-skill.json")
+    let old: Option<protocol.SkillManifest> = try {
+        let raw = interactive_tools.read_confined_text_file(dir,original)?
+        wire.parse<protocol.SkillManifest>(raw)?
+    }
+    if extension_dir(dir) && (!overwrite || !extension_file(config.join(dir,"SKILL.md"))) { fail extension_error("A folder already exists at the target.") }
+    let id = if old is .Some(m) { m.installation_id.clone() } else { harness.fresh_id()? }
+    let at = config.now_iso()
+    let origin = protocol.SkillOrigin {
+        kind: if remember { .Local } else { .Manual }, url: .None, repo: .None, ref: .None, subdir: .None,
+        source_path: if remember { .Some(root.clone()) } else { .None }, source_hash: .Some(tree.digest()),
+    }
+    let m = protocol.SkillManifest {
+        installation_id: id, installed_at: if old is .Some(m) { m.installed_at.clone() } else { at.clone() }, updated_at: at, origin: .Some(origin),
+    }
+    tree.put_text(".cowork-skill.json",wire.encode<protocol.SkillManifest>(m))
+    tree.publish(base,name,overwrite)?
+}
+
+fn Extensions.install_skills(x: Extensions, p: protocol.SkillsInstallParams) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let preview = x.skill_preview(p.source_input,p.target_scope)?
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    let candidates: Vec<(str,str)> = []
+    let .Some(root) = preview.source.local_path else { fail extension_error("Expected a local skill folder.") }
+    if p.selected_skill_names is .Some(names) {
+        for name in names {
+            if !interactive_tools.is_valid_skill_slug(name) || !wanted.insert(name.clone()) { fail harness.invalid("Invalid or repeated skill selection.") }
+        }
+        if wanted.is_empty() { fail harness.invalid("Select at least one skill.") }
+    }
+    for c in preview.candidates {
+        if !wanted.is_empty() && !wanted.contains(c.name) { continue }
+        if !c.diagnostics.is_empty() { fail extension_error(c.diagnostics[0].message) }
+        if !p.overwrite && c.conflicts_with_installation_id.is_some() { fail extension_error("The selection conflicts with an installed skill.") }
+        let path = if c.relative_root_path == "." { root.clone() } else { config.join(root,c.relative_root_path) }
+        candidates.push((path,c.name.clone()))
+    }
+    if !wanted.is_empty() && candidates.len() != wanted.len() { fail harness.invalid("A selected skill was not in this preview.") }
+    for (path,name) in candidates { x.install_one_skill(path,name,p.target_scope,p.overwrite,true)? }
+    x.skills_catalog()?
+}
+
+fn Extensions.import_skill(x: Extensions, p: protocol.ImportSkillParams) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let row = x.import_source(p.source,.Skill,p.source_path)?
+    let to: protocol.SkillInstallScope = if p.target_scope is .User { .Global } else { .Project }
+    x.install_one_skill(row.source_path,row.id,to,true,false)?
+    x.skills_catalog()?
+}
+
+fn Extensions.one_installation(x: Extensions, id: str) -> protocol.SkillInstallation needs { ExtensionIo } fails { protocol.Fault } {
+    let found: Option<protocol.SkillInstallation> = .None
+    for row in x.installations()? {
+        if row.installation_id != id { continue }
+        if found.is_some() { fail extension_error("This installation id is ambiguous.") }
+        found = .Some(row.clone())
+    }
+    found ?? fail harness.invalid("Skill installation not found.")
+}
+
+fn Extensions.copy_skill(x: Extensions, p: protocol.SkillsInstallationCopyParams) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let row = x.one_installation(p.installation_id)?
+    if row.scope == skill_scope(p.target_scope) || row.state is .Invalid { fail extension_error("Choose a valid installation in a different scope.") }
+    if row.plugin.is_some() { fail extension_error("Install a plugin skill from its source to copy it.") }
+    x.install_one_skill(row.root_dir,row.name,p.target_scope,true,false)?
+    x.skills_catalog()?
+}
+
+fn Extensions.check_skill(x: Extensions, id: str) -> protocol.SkillsInstallationCheckUpdateResult needs { ExtensionIo } fails { protocol.Fault } {
+    let row = x.one_installation(id)?
+    let result = protocol.SkillInstallationUpdateCheckResult {
+        installation_id: id.clone(), can_update: false, reason: .Some("No local update source is recorded."), preview: .None,
+        installed_source_hash: row.installed_source_hash.clone(), latest_source_hash: .None,
+    }
+    if row.writable && row.origin is .Some(o) && o.kind is .Local && o.source_path is .Some(path) && row.installed_source_hash is .Some(old) {
+        // Treat a saved path as client input, including one saved by the Rust build.
+        let root = x.local_source(path)?
+        let target: protocol.SkillInstallScope = if row.scope is .Project { .Project } else { .Global }
+        let tree = writable_source(root,row.name,target)?
+        result.latest_source_hash = .Some(tree.digest())
+        result.can_update = result.latest_source_hash != .Some(old.clone())
+        result.reason = if result.can_update { .None } else { .Some("The installed skill is current.") }
+        result.preview = .Some(x.skill_preview(path,target)?)
+    }
+    protocol.SkillsInstallationCheckUpdateResult { event: protocol.SkillInstallationUpdateCheckEvent {
+        session_id: .Some(x.id.clone()), result,
+    } }
+}
+
+fn Extensions.update_skill(x: Extensions, id: str) -> protocol.SkillsCatalogResult needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let row = x.one_installation(id)?
+    if !row.writable || !row.enabled || !(row.scope is .Project | .Global) { fail extension_error("Only an active, writable installation can be updated.") }
+    let .Some(o) = row.origin else { fail extension_error("No origin was recorded.") }
+    let .Some(path) = o.source_path else { fail extension_error("No update source was recorded.") }
+    let target: protocol.SkillInstallScope = if row.scope is .Project { .Project } else { .Global }
+    if !(o.kind is .Local) || row.root_dir != config.join(x.skill_destination(target),extension_leaf(row.name)?) { fail extension_error("No trusted local update source.") }
+    x.install_one_skill(x.local_source(path)?,row.name,target,true,true)?
+    x.skills_catalog()?
+}

@@ -1,0 +1,218 @@
+/// Rust's adapters also scan the user's ambient ~/.codex and ~/.claude. Here the only
+/// implicit roots are beneath the explicit disposable Home.root. Request paths must be
+/// absolute below Home.cwd or Home.root, so neither an archive nor a SQLite row grants
+/// access to an unrelated login/profile. Live Cowork stores cannot import themselves.
+namespace harness
+
+priv const MAX_SOURCE_ROOTS: u64 = 32
+priv const MAX_SOURCE_NODES: u64 = 8192
+priv const MAX_SOURCE_DEPTH: u64 = 12
+priv const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_SINGLE_ROLLOUT: u64 = 16 * 1024 * 1024
+
+fn source_tag(source: protocol.ConversationSource) -> str {
+    match source { .ClaudeCode => "claude-code", .Codex => "codex", .Cowork => "cowork" }
+}
+
+struct ImportSelection {
+    sources: Option<Vec<protocol.ImportSourceKind>>,
+    codex: Option<bool>,
+    claude: Option<bool>,
+    cowork: Option<bool>,
+    paths: Option<Vec<str>>,
+    archived: bool = false,
+}
+
+/// Scans are local to a single request. Reopen and rehash on apply so preview never
+/// grants a durable capability to a path that has since been replaced.
+struct ConversationScan {
+    roots: Vec<protocol.ImportSourceInfo> = [],
+    found: Vec<ImportChat> = [],
+    seen: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    transcripts: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    remaining: u64 = MAX_SOURCE_BYTES,
+    visited: u64 = 0,
+    entries: u64 = 0,
+}
+
+priv fn selected_roots(home: Home, p: ImportSelection) -> Vec<protocol.ImportSourceKind> fails { protocol.Fault } {
+    if p.sources is .Some(choices) && !choices.is_empty() {
+        if choices.len() > MAX_SOURCE_ROOTS { fail invalid("Too many import sources.") }
+        return choices.clone()
+    }
+    let paths = p.paths.clone() ?? []
+    if paths.len() > MAX_SOURCE_ROOTS / 3 { fail invalid("Too many explicit paths.") }
+    let implicit = p.codex.is_none() && p.claude.is_none() && p.cowork.is_none()
+    let out: Vec<protocol.ImportSourceKind> = []
+    for (kind,enabled) in [
+        (protocol.ConversationSource.Codex, p.codex ?? implicit),
+        (protocol.ConversationSource.ClaudeCode, p.claude ?? implicit),
+        (protocol.ConversationSource.Cowork, p.cowork ?? false),
+    ] {
+        if !enabled { continue }
+        if paths.is_empty() { out.push(protocol.ImportSourceKind { source: kind, path: .None }) }
+        for raw in paths { out.push(protocol.ImportSourceKind { source: kind, path: .Some(raw.trim()) }) }
+    }
+    if out.is_empty() { fail invalid("Choose at least one conversation source.") }
+    out
+}
+
+priv fn default_roots(home: Home, kind: protocol.ConversationSource) -> Vec<str> {
+    match kind {
+        .Codex => [config.join(home.root,".codex/state_5.sqlite"), config.join(home.root,".codex/sessions"),
+            config.join(home.root,".codex/archived_sessions")]
+        .ClaudeCode => [config.join(home.root,".claude/projects")]
+        .Cowork => []
+    }
+}
+
+/// Apply the same rule during traversal and to a rollout path obtained from a
+/// database. Selecting a parent must never grant access to a private child.
+fn import_candidate(root: str, path: str) -> bool {
+    if path.len() > 4096 || path.contains("\0") || path.contains("\\") || !path.starts_with("${root}/") { return false }
+    let parts = path[root.len()+1..path.len()].clone().split("/")
+    if parts.is_empty() || parts.len() > 48 { return false }
+    for part in parts {
+        if !managed_leaf(part) { return false }
+        let name = std.text.lower(part)
+        if name == ".git" || name == ".cowork" || name == ".ssh" || name == ".aws" || name == ".gnupg"
+            || name == "auth" || name == "session-backups" || name == "memories" || name == "locks"
+            || name == "credentials" || name == config.MEMORY_DB_NAME || name.starts_with(".restore-rollback-") {
+            return false
+        }
+    }
+    // Profile roots contain tokens, logs and settings. Only the transcript trees
+    // and the Codex thread index are conversation sources.
+    let first = std.text.lower(parts[0])
+    if first == ".codex" {
+        if parts.len() < 2 { return false }
+        let sub = parts[1]
+        return sub == "sessions" || sub == "archived_sessions" ||
+            (parts.len() == 2 && sub.starts_with("state_") && sub.ends_with(".sqlite"))
+    }
+    if first == ".claude" { return parts.len() >= 2 && parts[1] == "projects" }
+    true
+}
+
+priv fn source_root(home: Home, path: str) -> str needs { std.sys.Fs } fails { protocol.Fault } {
+    if path.len() > 4096 || !std.path.is_abs_in(std.path.host_flavor(),path) || path == home.root {
+        fail invalid("Select a conversation export or its directory, outside the private server state.")
+    }
+    for root in [home.cwd.clone(),home.root.clone()] {
+        if path == home.cwd || import_candidate(root,path) {
+            managed_path(root,path)?
+            return root.clone()
+        }
+    }
+    fail invalid("Conversation sources must be below this workspace or the configured import root.")
+}
+
+fn ConversationScan.charge(mut scan: ConversationScan, len: u64) fails { protocol.Fault } {
+    if len > scan.remaining { fail invalid("The selected source set exceeds the scan budget.") }
+    scan.remaining -= len
+}
+
+fn ConversationScan.add(mut scan: ConversationScan, move chat: ImportChat) fails { protocol.Fault } {
+    if scan.found.len() >= 1000 { fail invalid("Select fewer conversation files.") }
+    if chat.head.id.trim().is_empty() || chat.head.id.len() > 512 || (chat.head.cwd.clone() ?? "").len() > 4096 || (chat.head.model.clone() ?? "").len() > 512
+        || (chat.head.provider.clone() ?? "").len() > 128 { fail invalid("Import source metadata is too long.") }
+    if chat.items.len() > 32_768 - scan.entries { fail invalid("Too many records across the selected conversations.") }
+    scan.entries += chat.items.len()
+    scan.found.push(move chat)
+}
+
+fn ConversationScan.read_rollout(
+    mut scan: ConversationScan, root: str, path: str, source: protocol.ConversationSource, seed: Option<ImportIndexRow>,
+) needs { ManagementFiles } fails { protocol.Fault } {
+    let key = "${source_tag(source)}:${path}"
+    if !scan.transcripts.insert(key.clone()) { return }
+    let raw = managed_text(root,path,std.num.min(MAX_SINGLE_ROLLOUT,scan.remaining))?
+    scan.charge(raw.len())?
+    if parse_rollout(source,path,raw,seed)? is .Some(chat) { scan.add(chat.clone())? }
+}
+
+priv fn sqlite_source(path: str) -> bool {
+    path.ends_with(".sqlite") || path.ends_with(".sqlite3") || path.ends_with(".db")
+}
+
+priv fn scan_one(
+    home: Home, mut scan: ConversationScan, kind: protocol.ConversationSource, requested: str, archived: bool,
+) needs { ManagementFiles } fails { protocol.Fault } {
+    let path = requested.trim()
+    let root = source_root(home,path)?
+    let state = managed_stat(path)?
+    if kind == .Cowork && state is .Some(s) && s.kind is .Dir {
+        path = config.join(path,"sessions.db")
+        managed_path(root,path)?
+        state = managed_stat(path)?
+    }
+    let key = "${source_tag(kind)}:${path}"
+    if scan.seen.contains(key) { return }
+    scan.seen.insert(key.clone())
+    let info = protocol.ImportSourceInfo { source: kind, id: key, path: path.clone(), available: false, conversation_count: .None, warning: .None }
+    if state.is_none() {
+        info.warning = .Some("The selected conversation source was not found.")
+        scan.roots.push(info)
+        return
+    }
+    if path == config.join(home.root,"sessions.db") {
+        info.warning = .Some("Cannot import the current Cowork database into itself.")
+        scan.roots.push(info)
+        return
+    }
+    let before = scan.found.len()
+    if kind == .Cowork || sqlite_source(path) {
+        if kind == .ClaudeCode || !sqlite_source(path) { info.warning = .Some("Unexpected file type for this source.") }
+        else { conversation_database(home,root,path,kind,archived,mut scan)? }
+    } else {
+        let pending: Vec<(str,u64)> = [(path.clone(),0)]
+        while !pending.is_empty() {
+            let (current,depth) = pending.pop() catch { NotFound => fail busy() }
+            scan.visited += 1
+            if scan.visited > MAX_SOURCE_NODES || depth > MAX_SOURCE_DEPTH { fail invalid("Select a smaller source directory.") }
+            managed_path(root,current)?
+            let .Some(st) = managed_stat(current)? else { continue }
+            if st.kind is .Dir {
+                if scan.visited == MAX_SOURCE_NODES { fail invalid("Too many import files.") }
+                let names = managed_names(root,current,MAX_SOURCE_NODES - scan.visited)?
+                if pending.len() + names.len() + scan.visited > MAX_SOURCE_NODES { fail invalid("Too many import files.") }
+                for name in names {
+                    if !managed_leaf(name) { continue }
+                    let child = config.join(current,name)
+                    if child == home.root || !import_candidate(root,child) { continue }
+                    pending.push((child,depth+1))
+                }
+            } else if st.kind is .File && current.ends_with(".jsonl") {
+                scan.read_rollout(root,current,kind,.None)?
+            }
+        }
+    }
+    info.available = info.warning.is_none()
+    if info.available { info.conversation_count = .Some(scan.found.len()-before) }
+    scan.roots.push(info)
+}
+
+fn scan_conversations(home: Home, p: ImportSelection) -> ConversationScan needs { ManagementFiles } fails { protocol.Fault } {
+    let roots = selected_roots(home,p)?
+    let scan = ConversationScan {}
+    for s in roots {
+        if s.path is .Some(path) { scan_one(home,mut scan,s.source,path,p.archived)? }
+        else {
+            for path in default_roots(home,s.source) {
+                if !p.archived && path.ends_with("/archived_sessions") { continue }
+                scan_one(home,mut scan,s.source,path,p.archived)?
+            }
+        }
+    }
+    scan
+}
+
+fn conversation_sources(home: Home, p: protocol.ConversationImportSourcesListParams) -> protocol.Reply
+    needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let selected = ImportSelection {
+        sources: p.sources.clone(), codex: p.include_codex, claude: p.include_claude_code, cowork: p.include_cowork,
+        paths: p.explicit_paths.clone(), archived: true,
+    }
+    let scan = provide { tool_core.NoHost } { scan_conversations(home,selected)? }
+    .ConversationImportSourcesList(protocol.ConversationImportSourcesListResult { sources: scan.roots })
+}

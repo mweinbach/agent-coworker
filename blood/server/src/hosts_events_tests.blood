@@ -1,0 +1,159 @@
+namespace server
+
+priv fn release_host_frames(move frames: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move frames) }
+
+priv layer HostFrames(move frames: std.sync.Shared<std.sync.Mutex<Vec<str>>>): harness.Delivery {
+    defer release_host_frames(move frames)
+    fn publish(method: str, frame: str) -> bool {
+        let .Ok(value) = try std.json.Value.parse(frame) else { return false }
+        if loose.string_at(value,"method") != .Some(method.clone()) { return false }
+        frames.with_mutex { mut list => list.push(frame.clone()) }
+        true
+    }
+}
+
+priv fn host_value(raw: str) -> std.json.Value { std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null } }
+
+test "a checklist replaces, clears and survives a malformed event without accepting forged state" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    provide { HostFrames(frames.share()) } {
+        let events = HostEvents { thread: "thread", turn: "turn" }
+        let good = host_value(r#"{"todos":[{"content":"first","activeForm":"running","status":"in_progress"}]}"#)
+        events.accept("todos",good)
+        assert events.todos.is_some() && events.items.len() == 1
+        for bad in [r#"{"todos":[{"status":"in_progress","content":"oops"}]}"#,r#"{"todos":[{},{}]}"#,
+              r#"{"todos":false}"#, r#"{"todos":[{"content":"ok","status":"pending","activeForm":"active","override":true}]}"#] {
+            events.accept("todos",host_value(bad))
+            assert events.items.len() == 1
+        }
+        events.accept("todos",host_value(r#"{"todos":[]}"#))
+        assert events.items.len() == 2 && events.todos is .Some(t) && t.is_empty()
+        let count = frames.with_mutex { mut list => list.len() }
+        assert count == 6
+        assert !events.failed
+    }
+}
+
+test "code mode notifications preserve order, parent, outcome and original arguments" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    provide { HostFrames(frames.share()) } {
+        let events = HostEvents { thread: "t", turn: "u" }
+        let begin = host_value(r#"{"key":"p:codeMode:1","name":"read","parentCallId":"p","input":{"path":"a"}}"#)
+        let end = host_value(r#"{"key":"p:codeMode:1","name":"read","parentCallId":"p","status":"succeeded","output":42}"#)
+        events.accept("code_mode_end",end)
+        events.accept("code_mode_start",begin)
+        events.accept("code_mode_start",begin)
+        events.accept("code_mode_end",end)
+        events.accept("code_mode_end",end)
+        events.accept("code_mode_start",begin)
+        assert events.items.len() == 1 && events.open.is_empty()
+        let .ToolCall { id, tool_name, args, state, result, .. } = events.items[0] else { assert false; return }
+        assert protocol.code_mode.parent_item_id(id) == .Some("toolCall:u:p")
+        assert tool_name == "read" && state is .OutputAvailable
+        assert args is .Some(arg) && loose.text_at(arg,"path") == .Some("a")
+        assert result is .Some(value) && value.as_u64() == .Some(42)
+        assert frames.with_mutex({ mut list => list.len() }) == 2
+    }
+}
+
+test "only typed progress and log projections leave the bridge" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    provide { HostFrames(frames.share()) } {
+        let events = HostEvents { thread: "t", turn: "u" }
+        events.accept("bogus",host_value(r#"{"method":"session/reset"}"#))
+        events.accept("mcp_progress",host_value(r#"{"server":"local","callId":"abc","message":"working","progress":1,"unexpected":"private"}"#))
+        events.accept("workflow_progress",host_value(r#"{"runId":"run1","name":"test","phases":[],"currentPhase":null,"agents":[],"logs":[],"spentUsd":0}"#))
+        assert frames.with_mutex({ mut list => list.len() }) == 2
+        frames.with_mutex { mut list =>
+            assert list[0].contains("working") && list[0].contains("cowork/log") && !list[0].contains("private")
+            assert list[1].contains("workflowProgress") && list[1].contains("sessionId")
+        }
+    }
+}
+
+test "nested host services forward questions and reject secrets before opening a decision" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    let events = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: "t", turn: "u" })
+    defer release_host_events(move events)
+    let replies = std.sync.Shared.new_mutex(Replies { results: [loose.text("yes")] })
+    defer release_replies(move replies)
+    provide { HostFrames(frames.share()), Scripted(replies.share()), Interactive("t","u") } {
+        provide { TurnHost(events.share()) } {
+            assert tool_core.Host.before("read").is_ok()
+            for secret in ["true","null","1"] {
+                let q = loose.object([("questions",loose.list([loose.object([("id",loose.text("private")),("question",loose.text("value?")),("isSecret",host_value(secret))])]))])
+                assert tool_core.Host.ask(q).is_err()
+            }
+            let allowed = host_value(r#"{"questions":[{"id":"choice","question":"Continue?","isSecret":false}]}"#)
+            assert tool_core.Host.ask(allowed).is_ok()
+            tool_core.Host.emit("todos",host_value(r#"{"todos":[]}"#))
+        }
+    }
+    assert replies.with_mutex({ mut x => x.asked.len() }) == 1
+    assert events.with_mutex({ mut e => e.todos.is_some() })
+}
+
+test "turn shutdown completes suspended children once and does not store oversized starts" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    provide { HostFrames(frames.share()) } {
+        let events = HostEvents { thread: "t", turn: "w" }
+        let start = host_value(r#"{"key":"p:codeMode:1","name":"read","parentCallId":"p","input":{"path":"fixture"}}"#)
+        events.accept("code_mode_start",start)
+        assert events.open.len() == 1
+        events.finish()
+        events.finish()
+        assert events.open.is_empty() && events.items.len() == 1
+        let .ToolCall { state, result, args, .. } = events.items[0] else { assert false; return }
+        assert state is .OutputError && result is .Some(error) && loose.string_at(error,"error") == .Some("Nested call interrupted.")
+        assert args is .Some(input) && loose.string_at(input,"path") == .Some("fixture")
+        events.remaining = 4
+        events.accept("code_mode_start",start)
+        assert events.open.is_empty()
+        assert frames.with_mutex({ mut f => f.len() }) == 2
+    }
+}
+
+test "runtime progress removes uncontrolled siblings before announcement" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    provide { HostFrames(frames.share()) } {
+        let events = HostEvents { thread: "t", turn: "w" }
+        let report = runtime_core.Progress.of(.Ready,"1.2.3")
+        let typed = host_value(report.line())
+        assert loose.member(typed,"progress").is_some()
+        let p = loose.member(typed,"progress") ?? .Null
+        events.accept("runtime_progress",loose.object([("progress",p),("token",loose.text("do-not-forward"))]))
+        let invalid = runtime_core.Progress.of(.Ready,"line\nnext")
+        events.accept("runtime_progress",host_value(invalid.line()))
+        assert frames.with_mutex({ mut f => f.len() == 1 && f[0].contains("1.2.3") && !f[0].contains("do-not-forward") })
+    }
+}
+
+test "a progress burst leaves enough room for every open result without replaying ids" {
+    let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_host_frames(move frames)
+    provide { HostFrames(frames.share()) } {
+        let events = HostEvents { thread: "t", turn: "w", remaining: 20_000 }
+        let begin = host_value(r#"{"key":"p:codeMode:3","name":"read","parentCallId":"p","input":{"path":"fixture"}}"#)
+        events.accept("code_mode_start",begin)
+        assert events.open.len() == 1
+        // A live message can consume all of the unreserved frame space.
+        events.remaining = 0
+        let data = loose.object([
+            ("key",loose.text("p:codeMode:3")),("name",loose.text("read")),("parentCallId",loose.text("p")),
+            ("status",loose.text("succeeded")),("output",loose.text("x".repeat(12_000))),
+        ])
+        events.accept("code_mode_end",data)
+        assert events.open.is_empty() && events.items.len() == 1
+        let .ToolCall { state, result, .. } = events.items[0] else { assert false; return }
+        assert state is .OutputAvailable && result is .Some(r) && loose.member(r,"truncated") == .Some(loose.flag(true))
+        events.remaining = 100_000
+        events.accept("code_mode_start",begin)
+        assert events.open.is_empty() && frames.with_mutex({ mut f => f.len() }) == 2
+    }
+}

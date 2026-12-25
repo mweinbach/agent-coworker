@@ -16,6 +16,8 @@ test "Rust session state is compatible, workspace scoped, and never replaced on 
         files.remember(dir,"new")?
         assert files.lookup(dir) == .Some("new")
         assert files.lookup(other) == .Some("t2")
+        assert files.workspace("t2") == .Some(config.canonicalize(other))
+        assert files.workspace("missing").is_none()
         let previous = config.read_text_bounded(files.state, MAX_STATE)?
         assert previous.contains("\"lastSessionByCwd\"")
         assert previous.contains("\"version\":1")

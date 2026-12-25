@@ -5,7 +5,7 @@ priv fn local(root: str) -> Home {
 }
 
 test "reserve before tools, reject a second writer and replay only the same request after reopening the database" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = local(tmp.path())
@@ -37,8 +37,8 @@ test "reserve before tools, reject a second writer and replay only the same requ
         let final = reserve(home,p)?
         assert final.id == work.id && final.replay && final.current_status == "completed"
         let .TurnStart(recall) = final.reply() else { assert false; return }
-        assert recall.turn.items.len() == 1
-        assert recall.turn.items[0].encode().contains("All done")
+        assert recall.turn.items.len() == 2 && recall.turn.items[0].encode().contains("userMessage")
+        assert recall.turn.items[1].encode().contains("All done")
         let other = home.clone()
         other.cwd = "other"
         assert (try reserve(other,p)).is_err()
@@ -53,5 +53,31 @@ test "reserve before tools, reject a second writer and replay only the same requ
         let .Some(turns) = read.thread.turns else { assert false; return }
         assert turns.len() == 2 && turns[0].status == "completed" && turns[1].status == "failed"
         assert read.thread.pinned == .Some(true) && read.thread.archived == .Some(true)
+    }
+}
+
+test "mobile creation survives reopen, is independent of the client id whitespace and does not leak to a sibling" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let options = protocol.ThreadStartParams {
+            cwd: .Some(home.cwd.clone()), provider: .None, model: .None, client_thread_id: .Some("  native-key  "), creation_key: .None,
+        }
+        let .ThreadStart(a) = route(home,.ThreadStart(options.clone()))? else { assert false; return }
+        assert a.thread.id != "native-key"
+        options.client_thread_id = .Some("native-key")
+        options.model = .Some("second")
+        let .ThreadStart(b) = route(home,.ThreadStart(options.clone()))? else { assert false; return }
+        assert a.thread.id == b.thread.id && a.thread.model == b.thread.model
+        let other = home.clone()
+        other.cwd = config.join(home.cwd,"neighbor")
+        std.sys.Fs.create_dir(other.cwd)?
+        options.cwd = .Some(other.cwd.clone())
+        let .ThreadStart(c) = route(other,.ThreadStart(options.clone()))? else { assert false; return }
+        assert c.thread.id != a.thread.id && c.thread.cwd == other.cwd
+        options.client_thread_id = .None
+        options.creation_key = .Some("${home.cwd}\0native-key")
+        assert (try route(other,.ThreadStart(options))).is_err()
     }
 }

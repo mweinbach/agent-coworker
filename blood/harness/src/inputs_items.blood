@@ -1,0 +1,94 @@
+/// A client receives text, small metadata and durable item ids. A replay must
+/// reproduce these without opening a file again, even if the upload has changed.
+///
+/// Unlike the Rust feed, annotations describe each attachment and named reference.
+/// They include no base64 payload, skill body, tool arguments or provider metadata.
+/// All dynamic names are values. The only Map keys are these fixed protocol keys.
+namespace harness
+
+priv const ACCEPTED_FILES: str = "coworkInputFiles"
+const ACCEPTED_TEXT_BYTES: str = "coworkTextBytes"
+
+priv fn ready_id(raw: Option<str>) -> Option<str> {
+    if raw is .Some(id) && !id.trim().is_empty() { .Some(id.clone()) } else { .None }
+}
+
+fn file_hint(f: Attachment, file: PreparedFile) -> std.json.Value {
+    let filename = if file.inline { staged_name(f.filename) } else { upload_name(f.filename) ?? "attachment.bin" }
+    loose.object([
+        ("type",loose.text("attachment")),("filename",loose.text(filename)),("path",loose.text(file.path)),
+        ("mimeType",loose.text(file.mime)),("sizeBytes",std.json.Value.Number { value: std.json.Number { text: "${file.size}" } }),
+        ("source",loose.text(if file.inline { "file" } else { "uploadedFile" })),
+        ("attached",loose.flag(file.media.is_some())),
+    ])
+}
+
+priv fn file_annotation(v: std.json.Value) -> Option<Map<str,std.json.Value>> {
+    if loose.text_at(v,"type") != .Some("attachment") { return .None }
+    let note = Map.new<str,std.json.Value>()
+    note.insert("type",loose.text("attachment"))
+    for key in ["filename", "mimeType", "path","source"] {
+        let .Some(s) = loose.text_at(v,key) else { return .None }
+        if s.len() > 4096 { return .None }
+        note.insert(key.clone(),loose.text(s))
+    }
+    if loose.count_at(v,"sizeBytes") is .Some(n) { note.insert("sizeBytes",std.json.Value.Number { value: std.json.Number { text: "$n" } }) }
+    if v.get_view("attached") is .Some(.Bool { value }) { note.insert("attached",loose.flag(value)) }
+    .Some(note)
+}
+
+priv fn accepted_annotations(user: inference.Message, refs: [protocol.TurnReference]) -> Option<Vec<Map<str,std.json.Value>>> {
+    let out: Vec<Map<str,std.json.Value>> = []
+    if user.provider_meta.extra.get_view(ACCEPTED_FILES) is .Some(.List { items }) && items.len() <= MAX_FILES {
+        for at in 0..items.len() { if file_annotation(items[at]) is .Some(note) { out.push(note) } }
+    }
+    if refs.len <= 32 {
+        for r in refs {
+            if r.name.len() > 512 || r.name.trim().is_empty() || bad_annotation_text(r.name) { continue }
+            let entry = Map.new<str,std.json.Value>()
+            entry.insert("type",loose.text("reference"))
+            entry.insert("kind",loose.text(if r.kind is .Skill { "skill" } else { "plugin" }))
+            entry.insert("name",loose.text(r.name.trim()))
+            out.push(move entry)
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The initial message uses the id of inference.TurnProjector's first UserMessage.
+/// A steering request with no client id gets its own request id to avoid an alias
+/// with the initial "new" item. The same item instance may be journaled and broadcast.
+pub fn accepted_item(
+    user: inference.Message, turn_id: str, client_id: Option<str>, steer_id: Option<str>, refs: [protocol.TurnReference],
+) -> protocol.TurnItem {
+    let client = ready_id(client_id)
+    let steer = ready_id(steer_id)
+    let key = client.clone() ?? steer.clone() ?? "new"
+    let text = input_text(user)
+    protocol.TurnItem.UserMessage {
+        id: "userMessage:${turn_id}:${key}", content: [protocol.TextPart { text }],
+        client_message_id: client, steer_request_id: steer, annotations: accepted_annotations(user,refs),
+    }
+}
+
+pub fn user_item(p: protocol.TurnStartParams, user: inference.Message, turn_id: str) -> protocol.TurnItem {
+    if p.references is .Some(refs) { accepted_item(user,turn_id,p.client_message_id,.None,refs) }
+    else { accepted_item(user,turn_id,p.client_message_id,.None,[]) }
+}
+
+pub fn steer_item(p: protocol.TurnSteerParams, user: inference.Message, turn_id: str, request_id: str) -> protocol.TurnItem {
+    if p.references is .Some(refs) { accepted_item(user,turn_id,p.client_message_id,.Some(request_id.clone()),refs) }
+    else { accepted_item(user,turn_id,p.client_message_id,.Some(request_id.clone()),[]) }
+}
+
+/// The model sees the client request and attachment notes together. References
+/// come only from the original request. A saved file called "@reports" is a file,
+/// never a request to load the project's reports skill.
+fn mention_text(user: inference.Message) -> str {
+    let text = input_text(user)
+    if user.provider_meta.extra.get_view(ACCEPTED_TEXT_BYTES) is .Some(raw) && raw.as_u64() is .Some(end) {
+        if end <= text.len() && end <= INPUT_BYTES && text.is_char_boundary(end) { return text[0..end].clone() }
+        return ""
+    }
+    text
+}

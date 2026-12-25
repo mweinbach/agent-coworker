@@ -1,34 +1,20 @@
-/// The browser token covers loopback too. Keep the public port on numeric loopback, check Host
-/// before routing and never reflect credentials from the process into an HTTP response.
+/// Each accepted connection has one request and exactly one home. Loopback is mandatory
+/// even for sidecars. Origin, Host and the per-listener UI token are checked before routing.
 namespace server
 
 bundle Socket = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
 
-priv fn one(req: model_http.Asked, key: str) -> Option<str> {
-    let current: Option<str> = .None
-    for (n, value) in req.headers {
-        if n == key {
-            if current.is_some() { return .None }
-            current = .Some(value.clone())
-        }
-    }
-    current
+struct Listener {
+    home: harness.Home,
+    reported: str,
+    since: u64,
+    port: u16,
+    token: str,
+    desktop: bool = false,
+    version: str = "0.1.0",
 }
 
-priv fn token_matches(a: str, b: str) -> bool {
-    if a.len() != b.len() || a.len() == 0 { return false }
-    let x: u8 = 0
-    for i in 0..a.len() { x |= a.byte(i) ^ b.byte(i) }
-    x == 0
-}
-
-priv fn authenticated(req: model_http.Asked, token: str) -> bool {
-    if one(req,"x-cowork-browser-token") is .Some(sent) { return token_matches(token, sent) }
-    if req.path != "/ws" { return false }
-    token_matches(req.query ?? "", "coworkBrowserToken=${token}")
-}
-
-priv fn tokens(line: str, key: str) -> bool {
+fn tokens(line: str, key: str) -> bool {
     for word in line.split(",") { if word.trim() == key { return true } }
     false
 }
@@ -37,57 +23,128 @@ fn send_text(c: model_http.Caller, data: str) -> bool needs { Socket } {
     c.frame(http.WS_OPCODE_TEXT, std.bytes.of_str(data))
 }
 
-priv fn answer(c: model_http.Caller, status: u16, body: str) needs { Socket } {
-    c.answer(status, [("Content-Type","application/json"),("Cache-Control","no-store")],std.bytes.of_str(body))
+fn answer(c: model_http.Caller, origin: str, status: u16, body: str) needs { Socket } {
+    let headers = cors_headers(origin)
+    headers.push(("Content-Type","application/json"))
+    c.answer(status, headers, std.bytes.of_str(body))
 }
 
-priv fn handle(mut c: model_http.Caller, port: u16, home: harness.Home, token: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, harness.Runtime } {
-    let .Some(req) = c.head() catch { model_http.BadRequest { status, .. } => { answer(c,status,""); return } } else { return }
-    let host = one(req,"host") ?? ""
-    if host != "127.0.0.1:${port}" && host != "localhost:${port}" { answer(c,403,""); return }
-    if req.headers.any({ h => h.0 == "origin" }) { answer(c,403,""); return }
-    if req.path == "/ws" && req.query.is_some() && !(req.query ?? "").starts_with("coworkBrowserToken=") { answer(c,400,""); return }
-    if !authenticated(req,token) { answer(c,401,""); return }
-    if req.path.starts_with("/cowork/fs/") { workspace(mut c,req,home); return }
-    if req.path == "/cowork/health" && req.method is .Get {
-        if (try harness.check(home)).is_err() { answer(c,503,"{}"); return }
-        answer(c,200,loose.object([("status",loose.text("ok")),("cwd",loose.text(home.cwd)),("db",loose.object([])),
-            ("journal",loose.object([("healthy",loose.flag(true))]))]).encode())
-        return
-    }
-    if req.path == "/rpc" && req.method is .Post {
-        let client = one(req,"x-cowork-client-id") ?? ""
-        if client.trim() == "" || client.len() > 256 { answer(c,400,""); return }
-        let body = c.body(2_097_152) catch { model_http.BadRequest { status, .. } => { answer(c,status,""); return } }
-        let raw = std.text.from_utf8(body) catch { std.Malformed { .. } => { answer(c,400,""); return } }
-        let .Some(response) = sticky.with_mutex({ mut peers => post(home,mut peers,client,raw) }) else {
-            answer(c,429,"")
+fn plain(c: model_http.Caller, origin: str, status: u16, body: str) needs { Socket } {
+    let headers = cors_headers(origin)
+    headers.push(("Content-Type","text/plain; charset=utf-8"))
+    c.answer(status, headers, std.bytes.of_str(body))
+}
+
+fn handle(mut c: model_http.Caller, s: Listener, sticky: std.sync.Shared<std.sync.Mutex<Clients>>,
+    controls: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, LiveEffects } {
+    let .Some(req) = c.head() catch { model_http.BadRequest { status, .. } => { plain(c,"",status,""); return } } else { return }
+    let origin = gate(req,s.port,s.token) catch {
+        AccessDenied { status, reason } => {
+            plain(c, if status == 403 { "" } else { one(req,"origin") ?? "" }, status, reason)
             return
         }
-        answer(c, if response == "" { 202 } else { 200 }, response)
+    }
+    if req.method is .Options { c.answer(204,preflight_headers(origin),[]); return }
+    if req.path.starts_with("/cowork/fs/") { workspace(mut c,req,s.home,origin); return }
+    if req.path == "/cowork/health" && req.method is .Get {
+        let healthy = (try harness.check(s.home)).is_ok()
+        let active = sticky.with_mutex({ mut peers => peers.live.len() })
+        answer(c,origin,if healthy { 200 } else { 503 },health(s,healthy,active))
         return
     }
-    if req.path != "/ws" || !(req.method is .Get) { answer(c,404,""); return }
-    let upgrade = std.text.ascii_lower_str(req.header("upgrade") ?? "")
-    let connection = std.text.ascii_lower_str(req.header("connection") ?? "")
-    let offered = req.header("sec-websocket-protocol")
-    let accept = http.websocket_accept_key(one(req,"sec-websocket-key") ?? "")
-    if !tokens(connection,"upgrade") || upgrade != "websocket" || one(req,"sec-websocket-version") != .Some("13") ||
-       accept == "" || (offered is .Some(line) && !tokens(line,"cowork.jsonrpc.v1")) {
-        answer(c,400,"")
+    if req.method is .Get && (req.path == "/cowork/workspaces" || (s.desktop && req.path == "/cowork/desktop/state")) {
+        let projects = sticky.with_mutex({ mut peers => peers.workspaces.clone() })
+        answer(c,origin,200,workspace_index(projects,req.path == "/cowork/desktop/state"))
         return
     }
-    if !c.upgrade(accept,offered.is_some()) { return }
-    let peer = Peer { selected: offered.is_some() }
+    if req.path.starts_with("/cowork/desktop/workspace/") && s.desktop && req.method is .Post {
+        lifecycle(mut c,req.path,origin,controls)
+        return
+    }
+    if req.path == "/rpc" {
+        if !(req.method is .Post) { plain(c,origin,405,"Method not allowed."); return }
+        let client = (one(req,"x-cowork-client-id") ?? "").trim()
+        if client == "" || client.len() > 256 { plain(c,origin,400,"Missing or invalid x-cowork-client-id header."); return }
+        let body = c.body(2_097_152) catch { model_http.BadRequest { status, .. } => { plain(c,origin,status,""); return } }
+        let .Some(raw) = http_frame(body) else { plain(c,origin,400,"Invalid JSON-RPC body."); return }
+        let .Some(response) = live_post(s.home,sticky,client,raw) else {
+            answer(c,origin,429,"")
+            return
+        }
+        answer(c,origin,if response == "" { 202 } else { 200 },response)
+        return
+    }
+    if req.path != "/ws" || !(req.method is .Get) { plain(c,origin,404,"Not found"); return }
+    let .Some(upgrade) = negotiation(req) else { plain(c,origin,400,"Invalid WebSocket upgrade or unsupported subprotocol."); return }
+    if !c.upgrade(upgrade.accept,upgrade.selected) { return }
+    let .Some(owner) = fresh_token() else { return }
+    defer agent_disconnect(owner)
+    let peer = Peer { selected: upgrade.selected, agent_owner: owner.clone() }
     let decoder = model_http.Messages.new()
-    conversations(mut c, mut decoder, home, mut peer, sticky)
+    conversations(mut c, mut decoder, s.home, mut peer, sticky)
+}
+
+/// Versioned envelopes are accepted on the HTTP transport alone. Decode strictly before
+/// allocating or touching a sticky client, and keep WS on the protocol's unmodified reader.
+fn http_frame(body: [u8]) -> Option<str> {
+    let .Ok(obj) = try std.json.Value.parse_bytes(body) else { return .None }
+    let .Object { keys, values } = obj else { return .None }
+    if keys.len() > 5 { return .None }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        for j in 0..i { if keys[j] == keys[i] { return .None } }
+        if keys[i] == "jsonrpc" {
+            if values[i].as_str() != .Some("2.0") { return .None }
+        } else {
+            out.push(keys[i], values[i])
+        }
+    }
+    let data = out.finish().encode()
+    if (try protocol.read(std.bytes.of_str(data))).is_err() { return .None }
+    .Some(data)
+}
+
+fn health(s: Listener, ok: bool, active: u64) -> str needs { std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now() - s.since) / 1_000_000
+    let zero = std.json.Value.from_u64(0)
+    loose.object([
+        ("ok",loose.flag(ok)), ("status",loose.text(if ok { "ok" } else { "degraded" })),
+        ("cwd",loose.text(s.reported)), ("version",loose.text(s.version)),
+        ("uptimeMs",std.json.Value.from_u64(elapsed)), ("activeSessions",std.json.Value.from_u64(active)),
+        ("db",loose.object([("ok",loose.flag(ok))])),
+        ("journal",loose.object([("healthy",loose.flag(ok)), ("backlog",zero.clone())])),
+        ("sendQueue",loose.object([("dropped",zero.clone()),("queued",zero)])),
+        ("startup",loose.object([("ready",loose.flag(true))])),
+    ]).encode()
+}
+
+struct Upgrade { accept: str, selected: bool }
+
+/// A browser can send several protocol lines. Choose our exact name if any line offers it.
+/// No offer is also legal. A caller offering only other names gets a 400 before upgrading.
+fn negotiation(req: model_http.Asked) -> Option<Upgrade> {
+    let upgrade = std.text.ascii_lower_str(one(req,"upgrade") ?? "")
+    let connection = std.text.ascii_lower_str(req.header("connection") ?? "")
+    if !tokens(connection,"upgrade") || upgrade != "websocket" || one(req,"sec-websocket-version") != .Some("13") { return .None }
+    let accept = http.websocket_accept_key(one(req,"sec-websocket-key") ?? "")
+    if accept == "" { return .None }
+    let offered = false
+    let selected = false
+    for (key,line) in req.headers {
+        if key == "sec-websocket-protocol" {
+            offered = true
+            if tokens(line,protocol.WEBSOCKET_SUBPROTOCOL) { selected = true }
+        }
+    }
+    if offered && !selected { return .None }
+    .Some(Upgrade { accept, selected })
 }
 
 priv fn conversations(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home,
-    mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, harness.Runtime } {
+    mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, harness.Runtime, LiveEffects } {
     loop {
         let .Some(raw) = next_input(mut c,mut decoder,home,mut peer,sticky) else { break }
-        let frames = serve_frame(home,mut peer,raw,sticky)
+        let frames = live_frame(home,mut peer,raw,sticky)
         for frame in frames {
             if !send_text(c,frame) {
                 if peer.pending is .Some(j) { abandon(home,j,sticky) }

@@ -7,7 +7,7 @@ priv fn offline_home() -> harness.Home {
 priv fn provider_read(method: str, params: str) -> protocol.Reply needs { std.sys.Clock } fails { protocol.Fault } {
     let body = std.json.Value.parse(params) catch { _ => fail protocol.Fault.new(-32603, "Bad test JSON.") }
     let request = protocol.Request.of("cowork/provider/${method}", .Some(body))?
-    provider_route(offline_home(), request, "workspace-id")? ?? fail protocol.Fault.new(-32601, "Unhandled method.")
+    offline_provider_route(offline_home(), request, "workspace-id")? ?? fail protocol.Fault.new(-32601, "Unhandled method.")
 }
 
 test "a scoped refresh returns the whole bundled catalog, with defaults and no live connections" {
@@ -99,6 +99,6 @@ test "every provider read rejects another workspace and leaves mutations for dis
         assert (try provider_read("capabilities/check", r#"{"provider":"bogus"}"#)) is .Err(protocol.Fault { code: -32602, .. })
         assert (try provider_read("capabilities/check", r#"{"threadId":"foreign"}"#)) is .Err(protocol.Fault { code: -32602, .. })
         let logout = protocol.Request.ProviderAuthLogout(protocol.CwdProviderParams { cwd: .None, provider: .Openai })
-        assert provider_route(offline_home(), logout, "workspace-id")?.is_none()
+        assert offline_provider_route(offline_home(), logout, "workspace-id")?.is_none()
     }
 }

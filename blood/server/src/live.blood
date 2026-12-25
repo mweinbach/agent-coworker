@@ -1,0 +1,77 @@
+/// Filesystem work for a peer, live logins, MCP handshakes and agent operations run
+/// outside the turn registry lock. Every transport still checks initialize and the
+/// typed protocol request before any service receives a call.
+namespace server
+
+bundle LiveEffects = { ProviderEffects, McpLive, RuntimeSettings, AgentPool, std.os.Libc }
+
+priv fn external_request(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home: harness.Home, peer: Peer, raw: str) -> Option<Vec<str>>
+    needs { LiveEffects } fails { protocol.Fault } {
+    if !peer.ready { return .None }
+    let .Ok(input) = try protocol.read(std.bytes.of_str(raw)) else { return .None }
+    if input is .Answer { id: .Text(key), answer } && !peer.http && agent_answer(peer.agent_owner,key,answer) {
+        return .Some([])
+    }
+    let .Request { id, method, params } = input else { return .None }
+    provider_params(method,params)?
+    let .Ok(typed) = try protocol.Request.of(method,params) else { return .None }
+    if typed is .TurnInterrupt(p) {
+        let root = sticky.with_mutex { mut clients => interrupt(mut clients,p) }
+        let stopped = interrupt_agent_work(p,root)
+        return .Some([protocol.answer(id,.TurnInterrupt(protocol.TurnInterruptResult { interrupted: .Some(stopped) }))])
+    }
+    if peer.http && typed is .ThreadFork(args) && args.prompt.is_some() {
+        fail harness.invalid("Use a WebSocket to give a fork its first turn.")
+    }
+    if !peer.http {
+        if subagent_route_for(home,typed,id,peer.agent_owner)? is .Some(frames) { return .Some(frames.clone()) }
+    } else {
+        // Sticky POST cannot hold a question open or own a deferred WebSocket reply.
+        if typed is .SessionAgentWait(_) | .SessionAgentSpawn(_) | .SessionAgentInputSend(_) | .SessionAgentResume(_) {
+            fail harness.invalid("Use a WebSocket to run or wait for an agent.")
+        }
+        if subagent_route(home,typed,id)? is .Some(frames) { return .Some(frames.clone()) }
+    }
+    if provider_route(home,typed,harness.workspace_session_id(home))? is .Some(value) {
+        return .Some([protocol.answer(id,value)])
+    }
+    if mcp_live_route(home,typed)? is .Some(value) { return .Some([protocol.answer(id,value)]) }
+    .None
+}
+
+fn control_frames(sticky: std.sync.Shared<std.sync.Mutex<Clients>>, home: harness.Home, peer: Peer, raw: str) -> Option<Vec<str>> needs { LiveEffects } {
+    external_request(sticky,home,peer,raw) catch { e => {
+        let .Ok(.Request { id, .. }) = try protocol.read(std.bytes.of_str(raw)) else { return .None }
+        .Some([protocol.refuse(.Some(id.clone()),e)])
+    } }
+}
+
+fn live_post(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>, client: str, raw: str)
+    -> Option<str> needs { LiveEffects } {
+    let current = sticky.with_mutex { mut peers => peers.peers.get_cloned(client) }
+    if current is .Some(peer) && control_frames(sticky,home,peer,raw) is .Some(frames) {
+        if frames.is_empty() { return .Some("") }
+        return .Some(frames[0].clone())
+    }
+    sticky.with_mutex { mut peers => post(home,mut peers,client,raw) }
+}
+
+fn live_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    -> Vec<str> needs { LiveEffects } {
+    if peer.ready && !peer.http && (try protocol.read(std.bytes.of_str(raw))) is .Ok(.Request { id,method: "thread/fork",params }) &&
+        (try protocol.Request.of("thread/fork",params)) is .Ok(.ThreadFork(p)) && p.prompt is .Some(prompt) {
+        let reply = fork_with_turn(home,p,prompt,peer.agent_owner) catch { error =>
+            return [protocol.refuse(.Some(id.clone()),error)]
+        }
+        follow(mut peer,reply.thread.id,reply.thread.last_event_seq)
+        return [protocol.answer(id,.ThreadFork(reply))]
+    }
+    if control_frames(sticky,home,peer,raw) is .Some(frames) { return frames.clone() }
+    serve_frame(home, mut peer, raw,sticky)
+}
+
+fn flush_agents(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    -> bool needs { Socket, harness.Disk, AgentPool } {
+    for frame in agent_events(home,mut peer,sticky) { if !send_text(c,frame) { return false } }
+    true
+}

@@ -160,7 +160,8 @@ fn Repl.prompt(mut s: Repl) -> Option<str> needs { Terminal, std.sys.Fs } fails 
     defer { if (try std.sys.Tty.restore(fd,mode)).is_err() { error_line("Could not restore the terminal.") } }
     output("\x1b[?2004h")
     defer output("\x1b[?2004l\r\n")
-    let columns = if (try std.sys.Tty.winsize(fd)) is .Ok(size) { size.cols.to_u64() } else { 80 }
+    let reported = if (try std.sys.Tty.winsize(fd)) is .Ok(size) { size.cols.to_u64() } else { 80 }
+    let columns = if reported == 0 { 80 } else { reported }
     let ed = Editor.at(s.history)
     loop {
         if !ed.paste { output(ed.render(columns)) }

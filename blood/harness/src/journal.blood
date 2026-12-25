@@ -164,9 +164,18 @@ pub fn receipts(home: Home, id: str, cursor: u64) -> Vec<str> needs { Disk } fai
 
 /// Provider and host notices are committed before delivery. Never store an approval request as
 /// an executable frame. Only the owner is allowed to answer it.
+/// These workspace notices lack a thread binding or hold a decision that belongs to one
+/// view. Stream them to the live owner. A committed session snapshot restores its state.
+pub fn persistable(method: str) -> bool {
+    method == "turn/started" || method == "turn/completed" || method == "item/started" ||
+    method == "item/completed" || method == "item/agentMessage/delta" || method == "item/reasoning/delta" ||
+    method == "serverRequest/resolved"
+}
+
 pub fn record(home: Home, thread: str, turn: str, data: str) -> u64 needs { Disk } fails { protocol.Fault } {
     let v = std.json.Value.parse(data) catch { _ => fail busy() }
     let .Some(method) = loose.string_at(v,"method") else { fail busy() }
+    if !persistable(method) { fail invalid("This notification is not a turn journal entry.") }
     let .Some(payload) = loose.member(v,"params") else { fail busy() }
     let event = entry(thread,turn,method,payload,config.now_iso())
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }

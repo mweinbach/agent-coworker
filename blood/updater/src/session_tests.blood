@@ -1,0 +1,205 @@
+/// Rust-signed feed and Rust-compressed inert fixture files built with a disposable test seed.
+/// No signing key is compiled into the desktop application or needed to run these tests.
+namespace updater
+
+const FULL_FEED: str = r#"{
+  "schema": 1,
+  "app": "cowork",
+  "artifact": "desktop",
+  "channel": "stable",
+  "sequence": 42,
+  "release": {
+    "version": "1.4.0",
+    "rollout_percent": 100,
+    "targets": {
+      "darwin-aarch64": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Cowork_1.4.0_aarch64.app.tar.zst",
+        "size": 168,
+        "sha256": "9eaeb2b55fbd13ae349262f24b225b4dbc9d256335f2eedd1d8264b1b8519887",
+        "signature": "KNSNx2U7/N8saf8XD/iXtrtHy/IYujbOJ4fG5zlqFq7ySCyXaHcIAf63xYIH7WgGyd7005QsHFsUPdRYOEsnDA=="
+      },
+      "linux-x86_64-appimage": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Cowork_1.4.0_x86_64.AppImage",
+        "size": 29,
+        "sha256": "10c8fc9547bf08875be2172c91f2f5c50e686545c8e8330e066d55922f4a6784",
+        "signature": "83SWQlYKuO4gtcwOfIE14BtQ+SHbf6uRTeu23XcC07Taluxdq+b4HirF2MrS6qyw9IzDrI1rUNvD4NvwTCw2AQ=="
+      },
+      "linux-x86_64-deb": {
+        "url": "https://github.com/mweinbach/agent-coworker/releases/download/v1.4.0/Cowork_1.4.0_amd64.deb",
+        "size": 36,
+        "sha256": "bb4f8795eab2c97b8207bf2edc2e640e7617d072254f19a63bffd43c257b5e86",
+        "signature": "lpG3NQHOlkk6wpCdc8dXbVZyFUvEnoCgfXadgeg7qlvUJDb859hPGjBYq6wQE4fD1Xg308h7cd8IIImc1AYnDQ=="
+      }
+    }
+  }
+}"#
+const MOCK_BUNDLE: str = "KLUv/WQADdUEAAQFQ293b3JrLmFwcC8AMDc1NTc3NzAAIDV1c3RhcgAwMENvbnRlbnRzMTE1NjVNYWNPUzI1MjcyMzM3MTQAIG1vY2sgZGVza3RvcCAxLjQuMAoaAIeR8YMAb6XBB5QVl+W0gA4FSNFBxkAfUGkQAUwgUH0HVBVEwRkIxANEHBKgwLdhYpDDSMy0lww3CUAAAAEA4L0GALcmkASZAsgk"
+priv const LOCAL_MAC: str = "darwin-aarch64"
+
+fn test_config() -> Config { Config { packaged: true, current_version: "1.3.5", target: LOCAL_MAC, public_key: FIXTURE_KEY } }
+fn bundle_bytes() -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(MOCK_BUNDLE,.Standard)? }
+fn asset(dir: str) -> str { join(dir,"Cowork_1.4.0_aarch64.app.tar.zst") }
+
+test "disabled policies do not touch the feed, invalid signatures are errors" {
+    let cfg = test_config()
+    assert initial(cfg).status == "idle"
+    assert version_banner("1.4.0") == "cowork 1.4.0 (stable)"
+    cfg.packaged = false
+    assert initial(cfg).status == "disabled"
+    assert check(cfg,"anything")?.plan.is_none()
+    cfg.packaged = true
+    for bad in ["", "not a key", std.enc.base64_str([0u8; 32],.Standard)] {
+        cfg.public_key = bad.clone()
+        assert check(cfg,"anything")?.state.status == "disabled"
+    }
+    cfg.public_key = FIXTURE_KEY
+    cfg.target = "absent"
+    assert check(cfg,FULL_FEED)?.state.status == "disabled"
+    cfg.target = LOCAL_MAC
+    assert (try check(cfg,"{}")).is_err()
+    assert (try check(cfg,FULL_FEED.replace("\"sequence\": 42","\"sequence\": 43"))).is_err()
+    assert (try check(cfg,FULL_FEED.replace("releases/download/v1.4.0/","releases/download/v2.0.0/"))).is_err()
+    assert (try check(cfg,FULL_FEED.replace("github.com","other.example"))).is_err()
+    assert check(cfg,FULL_FEED.replace("download/v1.4.0/", "download/desktop-rune-v1.4.0/"))?.plan.is_some()
+    assert (try check(cfg,FULL_FEED.replace("download/v1.4.0/", "download/desktop-rune-v1.4.1/"))).is_err()
+}
+
+test "SemVer precedence, equal build tags and invalid versions" {
+    let prereleases = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.2.0", "1.10.0"]
+    for i in 0..prereleases.len {
+        for j in 0..prereleases.len { assert is_newer(prereleases[j],prereleases[i])? == (j > i) }
+    }
+    for invalid in ["0", "1.0", "1.0.0-", "1..0", "01.2.3", "1.2.3-a..x", "1.2.3-01", "1.2.3+", "1.2.3+2+3", "18446744073709551616.1.0"] {
+        assert (try is_newer(invalid,"1.2.3")).is_err()
+    }
+    assert !is_newer("1.2.3+abc","1.2.3+xyz")?
+    let cfg = test_config()
+    cfg.current_version = "v1.4.0"
+    assert check(cfg,FULL_FEED)?.state.status == "up-to-date"
+    cfg.current_version = "1.4.1"
+    assert check(cfg,FULL_FEED)?.plan.is_none()
+}
+
+test "target selection, rollout, progress and release notes are bounded" {
+    let cfg = test_config()
+    let c = check(cfg,FULL_FEED)?
+    assert c.state.status == "available"
+    assert c.state.version == .Some("1.4.0") && c.state.available_version == .Some("1.4.0")
+    let .Some(plan) = c.plan else { assert false; return }
+    assert plan.file_name() == "Cowork_1.4.0_aarch64.app.tar.zst"
+    let progress = plan.progress(10,.Some(512))
+    assert progress.status == "downloading" && progress.downloaded_bytes == .Some(10)
+    assert progress.bytes_per_second == .Some(512) && progress.total_bytes == .Some(bundle_bytes()?.len())
+    assert plan.progress(9_000_000_000,.None).download_progress == .Some(100.0)
+    cfg.rollout_bucket = 52
+    let partial = FULL_FEED.replace("\"rollout_percent\": 100", "\"rollout_percent\": 52")
+    assert partial != FULL_FEED && check(cfg,partial)?.plan.is_none()
+    assert check(cfg,partial.replace("\"rollout_percent\": 52", "\"rollout_percent\": 52, \"required\": true"))?.plan.is_some()
+    assert release_notes(.Some("\n\t ")) == .None
+    assert release_notes(.Some("  שלום 🌟  ")) == .Some("שלום 🌟")
+    assert release_notes(.Some("🌟".repeat(9000))) == .Some("🌟".repeat(8192))
+    assert release_notes(.Some("x".repeat(8193))) == .Some("x".repeat(8192))
+}
+
+test "rollback and equivocation protection are per signed target and survive rebuilding the UI" {
+    let cfg = test_config()
+    let .Some(plan) = check(cfg,FULL_FEED)?.plan else { assert false; return }
+    let floor = plan.checkpoint()
+    cfg.floor = .Some(floor.clone())
+    assert check(cfg,FULL_FEED)?.plan.is_some()
+    floor.sequence += 1
+    cfg.floor = .Some(floor.clone())
+    assert (try check(cfg,FULL_FEED)).is_err()
+    floor.sequence -= 1
+    floor.sha256 = "0".repeat(64)
+    cfg.floor = .Some(floor.clone())
+    assert (try check(cfg,FULL_FEED)).is_err()
+    floor.target = "windows-x86_64"
+    cfg.floor = .Some(floor.clone())
+    assert (try check(cfg,FULL_FEED)).is_err()
+}
+
+test "signed dry run, staging, quit consent, authenticated mock install and rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("files")?
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.write(asset(dir),bundle_bytes()?)?
+        let cfg = test_config()
+        let .Some(plan) = check(cfg,FULL_FEED)?.plan else { assert false; return }
+        let before = std.sys.Fs.list(tmp.path())?
+        let stats = plan.dry_run(dir)?
+        assert stats.files == 1 && stats.bytes == 19
+        assert std.sys.Fs.list(tmp.path())? == before
+        let service = Session.new_in(tmp.path(),cfg)?
+        defer service.close()
+        let home = service.root()
+        assert home != tmp.path()
+        assert !service.install(.Approve)?
+        service.check_for_updates(FULL_FEED)?
+        assert service.view().status == "available"
+        assert service.stage(dir)? == stats
+        assert service.view().status == "downloaded" && service.view().download_progress == .Some(100.0)
+        let marker = join(home, "current/initial-version")
+        assert std.sys.Fs.read_text(marker)? == "1.3.5"
+        assert !service.install(.Cancel)?
+        assert service.view().status == "downloaded"
+        assert std.sys.Fs.read_text(marker)? == "1.3.5"
+        let bin_path = "Cowork.app/Contents/MacOS/Cowork"
+        std.sys.write_text(join(home,"stage/preview/${bin_path}"),"changed preview")?
+        assert service.install(.Approve)?
+        assert !service.install(.Approve)?
+        assert std.sys.Fs.read_text(join(home,"current/${bin_path}"))? == "mock desktop 1.4.0\n"
+        assert std.sys.Fs.read_text(join(home,"previous/initial-version"))? == "1.3.5"
+        assert service.view().current_version == "1.4.0"
+        assert !service.rollback(.Cancel)?
+        assert service.rollback(.Approve)?
+        assert !service.rollback(.Approve)?
+        assert std.sys.Fs.read_text(marker)? == "1.3.5"
+        assert !std.sys.Fs.exists(join(home,"current/${bin_path}"))?
+        assert service.high_water() == .Some(plan.checkpoint())
+        assert std.sys.Fs.read(asset(dir))? == bundle_bytes()?
+    }
+}
+
+test "wrong bytes before or after staging cannot replace the active tree" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let service = Session.new_in(tmp.path(),test_config())?
+        defer service.close()
+        let root = service.root()
+        service.check_for_updates(FULL_FEED)?
+        let bytes = bundle_bytes()?
+        bytes[8] ^= 0x80
+        std.sys.Fs.write(asset(tmp.path()),bytes)?
+        let bad: Option<Stats> = try service.stage(tmp.path())
+        assert bad.is_none() && service.view().status == "error"
+        assert !std.sys.Fs.exists(join(root,"stage"))?
+        std.sys.Fs.write(asset(tmp.path()),bundle_bytes()?)?
+        let _ = service.stage(tmp.path())?
+        std.sys.Fs.write(join(root,"stage/payload"),bytes)?
+        let changed: Option<bool> = try service.install(.Approve)
+        assert changed.is_none()
+        assert service.view().status == "error"
+        assert !std.sys.Fs.exists(join(root,"previous"))?
+        assert std.sys.Fs.read_text(join(root,"current/initial-version"))? == "1.3.5"
+        service.discard()?
+        assert service.view().status == "idle"
+    }
+}
+
+test "mock tree swap restores the original on a failed final rename" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let old = t.join("current")?
+        let back = t.join("backup")?
+        std.sys.Fs.create_dir(old)?
+        std.sys.write_text(t.join("current/file")?, "previous")?
+        assert (try swap(old,back,t.join("absent")?)).is_err()
+        assert std.sys.Fs.read_text(t.join("current/file")?)? == "previous"
+        assert !std.sys.Fs.exists(back)?
+    }
+}

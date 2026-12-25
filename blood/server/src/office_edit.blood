@@ -1,0 +1,242 @@
+/// The lightweight editor changes only the blocks the app named. The archive editor sends the
+/// whole file. Both use the same revision, writer and check of the original author's restrictions.
+namespace server
+
+priv const RESTRICTED_OFFICE: str = "The author restricted editing or signed this file. No changes were made."
+
+priv fn bad_office(message: str) -> protocol.OfficeOpenError { office_problem(.ParseError,message) }
+
+fn office_ext(path: str) -> str {
+    let suffix = office_files.extension_of(path)
+    std.text.ascii_lower_str("$suffix")
+}
+
+priv fn office_kind(path: str) -> protocol.OfficeKind fails { protocol.OfficeOpenError } {
+    match office_ext(path) {
+        "docx" | "docm" => .Word
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" => .Slides
+        _ => fail office_problem(.UnsupportedFormat,"Choose a .docx, .pptx, or .ppt file.")
+    }
+}
+
+priv fn parsed_office(move bytes: Vec<u8>, kind: protocol.OfficeKind) -> protocol.OfficeContent fails { protocol.OfficeOpenError } {
+    if bytes.len() > office_files.MAX_PACKAGE { fail office_problem(.TooLarge,OFFICE_LARGE) }
+    let content = office_previews.read_office(move bytes,kind) catch { office_previews.Error { message } => fail bad_office(message) }
+    let budget: u64 = OFFICE_WIRE_LIMIT - 65_536
+    for block in content.blocks {
+        let cost = wire.encode(block).len() + 1
+        if cost > budget { fail office_problem(.TooLarge,OFFICE_LARGE) }
+        budget -= cost
+    }
+    content
+}
+
+fn office_today() -> str needs { std.sys.Clock } {
+    let date = std.time.format_rfc3339(std.sys.Clock.wall())
+    if date.len() < 10 { return "" }
+    "${date[5..7]}/${date[8..10]}/${date[0..4]}"
+}
+
+priv fn open_slides(bytes: [u8]) -> presentations.Opened needs { std.sys.Clock } fails { protocol.OfficeOpenError } {
+    presentations.open(bytes,office_today()) catch { presentations.Error { message, .. } => fail bad_office(message) }
+}
+
+/// PowerPoint 97–2003 is read in its own format and edited only as a converted copy.
+priv fn for_blocks(move bytes: Vec<u8>, kind: protocol.OfficeKind, target: Option<str>) -> Vec<u8> needs {
+    std.sys.Clock
+} fails { protocol.OfficeOpenError } {
+    if kind != .Slides || !presentations.is_old(bytes) { return bytes }
+    let opened = open_slides(bytes)?
+    try {
+        if target is .Some(name) { opened.deck.set_file_kind(name)? }
+        opened.deck.save()?
+    } catch { office_files.Error { message } => fail bad_office(message) }
+}
+
+@derive(Copy)
+priv enum EditorAction { Read, Edit }
+
+/// Raw copies and wholesale replacement lack the engine's per-block permission check.
+priv fn inspect_package(bytes: [u8], kind: protocol.OfficeKind, action: EditorAction) -> u64 needs {
+    std.sys.Clock
+} fails { protocol.OfficeOpenError } {
+    if kind == .Word {
+        let word = documents.open(bytes) catch { documents.Error { message, .. } => fail bad_office(message) }
+        let limits = word.docx.restrictions()
+        if limits.is_signed { fail bad_office(RESTRICTED_OFFICE) }
+        if action is .Edit && (limits.protection.is_restricting() || limits.protection.write_password.is_some()
+            || limits.locked_controls > 0 || limits.protection.locks_theme || limits.protection.locks_quick_styles) {
+            fail office_problem(.WriteError,RESTRICTED_OFFICE)
+        }
+        return 1
+    }
+    let opened = open_slides(bytes)?
+    let guard = opened.deck.guard()
+    if guard.is_signed { fail bad_office(RESTRICTED_OFFICE) }
+    if action is .Edit && (guard.is_final || guard.password.is_some()) { fail office_problem(.WriteError,RESTRICTED_OFFICE) }
+    opened.slides.len()
+}
+
+priv fn editor_content(bytes: [u8], kind: protocol.OfficeKind, action: EditorAction) -> protocol.OfficeContent needs {
+    std.sys.Clock
+} fails { protocol.OfficeOpenError } {
+    let page_count = inspect_package(bytes,kind,action)?
+    protocol.OfficeContent { kind, page_count, blocks: [] }
+}
+
+priv fn load_office(ctx: tool_core.Context, p: protocol.OfficeOpenParams) -> protocol.OfficeOpenDone needs {
+    OfficeIo
+} fails { protocol.OfficeOpenError } {
+    let path = office_path(ctx,p.path)?
+    let prior = p.wants_file() && documents.is_older_name(path)
+    let kind: protocol.OfficeKind = if prior { .Word } else { office_kind(path)? }
+    let limit = if p.wants_file() { OFFICE_INLINE_LIMIT } else { office_files.MAX_PACKAGE }
+    let OfficeRead { data, version } = office_read(ctx,path,limit,limit)?
+    let file: Option<str> = .None
+    let content = if p.wants_file() {
+        let whole = editor_content(data,kind,.Read)?
+        if data.is_empty() { fail bad_office("The file is empty.") }
+        file = .Some(std.enc.base64_str(data,.Standard))
+        whole
+    } else {
+        parsed_office(for_blocks(data,kind,.None)?,kind)?
+    }
+    protocol.OfficeOpenDone.from_content(path,version,content,file)
+}
+
+fn office_open(ctx: tool_core.Context, p: protocol.OfficeOpenParams) -> protocol.OfficeOpenResult needs { OfficeIo } {
+    let result = try load_office(ctx,p)
+    match move result {
+        .Ok(content) => .Ok(content)
+        .Err(error) => .Failed { error }
+    }
+}
+
+/// Opening an edited package also checks that its declared format and its extension agree.
+/// A macro file can't silently become one without macros, or vice versa.
+priv fn fit_copy(bytes: [u8], kind: protocol.OfficeKind, destination: str) -> Vec<u8> fails { protocol.OfficeOpenError } {
+    if kind == .Word {
+        try {
+            let word = doc_files.Docx.open(bytes.to_vec())?
+            if word.set_file_kind(destination)? { word.save()? } else { bytes.to_vec() }
+        } catch { doc_files.Error { message } => fail office_problem(.UnsupportedFormat,message) }
+    } else {
+        try {
+            let deck = slide_files.Deck.open(bytes.to_vec())?
+            deck.set_file_kind(destination)?
+            deck.save()?
+        } catch { office_files.Error { message } => fail office_problem(.UnsupportedFormat,message) }
+    }
+}
+
+priv fn can_copy_as(source: str, destination: str, whole: bool) fails { protocol.OfficeOpenError } {
+    let old = office_ext(source)
+    let new = office_ext(destination)
+    let fits = if whole && documents.is_older_name(source) {
+        new == "docx" || new == "docm"
+    } else if whole && office_kind(source)? == .Slides {
+        office_kind(destination)? == .Slides && presentations.new_extension(new).is_none()
+    } else if presentations.new_extension(old) is .Some(modern) {
+        new == modern || new == modern.replace("x","m")
+    } else {
+        old == new
+    }
+    if !fits { fail office_problem(.UnsupportedFormat,"Keep the original file type or choose its modern equivalent.") }
+}
+
+priv fn receive_archive(raw: str, kind: protocol.OfficeKind, destination: str) -> (Vec<u8>,protocol.OfficeContent) needs {
+    std.sys.Clock
+} fails { protocol.OfficeOpenError } {
+    if raw.len() > ((OFFICE_INLINE_LIMIT + 2) / 3) * 4 { fail office_problem(.TooLarge,OFFICE_LARGE) }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(raw),.Standard) catch {
+        std.Malformed { .. } => fail bad_office("The edited file did not arrive whole.")
+    }
+    if decoded.len() > OFFICE_INLINE_LIMIT { fail office_problem(.TooLarge,OFFICE_LARGE) }
+    if presentations.is_old(decoded) || documents.is_convertible(decoded) { fail office_problem(.UnsupportedFormat,"Send a modern Office file.") }
+    let content = editor_content(decoded,kind,.Edit)?
+    let prepared = fit_copy(decoded,kind,destination)?
+    if prepared.len() > OFFICE_INLINE_LIMIT { fail office_problem(.TooLarge,OFFICE_LARGE) }
+    (prepared,content)
+}
+
+priv fn check_changes(p: protocol.OfficeSaveParams) fails { protocol.Fault } {
+    if p.expected_file_version.fingerprint.trim().is_empty() || p.expected_file_version.fingerprint.len() > 256 {
+        fail harness.invalid("Invalid expectedFileVersion fingerprint.")
+    }
+    if p.changes.len() > office_previews.MAX_BLOCKS { fail harness.invalid("Too many Office changes.") }
+    if p.file is .Some(file) && file.len() > ((OFFICE_INLINE_LIMIT + 2) / 3) * 4 {
+        fail harness.invalid(OFFICE_LARGE)
+    }
+    let total: u64 = 0
+    for change in p.changes {
+        if change.id.trim().is_empty() || change.id.len() > 128 { fail harness.invalid("Invalid Office block id.") }
+        if change.ranges is .Some(list) {
+            total += list.len()
+            if total > office_previews.MAX_RANGES { fail harness.invalid("Too many Office formatting ranges.") }
+        }
+    }
+    if p.slide_order is .Some(list) && list.len() > slide_files.MAX_SLIDES { fail harness.invalid("Too many slides.") }
+}
+
+priv fn save_archive(
+    ctx: tool_core.Context, p: protocol.OfficeSaveParams, mut state: OfficeState,
+) -> protocol.OfficeOpenDone needs { OfficeIo } fails { protocol.OfficeOpenError } {
+    let has_blocks = !p.changes.is_empty() || p.slide_order.is_some()
+    if p.file.is_some() && has_blocks { fail office_problem(.UnsupportedFormat,"Send either the edited file or a list of changes.") }
+    let target = p.save_as.is_some()
+    let separate = p.file.is_some() && target
+    let original = office_path(ctx,p.path) catch {
+        e => if separate && e.kind == .NotFound { office_destination(ctx,p.path)? } else { fail e }
+    }
+    let kind = if separate && documents.is_older_name(original) { protocol.OfficeKind.Word } else { office_kind(original)? }
+    let path = original.clone()
+    if p.save_as is .Some(name) {
+        path = office_destination(ctx,name)?
+        can_copy_as(original,path,p.file.is_some())?
+    }
+    let source: Option<tool_files.Snapshot> = .None
+    let (made,content) = if separate {
+        // A whole edited copy is independent of a deleted or externally changed source. Its
+        // destination must still be new and its bytes must pass the editor's format checks.
+        let .Some(file) = p.file else { fail bad_office(OFFICE_READ) }
+        receive_archive(file,kind,path)?
+    } else {
+        let (base,read) = office_source(ctx,original,p.expected_file_version,office_files.MAX_PACKAGE)?
+        source = .Some(base)
+        let same = !has_blocks && p.file.is_none() && !target
+        if !same {
+            if !target && kind == .Slides && (presentations.is_old(read.data) || presentations.new_extension(office_ext(original)).is_some()) {
+                fail office_problem(.UnsupportedFormat,"Save changes to an old presentation as a new .pptx file.")
+            }
+            let _ = inspect_package(read.data,kind,.Edit)?
+        }
+        if p.file is .Some(file) {
+            receive_archive(file,kind,path)?
+        } else {
+            let editable = for_blocks(read.data,kind,p.save_as)?
+            let made = if has_blocks {
+                office_previews.edit_office(editable,kind,p.changes,p.slide_order) catch {
+                    office_previews.Error { message } => fail bad_office(message)
+                }
+            } else { editable }
+            let content = parsed_office(made.clone(),kind)?
+            if same { return protocol.OfficeOpenDone.from_content(path,read.version,content,.None) }
+            (made,content)
+        }
+    }
+    // Decode and budget the new snapshot before publishing a single byte.
+    let version = office_publish(ctx,source,path,made)?
+    state.wrote(ctx,path,version)
+    protocol.OfficeOpenDone.from_content(path,version,content,.None)
+}
+
+fn office_save(ctx: tool_core.Context, p: protocol.OfficeSaveParams, mut state: OfficeState) -> protocol.OfficeOpenResult needs {
+    OfficeIo
+} fails { protocol.Fault } {
+    check_changes(p)?
+    let result = try save_archive(ctx,p,mut state)
+    match move result {
+        .Ok(updated) => .Ok(updated)
+        .Err(error) => .Failed { error }
+    }
+}

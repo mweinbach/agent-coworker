@@ -1,0 +1,71 @@
+/// Step 8 owns the services for one access snapshot. Intentional differences from Rust:
+/// - Re-entering from the VM, an MCP call or a provider program does not create another
+///   decision source, network grant, runtime or tool catalog. A key or URL is never read from
+///   model arguments. Secret input and launching an external browser remain unavailable.
+/// - The server owns verified runtime leases through suspension and joins. Commands are
+///   cleaned up before releasing the lease, including on a failed or interrupted turn.
+/// - The private home and workspace come from the outer session. There is no implicit login,
+///   custom provider endpoint, runtime install source or project trust supplied by a caller's JSON.
+namespace server
+
+/// State required by the transport's worker in addition to its caller's decision and agent
+/// layers. Shared server discovery, HTTP pools and sandbox storage belong to the whole process.
+pub bundle HostEffects = { harness.Runtime, harness.Delivery, harness.SteeringInput, RuntimeSettings }
+
+struct HostGrants {
+    provider: protocol.ProviderId,
+    model: str,
+    sample: bool = false,
+    keys: config.ToolApiKeys = config.ToolApiKeys {},
+    workflow: workflow_tools.Settings = workflow_tools.Settings { max_concurrent_agents: config.DEFAULT_WORKFLOW_AGENTS },
+}
+
+/// Keep the shell, clients and settings on the same grants even for a role that narrows
+/// its list after the user opens a session. Never manufacture a server when setup is absent.
+fn prepare_host(ctx: tool_core.Context, setup: Option<mcp.Setup>, env: std.sys.EnvMap) -> (tool_core.Context,Option<mcp.Setup>) {
+    let prepared = ctx.clone()
+    prepared.env = shell_env(ctx.home,ctx.cwd,env)
+    let .Some(m) = setup else { return (prepared,.None) }
+    // A root's implicit catalog is not a delegated grant. Child roles need a named list.
+    if (!ctx.is_root || !ctx.targets.is_empty() || ctx.strictness.scoped) && ctx.allowed_mcp_servers.is_none() {
+        return (prepared,.None)
+    }
+    if ctx.session_id.trim_view().is_empty() || ctx.cwd.trim_view().is_empty() || ctx.cowork_home.trim_view().is_empty() ||
+        m.dirs.working != ctx.cwd || m.dirs.user.root != ctx.cowork_home || !mcp_tools.access_enabled(ctx) {
+        return (prepared,.None)
+    }
+    // Stdio and HTTP servers may see only the isolated session environment. Server-specific
+    // options come from the saved server entry. The workspace cannot mark itself trusted.
+    let connected = m.clone()
+    connected.env = prepared.env.clone()
+    (prepared,.Some(connected))
+}
+
+/// Turn completion merges only validated host-generated UI items. A nested item already
+/// has its own projected id. Put it beside its parent program and retain the relative order
+/// of callbacks from different workers. Reject impersonation by a reused provider id.
+fn merge_host_items(mut items: Vec<protocol.TurnItem>, extras: Vec<protocol.TurnItem>) {
+    if extras.is_empty() { return }
+    let main = std.BTreeSet.new<str>()
+    for item in items { let _ = main.insert(item.id()) }
+    let nested = std.BTreeMap.new<str,Vec<u64>>()
+    let seen = std.BTreeSet.new<str>()
+    let other: Vec<u64> = []
+    for i in 0..extras.len() {
+        let id = extras[i].id()
+        if main.contains(id) || !seen.insert(id.clone()) { continue }
+        let parent = protocol.code_mode.parent_item_id(id)
+        if parent is .Some(p) && main.contains(p) {
+            let indices: Vec<u64> = nested.remove(p) ?? []
+            indices.push(i)
+            nested.insert(p.clone(),move indices)
+        } else { other.push(i) }
+    }
+    let merged: Vec<protocol.TurnItem> = []
+    for item in items {
+        merged.push(item.clone())
+        if nested.get_view(item.id()) is .Some(ids) { for k in 0..ids.len() { merged.push(extras[ids[k]].clone()) } }
+    }
+    for i in other { merged.push(extras[i].clone()) }
+    items = move merged
+}

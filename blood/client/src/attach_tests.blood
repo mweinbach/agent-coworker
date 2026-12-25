@@ -1,0 +1,14 @@
+namespace client
+
+test "local sidecar startup metadata can be attached without putting access in a URL" {
+    let o = Options { dir: "/tmp/isolated" }
+    let good = r#"{"type":"server_listening","wsUrl":"ws://127.0.0.1:4562/ws","browserAccessToken":"fixture"}"#
+    let settings = o.attached(good)?
+    assert settings.url == "ws://127.0.0.1:4562/ws" && !settings.url.contains("fixture")
+    assert settings.dir == o.dir && settings.token == "fixture"
+    assert (try settings.attached(good)).is_err()
+    let with_yolo = Options { dir: ".", yolo: true }
+    assert (try with_yolo.attached(good)).is_err()
+    assert (try o.attached(good.replace("127.0.0.1","invalid.example"))).is_err()
+    assert (try o.attached(good.replace("fixture", "wrong\\u0000truncated"))).is_err()
+}

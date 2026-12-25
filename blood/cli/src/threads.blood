@@ -13,7 +13,11 @@ fn Repl.connect(mut s: Repl, w: client.Worker) needs { SessionIo } fails { Error
         }
     }
     let resumed = false
-    if s.store.lookup(s.cwd) is .Some(id) {
+    if s.resume_target != "" {
+        let id = std.mem.take(mut s.resume_target)
+        s.adopt(w,id)?
+        resumed = true
+    } else if s.store.lookup(s.cwd) is .Some(id) {
         match (try s.adopt(w,id)) {
             .Ok(_) => resumed = true
             .Err(e) => {

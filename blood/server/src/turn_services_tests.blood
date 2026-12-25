@@ -1,0 +1,153 @@
+namespace server
+
+priv fn host_status() -> protocol.BudgetStatus {
+    protocol.BudgetStatus {
+        configured: true, stop_at_usd: .Some(4.0), warn_at_usd: .Some(3.0),
+        warning_triggered: false, stop_triggered: false, current_cost_usd: .Some(1.0),
+    }
+}
+
+priv layer SampleFixture: Sampling {
+    fn enabled() -> bool { true }
+    fn once(q: mcp_tools.Sample) -> Result<mcp_tools.Completion,str> {
+        .Ok(mcp_tools.Completion {
+            text: q.server.clone(), model: "local-model", stop_reason: "endTurn",
+            usage: protocol.TurnUsage { prompt_tokens: 17, completion_tokens: 7, total_tokens: 24, estimated_cost_usd: .Some(1.5) },
+        })
+    }
+}
+
+test "all tool costs share a turn budget and cannot be reset by a second model step" {
+    let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
+    defer free_ledger(move book)
+    provide { tool_core.NoHost, TurnBudget(book.share()), SampleFixture } {
+        provide { TurnSearch(config.ToolApiKeys {}), TurnWorkflow(workflow_tools.Settings { max_concurrent_agents: 3 }), OwnedMcp(.Openai,"local-model") } {
+            assert workflow_tools.Control.settings().max_concurrent_agents == 3
+            assert !workflow_tools.Control.budget().stop_triggered
+            assert mcp_tools.Session.can_sample() && !mcp_tools.Session.can_open_url()
+            assert !mcp_tools.Session.open_url("https://invalid.test")
+            workflow_tools.Control.record_cost(0.5)
+            assert workflow_tools.Control.budget().current_usd == 1.5
+            let req = mcp_tools.Sample { server: "test", system_prompt: .None, messages: [
+                mcp_tools.Message { assistant: false, text: "Hello" } ], max_tokens: 12, temperature: .None, stop_sequences: [] }
+            let .Ok(reply) = mcp_tools.Session.complete(req) else { assert false; return }
+            assert reply.text == "test"
+            mcp_tools.Session.charge("openai",reply.model,reply.usage)
+            assert ToolBudget.status().warning_triggered && !ToolBudget.status().stop_triggered
+            let usage = web_tools.SearchUsage {
+                call_id: "child", provider: "local-fixture", image: false, cost_usd: .Some(1.0), input_tokens: .None, output_tokens: .None,
+            }
+            assert web_tools.SearchHost.record(usage).is_ok()
+            assert workflow_tools.Control.budget().stop_triggered
+            assert mcp_tools.Session.budget() is .Some(b) && b.current_cost_usd == .Some(4.0) && b.stop_triggered
+            assert mcp_tools.Session.complete(req).is_err()
+            let updated = host_status()
+            updated.current_cost_usd = .Some(2.0)
+            book.with_mutex { mut t => t.update(updated) }
+            assert ToolBudget.status().current_cost_usd == .Some(5.0) && ToolBudget.status().stop_triggered
+            assert book.with_mutex({ mut t => t.additional }) == 3.0
+        }
+    }
+}
+
+test "unusable prices stop spending without writing a nonfinite charge" {
+    for bad in [-1.0f64,std.f64.INFINITY] {
+        let state = ToolLedger { model: host_status() }
+        state.charge(0.25)
+        state.charge(bad)
+        assert state.budget().stop_triggered && state.additional == 0.25
+        state.update(host_status())
+        assert state.budget().stop_triggered
+    }
+}
+
+test "workflow ownership distinguishes same-model id collisions, unknown names and foreign providers" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    let models = config_core.ModelsDevSnapshot.bundled()?
+    let foreign = specs.of(.Anthropic).default_model.clone()
+    assert workflow_origin(specs,models,.Anthropic,foreign) == .Local
+    assert workflow_origin(specs,models,.Openai,foreign) == .Foreign
+    assert workflow_origin(specs,models,.Openai,"offline.unknown") == .Unknown
+    assert workflow_origin(specs,models,.Openai,"\n ") == .Unknown
+}
+
+test "one session does not claim sampling or browser capabilities without matching host grants" {
+    let budget = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
+    defer free_ledger(move budget)
+    let form = host_value(r#"{"message":"Please reply","requestedSchema":{"type":"object","properties":{"code":{"type":"string","format":"password"}}}}"#)
+    let input = host_value(r#"{"messages":[{"role":"user","content":{"type":"text","text":"Hello"}}]}"#)
+    let replies = std.sync.Shared.new_mutex(Replies { results: [loose.text("Allow")] })
+    defer release_replies(move replies)
+    let ctx = tool_core.Context.local("/project","/fixture")
+    ctx.can_ask = true
+    ctx.provider = "openai"
+    ctx.model = "local-model"
+    provide { Scripted(replies.share()), Interactive("t","u"), TurnBudget(budget.share()), SampleFixture, std.tasks.PoolTasks } {
+        provide { OwnedMcp(.Openai,"local-model"), mcp_tools.ForCall(ctx) } {
+            assert mcp.Host.features().sampling && !mcp.Host.features().elicit_url
+            assert loose.string_at(mcp.Host.elicit("fixture",form),"action") == .Some("decline")
+            assert replies.with_mutex({ mut s => s.asked.is_empty() })
+            let .Ok(out) = mcp.Host.sample("fixture", input) else { assert false; return }
+            assert loose.string_at(out,"model") == .Some("local-model")
+            assert ToolBudget.status().current_cost_usd == .Some(2.5)
+            assert replies.with_mutex({ mut s => s.asked.len() }) == 1
+        }
+        ctx.can_ask = false
+        provide { OwnedMcp(.Openai,"local-model"), mcp_tools.ForCall(ctx) } {
+            assert !mcp.Host.features().sampling && !mcp.Host.features().elicit_form
+            assert mcp.Host.sample("fixture",input).is_err()
+            assert tool_core.Host.ask(host_value(r#"{"questions":[{"id":"private","question":"Enter your password","isSecret":true}]}"#)).is_err()
+            assert replies.with_mutex({ mut s => s.asked.len() }) == 1
+        }
+    }
+}
+
+test "an offline workflow shares live limits, emits terminal progress and keeps script arguments separate" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tool_files.FileSys, tool_core.NoHost, agent_tools.NoAgents } {
+        let tmp = std.r#test.TempDir.with_prefix("session-workflow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = config.canonicalize(tmp.path())
+        let ctx = tool_core.Context.local(config.join(dir,"work"),config.join(dir,"private"))
+        ctx.provider = "openai"
+        ctx.model = "local-model"
+        ctx.session_id = "fixture"
+        ctx.workflows_enabled = true
+        ctx.allowed_tools = .Some(["workflow"])
+        std.sys.Fs.make_dir_all(ctx.cwd)?
+        std.sys.Fs.make_dir_all(ctx.cowork_home)?
+        let frames = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer release_host_frames(move frames)
+        let sink = std.sync.Shared.new_mutex<HostEvents>(HostEvents { thread: ctx.session_id.clone(), turn: "turn" })
+        defer release_host_events(move sink)
+        let book = std.sync.Shared.new_mutex<ToolLedger>(ToolLedger { model: host_status() })
+        defer free_ledger(move book)
+        let program = r#"
+            export const meta = {name:"local-test", description:"fixture", phases:["local"]};
+            export default async function ({phase,log,args}) {
+                phase("local");
+                log("checkpoint reached");
+                return args.value;
+            }
+        "#
+        let args = loose.object([("script",loose.text(program)),("args",loose.object([
+            ("value",loose.text("workflow result")), ("maxConcurrentAgents",std.json.Value.from_u64(99)),
+        ]))])
+        provide { HostFrames(frames.share()) } {
+            provide { TurnHost(sink.share()), TurnBudget(book.share()) } {
+                provide { TurnWorkflow(workflow_tools.Settings { max_concurrent_agents: 2, run_timeout_ms: 5_000 }) } {
+                    let output = workflow_tools.run(ctx,"workflow",args)?
+                    assert loose.string_at(output.value(),"result") == .Some("workflow result")
+                    assert loose.count_at(output.value(),"agentCount") == .Some(0)
+                    assert workflow_tools.Control.settings().max_concurrent_agents == 2
+                    assert ToolBudget.status().current_cost_usd == .Some(1.0)
+                    let run_id = loose.string_at(output.value(),"runId") ?? ""
+                    assert run_id.starts_with("wf_")
+                    assert frames.with_mutex({ mut messages =>
+                        messages.any({ m => m.contains(run_id) && m.contains("checkpoint reached") && m.contains("completed") })
+                    })
+                    assert sink.with_mutex({ mut s => s.items.is_empty() && !s.failed })
+                }
+            }
+        }
+    }
+}

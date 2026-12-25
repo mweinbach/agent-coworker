@@ -7,13 +7,13 @@ priv fn test_workspace(base: str) -> harness.Home needs { std.sys.Fs } fails { s
     harness.Home { cwd, root: config.join(root, "home/.cowork"), provider: .Openai, model: "local" }
 }
 
-priv fn get_file(home: harness.Home, route: str, query: str) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+priv fn get_file(home: harness.Home, route: str, query: str) -> WorkspaceReply needs { WorkspaceIo, std.sys.Clock } fails { WorkspaceError } {
     workspace_request(home, model_http.Asked {
         method: .Get, path: "/cowork/fs/$route", query: .Some(query.clone()), headers: [],
     }, [])?
 }
 
-priv fn mkdir_request(home: harness.Home, json: str) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+priv fn mkdir_request(home: harness.Home, json: str) -> WorkspaceReply needs { WorkspaceIo, std.sys.Clock } fails { WorkspaceError } {
     workspace_request(home, model_http.Asked {
         method: .Post, path: "/cowork/fs/create-directory", query: .None, headers: [],
     }, std.bytes.of_str(json))?
@@ -21,7 +21,7 @@ priv fn mkdir_request(home: harness.Home, json: str) -> WorkspaceReply needs { W
 
 test "workspace explorer lists folders first and serves a bounded text read and binary preview" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-explorer")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -64,7 +64,7 @@ test "workspace explorer lists folders first and serves a bounded text read and 
 
 test "workspace refuses traversal, sibling prefixes, bad encoding and multi-component directory names" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-paths")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -91,7 +91,7 @@ test "workspace refuses traversal, sibling prefixes, bad encoding and multi-comp
 
 test "workspace links confer neither access nor metadata and cannot redirect mkdir" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
         let tmp = std.r#test.TempDir.with_prefix("cowork-links")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = test_workspace(tmp.path())?
@@ -120,5 +120,151 @@ test "workspace links confer neither access nor metadata and cannot redirect mkd
         std.sys.Fs.symlink(other,old)?
         assert (try create_directory(ctx,approved,"escaped")).is_err()
         assert (try std.sys.Fs.lstat("$other/escaped")).is_err()
+    }
+}
+
+priv fn mutate_entry(home: harness.Home, action: str, form: str) -> WorkspaceReply needs { WorkspaceIo, std.sys.Clock } fails { WorkspaceError } {
+    workspace_request(home, model_http.Asked {
+        method: .Post, path: "/cowork/fs/$action", query: .None, headers: [],
+    },std.bytes.of_str(form))?
+}
+
+test "workspace explorer moves single entries without overwriting and keeps trash in the pinned project" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, MoveSys, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-move")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        std.sys.write_text("${home.cwd}/first","one")?
+        std.sys.write_text("${home.cwd}/second","two")?
+        let rename = r#"{"path":"first","newName":"second"}"#
+        assert (try mutate_entry(home,"rename",rename)) is .Err(e) && e.status == 409
+        for name in ["first","second"] { assert std.sys.Fs.lstat("${home.cwd}/$name")?.kind == .File }
+        let done = mutate_entry(home,"rename",r#"{"path":"first","newName":"novel"}"#)?
+        assert done.status == 204 && !(try std.sys.Fs.lstat("${home.cwd}/first")).is_ok()
+        assert mutate_entry(home,"trash",r#"{"path":"novel"}"#)?.status == 204
+        assert (try std.sys.Fs.lstat("${home.cwd}/novel")).is_err()
+        assert std.sys.Fs.list("${home.cwd}/.cowork-trash")?.len() == 1
+        std.sys.Fs.create_dir("${home.cwd}/folder")?
+        assert mutate_entry(home,"rename",r#"{"path":"folder","newName":"renamed"}"#)?.status == 204
+        assert mutate_entry(home,"trash",r#"{"path":"renamed"}"#)?.status == 204
+        assert std.sys.Fs.list("${home.cwd}/.cowork-trash")?.len() == 2
+        for bad in [r#"{"path":".","newName":"no"}"#, r#"{"path":"second","newName":"../escape"}"#,
+            r#"{"path":"second","newName":"sub/path"}"#, r#"{"path":"second","newName":".cowork"}"#] {
+            assert (try mutate_entry(home,"rename",bad)).is_err()
+        }
+        assert (try mutate_entry(home,"trash",r#"{"path":".cowork-trash"}"#)).is_err()
+        assert (try mutate_entry(home,"trash",r#"{"path":"."}"#)).is_err()
+        assert (try std.sys.Fs.lstat("${home.cwd}/second")).is_ok()
+    }
+}
+
+test "workspace trash creation refuses an external alias without moving a source" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, MoveSys, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let outside = config.join(config.canonicalize(tmp.path()),"sibling")
+        std.sys.Fs.create_dir(outside)?
+        std.sys.Fs.symlink(outside,"${home.cwd}/.cowork-trash")?
+        std.sys.write_text("${home.cwd}/only","keep")?
+        assert (try mutate_entry(home,"trash",r#"{"path":"only"}"#)).is_err()
+        assert std.sys.Fs.lstat("${home.cwd}/only")?.len == 4 && std.sys.Fs.list(outside)?.is_empty()
+    }
+}
+
+test "workspace directory links encode the requested path and keep browser credentials out of the listing" {
+    let path = "/work"
+    let entry = WorkspaceEntry {
+        name: "a <b> 'Q' & \"D\" +.md", path: "$path/a <b> 'Q' & \"D\" +.md",
+        is_directory: false, is_hidden: true, size_bytes: .None, modified_at_ms: .None,
+    }
+    let body = listing(path,path,[entry])
+    assert !body.contains("<b>") && body.contains("&lt;b&gt;") && body.contains("&amp;")
+    assert body.contains("&quot;") && body.contains("&#39;") && body.contains("%2B.md")
+    assert !body.contains("coworkBrowserToken") && !body.contains("parent-link")
+    assert listing(path,"$path/docs",[]).contains("href=\"/cowork/fs/open?path=%2Fwork\"")
+    assert listing(path,"$path/docs",[]).contains("This directory is empty.")
+    assert listing(path,"/not-this-root",[]).contains("parent-link") == false
+    for suffix in ["html","htm","SVG","xml","xhtml"] {
+        let headers = download_headers("$path/untrusted.$suffix","")
+        assert headers.any({ pair => pair.0 == "Content-Disposition" && pair.1.starts_with("attachment;") })
+        assert headers.contains(("X-Content-Type-Options","nosniff"))
+    }
+}
+
+test "workspace descriptors preserve desktop ids and reject unknown switches without changing the requesting home" {
+    assert harness.project_id("") == "server-811c9dc5"
+    assert harness.project_id("/work") == "server-0f884e03"
+    assert harness.project_id("/tmp/文🧪") == "server-84b0dd25"
+    let home = harness.Home { cwd: "/work", root: "/profile/.cowork", provider: .Openai, model: "local" }
+    let clients = Clients { workspaces: [project(home.cwd),project("/secondary")] }
+    let .Some(.WorkspaceList(catalog)) = workspace_route(home,.WorkspaceList(protocol.NoParams {}),clients)? else { assert false; return }
+    assert catalog.active_workspace_id == .Some("server-0f884e03") && catalog.workspaces.len() == 2
+    let op = protocol.Request.WorkspaceSwitch(protocol.WorkspaceSwitchParams { workspace_id: catalog.workspaces[1].id.clone() })
+    let .Some(.WorkspaceSwitch(target)) = workspace_route(home,op,clients)? else { assert false; return }
+    assert target.path == "/secondary" && target.name == "secondary"
+    let bad = protocol.Request.WorkspaceSwitch(protocol.WorkspaceSwitchParams { workspace_id: "/secondary" })
+    assert (try workspace_route(home,bad,clients)) is .Err(e) && e.code == -32602
+    assert (try harness.check_scope(home,.Some(target.path.clone()))).is_err()
+    let left = workspace_route(home,.WorkspaceList(protocol.NoParams {}),clients)?
+    assert left is .Some(.WorkspaceList(items)) && items.active_workspace_id == catalog.active_workspace_id
+}
+
+test "workspace grants reject home overlap, links, duplicates and arbitrary siblings" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cowork-launch-grants")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = config.canonicalize(temp.path())
+        let dev = config.join(base,"dev")
+        let current = config.join(base,"work")
+        let neighbor = config.join(base,"other")
+        let pool = config.join(base,"approved")
+        let second = config.join(pool,"second")
+        for folder in [dev.clone(),current.clone(),neighbor.clone(),pool.clone(),second.clone(),config.join(second,"inside"),config.join(pool,".hidden")] {
+            std.sys.Fs.create_dir(folder)?
+        }
+        std.sys.Fs.symlink(neighbor,"$pool/escape")?
+        std.sys.Fs.symlink(second,"$pool/alias")?
+        let args = Args { cwd: current.clone() }
+        let .Some(single) = launch_roots(args,dev) else { assert false; return }
+        assert single.projects.len() == 1
+        assert (try approved_root(single,neighbor)).is_err()
+        args.allowed.push(second.clone())
+        let .Some(exact) = launch_roots(args,dev) else { assert false; return }
+        assert approved_root(exact,second)? == second
+        assert (try approved_root(exact,neighbor)).is_err()
+        args.allowed.push(second.clone())
+        assert launch_roots(args,dev).is_none()
+        args.allowed = []
+        args.container = .Some(pool.clone())
+        let .Some(group) = launch_roots(args,dev) else { assert false; return }
+        assert approved_root(group,second)? == second
+        for denied in [current.clone(),base.clone(),pool.clone(),dev.clone(),neighbor.clone(),"$pool/.hidden","$pool/escape","$pool/alias","$second/inside","$second/../second",".","/"] {
+            assert (try approved_root(group,denied)).is_err()
+        }
+        assert launch_roots(args,current).is_none()
+        assert launch_roots(args,base).is_none()
+        assert launch_roots(args,"$current/development").is_none()
+        assert launch_roots(args,"/").is_none()
+    }
+}
+
+test "workspace listing and preview refuse ambiguous controls and keep bounds independent of key spelling" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, MoveSys, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-query")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        std.sys.write_text("${home.cwd}/plain","plain")?
+        for query in [
+            "path=plain&ma%78Bytes=1&maxBytes=2", "path=plain&includeHidden=true&includeHidden=false",
+            "path=plain&%70ath=other","path=%00","path=plain&${"other=1&".repeat(65)}",
+            "path=${"x".repeat(32_769)}",
+        ] {
+            assert (try get_file(home,"preview",query)).is_err()
+        }
     }
 }

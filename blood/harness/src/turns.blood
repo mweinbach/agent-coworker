@@ -6,9 +6,13 @@ pub struct Job {
     pub record: storage.SessionRecord,
     pub id: str,
     pub message: str,
+    pub display: Option<str> = .None,
     pub replay: bool,
     pub current_status: str,
     pub no_tools: bool,
+    pub host_prompt: str = "",
+    pub user: Option<inference.Message> = .None,
+    pub references: Vec<protocol.TurnReference> = [],
 }
 
 /// Read the whole claim or none of it. Dropping a bad receipt or turn while rewriting
@@ -24,6 +28,8 @@ priv struct Receipt {
 struct TurnHistory {
     @wire.Json(name: "harnessTurns", max_items: 1024) turns: Vec<protocol.Turn>,
     @wire.Json(name: "harnessReceipts", max_items: 1024) receipts: Vec<Receipt>,
+    @wire.Json(name: "harnessRuntime", optional) runtime: Option<ProviderState> = .None,
+    @wire.Json(name: "harnessToolCalling", optional) tool_calling: Option<protocol.ToolCallingConfig> = .None,
     @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 16) max_steps: Option<u64> = .None,
 }
 
@@ -77,34 +83,14 @@ fn saved_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
     h.turns.clone()
 }
 
-priv fn initial(input: protocol.TurnStartInputs) -> str fails { protocol.Fault } {
-    match input {
-        .Text(s) => s.clone()
-        .List(parts) => {
-            let text: Vec<str> = []
-            for part in parts {
-                match part {
-                    .Text(p) => text.push(p.text.clone())
-                    .InputText(p) => text.push(p.text.clone())
-                    .InputText2 { text: t } => text.push(t.clone())
-                    _ => fail invalid("This session accepts text only.")
-                }
-            }
-            std.text.join(text,"\n")
-        }
-    }
-}
-
 /// A job includes its revision. Neither the language model nor a client can set it.
-pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk } fails { protocol.Fault } {
-    if p.retry.is_some() || p.references.is_some() { fail invalid("Turn references and retries aren't available here.") }
-    let message = initial(p.input)?
-    if message.trim() == "" { fail invalid("Missing user input") }
-    if message.len() > 256 * 1024 { fail invalid("The message is too long.") }
+pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if p.retry.is_some() { fail invalid("Turn retries aren't available here.") }
+    let input = decode_input(p.input)?.with_references(p.references)?
+    let message = input.text.clone()
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let row = require(mut db,home,p.thread_id)?
-    if !(row.data.provider is .Openai) { fail invalid("This offline server runs OpenAI Responses only.") }
     let .Some(history) = turn_history(row.data) else { fail invalid("Only intact sessions created by the Blood harness can run here.") }
     let key = p.client_message_id
     let disabled = p.tools is .Some(.Nothing)
@@ -118,38 +104,62 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk } fa
             return Job { current_status: history.status(old)?, record: row, id: old, message, replay: true, no_tools: disabled }
         }
     }
-    if home.endpoint.is_none() { fail invalid("Connect a loopback model to run a turn.") }
+    let _ = transport(home, row.data.provider)?
+    if usage(row)?.is_over() { fail invalid("Session budget reached.") }
     if row.data.has_pending_ask || row.data.has_pending_approval { fail invalid("There is a pending decision in this session.") }
     // Persist the claim before any side effect. Do not run a second call after a lost reply.
     // A crash after a tool but before its receipt needs recovery, not automatic execution.
-    let state = row.data.clone()
-    let used = system_prompt(row.data)?.len()
-    for v in state.messages {
-        used += v.encode().len()
-        if used > 16_777_216 { fail invalid("The thread is full.") }
+    // The replayable transcript can outgrow a request. Let prepare_history compact it,
+    // while bounding both the serialized receipt list and the canonical transcript.
+    if row.data.messages.len() >= MAX_HISTORY_MESSAGES || wire.encode<TurnHistory>(history).len() > 16_777_216 {
+        fail invalid("The thread is full.")
     }
-    if used + wire.encode<TurnHistory>(history).len() > 16_777_216 { fail invalid("The thread is full.") }
+    let left: u64 = 128 * 1024 * 1024
+    for v in row.data.messages {
+        let bytes = v.encode().len()
+        if bytes > left { fail invalid("The thread is full.") }
+        left -= bytes
+    }
+    let state = row.data.clone()
     if history.turns.len() >= 1024 || history.active() {
         fail invalid("The thread is full or already has a turn in progress.")
     }
     let id = fresh_id()?
     if key is .Some(k) { history.receipts.push(Receipt { client_id: k.clone(), hash: digest, turn_id: id.clone() }) }
-    history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [] })
-    history.store(mut state)?
+    let prepared = prepare_input_at(home,row.data,input,id)?
+    let initial = user_item(p,prepared.user,id)
+    history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [initial.clone()] })
+    history.store(mut state) catch { e => { prepared.discard(); fail e } }
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",
-        journal: [started(row.session_id,id,config.now_iso())?], data: state }
-    let .Some(revision) = db.save_session(claim,.Some(row.revision)) catch { _ => fail busy() } else { fail busy() }
+        journal: begin_entries(row.session_id,id,config.now_iso(),initial) catch { e => { prepared.discard(); fail e } }, data: state }
+    let .Some(revision) = (db.save_session(claim,.Some(row.revision)) catch { _ => {
+        prepared.discard()
+        fail busy()
+    } }) else {
+        prepared.discard()
+        fail busy()
+    }
+    let user = prepared.user.clone()
+    let message = input_text(user)
     let loaded = require(mut db, home, p.thread_id)?
     if loaded.revision != revision { fail busy() }
-    Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled }
+    Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled, user: .Some(user), references: input.references.clone() }
+}
+
+pub fn Job.prompt_frames(j: Job) -> Vec<protocol.Notice> {
+    if j.replay { return [] }
+    let .Some(history) = turn_history(j.record.data) else { return [] }
+    let .Some(first) = accepted(history,j.id) else { return [] }
+    user_notices(j.record.session_id,j.id,first)
 }
 
 pub fn Job.reply(j: Job) -> protocol.Reply {
     let prior: Vec<std.json.Value> = []
-    if j.replay {
+    {
         for t in saved_turns(j.record.data) {
             if t.id != j.id { continue }
             for item in t.items {
+                if !j.replay && !(item is .UserMessage { .. }) { continue }
                 if (try std.json.Value.parse(wire.encode<protocol.TurnItem>(item))) is .Ok(v) { prior.push(v) }
             }
             break
@@ -164,6 +174,10 @@ pub struct Finished {
     pub text: str,
     pub success: bool,
     pub interrupted: bool = false,
+    pub usage: Option<protocol.SessionUsage> = .None,
+    pub memory_cursor: Option<u64> = .None,
+    pub runtime: Option<ProviderState> = .None,
+    pub todos: Option<Vec<std.json.Value>> = .None,
     pub items: Vec<protocol.TurnItem> = [],
 }
 
@@ -187,7 +201,17 @@ pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protoco
     if !history.active() { fail busy() }
     let last = history.turns.len() - 1
     if history.turns[last].id != j.id { fail busy() }
-    history.turns[last].items = result.items.clone()
+    let saved: Vec<protocol.TurnItem> = []
+    if accepted(history,j.id) is .Some(prompt) { saved.push(prompt.clone()) }
+    for item in result.items {
+        if !saved.is_empty() && saved[0].id() == item.id() { continue }
+        saved.push(item.clone())
+    }
+    history.turns[last].items = move saved
+    history.runtime = if result.success && !result.interrupted { result.runtime.clone() } else { .None }
+    if result.usage is .Some(snapshot) { store_usage(mut s,snapshot)? }
+    if result.memory_cursor is .Some(at) { s.last_memory_generated_index = .Some(at) }
+    if result.todos is .Some(items) { s.todos = items.clone() }
     for message in result.messages {
         let raw = std.json.Value.parse(wire.encode<inference.Message>(message)) catch { _ => fail busy() }
         s.messages.push(raw)
@@ -204,6 +228,7 @@ pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protoco
 fn finish(
     mut db: storage.SessionDb, row: storage.SessionRecord, move data: storage.SessionData, move history: TurnHistory, status: str,
 ) needs { Disk } fails { protocol.Fault } {
+    if status != "completed" { history.runtime = .None }
     history.turns[history.turns.len()-1].status = status.clone()
     let ended = completed(row.session_id,history.turns[history.turns.len()-1].id,status)?
     history.store(mut data)?

@@ -1,0 +1,153 @@
+/// Child sessions keep the public methods and notices of the shipping server. Unlike the
+/// Rust controller an unowned child id and an absent child are both rejected before waiting.
+/// A model always gets the tool's JSON payload. The RPC client gets a typed acknowledgement
+/// and the associated notices, except for inspect, which returns the inspection directly.
+namespace server
+
+priv fn json_of<T: wire.Json>(value: T) -> std.json.Value fails { protocol.Fault } {
+    std.json.Value.parse(wire.encode<T>(value)) catch { _ => fail harness.busy() }
+}
+
+priv struct AgentReply {
+    response: protocol.Reply,
+    updates: Vec<protocol.Notice> = [],
+    value: std.json.Value = .Null,
+}
+
+priv fn with_status(home: harness.Home, parent: str, agent: protocol.AgentSnapshot, reply: protocol.Reply, spawn: bool)
+    -> AgentReply needs { harness.Disk } fails { protocol.Fault } {
+    let events: Vec<protocol.Notice> = []
+    if spawn {
+        events.push(.SessionAgentSpawned(protocol.SessionAgentSpawnedNotice { session_id: parent.clone(), agent: agent.clone() }))
+    } else {
+        events.push(.SessionAgentStatus(protocol.SessionAgentStatusNotice { session_id: parent.clone(), agent: agent.clone() }))
+    }
+    if spawn || agent.lifecycle_state == .Closed {
+        if (try harness.agent_list(home,parent)) is .Ok(s) { events.push(.SessionAgentList(s.clone())) }
+    }
+    AgentReply { response: reply.clone(), value: json_of<protocol.AgentSnapshot>(agent)?, updates: events }
+}
+
+priv fn agent_ops(home: harness.Home, typed: protocol.Request, owner: str, limits: harness.ChildLimits)
+    -> AgentReply needs { harness.Disk, AgentPool, std.tasks.Tasks } fails { protocol.Fault } {
+    match typed {
+        .SessionAgentSpawn(p) => {
+            let created = submit_spawn(home,p,limits,owner)?
+            with_status(home,p.thread_id,created,.SessionAgentSpawn(protocol.NoParams {}),true)?
+        }
+        .SessionAgentList(p) => {
+            let list = harness.agent_list(home,p.thread_id)?
+            let value = loose.object([("agents",json_of<Vec<protocol.AgentSnapshot>>(list.agents)?)])
+            AgentReply { response: .SessionAgentList(protocol.NoParams {}), value, updates: [.SessionAgentList(list)] }
+        }
+        .SessionAgentInputSend(p) => {
+            let status = submit_child_input(home,p,owner)?
+            with_status(home,p.thread_id,status,.SessionAgentInputSend(protocol.NoParams {}),false)?
+        }
+        .SessionAgentInspect(p) => {
+            let event = harness.inspect_child(home,p)?
+            let value = json_of<protocol.SessionAgentInspectEvent>(event)?
+            AgentReply { response: .SessionAgentInspect(protocol.SessionAgentInspectResult { event }), value }
+        }
+        .SessionAgentWait(p) => {
+            let data = wait_agents(home,p)?
+            let value = json_of<protocol.SessionAgentWaitResultNotice>(data)?
+            AgentReply { response: .SessionAgentWait(protocol.NoParams {}), updates: [.SessionAgentWaitResult(data)], value }
+        }
+        .SessionAgentClose(p) | .SessionAgentResume(p) => {
+            let close = typed is .SessionAgentClose(_)
+            let state = agent_lifecycle(home,p,close)?
+            let response: protocol.Reply = if close { protocol.Reply.SessionAgentClose(protocol.NoParams {}) } else { .SessionAgentResume(protocol.NoParams {}) }
+            let answer = with_status(home,p.thread_id,state,response,false)?
+            if !close { answer.updates.push(.SessionAgentList(harness.agent_list(home,p.thread_id)?)) }
+            answer
+        }
+        _ => fail harness.invalid("Unknown agent action.")
+    }
+}
+
+priv fn agent_profile_frames(home: harness.Home, typed: protocol.Request, id: protocol.FrameId)
+    -> Option<Vec<str>> needs { harness.Disk } fails { protocol.Fault } {
+    let .Some(result) = harness.profile_route(home,typed)? else { return .None }
+    let out: Vec<str> = [protocol.answer(id,result)]
+    match result {
+        .AgentProfilesUpsert(s) | .AgentProfilesDelete(s) | .AgentProfilesCopy(s) | .AgentProfilesWorkspaceAvailabilitySet(s) =>
+            out.push(protocol.announce(.AgentProfilesCatalog(s.event.clone())))
+        _ => {}
+    }
+    .Some(out)
+}
+
+fn subagent_route_for(home: harness.Home, typed: protocol.Request, id: protocol.FrameId, owner: str) -> Option<Vec<str>>
+    needs { harness.Disk, AgentPool, std.tasks.Tasks } fails { protocol.Fault } {
+    if agent_profile_frames(home,typed,id)? is .Some(frames) { return .Some(frames.clone()) }
+    if typed is .SessionAgentWait(p) { return .Some(defer_wait(home,owner,id,p)?) }
+    if !(typed is .SessionAgentSpawn(_) | .SessionAgentList(_) | .SessionAgentInputSend(_) |
+        .SessionAgentInspect(_) | .SessionAgentClose(_) | .SessionAgentResume(_)) { return .None }
+    let result = agent_ops(home,typed,owner,harness.local_limits(home))?
+    let frames: Vec<str> = [protocol.answer(id,result.response)]
+    for event in result.updates { frames.push(protocol.announce(event)) }
+    .Some(frames)
+}
+
+fn subagent_route(home: harness.Home, typed: protocol.Request, id: protocol.FrameId) -> Option<Vec<str>>
+    needs { harness.Disk, AgentPool, std.tasks.Tasks } fails { protocol.Fault } {
+    subagent_route_for(home,typed,id,"")?
+}
+
+priv fn action_path(action: agent_tools.AgentAction) -> str {
+    match action {
+        .Spawn => "spawn"
+        .List => "list"
+        .Send => "input/send"
+        .Wait => "wait"
+        .Inspect => "inspect"
+        .Resume => "resume"
+        .Close => "close"
+    }
+}
+
+/// The dispatcher already validated these fields. Rebuild the strict RPC shape, stripping
+/// host-only keys. The session id, target check and workflow suffix always come from the host.
+priv fn agent_method(request: agent_tools.AgentRequest) -> protocol.Request fails { protocol.Fault } {
+    let .Object { keys, values } = request.args else { fail harness.invalid("Invalid agent arguments.") }
+    if keys.len() != values.len() || keys.len() > 64 { fail harness.invalid("Invalid agent arguments.") }
+    let object = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] is "threadId" | "systemPromptSuffix" || values[i].is_null() { continue }
+        object.push(keys[i],values[i].clone())
+    }
+    object.push("threadId",loose.text(request.session_id))
+    let method = "cowork/session/agent/${action_path(request.action)}"
+    let typed = protocol.Request.of(method,.Some(object.finish()))?
+    if typed is .SessionAgentSpawn(checked) {
+        let p = checked.clone()
+        if !request.targets.is_empty() { p.target_paths = .Some(request.targets.clone()) }
+        p.system_prompt_suffix = request.system_prompt_suffix.clone()
+        return .SessionAgentSpawn(p)
+    }
+    typed
+}
+
+fn agent_bridge(home: harness.Home, caller: str, owner: str, req: agent_tools.AgentRequest)
+    -> std.json.Value needs { harness.Disk, AgentPool,std.tasks.Tasks } fails { protocol.Fault } {
+    if req.session_id != caller || caller.is_empty() { fail harness.invalid("Agent request is for another session.") }
+    let limits = harness.ChildLimits { policy: req.policy.clone(), strictness: req.strictness, read_only: req.read_only }
+    let typed = agent_method(req)?
+    if typed is .SessionAgentWait(options) {
+        let wait = options.clone()
+        // The model host asks for details by default. The public RPC remains opt-in.
+        if wait.include_final_message.is_none() { wait.include_final_message = .Some(true) }
+        if wait.include_report.is_none() { wait.include_report = .Some(true) }
+        typed = .SessionAgentWait(wait)
+    }
+    let result = agent_ops(home,typed,owner,limits)?
+    if !owner.is_empty() {
+        let shared = AgentPool.shared()
+        defer std.sync.Shared.release_mutex(move shared)
+        shared.with_mutex { mut q =>
+            for note in result.updates { let _ = q.tell(owner,protocol.announce(note)) }
+        }
+    }
+    result.value.clone()
+}

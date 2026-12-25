@@ -1,0 +1,39 @@
+/// Upload accepts the two base64 alphabets, a data URL prefix and whitespace like the Rust
+/// client. Bound the raw string before stripping whitespace or allocating the decoded buffer.
+/// The server's smaller transport frame limit applies first.
+namespace server
+
+priv const UPLOAD_BYTES: u64 = 100 * 1024 * 1024
+priv const UPLOAD_ENCODED: u64 = (UPLOAD_BYTES + 2) / 3 * 4
+
+fn upload_bytes(raw: str) -> Vec<u8> fails { protocol.Fault } {
+    if raw.len() > UPLOAD_ENCODED { fail harness.invalid("File too large (max 100MB)") }
+    let data = if (try raw.find(";base64,")) is .Ok(i) { raw[i+8..] } else { raw }
+    let cleaned = ""
+    for c in data.chars() {
+        if std.text.is_whitespace(c) { continue }
+        if c > 127 { fail harness.invalid("Invalid base64 payload.") }
+        if c == '-' { cleaned.push("+") } else if c == '_' { cleaned.push("/") } else { cleaned.push_char(c) }
+    }
+    if cleaned.is_empty() || cleaned.len() % 4 == 1 { fail harness.invalid("Invalid base64 payload.") }
+    if !cleaned.contains("=") {
+        while cleaned.len() % 4 != 0 { cleaned.push("=") }
+    }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(cleaned),.Standard) catch {
+        std.Malformed { .. } => fail harness.invalid("Invalid base64 payload.")
+    }
+    if bytes.len() > UPLOAD_BYTES { fail harness.invalid("File too large (max 100MB)") }
+    bytes
+}
+
+fn attachment_upload(home: harness.Home, p: protocol.SessionFileUploadParams, mut state: OfficeState) -> protocol.SessionFileUploadResult needs {
+    harness.Disk, OfficeIo
+} fails { protocol.Fault } {
+    harness.check_scope(home,p.cwd)?
+    let bytes = upload_bytes(p.content_base64)?
+    let (filename,path) = harness.write_upload(home,p.filename,bytes)?
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && st.nlink == 1 {
+        state.changed = .Some(.Changed { cwd: home.cwd.clone(), path: path.clone(), version: protocol.FileVersion.from_stat(st) })
+    }
+    protocol.SessionFileUploadResult { event: protocol.FileUploadedEvent { filename, path, session_id: .Some(harness.workspace_session_id(home)) } }
+}

@@ -1,0 +1,54 @@
+/// Only the authenticated server dispatcher calls these editor routes. Open-document sessions
+/// belong to the peer supplied by the transport, never to an id selected in request arguments.
+namespace server
+
+fn office_route(home: harness.Home, request: protocol.Request, mut state: OfficeState) -> Option<protocol.Reply> needs {
+    harness.Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    // Reusing a connection object after a workspace switch must not rebind open files.
+    let owner = harness.workspace_session_id(home)
+    if state.owner != owner { state = OfficeState { owner } }
+    state.changed = .None
+    provide { tool_core.NoHost } {
+        let ctx = office_context(home)
+        let response: protocol.Reply = match request {
+            .SessionFileUpload(p) => .SessionFileUpload(attachment_upload(home,p,mut state)?)
+            .WorkspaceDocumentOpen(p) => .WorkspaceDocumentOpen(canvas_open(ctx,p,mut state)?)
+            .WorkspaceDocumentRevision(p) => .WorkspaceDocumentRevision(canvas_revision(ctx,p,state)?)
+            .WorkspaceDocumentClose(p) => .WorkspaceDocumentClose(canvas_close(p,mut state)?)
+            .WorkspaceDocumentSave(p) => .WorkspaceDocumentSave(canvas_save(ctx,p,.None,mut state)?)
+            .WorkspaceDocumentSaveAs(p) => {
+                let save = protocol.DocumentSaveParams {
+                    document_id: p.document_id.clone(), generation: p.generation, edit_revision: p.edit_revision, content: p.content.clone(),
+                }
+                .WorkspaceDocumentSaveAs(canvas_save(ctx,save,.Some(p.path.clone()),mut state)?)
+            }
+            .WorkspaceSpreadsheetWorkbook(p) => {
+                harness.check_scope(home,p.cwd)?
+                .WorkspaceSpreadsheetWorkbook(office_workbook(ctx,p))
+            }
+            .WorkspaceSpreadsheetVersion(p) => {
+                harness.check_scope(home,p.cwd)?
+                .WorkspaceSpreadsheetVersion(office_sheet_version(ctx,p.path))
+            }
+            .WorkspaceSpreadsheetPatch(p) => {
+                harness.check_scope(home,p.cwd)?
+                .WorkspaceSpreadsheetPatch(office_patch(ctx,p,mut state)?)
+            }
+            .WorkspaceOfficeOpen(p) => {
+                harness.check_scope(home,p.cwd)?
+                .WorkspaceOfficeOpen(office_open(ctx,p))
+            }
+            .WorkspaceOfficeSave(p) => {
+                harness.check_scope(home,p.cwd)?
+                .WorkspaceOfficeSave(office_save(ctx,p,mut state)?)
+            }
+            .WorkspacePresentationPreview(p) => {
+                harness.check_scope(home,p.cwd)?
+                .WorkspacePresentationPreview(office_preview(ctx,p.path))
+            }
+            _ => return .None
+        }
+        .Some(response)
+    }
+}

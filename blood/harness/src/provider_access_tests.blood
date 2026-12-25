@@ -1,0 +1,91 @@
+namespace harness
+
+priv fn injected(key: str) -> config.ConnectionStore needs { std.sys.Clock } {
+    let s = config.ConnectionStore.empty()
+    s.services.insert("openai",config.StoredConnection {
+        service: .Openai, mode: .ApiKey, api_key: .Some(key.clone()), updated_at: config.now_iso(),
+    })
+    s
+}
+
+test "a local endpoint never inherits profile authority, credentials or an address from a model reference" {
+    provide { std.sys.Host } {
+        let h = Home { cwd: "/private", root: "/test", provider: .Openai, model: "local" }
+        assert (try transport(h,.Openai)).is_err()
+        h.profile = .Some(Profile { enabled: [.Openai], saved: .Some(injected("injected-fixture")) })
+        let target = access(h,.Openai)?
+        assert target.key == .Some("injected-fixture") && target.url.is_none()
+        target.wipe()
+        h.endpoint = .Some("http://127.0.0.1:9000/v1")
+        let mock = access(h,.Openai)?
+        assert mock.key == .Some("offline-loopback") && mock.url == h.endpoint
+        mock.wipe()
+        assert (try access(h,.Anthropic)).is_err()
+        assert (try access(h,.ClaudeSdk)).is_err()
+        for bad in [""," ","http://127.0.0.1:", "http://127.0.0.1:0","http://127.0.0.1:65536",
+            "http://127.0.0.1:12345@example.com","http://127.0.0.1:80?q=x","https://api.openai.com",
+            "http://127.0.0.1:3/../",r"http://127.0.0.1:3/\external","http://127.0.0.1:3/é"] {
+            h.endpoint = .Some(bad.clone())
+            assert (try access(h,.Openai)).is_err()
+        }
+    }
+}
+
+test "provider:model selection validates the selected profile and preserves model-internal colons" {
+    let h = Home { cwd: "/private", root: "/test", provider: .Openai, model: "local" }
+    assert (try selection(h,.Openai,.Some("anthropic"),.None)).is_err()
+    h.profile = .Some(Profile { enabled: [.Anthropic,.Bedrock] })
+    let (p,n) = selection(h,.Openai,.None,.Some("bedrock:amazon.nova-lite-v1:0"))?
+    assert p == .Bedrock && n == "amazon.nova-lite-v1:0"
+    assert (try selection(h,.Openai,.Some("anthropic"),.Some("openai:gpt-5.4"))).is_err()
+    let (a,m) = selection(h,.Openai,.Some("anthropic"),.None)?
+    assert a == .Anthropic && m != "local" && !m.is_empty()
+}
+
+test "typed session options cannot inject an endpoint, header or native tool policy" {
+    let settings = std.json.Value.parse(r#"{"openai":{"reasoningEffort":"high"}}"#)?
+    assert safe_patch(.Some(settings.clone()),.Openai)? == .Some(settings.clone())
+    let dangerous = std.json.Value.parse(r#"{"lmstudio":{"baseUrl":"http://127.0.0.1:1"}}"#)?
+    assert (try safe_patch(.Some(dangerous),.Lmstudio)).is_err()
+    for bad in [r#"{"openai":{"headers":{"foo":"bar"}}}"#,r#"{"openai":{"baseUrl":"https://example.com"}}"#,
+        r#"{"openai":{"apiKey":"x"}}"#,r#"{"__coworkNativeToolCalling":{}}"#,r#"{"bedrock":{"profile":"default"}}"#] {
+        assert (try safe_patch(.Some(std.json.Value.parse(bad)?),.Openai)).is_err()
+    }
+}
+
+test "new usage rows track one turn per id and resume after encoding" {
+    provide { std.sys.Host } {
+        let row = example_record()
+        let costs = usage(row)?
+        for i in 0..3 {
+            let _ = costs.record(inference.Step { turn_id: if i < 2 { "one" } else { "two" }, provider: .Openai, model: "gpt-5.4",
+                usage: protocol.TurnUsage {prompt_tokens: 3, completion_tokens: 4, total_tokens: 7} }) { _m => .None }
+        }
+        store_usage(mut row.data,costs.snapshot())?
+        let again = usage(row)?
+        assert again.snapshot().total_tokens == 21 && again.snapshot().total_turns == 2
+        row.session_id = "other"
+        assert (try usage(row)).is_err()
+    }
+}
+
+
+test "disabled or disconnected services and unprepared agent programs fail without discovery" {
+    provide { std.sys.Host } {
+        let h = Home { cwd: "/work", root: "/test", provider: .Openai, model: "draft" }
+        h.profile = .Some(Profile { enabled: [.ClaudeSdk,.CodexCli,.AntigravityAcp,.Bedrock,.Openai] })
+        let disabled: Vec<protocol.ProviderId> = [.ClaudeSdk, .CodexCli, .AntigravityAcp, .Openai, .Bedrock]
+        for id in disabled {
+            assert (try access(h,id)).is_err()
+        }
+        h.profile = .Some(Profile { saved: .Some(injected("unused")) })
+        assert (try access(h,.Openai)).is_err()
+        h.profile = .Some(Profile { enabled: [.ClaudeSdk,.CodexCli,.AntigravityAcp] })
+        h.endpoint = .Some("http://127.0.0.1:21")
+        let programs: Vec<protocol.ProviderId> = [.ClaudeSdk,.CodexCli,.AntigravityAcp]
+        for program in programs {
+            h.provider = program
+            assert (try access(h,program)).is_err()
+        }
+    }
+}

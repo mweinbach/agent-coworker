@@ -1,0 +1,228 @@
+/// Metadata is Rust's session-backups/<id>/metadata.json. The relative paths are
+/// checked each time, independently of their case or the integrity of the metadata.
+/// Directory snapshots from early Rust builds are read, new snapshots are tar.gz.
+namespace harness
+
+const MAX_BACKUP_ROWS: u64 = 1024
+const BACKUP_INDEX_FILE: str = "metadata.json"
+const ORIGINAL_TAR: str = "original.tar.gz"
+const CHECKPOINT_FOLDER: str = "checkpoints"
+
+@derive(wire.Json)
+struct BackupRef {
+    kind: protocol.OriginalSnapshotKind,
+    path: str,
+}
+
+@derive(wire.Json)
+struct SavedCheckpoint {
+    id: str,
+    index: u64,
+    created_at: str,
+    trigger: protocol.CheckpointTrigger,
+    changed: bool,
+    patch_bytes: u64,
+    fingerprint: str,
+    snapshot: BackupRef,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+enum BackupState { Active, Closed }
+
+@derive(wire.Json)
+struct BackupIndex {
+    version: u64 = 1,
+    session_id: str,
+    working_directory: str,
+    created_at: str,
+    state: BackupState = .Active,
+    @wire.Json(optional) closed_at: Option<str> = .None,
+    @wire.Json(optional) original_fingerprint: Option<str> = .None,
+    original_snapshot: BackupRef,
+    @wire.Json(max_items: 1024) checkpoints: Vec<SavedCheckpoint> = [],
+    @wire.Json(optional) title: Option<str> = .None,
+    @wire.Json(optional) provider: Option<str> = .None,
+    @wire.Json(optional) model: Option<str> = .None,
+    @wire.Json(optional) updated_at: Option<str> = .None,
+}
+
+fn backup_index_path(dir: str) -> str { config.join(dir,BACKUP_INDEX_FILE) }
+
+fn checkpoint_name(index: u64) -> str fails { protocol.Fault } {
+    if index == 0 || index > 999_999_999 { fail invalid("Invalid checkpoint index.") }
+    let number = "${index}"
+    let padding = "0000"
+    let start = std.num.min(number.len(),4)
+    "cp-${padding[start..4]}${number}"
+}
+
+/// A snapshot reference may be shared by several checkpoints. No record can name
+/// arbitrary files and no delete can target a directory above its own checkpoint.
+fn BackupRef.validate_backup(r: BackupRef) fails { protocol.Fault } {
+    let path = r.path
+    if path.is_empty() || path.len() > 512 || path.starts_with("/") || path.contains("\0") {
+        fail invalid("Invalid backup location.")
+    }
+    let parts = path.split("/")
+    if parts.len() > 2 { fail invalid("Invalid snapshot location.") }
+    for part in parts { if !managed_leaf(part) { fail invalid("Unsafe snapshot name.") } }
+    if parts.len() == 2 && parts[0] == CHECKPOINT_FOLDER && parts[1].starts_with("cp-") {
+        if r.kind == .TarGz && path.ends_with(".tar.gz") { return }
+        if r.kind == .Directory && !path.ends_with(".tar.gz") { return }
+    }
+    if (r.kind == .TarGz && path == ORIGINAL_TAR) || (r.kind == .Directory && path == "original") { return }
+    fail invalid("Unsupported snapshot reference.")
+}
+
+fn BackupIndex.validate_backup(meta: BackupIndex, id: str) fails { protocol.Fault } {
+    if meta.version != 1 || meta.session_id != id || meta.working_directory.trim().is_empty() ||
+        meta.created_at.is_empty() || meta.checkpoints.len() > MAX_BACKUP_ROWS {
+        fail invalid("Unrecognized backup metadata.")
+    }
+    meta.original_snapshot.validate_backup()?
+    let previous: u64 = 0
+    for cp in meta.checkpoints {
+        if cp.index <= previous || cp.id != checkpoint_name(cp.index)? || cp.fingerprint.len() != 64 ||
+            cp.created_at.is_empty() || (cp.trigger == .Initial && cp.index != 1) {
+            fail invalid("Invalid or duplicate saved checkpoint.")
+        }
+        cp.snapshot.validate_backup()?
+        previous = cp.index
+    }
+}
+
+fn read_backup_index(base: str, id: str) -> Option<BackupIndex> needs { ManagementFiles } fails { protocol.Fault } {
+    if !managed_leaf(id) || id.trim() != id { fail invalid("Invalid backup id.") }
+    let directory = config.join(base,id)
+    let path = backup_index_path(directory)
+    managed_path(base,path)?
+    let .Some(st) = managed_stat(path)? else { return .None }
+    if st.len == 0 || st.len > 4_194_304 { fail invalid("Invalid backup metadata length.") }
+    let text = managed_text(base,path,4_194_304)?
+    let meta = wire.parse<BackupIndex>(text) catch { _ => fail invalid("Invalid backup metadata.") }
+    meta.validate_backup(id)?
+    .Some(meta)
+}
+
+fn BackupIndex.commit(meta: BackupIndex, dir: str) needs { std.sys.Fs } fails { protocol.Fault } {
+    meta.validate_backup(meta.session_id)?
+    let path = backup_index_path(dir)
+    managed_path(dir,path)?
+    let json = wire.encode<BackupIndex>(meta)
+    if json.len() > 4_194_304 { fail invalid("Backup metadata is full.") }
+    config.write_text_atomic(path,json,.Some(0o600)) catch { _ => fail busy() }
+}
+
+fn BackupIndex.checkpoint_index(meta: BackupIndex, id: str) -> u64 fails { protocol.Fault } {
+    for i in 0..meta.checkpoints.len() {
+        if meta.checkpoints[i].id == id.trim() { return i }
+    }
+    fail invalid("Checkpoint not found.")
+}
+
+fn BackupRef.image(ref: BackupRef, dir: str) -> BackupImage needs { ManagementFiles } fails { protocol.Fault } {
+    ref.validate_backup()?
+    let path = config.join(dir,ref.path)
+    managed_path(dir,path)?
+    if ref.kind == .TarGz { return open_backup_snapshot(dir,ref.path)? }
+    let .Some(st) = managed_stat(path)? else { fail invalid("Snapshot is missing.") }
+    if !(st.kind is .Dir) { fail invalid("Snapshot is not a directory.") }
+    backup_workspace(path)?
+}
+
+fn BackupRef.verified_image(ref: BackupRef, dir: str, expected: Option<str>) -> BackupImage needs { ManagementFiles } fails { protocol.Fault } {
+    let im = ref.image(dir)?
+    if expected is .Some(digest) && im.fingerprint() != digest {
+        fail invalid("The saved snapshot does not match its recorded fingerprint.")
+    }
+    im
+}
+
+fn BackupRef.byte_count(ref: BackupRef, dir: str) -> Option<u64> needs { ManagementFiles } {
+    let path = config.join(dir,ref.path)
+    if (try managed_path(dir,path)).is_err() { return .None }
+    let .Ok(.Some(st)) = try managed_stat(path) else { return .None }
+    if ref.kind == .Directory && st.kind is .Dir {
+        let .Ok(bytes) = try backup_directory_bytes(path) else { return .None }
+        return .Some(bytes)
+    }
+    if !(st.kind is .File) || st.nlink != 1 || st.len > MAX_BACKUP_GZ { return .None }
+    .Some(st.len)
+}
+
+priv fn public_checkpoint(cp: SavedCheckpoint) -> protocol.BackupCheckpoint {
+    protocol.BackupCheckpoint {
+        id: cp.id.clone(), index: cp.index, created_at: cp.created_at.clone(), trigger: cp.trigger,
+        changed: cp.changed, patch_bytes: cp.patch_bytes,
+    }
+}
+
+fn backup_report(home: Home, dir: str, meta: BackupIndex, mut db: storage.SessionDb) -> protocol.WorkspaceBackup
+    needs { ManagementFiles } fails { protocol.Fault } {
+    let id = meta.session_id
+    let lifecycle: protocol.BackupLifecycle = if meta.state == .Closed { .Closed } else { .Active }
+    let title = meta.title.clone()
+    let provider = meta.provider.clone()
+    let model = meta.model.clone()
+    if db.is_deleted(id) catch { _ => fail busy() } { lifecycle = .Deleted }
+    else if (db.session(id) catch { _ => fail busy() }) is .Some(row) {
+        let active = require(mut db,home,id)?
+        if active.data.status is .Closed { lifecycle = .Closed }
+        title = .Some(row.data.title.clone())
+        provider = .Some(row.data.provider.text().clone())
+        model = .Some(row.data.model.clone())
+    } else { lifecycle = .Deleted }
+    let original = meta.original_snapshot.byte_count(dir)
+    let tracked = std.BTreeSet.new<str>()
+    tracked.insert(meta.original_snapshot.path.clone())
+    let extra: u64 = 0
+    let ready = original.is_some()
+    let checkpoints: Vec<protocol.BackupCheckpoint> = []
+    for cp in meta.checkpoints {
+        checkpoints.push(public_checkpoint(cp))
+        if tracked.contains(cp.snapshot.path) { continue }
+        tracked.insert(cp.snapshot.path.clone())
+        if cp.snapshot.byte_count(dir) is .Some(size) { extra += size } else { ready = false }
+    }
+    protocol.WorkspaceBackup {
+        target_session_id: id.clone(), lifecycle, title: .Some(title), provider: .Some(provider), model: .Some(model),
+        status: if ready { .Ready } else { .Failed },
+        working_directory: meta.working_directory.clone(), backup_directory: .Some(dir.clone()),
+        original_snapshot_kind: meta.original_snapshot.kind, original_snapshot_bytes: original,
+        checkpoint_bytes_total: .Some(extra), total_bytes: if original is .Some(base) && ready { .Some(base + extra) } else { .None },
+        checkpoints, created_at: meta.created_at.clone(), updated_at: meta.updated_at.clone() ?? meta.created_at.clone(),
+        closed_at: meta.closed_at.clone(), failure_reason: if ready { .None } else { .Some("Missing or unsafe archive.") },
+    }
+}
+
+fn read_backups(home: Home, base: str, mut db: storage.SessionDb) -> protocol.WorkspaceBackupsResult
+    needs { ManagementFiles } fails { protocol.Fault } {
+    let backups: Vec<protocol.WorkspaceBackup> = []
+    let count: u64 = 0
+    let remaining: u64 = 16 * 1024 * 1024
+    let old_dirs = std.BTreeSet.new<str>()
+    for name in managed_names(home.root,base,2048)? {
+        if !managed_leaf(name) || name.starts_with(".") { continue }
+        let path = backup_index_path(config.join(base,name))
+        if (try managed_path(home.root,path)).is_err() { continue }
+        let .Ok(.Some(s)) = try managed_stat(path) else { continue }
+        if !(s.kind is .File) || s.nlink != 1 || s.len == 0 || s.len > 4_194_304 { continue }
+        if s.len > remaining { fail invalid("Too much workspace backup metadata to display.") }
+        remaining -= s.len
+        let .Ok(.Some(meta)) = try read_backup_index(base,name) else { continue }
+        if meta.working_directory != home.cwd { continue }
+        count += meta.checkpoints.len()
+        if count > 10_000 || backups.len() >= 1000 { fail invalid("Too many workspace backups to display.") }
+        if meta.original_snapshot.kind == .Directory { let _ = old_dirs.insert(name.clone()) }
+        for cp in meta.checkpoints {
+            if cp.snapshot.kind == .Directory { let _ = old_dirs.insert("${name}/${cp.snapshot.path}") }
+        }
+        if old_dirs.len() > 16 { fail invalid("Too many legacy directory snapshots to inspect at once.") }
+        if (try backup_report(home,config.join(base,name),meta,mut db)) is .Ok(report) { backups.push(report.clone()) }
+    }
+    backups.sort_by { a,b => b.updated_at.cmp(a.updated_at) }
+    protocol.WorkspaceBackupsResult { event: protocol.WorkspaceBackupsEvent {
+        session_id: .Some(workspace_session_id(home)), workspace_path: home.cwd.clone(), backups,
+    } }
+}

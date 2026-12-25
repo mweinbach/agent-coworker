@@ -1,0 +1,224 @@
+namespace harness
+
+test "backup handles nested binary data and empty folders without reading protected workspace state" {
+    provide { std.sys.Host,tool_files.FileSys,tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-archive")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        for dir in ["a",".git",".cowork",".ModelScratchpad","empty"] {
+            std.sys.Fs.make_dir_all(config.join(home.cwd,dir))?
+        }
+        std.sys.write_text(config.join(home.cwd,".git/config"),"never archive")?
+        std.sys.write_text(config.join(home.cwd,".cowork/private"),"never archive")?
+        std.sys.write_text(config.join(home.cwd,".ModelScratchpad/data"),"temporary")?
+        std.sys.Fs.write(config.join(home.cwd,"a/b"),[0,255,0,1])?
+        let image = backup_workspace(home.cwd)?
+        assert image.files.len() == 3
+        let packed = image.pack()?
+        let read = unpack_backup(packed)?
+        assert read.files.len() == image.files.len() && read.fingerprint() == image.fingerprint()
+        assert read.files[1].path == "a/b" && read.files[1].contents == [0,255,0,1]
+        assert (try unpack_backup(packed[0..packed.len()-4])).is_err()
+        let copy = config.join(home.cwd,"sibling")
+        std.sys.Fs.symlink(config.join(home.root,"elsewhere"),copy)?
+        assert (try backup_workspace(home.cwd)).is_err()
+    }
+}
+
+test "untrusted archive paths, links and duplicate names are rejected before any write" {
+    for name in ["/other","../out","a/../../out","C:/file","keep/../outside",".cowork/config.json",".git/hooks/foo"] {
+        let w = tar.Writer.with_options(tar.Options.raw())
+        let bytes: Vec<u8> = []
+        w.write_entry(tar.Header.file(name,2),b"ok",mut bytes)?
+        w.finish(mut bytes)?
+        assert (try unpack_backup(std.compress.gzip.compress(bytes))).is_err()
+    }
+    let dup = tar.Writer.with_options(tar.Options.raw())
+    let twice: Vec<u8> = []
+    for key in ["print","PRINT"] { dup.write_entry(tar.Header.file(key,2),b"ok",mut twice)? }
+    dup.finish(mut twice)?
+    assert (try unpack_backup(std.compress.gzip.compress(twice))).is_err()
+    let link = tar.Writer.with_options(tar.Options.raw())
+    let linked: Vec<u8> = []
+    link.write_entry(tar.Header.symlink("linked","inside"),b"",mut linked)?
+    link.finish(mut linked)?
+    assert (try unpack_backup(std.compress.gzip.compress(linked))).is_err()
+}
+
+priv fn backup_list_rpc(h: Home) -> Vec<protocol.WorkspaceBackup> needs { Disk,tool_files.FileSys } fails { protocol.Fault } {
+    let .BackupsWorkspaceRead(state) = managed(h,.BackupsWorkspaceRead(protocol.CwdParams { cwd: .Some(h.cwd.clone()) }))?
+        else { fail busy() }
+    state.event.backups.clone()
+}
+
+test "checkpoint, deduplicate, compare saved snapshots, restore safely, delete checkpoints and remove entry" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("workspace-backups")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let target = protocol.CwdTargetSessionIdParams { cwd: .None, target_session_id: id.clone() }
+        assert backup_list_rpc(home)?.is_empty()
+        let file = config.join(home.cwd,"file.txt")
+        std.sys.write_text(file,"first")?
+        std.sys.Fs.make_dir_all(config.join(home.cwd,"empty"))?
+        let bad = target.clone()
+        bad.target_session_id = "../malformed"
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(bad.clone()))).is_err()
+        bad.target_session_id = "unknown"
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(bad.clone()))).is_err()
+        let .BackupsWorkspaceCheckpoint(initial) = managed(home,.BackupsWorkspaceCheckpoint(target.clone()))? else { assert false; return }
+        let first = initial.event.backups
+        assert first.len() == 1 && first[0].checkpoints.len() == 2 && first[0].checkpoints[0].trigger == .Initial
+        assert first[0].checkpoints[0].changed && !first[0].checkpoints[1].changed
+        assert first[0].checkpoints[1].patch_bytes == 0 && first[0].total_bytes == first[0].original_snapshot_bytes
+        let .Some(dir) = first[0].backup_directory else { assert false; return }
+        assert dir == config.join(config.join(home.root,"session-backups"),id)
+        let raw = config.read_text_bounded(config.join(dir,"metadata.json"),100_000)?
+        assert raw.contains("\"originalSnapshot\"") && raw.contains("\"tar_gz\"")
+        std.sys.write_text(file,"second")?
+        std.sys.write_text(config.join(home.cwd,"added"),"additional")?
+        std.sys.Fs.remove(config.join(home.cwd,"empty"))?
+        let .BackupsWorkspaceCheckpoint(saved) = managed(home,.BackupsWorkspaceCheckpoint(target.clone()))? else { assert false; return }
+        let cp = saved.event.backups[0].checkpoints
+        assert cp.len() == 3 && cp[2].changed && cp[2].id == "cp-0003"
+        assert cp[2].patch_bytes > 0
+        std.sys.write_text(file,"uncheckpointed")?
+        let delta = protocol.BackupsWorkspaceDeltaReadParams {
+            cwd: .None, target_session_id: id.clone(), checkpoint_id: cp[2].id.clone(),
+        }
+        let .BackupsWorkspaceDeltaRead(diff) = managed(home,.BackupsWorkspaceDeltaRead(delta.clone()))? else { assert false; return }
+        assert diff.event.counts.added == 1 && diff.event.counts.modified == 1 && diff.event.counts.deleted == 1
+        assert diff.event.files.len() == 3 && diff.event.baseline_label == "cp-0002"
+        assert diff.event.files[0].path == "added" && diff.event.files[1].path == "empty" && diff.event.files[2].path == "file.txt"
+        let restore = protocol.BackupsWorkspaceRestoreParams { cwd: .None, target_session_id: id.clone(), checkpoint_id: .Some("unknown") }
+        assert (try managed(home,.BackupsWorkspaceRestore(restore.clone()))).is_err()
+        assert backup_list_rpc(home)?[0].checkpoints.len() == 3
+        let other_id = managed_start(home)?
+        let concurrent = reserve(home,protocol.TurnStartParams {
+            thread_id: other_id, input: .Text("another turn"), references: .None, retry: .None, tools: .None, client_message_id: .None,
+        })?
+        restore.checkpoint_id = .None
+        assert (try managed(home,.BackupsWorkspaceRestore(restore.clone()))).is_err()
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(target.clone()))).is_err()
+        assert std.sys.Fs.read_text(file)? == "uncheckpointed"
+        save(home,concurrent,Finished { text: "", messages: [], success: false })?
+        let .BackupsWorkspaceRestore(back) = managed(home,.BackupsWorkspaceRestore(restore.clone()))? else { assert false; return }
+        assert std.sys.Fs.read_text(file)? == "first" && !std.sys.Fs.exists(config.join(home.cwd,"added"))?
+        assert std.sys.Fs.exists(config.join(home.cwd,"empty"))?
+        let safety = back.event.backups[0].checkpoints
+        assert safety.len() == 4 && safety[3].changed
+        restore.checkpoint_id = .Some(safety[3].id.clone())
+        let _ = managed(home,.BackupsWorkspaceRestore(restore))?
+        assert std.sys.Fs.read_text(file)? == "uncheckpointed"
+        let _ = managed(home,.BackupsWorkspaceDeleteCheckpoint(delta.clone()))?
+        assert backup_list_rpc(home)?[0].checkpoints.len() == 4
+        delta.checkpoint_id = "cp-0001"
+        assert (try managed(home,.BackupsWorkspaceDeleteCheckpoint(delta))).is_err()
+        let other = home.clone()
+        other.cwd = config.join(tmp.path(),"foreign")
+        std.sys.Fs.make_dir_all(other.cwd)?
+        assert backup_list_rpc(other)?.is_empty()
+        assert (try managed(other,.BackupsWorkspaceDeleteEntry(target.clone()))).is_err()
+        let .BackupsWorkspaceDeleteEntry(empty) = managed(home,.BackupsWorkspaceDeleteEntry(target.clone()))? else { assert false; return }
+        assert empty.event.backups.is_empty() && !std.sys.Fs.exists(dir)?
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(target))).is_err()
+    }
+}
+
+test "restore rejects malformed metadata or a corrupt archive before safety save and keeps the live tree unchanged" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let t = std.r#test.TempDir.with_prefix("backup-hostile-meta")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = management_fixture(t.path())?
+        let id = managed_start(home)?
+        let file = config.join(home.cwd,"workspace.md")
+        let target = protocol.CwdTargetSessionIdParams { cwd: .Some(home.cwd.clone()), target_session_id: id.clone() }
+        std.sys.write_text(file,"initial")?
+        let _ = managed(home,.BackupsWorkspaceCheckpoint(target.clone()))?
+        let .Some(dir) = backup_list_rpc(home)?[0].backup_directory else { assert false; return }
+        let index = backup_index_path(dir)
+        let metadata = config.read_text_bounded(index,200_000)?
+        let outside = config.join(t.path(),"elsewhere")
+        std.sys.write_text(outside,"private")?
+        std.sys.write_text(file,"edited")?
+        let p = protocol.BackupsWorkspaceRestoreParams { target_session_id: id.clone(), cwd: .None, checkpoint_id: .None }
+        std.sys.write_text(index,metadata.replace("original.tar.gz","../../../elsewhere"))?
+        assert (try managed(home,.BackupsWorkspaceRestore(p.clone()))).is_err()
+        assert (try managed(home,.BackupsWorkspaceDeleteEntry(target.clone()))).is_err()
+        assert std.sys.Fs.read_text(file)? == "edited" && std.sys.Fs.read_text(outside)? == "private"
+        std.sys.write_text(index,metadata)?
+        let tar = config.join(dir,"original.tar.gz")
+        let good = std.sys.Fs.read(tar)?
+        std.sys.Fs.write(tar,[0,0,0,0,0,0])?
+        assert (try managed(home,.BackupsWorkspaceRestore(p.clone()))).is_err()
+        assert std.sys.Fs.read_text(file)? == "edited"
+        assert config.read_text_bounded(index,200_000)? == metadata
+        // The replacement gzip, tar headers, members and modes are all valid.
+        // Only the recorded digest tells us this is the wrong backup.
+        std.sys.Fs.write(tar,BackupImage {}.pack()?)?
+        assert (try managed(home,.BackupsWorkspaceRestore(p.clone()))).is_err()
+        assert std.sys.Fs.read_text(file)? == "edited"
+        assert config.read_text_bounded(index,200_000)? == metadata
+        std.sys.Fs.write(tar,good)?
+        let guard = config.join(home.cwd,".restore-rollback-pending")
+        std.sys.Fs.make_dir_all(guard)?
+        std.sys.write_text(config.join(guard,"saved"),"retain")?
+        assert (try managed(home,.BackupsWorkspaceRestore(p.clone()))).is_err()
+        assert (try managed(home,.BackupsWorkspaceDeleteEntry(target.clone()))).is_err()
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(target))).is_err()
+        assert std.sys.Fs.read_text(file)? == "edited" && std.sys.Fs.read_text(config.join(guard,"saved"))? == "retain"
+        assert config.read_text_bounded(index,200_000)? == metadata
+    }
+}
+
+test "a failed second rename during restore reverses the first and retains unrelated protected state" {
+    provide { std.sys.Host, tool_files.FileSys, tool_core.NoHost } {
+        let t = std.r#test.TempDir.with_prefix("backup-failed-swap")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = management_fixture(t.path())?
+        let guard = config.join(home.cwd,".restore-rollback-testing")
+        let after = config.join(guard,"after")
+        let before = config.join(guard,"before")
+        let a = config.join(home.cwd,"a")
+        let z = config.join(home.cwd,"z")
+        std.sys.write_text(a,"one")?
+        std.sys.write_text(z,"two")?
+        let old = backup_workspace(home.cwd)?
+        std.sys.Fs.make_dir_all(before)?
+        std.sys.Fs.make_dir_all(after)?
+        // Occupying z in the private recovery tree forces a failure after moving a.
+        std.sys.write_text(config.join(before,"z"),"do not overwrite")?
+        let step = RestoreStage { root: home.cwd.clone(), disposable: guard.clone(), before, after }
+        assert (try install_restore(step,old,BackupImage {})).is_err()
+        assert std.sys.Fs.read_text(a)? == "one" && std.sys.Fs.read_text(z)? == "two"
+        assert !std.sys.Fs.exists(guard)?
+    }
+}
+
+test "a workspace-owned backup survives deletion of the source thread and restores without resurrecting a tombstone" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("deleted-backup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let file = config.join(home.cwd,"version")
+        std.sys.write_text(file,"old")?
+        let target = protocol.CwdTargetSessionIdParams { cwd: .None, target_session_id: id.clone() }
+        let _ = managed(home,.BackupsWorkspaceCheckpoint(target.clone()))?
+        let _ = managed(home,.SessionDelete(protocol.SessionDeleteParams {
+            cwd: .None, target_session_id: id.clone(), if_archived_at: .None,
+        }))?
+        assert backup_list_rpc(home)?[0].lifecycle == .Deleted
+        std.sys.write_text(file,"new")?
+        let _ = managed(home,.BackupsWorkspaceCheckpoint(target.clone()))?
+        let params = protocol.BackupsWorkspaceRestoreParams { cwd: .None, target_session_id: id.clone(), checkpoint_id: .None }
+        let .BackupsWorkspaceRestore(reply) = managed(home,.BackupsWorkspaceRestore(params))? else { assert false; return }
+        assert reply.event.backups[0].lifecycle == .Deleted && std.sys.Fs.read_text(file)? == "old"
+        let _ = managed(home,.BackupsWorkspaceDeleteEntry(target.clone()))?
+        assert (try managed(home,.BackupsWorkspaceCheckpoint(target))).is_err()
+        let db = management_db(home)?
+        defer storage.SessionDb.close(move db)
+        assert db.is_deleted(id)? && db.session(id)?.is_none()
+    }
+}

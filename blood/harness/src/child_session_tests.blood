@@ -1,0 +1,108 @@
+namespace harness
+
+fn agent_parent_fixture(home: Home) -> str needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let .ThreadStart(created) = route(home,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail invalid("Expected a new thread.") }
+    created.thread.id.clone()
+}
+
+fn worker_params(parent: str) -> protocol.SessionAgentSpawnParams fails { protocol.Fault } {
+    wire.decode<protocol.SessionAgentSpawnParams>(loose.object([
+        ("threadId",loose.text(parent)), ("message",loose.text("Run offline tests.")), ("role",loose.text("worker")),
+        ("nickname",loose.text("Tester")), ("taskType",loose.text("verify")),
+    ])) catch { _ => fail invalid("Bad spawn fixture.") }
+}
+
+test "reserve and finish real child turns, enforce parent ownership and disallow nested children" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-session")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        check(home)?
+        let parent = agent_parent_fixture(home)?
+        let foreign = agent_parent_fixture(home)?
+        let p = worker_params(parent)?
+        let job = spawn_child(home,p,local_limits(home))?
+        let agent = agent_snapshot(job.record)?
+        let id = job.record.session_id.clone()
+        assert agent.agent_id == id && agent.parent_session_id == parent && agent.depth == 1
+        assert agent.role == .Worker && agent.busy && agent.execution_state == .Running
+        assert wire.parse<protocol.AgentSnapshot>(wire.encode<protocol.AgentSnapshot>(agent))?.title == "Tester"
+        assert (try child_record(home,foreign,id)).is_err()
+        assert (try child_record(home,parent,parent)).is_err()
+        assert (try spawn_child(home,worker_params(id)?,local_limits(home))).is_err()
+        assert agent_list(home,parent)?.agents.len() == 1
+        let more = protocol.SessionAgentInputSendParams { thread_id: parent.clone(), agent_id: id.clone(), message: "Verify again.", interrupt: .None }
+        let ids = protocol.ThreadIdAgentIdParams { thread_id: parent.clone(), agent_id: id.clone() }
+        assert (try send_child(home,more)).is_err()
+        assert (try set_child_closed(home,ids,true)).is_err()
+        let loaded = load_child_job(home,ChildClaim { parent: parent.clone(), agent: id.clone(), turn: job.id.clone(), message: job.message.clone() })?
+        assert loaded.record.revision == job.record.revision && loaded.id == job.id
+        let text = r#"Done. <agent_report>{"status":"completed","summary":"Tests passed"}</agent_report>"#
+        let result = Finished {
+            text: text.clone(), success: true,
+            messages: [message("assistant",.Assistant,.Text { text: text.clone() })],
+            items: [protocol.TurnItem.AgentMessage { id: "result", text: text.clone(), annotations: .None }],
+        }
+        save(home,job,result)?
+        assert (try save(home,job,result)).is_err()
+        let inspected = inspect_child(home,ids)?
+        assert inspected.latest_assistant_text == .Some(text.clone()) && inspected.report_valid
+        assert inspected.report_required && inspected.report_found && inspected.report_block_count == 1
+        assert !inspected.agent.busy && inspected.agent.execution_state == .Completed
+        assert inspected.parsed_report is .Some(report) && report.summary == "Tests passed"
+        assert set_child_closed(home,ids,true)?.lifecycle_state == .Closed
+        assert agent_list(home,parent)?.agents.is_empty()
+        assert (try send_child(home,more)).is_err()
+        assert set_child_closed(home,ids,false)?.lifecycle_state == .Active
+        let next = send_child(home,more)?
+        assert next.history()?.len() == 1
+        assert (try save(home,job,result)).is_err()
+        recover_children(home)?
+        recover_children(home)?
+        assert (try load_child_job(home,ChildClaim { parent: parent.clone(), agent: id.clone(), turn: next.id.clone(), message: next.message.clone() })).is_err()
+        let stopped = child_status(home,parent,id)?
+        assert !stopped.busy && stopped.execution_state == .Errored
+        assert inspect_child(home,ids)?.latest_assistant_text == .Some(text.clone())
+    }
+}
+
+test "child report inspection prefers the last explicit footer and never accepts a later invalid one" {
+    let good = r#"{"status":"blocked","summary":"Missing data"}"#
+    let bad = r#"{"status":"completed","summary":"   "}"#
+    let full = "<agent_report>$bad</agent_report>\n<AGENT_REPORT>$good</AGENT_REPORT>"
+    let (n,report,note) = report_footer(.Some(full.clone()),true)
+    assert n == 2 && report is .Some(r) && r.status == .Blocked && note.is_some()
+    let (m,b,why) = report_footer(.Some("$full<agent_report>$bad</agent_report>"),true)
+    assert m == 3 && b.is_none() && why.is_some()
+    let (_,old,_) = report_footer(.Some("text \n```json\n$good\n```"),true)
+    assert old.is_some()
+    let (_,none,reason) = report_footer(.None,true)
+    assert none.is_none() && reason.is_some()
+}
+
+test "the live child limit belongs to the parent and startup retires durable claims without replay" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("agent-capacity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        check(home)?
+        let parent = agent_parent_fixture(home)?
+        let other = agent_parent_fixture(home)?
+        let input = worker_params(parent)?
+        let claims: Vec<str> = []
+        for _i in 0..16 {
+            let work = spawn_child(home,input,local_limits(home))?
+            claims.push(work.record.session_id.clone())
+        }
+        assert (try spawn_child(home,input,local_limits(home))).is_err()
+        let foreign = spawn_child(home,worker_params(other)?,local_limits(home))?
+        assert child_status(home,other,foreign.record.session_id)?.busy
+        recover_children(home)?
+        let after = agent_list(home,parent)?
+        assert after.agents.len() == 16 && after.agents.all({ a => !a.busy && a.execution_state == .Errored })
+        let work = spawn_child(home,input,local_limits(home))?
+        assert !claims.contains(work.record.session_id) && agent_list(home,parent)?.agents.len() == 17
+    }
+}

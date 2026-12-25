@@ -1,0 +1,174 @@
+/// Workspace editors and attachments. Differences from Rust on purpose:
+/// - A document belongs to one initialized socket or sticky HTTP client. Keep at most 32
+///   descriptors per peer, never the open file's contents. Reject links, aliases, special files,
+///   traversal and server state. Check versions on bounded, stable reads, including truncated text.
+/// - Use the file tools' checked, atomic publication. These are authenticated editor actions.
+///   No model, macro, external converter or request argument grants an exception to an Office
+///   restriction. Whole-file saves are checked too.
+/// - The Office readers and the slide renderer run locally. Bound reads and responses. Never run
+///   workspace code for a preview.
+namespace server
+
+bundle OfficeIo = { std.sys.Fs, std.sys.Clock, tool_files.FileSys, tool_core.Host }
+
+const OFFICE_WIRE_LIMIT: u64 = 32 * 1024 * 1024
+const OFFICE_INLINE_LIMIT: u64 = 28 * 1024 * 1024
+const OFFICE_TEXT_LIMIT: u64 = 5 * 1024 * 1024
+const OFFICE_CHANGED: str = "File changed on disk. Your unsaved changes were not overwritten."
+const OFFICE_OUTSIDE: str = "Path is outside the workspace root."
+const OFFICE_MISSING: str = "File was not found."
+const OFFICE_READ: str = "Could not read the workspace file."
+const OFFICE_LARGE: str = "The file is too large for the workspace editor."
+const OFFICE_WRITE: str = "The file could not be saved."
+
+struct OfficeState {
+    owner: str = "",
+    documents: std.BTreeMap<str, OpenCanvas> = std.BTreeMap.new(),
+    changed: Option<protocol.WorkspaceFileChangedNotice> = .None,
+}
+
+fn OfficeState.wrote(mut state: OfficeState, ctx: tool_core.Context, path: str, version: protocol.FileVersion) needs { OfficeIo } {
+    // Use the metadata version that the file monitor and grid send, independent of the
+    // SHA-256 authoring revision used by Canvas and the package editors.
+    let latest = match (try checked_version(ctx,path)) { .Ok(v) => v.clone(), .Err(_) => version.clone() }
+    state.changed = .Some(.Changed { cwd: ctx.cwd.clone(), path: path.clone(), version: latest })
+}
+
+fn office_context(home: harness.Home) -> tool_core.Context {
+    let ctx = tool_core.Context.local(home.cwd, std.path.parent(home.root) ?? home.root.clone())
+    ctx.cowork_home = home.root.clone()
+    ctx
+}
+
+fn office_problem(kind: protocol.OfficeOpenErrorKind, message: str) -> protocol.OfficeOpenError {
+    protocol.OfficeOpenError { kind, message: message.clone() }
+}
+
+fn office_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { protocol.OfficeOpenError } {
+    let path = workspace_path(ctx,raw) catch {
+        e => if e.status == 404 { fail office_problem(.NotFound,OFFICE_MISSING) } else { fail office_problem(.OutsideWorkspace,OFFICE_OUTSIDE) }
+    }
+    let st = std.sys.Fs.lstat(path) catch { _ => fail office_problem(.NotFound,OFFICE_MISSING) }
+    if st.kind != .File || st.nlink != 1 || config.has_link(path) { fail office_problem(.OutsideWorkspace,OFFICE_OUTSIDE) }
+    path
+}
+
+/// A new name needs the same checks as an existing file, including an existing real parent.
+fn office_destination(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { protocol.OfficeOpenError } {
+    let denied = office_problem(.OutsideWorkspace,OFFICE_OUTSIDE)
+    if raw.len() > 4096 || raw.trim() != raw || raw.is_empty() || raw.contains("\\") || raw.contains("\0") || raw.ends_with("/") { fail denied }
+    let parts = raw.split("/")
+    if parts.len() > 256 || parts.any({ term => term == ".." }) { fail denied }
+    let name = std.path.file_name(raw) catch { NotFound => fail denied }
+    if name == "." || name.trim() != name || name.len() > 255 { fail denied }
+    let lexical = tool_files.lexical_path(ctx,raw) catch { _ => fail denied }
+    let path = std.path.normalize_in(std.path.host_flavor(),lexical)
+    let parent = std.path.parent(path) catch { NotFound => fail denied }
+    let dir = workspace_path(ctx,parent) catch {
+        e => if e.status == 404 { fail office_problem(.WriteError,"Target directory was not found.") } else { fail denied }
+    }
+    let st = std.sys.Fs.lstat(dir) catch { _ => fail denied }
+    if dir != parent || config.has_link(parent) || st.kind != .Dir { fail denied }
+    let allowed = tool_files.write_path(ctx,path) catch { _ => fail denied }
+    if allowed != path { fail denied }
+    let _ = std.sys.Fs.lstat(path) catch { e => if e.kind is .NotFound { return path } else { fail denied } }
+    fail office_problem(.Conflict, "A file already exists at that path.")
+}
+
+/// The metadata of a verified regular file, never of a name resolved after the workspace check.
+fn checked_version(ctx: tool_core.Context, path: str) -> protocol.FileVersion needs {
+    OfficeIo
+} fails { protocol.OfficeOpenError } {
+    let bad = office_problem(.OutsideWorkspace,OFFICE_OUTSIDE)
+    let fd = tool_files.open_checked(ctx,path) catch { _ => fail bad }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail bad }
+    protocol.FileVersion.from_stat(st)
+}
+
+struct OfficeRead { data: Vec<u8>, version: protocol.FileVersion }
+
+/// The canvas and Office use content fingerprints. Metadata from the opened handle must stay
+/// steady until both the prefix and the hash of the complete file have been read.
+fn office_read(ctx: tool_core.Context, path: str, keep: u64, limit: u64) -> OfficeRead needs {
+    OfficeIo
+} fails { protocol.OfficeOpenError } {
+    let bad = office_problem(.ParseError,OFFICE_READ)
+    let fd = tool_files.open_checked(ctx,path) catch { _ => fail bad }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail bad }
+    if st.len > limit { fail office_problem(.TooLarge,OFFICE_LARGE) }
+    let sha = std.crypto.Sha256.new()
+    let saved = std.bytes.Bytes.with_capacity(std.num.min(st.len,keep))
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < st.len {
+        part.clear()
+        let want = std.num.min(65_536,st.len - at)
+        let n = std.sys.Fs.read_at(fd,at,want,mut part) catch { _ => fail bad }
+        if n != want { fail bad }
+        sha.update(part.view_of())
+        if at < keep { saved.push_bytes(part.view_of()[0..std.num.min(n,keep - at)]) }
+        at += n
+    }
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(st) || (try tool_files.opened_file_real_path(fd,path)) != .Ok(path.clone()) {
+        fail office_problem(.Conflict,OFFICE_CHANGED)
+    }
+    let version = protocol.FileVersion.from_stat(st)
+    version.fingerprint = "sha256:${std.enc.hex_str(sha.finish())}"
+    OfficeRead { data: std.bytes.Bytes.into_vec(move saved), version }
+}
+
+/// Bind the optimistic check to the file and parent that the publisher rechecks under the
+/// cross-process lock. Only the digest is compared, so touching a file still works.
+fn office_source(ctx: tool_core.Context, path: str, expected: protocol.FileVersion, keep: u64) -> (tool_files.Snapshot,OfficeRead) needs {
+    OfficeIo
+} fails { protocol.OfficeOpenError } {
+    let target = tool_files.snapshot(ctx,path,0) catch { _ => fail office_problem(.OutsideWorkspace,OFFICE_OUTSIDE) }
+    if !target.exists || target.path != path { fail office_problem(.Conflict,OFFICE_CHANGED) }
+    let read = office_read(ctx,path,keep,office_files.MAX_PACKAGE)?
+    if expected.fingerprint != read.version.fingerprint || (try tool_files.verify(ctx,target)).is_err() {
+        fail office_problem(.Conflict,OFFICE_CHANGED)
+    }
+    (target,read)
+}
+
+/// One authenticated save names exactly one previously checked destination. The file tools
+/// still own workspace checks, cancellation, locking, publication and identity checks. There
+/// is no ambient write grant, shell approval or restriction override.
+priv layer EditorWrite(expected: str): tool_core.Host {
+    fn before(_name: str) -> Result<(), str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(path: str, _purpose: Option<str>) -> bool { path == expected }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value, str> { .Err("Editor saves cannot prompt for exceptions.") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+/// Save As exclusively creates a new name. Publication checks both the source and the destination.
+fn office_publish(ctx: tool_core.Context, source: Option<tool_files.Snapshot>, path: str, bytes: [u8]) -> protocol.FileVersion needs {
+    OfficeIo
+} fails { protocol.OfficeOpenError } {
+    let saved = provide { EditorWrite(path.clone()) } { try {
+        if source is .Some(s) {
+            if path == s.path { tool_files.publish(ctx,s,bytes,"workspace editor save")? } else {
+                let _ = tool_files.create_copy(ctx,s,path,bytes,"workspace editor save as")?
+            }
+        } else {
+            let _ = tool_files.create(ctx,path,bytes,"workspace editor save as")?
+        }
+    } }
+    if saved.is_err() {
+        if source is .Some(s) && (try tool_files.verify(ctx,s)).is_err() { fail office_problem(.Conflict,OFFICE_CHANGED) }
+        if (source.is_none() || (source is .Some(s) && s.path != path)) && (try std.sys.Fs.lstat(path)).is_ok() {
+            fail office_problem(.Conflict,"A file already exists at that path.")
+        }
+        fail office_problem(.WriteError,OFFICE_WRITE)
+    }
+    let st = std.sys.Fs.lstat(path) catch { _ => fail office_problem(.WriteError,OFFICE_WRITE) }
+    if st.kind != .File || st.nlink != 1 || st.len != bytes.len { fail office_problem(.Conflict,OFFICE_CHANGED) }
+    let version = protocol.FileVersion.from_stat(st)
+    version.fingerprint = "sha256:${std.enc.hex_str(std.crypto.sha256(bytes))}"
+    version
+}

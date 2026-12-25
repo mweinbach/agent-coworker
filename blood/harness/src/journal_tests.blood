@@ -5,7 +5,7 @@ priv fn journal_home(path: str) -> Home {
 }
 
 test "a reconnect and a pull share one exclusive journal boundary before and after commit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let temp = std.r#test.TempDir.with_prefix("cowork-replay")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = journal_home(temp.path())
@@ -19,34 +19,39 @@ test "a reconnect and a pull share one exclusive journal boundary before and aft
         }
         let job = reserve(home,request)?
         let first = since(home,id,0)?
-        assert first.health.trusted && first.through == 1 && first.frames.len() == 1
+        assert first.health.trusted && first.through == 3 && first.frames.len() == 3
         assert first.frames[0].contains("turn/started")
+        let prompts = job.prompt_frames()
+        assert prompts.len() == 2
+        assert first.frames[1] == protocol.announce(prompts[0])
+        assert first.frames[2] == protocol.announce(prompts[1])
+        assert first.frames[2].contains("userMessage")
         let delta = protocol.ItemAgentMessageDeltaNotice {
             thread_id: id.clone(), turn_id: job.id.clone(), item_id: "msg", delta: "hello",
         }
         let _ = record(home,id,job.id,protocol.announce(.ItemAgentMessageDelta(delta)))?
         let gap = since(home,id,first.through)?
-        assert gap.through == 2 && gap.frames.len() == 1 && gap.frames[0].contains("hello")
+        assert gap.through == 4 && gap.frames.len() == 1 && gap.frames[0].contains("hello")
         let .ThreadHydrate(hot) = route(home,.ThreadHydrate(protocol.ThreadHydrateParams {
-            thread_id: id.clone(), include_turns: .Some(true), after_seq: .Some(1),
+            thread_id: id.clone(), include_turns: .Some(true), after_seq: .Some(3),
         }))? else { assert false; return }
-        assert hot.journal_tail_seq == .Some(2)
+        assert hot.journal_tail_seq == .Some(4)
         assert hot.thread.turns is .Some(ts) && ts.len() == 1 && ts[0].items.len() == 1
         save(home,job,Finished {
             text: "hello", success: true, messages: [],
             items: [protocol.TurnItem.AgentMessage { id: "msg", text: "hello", annotations: .None }],
         })?
-        assert since(home,id,2)?.frames.len() == 1
-        assert since(home,id,3)?.frames.is_empty()
-        assert since(home,id,0)?.frames.len() == 3
+        assert since(home,id,4)?.frames.len() == 1
+        assert since(home,id,5)?.frames.is_empty()
+        assert since(home,id,0)?.frames.len() == 5
         let future = since(home,id,std.u64.MAX)?
         assert !future.health.trusted && future.health.snapshot_required && future.frames.is_empty()
         let .ThreadRead(read) = route(home,.ThreadRead(protocol.ThreadReadParams { thread_id: id.clone(), include_turns: .Some(true) }))? else { assert false; return }
-        assert read.journal_tail_seq == .Some(3)
-        assert read.thread.turns is .Some(ts) && ts.len() == 1 && ts[0].status == "completed" && ts[0].items.len() == 1
+        assert read.journal_tail_seq == .Some(5)
+        assert read.thread.turns is .Some(ts) && ts.len() == 1 && ts[0].status == "completed" && ts[0].items.len() == 2
         assert read.cowork_snapshot.is_some()
         assert reserve(home,request)?.replay
-        assert tail(home,id)? == 3
+        assert tail(home,id)? == 5
         let foreign = home.clone()
         foreign.cwd = "/elsewhere"
         assert (try since(foreign,id,0)).is_err()
@@ -69,7 +74,7 @@ test "a reconnect and a pull share one exclusive journal boundary before and aft
         let .ThreadRead(clean) = route(home,.ThreadRead(protocol.ThreadReadParams {
             thread_id: id.clone(), include_turns: .Some(true),
         }))? else { assert false; return }
-        assert clean.thread.turns is .Some(ts) && ts.len() == 1 && ts[0].items.len() == 1
+        assert clean.thread.turns is .Some(ts) && ts.len() == 1 && ts[0].items.len() == 2
         assert clean.replay_health is .Some(h) && h.snapshot_required
     }
 }

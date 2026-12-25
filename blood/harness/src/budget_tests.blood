@@ -1,0 +1,31 @@
+namespace harness
+
+priv fn limits(home: Home, thread: str, warn: Option<Option<f64>>, stop: Option<Option<f64>>) -> protocol.SessionUsage
+    needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let patch = protocol.SessionUsageBudgetSetParams { thread_id: thread.clone(), warn_at_usd: warn, stop_at_usd: stop }
+    let .SessionUsageBudgetSet(r) = route(home,.SessionUsageBudgetSet(patch))? else { fail busy() }
+    assert r.event.session_id == .Some(thread.clone())
+    r.event.usage ?? fail busy()
+}
+
+test "budget thresholds distinguish absent from null, survive reopen and reject a partial change atomically" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { root: tmp.path(), cwd: tmp.path(), provider: .Openai, model: "mock" }
+        let .ThreadStart(r) = route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let id = r.thread.id.clone()
+        let current = limits(home,id,.Some(.Some(1.0)),.Some(.Some(2.0)))?
+        assert current.budget_status.configured && current.total_tokens == 0
+        assert current.session_id == id
+        assert (try limits(home,id,.Some(.Some(9.0)),.None)).is_err()
+        let again = limits(home,id,.None,.None)?
+        assert again.budget_status.warn_at_usd == .Some(1.0) && again.budget_status.stop_at_usd == .Some(2.0)
+        let clear = limits(home,id,.Some(.None),.None)?
+        assert clear.budget_status.warn_at_usd.is_none() && clear.budget_status.stop_at_usd == .Some(2.0)
+        assert !limits(home,id,.None,.Some(.None))?.budget_status.configured
+        assert (try limits(home,"elsewhere",.None,.None)).is_err()
+    }
+}

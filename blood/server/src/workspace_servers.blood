@@ -1,0 +1,282 @@
+/// Rust starts a process per sidecar. Blood gives each one an independent loopback socket,
+/// token, cancellation scope and RPC registry. The supervisor alone holds the home lock,
+/// so recovering another root never reopens the primary's running turns as interrupted.
+namespace server
+
+struct WorkspaceCommand {
+    action: str,
+    input: Control,
+    response: std.sync.Sink<WorkspaceReply>,
+}
+
+@derive(wire.Json)
+struct Control {
+    workspace_id: str,
+    @wire.Json(optional) workspace_path: Option<str>,
+    @wire.Json(optional) yolo: Option<bool>,
+}
+
+priv struct LiveServer {
+    project: protocol.Workspace,
+    writes: bool,
+    url: str,
+    stop: std.sync.Sink<()>,
+    task: std.tasks.Task<(),std.tasks.NoError>,
+}
+
+priv struct Launch {
+    project: protocol.Workspace,
+    home: harness.Home,
+    stop: std.sync.Channel<()>,
+}
+
+/// Read-only shell state, built exclusively from approved grants. Never load a native
+/// user's other projects or consume settings submitted by a web request.
+fn workspace_index(items: [protocol.Workspace], state: bool) -> str {
+    let workspaces: Vec<std.json.Value> = []
+    for w in items {
+        if state {
+            workspaces.push(loose.object([
+                ("id",loose.text(w.id)), ("name",loose.text(w.name)), ("path",loose.text(w.path)),
+                ("workspaceKind",loose.text("project")),
+            ]))
+        } else {
+            workspaces.push(loose.object([("name",loose.text(w.name)), ("path",loose.text(w.path))]))
+        }
+    }
+    if !state { return loose.object([("workspaces",loose.list(workspaces))]).encode() }
+    loose.object([
+        ("version",std.json.Value.from_u64(2)), ("workspaces",loose.list(workspaces)), ("threads",loose.list([])),
+        ("developerMode",loose.flag(false)), ("showHiddenFiles",loose.flag(false)),
+        ("perWorkspaceSettings",loose.flag(false)), ("desktopFeatureFlagOverrides",loose.object([])),
+    ]).encode()
+}
+
+priv fn safe_id(id: str) -> bool {
+    if id == "" || id.len() > 256 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+fn lifecycle(mut c: model_http.Caller, path: str, origin: str, controls: std.sync.Channel<WorkspaceCommand>) needs { Socket } {
+    if !(path is "/cowork/desktop/workspace/start" | "/cowork/desktop/workspace/status" | "/cowork/desktop/workspace/stop") {
+        plain(c,origin,404,"Not found")
+        return
+    }
+    let body = c.body(65_536) catch { model_http.BadRequest { status, .. } => { plain(c,origin,status,""); return } }
+    let .Ok(input) = try wire.decode<Control>(std.json.Value.parse_bytes(body) ?? { plain(c,origin,400,"Invalid JSON body"); return }) else {
+        plain(c,origin,400,"Invalid workspace parameters")
+        return
+    }
+    input.workspace_id = input.workspace_id.trim()
+    if !safe_id(input.workspace_id) { plain(c,origin,400,"Invalid workspaceId"); return }
+    let result = std.sync.Channel.new<WorkspaceReply>(1)
+    defer std.sync.Channel.release(move result)
+    let pending = WorkspaceCommand { input, action: path.clone(), response: result.sink() }
+    match controls.try_send(move pending) {
+        .Ok(()) => {}
+        .Err(.Full { item } | .Closed { item }) => {
+            discard_control(move item)
+            plain(c,origin,503,"Workspace manager is busy")
+            return
+        }
+    }
+    let .Ok(reply) = result.recv_timeout(15_000_000_000) else {
+        plain(c,origin,503,"Workspace manager did not respond")
+        return
+    }
+    for h in cors_headers(origin) { reply.headers.push(h.clone()) }
+    c.answer(reply.status,reply.headers,reply.body)
+}
+
+priv fn discard_control(move command: WorkspaceCommand) {
+    let WorkspaceCommand { response, .. } = move command
+    std.sync.Sink.release(move response)
+}
+
+priv fn close_launch(move seed: Launch) {
+    let Launch { stop, .. } = move seed
+    std.sync.Channel.release(move stop)
+}
+
+fn serve_all(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
+    roots: Roots, managed: bool) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    let queue = std.sync.Channel.new<WorkspaceCommand>(16)
+    defer std.sync.Channel.close_drain(move queue) { move cmd => discard_control(move cmd) }
+    scope {
+        let manager = fork { supervise(state, peers, roots, queue) }
+        let serving = fork { serve_project(l,state,peers,queue) }
+        if managed {
+            loop {
+                // Drop each chunk. stdin is only a lifetime pipe and never carries requests.
+                let input = std.bytes.Bytes.new()
+                if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break }
+            }
+            std.tasks.scope_token().cancel()
+        }
+        serving.join_ok()
+        queue.close()
+        manager.join_ok()
+    }
+}
+
+/// The catalog is small and operations are serialized at a single owner. Stop joins before
+/// returning, so there is no interval when both revisions of the same root can run tools.
+priv fn supervise(state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>, roots: Roots,
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    let launches = std.sync.Channel.new<Launch>(1)
+    defer std.sync.Channel.close_drain(move launches) { move seed => close_launch(move seed) }
+    let ready = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move ready)
+    scope {
+        let active = Vec.new_linear<LiveServer>()
+        while !std.tasks.scope_cancelled() {
+            let .Ok(cmd) = try queue.recv() else { break }
+            let WorkspaceCommand { action, input, response } = move cmd
+            defer std.sync.Sink.release(move response)
+            let reply = control(action,input,state,roots,mut active) catch {
+                WorkspaceError { status, message } => {
+                    let result = workspace_json(loose.object([("error",loose.text(message))]).encode())
+                    result.status = status
+                    let _ = response.try_send(result)
+                    continue
+                }
+            }
+            if reply.start is .Some(entry) {
+                let stop = std.sync.Channel.new<()>(1)
+                let quit = stop.sink()
+                let child = state.home.clone()
+                child.cwd = entry.path.clone()
+                child.launch_path = .None
+                child.sandboxed_writes = input.yolo ?? false
+                let request = Launch { project: entry.clone(), home: child, stop }
+                match launches.try_send(move request) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item } | .Full { item }) => {
+                        close_launch(move item)
+                        std.sync.Sink.release(move quit)
+                        let _ = response.try_send(WorkspaceReply { status: 503 })
+                        continue
+                    }
+                }
+                let task = fork {
+                    if launches.try_recv() is .Ok(seed) { run_secondary(move seed, ready, queue) }
+                }
+                let url = ready.recv() ?? ""
+                if url.is_empty() {
+                    std.sync.Sink.release(move quit)
+                    task.join_ok()
+                    let _ = response.try_send(WorkspaceReply { status: 503 })
+                    continue
+                }
+                active.push(LiveServer {
+                    project: entry.clone(), writes: input.yolo ?? false, url: url.clone(), stop: quit, task,
+                })
+                reply.reply = started(url)
+            }
+            if action != "/cowork/desktop/workspace/status" {
+                let all = roots.projects.clone()
+                for item in active {
+                    if !all.any({ w => w.path == item.project.path }) { all.push(item.project.clone()) }
+                }
+                peers.with_mutex { mut clients => clients.workspaces = all.clone() }
+            }
+            let _ = response.try_send(reply.reply)
+        }
+        active.drain_with { move item => stop_server(move item) }
+    }
+}
+
+priv fn stop_server(move s: LiveServer) needs { std.tasks.Tasks } {
+    let LiveServer { stop, task, .. } = move s
+    // The only sender is this slot. Its release wakes the supervisor even on shutdown.
+    std.sync.Sink.release(move stop)
+    task.join_ok()
+}
+
+priv fn run_secondary(move seed: Launch, ready: std.sync.Channel<str>,
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    let Launch { project, home, stop } = move seed
+    defer std.sync.Channel.release(move stop)
+    let .Some(token) = fresh_token() else { let _ = ready.try_send(""); return }
+    if (try harness.recover(home)).is_err() { let _ = ready.try_send(""); return }
+    if (try harness.recover_children(home)).is_err() { let _ = ready.try_send(""); return }
+    let .Ok(server) = try model_http.Loopback.open() else { let _ = ready.try_send(""); return }
+    defer model_http.Loopback.close(move server)
+    let info = Listener {
+        home, token: token.clone(), reported: project.path.clone(), port: server.port, since: std.sys.Clock.now(),
+    }
+    let peers = std.sync.Shared.new_mutex<Clients>(Clients { workspaces: [project] })
+    defer std.sync.Shared.release_mutex(move peers)
+    scope {
+        let serving = fork { serve_project(server,info,peers,queue) }
+        let _ = ready.try_send("ws://127.0.0.1:${server.port}/ws?coworkBrowserToken=$token")
+        let _ = stop.recv() ?? ()
+        std.tasks.scope_token().cancel()
+        serving.join_ok()
+    }
+}
+
+priv struct Decision { start: Option<protocol.Workspace> = .None, reply: WorkspaceReply = WorkspaceReply {} }
+
+priv fn started(url: str) -> WorkspaceReply { workspace_json(loose.object([("url",loose.text(url))]).encode()) }
+
+priv fn status_of(id: str, url: Option<str>) -> WorkspaceReply {
+    let value = if url is .Some(text) { loose.text(text) } else { std.json.Value.Null }
+    workspace_json(loose.object([
+        ("workspaceId",loose.text(id)), ("running",loose.flag(url.is_some())), ("url",value),
+        ("reason",loose.text(if url.is_some() { "running" } else { "not_found" })),
+    ]).encode())
+}
+
+/// No ids supplied over HTTP become paths. At most one live home can own a canonical
+/// directory, and the parent never changes its own write policy on behalf of a child.
+priv fn control(action: str, p: Control, state: Listener, roots: Roots, mut active: Vec<LiveServer>)
+    -> Decision needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
+    let id = p.workspace_id
+    if action == "/cowork/desktop/workspace/status" {
+        for s in active { if s.project.id == id { return Decision { reply: status_of(id,.Some(s.url.clone())) } } }
+        return Decision { reply: status_of(id,.None) }
+    }
+    let stopping = action == "/cowork/desktop/workspace/stop"
+    let entry: Option<protocol.Workspace> = .None
+    if !stopping {
+        let path = approved_root(roots,p.workspace_path ?? "")?
+        if p.yolo == .Some(true) && !state.home.sandboxed_writes { fail outside() }
+        if roots.projects.any({ w => w.id == id && w.path != path }) { fail outside() }
+        for s in active {
+            if s.project.id == id {
+                if s.project.path == path && s.writes == (p.yolo ?? false) { return Decision { reply: started(s.url) } }
+            } else if overlaps(s.project.path,path) {
+                fail changed()
+            }
+        }
+        let w = project(path)
+        w.id = id.clone()
+        entry = .Some(w)
+    }
+    for i in 0..active.len() {
+        if active[i].project.id != id { continue }
+        if active.try_remove(i) is .Some(s) { stop_server(move s) }
+        break
+    }
+    if stopping { return Decision { reply: WorkspaceReply { status: 204 } } }
+    if active.len() >= MAX_SIDECARS { fail WorkspaceError { status: 429, message: "Too many active workspaces" } }
+    Decision { start: entry }
+}
+
+/// Each listener owns its agents. A receiver, cancellation or workspace shutdown ends
+/// only this pool. Joining it before teardown keeps approvals in their original project.
+priv fn serve_project(l: model_http.Loopback, state: Listener, peers: std.sync.Shared<std.sync.Mutex<Clients>>,
+    queue: std.sync.Channel<WorkspaceCommand>) needs { Socket, harness.Runtime, MoveSys, RuntimeSettings, ProviderEffects } {
+    provide { KeptAgents } {
+        scope {
+            let jobs = fork { agent_workers(state.home,peers) }
+            l.serve_pool { mut c => handle(mut c,state,peers,queue) }
+            jobs.cancel()
+        }
+    }
+}

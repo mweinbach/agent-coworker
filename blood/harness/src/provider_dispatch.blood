@@ -1,0 +1,132 @@
+/// The same immutable offer supplies the request and authorizes every route into the host.
+namespace harness
+
+/// The runner is the only caller that may interpret provider metadata. Ordinary tool
+/// arguments (including an argument named "caller") never affect the authorization path.
+fn from_provider(block: inference.ContentBlock, id: protocol.ProviderId) -> bool {
+    let .ToolCall { provider_meta, .. } = block else { return false }
+    let tag = match id {
+        .Openai => "openaiCaller"
+        .Anthropic => "anthropicCaller"
+        _ => return false
+    }
+    let .Some(value) = provider_meta.extra.get_view(tag) else { return false }
+    let .Some(kind) = loose.string_at(value,"type") else { return false }
+    kind != "direct"
+}
+
+priv fn from_agent(turn: tools.Turn, name: str, args: std.json.Value) -> agent_program.ToolOutput needs { tools.Effects } {
+    if name.len() > 512 || name.trim() == "" || !args.is_object() || tool_core.Host.cancelled() || args.encode().len() > 2_097_152 {
+        return agent_program.ToolOutput.failed("Invalid or cancelled tool request.")
+    }
+    let .Ok(id) = try fresh_id() else { return agent_program.ToolOutput.failed("No tool call id.") }
+    let replies = turn.replies([tool_catalog.Call { id, name: name.clone(), args: args.clone() }])
+    if replies.len() != 1 { return agent_program.ToolOutput.failed("No tool result.") }
+    match replies[0].answer {
+        .Ok(value) => agent_program.ToolOutput { parts: value.parts() }
+        .Err(e) => agent_program.ToolOutput.failed(e.message)
+    }
+}
+
+/// Run an agent's dynamic tools under the very same session policy. Native operations need
+/// their own host decision; never translate an SDK permission request into a blanket approval.
+priv layer Bridge(turn: tools.Turn, off: bool): agent_program.HostTools needs { tools.Effects, agent_program.HostTools } {
+    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput {
+        if off { return agent_program.ToolOutput.failed("Tools disabled.") }
+        from_agent(turn,name,args)
+    }
+    fn approves(method: str, params: std.json.Value) -> bool {
+        !off && method.len() <= 512 && params.encode().len() <= 2_097_152 && agent_program.HostTools.approves(method,params)
+    }
+    fn ask_user(method: str, params: std.json.Value) -> std.json.Value {
+        if off || method.len() > 512 || params.encode().len() > 2_097_152 { return loose.object([]) }
+        agent_program.HostTools.ask_user(method,params)
+    }
+}
+
+/// Native requests should run with all and only the tools the harness approved. An empty
+/// catalog alone does not switch off built-in web search or the provider's command shell.
+fn attach(turn: tools.Turn, mut request: inference.StepRequest, no_tools: bool) {
+    if no_tools {
+        request.allowed_tools = .Some([])
+        request.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
+        return
+    }
+    turn.attach(mut request)
+    request.allowed_tools = .Some([d.name.clone() for d in request.tools])
+}
+
+fn make_setup(
+    auth: Access, data: storage.SessionData, control: ToolAccess, spec: config_core.ProviderSpec, model: str, no_tools: bool,
+) -> tools.Setup needs { std.sys.Clock } fails { protocol.Fault } {
+    let .Some(h) = turn_history(data) else { fail invalid("Invalid turn history.") }
+    let settings = h.tool_calling ?? protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
+    if no_tools { settings = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto } }
+    let target = inference.Endpoint.of(spec,auth.url,model)
+    let state = remembered(data,target)?
+    let known = inference.KnownEndpoints.new()
+    known.learn_refused(target,inference.RefusedTools { search: state.refused_search, code: state.refused_code })
+    let ctx = control.ctx.clone()
+    ctx.model = model.clone()
+    ctx.provider = spec.id.text().clone()
+    ctx.provider_options = config_core.object_value(options_for(data)?)
+    let features = control.features
+    if no_tools {
+        ctx.allowed_tools = .Some([])
+        ctx.can_ask = false
+        features.mcp = false
+    }
+    tools.Setup {
+        ctx, settings, features, endpoint: target, known, now_ms: std.sys.Clock.wall().ns.div_floor(1_000_000),
+        has_key: auth.key.is_some(), runtime: control.runtime.clone(), servers: if no_tools { .None } else { control.servers.clone() },
+    }
+}
+
+pub fn setup_allowed(home: Home, j: Job) -> tools.Setup needs { Disk } fails { protocol.Fault } {
+    let d = j.record.data
+    let auth = access(home,d.provider)?
+    defer auth.wipe()
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let .Some(spec) = specs.get(d.provider) else { fail invalid("No model transport for this provider.") }
+    make_setup(auth,d,tool_access(home,j)?,spec,d.model,j.no_tools)?
+}
+
+/// Validate a whole batch before its first side effect. Repeated call ids are ambiguous in
+/// every codec. An incomplete argument object must not be run as an empty one.
+struct Pending {
+    call: tool_catalog.Call,
+    nested: bool,
+    meta: inference.ProviderMeta,
+}
+
+fn calls_for(answer: inference.Message, provider: protocol.ProviderId, mut used: std.BTreeSet<str>) -> Vec<Pending> fails { protocol.Fault } {
+    let calls: Vec<Pending> = []
+    for block in answer.content {
+        let .ToolCall { id, name, arguments, partial_json, provider_meta } = block else { continue }
+        if calls.len() >= 256 || partial_json.is_some() || id.trim().is_empty() || id.len() > 512 || used.contains(id)
+            || name.trim().is_empty() || name.len() > 512 {
+            fail invalid("Incomplete, invalid or repeated tool call.")
+        }
+        used.insert(id.clone())
+        let meta = inference.ProviderMeta {}
+        for k in ["openaiCaller", "anthropicCaller"] {
+            if provider_meta.extra.get_view(k) is .Some(value) { meta.extra.insert(k.clone(),value.to_owned()) }
+        }
+        calls.push(Pending {
+            call: tool_catalog.Call { id: id.clone(), name: name.clone(), args: config_core.object_value(arguments) },
+            nested: from_provider(block,provider), meta,
+        })
+    }
+    calls
+}
+
+fn execute_call(turn: tools.Turn, pending: Pending, no_tools: bool) -> tool_catalog.Reply needs { tools.Effects } fails { protocol.Fault } {
+    let call = pending.call
+    if no_tools || pending.nested {
+        let answer: Result<tool_core.Output,tool_core.Error> = if no_tools { Result.Err(tool_core.error("Tools are disabled for this turn.")) } else { turn.provider_call(call) }
+        return tool_catalog.Reply { id: call.id.clone(), name: call.name.clone(), answer }
+    }
+    let replies = turn.replies([call.clone()])
+    if replies.len() != 1 { fail busy() }
+    replies[0].clone()
+}

@@ -1,0 +1,314 @@
+/// The registry has the version and field names written by Rust and the desktop.
+/// Keep the registry separate from cached checkout data. Listing it never starts git,
+/// follows a remote URL, reads an account environment or rewrites a legacy file.
+namespace server
+
+const BUILTIN_MARKETPLACE: str = "mweinbach/cowork-skills-plugins"
+const MARKET_MANIFEST: str = ".agents/plugins/marketplace.json"
+const MAX_MARKETS: u64 = 128
+
+fn marketplace_route(home: harness.Home, request: protocol.Request) -> Option<protocol.Reply> needs { ExtensionIo } fails { protocol.Fault } {
+    match request {
+        .MarketplacesRead(p) => .Some(.MarketplacesRead(Extensions.of(home,p.cwd)?.marketplace_list()?))
+        .MarketplacesDetail(p) => .Some(.MarketplacesDetail(Extensions.of(home,p.cwd)?.marketplace_detail(p.id)?))
+        .MarketplacesAdd(p) => .Some(.MarketplacesAdd(Extensions.of(home,p.cwd)?.change_marketplace(p.source_input,true)?))
+        .MarketplacesRemove(p) => .Some(.MarketplacesRemove(Extensions.of(home,p.cwd)?.change_marketplace(p.id,false)?))
+        _ => .None
+    }
+}
+
+struct MarketKey {
+    owner: str,
+    repo: str,
+    id: str,
+    version: str = "main",
+    file: str = MARKET_MANIFEST,
+    added: Option<str> = .None,
+}
+
+priv fn marketplace_segment(s: str) -> bool {
+    if s == "" || s.len() > 120 || s is "." | ".." { return false }
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_alnum(b) && !(b is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn market_subpath(text: str) -> bool {
+    if text == "" || text.len() > 256 || text.starts_with("/") || text.contains("..") || text.ends_with("/") || text.contains(":") { return false }
+    let parts = text.split("/")
+    if parts.len() > 16 { return false }
+    for part in parts { if !marketplace_segment(part) { return false } }
+    true
+}
+
+priv fn market_slug(raw: str) -> Option<str> {
+    let s = raw.trim().clone()
+    if s.len() > 256 { return .None }
+    let address = for prefix in ["https://github.com/","https://www.github.com/"] {
+        if s.starts_with(prefix) { s = s[prefix.len()..].clone(); break true }
+    } else { false }
+    if s.ends_with("/") { s = s[..(s.len()-1)].clone() }
+    let parts = s.split("/")
+    if parts.len() < 2 || (!address && parts.len() != 2) { return .None }
+    let repo = parts[1].clone()
+    if repo.ends_with(".git") { repo = repo[..(repo.len()-4)].clone() }
+    if !marketplace_segment(parts[0]) || !marketplace_segment(repo) { return .None }
+    .Some("${parts[0]}/$repo")
+}
+
+priv fn MarketKey.from_repo(input: str) -> MarketKey fails { protocol.Fault } {
+    let repo = market_slug(input) ?? fail harness.invalid("Enter an owner/repository name or GitHub repository URL.")
+    MarketKey { owner: repo.split("/")[0].clone(), id: std.text.ascii_lower_str(repo), repo }
+}
+
+fn MarketKey.url(key: MarketKey) -> str { "https://github.com/${key.repo}" }
+
+fn Extensions.market_path(x: Extensions) -> str { config.join(x.cfg.dirs.user.config,"marketplaces.json") }
+
+fn Extensions.market_keys(x: Extensions) -> Vec<MarketKey> needs { ExtensionIo } fails { protocol.Fault } {
+    let keys: Vec<MarketKey> = [MarketKey.from_repo(BUILTIN_MARKETPLACE)?]
+    let file = x.market_path()
+    if !config.is_confined_below(x.home.root,file) { fail extension_error("The marketplace registry is not inside this home.") }
+    if !extension_file(file) {
+        if (try std.sys.Fs.lstat(file)) is .Ok(_) { fail extension_error("The registry is not a private file.") }
+        return keys
+    }
+    let lock = extension_json(x.cfg.dirs.user.config,file)?
+    let .Some(items) = loose.member(lock,"marketplaces") else { fail extension_error("Invalid marketplaces registry.") }
+    if !items.is_array() || loose.items_of(items).len() > MAX_MARKETS { fail extension_error("Invalid marketplace list.") }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = names.insert(keys[0].id.clone())
+    for row in loose.items_of(items) {
+        let .Some(repo) = ext_string(row,"repo") else { continue }
+        let .Some(name) = market_slug(repo) else { continue }
+        let key = MarketKey.from_repo(name)?
+        key.version = ext_string(row,"ref") ?? "main"
+        key.file = ext_string(row,"marketplacePath") ?? MARKET_MANIFEST
+        key.added = .Some(ext_string(row,"addedAt") ?? "1970-01-01T00:00:00.000Z")
+        if !market_subpath(key.version) || !market_subpath(key.file) || !names.insert(key.id.clone()) { continue }
+        keys.push(move key)
+    }
+    keys
+}
+
+priv fn stored_market(key: MarketKey) -> std.json.Value {
+    loose.object([
+        ("id",loose.text(key.id)), ("repo",loose.text(key.repo)), ("ref",loose.text(key.version)), ("marketplacePath",loose.text(key.file)),
+        ("addedAt",loose.text(key.added ?? "1970-01-01T00:00:00.000Z")),
+    ])
+}
+
+fn Extensions.change_marketplace(x: Extensions, input: str, inserting: bool) -> protocol.MarketplacesListResult
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let lock = extension_lock(x.home)?
+    defer config.FileLock.release(move lock)
+    let key = MarketKey.from_repo(input)?
+    if key.id == BUILTIN_MARKETPLACE { fail extension_error("The built-in marketplace is always available.") }
+    let keys = x.market_keys()?
+    let prev: Vec<std.json.Value> = []
+    let exists = false
+    for k in keys {
+        if k.id == key.id { exists = true; continue }
+        if k.id != BUILTIN_MARKETPLACE { prev.push(stored_market(k)) }
+    }
+    if inserting {
+        if exists { fail extension_error("This marketplace is already configured.") }
+        if prev.len() >= MAX_MARKETS { fail extension_error("The marketplace limit has been reached.") }
+        key.added = .Some(config.now_iso())
+        prev.push(stored_market(key))
+    } else if !exists { fail harness.invalid("Marketplace was not found.") }
+    let body = loose.object([("version",std.json.Value.from_u64(1)),("marketplaces",loose.list(prev))])
+    let path = x.market_path()
+    if !config.is_confined_below(x.home.root,path) { fail extension_error("Invalid marketplace registry path.") }
+    config.write_text_atomic(path,config_core.pretty(body),.Some(config.PRIVATE_FILE_MODE)) catch { _ => fail extension_error("Could not save marketplaces.") }
+    x.marketplace_list()?
+}
+
+fn Extensions.marketplace_list(x: Extensions) -> protocol.MarketplacesListResult needs { ExtensionIo } fails { protocol.Fault } {
+    let result = protocol.MarketplacesListEvent { session_id: .Some(x.id.clone()), marketplaces: [] }
+    for src in x.market_keys()? {
+        let detail = x.market_detail(src)
+        result.marketplaces.push(move detail.source)
+    }
+    protocol.MarketplacesListResult { event: result }
+}
+
+fn Extensions.marketplace_detail(x: Extensions, id: str) -> protocol.MarketplacesDetailResult needs { ExtensionIo } fails { protocol.Fault } {
+    for src in x.market_keys()? {
+        if src.id == std.text.ascii_lower_str(id.trim()) {
+            let detail = x.market_detail(src)
+            return protocol.MarketplacesDetailResult { event: protocol.MarketplaceDetailEvent { session_id: .Some(x.id.clone()), detail } }
+        }
+    }
+    fail harness.invalid("Marketplace was not found.")
+}
+
+/// A snapshot is either bundled with the app or stored under this profile's cache.
+/// Registry values only select a confined relative manifest in that snapshot. The
+/// manifest and its item paths are untrusted even when this is the default source.
+fn Extensions.market_snapshot(x: Extensions, key: MarketKey) -> Option<std.json.Value> needs { ExtensionIo } {
+    let base = x.cfg.dirs.built_in
+    let root = config.join(config.join(base,"marketplaces"),key.id)
+    if !config.is_confined_below(base,root) { return .None }
+    let path = config.join(root,key.file)
+    if extension_file(path) {
+        if (try extension_json(root,path)) is .Ok(doc) { return .Some(doc.clone()) }
+    }
+    .None
+}
+
+priv fn market_array(doc: std.json.Value, field: str) -> Vec<std.json.Value> {
+    let result = loose.items_of(loose.member(doc,field) ?? .Null)
+    if result.len() > 2048 { [] } else { result }
+}
+
+priv fn marketplace_fields(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for child in market_array(value,key) {
+        if out.len() >= 256 { break }
+        if child.as_str() is .Some(text) && text.len() <= 256 && !text.is_empty() { out.push(text.clone()) }
+        else if ext_string(child,"name") is .Some(name) { out.push(name) }
+    }
+    out
+}
+
+fn Extensions.market_detail(x: Extensions, key: MarketKey) -> protocol.MarketplaceDetail needs { ExtensionIo } {
+    let builtin = key.id == BUILTIN_MARKETPLACE
+    let info = protocol.Marketplace {
+        id: key.id.clone(), repo: key.repo.clone(), ref: key.version.clone(), url: key.url(), marketplace_path: key.file.clone(),
+        built_in: builtin, display_name: .None, plugin_count: .None, skill_count: .None, fetch_error: .None, added_at: key.added.clone(),
+    }
+    let result = protocol.MarketplaceDetail { source: info, plugins: [], skills: [], connectors: [] }
+    let saved = x.market_snapshot(key)
+    if saved.is_none() && !builtin {
+        result.source.fetch_error = .Some("No marketplace snapshot is available in this profile.")
+        return result
+    }
+    // The shipped workspace plugin is a known entry. The built-in office skills can
+    // replace its corresponding legacy skills without making a discovery request.
+    let doc = saved ?? loose.object([
+        ("name", loose.text("cowork")), ("displayName", loose.text("Cowork")),
+        ("plugins",loose.list([loose.object([
+            ("name",loose.text("workspace-tools")), ("displayName",loose.text("Workspace Tools")),
+            ("skills",loose.list([loose.text("documents"),loose.text("pdf"),loose.text("presentations"),loose.text("spreadsheets")])),
+        ])])),
+    ])
+    let display = ext_string(doc,"displayName") ?? ext_string(doc,"name") ?? key.repo.clone()
+    result.source.display_name = .Some(display)
+    let installed_plugins = mcp_files.find_plugins(x.cfg.dirs)
+    let added: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in market_array(doc,"plugins") {
+        let .Some(name) = ext_string(item,"name") else { continue }
+        if !interactive_tools.is_valid_skill_slug(name) || !added.insert("plugin:$name") { continue }
+        let display = ext_string(item,"displayName") ?? name.clone()
+        let installed: Option<mcp_files.Plugin> = .None
+        for entry in installed_plugins.plugins { if entry.id == name { installed = .Some(entry.clone()); break } }
+        let source: Option<bool> = if installed is .Some(p) && p.marketplace == .Some(key.id.clone()) { .Some(p.enabled) } else { .None }
+        let shown: protocol.MarketplacePlugin = protocol.MarketplacePlugin {
+            name: name.clone(), display_name: display, category: ext_string(item,"category"), icon: ext_string(item,"icon"),
+            installed: source.is_some(), enabled: source, install_source: catalog_source(key,item,"plugins",name),
+            skills: marketplace_fields(item,"skills"), mcp_servers: marketplace_fields(item,"mcpServers"), built_in: .None,
+        }
+        if builtin {
+            shown.built_in = .Some(interactive_tools.marketplace_plugin_is_built_in(x.cfg,key.repo,shown.name))
+        }
+        if shown.built_in == .Some(true) { shown.installed = true; shown.enabled = .Some(true) }
+        for connector in shown.mcp_servers {
+            result.connectors.push(protocol.MarketplaceConnector {
+                name: connector.clone(),plugin_name: shown.name.clone(),plugin_display_name: shown.display_name.clone(),installed: shown.installed,
+            })
+        }
+        result.plugins.push(move shown)
+    }
+    for item in market_array(doc,"skills") {
+        let .Some(name) = ext_string(item,"name") else { continue }
+        if !interactive_tools.is_valid_skill_slug(name) || !added.insert("skill:$name") { continue }
+        let enabled: Option<bool> = .None
+        for base in [x.cfg.dirs.project_cowork.clone(),x.cfg.dirs.user.root.clone()] {
+            if extension_file(config.join(base,"skills/$name/SKILL.md")) { enabled = .Some(true); break }
+            if extension_file(config.join(base,"disabled-skills/$name/SKILL.md")) { enabled = .Some(false); break }
+        }
+        result.skills.push(protocol.MarketplaceSkill {
+            name: name.clone(), display_name: ext_string(item,"displayName") ?? name.clone(), category: ext_string(item,"category"),
+            icon: ext_string(item,"icon"), installed: enabled.is_some(), enabled,install_source: catalog_source(key,item,"skills",name),
+        })
+    }
+    result.source.plugin_count = .Some(result.plugins.len().to_f64())
+    result.source.skill_count = .Some(result.skills.len().to_f64())
+    result
+}
+
+priv fn catalog_source(key: MarketKey, item: std.json.Value, group: str, name: str) -> Option<str> {
+    let spec = loose.member(item,"source") ?? .Null
+    let relative = config_core.either(spec.as_str(),ext_string(spec,"path")) ?? "$group/$name"
+    if relative.starts_with("./") { relative = relative[2..].clone() }
+    if !market_subpath(relative) { return .None }
+    .Some("${key.url()}/tree/${key.version}/$relative")
+}
+
+fn Extensions.marketplace_rows(x: Extensions) -> Vec<protocol.MarketplaceDetail> needs { ExtensionIo } fails { protocol.Fault } {
+    let results: Vec<protocol.MarketplaceDetail> = []
+    for key in x.market_keys()? { results.push(x.market_detail(key)) }
+    results
+}
+
+/// A client selects only a source that the registry actually advertised. Map it
+/// back to the pinned copy of the matching marketplace, never to a URL provided by
+/// an arbitrary plugin or a sibling checkout.
+fn Extensions.market_packages(x: Extensions, want_skills: bool) -> (Vec<protocol.AvailableSkill>,Vec<protocol.AvailablePlugin>,bool)
+    needs { ExtensionIo } fails { protocol.Fault } {
+    let skills: Vec<protocol.AvailableSkill> = []
+    let plugins: Vec<protocol.AvailablePlugin> = []
+    let partial = false
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for m in x.marketplace_rows()? {
+        if m.source.fetch_error.is_some() { partial = true; continue }
+        let source = protocol.PluginMarketplace {
+            name: m.source.id.clone(), display_name: m.source.display_name.clone(), category: .None, installation_policy: .None,
+            authentication_policy: .None, source_hash: .None,
+        }
+        if want_skills {
+            for row in m.skills {
+                let .Some(install_source) = row.install_source else { continue }
+                if row.installed || !seen.insert(row.name.clone()) { continue }
+                source.category = row.category.clone()
+                skills.push(protocol.AvailableSkill {
+                    id: "${row.name}@${source.name}", name: row.name.clone(),display_name: row.display_name.clone(), description: "",
+                    category: row.category.clone() ?? "", marketplace: source.clone(), install_source: install_source.clone(), warnings: [], interface_value: .None,
+                })
+            }
+        } else {
+            for row in m.plugins {
+                let .Some(install_source) = row.install_source else { continue }
+                if row.installed || !seen.insert(row.name.clone()) { continue }
+                source.category = row.category.clone()
+                plugins.push(protocol.AvailablePlugin {
+                    id: "${row.name}@${source.name}", name: row.name.clone(),display_name: row.display_name.clone(),description: "",
+                    marketplace: source.clone(),install_source: install_source.clone(),warnings: [],interface_value: .None,
+                })
+            }
+        }
+    }
+    (skills,plugins,partial)
+}
+
+fn Extensions.resolve_snapshot(x: Extensions, url: str) -> str needs { ExtensionIo } fails { protocol.Fault } {
+    for src in x.market_keys()? {
+        let prefix = "${src.url()}/tree/${src.version}/"
+        if !url.starts_with(prefix) { continue }
+        let .Some(manifest) = x.market_snapshot(src) else { continue }
+        let root = config.join(config.join(x.cfg.dirs.built_in,"marketplaces"),src.id)
+        for group in ["plugins","skills"] {
+            for item in market_array(manifest,group) {
+                let .Some(name) = ext_string(item,"name") else { continue }
+                if catalog_source(src,item,group,name) != .Some(url.clone()) { continue }
+                let suffix = url[prefix.len()..].clone()
+                if !market_subpath(suffix) { continue }
+                let dir = config.join(root,suffix)
+                if config.is_confined_below(root,dir) && extension_dir(dir) { return dir }
+            }
+        }
+    }
+    fail extension_error("The selected marketplace snapshot is not installed in this profile.")
+}

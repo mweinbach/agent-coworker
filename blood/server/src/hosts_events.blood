@@ -1,0 +1,216 @@
+/// Host events belong to the initiating turn, including events from suspended programs.
+/// On purpose, only the checklist, rendered attachment references and finished nested calls
+/// enter the transcript. Server progress and workflow snapshots are live, typed notices.
+/// Limit auxiliary frames separately from the provider's stream. Never echo a raw event.
+namespace server
+
+struct HostEvents {
+    thread: str,
+    turn: str,
+    todos: Option<Vec<std.json.Value>> = .None,
+    items: Vec<protocol.TurnItem> = [],
+    next: u64 = 0,
+    open: std.BTreeMap<str, NestedCall> = std.BTreeMap.new(),
+    seen: std.BTreeSet<str> = std.BTreeSet.new(),
+    remaining: u64 = 4_194_304,
+    failed: bool = false,
+}
+
+priv struct NestedCall {
+    name: str,
+    id: str,
+    input: Option<std.json.Value>,
+    reserved: u64,
+}
+
+fn release_host_events(move sink: std.sync.Shared<std.sync.Mutex<HostEvents>>) {
+    std.sync.Shared.release_mutex(move sink)
+}
+
+priv fn NestedCall.outcome(call: NestedCall, state: protocol.ToolCallState, result: std.json.Value) -> protocol.TurnItem {
+    .ToolCall { id: call.id.clone(), tool_name: call.name.clone(), state, args: call.input.clone(),
+        result: .Some(result.clone()), retry_of: .None, input_digest: .None, approval: .None }
+}
+
+priv fn HostEvents.send(mut s: HostEvents, notice: protocol.Notice) needs { harness.Delivery } {
+    if s.failed || s.remaining == 0 { return }
+    let frame = protocol.announce(notice)
+    if frame.len() > 2_097_152 || frame.len() > s.remaining { return }
+    s.remaining -= frame.len()
+    if !harness.Delivery.publish(notice.method(),frame) { s.failed = true; return }
+    if notice is .ItemCompleted(n) { s.items.push(n.item.clone()) }
+}
+
+priv fn HostEvents.started(mut s: HostEvents, item: protocol.TurnItem) needs { harness.Delivery } {
+    s.send(.ItemStarted(protocol.ItemStartedNotice { thread_id: s.thread.clone(), turn_id: .Some(s.turn.clone()), item: item.clone() }))
+}
+
+priv fn HostEvents.completed(mut s: HostEvents, item: protocol.TurnItem) needs { harness.Delivery } {
+    s.send(.ItemCompleted(protocol.ItemStartedNotice { thread_id: s.thread.clone(), turn_id: .Some(s.turn.clone()), item: item.clone() }))
+}
+
+priv fn HostEvents.next_id(mut s: HostEvents, kind: str) -> str {
+    s.next += 1
+    "${kind}:${s.turn}:${s.next}"
+}
+
+/// The interactive tool has already normalized the items. Reject invalid or ambiguous lists
+/// as a whole. Preserve Some([]) so clearing the checklist survives a reload.
+fn host_todos(value: std.json.Value) -> Option<Vec<protocol.Todo>> {
+    let .List { items } = value else { return .None }
+    let todos: Vec<protocol.Todo> = []
+    let active = false
+    for i in 0..items.len() {
+        let .Ok(todo) = try wire.decode<protocol.Todo>(items[i]) else { return .None }
+        if todo.content.trim_view().is_empty() { return .None }
+        if todo.status is .InProgress {
+            if active { return .None }
+            active = true
+        }
+        todos.push(todo)
+    }
+    .Some(todos)
+}
+
+priv fn HostEvents.checklist(mut s: HostEvents, data: std.json.Value) needs { harness.Delivery } {
+    let .Some(list) = data.get_view("todos") else { return }
+    let .Some(todos) = host_todos(list) else { return }
+    let raw = loose.items_of(list)
+    s.todos = .Some(raw.clone())
+    let id = s.next_id("todos")
+    let item = protocol.TurnItem.Todos { id, todos }
+    s.started(item)
+    s.completed(item)
+    s.send(.Todos(protocol.TodosNotice { todos: raw }))
+}
+
+/// The marker is shared with the app. Retain the original input on completion, even when
+/// callbacks of two children are interleaved. An unmatched or repeated end creates no item.
+priv fn HostEvents.child(mut s: HostEvents, data: std.json.Value, beginning: bool) needs { harness.Delivery } {
+    let .Some(key) = loose.text_at(data,"key") else { return }
+    let .Some(name) = loose.text_at(data,"name") else { return }
+    if key.len() > 4096 || name.len() > 512 || mcp_core.has_control(key) || mcp_core.has_control(name) { return }
+    let .Some(parent) = protocol.code_mode.parent_item_id(key) else { return }
+    if loose.text_at(data,"parentCallId") != .Some(parent.clone()) { return }
+    if beginning {
+        // Reserve one small result before starting. Progress from other calls must not
+        // consume the bytes needed to close this one during cancellation.
+        let reserved = data.encode().len() + 8192
+        if name.is_empty() || s.open.len() >= 256 || 2 * reserved > s.remaining || !s.seen.insert(key.clone()) { return }
+        s.remaining -= reserved
+        let id = "toolCall:${s.turn}:${key}"
+        let args = loose.member(data,"input")
+        s.open.insert(key.clone(),NestedCall { name: name.clone(), id: id.clone(), input: args.clone(), reserved })
+        s.started(.ToolCall { id, tool_name: name, state: .InputAvailable, args, result: .None,
+            retry_of: .None, input_digest: .None, approval: .None })
+        return
+    }
+    let .Some(call) = s.open.get_cloned(key) else { return }
+    if call.name != name { return }
+    let status = loose.text_at(data,"status") ?? ""
+    let state = match status {
+        "succeeded" => protocol.ToolCallState.OutputAvailable
+        "denied" => protocol.ToolCallState.OutputDenied
+        "failed" | "cancelled" => protocol.ToolCallState.OutputError
+        _ => return
+    }
+    let _ = s.open.remove(key)
+    let result = if state is .OutputAvailable { loose.member(data,"output") ?? .Null } else {
+        loose.object([("error",loose.text(loose.string_at(data,"error") ?? status.clone()))])
+    }
+    s.remaining += call.reserved
+    let available = s.remaining
+    s.completed(call.outcome(state,result))
+    if !s.failed && s.remaining == available {
+        s.completed(call.outcome(state,loose.object([("truncated",loose.flag(true))])))
+    }
+}
+
+/// Cancelled VM fibers can disappear between entering a host callback and receiving its
+/// result. Finish the visible children before persisting the final transcript.
+fn HostEvents.finish(mut s: HostEvents) needs { harness.Delivery } {
+    for key in s.open.keys_cloned() {
+        let .Some(call) = s.open.remove(key) else { continue }
+        s.remaining += call.reserved
+        let interrupted = loose.object([("error",loose.text("Nested call interrupted."))])
+        s.completed(call.outcome(.OutputError,interrupted))
+    }
+}
+
+priv fn HostEvents.log(mut s: HostEvents, line: str) needs { harness.Delivery } {
+    s.send(.Log(protocol.LogNotice { line: line.clone() }))
+}
+
+fn HostEvents.accept(mut s: HostEvents, kind: str, data: std.json.Value) needs { harness.Delivery } {
+    if s.failed || (try tool_core.check_shape(data)).is_err() { return }
+    // Event sinks receive the arguments of a nested program, fragments from other processes
+    // and file data. Check both the tree and its encoded size before dispatch or storage.
+    if kind == "todos" {
+        if data.encode().len() <= 1_048_576 { s.checklist(data) }
+        return
+    }
+    if (s.remaining == 0 && kind != "code_mode_end") || data.encode().len() > 1_048_576 { return }
+    match kind {
+        "code_mode_start" | "code_mode_end" => s.child(data,kind == "code_mode_start")
+        "workflow_progress" => {
+            let .Ok(run) = try wire.decode<protocol.WorkflowRun>(data) else { return }
+            s.send(.SessionWorkflowProgress(protocol.SessionWorkflowProgressNotice { session_id: s.thread.clone(), progress: run }))
+        }
+        "mcp_progress" => {
+            let .Some(server) = loose.text_at(data,"server") else { return }
+            let .Some(p) = data.get_view("progress") else { return }
+            let .Some(done) = p.as_f64() else { return }
+            if !std.f64.is_finite(done) { return }
+            let msg = mcp_core.clean_line(loose.string_at(data,"message") ?? "",1024)
+            s.log("MCP ${mcp_core.clean_line(server,128)} ($done) $msg")
+        }
+        "runtime_progress" => {
+            let .Some(progress) = data.get_view("progress") else { return }
+            let .Ok(p) = try wire.decode<runtime_core.Progress>(progress) else { return }
+            if p.version.len() <= 255 && !mcp_core.has_control(p.version) { s.log(p.line()) }
+        }
+        "runtime_warning" => s.log("Using a different installed runtime after an update failed.")
+        "html_render" => {
+            let .Some(reference) = loose.member(data,"htmlRender") else { return }
+            let .Ok(render) = try wire.decode<protocol.html_render.HtmlRenderRef>(reference) else { return }
+            let .Ok(safe) = try std.json.Value.parse(wire.encode<protocol.html_render.HtmlRenderRef>(render)) else { return }
+            let id = s.next_id("html")
+            // The attachment is published before emit. Never include the document bytes or
+            // the private render token in an event.
+            s.completed(.ToolCall { id, tool_name: "html_render", state: .OutputAvailable, args: .None,
+                result: .Some(loose.object([("htmlRender",safe)])), retry_of: .None, input_digest: .None, approval: .None })
+        }
+        _ => {}
+    }
+}
+
+/// Retain the outer approval source. Tools, programs and providers may never implement
+/// decisions by sending events. This layer also refuses a secret before any UI can display it.
+priv fn public_questions(q: std.json.Value) -> bool {
+    if (try tool_core.check_shape(q)).is_err() { return false }
+    let .Some(.List { items }) = q.get_view("questions") else { return false }
+    for i in 0..items.len() {
+        if items[i].get_view("isSecret") is .Some(v) && v.as_bool() != .Some(false) { return false }
+    }
+    true
+}
+
+priv layer TurnHost(move sink: std.sync.Shared<std.sync.Mutex<HostEvents>>): tool_core.Host needs { tool_core.Host, harness.Delivery } {
+    defer release_host_events(move sink)
+
+    fn before(name: str) -> Result<(),str> {
+        if sink.with_mutex({ mut s => s.failed }) { return .Err(tool_core.ABORTED) }
+        tool_core.Host.before(name)
+    }
+    fn cancelled() -> bool { tool_core.Host.cancelled() || sink.with_mutex({ mut s => s.failed }) }
+    fn stop_after_step() { tool_core.Host.stop_after_step() }
+    fn approve(request: tool_core.Approval) -> bool { tool_core.Host.approve(request) }
+    fn approve_file(path: str, reason: Option<str>) -> bool { tool_core.Host.approve_file(path,reason) }
+    fn ask(questions: std.json.Value) -> Result<std.json.Value,str> {
+        if !public_questions(questions) { return .Err("Secret input is not available in this client.") }
+        tool_core.Host.ask(questions)
+    }
+    fn emit(kind: str, data: std.json.Value) {
+        sink.with_mutex { mut s => s.accept(kind,data) }
+    }
+}

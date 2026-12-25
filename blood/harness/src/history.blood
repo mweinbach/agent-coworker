@@ -1,0 +1,73 @@
+/// Build a model request from the same ordered store as the transcript. Never
+/// use display items or a rendered assistant answer as canonical history.
+///
+/// Different from Rust on purpose
+/// - Append-only persistence keeps the exact original bytes of imported or unknown
+///   rows. Prior is an index in this model view, never a cursor into the raw store.
+/// - Unknown rows or filtered commentary also invalidate speculative continuation.
+/// - A missing or unreadable memory scope omits only that scope. Memory and skill
+///   context are individually bounded; a child sees only the actual granted catalog.
+namespace harness
+
+pub struct History {
+    pub messages: Vec<inference.Message> = [],
+    pub prior: u64 = 0,
+    pub skipped: u64 = 0,
+    pub memory: str = "",
+    pub continuation: Option<inference.Continuation> = .None,
+    pub compaction: Compaction = Compaction {},
+}
+
+fn History.previous(mut h: History, data: storage.SessionData) fails { protocol.Fault } {
+    if data.messages.len() >= MAX_HISTORY_MESSAGES { fail invalid("There are too many saved messages in this thread.") }
+    let budget: u64 = 128 * 1024 * 1024
+    for i in 0..data.messages.len() {
+        let size = data.messages[i].encode().len()
+        if size > budget { fail invalid("The saved conversation exceeds the replay limit.") }
+        budget -= size
+        let .Some(saved) = inference.stored_message(data.messages[i],i,.Some(data.created_at.clone())) else {
+            h.skipped += 1
+            continue
+        }
+        if saved.for_replay() is .Some(m) { h.messages.push(m) } else { h.skipped += 1 }
+    }
+    h.prior = h.messages.len()
+    if h.skipped == 0 { h.continuation = saved_continuation(data) }
+}
+
+/// Old Rust state and the Blood runtime wrapper can coexist. The provider validates
+/// the address and the actual request fingerprint against the final prompt and tools.
+fn saved_continuation(data: storage.SessionData) -> Option<inference.Continuation> {
+    let .Some(state) = data.provider_state else { return .None }
+    let runtime = loose.member(state,"harnessRuntime") ?? state.clone()
+    let .Some(stored) = loose.member(runtime,"continuation") else { return .None }
+    let .Ok(c) = try wire.decode<inference.Continuation>(stored) else { return .None }
+    if c.provider() != data.provider || c.model() != data.model { return .None }
+    .Some(c)
+}
+
+pub fn prepare_history(j: Job, user: Option<inference.Message>, ctx: tool_core.Context) -> History needs {
+    Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    let data = j.record.data
+    if data.working_directory != ctx.cwd { fail invalid("The turn and its tools must use the same workspace.") }
+    let history = History {}
+    history.previous(data)?
+    let next = if user is .Some(resolved) { resolved.clone() } else {
+        TurnInput { text: j.message.clone() }.as_text(j.id)?
+    }
+    if !(next.role is .User) { fail invalid("Expected a user message.") }
+    let have_claim = !history.messages.is_empty() && history.messages[history.messages.len()-1].id == next.id &&
+        history.messages[history.messages.len()-1].role is .User
+    if have_claim {
+        // A caller may commit the accepted prompt in its reservation. In that case
+        // the current turn must not also save or charge it as a new message.
+        if history.messages[history.messages.len()-1] != next { fail invalid("The accepted input no longer matches this turn.") }
+        history.continuation = .None
+    }
+    let prompt = reference_prompt(mention_text(next),j.references,ctx)?
+    if !prompt.is_empty() { next.content.push(.Text { text: prompt }) }
+    if have_claim { history.messages[history.messages.len()-1] = move next } else { history.messages.push(move next) }
+    history.memory = turn_memory_prompt(ctx)
+    history
+}

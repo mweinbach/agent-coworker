@@ -4,6 +4,10 @@ enum Action { Next, End, StartOver { dir: str } }
 
 fn shell(argv: Arguments) -> u8 needs { App } {
     let options = argv.options.clone()
+    if argv.ready_file != "" {
+        let line = config.read_text_bounded(argv.ready_file,65_536) catch { std.sys.IoError { .. } => { error_line("Cannot read the startup file."); return 2 } }
+        options = options.attached(line.trim()) catch { e => { error_line(e.message); return 2 } }
+    }
     options.dir = config.canonicalize(options.dir)
     if options.home == "" { options.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
     if options.dir == "" || !directory(options.dir) { error_line("--dir is not a directory: ${options.dir}"); return 2 }
@@ -90,9 +94,22 @@ fn Repl.perform(mut s: Repl, w: client.Worker, cmd: Line, attached: bool) -> Act
         "new" | "resume" => {
             let resume = cmd.command == "resume"
             if resume && arg.trim() == "" { fail error("usage: /resume <threadId>") }
-            s.adopt(w,if resume { arg.clone() } else { "" })?
+            let before = s.cwd.clone()
+            s.adopt(w,if resume { arg.clone() } else { "" }) catch { e => {
+                if e.fatal || !resume || attached { fail e }
+                let .Some(dir) = s.store.workspace(arg) else { fail e }
+                if !directory(dir) || config.same_workspace(before,dir) { fail e }
+                s.resume_target = arg.clone()
+                line("Thread belongs to workspace ${field(dir)}, restarting server there...")
+                return .StartOver { dir }
+            } }
             let action = if resume { "Resumed thread" } else { "Started new thread" }
             line("$action: ${field(s.thread)} (${field(s.provider)} / ${field(s.model)})")
+            if resume && !attached && !config.same_workspace(before,s.cwd) {
+                s.resume_target = arg.clone()
+                line("Thread belongs to workspace ${field(s.cwd)}, restarting server there...")
+                return .StartOver { dir: s.cwd.clone() }
+            }
             if resume { s.replay(w)? }
         }
         "sessions" => s.sessions(w)?

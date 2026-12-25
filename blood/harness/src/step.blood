@@ -1,6 +1,5 @@
-/// The server owns framing and the host decisions. The harness keeps the profile, VM, provider
-/// continuation and step budget together. For this local milestone there is no ambient sign-in.
-/// A loopback Responses endpoint supplied by the process is the only way to start a model run.
+/// The server owns framing and host decisions. This loop owns one turn's policy and tools.
+/// A completed step and every tool answer go into the same bounded, replayable transcript.
 namespace harness
 
 pub bundle Runtime = { Disk, tools.Effects, agent_program.HostTools, agent_program.RunningTurn, providers.CodexServers, std.tasks.Tasks, model_http.Tls, model_http.Connections }
@@ -57,6 +56,7 @@ priv layer Events(move saved: std.sync.Shared<std.sync.Mutex<Collected>>): infer
     defer dispose(move saved)
     fn send(event: inference.StreamEvent) {
         saved.with_mutex { mut s =>
+            if s.remaining == 0 { return }
             let events = s.project.add(event)
             s.emit(events)
         }
@@ -67,141 +67,300 @@ priv fn message(id: str, role: inference.Role, content: inference.ContentBlock) 
     inference.Message { id: id.clone(), role, content: [content.clone()], created_at: config_core.iso_millis(std.sys.Clock.wall()) }
 }
 
-/// The provider gets a synthetic credential on the private loopback transport. Deliberately
-/// omit all proxy, profile and account state, even when the caller happens to be signed in.
+/// Hosts which need no extra billing or input queue can use the same implementation.
 pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails { protocol.Fault } {
-    let .Some(url) = home.endpoint else { fail invalid("No model endpoint configured.") }
-    let spec = (config_core.ProviderSpecs.bundled() catch { _ => fail busy() }).of(.Openai)
-    let model = j.record.data.model.clone()
-    let ctx = tool_core.Context.local(home.cwd, home.root)
-    ctx.session_id = j.record.session_id.clone()
-    ctx.provider = j.record.data.provider.text().clone()
-    ctx.model = model.clone()
-    ctx.read_roots = [home.cwd.clone()]
-    ctx.strictness.yolo = home.sandboxed_writes
-    ctx.can_ask = !j.no_tools
-    ctx.allowed_tools = if j.no_tools { .Some([]) } else {
-        .Some(["read","write","edit","grep","glob","AskUserQuestion"])
+    let control = tool_access(home,j)?
+    provide { ZeroHostCosts, NoSteering } { run_with_access(home,j,control)? }
+}
+
+priv bundle Loop = { Runtime, Delivery, HostCosts, SteeringInput }
+
+struct RunPlan {
+    specs: config_core.ProviderSpecs,
+    catalog: config_core.ModelsDevSnapshot,
+    prices: inference.Prices,
+    setup: tools.Setup,
+    prompt: str,
+    policy: inference.RequestPolicy,
+}
+
+priv fn RunPlan.of(home: Home, j: Job, control: ToolAccess, auth: Access) -> RunPlan needs { Disk } fails { protocol.Fault } {
+    let data = j.record.data
+    let id = data.provider
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let .Some(spec) = specs.get(id) else { fail invalid("Unknown provider.") }
+    let catalog = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+    let model = checked_model(data.model)?
+    let setup = make_setup(auth,data,control,spec,model,j.no_tools)?
+    let prompt = system_prompt(data)?
+    for note in [j.host_prompt.clone(), control.prompt.clone()] {
+        if note != "" {
+            if prompt.len() + note.len() > 16_777_214 { fail invalid("The system prompt is too large.") }
+            prompt.push("\n\n")
+            prompt.push(note)
+        }
     }
-    let setup = tools.Setup {
-        ctx, settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto },
-        endpoint: inference.Endpoint.of(spec,.Some(url.clone()),model),
+    let policy = inference.RequestPolicy {
+        max_attempts: if auth.url.is_some() || is_program(id) { 1 } else { 3 },
+        step_timeout_ms: if is_program(id) { .None } else { .Some(300_000) },
     }
-    let history = j.history()?
-    let prompt = system_prompt(j.record.data)?
-    let rounds = max_steps(j.record.data)?
+    RunPlan { specs, catalog, prices: inference.Prices.load(std.sys.EnvMap.empty()), setup, prompt, policy }
+}
+
+pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion needs { Runtime, Delivery, HostCosts, SteeringInput } fails { protocol.Fault } {
+    if j.replay { fail invalid("A saved turn cannot run twice.") }
+    let data = j.record.data
+    if data.working_directory != home.cwd { fail invalid("Wrong workspace.") }
+    let auth = access(home,data.provider)?
+    defer auth.wipe()
+    let plan = RunPlan.of(home,j,control,auth)?
+    if !j.no_tools && plan.setup.known.needs_check(plan.setup.endpoint,plan.setup.settings,plan.setup.now_ms) {
+        let facts = providers.check_endpoint(plan.setup.endpoint,auth.key,model_http.ProxySettings.none())
+        plan.setup.known.learn_check(plan.setup.endpoint,facts)
+    }
     let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(j.record.session_id,j.id) })
     defer dispose(move sink)
-    let result = tools.with_turn<Result<Finished,protocol.Fault>>(setup) { turn =>
-        let messages = history.clone()
-        let prior = messages.len()
-        messages.push(message(fresh_id() ?? "user",.User,.Text { text: j.message.clone() }))
-        let text = ""
-        let success = false
-        let continuation: Option<inference.Continuation> = .None
-        let known = config_core.ModelsDevSnapshot.bundled() catch { _ => return .Err(busy()) }
-        let aws = providers.AwsLogin {}
-
-        // Validate every id in a batch before executing any of its calls. Bound the encoded
-        // conversation, including file contents that need to go back to the model.
-        let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
-        let budget: u64 = 16_777_216 - prompt.len()
-        for entry in messages {
-            let size = wire.encode<inference.Message>(entry).len()
-            if size > budget { return .Err(invalid("Conversation too large.")) }
-            budget -= size
-        }
-        for round in 1..(rounds+1) {
-            if tool_core.Host.cancelled() { return .Err(invalid("Turn interrupted.")) }
-            let request = inference.StepRequest {
-                model: model.clone(), turn_id: j.id.clone(), base_url: .Some(url.clone()), api_key: .Some("offline-loopback"),
-                messages: messages.clone(), continuation: continuation.clone(), policy: inference.RequestPolicy { max_attempts: 1 },
-                system_prompt: prompt.clone(),
-            }
-            turn.attach(mut request)
-            let response = provide { Events(sink.share()) } {
-                try providers.step(spec, request, known, model_http.ProxySettings.none(), mut aws, providers.Programs {})
-            }
-            sink.with_mutex { mut s =>
-                let events = s.project.end_step()
-                s.emit(events)
-            }
-            if sink.with_mutex({ mut s => s.remaining == 0 }) { return .Err(invalid("The event channel closed.")) }
-            let .Ok(step) = response else { return .Err(protocol.Fault.new(-32603, "Model step failed.")) }
-            if step.message.for_replay() is .Some(row) {
-                let size = wire.encode<inference.Message>(row).len()
-                if size > budget { return .Err(invalid("Conversation too large.")) }
-                budget -= size
-                messages.push(row)
-            }
-            continuation = step.continuation.clone()
-            let calls: Vec<tool_catalog.Call> = []
-            for block in step.message.content {
-                match block {
-                    .Text { text: fragment, .. } => text.push(fragment)
-                    .ToolCall { id, name, arguments, .. } => {
-                        calls.push(tool_catalog.Call { id: id.clone(), name: name.clone(), args: config_core.object_value(arguments) })
-                    }
-                    _ => {}
-                }
-            }
-            if calls.len() == 0 {
-                success = true
-                break
-            }
-            if calls.len() > 256 { return .Err(invalid("Too many tool requests.")) }
-            for call in calls {
-                if call.id == "" || call.id.len() > 512 || seen.contains(call.id) {
-                    return .Err(invalid("Invalid or repeated tool call id."))
-                }
-                seen.insert(call.id.clone())
-            }
-            // Feed one result at a time into the bounded history, so a long list of reads
-            // never retains the entire batch's untrusted file data.
-            for call in calls {
-                if tool_core.Host.cancelled() { return .Err(invalid("Turn interrupted.")) }
-                let batch = turn.replies([call.clone()])
-                if batch.len() != 1 { return .Err(busy()) }
-                let answer = batch[0].clone()
-                let bad = answer.answer.is_err()
-                let content: Vec<inference.ToolResultPart> = match answer.answer {
-                    .Ok(value) => value.parts()
-                    .Err(e) => {
-                        let message = if j.no_tools { "Tools are disabled for this turn." } else { e.message.clone() }
-                        [inference.ToolResultPart.Text { text: message }]
-                    }
-                }
-                let reply = message("${j.id}-${round}-${answer.id}",.Tool,.ToolResult {
-                    tool_call_id: answer.id.clone(), tool_name: .Some(answer.name.clone()), content, is_error: bad,
-                })
-                let size = wire.encode<inference.Message>(reply).len()
-                if size > budget { return .Err(invalid("Conversation too large.")) }
-                budget -= size
-                // The provider announces the request. Only the host knows its disposition.
-                // Close that very item in the stream and in the cold thread/read history.
-                let value_for_ui = match answer.answer {
-                    .Ok(output) => if output.contains_media() {
-                        loose.object([("hasMedia",loose.flag(true))])
-                    } else { output.value() }
-                    .Err(e) => loose.object([("error",loose.text(if j.no_tools { "Tools are disabled for this turn." } else { e.message.clone() }))])
-                }
-                let sent = report_tool(sink,.ToolResult {
-                    key: answer.id.clone(), name: answer.name.clone(), result: value_for_ui, is_error: bad,
-                })
-                if !sent { return .Err(invalid("The event channel closed.")) }
-                messages.push(reply)
-            }
-        }
-        .Ok(Finished { messages: [messages[i].clone() for i in prior..messages.len()], text, success })
+    let result = tools.with_turn<Result<Finished,protocol.Fault>>(plan.setup) { turn =>
+        try converse(home, j, plan, auth, turn, sink)
     } catch { _ => fail busy() }
-    let .Ok(done) = result else { fail protocol.Fault.new(-32603, "Model step failed.") }
+    let done = result?
     done.items = sink.with_mutex { mut s => std.mem.take(mut s.items) }
     Completion { result: done }
 }
 
-/// Command-line agents need a bidirectional, cancellable provider bridge, never implicit access.
+priv struct Ledger {
+    costs: inference.CostTracker,
+    host: f64 = 0.0,
+}
+
+priv fn Ledger.accept(mut book: Ledger, j: Job, plan: RunPlan, answer: inference.StepResult) needs { std.sys.Clock, HostCosts } {
+    let provider = plan.setup.endpoint.provider
+    let _ = book.costs.record(inference.Step {
+        turn_id: j.id.clone(), provider, model: plan.setup.endpoint.model.clone(), usage: answer.usage.clone(), by_model: answer.shares.clone(),
+    }) { name => plan.prices.of(provider,name,plan.specs,plan.catalog) }
+    HostCosts.snapshot(book.costs.snapshot())
+}
+
+priv fn Ledger.update(mut book: Ledger) needs { std.sys.Clock, HostCosts } fails { protocol.Fault } {
+    let paid = HostCosts.charged()
+    if paid <= book.host { return }
+    let _ = book.costs.record_other(paid-book.host) catch { _ => fail busy() }
+    book.host = paid
+}
+
+priv fn ProviderState.learn(mut state: ProviderState, answer: inference.StepResult) {
+    state.continuation = answer.continuation.clone()
+    state.notes = .Some(answer.notes.clone())
+    state.refused_search = state.refused_search || answer.refused_tools.search
+    state.refused_code = state.refused_code || answer.refused_tools.code
+}
+
+/// All three agent programs own their internal steps. The HTTP APIs ask us for local replies.
+/// Limit every outcome, including an unexpected "continue" without a tool call, to maxSteps.
+priv fn converse(
+    home: Home, j: Job, plan: RunPlan, auth: Access, turn: tools.Turn, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+) -> Finished needs { Loop } fails { protocol.Fault } {
+    let d = j.record.data
+    let at = plan.setup.endpoint
+    let .Some(spec) = plan.specs.get(at.provider) else { fail busy() }
+    let ctx = plan.setup.ctx.clone()
+    let has_memory = if ctx.allowed_tools is .Some(allowed) { allowed.contains("memory") || allowed.contains("writeMemory") } else { true }
+    ctx.enable_memory = ctx.enable_memory && ctx.is_root && has_memory && !j.no_tools
+    let replay = prepare_history(j,j.user,ctx)?
+    let prior = replay.prior
+    let messages = move replay.messages
+    let prompt = plan.prompt.clone()
+    if !replay.memory.is_empty() {
+        prompt.push("\n\n")
+        prompt.push(replay.memory)
+    }
+    if !turn.notes.is_empty() {
+        let notes = std.text.join(turn.notes,"\n")
+        if notes.len() > 131_072 { fail invalid("MCP instructions too long.") }
+        prompt.push("\n\n## Untrusted MCP server descriptions\n")
+        prompt.push(notes)
+    }
+    let stats = Ledger { costs: usage(j.record)? }
+    let state = remembered(d,at)?
+    // Reuse runtime state only with an intact replay, a matching model and this transport.
+    if replay.skipped > 0 { state.continuation = .None }
+    let compact = replay.compaction
+    if !is_program(at.provider) && at.provider != .Google { compact.threshold = home.compaction_threshold }
+    let options = tuned_options(d,plan.specs,plan.catalog)?
+    let seen = std.BTreeSet.new<str>()
+    let text = ""
+    let success = false
+    let rounds = max_steps(d)?
+    let aws = auth.aws.clone()
+    defer aws.wipe()
+    if !compact.fit(messages.view_of(),prompt.len()) { fail invalid("Conversation too large.") }
+    // This also limits what can be appended to a single revision if every tool returns
+    // its maximum-sized answer in every round.
+    let budget: u64 = 16_777_216
+    for round in 1..(rounds+1) {
+        stats.update()?
+        if stats.costs.is_over() || tool_core.Host.cancelled() { break }
+        if !compact.fit(messages.view_of(),prompt.len()) { break }
+        if compact.active() { state.continuation = .None }
+        let request = inference.StepRequest {
+            model: at.model.clone(), turn_id: j.id.clone(), base_url: auth.url.clone(), api_key: auth.key.clone(),
+            messages: compact.view(messages.view_of()), continuation: state.continuation.clone(), policy: plan.policy,
+            system_prompt: prompt.clone(), notes: state.notes.clone() ?? inference.ModelNotes {}, options: options.clone(),
+        }
+        attach(turn,mut request,j.no_tools)
+        if state.refused_search || state.refused_code {
+            request = request.without_refused(inference.RefusedTools { search: state.refused_search, code: state.refused_code })
+        }
+        let answer = provide { Events(sink.share()), Bridge(turn,j.no_tools) } {
+            try providers.step(spec, request, plan.catalog, model_http.ProxySettings.none(), mut aws, auth.programs)
+        }
+        if answer is .Err(e) && compact.overflow(e) && compact.recover(messages.view_of()) && round < rounds {
+            state.continuation = .None
+            continue
+        }
+        let .Ok(step) = answer else {
+            let _ = report_tool(sink,.Error { message: "The model could not finish this step." })
+            break
+        }
+        stats.accept(j,plan,step)
+        sink.with_mutex { mut state =>
+            let events = state.project.end_step()
+            state.emit(events)
+        }
+        if sink.with_mutex({ mut s => s.remaining == 0 }) { break }
+        state.learn(step)
+        if step.message.for_replay() is .Some(row) {
+            let size = wire.encode<inference.Message>(row).len()
+            if size > budget { break }
+            budget -= size
+            messages.push(row)
+        }
+        for block in step.message.content { if block is .Text { text: fragment, .. } { text.push(fragment) } }
+        if step.message.stop_reason is .Some(.Error) | .Some(.Aborted) { break }
+        let .Ok(calls) = try calls_for(step.message,at.provider,mut seen) else {
+            let _ = report_tool(sink,.Error { message: "The model returned incomplete or repeated tool calls." })
+            break
+        }
+        let more = step.message.provider_meta.extra.get_cloned(inference.GOES_ON_KEY) == .Some(std.json.Value.Bool { value: true })
+        if calls.is_empty() && !more && !turn.pending() {
+            if round == rounds { success = true; break }
+            let .Ok(more_input) = try accept_steering(home,j,mut budget,mut messages,sink) else { break }
+            if !more_input { success = true; break }
+            continue
+        }
+        if stats.costs.is_over() || tool_core.Host.cancelled() { break }
+        if round == rounds { break }
+        for call in calls {
+            if tool_core.Host.cancelled() { break }
+            let .Ok(reply) = try answer_tool(j,round,call,turn,sink) else { budget = 0; break }
+            let size = wire.encode<inference.Message>(reply).len()
+            if size > budget { budget = 0; break }
+            budget -= size
+            messages.push(reply)
+        }
+        if budget == 0 || tool_core.Host.cancelled() { break }
+        if !continuation_only(messages.view_of()) {
+            stats.update()?
+            if stats.costs.is_over() { break }
+            if compact.observe(step.usage.prompt_tokens,messages.view_of()) {
+                let through = messages.len()
+                let handoff = inference.StepRequest {
+                    model: at.model.clone(), turn_id: j.id.clone(), base_url: auth.url.clone(), api_key: auth.key.clone(),
+                    messages: compact.summarize(messages.view_of()), allowed_tools: .Some([]),
+                    policy: inference.RequestPolicy { max_attempts: 1, step_timeout_ms: .Some(120_000) },
+                    system_prompt: prompt.clone(), options: options.clone(),
+                }
+                handoff.options.insert(inference.TOOLS_OFF_OPTION.clone(),loose.flag(true))
+                let summary = provide { Silent,agent_program.NoHostTools,agent_program.NoRunningTurn,providers.NoCodexServers } {
+                    try providers.step(spec,handoff,plan.catalog,model_http.ProxySettings.none(),mut aws,auth.programs)
+                }
+                let generated: Option<inference.Message> = if summary is .Ok(s) {
+                    stats.accept(j,plan,s)
+                    .Some(s.message.clone())
+                } else { .None }
+                if compact.collect(through,generated) { state.continuation = .None }
+            }
+            if (try accept_steering(home,j,mut budget,mut messages,sink)).is_err() { break }
+        }
+    }
+    stats.update()?
+    let fresh = [messages[i].clone() for i in prior..messages.len()]
+    let memory_cursor: Option<u64> = .None
+    if compact.active() || !success { state.continuation = .None }
+    if success && !tool_core.Host.cancelled() && ctx.enable_memory {
+        let candidate = d.clone()
+        if candidate.last_memory_generated_index.is_none() { candidate.last_memory_generated_index = .Some(d.messages.len()) }
+        for row in fresh {
+            let .Ok(raw) = try std.json.Value.parse(wire.encode<inference.Message>(row)) else { break }
+            candidate.messages.push(raw)
+        }
+        if update_turn_memory(ctx,mut candidate) { memory_cursor = candidate.last_memory_generated_index }
+    }
+    Finished {
+        messages: fresh, text, success, memory_cursor,
+        interrupted: tool_core.Host.cancelled(), usage: .Some(stats.costs.snapshot()), runtime: .Some(state),
+    }
+}
+
+/// Consume a steer only between steps. Keep it out of the permission channel, bind
+/// references to this session and remove newly staged files if delivery fails.
+priv fn accept_steering(
+    home: Home, job: Job, mut budget: u64, mut messages: Vec<inference.Message>,
+    sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+) -> bool needs { Disk, tool_files.FileSys, Delivery, SteeringInput } fails { protocol.Fault } {
+    let .Some(s) = SteeringInput.steering() else { return false }
+    if s.id.is_empty() || s.id.len() > 512 || s.text.len() > 262_144 { fail invalid("Invalid steer request.") }
+    let source = s.payload ?? protocol.TurnSteerParams {
+        thread_id: job.record.session_id.clone(), turn_id: .Some(job.id.clone()), input: .Text(s.text.clone()),
+        references: .None, client_message_id: s.message_id.clone(),
+    }
+    if source.thread_id != job.record.session_id || source.turn_id != .Some(job.id.clone()) || source.client_message_id != s.message_id {
+        fail invalid("The turn does not own this instruction.")
+    }
+    let input = decode_steer(source.input)?.with_references(source.references)?
+    let prepared = prepare_input_at(home,job.record.data,input,s.message_id ?? s.id)?
+    let bytes = wire.encode<inference.Message>(prepared.user).len()
+    if bytes > budget { prepared.discard(); fail invalid("The input is too large for this turn.") }
+    let item = steer_item(source,prepared.user,job.id,s.id)
+    let notices = user_notices(source.thread_id,job.id,item)
+    let accepted = sink.with_mutex { mut state =>
+        state.emit(notices.view_of())
+        state.remaining != 0
+    }
+    if !accepted { prepared.discard(); fail invalid("The event channel closed.") }
+    budget -= bytes
+    messages.push(prepared.user.clone())
+    true
+}
+
+/// Close the item the provider announced. For nested calls, echo the attribution on the tool
+/// result so the next request can route it to the correct program.
+priv fn answer_tool(
+    j: Job, round: u64, pending: Pending, turn: tools.Turn, sink: std.sync.Shared<std.sync.Mutex<Collected>>,
+) -> inference.Message needs { Runtime, Delivery } fails { protocol.Fault } {
+    let answer = execute_call(turn,pending,j.no_tools)?
+    let bad = answer.answer.is_err()
+    let reason = if answer.answer is .Err(e) { e.message.clone() } else { "" }
+    let content: Vec<inference.ToolResultPart> = match answer.answer {
+        .Ok(output) => output.parts()
+        .Err(_) => [.Text { text: reason.clone() }]
+    }
+    let reply = message("${j.id}-${round}-${answer.id}",.Tool,.ToolResult {
+        tool_call_id: answer.id.clone(), tool_name: .Some(answer.name.clone()), content, is_error: bad, provider_meta: pending.meta.clone(),
+    })
+    let shown = match answer.answer {
+        .Ok(output) => if output.contains_media() { loose.object([("hasMedia",loose.flag(true))]) } else { output.value() }
+        .Err(_) => loose.object([("error",loose.text(reason))])
+    }
+    if !report_tool(sink,.ToolResult { key: answer.id.clone(), name: answer.name.clone(), result: shown, is_error: bad }) {
+        fail invalid("The event channel closed.")
+    }
+    reply
+}
+
+/// For embeddings of Cowork without an interactive native host.
 pub layer DenyNativeTools: agent_program.HostTools {
-    fn run(_name: str, _arguments: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.text("Program tools disabled") }
+    fn run(_name: str, _arguments: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.failed("Program tools disabled") }
     fn approves(_method: str, _params: std.json.Value) -> bool { false }
     fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
 }

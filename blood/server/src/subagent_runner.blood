@@ -1,0 +1,142 @@
+/// Both agent turns and turns started by the thread tools use the normal provider/tool
+/// runner. There is no nested socket reader. An ownerless background job can never obtain
+/// approval. A close or interrupt cancels just this inner turn, not the worker pool.
+namespace server
+
+priv layer BackgroundTurn(home: harness.Home, job: AgentTicket): harness.Delivery, Decisions
+    needs { AgentPool,harness.Disk,std.tasks.Tasks } {
+    fn publish(_method: str, frame: str) -> bool {
+        if agent_halted(job) { return false }
+        if (try harness.record(home,job.agent,job.turn,frame)).is_err() { agent_stop(job); return false }
+        // The thread journal carries root traffic to its existing subscribers.
+        if job.root { return true }
+        notify_agent_peer(job,frame)
+    }
+
+    fn notify(_method: str, frame: str) -> bool {
+        if agent_halted(job) { return false }
+        if (try harness.record(home,job.agent,job.turn,frame)).is_err() { agent_stop(job); return false }
+        notify_agent_peer(job,frame)
+    }
+
+    fn stopped() -> bool { agent_halted(job) }
+    fn stop_after_step() { agent_stop(job) }
+    fn ask(key: str, encoded: str) -> Result<std.json.Value,str> { ask_agent(job,key,encoded) }
+}
+
+/// Bind control to this session and this owner. A child gets no host authority even if a
+/// model bypasses the catalog and a tool tries to invoke either service directly.
+priv fn background_model(home: harness.Home, work: harness.Job, job: AgentTicket)
+    -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    provide { BackgroundTurn(home.clone(),job.clone()), harness.NoSteering } {
+        provide { Interactive(job.agent.clone(),job.turn.clone()) } {
+            if job.root {
+                provide { AgentHostsFor(home.clone(),job.agent.clone(),agent_owner(job)), ThreadHostsFor(home.clone(),job.agent.clone(),agent_owner(job)) } {
+                    try run_with_hosts(home,work)
+                }
+            } else {
+                provide { agent_tools.NoAgents, agent_tools.NoThreads } {
+                    try run_with_hosts(home,work)
+                }
+            }
+        }
+    }
+}
+
+priv fn perform_agent_job(home: harness.Home, job: harness.Job, ticket: AgentTicket)
+    -> harness.Finished needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    let failed = harness.Finished { messages: [], text: "", success: false }
+    if agent_halted(ticket) { failed.interrupted = true; return failed }
+    let result = scope {
+        let ready = std.sync.Atomic.new<bool>(false)
+        let task = fork {
+            let run = background_model(home,job,ticket)
+            ready.store(true,.Release)
+            run
+        }
+        while !ready.load(.Acquire) {
+            if agent_halted(ticket) { std.tasks.scope_token().cancel(); break }
+            std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
+        }
+        task.join_ok()
+    }
+    let done = match result {
+        .Ok(c) => c.result.clone()
+        .Err(_) => failed.clone()
+    }
+    done.interrupted = done.interrupted || agent_halted(ticket)
+    done
+}
+
+fn run_agent_job(home: harness.Home, ticket: AgentTicket, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    needs { harness.Runtime, RuntimeSettings, AgentPool } fails { protocol.Fault } {
+    let job = if ticket.root { harness.load_thread_job(home,ticket.agent,ticket.turn,ticket.message)? }
+        else { harness.load_child_job(home,harness.ChildClaim { parent: ticket.parent.clone(), agent: ticket.agent.clone(), turn: ticket.turn.clone(), message: ticket.message.clone() })? }
+    if !ticket.root { job.host_prompt = job.record.data.system_prompt.clone() }
+    let id = job.record.session_id.clone()
+    let start = protocol.TurnStartedNotice { thread_id: id.clone(), turn: protocol.Turn { id: job.id.clone(), status: "inProgress", items: [] } }
+    if !ticket.root { let _ = notify_agent_peer(ticket,protocol.announce(.TurnStarted(start))) }
+    signal(sticky)
+    let result = perform_agent_job(home,job,ticket)
+    // The ticket outlives an individual model call. Release managed leases on every
+    // exit, including a cancelled or failed one, before any follow-up can acquire them.
+    end_host_session(ticket.agent,home.cwd)
+    if !ticket.root {
+        job.record.data.execution_state = .Some(if result.interrupted { .Interrupted } else if result.success { .Completed } else { .Errored })
+    }
+    let ok = try harness.save(home,job,result)
+    if ok.is_err() {
+        // A failed save never authorizes a retry of a job with unknown external effects.
+        if !ticket.root { job.record.data.execution_state = .Some(.Interrupted) }
+        harness.save(home,job,harness.Finished { messages: [], text: "", success: false, interrupted: true })?
+    }
+    let status = if result.interrupted { "interrupted" } else if result.success { "completed" } else { "failed" }
+    let turn = protocol.TurnCompletedTurn { id: ticket.turn.clone(), status }
+    if !ticket.root {
+        let _ = notify_agent_peer(ticket,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id: id, turn })))
+    }
+    signal(sticky)
+}
+
+priv fn agent_worker(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    let current: Option<AgentTicket> = .None
+    let pause: i64 = 10
+    while !std.tasks.scope_cancelled() {
+        if current.is_none() { current = agent_take() }
+        let .Some(ticket) = current else {
+            std.tasks.sleep(std.time.millis(pause)) catch { std.tasks.Cancelled { .. } => break }
+            pause = std.num.min(100,pause * 2)
+            continue
+        }
+        pause = 10
+        let target = home.clone()
+        if ticket.workspace is .Some(cwd) { target.cwd = cwd.clone() }
+        if (try run_agent_job(target,ticket,sticky)).is_err() { agent_stop(ticket) }
+        let owner = agent_owner(ticket)
+        current = agent_done(target,ticket) catch { problem => {
+            if !owner.is_empty() {
+                let notice = protocol.ErrorNotice {
+                    message: problem.message.clone(), code: .Some("agent_input_failed"), source: .Some("session"),
+                    data: .Some(loose.object([("agentId",loose.text(ticket.agent)),("turnId",loose.text(ticket.turn))])),
+                }
+                let shared = AgentPool.shared()
+                defer std.sync.Shared.release_mutex(move shared)
+                shared.with_mutex { mut q => let _ = q.tell(owner,protocol.announce(.Error(notice))) }
+            }
+            .None
+        } }
+        signal(sticky)
+    }
+}
+
+fn agent_workers(home: harness.Home, sticky: std.sync.Shared<std.sync.Mutex<Clients>>)
+    needs { harness.Runtime, RuntimeSettings, AgentPool } {
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _n in 0..AGENT_WORKERS {
+            handles.push(fork { agent_worker(home,sticky) })
+        }
+        handles.drain_with { move t => t.join_ok() }
+    }
+}

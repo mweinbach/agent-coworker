@@ -1,0 +1,139 @@
+namespace harness
+
+priv fn targeted(id: str, body: str) -> protocol.SessionDefaultsApplyParams fails { protocol.Fault } {
+    let p = wire.parse<protocol.SessionDefaultsApplyParams>(body) catch { _ => fail invalid("Bad defaults test input.") }
+    p.thread_id = .Some(id.clone())
+    p
+}
+
+test "target defaults keep the same transcript, apply atomically to idle threads and survive a fresh reader" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-defaults-thread")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = settings_fixture(tmp.path())?
+        let start = context_turn(h)?
+        let id = start.thread_id
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: h.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let _ = set_context(h,mut db,edit_context(id))?
+        let init = require(mut db,h,id)?
+        let .SessionDefaultsApply(first) = defaults(h,mut db,targeted(id,r#"{
+            "provider":"openai","model":"local-next","config":{
+                "backupsEnabled":true,
+                "toolCalling":{"strategy":"native","codeMode":true},
+                "providerOptions":{"openai":{"reasoningEffort":"medium"}}
+            }}"#)?)? else { assert false; return }
+        assert first.event.session_id == id && first.event.config.backups_enabled == .Some(true)
+        assert first.event.config.tool_calling is .Some(t) && t.code_mode && t.strategy == .Native
+        let loaded = require(mut db,h,id)?
+        assert loaded.revision == init.revision + 1 && loaded.data.model == "local-next"
+        assert loaded.data.harness_context == init.data.harness_context && loaded.data.backups_enabled_override == .Some(true)
+        assert loaded.data.provider_options is .Some(body) && body.encode().contains("reasoningEffort")
+        let .Some(history) = turn_history(loaded.data) else { assert false; return }
+        assert history.tool_calling is .Some(live) && live.code_mode && live.strategy == .Native
+        let old = config.read_text_bounded(settings_path(h),SETTINGS_BYTES)?
+        let work = reserve(h,start)?
+        let attempt = targeted(id,r#"{"provider":"openai","model":"must-not-be-written","config":{"clearToolCalling":true}}"#)?
+        assert (try defaults(h,mut db,attempt)).is_err()
+        assert config.read_text_bounded(settings_path(h),SETTINGS_BYTES)? == old
+        assert require(mut db,h,id)?.revision == work.record.revision
+        save(h,work,Finished { messages: [], text: "ok", success: true })?
+        let .SessionDefaultsApply(done) = defaults(h,mut db,attempt)? else { assert false; return }
+        assert done.event.session_id == id && done.event.config.backups_enabled == .Some(true)
+        let changed = require(mut db,h,id)?
+        assert changed.data.model == "must-not-be-written"
+        let .Some(after) = turn_history(changed.data) else { assert false; return }
+        assert after.turns.len() == 1 && after.receipts.len() == 1 && after.tool_calling.is_none()
+        assert reserve(h,start)?.replay
+        let missing = targeted("missing",r#"{"config":{"userName":"must-not-be-saved"}}"#)?
+        let before = config.read_text_bounded(settings_path(h),SETTINGS_BYTES)?
+        assert (try defaults(h,mut db,missing)).is_err()
+        let foreign = h.clone()
+        foreign.cwd = config.join(tmp.path(),"other")
+        assert (try defaults(foreign,mut db,attempt)).is_err()
+        assert config.read_text_bounded(settings_path(h),SETTINGS_BYTES)? == before
+        assert (try std.sys.Fs.lstat(settings_path(foreign))).is_err()
+    }
+}
+
+test "only host-authorized provider routes survive switching the default and a cold restart" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-defaults-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = settings_fixture(tmp.path())?
+        h.profile = .Some(Profile { loopback: [Loopback { provider: .Anthropic, endpoint: "http://127.0.0.1:8/api" }] })
+        let _ = apply_json(h,r#"{"provider":"anthropic","model":"anthropic:local-other"}"#)?
+        let after = workspace_home(h)?
+        assert after.model == "local-other" && after.provider == .Anthropic
+        assert transport(after,.Anthropic)? == .Some("http://127.0.0.1:8/api")
+        assert transport(after,.Openai)? == h.endpoint
+        assert (try transport(after,.Google)).is_err()
+        assert !after.sandboxed_writes && !after.enable_mcp && after.max_steps == h.max_steps
+        let h2 = h.clone()
+        h2.profile = .None
+        assert (try workspace_home(h2)).is_err()
+        let stored = config.read_text_bounded(settings_path(h),SETTINGS_BYTES)?
+        assert !stored.contains("127.0.0.1") && !stored.contains("loopback") && !stored.contains("profile")
+        assert !stored.contains(h.root) && !stored.contains(h.cwd)
+        let _ = apply_json(h2,r#"{"provider":"openai","model":"restored"}"#)?
+        assert workspace_home(h2)?.model == "restored"
+    }
+}
+
+test "invalid settings stores, aliases and oversized files fail closed without rewriting them" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-defaults-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = settings_fixture(tmp.path())?
+        let path = settings_path(h)
+        for raw in [
+            "{", "[]", r#"{"provider":"openai"}"#, r#"{"provider":"openai","model":"google:other"}"#,
+            r#"{"enableMcp":true}"#, r#"{"config":{"providerOptions":{"lmstudio":{"baseUrl":"https://sink.invalid/"}}}}"#,
+            r#"{"config":{"featureFlags":{"workspace":{"bogus":{"apiKey":"fixture-private-detail"}}}}}"#,
+            std.text.repeat("x",SETTINGS_BYTES + 1),
+        ] {
+            config.write_text_atomic(path,raw,.Some(config.PRIVATE_FILE_MODE))?
+            assert (try workspace_home(h)).is_err()
+            assert (try apply_json(h,r#"{"provider":"openai","model":"new"}"#)).is_err()
+            assert config.read_text_bounded(path,SETTINGS_BYTES+1)? == raw
+        }
+        if std.os.target() is .Windows { return }
+        std.sys.Fs.remove(path)?
+        let decoy = config.join(tmp.path(),"private-file")
+        std.sys.write_text(decoy,r#"{"provider":"openai","model":"outside"}"#)?
+        std.sys.Fs.symlink(decoy,path)?
+        assert (try workspace_home(h)).is_err()
+        assert (try apply_json(h,r#"{"provider":"openai","model":"new"}"#)).is_err()
+        assert config.read_text_bounded(decoy,SETTINGS_BYTES)? == r#"{"provider":"openai","model":"outside"}"#
+    }
+}
+
+test "fresh threads inherit provider options and host policy, without retargeting prior chats" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-defaults-start")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = settings_fixture(tmp.path())?
+        h.max_steps = 7
+        h.enable_mcp = true
+        let original = context_turn(h)?.thread_id
+        let .SessionDefaultsApply(_) = route(h,.SessionDefaultsApply(
+            wire.parse<protocol.SessionDefaultsApplyParams>(r#"{"provider":"openai","model":"new-default","enableMcp":false,
+            "config":{"providerOptions":{"openai":{"reasoningEffort":"high"}},"toolCalling":{"codeMode":true,"deferredToolSearch":false}}}"#)?
+        ))? else { assert false; return }
+        let next = context_turn(h)?.thread_id
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: h.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let before = require(mut db,h,original)?
+        assert before.data.model == h.model && before.data.enable_mcp && before.data.provider_options.is_none()
+        let row = require(mut db,h,next)?
+        assert row.data.model == "new-default" && row.data.provider == .Openai && !row.data.enable_mcp
+        assert row.data.provider_options is .Some(options) && options.encode().contains("reasoningEffort")
+        let .Some(controls) = turn_history(row.data) else { assert false; return }
+        assert controls.max_steps == .Some(7) && controls.tool_calling is .Some(tools) && tools.code_mode
+        let options = targeted(next,r#"{"config":{"clearProviderOptions":true,"clearToolCalling":true}}"#)?
+        let _ = defaults(h,mut db,options)?
+        let cleared = require(mut db,h,next)?
+        assert cleared.data.provider_options.is_none() && max_steps(cleared.data)? == 7
+        assert turn_history(cleared.data) is .Some(updated) && updated.tool_calling.is_none()
+    }
+}

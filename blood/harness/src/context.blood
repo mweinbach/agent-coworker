@@ -45,7 +45,7 @@ priv fn contract(p: protocol.HarnessContext, now: str) -> std.json.Value fails {
 }
 
 /// A reserved turn owns the revision it will finish. Do not let a settings write steal it.
-priv fn editable(home: Home, mut db: storage.SessionDb, id: str) -> (storage.SessionRecord, TurnHistory) needs { std.sys.Fs } fails { protocol.Fault } {
+fn editable(home: Home, mut db: storage.SessionDb, id: str) -> (storage.SessionRecord, TurnHistory) needs { std.sys.Fs } fails { protocol.Fault } {
     let row = require(mut db,home,id)?
     let .Some(history) = turn_history(row.data) else { fail invalid("Only intact sessions created by the Blood harness can be changed here.") }
     if history.active() || row.data.has_pending_ask || row.data.has_pending_approval || (row.data.execution_state ?? .Completed).needs_owner() {
@@ -54,7 +54,7 @@ priv fn editable(home: Home, mut db: storage.SessionDb, id: str) -> (storage.Ses
     (row,history)
 }
 
-priv fn commit_settings(mut db: storage.SessionDb, move row: storage.SessionRecord, event: str) needs { Disk } fails { protocol.Fault } {
+fn commit_settings(mut db: storage.SessionDb, move row: storage.SessionRecord, event: str) needs { Disk } fails { protocol.Fault } {
     let storage.SessionRecord { session_id, revision, data, .. } = move row
     let change = storage.SessionChange { session_id, event_type: event.clone(), data }
     if (db.save_session(change,.Some(revision)) catch { _ => fail busy() }).is_none() { fail busy() }

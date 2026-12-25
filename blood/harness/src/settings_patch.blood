@@ -1,0 +1,125 @@
+/// The wire type is the editable allowlist. Never merge raw request or project JSON into
+/// the saved object. In particular, provider endpoints, auth headers and remote servers
+/// cannot be inherited from a file or supplied by a client.
+namespace harness
+
+priv fn patch_fields<T: wire.Json>(v: T) -> Map<str,std.json.Value> fails { protocol.Fault } {
+    let text = wire.encode<T>(v)
+    if text.len() > SETTINGS_BYTES { fail invalid("Workspace settings are too large.") }
+    let raw = std.json.Value.parse(text) catch { _ => fail invalid("Invalid workspace settings.") }
+    config.object_of(raw) ?? fail invalid("Expected a settings object.")
+}
+
+priv fn validate_defaults(p: protocol.SessionDefaults) fails { protocol.Fault } {
+    if p.provider_options is .Some(options) {
+        let _ = safe_patch(provider_value(.Some(options.clone()))?,.Openai)?
+    }
+    if p.tool_output_overflow_chars is .Some(.Some(n)) && (n < 0 || n > 4_294_967_295) {
+        fail invalid("Expected a non-negative tool output limit or null.")
+    }
+    if p.workflow_max_concurrent_agents is .Some(n) && (n < 1 || n > config.MAX_WORKFLOW_AGENTS) {
+        fail invalid("Workflow concurrency must be between 1 and 16.")
+    }
+    if p.allowed_child_model_refs is .Some(refs) {
+        if refs.len() > 128 { fail invalid("Too many child model references.") }
+        for entry in refs { let _ = checked_model(entry)? }
+    }
+    if p.skill_improvement_excluded_skills is .Some(list) && list.len() > 512 {
+        fail invalid("Too many excluded skills.")
+    }
+    if p.feature_flags is .Some(flags) && flags.workspace is .Some(flags_map) {
+        if flags_map.len() > 64 { fail invalid("Too many feature flags.") }
+        for (key,v) in flags_map.entries() {
+            if key is "remoteAccess" | "openAiNativeConnectors" | "tasks" {
+                fail invalid("Only the host controls this feature.")
+            }
+            if key.len() > 64 || key.trim().is_empty() || !(v is .Bool { .. }) {
+                fail invalid("Expected named workspace feature switches.")
+            }
+        }
+    }
+}
+
+priv fn put_section(mut out: Map<str,std.json.Value>, name: str, patch: std.json.Value) {
+    let old = config_core.section(out,name) ?? Map.new()
+    let new = config.object_of(patch) ?? Map.new()
+    let next = if name == "providerOptions" {
+        // Replace a changed option as a whole (thinkingConfig: {} clears it), while
+        // keeping its sibling options and the settings of the other providers.
+        let options = old.clone()
+        for (provider,value) in new.entries() {
+            let section = config_core.section(old,provider) ?? Map.new()
+            let .Some(fields) = config.object_of(value) else { continue }
+            for (field,item) in fields.entries() { section.insert(field.clone(),item.clone()) }
+            if !section.is_empty() { options.insert(provider.clone(),config.object_value(section)) }
+        }
+        options
+    } else { config.merge_objects(old,new) }
+    if !next.is_empty() { out.insert(name.clone(),config.object_value(next)) }
+}
+
+priv fn merge_defaults(
+    existing: Option<protocol.SessionDefaults>, patch: protocol.SessionDefaults,
+) -> protocol.SessionDefaults fails { protocol.Fault } {
+    validate_defaults(patch)?
+    let out: Map<str,std.json.Value> = Map.new()
+    if existing is .Some(old) { out = patch_fields<protocol.SessionDefaults>(old)? }
+    let changes = patch_fields<protocol.SessionDefaults>(patch)?
+    let clears = [
+        ("clearMemoryGenerationModel","memoryGenerationModel"),("clearSkillImprovementModel","skillImprovementModel"),
+        ("clearToolOutputOverflowChars","toolOutputOverflowChars"),("clearToolCalling","toolCalling"),
+        ("clearProviderOptions","providerOptions"),
+    ]
+    for (flag,key) in clears {
+        if changes.shift_remove(flag) is .Some(.Bool { value: true }) {
+            if changes.contains(key) { fail invalid("Cannot set and clear the same workspace option.") }
+            let _ = out.shift_remove(key)
+        }
+    }
+    if changes.contains("preferredChildModel") && !changes.contains("preferredChildModelRef") {
+        let _ = out.shift_remove("preferredChildModelRef")
+    }
+    for (key,value) in changes.entries() {
+        match key {
+            "toolCalling" | "providerOptions" | "userProfile" | "featureFlags" => put_section(mut out,key,value)
+            "memoryGenerationModel" | "skillImprovementModel" => {
+                let model = config_core.non_empty(value.as_str() ?? "") ?? fail invalid("A model name is required.")
+                out.insert(key.clone(),loose.text(checked_model(model)?))
+            }
+            _ => out.insert(key.clone(), value.clone())
+        }
+    }
+    let result = wire.decode<protocol.SessionDefaults>(config.object_value(out)) catch { _ => fail invalid("Invalid workspace settings.") }
+    validate_defaults(result)?
+    result
+}
+
+fn provider_value(options: Option<protocol.ProviderOptions>) -> Option<std.json.Value> fails { protocol.Fault } {
+    let .Some(o) = options else { return .None }
+    let parsed = std.json.Value.parse(wire.encode<protocol.ProviderOptions>(o)) catch { _ => fail busy() }
+    if parsed.encode() == "{}" { return .None }
+    .Some(parsed)
+}
+
+priv fn merged_options(
+    base: Option<protocol.ProviderOptions>, patch: Option<protocol.ProviderOptions>,
+) -> Option<protocol.ProviderOptions> fails { protocol.Fault } {
+    let .Some(added) = provider_value(patch)? else { return base.clone() }
+    let fields = Map.new<str,std.json.Value>()
+    if provider_value(base)? is .Some(before) { fields.insert("providerOptions",before) }
+    put_section(mut fields,"providerOptions",added)
+    let .Some(raw) = fields.get_view("providerOptions") else { return .None }
+    .Some(wire.decode<protocol.ProviderOptions>(raw) catch { _ => fail invalid("Invalid provider options.") })
+}
+
+/// Fill the inherited toggles independently. A session can already have a strategy of
+/// its own when a single workspace toggle is changed for that session.
+priv fn apply_tool_defaults(
+    base: Option<protocol.ToolCallingConfig>, patch: protocol.ToolCallingDefaults,
+) -> protocol.ToolCallingConfig {
+    let tools = base ?? default_calling()
+    protocol.ToolCallingConfig {
+        code_mode: patch.code_mode ?? tools.code_mode, deferred_tool_search: patch.deferred_tool_search ?? tools.deferred_tool_search,
+        strategy: patch.strategy ?? tools.strategy,
+    }
+}

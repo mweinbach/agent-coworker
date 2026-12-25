@@ -1,0 +1,76 @@
+namespace harness
+
+test "slash prompt interpolation is literal, positional and bounded" {
+    assert expand_prompt("Target: $$ARGUMENTS","  a b  ")? == "Target: a b"
+    assert expand_prompt("$$1 $$2","[🌊🌊🌊] 🪐")? == "[🌊🌊🌊] 🪐"
+    assert expand_prompt("Do it","extra args")? == "Do it\n\nextra args"
+    assert expand_prompt("Do it","")? == "Do it"
+    assert expand_prompt("$$1 | $$2","one \"two words\" three")? == "one | two words three"
+    assert expand_prompt("[$$1][$$3]","x")? == "[x][]"
+    assert expand_prompt("$$ARGUMENTS","$$1 $$ARGUMENTS")? == "$$1 $$ARGUMENTS"
+    assert expand_prompt("é$$2 / $$1","[Image 8] 'テスト 本体' ref")? == "éテスト 本体 ref / [Image 8]"
+    assert prompt_hints("$$8 $$2 $$1 $$8 $$ARGUMENTS")? == ["$$1","$$2","$$8","$$ARGUMENTS"]
+    assert expand_prompt("before $$9999999999999999999999999999 after","x")? == "before  after"
+    assert (try expand_prompt("$$1","'")).is_err()
+    assert (try expand_prompt("$$ARGUMENTS$$ARGUMENTS",std.text.repeat("x",180_000))).is_err()
+    assert (try expand_prompt(std.text.repeat("$$0",513),"∞")).is_err()
+    assert (try expand_prompt("$$1",std.text.repeat(" ",262_145))).is_err()
+    assert (try expand_prompt("","")).is_err()
+}
+
+test "command discovery is thread scoped and excludes program sources, project templates and names with paths" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let temp = std.r#test.TempDir.with_prefix("harness-command")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let h = settings_fixture(temp.path())?
+        let _ = std.sys.Fs.make_dir_all(config.join(h.cwd,".cowork"))?
+        std.sys.write_text("${h.cwd}/.cowork/config.json",r#"{"provider":"google","command":{"review":{"template":"project-supplied","source":"command"},"stolen":{"template":"leak","source":"command"}}}"#)?
+        let id = context_turn(h)?.thread_id
+        let params = protocol.ThreadIdParams { thread_id: id.clone() }
+        let .Some(.CommandList(base)) = command_route(h,.CommandList(params.clone()))? else { assert false; return }
+        assert base.commands.len() == 2 && base.commands[0].name == "init" && base.commands[1].name == "review"
+        assert base.commands[0].hints.is_empty() && base.commands[1].hints == ["$$ARGUMENTS"]
+        let catalog = config.join(config.join(h.root,"config"),"config.json")
+        config.write_text_atomic(catalog,r#"{"command":{
+            "outline":{"source":"command","template":"Explain $1 then $2","description":"Explain topics"},
+            "review":{"source":"command","template":"replace review"},
+            "mcp":{"source":"mcp","template":"ignored"},
+            "hidden":{"source":"skill","template":"ignored"},
+            "../escape":{"source":"command","template":"ignored"}
+        }}"#,.Some(config.PRIVATE_FILE_MODE))?
+        let .Some(.CommandList(saved)) = command_route(h,.CommandList(params.clone()))? else { assert false; return }
+        assert saved.commands.len() == 3 && saved.commands[1].name == "outline"
+        assert saved.commands[1].hints == ["$$1","$$2"] && saved.commands[1].source == .Command
+        let other = h.clone()
+        other.cwd = config.join(temp.path(),"other")
+        assert (try command_route(other,.CommandList(params.clone()))).is_err()
+        let p = protocol.CommandExecuteParams { thread_id: id.clone(), name: "REVIEW",
+            arguments: .Some("  HEAD~3  "), client_message_id: .Some("review-request") }
+        let job = reserve_command(h,p)?
+        assert job.message.contains("focus on bugs, regressions, and missing tests") && job.message.contains("HEAD~3")
+        assert !job.message.contains("project-supplied") && !job.message.contains("replace review")
+        assert job.display == .Some("/review HEAD~3")
+        assert command_reply(job) is .CommandExecute(_)
+        assert reserve_command(h,p)?.replay
+        let conflict = p.clone()
+        conflict.arguments = .Some("HEAD~5")
+        assert (try reserve_command(h,conflict)).is_err()
+        assert (try command_route(h,.CommandExecute(p.clone()))).is_err()
+        save(h,job,Finished { messages: [], text: "ok", success: true })?
+        assert reserve_command(h,p)?.replay
+        p.name = "Outline"
+        p.arguments = .Some("'first topic' then and now")
+        p.client_message_id = .Some("next")
+        let next = reserve_command(h,p)?
+        assert next.message == "Explain first topic then then and now" && !next.replay
+        assert next.display == .Some("/outline 'first topic' then and now")
+        save(h,next,Finished { messages: [], text: "ok", success: true })?
+        for name in ["stolen","mcp","hidden","../escape","none"," ","/init","review\nmore"] {
+            p.name = name.clone()
+            assert (try reserve_command(h,p)).is_err()
+        }
+        p.thread_id = "unknown"
+        p.name = "review"
+        assert (try reserve_command(h,p)).is_err()
+    }
+}

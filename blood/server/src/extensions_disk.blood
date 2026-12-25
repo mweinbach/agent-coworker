@@ -1,0 +1,68 @@
+/// All changes start at a directory from the catalog or a fixed install scope. Walk each
+/// component with openat and keep the parent open until publication or removal completes.
+namespace server
+
+fn extension_leaf(raw: str) -> str fails { protocol.Fault } {
+    let name = raw.trim()
+    if name == "" || name != raw || name.len() > 255 || name is "." | ".." || name.contains("/") || name.contains("\\")
+        || name.contains(":") || name.contains("\0") || name.ends_with(".") {
+        fail harness.invalid("Expected one extension directory name.")
+    }
+    name.clone()
+}
+
+priv fn ext_unsafe() -> protocol.Fault { extension_error("Extension directory changed or is linked.") }
+
+fn extension_folder(path: str, create: bool) -> std.os.DirFd from {} needs { std.os.Libc, std.sys.Fs } fails { protocol.Fault } {
+    if std.os.target() is .Windows || path.len() > 4096 || !path.starts_with("/") || config.absolute(path) != path { fail ext_unsafe() }
+    let dir = std.os.DirFd.open_dir_nofollow("/") catch { _ => fail ext_unsafe() }
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        let next = try {
+            if create && !dir.access_bytes(std.bytes.of_str(part),0) {
+                dir.mkdir_at_bytes(std.bytes.of_str(part), config.PRIVATE_DIR_MODE)?
+            }
+            dir.open_dir_at_nofollow(part)?
+        }
+        std.os.DirFd.close_quiet(move dir)
+        let .Ok(child) = move next else { fail ext_unsafe() }
+        dir = move child
+    }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let actual = std.sys.stat_meta(dir.borrow().fstat() catch { _ => fail ext_unsafe() })
+    let expected = std.sys.Fs.lstat(path) catch { _ => fail ext_unsafe() }
+    if actual.file_id().is_none() || actual != expected { fail ext_unsafe() }
+    move dir
+}
+
+fn extension_lock(home: harness.Home) -> config.FileLock needs { harness.Disk } fails { protocol.Fault } {
+    if !config.is_confined_below(home.root, config.join(home.root,"locks/files")) { fail ext_unsafe() }
+    config.FileLock.acquire(config.join(home.root, "extensions"),config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 1000 }) catch {
+        _ => fail extension_error("Another extension change is still in progress.")
+    }
+}
+
+fn extension_parts(path: str) -> (str,str) fails { protocol.Fault } {
+    let flavor = std.path.host_flavor()
+    let folder = std.path.parent_in(flavor,path) catch { _ => fail ext_unsafe() }
+    let name = std.path.file_name_in(flavor,path) catch { _ => fail ext_unsafe() }
+    (folder,extension_leaf(name)?)
+}
+
+fn move_installation(root: str, into: str) needs { ExtensionIo } fails { protocol.Fault } {
+    let (folder,leaf) = extension_parts(root)?
+    let dir = extension_folder(folder,false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let target = extension_folder(into,true)?
+    defer std.os.DirFd.close_quiet(move target)
+    if !extension_dir(root) || target.access_bytes(std.bytes.of_str(leaf), 0) { fail extension_error("The destination already exists or the source changed.") }
+    dir.rename_at_bytes(std.bytes.of_str(leaf),target,std.bytes.of_str(leaf)) catch { _ => fail extension_error("Could not move the installation.") }
+}
+
+fn remove_installation(root: str) needs { ExtensionIo } fails { protocol.Fault } {
+    let (folder,leaf) = extension_parts(root)?
+    let dir = extension_folder(folder,false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if !extension_dir(root) { fail ext_unsafe() }
+    dir.remove_tree_at_bytes(std.bytes.of_str(leaf)) catch { _ => fail extension_error("Could not remove the installation.") }
+}

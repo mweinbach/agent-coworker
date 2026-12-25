@@ -1,0 +1,121 @@
+/// Runtime settings come from the host's turn snapshot. Differences from Rust are intentional.
+/// The loopback server never launches a URL for an MCP peer. Only a configured text-only
+/// session model may be lent after a per-request user decision. No VM code controls the
+/// workflow route or budget. Charges and approvals are separate from script parameters.
+namespace server
+
+/// Model and paid tool usage share a hard stop. The inference loop owns token accounting and
+/// snapshots model steps. Include pending ancillary costs in the limit before the next call.
+struct ToolLedger {
+    model: protocol.BudgetStatus,
+    additional: f64 = 0.0,
+    accounted: f64 = 0.0,
+    reported: f64 = 0.0,
+}
+
+fn usable_cost(usd: f64) -> bool { std.f64.is_finite(usd) && usd >= 0.0 }
+
+fn ToolLedger.budget(t: ToolLedger) -> protocol.BudgetStatus {
+    let b = t.model
+    let cost = (b.current_cost_usd ?? 0.0) + (t.additional - t.accounted)
+    if !usable_cost(cost) { b.stop_triggered = true; return b }
+    if t.additional > t.accounted { b.current_cost_usd = .Some(cost) }
+    if b.stop_at_usd is .Some(stop) && (!usable_cost(stop) || cost >= stop) { b.stop_triggered = true }
+    if b.warn_at_usd is .Some(warn) && cost >= warn { b.warning_triggered = true }
+    b
+}
+
+fn ToolLedger.charge(mut t: ToolLedger, usd: f64) {
+    if !usable_cost(usd) || !usable_cost(t.additional + usd) {
+        t.model.stop_triggered = true
+        return
+    }
+    t.additional += usd
+}
+
+fn ToolLedger.update(mut t: ToolLedger, incoming: protocol.BudgetStatus) {
+    let old = t.budget()
+    t.accounted = t.reported
+    t.model = incoming
+    t.model.stop_triggered = old.stop_triggered || incoming.stop_triggered
+    t.model.warning_triggered = old.warning_triggered || incoming.warning_triggered
+}
+
+shareable service ToolBudget {
+    fn status() -> protocol.BudgetStatus;
+    fn add(dollars: f64);
+}
+
+layer TurnBudget(move ledger: std.sync.Shared<std.sync.Mutex<ToolLedger>>): ToolBudget {
+    defer free_ledger(move ledger)
+    fn status() -> protocol.BudgetStatus { ledger.with_mutex { mut t => t.budget() } }
+    fn add(dollars: f64) { ledger.with_mutex { mut t => t.charge(dollars) } }
+}
+
+fn free_ledger(move ledger: std.sync.Shared<std.sync.Mutex<ToolLedger>>) { std.sync.Shared.release_mutex(move ledger) }
+
+/// Search receives only the trusted profile's tool keys. Free search and priced calls share
+/// the same accounting path. Neither queries nor results are recorded by this layer.
+layer TurnSearch(stored: config.ToolApiKeys): web_tools.SearchHost needs { ToolBudget, tool_core.Host } {
+    fn keys() -> config.ToolApiKeys {
+        if ToolBudget.status().stop_triggered || tool_core.Host.cancelled() { return config.ToolApiKeys {} }
+        stored.clone()
+    }
+    fn record(u: web_tools.SearchUsage) -> Result<(),str> {
+        if u.cost_usd is .Some(usd) {
+            if !usable_cost(usd) { return .Err("Search returned an invalid charge.") }
+            ToolBudget.add(usd)
+        }
+        if ToolBudget.status().stop_triggered { tool_core.Host.stop_after_step() }
+        .Ok(())
+    }
+}
+
+/// Workflow progress is a snapshot. The workflow VM charges each completed child once,
+/// independently of how many progress snapshots the child produced.
+layer TurnWorkflow(settings_for_turn: workflow_tools.Settings): workflow_tools.Control needs { ToolBudget, tool_core.Host } {
+    fn settings() -> workflow_tools.Settings { settings_for_turn.clone() }
+    fn budget() -> workflow_tools.Budget {
+        let b = ToolBudget.status()
+        workflow_tools.Budget {
+            stop_at_usd: b.stop_at_usd, current_usd: b.current_cost_usd ?? 0.0,
+            stop_triggered: b.stop_triggered || tool_core.Host.cancelled(),
+        }
+    }
+    fn record_cost(usd: f64) {
+        ToolBudget.add(usd)
+        if ToolBudget.status().stop_triggered { tool_core.Host.stop_after_step() }
+    }
+    fn model_origin(provider: protocol.ProviderId, model: str) -> workflow_tools.ModelOrigin {
+        let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
+        let .Some(specs) = specs else { return .Unknown }
+        let models: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
+        let .Some(models) = models else { return .Unknown }
+        workflow_origin(specs,models,provider,model)
+    }
+}
+
+/// Isolated sampling receives only the text the user agreed to send. No URL opening service
+/// is advertised by this server. The MCP client validates forms, bounds requests, disallows
+/// secrets and rechecks the turn after waiting for an approval.
+shareable service Sampling {
+    fn enabled() -> bool;
+    fn once(request: mcp_tools.Sample) -> Result<mcp_tools.Completion,str>;
+}
+
+layer OwnedMcp(provider: protocol.ProviderId, model: str): mcp_tools.Session needs { ToolBudget, Sampling, tool_core.Host } {
+    fn can_open_url() -> bool { false }
+    fn open_url(_url: str) -> bool { false }
+    fn can_sample() -> bool { Sampling.enabled() && !tool_core.Host.cancelled() }
+    fn budget() -> Option<protocol.BudgetStatus> { .Some(ToolBudget.status()) }
+    fn complete(request: mcp_tools.Sample) -> Result<mcp_tools.Completion,str> {
+        if !Sampling.enabled() || tool_core.Host.cancelled() || ToolBudget.status().stop_triggered {
+            return .Err("Sampling cannot start in this session.")
+        }
+        Sampling.once(request)
+    }
+    fn charge(_source: str, _reported_model: str, usage: protocol.TurnUsage) {
+        if sample_price(provider,model,usage) is .Some(usd) { ToolBudget.add(usd) }
+        if ToolBudget.status().stop_triggered { tool_core.Host.stop_after_step() }
+    }
+}

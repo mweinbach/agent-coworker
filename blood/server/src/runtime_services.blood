@@ -1,0 +1,139 @@
+/// Server-owned shell and runtime setup. Differences from Rust are intentional.
+/// A workspace cannot change runtime sources or request an installation. Only the process
+/// that starts Cowork may enable downloads. Shells start with an isolated home and system
+/// programs, even after approval. An unavailable optional runtime leaves that PATH intact.
+namespace server
+
+pub shareable service RuntimeSettings {
+    fn setup() -> runtimes.Setup;
+}
+
+/// Capture just the startup switches. Neither provider logins, proxy credentials, a project's
+/// PATH, nor variables supplied to an individual tool reach a runtime integrity probe.
+fn runtime_env(env: std.sys.EnvMap) -> std.sys.EnvMap {
+    let clean = std.sys.EnvMap.empty()
+    for name in [
+        "COWORK_DISABLE_RUNTIME", "COWORK_RUNTIME_VERSION", "COWORK_RUNTIME_ARCHIVE_SHA256",
+        "COWORK_RUNTIME_FULL_VERIFY", "COWORK_RUNTIME_ALLOW_NETWORK",
+    ] {
+        if env.get(name) is .Some(value) { clean = runtime_core.with(clean,name,value) }
+    }
+    for name in ["COWORK_RUNTIME_ARCHIVE_PATH", "COWORK_RUNTIME_DIR"] {
+        if env.get(name) is .Some(path) && std.path.is_abs_in(std.path.host_flavor(),path.trim()) {
+            clean = runtime_core.with(clean,name,path.trim())
+        }
+    }
+    if std.os.target() is .Windows {
+        for name in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
+            if env.get(name) is .Some(value) { clean = runtime_core.with(clean,name,value) }
+        }
+    } else { clean = runtime_core.with(clean,"PATH","/usr/bin:/bin:/usr/sbin:/sbin") }
+    clean
+}
+
+/// The explicit Cowork home is the only place to look for an installed release.
+pub layer RuntimeResources(base: runtimes.Setup): RuntimeSettings {
+    fn setup() -> runtimes.Setup { base.clone() }
+}
+
+priv layer RuntimeProgress: runtimes.ProgressOutput needs { tool_core.Host } {
+    fn show(p: runtime_core.Progress) {
+        if (try std.json.Value.parse(p.line())) is .Ok(frame) { tool_core.Host.emit("runtime_progress",frame) }
+    }
+}
+
+/// Separate the installation source from the environment given to the command. Home and
+/// workspace paths always come from the resolved grants. No argument can replace PATH.
+fn shell_env(home: str, cwd: str, env: std.sys.EnvMap) -> std.sys.EnvMap {
+    let out = std.sys.EnvMap.empty()
+    if std.os.target() is .Windows {
+        for key in ["SystemRoot","WINDIR","COMSPEC","PATHEXT"] {
+            if env.get(key) is .Some(value) { out = runtime_core.with(out,key,value) }
+        }
+        let root = out.get("SystemRoot") ?? "C:\\Windows"
+        out = runtime_core.with(out,"PATH","${root}\\System32;${root}")
+        out = runtime_core.with(out,"USERPROFILE",home)
+    } else {
+        out = runtime_core.with(out,"PATH","/usr/bin:/bin:/usr/sbin:/sbin")
+        out = runtime_core.with(out,"SHELL","/bin/sh")
+    }
+    out = runtime_core.with(out,"HOME",home)
+    out = runtime_core.with(out,"PWD",cwd)
+    runtime_core.with(out,"LANG","en_US.UTF-8")
+}
+
+fn has_tool(ctx: tool_core.Context, name: str) -> bool {
+    ctx.allowed_tools.is_none() || (ctx.allowed_tools is .Some(list) && list.contains(name))
+}
+
+fn needs_shell(ctx: tool_core.Context) -> bool {
+    ctx.targets.is_empty() && !ctx.strictness.scoped && has_tool(ctx, "bash")
+}
+
+fn runtime_setup(base: runtimes.Setup, ctx: tool_core.Context) -> runtimes.Setup {
+    let s = base.clone()
+    // An explicit host opt-in and the session's network policy must both allow a download.
+    if !ctx.policy.allows_network() || config_core.env_flag(s.env,"COWORK_RUNTIME_ALLOW_NETWORK") != .Some(true) {
+        s.env = runtime_core.with(s.env,"COWORK_RUNTIME_ALLOW_NETWORK","0")
+    }
+    s
+}
+
+/// Route decisions on workflow replay use the local, packaged registry. A workspace can
+/// neither replace that registry nor make the host fetch a model list to answer a query.
+fn workflow_origin(specs: config_core.ProviderSpecs, models: config_core.ModelsDevSnapshot,
+    provider: protocol.ProviderId, id: str) -> workflow_tools.ModelOrigin {
+    if id.len() > 512 || id.trim_view().is_empty() { return .Unknown }
+    let other = false
+    for spec in specs.all() {
+        if spec.default_model == id || models.model(spec,id).is_some() {
+            if spec.id == provider { return .Local }
+            other = true
+        }
+    }
+    if other { .Foreign } else { .Unknown }
+}
+
+/// Supply prices to MCP callbacks without ever looking up credentials or overrides in a
+/// process environment. Unknown model prices are left unquoted.
+fn sample_price(p: protocol.ProviderId, id: str, usage: protocol.TurnUsage) -> Option<f64> {
+    if usage.estimated_cost_usd is .Some(usd) && usable_cost(usd) { return .Some(usd) }
+    let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
+    let .Some(specs) = specs else { return .None }
+    let models: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
+    let .Some(models) = models else { return .None }
+    let .Some(price) = inference.Prices.load(std.sys.EnvMap.empty()).of(p,id,specs,models) else { return .None }
+    let c = inference.cost_at(price,usage)
+    .Some(c.input_cost_usd + c.output_cost_usd + c.cached_input_cost_usd + c.cache_write_input_cost_usd)
+}
+
+pub fn end_host_session(session: str, cwd: str) needs { mcp.Servers, mcp_tools.Io, sandbox.SandboxState } {
+    if session.trim_view().is_empty() || cwd.trim_view().is_empty() { return }
+    sandbox.end_commands(session)
+    mcp.close_session(session,cwd)
+}
+
+/// One lease encloses the provider loop, helpers and all their descendants. A missing managed
+/// release with downloads disabled is ordinary on a development server. A broken explicit
+/// installation is an error: do not silently run another program with its name.
+bundle RuntimeIo = {
+    model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, tool_core.Host,
+}
+
+fn with_host_runtime<T>(setup: runtimes.Setup, ctx: tool_core.Context, body: (Option<runtime_core.Runtime>) -> T) -> T
+    needs { RuntimeIo } fails { protocol.Fault } {
+    if !needs_shell(ctx) { return body(.None) }
+    if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { fail harness.invalid("Turn interrupted.") }
+    let lease = provide { RuntimeProgress } {
+        runtimes.ready(runtime_setup(setup,ctx)) catch {
+            runtimes.Error { kind: .Disabled | .NetworkDisabled, .. } => return body(.None)
+            runtimes.Error { kind: .Stopped, .. } => fail harness.invalid("Turn interrupted.")
+            _ => fail protocol.Fault.new(-32603,"Could not verify the managed runtime.")
+        }
+    }
+    defer lease.release()
+    if lease.warning.is_some() { tool_core.Host.emit("runtime_warning",loose.object([])) }
+    if tool_core.Host.cancelled() || std.tasks.scope_cancelled() { fail harness.invalid("Turn interrupted.") }
+    body(.Some(lease.runtime.clone()))
+}

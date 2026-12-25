@@ -1,0 +1,154 @@
+namespace server
+
+priv const MAX_PREVIEW_SLIDES: u64 = 200
+priv const MAX_PREVIEW_PNG: u64 = 4 * 1024 * 1024
+priv const MAX_PREVIEW_TOTAL: u64 = 16 * 1024 * 1024
+priv const TIMED_OUT: str = "Presentation preview timed out."
+
+priv fn preview_error(kind: protocol.PresentationPreviewErrorKind, message: str) -> protocol.PresentationPreviewError {
+    protocol.PresentationPreviewError { kind, message: message.clone() }
+}
+
+priv fn preview_title(value: Option<str>, index: u64) -> str {
+    let default_title = "Slide ${index + 1}"
+    let .Some(title) = value else { return default_title }
+    let trimmed = title.trim()
+    if trimmed.is_empty() { return default_title }
+    trimmed[0..trimmed.floor_char_boundary(std.num.min(trimmed.len(),800))].clone()
+}
+
+priv fn slide_preview(index: u64, id: str, move title: str, move png: str) -> protocol.Slide {
+    // Relationship ids live in the archive. A repeated oversized id must not use up the
+    // entire preview budget or keep an unbounded string alive for each picture.
+    if id.is_empty() || id.len() > 256 {
+        return protocol.Slide { slide_index: index, slide_id: .None, title: .Some(title), png_base64: png }
+    }
+    let own = if id.starts_with("s") && id.len() > 1 { id[1..].clone() } else { id.clone() }
+    protocol.Slide { slide_index: index, slide_id: .Some(own), title: .Some(title), png_base64: png }
+}
+
+/// Render one slide at a time. Never retain a large rejected rendition, and cap the sum before
+/// base64 expansion. Reduce oversized pictures in the same engine that produced them.
+priv fn slide_png(mut deck: presentations.Slides, index: u64, cap: u64, end: u64) -> str needs {
+    drawing_fonts.FontFiles, std.sys.Clock
+} fails { protocol.PresentationPreviewError } {
+    let width: f64 = if deck.len() <= 12 { 1600.0 } else if deck.len() <= 40 { 1280.0 } else { 960.0 }
+    let size = deck.deck.size()
+    let scale = std.num.min(4.0,std.num.min(width / size.w,1200.0 / size.h))
+    for _attempt in 0..6 {
+        if std.sys.Clock.now() >= end { fail preview_error(.CompileError,TIMED_OUT) }
+        let page = deck.page_png(index,scale) catch { presentations.Error { message, .. } => fail preview_error(.CompileError,message) }
+        if page.png.len() <= cap { return "data:image/png;base64,${std.enc.base64_str(page.png,.Standard)}" }
+        scale *= 0.65
+    }
+    fail preview_error(.CompileError,"The slide pictures are too large to preview.")
+}
+
+priv fn rendered_slides(bytes: [u8], end: u64) -> (Vec<protocol.Slide>,Vec<str>) needs {
+    std.sys.Clock, drawing_fonts.FontFiles
+} fails { protocol.PresentationPreviewError } {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let opened = presentations.open_with_fonts(mut fonts,bytes,office_today()) catch {
+        presentations.Error { message, .. } => fail preview_error(.CompileError,message)
+    }
+    let count = opened.slides.len()
+    if count == 0 { fail preview_error(.NoSlides,"The presentation does not contain any slides.") }
+    if count > MAX_PREVIEW_SLIDES { fail preview_error(.CompileError,"Previews show at most 200 slides.") }
+    let output: Vec<protocol.Slide> = []
+    let deck = presentations.Slides.new(opened,slide_layout.Drawer.new(fonts))
+    let left = MAX_PREVIEW_TOTAL
+    for i in 0..count {
+        let share = std.num.min(MAX_PREVIEW_PNG,left / (count - i))
+        let raw = slide_png(mut deck,i,share,end)?
+        // Include only the raw encoded payload in the shared budget.
+        let used = (raw.len() - "data:image/png;base64,".len()) / 4 * 3
+        if used > left { fail preview_error(.CompileError,"The slide pictures are too large to preview.") }
+        left -= used
+        let title = preview_title(deck.title(i),i)
+        output.push(slide_preview(i,deck.all[i].id,title,raw))
+    }
+    let warnings: Vec<str> = []
+    for note in deck.notes {
+        if warnings.len() >= 40 { break }
+        warnings.push(note[0..note.floor_char_boundary(std.num.min(512,note.len()))].clone())
+    }
+    (output,warnings)
+}
+
+/// Use only escaped text, without links, attributes, external references or embedded media.
+priv fn preview_text_page(index: u64, text: str) -> str {
+    let body = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1600 900\"><rect width=\"1600\" height=\"900\" fill=\"white\"/>"
+    body.push("<text x=\"80\" y=\"70\" fill=\"#666\" font-size=\"24\">Slide ${index + 1} · Text-only preview</text>")
+    let chars: u64 = 0
+    let line: u64 = 0
+    let columns: u64 = 0
+    let row = ""
+    for c in text.chars() {
+        if chars >= 10_000 || line >= 18 { break }
+        chars += 1
+        if c == '\n' || columns == 86 {
+            body.push("<text x=\"80\" y=\"${132 + line * 38}\" fill=\"#202124\" font-size=\"30\">$row</text>")
+            line += 1
+            columns = 0
+            row = ""
+            if c == '\n' || line == 18 { continue }
+        }
+        if c < 32 { continue }
+        match c {
+            '<' => row.push("&lt;")
+            '>' => row.push("&gt;")
+            '&' => row.push("&amp;")
+            _ => row.push_char(c)
+        }
+        columns += 1
+    }
+    if !row.is_empty() { body.push("<text x=\"80\" y=\"${132 + line * 38}\" fill=\"#202124\" font-size=\"30\">$row</text>") }
+    body.push("</svg>")
+    "data:image/svg+xml;base64,${std.enc.base64_str(std.bytes.of_str(body),.Standard)}"
+}
+
+priv fn text_slides(move bytes: Vec<u8>, why: protocol.PresentationPreviewError) -> Vec<protocol.Slide> fails { protocol.PresentationPreviewError } {
+    let options = office_previews.SlidesOptions { media: .Skip, max_slides: MAX_PREVIEW_SLIDES }
+    let preview = office_previews.preview_slides(move bytes,options) catch { office_previews.Error { .. } => fail why.clone() }
+    let output: Vec<protocol.Slide> = []
+    let budget = MAX_PREVIEW_TOTAL
+    for page in preview.slides {
+        let title = preview_title(.Some(page.text.clone()),page.index)
+        let data = preview_text_page(page.index,page.text)
+        if data.len() > budget { fail preview_error(.CompileError,OFFICE_LARGE) }
+        budget -= data.len()
+        output.push(slide_preview(page.index,page.id,title,data))
+    }
+    if output.is_empty() { fail preview_error(.NoSlides,"The presentation does not contain any slides.") }
+    output
+}
+
+priv fn preview_of(ctx: tool_core.Context, raw: str) -> protocol.PresentationPreviewResult needs {
+    OfficeIo, drawing_fonts.FontFiles
+} fails { protocol.PresentationPreviewError } {
+    let end = std.sys.Clock.now() + 25_000_000_000
+    let path = office_path(ctx,raw) catch { e => fail preview_error(.CompileError,e.message) }
+    match office_ext(path) {
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" => {}
+        _ => fail preview_error(.UnsupportedFormat,"Choose an exported PowerPoint deck. A preview never runs workspace code.")
+    }
+    let file = office_read(ctx,path,office_files.MAX_PACKAGE,office_files.MAX_PACKAGE) catch { e => fail preview_error(.CompileError,e.message) }
+    let drawn = try rendered_slides(file.data,end)
+    let (slides,warnings,mode) = match move drawn {
+        .Ok((images,notes)) => (images,notes,protocol.RenderingMode.Rendered)
+        .Err(e) => {
+            if e.kind == .NoSlides || std.sys.Clock.now() >= end { fail e }
+            let text = text_slides(file.data.clone(),e)?
+            let warnings: Vec<str> = ["The slides could not be drawn. Images, charts, layout and styling are omitted."]
+            (text,warnings,protocol.RenderingMode.Text)
+        }
+    }
+    if std.sys.Clock.now() >= end { fail preview_error(.CompileError,TIMED_OUT) }
+    .Ok { dependencies: [path.clone()], path, slides, version: file.version, rendering_mode: .Some(mode), warnings: .Some(warnings) }
+}
+
+fn office_preview(ctx: tool_core.Context, raw: str) -> protocol.PresentationPreviewResult needs { OfficeIo } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        preview_of(ctx,raw) catch { e => .Failed { error: e } }
+    }
+}

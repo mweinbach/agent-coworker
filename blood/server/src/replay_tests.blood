@@ -1,7 +1,7 @@
 namespace server
 
 test "a second subscription replaces the cursor and unsubscribe is local to its peer" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
         let registry = Clients {}
         let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "test" }
         let peer = Peer { initialized: true, ready: true }

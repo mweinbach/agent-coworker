@@ -1,0 +1,181 @@
+namespace server
+
+priv const WORD_NS: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+priv fn sample_word(words: str, locked: bool) -> Vec<u8> fails { office_files.Error } {
+    let body = "<w:document xmlns:w=\"$WORD_NS\"><w:body><w:p><w:r><w:t>$words</w:t></w:r></w:p></w:body></w:document>"
+    let parts: Vec<(str,str)> = [("word/document.xml",body),("word/media/original.bin","keep me")]
+    if locked {
+        parts.push(("word/settings.xml","<w:settings xmlns:w=\"$WORD_NS\"><w:documentProtection w:edit=\"readOnly\" w:enforcement=\"1\"/></w:settings>"))
+        parts.push(("word/_rels/document.xml.rels",r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#))
+    }
+    office_files.build_package(parts)?
+}
+
+priv fn sample_deck() -> Vec<u8> fails { office_files.Error } {
+    let slide = r#"<p:sld xmlns:p="ppt" xmlns:a="drawing"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="250000" y="200000"/><a:ext cx="5500000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>First</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    office_files.build_package([
+        ("ppt/presentation.xml",r#"<p:presentation xmlns:p="ppt" xmlns:r="rel"><p:sldIdLst><p:sldId id="345" r:id="rId4"/><p:sldId id="299" r:id="rId3"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#),
+        ("ppt/_rels/presentation.xml.rels",r#"<Relationships><Relationship Id="rId4" Type="rel/slide" Target="slides/slide2.xml"/><Relationship Id="rId3" Type="rel/slide" Target="slides/slide1.xml"/></Relationships>"#),
+        ("ppt/slides/slide2.xml",slide.clone()),
+        ("ppt/slides/slide1.xml",slide.replace("First","Second")),
+    ])?
+}
+
+priv fn open_editor(home: harness.Home, mut state: OfficeState, path: str, full: bool) -> protocol.OfficeOpenDone needs {
+    harness.Disk, tool_files.FileSys
+} fails { protocol.Fault } {
+    let asked = protocol.OfficeOpenParams { path: path.clone(), cwd: .None, include_file: .Some(full) }
+    let result = office_route(home,.WorkspaceOfficeOpen(asked),mut state)?
+    if result is .Some(.WorkspaceOfficeOpen(.Ok(done))) { return done.clone() }
+    if result is .Some(.WorkspaceOfficeOpen(.Failed { error })) { fail harness.invalid(error.message) }
+    fail harness.invalid("Missing Office reply.")
+}
+
+priv fn editor_save(
+    home: harness.Home, mut state: OfficeState, source: protocol.OfficeOpenDone, more: str,
+) -> protocol.OfficeOpenResult needs { harness.Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let params = "{\"path\":${wire.encode(source.path())},\"expectedFileVersion\":${wire.encode(source.version())},$more}"
+    let answer = editor_rpc(home,mut state,"cowork/workspace/office/save",params)?
+    let .WorkspaceOfficeSave(done) = answer else { fail harness.invalid("Expected an Office save reply.") }
+    done.clone()
+}
+
+priv const WORD_EDIT: str = r#""changes":[{"id":"w0-0","text":"Café & <notes>","bold":true}]"#
+
+test "office Word block save, archive reopen, checked copy, stale and no-op saves" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-edits-word")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"Review.docx")
+        let original = sample_word("Hello",false)?
+        std.sys.Fs.write(path,original)?
+        let first = open_editor(home,mut peer,"Review.docx",false)?
+        assert first.path() == path && first.kind() == .Word && first.content().blocks[0].text == "Hello"
+        assert first.version().fingerprint.starts_with("sha256:") && first.file().is_none()
+        let saved = editor_save(home,mut peer,first,WORD_EDIT)?
+        let .Ok(done) = saved else { assert false; return }
+        assert done.version().fingerprint != first.version().fingerprint
+        assert peer.changed is .Some(.Changed { path: written, .. }) && written == path
+        let fresh = open_editor(home,mut peer,path,false)?
+        let content = fresh.content()
+        assert content.blocks[0].text == "Café & <notes>" && content.blocks[0].bold
+        assert fresh.version().fingerprint == done.version().fingerprint
+        assert editor_save(home,mut peer,first,WORD_EDIT)? is .Failed { error: e } && e.kind == .Conflict
+        assert peer.changed.is_none()
+        let whole = open_editor(home,mut peer,path,true)?
+        assert whole.file().is_some() && whole.content().blocks.is_empty()
+        let .Some(file) = whole.file() else { assert false; return }
+        let made = std.sys.Fs.read(path)?
+        assert std.enc.base64_str(made,.Standard) == file
+        let packet = office_files.Archive.open(made.clone(),.Office)?
+        assert std.text.from_utf8(packet.read("word/media/original.bin")?)? == "keep me"
+        let copy = "\"changes\":[],\"file\":\"$file\",\"saveAs\":\"Result.docx\""
+        assert editor_save(home,mut peer,first,copy)? is .Ok(_)
+        let copy_path = config.join(home.cwd,"Result.docx")
+        assert peer.changed is .Some(.Changed { path: notice, .. }) && notice == copy_path
+        assert open_editor(home,mut peer,copy_path,false)?.content().blocks[0].text == "Café & <notes>"
+        assert editor_save(home,mut peer,first,copy)? is .Failed { .. }
+        let replace = "\"changes\":[],\"file\":\"${std.enc.base64_str(original,.Standard)}\""
+        assert editor_save(home,mut peer,fresh,replace)? is .Ok(_)
+        assert open_editor(home,mut peer,path,false)?.content().blocks[0].text == "Hello"
+        let unchanged = open_editor(home,mut peer,path,false)?
+        let .Ok(again) = editor_save(home,mut peer,unchanged,r#""changes":[]"#)? else { assert false; return }
+        assert wire.encode(again.version()) == wire.encode(unchanged.version()) && peer.changed.is_none()
+    }
+}
+
+test "office Word author restrictions, bad byte ranges, mixed forms and escaped Save As fail before writing" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-edits-limits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"Draft.docx")
+        let original = sample_word("Before",false)?
+        std.sys.Fs.write(path,original)?
+        let open = open_editor(home,mut peer,path,false)?
+        for args in [
+            r#""changes":[],"file":"not-data""#,
+            r#""changes":[],"file":"UEsFAg==""#,
+            r#""changes":[{"id":"w0-0","text":"sent"}],"file":"RQ==""#,
+            r#""changes":[{"id":"w0-0","text":"é","ranges":[{"start":1,"end":2,"bold":true}]}]"#,
+            r#""changes":[],"slideOrder":[0]"#,
+            r#""changes":[{"id":"unknown","text":"not a block"}]"#,
+            r#""changes":[],"saveAs":"../Mine.docx""#,
+        ] {
+            assert editor_save(home,mut peer,open,args)? is .Failed { .. }
+            assert peer.changed.is_none() && std.sys.Fs.read(path)? == original
+        }
+        let protected = sample_word("Mine",true)?
+        std.sys.Fs.write(path,protected)?
+        let protected_open = open_editor(home,mut peer,path,false)?
+        let whole = "\"changes\":[],\"file\":\"${std.enc.base64_str(original,.Standard)}\""
+        for change in [WORD_EDIT,whole] {
+            let no = editor_save(home,mut peer,protected_open,change)?
+            assert no is .Failed { error } && error.kind == .WriteError
+            assert std.sys.Fs.read(path)? == protected && peer.changed.is_none()
+        }
+        let typed = r#"{"path":"Draft.docx","overrideRestrictions":true}"#
+        assert (try editor_rpc(home,mut peer,"cowork/workspace/office/open",typed)).is_err()
+    }
+}
+
+test "office PowerPoint open reorder edit reopen preview renders real PNG slides" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-edits-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let path = config.join(home.cwd,"Deck.pptx")
+        let pptx = sample_deck()?
+        std.sys.Fs.write(path,pptx)?
+        let old = open_editor(home,mut peer,"Deck.pptx",false)?
+        assert old.content().page_count == 2 && old.content().blocks[0].text == "First"
+        let reorder = r#""changes":[{"id":"s0-0","text":"Edited"}],"slideOrder":[1,0]"#
+        let .Ok(done) = editor_save(home,mut peer,old,reorder)? else { assert false; return }
+        let blocks = done.content().blocks
+        assert blocks.len() == 2 && blocks[0].text == "Second" && blocks[1].text == "Edited"
+        let reopen = open_editor(home,mut peer,path,false)?
+        assert reopen.content().blocks[0].text == "Second" && reopen.content().blocks[1].text == "Edited"
+        let bad = r#""changes":[],"slideOrder":[0,18446744073709551615]"#
+        let rejected = try editor_save(home,mut peer,reopen,bad)
+        assert rejected is .Err(_) | .Ok(.Failed { .. })
+        let show = editor_rpc(home,mut peer,"cowork/workspace/presentation/preview",r#"{"path":"Deck.pptx"}"#)?
+        let .WorkspacePresentationPreview(.Ok { slides, version, dependencies, rendering_mode, .. }) = show else { assert false; return }
+        assert dependencies == [path] && version.fingerprint == reopen.version().fingerprint
+        assert rendering_mode == .Some(.Rendered) && slides.len() == 2
+        for i in 0..slides.len() {
+            assert slides[i].slide_index == i && slides[i].png_base64.starts_with("data:image/png;base64,iVBORw0KGgo")
+            assert slides[i].slide_id.is_some() && slides[i].title.is_some()
+        }
+        assert peer.changed.is_none()
+    }
+}
+
+test "office presentation preview malformed archives and workspace code produce errors and escaped text fallback" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-preview-errors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = editor_home(tmp.path())?
+        let peer = OfficeState {}
+        let source = config.join(home.cwd,"bad.pptx")
+        std.sys.write_text(source,"not a presentation")?
+        let preview = "cowork/workspace/presentation/preview"
+        let result = editor_rpc(home,mut peer,preview,r#"{"path":"bad.pptx"}"#)?
+        assert result is .WorkspacePresentationPreview(.Failed { error }) && error.kind == .CompileError
+        std.sys.write_text(config.join(home.cwd,"slides.js"),"throw 'must not execute'")?
+        let script = editor_rpc(home,mut peer,preview,r#"{"path":"slides.js"}"#)?
+        assert script is .WorkspacePresentationPreview(.Failed { error }) && error.kind == .UnsupportedFormat
+        let data = preview_text_page(0,"<script>alert('hello')</script> & code")
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(data["data:image/svg+xml;base64,".len()..]),.Standard)?
+        let svg = std.bytes.to_str(decoded)?
+        assert svg.contains("&lt;script&gt;") && svg.contains("&amp;") && !svg.contains("<script>")
+    }
+}

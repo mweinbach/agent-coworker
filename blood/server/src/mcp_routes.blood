@@ -1,0 +1,80 @@
+/// Settings are file operations. Only explicit validate and login requests may start a
+/// process or contact a server. Run those outside the client registry lock.
+namespace server
+
+priv fn mcp_scope(source: Option<protocol.InstallScope>) -> protocol.McpServerSource {
+    if source is .Some(.User) { .User } else { .Workspace }
+}
+
+fn Extensions.mcp_snapshot(x: Extensions) -> protocol.McpServersResult needs { std.sys.Clock, std.sys.Fs } {
+    let event = mcp_files.servers_event(x.cfg.dirs)
+    event.session_id = .Some(x.id.clone())
+    protocol.McpServersResult { event }
+}
+
+/// The original list method is intentionally open. Derive both copies from the same snapshot.
+fn Extensions.mcp_legacy(x: Extensions) -> protocol.McpListResult needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    let snap = x.mcp_snapshot()
+    let event = wire.parse<Map<str, std.json.Value>>(wire.encode<protocol.McpServersEvent>(snap.event)) catch { _ => fail harness.busy() }
+    let servers = wire.decode<Vec<Map<str, std.json.Value>>>(event.get_cloned("servers") ?? .Null) catch { _ => fail harness.busy() }
+    protocol.McpListResult { servers, event }
+}
+
+fn extension_mcp_setup(home: harness.Home) -> mcp.Setup needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    let cfg = extension_config(home)?
+    mcp.Setup { dirs: cfg.dirs.clone(), env: std.sys.EnvMap.empty(), version: "0.1.0", trusts_workspace: cfg.trust_workspace_mcp }
+}
+
+priv fn mcp_target(p: protocol.McpServerValidateParams) -> mcp_core.Wanted {
+    mcp_core.Wanted { name: p.name.clone(), source: p.source, plugin_id: p.plugin_id.clone(), plugin_scope: p.plugin_scope }
+}
+
+priv fn mcp_auth_failure(name: str, id: str, message: str) -> protocol.McpServerAuthResultEvent {
+    protocol.McpServerAuthResultEvent { session_id: .Some(id.clone()), name: name.clone(), ok: false, mode: .Some(.Error), message: message.clone() }
+}
+
+bundle McpLive = {
+    harness.Disk, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.tasks.Tasks, mcp.Servers,
+}
+
+fn mcp_live_route(home: harness.Home, req: protocol.Request) -> Option<protocol.Reply> needs { McpLive } fails { protocol.Fault } {
+    let cwd = match req {
+        .McpServerValidate(p) => p.cwd.clone()
+        .McpServerAuthAuthorize(p) => p.cwd.clone()
+        .McpServerAuthCallback(p) => p.cwd.clone()
+        _ => return .None
+    }
+    harness.check_scope(home, cwd)?
+    let setup = extension_mcp_setup(home)?
+    let session = harness.workspace_session_id(home)
+    match req {
+        .McpServerValidate(p) => {
+            let event = provide { mcp.NoHost } {
+                mcp.check_server(setup, mcp_target(p), session) catch { e => fail extension_error(e.message) }
+            }
+            .Some(.McpServerValidate(protocol.McpServerValidateResult { event }))
+        }
+        .McpServerAuthAuthorize(p) => {
+            let w = mcp_target(p)
+            let _ = mcp_files.read_catalog(setup.dirs).merged.find(w) catch { e => fail extension_error(e.message) }
+            let event = match (try mcp.SignIn.start(setup, w)) {
+                .Err(e) => protocol.McpServerAuthorizeEvent.McpServerAuthResult(mcp_auth_failure(p.name, session, e.message))
+                .Ok(login) => {
+                    // No browser is launched by an RPC. The user can paste the callback into settings.
+                    let challenge = login.event(.Some(session.clone()), false)
+                    mcp.SignIn.close(move login)
+                    challenge
+                }
+            }
+            .Some(.McpServerAuthAuthorize(protocol.McpServerAuthorizeResult { event }))
+        }
+        .McpServerAuthCallback(p) => {
+            let w = mcp_core.Wanted { name: p.name.clone(), source: p.source, plugin_id: p.plugin_id.clone(), plugin_scope: p.plugin_scope }
+            let _ = mcp_files.read_catalog(setup.dirs).merged.find(w) catch { e => fail extension_error(e.message) }
+            let event = mcp.finish_pasted(setup, w, p.code, .Some(session.clone())) catch { e => mcp_auth_failure(p.name, session, e.message) }
+            if event.ok { mcp.forget_server(p.name) }
+            .Some(.McpServerAuthCallback(protocol.McpAuthResult { event }))
+        }
+        _ => .None
+    }
+}

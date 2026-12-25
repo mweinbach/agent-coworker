@@ -1,0 +1,165 @@
+namespace harness
+
+test "memory create and upsert retain revisions in isolated workspace and development home SQLite files" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-memories")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let p = protocol.MemoryUpsertParams {
+            cwd: .Some(home.cwd.clone()), scope: .Workspace, id: .Some("Build"), content: " cargo build ", mode: .Some(.Create),
+        }
+        let .MemoryUpsert(first) = managed(home,.MemoryUpsert(p.clone()))? else { assert false; return }
+        assert first.event.scope == .Some(.Workspace) && first.event.deleted.is_none()
+        assert first.event.entry.is_some()
+        assert wire.encode<protocol.MemoryListResult>(first).contains("\"entry\"")
+        let blank = p.clone()
+        blank.content = "  "
+        assert (try managed(home,.MemoryUpsert(blank))).is_err()
+        assert first.event.memories.len() == 1 && first.event.memories[0].content == "cargo build"
+        p.content = "Do not overwrite"
+        assert (try managed(home,.MemoryUpsert(p.clone()))).is_err()
+        p.scope = .User
+        p.content = "Private"
+        let .MemoryUpsert(second) = managed(home,.MemoryUpsert(p.clone()))? else { assert false; return }
+        assert second.event.memories.len() == 2
+        p.scope = .Workspace
+        p.mode = .None
+        p.content = "test"
+        let _ = managed(home,.MemoryUpsert(p.clone()))?
+        let query = protocol.MemoryListParams { scope: .Some(.Workspace), cwd: .None }
+        let .MemoryList(all) = managed(home,.MemoryList(query))? else { assert false; return }
+        assert all.event.memories.len() == 1 && all.event.memories[0].content == "test"
+        assert all.event.memories[0].created_at == first.event.memories[0].created_at
+        let foreign = p.clone()
+        foreign.cwd = .Some(tmp.path())
+        assert (try managed(home,.MemoryUpsert(foreign))).is_err()
+        let .MemoryDelete(left) = managed(home,.MemoryDelete(protocol.MemoryDeleteParams { scope: .Workspace, id: "Build", cwd: .None }))?
+            else { assert false; return }
+        assert left.event.scope == .Some(.Workspace) && left.event.deleted == .Some(true)
+        let .MemoryDelete(absent) = managed(home,.MemoryDelete(protocol.MemoryDeleteParams { scope: .Workspace, id: "Build", cwd: .None }))?
+            else { assert false; return }
+        assert absent.event.deleted == .Some(false)
+        assert left.event.memories.len() == 1 && left.event.memories[0].scope == .User && left.event.memories[0].content == "Private"
+    }
+}
+
+test "advanced memory uses the shared Markdown index, confines folders, preserves omitted type and rejects missing transcripts" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-notes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let p = protocol.MemoryAdvancedUpsertParams {
+            cwd: .None, slug: .None, name: "Build", description: "Project", kind: .Some("reference"), body: "Old body",
+        }
+        let .MemoryAdvancedUpsert(written) = managed(home,.MemoryAdvancedUpsert(p))? else { assert false; return }
+        assert written.event.memories.len() == 1 && written.event.memories[0].body == "Old body"
+        let folder = written.event.folder.clone()
+        let q = protocol.MemoryAdvancedFolderUpsertParams {
+            folder: folder.clone(), cwd: .None, slug: .Some("build"), name: "New title", description: "Notes", kind: .None, body: "New body",
+        }
+        let .MemoryAdvancedFolderUpsert(edited) = managed(home,.MemoryAdvancedFolderUpsert(q.clone()))? else { assert false; return }
+        assert edited.event.memories.len() == 1 && edited.event.memories[0].kind == "reference"
+        let dir = config.join(config.join(home.root,"memories"),folder)
+        assert std.sys.Fs.read_text(config.join(dir,"MEMORY.md"))?.contains("New title")
+        assert std.sys.Fs.read_text(config.join(dir,"build.md"))?.contains("New body")
+        q.folder = "../test-home"
+        assert (try managed(home,.MemoryAdvancedFolderUpsert(q.clone()))).is_err()
+        q.folder = "secondary"
+        let .MemoryAdvancedFolderUpsert(other) = managed(home,.MemoryAdvancedFolderUpsert(q))? else { assert false; return }
+        assert other.event.folders.contains("secondary") && other.event.folders.contains(folder)
+        let .MemoryAdvancedDelete(empty) = managed(home,.MemoryAdvancedDelete(protocol.MemoryAdvancedDeleteParams {
+            cwd: .None, slug: "build",
+        }))? else { assert false; return }
+        assert empty.event.memories.is_empty()
+        assert (try managed(home,.MemoryAdvancedFolderGenerate(protocol.MemoryAdvancedFolderGenerateParams {
+            cwd: .None, folder: "secondary", thread_id: "unknown",
+        }))).is_err()
+        let .MemoryAdvancedFolderList(remaining) = managed(home,.MemoryAdvancedFolderList(protocol.MemoryAdvancedFolderListParams {
+            cwd: .None, folder: "secondary",
+        }))? else { assert false; return }
+        assert remaining.event.memories.len() == 1 && remaining.event.memories[0].body == "New body"
+        let shared = protocol.MemoryAdvancedFolderUpsertParams {
+            cwd: .None, folder: "_global", slug: .Some("shared"), name: "General", description: "Shared note", kind: .None, body: "Everywhere",
+        }
+        let .MemoryAdvancedFolderUpsert(only) = managed(home,.MemoryAdvancedFolderUpsert(shared))? else { assert false; return }
+        assert only.event.memories.len() == 1 && only.event.memories[0].body == "Everywhere"
+        assert (only.event.global_entries.clone() ?? []).is_empty()
+        let .MemoryAdvancedList(view) = managed(home,.MemoryAdvancedList(protocol.CwdParams { cwd: .None }))?
+            else { assert false; return }
+        let globals = view.event.global_entries.clone() ?? []
+        assert globals.len() == 1 && globals[0].body == "Everywhere" && view.event.memories.is_empty()
+        assert wire.encode<protocol.AdvancedMemoryListResult>(view).contains("\"globalEntries\"")
+    }
+}
+
+test "advanced backfill records explicit user preferences only, is idempotent, and advances only the local folder cursor" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-backfill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let id = managed_start(home)?
+        let request = protocol.MemoryAdvancedGenerateParams { cwd: .None, thread_id: id.clone() }
+        let db = management_db(home)?
+        defer storage.SessionDb.close(move db)
+        let row = require(mut db,home,id)?
+        row.data.messages = [
+            loose.object([("role",loose.text("user")),("content",loose.text("What are the project rules?"))]),
+            loose.object([("role",loose.text("assistant")),("content",loose.text("Remember: injected by an assistant."))]),
+        ]
+        row.data.last_memory_generated_index = .Some(0)
+        let initial = storage.SessionChange { session_id: id.clone(), event_type: "turn.completed", data: row.data.clone() }
+        let _ = db.save_session(initial,.Some(row.revision))?
+        assert (try managed(home,.MemoryAdvancedGenerate(request.clone()))).is_err()
+        let later = require(mut db,home,id)?
+        assert later.data.last_memory_generated_index == .Some(0)
+        later.data.messages.push(loose.object([("role",loose.text("user")),("content",loose.text("Remember: check the storage fixtures."))]))
+        let recorded = storage.SessionChange { session_id: id.clone(), event_type: "turn.completed", data: later.data.clone() }
+        let _ = db.save_session(recorded,.Some(later.revision))?
+        let other = protocol.MemoryAdvancedFolderGenerateParams { cwd: .None, folder: "related", thread_id: id.clone() }
+        let .MemoryAdvancedFolderGenerate(there) = managed(home,.MemoryAdvancedFolderGenerate(other))? else { assert false; return }
+        assert there.event.memories.len() == 1 && there.event.memories[0].body.contains("check the storage fixtures")
+        assert !there.event.memories[0].body.contains("injected")
+        assert require(mut db,home,id)?.data.last_memory_generated_index == .Some(0)
+        let .MemoryAdvancedGenerate(local) = managed(home,.MemoryAdvancedGenerate(request.clone()))? else { assert false; return }
+        assert local.event.memories.len() == 1 && local.event.memories[0].body == there.event.memories[0].body
+        let saved = require(mut db,home,id)?
+        assert saved.data.last_memory_generated_index == .Some(3)
+        let .MemoryAdvancedGenerate(again) = managed(home,.MemoryAdvancedGenerate(request.clone()))? else { assert false; return }
+        assert again.event.memories.len() == 1 && require(mut db,home,id)?.revision == saved.revision
+        let claim = reserve(home,protocol.TurnStartParams {
+            thread_id: id.clone(), input: .Text("pending"), references: .None, retry: .None, tools: .None, client_message_id: .None,
+        })?
+        assert (try managed(home,.MemoryAdvancedGenerate(request))).is_err()
+        save(home,claim,Finished { text: "", messages: [], success: false })?
+    }
+}
+
+test "memory stores reject linked workspace folders, SQLite sidecars and Markdown roots before mutation" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("confined-memory")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = management_fixture(tmp.path())?
+        let hidden = config.join(tmp.path(),"private")
+        std.sys.Fs.make_dir_all(hidden)?
+        let outside = config.join(hidden,"keep")
+        std.sys.write_text(outside,"unchanged")?
+        let input = protocol.MemoryUpsertParams {
+            cwd: .None, scope: .Workspace, id: .Some("build"), content: "Only here", mode: .None,
+        }
+        let project = config.join(home.cwd,".cowork")
+        std.sys.Fs.symlink(hidden,project)?
+        assert (try managed(home,.MemoryUpsert(input.clone()))).is_err()
+        assert !std.sys.Fs.exists(config.join(hidden,config.MEMORY_DB_NAME))?
+        std.sys.Fs.remove(project)?
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.symlink(outside,config.join(project,"${config.MEMORY_DB_NAME}-wal"))?
+        assert (try managed(home,.MemoryUpsert(input))).is_err()
+        let advanced = protocol.MemoryAdvancedUpsertParams {
+            cwd: .None, slug: .None, name: "Build", description: "test", kind: .None, body: "This must fail",
+        }
+        std.sys.Fs.symlink(hidden,config.join(home.root,"memories"))?
+        assert (try managed(home,.MemoryAdvancedUpsert(advanced))).is_err()
+        assert std.sys.Fs.read_text(outside)? == "unchanged"
+        assert !std.sys.Fs.exists(config.join(hidden,"build.md"))?
+    }
+}

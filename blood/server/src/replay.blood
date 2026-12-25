@@ -3,13 +3,13 @@
 /// short dispatch lock. No writer waits for another socket to drain.
 namespace server
 
-struct Cursor { thread: str, after: u64 }
+struct Cursor { thread: str, after: u64, question: Option<str> = .None }
 
 fn suppressed(peer: Peer, method: str) -> bool { peer.muted.any({ name => name == method }) }
 
 fn follow(mut peer: Peer, id: str, seq: u64) {
     for i in 0..peer.watches.len() {
-        if peer.watches[i].thread == id { peer.watches[i].after = seq; return }
+        if peer.watches[i].thread == id { peer.watches[i].after = seq; peer.watches[i].question = .None; return }
     }
     peer.watches.push(Cursor { thread: id.clone(), after: seq })
 }
@@ -40,6 +40,7 @@ priv fn wanted(peer: Peer, frame: str) -> bool {
 
 fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: protocol.ThreadResumeResult,
     p: protocol.ThreadResumeParams) -> Vec<str> needs { harness.Disk } {
+    peer.seen = 0
     let thread = result.thread.clone()
     let frames: Vec<str> = [protocol.answer(id,.ThreadResume(result.clone()))]
     // Without a known cursor, reattach at the current head. A loaded chat already owns its
@@ -72,7 +73,7 @@ fn signal(sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
 /// resume. Its first live read will exclude that sequence. A commit after that read advances the
 /// generation again. A gap closes this socket rather than reporting a new cursor as complete.
 fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool
-    needs { Socket, harness.Disk } {
+    needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
     let stamp = sticky.with_mutex { mut clients => clients.generation }
     if stamp == peer.seen { return true }
     for i in 0..peer.watches.len() {
@@ -82,24 +83,33 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
         if page.health.snapshot_required { return false }
         for data in page.frames { if wanted(peer,data) && !send_text(c,data) { return false } }
         peer.watches[i].after = page.through
+        let pending = sticky.with_mutex { mut clients => pending(clients,channel.thread,channel.question) }
+        if pending is .Some(prompt) {
+            if !send_text(c,prompt.frame) { return false }
+            peer.watches[i].question = .Some(prompt.id.clone())
+        }
     }
     peer.seen = stamp
     true
 }
 
 fn forward(c: model_http.Caller, home: harness.Home, thread: str, turn: str, frame: str, peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Disk } {
-    if (try harness.record(home,thread,turn,frame)).is_err() { return false }
-    signal(sticky)
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let .Ok(envelope) = try std.json.Value.parse(frame) else { return false }
+    let .Some(method) = loose.string_at(envelope,"method") else { return false }
+    if harness.persistable(method) {
+        if (try harness.record(home,thread,turn,frame)).is_err() { return false }
+        signal(sticky)
+    }
     if !peer.watches.any({ w => w.thread == thread }) || !wanted(peer,frame) { return true }
     send_text(c,frame)
 }
 
 fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: harness.Home, mut peer: Peer,
-    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Option<str> needs { Socket, harness.Runtime } {
-    if peer.watches.is_empty() { return c.next_message(mut state,2_097_152) }
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Option<str> needs { Socket, harness.Runtime, LiveEffects } {
+    if peer.watches.is_empty() && peer.agent_owner.is_empty() { return c.next_message(mut state,2_097_152) }
     loop {
-        if std.tasks.scope_cancelled() || !flush_live(c,home,mut peer,sticky) { return .None }
+        if std.tasks.scope_cancelled() || !flush_agents(c,home,mut peer,sticky) || !flush_live(c,home,mut peer,sticky) { return .None }
         match c.poll_message(mut state,2_097_152) {
             .Idle => std.sys.Clock.sleep(std.time.millis(40))
             .Closed => return .None

@@ -10,7 +10,7 @@ test "local development accepts only an explicit loopback Responses endpoint" {
 }
 
 test "one HTTP id cannot initialize another client's peer" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
         let clients = Clients {}
         let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "local" }
         let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#
@@ -21,5 +21,22 @@ test "one HTTP id cannot initialize another client's peer" {
         assert (post(home,mut clients,"b",before) ?? "").contains("Not initialized")
         assert clients.peers.len() == 1
         assert (post(home,mut clients,"a",init) ?? "").contains("Already initialized")
+    }
+}
+
+test "either RPC transport can acknowledge initialization with a request and ping a ready peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+        let peers = Clients {}
+        let home = test_session()
+        let start = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}"#
+        let ack = r#"{"id":2,"method":"initialized","params":{}}"#
+        let ping = r#"{"id":3,"method":"ping"}"#
+        for http in [true,false] {
+            let peer = Peer { http }
+            assert dispatch(home,mut peer,ping,mut peers)[0].contains("Not initialized")
+            assert dispatch(home,mut peer,start,mut peers)[0].contains("protocolVersion")
+            assert dispatch(home,mut peer,ack,mut peers) == [r#"{"id":2,"result":{}}"#]
+            assert peer.ready && dispatch(home,mut peer,ping,mut peers) == [r#"{"id":3,"result":{}}"#]
+        }
     }
 }

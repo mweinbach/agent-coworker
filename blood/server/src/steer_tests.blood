@@ -1,0 +1,44 @@
+namespace server
+
+test "two initialized peers can steer the named turn once without coupling their decision channels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+        let db = Clients {}
+        let peer = Peer { initialized: true, ready: true }
+        db.live.insert("a",Active { id: "turn" })
+        let s = r#"{"id":7,"method":"turn/steer","params":{"threadId":"a","input":" mention ","turnId":"turn","clientMessageId":"once"}}"#
+        let first = dispatch(test_session(),mut peer,s,mut db)
+        assert first.len() == 1 && first[0].contains("steerRequestId")
+        assert receive_steer(mut db,"a","old").is_none()
+        let .Some(message) = receive_steer(mut db,"a","turn") else { assert false; return }
+        assert message.text == "mention" && first[0].contains(message.id)
+        let other = Peer { initialized: true, ready: true }
+        let again = dispatch(test_session(),mut other,s,mut db)
+        assert again[0].contains(message.id) && again[0].contains(r#""replayed":true"#)
+        assert dispatch(test_session(),mut peer,s.replace("mention","different"),mut db)[0].contains("error")
+        assert dispatch(test_session(),mut peer,s.replace("mention","   "),mut db)[0].contains("error")
+        assert receive_steer(mut db,"a","turn").is_none()
+        db.live.insert("a",Active { id: "next" })
+        assert dispatch(test_session(),mut peer,s,mut db)[0].contains("error")
+        assert receive_steer(mut db,"a","next").is_none()
+        assert peer.response.is_none() && other.response.is_none()
+    }
+}
+
+test "steer receipts cover file contents and references and the next turn inherits neither" {
+    provide { std.sys.Host,std.tasks.PoolTasks,std.os.Libc,tool_files.FileSys } {
+        let clients = Clients {}
+        let peer = Peer { initialized: true, ready: true }
+        clients.live.insert("a",Active { id: "now" })
+        let raw = r#"{"id":"a","method":"turn/steer","params":{"threadId":"a","clientMessageId":"once","input":[{"type":"text","text":"look"},{"type":"file","filename":"a.txt","contentBase64":"d29yZA==","mimeType":"text/plain"}],"references":[{"kind":"skill","name":"reader"}]}}"#
+        let response = dispatch(test_session(),mut peer,raw,mut clients)
+        assert response.len() == 1 && response[0].contains("steerRequestId") && !response[0].contains("d29yZA==")
+        let .Some(msg) = receive_steer(mut clients,"a","now") else { assert false; return }
+        let .Some(p) = msg.payload else { assert false; return }
+        assert p.turn_id == .Some("now") && msg.text == "look"
+        assert dispatch(test_session(),mut peer,raw,mut clients)[0].contains(r#""replayed":true"#)
+        for altered in [raw.replace("d29yZA==","ZmlsZQ=="),raw.replace("reader","different")] {
+            assert dispatch(test_session(),mut peer,altered,mut clients)[0].contains("error")
+        }
+        assert receive_steer(mut clients,"a","now").is_none()
+    }
+}

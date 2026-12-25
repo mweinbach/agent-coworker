@@ -1,0 +1,214 @@
+/// Deliberately one workspace. Mapping never stats a cwd from an external conversation,
+/// creates directories there or follows a mapping to a second workspace. The fallback
+/// id is the active development workspace id returned by preview. Transcripts and their
+/// discovery paths must be supplied anew to apply. Nothing persists during preview.
+namespace harness
+
+priv const MAX_CHOSEN_IMPORTS: u64 = 1000
+
+priv fn current_mapping(home: Home) -> protocol.ConversationMapping {
+    .Matched { workspace_id: workspace_session_id(home), workspace_path: home.cwd.clone() }
+}
+
+priv fn proposed_mapping(home: Home, cwd: Option<str>) -> protocol.ConversationMapping {
+    let .Some(path) = cwd else { return .Missing { original_path: .None, reason: .NoCwd } }
+    if path.trim() == home.cwd { return current_mapping(home) }
+    .Missing { original_path: .Some(path.clone()), reason: .PathMissing }
+}
+
+priv fn mapping_is_local(home: Home, mapping: protocol.WorkspaceMapping) -> bool {
+    match mapping {
+        .Existing { workspace_id } | .Fallback { workspace_id } =>
+            workspace_id == workspace_session_id(home) || workspace_id == home.cwd
+        .Create { path, .. } => path.trim() == home.cwd
+    }
+}
+
+priv fn checked_mappings(home: Home, requests: Map<str,protocol.WorkspaceMapping>)
+    -> protocol.WorkspaceMappingsValidateResult fails { protocol.Fault } {
+    if requests.len() > MAX_CHOSEN_IMPORTS { fail invalid("Too many workspace mappings.") }
+    // Only the protocol owns a Map. Don't perform hash lookups on client keys.
+    let local = std.BTreeMap.new<str,bool>()
+    requests.for_each { key, value =>
+        if key.len() <= 128 && !key.is_empty() { local.insert(key.clone(),mapping_is_local(home,value)) }
+    }
+    if local.len() != requests.len() { fail invalid("Invalid conversation fingerprint.") }
+    let valid: Map<str,protocol.ConversationMapping> = Map.new()
+    let errors: Vec<protocol.WorkspaceMappingsValidateError> = []
+    local.for_each { key, allowed =>
+        if !allowed {
+            errors.push(protocol.WorkspaceMappingsValidateError {
+                fingerprint: key.clone(), message: "Choose this server's configured workspace.",
+            })
+        } else { valid.insert(key.clone(),current_mapping(home)) }
+    }
+    protocol.WorkspaceMappingsValidateResult { valid: errors.is_empty(), mappings: valid, errors }
+}
+
+fn conversation_validate(home: Home, p: protocol.WorkspaceMappingsValidateParams) -> protocol.Reply fails { protocol.Fault } {
+    .ConversationImportWorkspaceMappingsValidate(checked_mappings(home,p.mappings)?)
+}
+
+/// An import record is global to the store. Only advertise and return an existing id
+/// when its thread is still owned by this process's one workspace.
+fn prior_import(home: Home, mut db: storage.SessionDb, chat: ImportChat) -> Option<str> needs { std.sys.Fs } fails { protocol.Fault } {
+    let record = db.conversation_import(source_tag(chat.source),chat.fingerprint) catch { _ => fail busy() }
+    let .Some(saved) = record else { return .None }
+    let _ = require(mut db,home,saved.imported_session_id)?
+    .Some(saved.imported_session_id.clone())
+}
+
+priv fn preview_chat(home: Home, mut db: storage.SessionDb, c: ImportChat) -> protocol.ImportedConversation
+    needs { Disk } fails { protocol.Fault } {
+    let warnings = c.warnings.clone()
+    let mapping = proposed_mapping(home,c.head.cwd)
+    if mapping is .Missing { reason: .PathMissing, .. } {
+        warnings.push(protocol.ConversationWarning { code: .MissingWorkspace, message: "Select the configured workspace to continue." })
+    }
+    let existing = prior_import(home,mut db,c)?
+    protocol.ImportedConversation {
+        source: c.source, source_id: c.head.id.clone(), source_path: .Some(c.path.clone()), fingerprint: c.fingerprint.clone(),
+        title: c.head.title.clone(), cwd: c.head.cwd.clone(), created_at: c.head.start.clone(), updated_at: c.head.end.clone(),
+        original_provider: c.head.provider.clone(), original_model: c.head.model.clone(),
+        message_count: c.messages, tool_count: c.tools, warnings, mapping, already_imported_thread_id: existing,
+    }
+}
+
+fn conversation_preview(home: Home, p: protocol.ConversationImportPreviewParams) -> protocol.Reply
+    needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let selection = ImportSelection {
+        sources: p.sources.clone(), codex: p.include_codex, claude: p.include_claude_code, cowork: p.include_cowork,
+        paths: p.explicit_paths.clone(), archived: p.include_archived ?? false,
+    }
+    let scan = provide { tool_core.NoHost } { scan_conversations(home,selection)? }
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    let shown: Vec<protocol.ImportedConversation> = []
+    let seen = std.BTreeSet.new<str>()
+    for chat in scan.found {
+        if seen.contains(chat.fingerprint) { continue }
+        seen.insert(chat.fingerprint.clone())
+        shown.push(preview_chat(home,mut db,chat)?)
+    }
+    shown.sort_by { a, b =>
+        if a.already_imported_thread_id.is_some() != b.already_imported_thread_id.is_some() {
+            if a.already_imported_thread_id.is_some() { Ordering.Greater } else { Ordering.Less }
+        } else { b.updated_at.cmp(a.updated_at) }
+    }
+    let limit = std.num.min(p.limit ?? 250,1000)
+    if shown.len() > limit { shown.truncate(limit) }
+    .ConversationImportPreview(protocol.ConversationImportPreviewResult { conversations: shown })
+}
+
+priv fn imported_record(
+    home: Home, mut db: storage.SessionDb, chat: ImportChat, provider: protocol.ProviderId, model: str,
+) -> protocol.ImportedThread needs { Disk } fails { protocol.Fault } {
+    let tag = source_tag(chat.source)
+    let digest = management_hash(chat.fingerprint)
+    let id = "import_${tag}_${digest[0..24]}"
+    let now = config.now_iso()
+    let data = storage.SessionData {
+        title: chat.head.title.clone(), title_source: .Heuristic, provider, model: model.clone(),
+        working_directory: home.cwd.clone(), created_at: chat.head.start.clone(), updated_at: chat.head.end.clone(),
+        execution_state: .Some(.Completed), enable_mcp: false, last_memory_generated_index: .Some(1),
+    }
+    let feed = build_import_history(chat,id,now,mut data)?
+    let row = storage.SessionRecord { session_id: id.clone(), revision: 0, message_count: chat.messages, data: data.clone() }
+    let fields = config_core.object_of(storage.snapshot_of(row,[])) ?? fail busy()
+    fields.insert("feed",loose.list(feed))
+    fields.insert("messageCount",std.json.Value.from_u64(chat.messages))
+    let snapshot = config_core.object_value(fields)
+    let meta = loose.object([
+        ("cwd",if chat.head.cwd is .Some(path) { loose.text(path) } else { .Null }),
+        ("title",loose.text(data.title)),("provider",loose.text(provider.text())),("model",loose.text(model)),
+        ("visibleMessageCount",std.json.Value.from_u64(chat.messages)),
+    ])
+    let record = storage.ConversationImport {
+        source: tag.clone(), fingerprint: chat.fingerprint.clone(), imported_session_id: id.clone(), source_id: chat.head.id.clone(),
+        source_path: .Some(chat.path.clone()), original_provider: chat.head.provider.clone(), original_model: chat.head.model.clone(),
+        imported_at: now.clone(), metadata: meta,
+    }
+    let payload = loose.object([
+        ("source",loose.text(tag)),("fingerprint",loose.text(chat.fingerprint)),
+        ("sourceId",loose.text(chat.head.id)),("sourcePath",loose.text(chat.path)),
+    ])
+    let change = storage.SessionChange {
+        session_id: id.clone(), event_type: "external_conversation_imported", event_ts: .Some(now), payload: .Some(payload), data,
+    }
+    // Storage commits the revision, Rust snapshot, visible message count, import key
+    // and provenance together. A conflicting writer cannot replace an existing chat.
+    let result = db.save_import(record,change,snapshot) catch { _ => fail busy() }
+    if result.thread_id != id { fail invalid("This conversation has already been imported.") }
+    protocol.ImportedThread {
+        source: chat.source, fingerprint: chat.fingerprint.clone(), thread_id: result.thread_id.clone(),
+        workspace_id: .Some(workspace_session_id(home)), workspace_path: home.cwd.clone(), title: chat.head.title.clone(),
+    }
+}
+
+priv fn import_issue(selected: protocol.SelectedConversation, why: str) -> protocol.FailedConversation {
+    protocol.FailedConversation { source: selected.source, fingerprint: selected.fingerprint.clone(), message: why.clone() }
+}
+
+fn conversation_apply(home: Home, p: protocol.ConversationImportParams) -> protocol.Reply
+    needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    if p.selected.is_empty() || p.selected.len() > MAX_CHOSEN_IMPORTS { fail invalid("Choose between 1 and 1000 conversations.") }
+    for chosen in p.selected {
+        if chosen.fingerprint.trim().is_empty() || chosen.fingerprint.len() > 128 { fail invalid("Invalid conversation fingerprint.") }
+    }
+    let selection = ImportSelection {
+        sources: p.sources.clone(), codex: p.include_codex, claude: p.include_claude_code, cowork: p.include_cowork,
+        paths: p.explicit_paths.clone(), archived: p.include_archived ?? false,
+    }
+    let provider = p.provider ?? p.default_provider ?? home.provider
+    let model = checked_model(p.model.clone() ?? p.default_model.clone() ?? home.model.clone())?
+    let scans = provide { tool_core.NoHost } { scan_conversations(home,selection)? }
+    let by_key = std.BTreeMap.new<str,u64>()
+    for i in 0..scans.found.len() {
+        by_key.insert(scans.found[i].fingerprint.clone(),i)
+    }
+    let mappings = std.BTreeMap.new<str,bool>()
+    if p.mappings is .Some(entries) {
+        if entries.len() > MAX_CHOSEN_IMPORTS { fail invalid("Too many workspace mappings.") }
+        entries.for_each { key, value =>
+            if key.len() <= 128 && !key.is_empty() { mappings.insert(key.clone(),mapping_is_local(home,value)) }
+        }
+        if mappings.len() != entries.len() { fail invalid("Invalid conversation fingerprint.") }
+    }
+    let db = management_db(home)?
+    defer storage.SessionDb.close(move db)
+    let result = protocol.ConversationImportResult { imported: [], skipped: [], failed: [], created_workspaces: [] }
+    for chosen in p.selected {
+        let hash = chosen.fingerprint
+        let .Some(i) = by_key.get_cloned(hash) else {
+            result.failed.push(import_issue(chosen,"Selected conversation was not found in the scanned sources."))
+            continue
+        }
+        let chat = scans.found[i]
+        if chat.source != chosen.source {
+            result.failed.push(import_issue(chosen,"Source does not match the selection.")); continue
+        }
+        let .Ok(prior) = try prior_import(home,mut db,chat) else {
+            result.failed.push(import_issue(chosen,"An existing import is no longer available in this workspace."))
+            continue
+        }
+        if prior is .Some(id) {
+            result.skipped.push(protocol.SkippedConversation { source: chat.source, fingerprint: hash.clone(), existing_thread_id: id.clone() })
+            continue
+        }
+        let key = "${source_tag(chosen.source)}:${hash}"
+        let mapped = mappings.get_cloned(hash) ?? mappings.get_cloned(key) ?? (proposed_mapping(home,chat.head.cwd) is .Matched { .. })
+        if !mapped {
+            result.failed.push(import_issue(chosen,"Select the active workspace as a fallback for this conversation."))
+            continue
+        }
+        if chat.messages == 0 {
+            result.failed.push(import_issue(chosen,"The conversation contains no visible transcript."))
+            continue
+        }
+        match (try imported_record(home,mut db,chat,provider,model)) {
+            .Ok(t) => result.imported.push(t.clone())
+            .Err(_) => result.failed.push(import_issue(chosen,"Could not persist this conversation. No existing chat was overwritten."))
+        }
+    }
+    .ConversationImportImport(result)
+}

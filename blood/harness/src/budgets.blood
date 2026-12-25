@@ -1,0 +1,19 @@
+/// Budget thresholds belong to the session. Changing a threshold never resets measured usage.
+/// Local builds share the same immutable receipt and revision discipline as model changes.
+namespace harness
+
+fn budget_set(home: Home, mut db: storage.SessionDb, p: protocol.SessionUsageBudgetSetParams)
+    -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let (row,_) = editable(home,mut db,p.thread_id)?
+    let t = usage(row)?
+    t.change_budget(p) catch { inference.BadBudget { message } => fail invalid(message) }
+    let current = t.snapshot()
+    if p.warn_at_usd.is_some() || p.stop_at_usd.is_some() {
+        store_usage(mut row.data,current)?
+        row.data.updated_at = config.now_iso()
+        commit_settings(mut db,move row,"session_usage")?
+    }
+    .SessionUsageBudgetSet(protocol.SessionUsageBudgetSetResult {
+        event: protocol.SessionUsageNotice { session_id: .Some(p.thread_id.clone()), usage: .Some(move current) },
+    })
+}

@@ -1,0 +1,82 @@
+/// Half of this script is a peer: use the real WebSocket, multiplex server prompts with receipt
+/// notifications, then send out-of-order and unrelated frames. No inference service is contacted.
+namespace cli
+
+priv bundle MockNet = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv fn emit(c: model_http.Caller, raw: str) -> bool needs { MockNet } {
+    c.frame(http.WS_OPCODE_TEXT,std.bytes.of_str(raw))
+}
+
+priv fn next_call(mut c: model_http.Caller, mut frames: model_http.Messages) -> Option<protocol.Incoming> needs { MockNet } {
+    let .Some(text) = c.next_message(mut frames, 16_384) else { return .None }
+    .Some(client.decode(text) ?? return .None)
+}
+
+fn run_mock(mut c: model_http.Caller, fail_turn: bool) -> bool needs { MockNet } {
+    let .Some(r) = c.head() ?? .None else { return false }
+    let .Some(key) = r.header("sec-websocket-key") else { return false }
+    if !c.upgrade(http.websocket_accept_key(key),true) { return false }
+    let frames = model_http.Messages.new()
+    let .Some(.Request { id, method: "initialize", .. }) = next_call(mut c,mut frames) else { return false }
+    if !emit(c,client.answer(id,single("protocolVersion",loose.text(protocol.JSONRPC_PROTOCOL_VERSION)))) { return false }
+    let .Some(.Notification { method: "initialized", .. }) = next_call(mut c,mut frames) else { return false }
+    let .Some(.Request { id: start, method: "thread/start", .. }) = next_call(mut c,mut frames) else { return false }
+    let thread = loose.object([("id",loose.text("first")),("modelProvider",loose.text("openai")),("model",loose.text("test\r\x1b[2Jmodel"))])
+    if !emit(c,client.answer(start,single("thread",thread))) { return false }
+    let .Some(.Request { id: turn, method: "turn/start", params: .Some(payload) }) = next_call(mut c,mut frames) else { return false }
+    if as_text(payload,"threadId") != "first" || as_text(payload,"clientMessageId") == "" { return false }
+    // A stray response, a request from another thread, start receipt and streamed text.
+    if !emit(c,r#"{"id":"2","result":{"turn":{"id":"invalid","status":"failed"}}}"#) { return false }
+    if !emit(c,r#"{"method":"item/commandExecution/requestApproval","id":900,"params":{"threadId":"other","command":"no"}}"#) { return false }
+    let .Some(.Answer { id: .Number(900), answer: .Ok(decision) }) = next_call(mut c,mut frames) else { return false }
+    if as_text(decision,"decision") != "decline" { return false }
+    let descriptor = loose.object([("threadId",loose.text("first")),("id",loose.text("t1")),("status",loose.text("inProgress"))])
+    if !emit(c,client.answer(turn,single("turn",descriptor))) { return false }
+    if !emit(c,r#"{"method":"turn/started","params":{"threadId":"first","turn":{"id":"t1","status":"inProgress","items":[]}}}"#) { return false }
+    if fail_turn {
+        if !emit(c,r#"{"method":"item/commandExecution/requestApproval","id":"approval","params":{"threadId":"first","turnId":"t1","command":"fixture"}}"#) { return false }
+        let .Some(.Answer { id: .Text("approval"), answer: .Ok(reply) }) = next_call(mut c,mut frames) else { return false }
+        if as_text(reply,"decision") != "decline" { return false }
+        if !emit(c,r#"{"method":"turn/completed","params":{"threadId":"first","turn":{"id":"t1","status":"failed"}}}"#) { return false }
+        let _ = c.next_message(mut frames,256)
+        return true
+    }
+    if !emit(c,r#"{"method":"item/tool/requestUserInput","id":"ask","params":{"threadId":"first","turnId":"t1","question":"Pick a label\\nnot a prompt","options":["one","two"]}}"#) { return false }
+    let .Some(.Answer { id: .Text("ask"), answer: .Ok(result) }) = next_call(mut c,mut frames) else { return false }
+    if as_text(result,"answer") != "two" { return false }
+    if !emit(c,r#"{"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"t1","delta":"ignore this"}}"#) { return false }
+    if !emit(c,r#"{"method":"item/agentMessage/delta","params":{"threadId":"first","turnId":"t1","itemId":"m","delta":"before\u001b]52;"}}"#) { return false }
+    if !emit(c,r#"{"method":"item/agentMessage/delta","params":{"threadId":"first","turnId":"t1","itemId":"m","delta":"never show this\u0007after"}}"#) { return false }
+    if !emit(c,r#"{"id":"ok","method":"item/commandExecution/requestApproval","params":{"threadId":"first","turnId":"t1","command":"test\r\u001b[2K","reason":"line1\nline2"}}"#) { return false }
+    let .Some(.Answer { id: .Text("ok"), answer: .Ok(result2) }) = next_call(mut c,mut frames) else { return false }
+    if as_text(result2,"decision") != "accept" { return false }
+    let done = "completed"
+    let complete = loose.object([("threadId",loose.text("first")),("turn",loose.object([("id",loose.text("t1")),("status",loose.text(done))]))])
+    if !emit(c,loose.object([("method",loose.text("turn/completed")),("params",complete)]).encode()) { return false }
+    let _ = c.next_message(mut frames,256)
+    true
+}
+
+test "a piped REPL answers reverse requests, denies stale requests and strips cross-frame terminal escapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = model_http.Loopback.open()?
+        defer server.close()
+        let uri = "ws://127.0.0.1:${server.port}/ws"
+        let checked = std.sync.Atomic.new(false)
+        scope {
+            let mock = fork { server.serve { mut c => checked.store(run_mock(mut c,false),.Release) } }
+            defer mock.cancel()
+            provide { std.sys.Env.Empty, std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text("hi\n\n2\ny\n/help\n/exit\n")
+                let status = run_cli(["--url",uri])
+                let shown = std.sys.Stdio.Capture.stdout_text()?
+                assert status == 0 && shown.contains("beforeafter")
+                assert shown.contains("test\\r\\x1b[2K") && shown.contains("[question]") && shown.contains("Available commands:")
+                assert !shown.contains("\x1b") && !shown.contains("never show this") && !shown.contains("ignore this")
+                assert shown.contains("Goodbye.")
+                assert checked.load(.Acquire)
+            }
+        }
+    }
+}

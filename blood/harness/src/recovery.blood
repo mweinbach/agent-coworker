@@ -9,7 +9,6 @@ pub fn recover(home: Home) needs { Disk } fails { protocol.Fault } {
     for thread in roots.threads {
         // A chat can move between projects without changing its working directory.
         if thread.working_directory != home.cwd || thread.project_path != home.cwd { continue }
-        if !(thread.session.provider is .Openai) { continue }
         let row = require(mut db, home, thread.session.session_id)?
         let .Some(history) = turn_history(row.data) else { continue }
         if !history.active() { continue }

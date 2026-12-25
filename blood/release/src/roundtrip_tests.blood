@@ -1,0 +1,80 @@
+/// The eight keys from desktop_rune_release_manifest.ts, with generated inert payloads.
+/// An offline end-to-end check across both Blood packages. The CLI and Rust fixture tests are independent.
+namespace release
+
+priv fn asset_fragment(platform: str, target: str, name: str, content: [u8]) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(content))
+    let item = std.json.Writer.new()
+    item.begin_object()
+    item.field_str("platformKey", platform)
+    item.field_str("version", "1.4.0")
+    item.key("targets")
+    item.begin_array()
+    item.begin_object()
+    item.field_str("targetKey", target)
+    item.field_str("fileName", name)
+    item.field_str("sha256", hex)
+    item.field_u64("size",content.len)
+    item.end_object()
+    item.end_array()
+    item.end_object()
+    item.finish()
+}
+
+test "all eight desktop targets, assembled and verified locally, survive preview, mock install and rollback" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let payloads = tmp.join("assets")?
+        std.sys.Fs.create_dir(payloads)?
+        let inputs: Vec<str> = []
+        let keys: Vec<str> = []
+        for cpu in ["aarch64","x86_64"] {
+            for (system, target, extension) in [
+                ("macos", "darwin-${cpu}", "app.tar.zst"),
+                ("windows", "windows-${cpu}", "tar.zst"),
+                ("linux", "linux-${cpu}-appimage", "AppImage"),
+                ("linux", "linux-${cpu}-deb", "deb"),
+            ] {
+                let name = "Cowork_1.4.0_${cpu}.${extension}"
+                let path = updater.join(payloads,name)
+                if system == "linux" {
+                    std.sys.Fs.write(path, if extension == "deb" { b"!<arch>\nfixture".to_vec() } else { b"\x7FELF\x02\x01\x01\0AI\x02Mock bundle".to_vec() })?
+                } else {
+                    let src = tmp.join(target)?
+                    let is_mac = system == "macos"
+                    let app = if is_mac { "Contents/MacOS/Cowork" } else { "cowork-desktop.exe" }
+                    std.sys.Fs.make_dir_all(if is_mac { updater.join(src,"Contents/MacOS") } else { src.clone() })?
+                    let file = updater.join(src,app)
+                    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew,0o755)?
+                    defer std.sys.Fs.close_quiet(move output)
+                    let data = std.bytes.of_str("Inert fixture for ${target}")
+                    let n = std.sys.Fs.write_at(output,0,data)?
+                    assert n == data.len()
+                    let _ = pack(src,path,if is_mac { "Cowork.app" } else { "" },19)?
+                }
+                inputs.push(asset_fragment("${system}-${cpu}",target,name,std.sys.Fs.read(path)?))
+                keys.push(target.clone())
+            }
+        }
+        let seed: [u8;32] = [7;32]
+        let built = assemble(example(),inputs) { message => .Some(std.enc.base64_str(std.crypto.ed25519_sign_bytes(seed,message),.Standard)) }?
+        let pubkey = std.enc.base64_str(std.crypto.ed25519_public(seed),.Standard)
+        let params = updater.Verification { public_key: pubkey.clone(), require_targets: keys.clone(), expected_version:.Some("1.4.0") }
+        assert updater.verify(built.body,payloads,params)?.targets.len() == 8
+        for target in keys {
+            let cfg = updater.Config { packaged: true, current_version: "1.3.5", public_key: pubkey.clone(), target:target.clone() }
+            let .Some(plan) = updater.check(cfg,built.body)?.plan else { assert false; return }
+            let expected = plan.dry_run(payloads)?
+            assert expected.files == 1
+            let session = updater.Session.new_in(tmp.path(),cfg)?
+            defer session.close()
+            session.check_for_updates(built.body)?
+            assert session.stage(payloads)? == expected
+            assert session.install(.Approve)?
+            assert session.view().current_version == "1.4.0" && session.high_water() == .Some(plan.checkpoint())
+            assert session.rollback(.Approve)?
+            assert session.view().current_version == "1.3.5"
+        }
+    }
+}

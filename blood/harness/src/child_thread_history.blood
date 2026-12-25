@@ -1,0 +1,100 @@
+/// The model reads a bounded page of the transcript. Never return a hydration snapshot,
+/// provider continuation, private prompts or tool outputs without includeOutputs.
+namespace harness
+
+priv fn clip_text(raw: str, limit: u64) -> (str,bool) {
+    if raw.len() <= limit { return (raw.clone(),false) }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for c in raw.chars() {
+        if count == limit { return ("${raw[0..bytes]}…",true) }
+        bytes += if c <= 127 { 1 } else if c <= 2047 { 2 } else if c <= 65535 { 3 } else { 4 }
+        count += 1
+    }
+    (raw.clone(),false)
+}
+
+priv fn transcript_cursor(index: u64) -> str {
+    let key = loose.object([("beforeTurnIndex",std.json.Value.from_u64(index))]).encode()
+    std.enc.base64_str(std.bytes.of_str(key),.UrlNoPad)
+}
+
+priv fn before_index(args: std.json.Value, size: u64) -> u64 fails { protocol.Fault } {
+    let .Some(raw) = loose.string_at(args,"cursor") else { return size }
+    if raw.len() > 256 { fail invalid("Invalid thread cursor.") }
+    let cursor = raw.trim()
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(cursor),.UrlNoPad) catch { _ => fail invalid("Invalid thread cursor.") }
+    let json = std.text.from_utf8(bytes) catch { _ => fail invalid("Invalid thread cursor.") }
+    let body = std.json.Value.parse(json) catch { _ => fail invalid("Invalid thread cursor.") }
+    let key = loose.count_at(body,"beforeTurnIndex") ?? fail invalid("Invalid thread cursor.")
+    std.num.min(key,size)
+}
+
+priv fn clipped(raw: str) -> std.json.Value {
+    let (s,_) = clip_text(raw,20_000)
+    loose.text(s)
+}
+
+priv fn visible_item(item: protocol.TurnItem, outputs: bool, maximum: u64) -> Option<std.json.Value> {
+    match item {
+        .UserMessage { content, .. } => .Some(loose.object([
+            ("type",loose.text("user")), ("text",clipped(std.text.join([p.text.clone() for p in content],"\n"))),
+        ]))
+        .AgentMessage { text,.. } => .Some(loose.object([("type",loose.text("assistant")),("text",clipped(text))]))
+        .Reasoning { mode,text,.. } => .Some(loose.object([
+            ("type",loose.text("reasoning")), ("mode",loose.text(if mode == .Summary { "summary" } else { "reasoning" })), ("text",clipped(text)),
+        ]))
+        .ToolCall { tool_name, state, args, result, .. } => {
+            let obj = std.json.object()
+            obj.push("type",loose.text("tool"))
+            obj.push("toolName",loose.text(tool_name))
+            if (try std.json.Value.parse(wire.encode<protocol.ToolCallState>(state))) is .Ok(v) { obj.push("state",v.clone()) }
+            if args is .Some(raw) { obj.push("args",raw) }
+            if outputs && result is .Some(data) {
+                let (out,cut) = clip_text(data.as_str() ?? data.encode(),maximum)
+                obj.push("output",loose.text(out))
+                if cut { obj.push("outputTruncated",loose.flag(true)) }
+            }
+            .Some(obj.finish())
+        }
+        .System { line, .. } => .Some(loose.object([("type",loose.text("system")),("line",clipped(line))]))
+        .Log { line,.. } => .Some(loose.object([("type",loose.text("log")),("line",clipped(line))]))
+        .Error { message,.. } => .Some(loose.object([("type",loose.text("error")),("message",clipped(message))]))
+        .Todos { todos,.. } => if (try std.json.Value.parse(wire.encode<Vec<protocol.Todo>>(todos))) is .Ok(list) {
+            .Some(loose.object([("type",loose.text("todos")),("todos",list.clone())]))
+        } else { .None }
+    }
+}
+
+pub fn background_transcript(home: Home, id: str, args: std.json.Value) -> std.json.Value needs { Disk } fails { protocol.Fault } {
+    let db = agent_db(home)?
+    defer storage.SessionDb.close(move db)
+    let row = agent_parent(home,mut db,id)?
+    let meta = summary(mut db,row)?
+    let thread = std.json.Value.parse(wire.encode<protocol.Thread>(meta)) catch { _ => fail busy() }
+    let out = std.json.object()
+    out.push("thread",thread)
+    let turns = saved_turns(row.data)
+    let end = before_index(args,turns.len())?
+    let count = std.num.clamp(loose.count_at(args,"turnLimit") ?? 10,1,50)
+    let begin = end-std.num.min(end,count)
+    let include = loose.member(args,"includeOutputs") == .Some(loose.flag(true))
+    let limit = std.num.clamp(loose.count_at(args,"maxOutputCharsPerItem") ?? 2000,1,20000)
+    let page: Vec<std.json.Value> = []
+    let left: u64 = 4_194_304
+    for i in begin..end {
+        let turn = turns[i]
+        let shown: Vec<std.json.Value> = []
+        for item in turn.items {
+            let .Some(visible) = visible_item(item,include,limit) else { continue }
+            let bytes = visible.encode().len()
+            if bytes > left { fail invalid("Transcript page is too large. Request fewer turns.") }
+            left -= bytes
+            shown.push(visible)
+        }
+        page.push(loose.object([("id",loose.text(turn.id)),("status",loose.text(turn.status)),("items",loose.list(shown))]))
+    }
+    out.push("turns",loose.list(page))
+    if begin > 0 { out.push("nextCursor",loose.text(transcript_cursor(begin))) }
+    out.finish()
+}

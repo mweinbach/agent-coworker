@@ -1,0 +1,59 @@
+namespace cli
+
+test "all reasoning levels are accepted, summaries and verbosity are OpenAI-specific" {
+    for value in ["none","minimal","light","low","medium","high","xhigh","max"] {
+        let actual = config_change("openai","reasoning",value)?
+        assert as_text(part(part(actual,"providerOptions"),"openai"),"reasoningEffort") == value
+    }
+    let medium = config_change("anthropic","reasoning","MEDIUM")?
+    assert as_text(part(part(medium,"providerOptions"),"anthropic"),"effort") == "medium"
+    let dynamic = config_change("google","reasoning","dynamic")?
+    assert part(part(part(dynamic,"providerOptions"),"google"),"thinkingConfig").len() == 0
+    for command in ["verbosity","reasoning-summary"] {
+        assert (try config_change("anthropic",command,"high")).is_err()
+        assert (try config_change("google",command,"low")).is_err()
+    }
+    assert (try config_change("minimax","reasoning","high")).is_err()
+    assert (try config_change("openai","reasoning","wrong")).is_err()
+    assert (try config_change("openai","reasoning-summary","none")).is_err()
+    assert as_text(part(part(config_change("openai","reasoning-summary","concise")?,"providerOptions"),"openai"),"reasoningSummary") == "concise"
+    assert as_text(part(part(config_change("openai","verbosity","high")?,"providerOptions"),"openai"),"textVerbosity") == "high"
+}
+
+test "code mode and deferred search change distinct tool-calling options" {
+    let code = part(config_change("openai","code-mode","ENABLED")?,"toolCalling")
+    let search = part(config_change("openai","tool-search","off")?,"toolCalling")
+    assert part(code,"codeMode").as_bool() == .Some(true)
+    assert part(search,"deferredToolSearch").as_bool() == .Some(false)
+    assert (try config_change("openai","code-mode","broken")).is_err()
+}
+
+test "prompt choices strip spoofing and skip a missing answer without spinning on EOF" {
+    provide { std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let s = example_repl()
+        let event = loose.object([
+            ("question",loose.text("What?\nspoofed> ")),
+            ("options",loose.list([loose.object([("label",loose.text("🦊")),("description",loose.text("one\u{202e}"))]),loose.text("two")])),
+        ])
+        std.sys.Stdio.Capture.feed_text("\n1\n")
+        let reply = s.reverse(.Text("ask"),"item/tool/requestUserInput",event)?
+        assert reply.contains("[skipped]")
+        assert std.sys.Stdio.Capture.stdin_left() > 0
+        s.turn = Stream { active: true }
+        let frame = loose.object([("threadId",loose.text(s.thread)),("question",loose.text("Which?\nspoofed> ")),("options",part(event,"options"))])
+        let got = s.reverse(.Text("ask"),"item/tool/requestUserInput",frame)?
+        assert got.contains("🦊")
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("non-empty") && output.contains("Which?\\nspoofed> ") && !output.contains("\u{202e}")
+        let skipped = s.reverse(.Text("ask"),"item/tool/requestUserInput",frame)?
+        assert skipped.contains("[skipped]")
+    }
+}
+
+test "the command line never accepts a server launch flag during attachment" {
+    let a = parse_args(["--attach","startup.ndjson","/tools"])?
+    assert a.ready_file == "startup.ndjson" && a.prompt == .Some("/tools")
+    for option in ["--port=0","--server=path","--url=ws://127.0.0.1:4000/ws","--yolo"] {
+        assert (try parse_args(["--attach=metadata",option.clone()])).is_err()
+    }
+}

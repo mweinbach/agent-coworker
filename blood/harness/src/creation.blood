@@ -1,0 +1,61 @@
+/// Check the active directory and the host's ability to start a turn. No discovery,
+/// download, connection attempt or shell probe is part of preflight.
+namespace harness
+
+priv fn preflight_check(
+    id: protocol.CreationCheckId, ok: bool, message: str, repair_action: Option<protocol.RepairAction>,
+) -> protocol.CreationPreflightCheck {
+    protocol.CreationPreflightCheck {
+        id, status: if ok { .Ok } else { .Blocked }, message: message.clone(), repair_action: if ok { .None } else { repair_action.clone() },
+    }
+}
+
+priv fn can_start(home: Home, provider: protocol.ProviderId) -> bool needs { Disk } {
+    let .Ok(auth) = try access(home,provider) else { return false }
+    defer auth.wipe()
+    true
+}
+
+priv fn model_available(home: Home, provider: protocol.ProviderId, requested: Option<str>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { protocol.Fault } {
+    let .Ok((_,model)) = try selection(home,provider,.Some(provider.text()),requested) else { return false }
+    // An explicitly configured loopback service can serve private model ids. A production
+    // provider gets the bundled catalog, without a network request even on a cache miss.
+    if (try transport(home,provider)) is .Ok(.Some(_)) || (provider == home.provider && model == home.model) { return true }
+    if config_core.supports_custom_models(provider) && home.profile is .Some(profile)
+        && profile.paths is .Some(paths) && paths.root == home.root && config.is_custom_model(paths,provider,model) { return true }
+    let specs = config_core.ProviderSpecs.bundled() catch { _ => fail busy() }
+    let .Some(spec) = specs.get(provider) else { return false }
+    if model == spec.default_model { return true }
+    let dev = config_core.ModelsDevSnapshot.bundled() catch { _ => fail busy() }
+    dev.model(spec,model).is_some()
+}
+
+fn preflight(home: Home, p: protocol.CreationPreflightParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let checks: Vec<protocol.CreationPreflightCheck> = []
+    // Never perform an existence test on a client-supplied path.
+    let in_scope = p.cwd.is_none() || p.cwd == .Some(home.cwd.clone())
+    let quick_chat = p.kind == .Task && config.is_inside(config.join(home.root,"chats"),home.cwd)
+    let project = in_scope && !quick_chat && (try std.sys.Fs.lstat(home.cwd)) is .Ok(st) && st.kind == .Dir
+    if !project {
+        checks.push(preflight_check(.ProjectAccess,false,"Choose the active project directory.",.None))
+        return .CreationPreflight(protocol.CreationPreflightResult { ready: false, checks })
+    }
+    checks.push(preflight_check(.ProjectAccess,true,"The active project is accessible.",.None))
+    let current = workspace_home(home)?
+    let provider = p.provider ?? current.provider
+    let selected = (try transport(current,provider)).is_ok()
+    let credentials = selected && can_start(current,provider)
+    let model = model_available(current,provider,p.model)?
+    let settings: Option<protocol.RepairAction> = .Some(.OpenProviderSettings { provider })
+    checks.push(preflight_check(.ProviderConnected,selected,
+        if selected { "The server permits this provider." } else { "Choose a provider enabled by this server." },settings))
+    let repair: Option<protocol.RepairAction> = if provider == .CodexCli { .Some(.InstallCodexRuntime) }
+        else { .Some(.ConnectProvider { provider }) }
+    checks.push(preflight_check(.Credentials,credentials,
+        if credentials { "The provider is configured." } else { "Connect this provider in the active store." },repair))
+    checks.push(preflight_check(.ModelAvailable,model,
+        if model { "The selected model is configured." } else { "Select an available model for this provider." },settings))
+    let runtime = local_startup()
+    checks.push(preflight_check(.RuntimeReady,runtime.ready,if runtime.ready { "Runtime is ready." } else { "Runtime unavailable." },.None))
+    .CreationPreflight(protocol.CreationPreflightResult { ready: runtime.ready && credentials && model, checks })
+}

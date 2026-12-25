@@ -1,6 +1,6 @@
 namespace harness
 
-priv fn context_turn(h: Home) -> protocol.TurnStartParams needs { Disk } fails { protocol.Fault } {
+priv fn context_turn(h: Home) -> protocol.TurnStartParams needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
     let .ThreadStart(made) = route(h,.ThreadStart(protocol.ThreadStartParams {
         cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
     }))? else { fail busy() }
@@ -16,7 +16,7 @@ priv fn edit_context(id: str) -> protocol.SessionHarnessContextSetParams {
 }
 
 test "harness context replies retain explicit null, normalized fields and the committed timestamp across reopens" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-context")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
@@ -60,7 +60,7 @@ test "harness context replies retain explicit null, normalized fields and the co
 }
 
 test "a running turn keeps its context and revision, and replacement affects only later turns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-context-turn")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
@@ -94,7 +94,7 @@ test "a running turn keeps its context and revision, and replacement affects onl
 }
 
 test "invalid harness contracts and foreign workspaces cannot change a session" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-context-invalid")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
@@ -128,7 +128,7 @@ priv fn change_limit(id: str, raw: str) -> protocol.SessionConfigSetParams fails
 }
 
 test "local session preferences survive model changes, turn claims, and receipt replay" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tool_files.FileSys } {
         let tmp = std.r#test.TempDir.with_prefix("harness-preferences")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }

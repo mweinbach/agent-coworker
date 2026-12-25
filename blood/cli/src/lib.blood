@@ -18,17 +18,18 @@ fn fatal(message: str) -> Error { Error { message: message.clone(), fatal: true 
 
 const MAX_INPUT: u64 = 1024 * 1024
 
-const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Isolated home, also settable via COWORK_HOME_OVERRIDE\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
+const HELP: str = "Cowork interactive AI coworker CLI\n\nUsage: cowork [OPTIONS] [PROMPT] [COMMAND]\n\nCommands:\n  migrate-agent-config  Migrate legacy .agent configuration into .cowork\n  help                  Print this message\n\nOptions:\n  -d, --dir <DIR>    Workspace directory to open\n  -p, --port <PORT>  Loopback port for the local server (default 0 selects a free port)\n  -c, --cli          Compatibility flag for the interactive CLI\n  -y, --yolo         Disable interactive approvals for local experiments\n      --server PATH  Path to the sibling cowork-server executable\n      --attach FILE  Attach using a private server_listening JSON startup file\n      --url URL      Attach to ws://127.0.0.1:PORT/ws\n      --home DIR     Isolated home, also settable via COWORK_HOME_OVERRIDE\n  -h, --help         Print help\n  -V, --version      Print version\n\nSupply a quoted prompt for one turn, or no prompt for the REPL.\n"
 
 const MIGRATE_HELP: str = "Migrate legacy .agent configuration directories into .cowork\n\nUsage: cowork migrate-agent-config\n"
 
-const COMMANDS: str = "Available commands:\n  /help                  Show commands\n  /sessions              List threads in this workspace\n  /resume <id>           Load a previous thread and its transcript\n  /new                   Start a new thread\n  /restart               Restart the server and resume\n  /cwd <dir>             Change workspace and restart\n  /provider [name]       Show or switch provider\n  /model [id]            Show or switch model\n  /reasoning <level>     Set reasoning effort (none|minimal|light|low|medium|high|xhigh|max)\n  /verbosity <level>     low, medium, high\n  /reasoning-summary     auto, concise, detailed\n  /code-mode on|off      Toggle Code Mode\n  /tool-search on|off    Toggle deferred tool search\n  /tool-calling          Inspect, set auto/native/harness, or check [refresh]\n  /tools /skills /mcp    List workspace resources\n  /connect [provider]    Show connections or use a provider's sign-in method\n  /clear                 Clear the terminal\n  /clear-hard-cap        Clear this session's hard cap\n  /exit                  End the session\n"
+const COMMANDS: str = "Available commands:\n  Enter text to chat. You can interrupt a running turn with Ctrl+C.\n  /help                  Show commands\n  /sessions              List threads in this workspace\n  /resume <id>           Load a previous thread and its transcript\n  /new                   Start a new thread\n  /restart               Restart the server and resume\n  /cwd <dir>             Change workspace and restart\n  /provider [name]       Show or switch provider\n  /model [id]            Show or switch model\n  /reasoning <level>     Set reasoning effort (none|minimal|light|low|medium|high|xhigh|max)\n  /verbosity <level>     low, medium, high\n  /reasoning-summary     auto, concise, detailed\n  /code-mode on|off      Toggle Code Mode\n  /tool-search on|off    Toggle deferred tool search\n  /tool-calling          Inspect, set auto/native/harness, or check [refresh]\n  /tools /skills /mcp    List workspace resources\n  /connect [provider]    Show connections or use a provider's sign-in method\n  /clear                 Clear the terminal\n  /clear-hard-cap        Clear this session's hard cap\n  /exit                  End the session\n"
 
 struct Arguments {
     options: client.Options = client.Options { dir: "." },
     prompt: Option<str> = .None,
     help: str = "",
     migrate: bool = false,
+    ready_file: str = "",
 }
 
 fn parse_args(args: [str]) -> Arguments fails { Error } {
@@ -67,6 +68,7 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
                         "-server" => "--server"
                         "-home" => "--home"
                         "-url" => "--url"
+                        "-attach" => "--attach"
                         "-cli" | "c" => "--cli"
                         "-yolo" | "y" => "--yolo"
                         "h" => { parsed.help = HELP.clone(); return parsed }
@@ -98,6 +100,7 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
                         "--dir" => parsed.options.dir = value.clone()
                         "--home" => parsed.options.home = value.clone()
                         "--server" => parsed.options.server = value.clone()
+                        "--attach" => parsed.ready_file = value.clone()
                         _ => parsed.options.url = value.clone()
                     }
                     break
@@ -109,8 +112,9 @@ fn parse_args(args: [str]) -> Arguments fails { Error } {
         if arg.len() > MAX_INPUT { fail error("This prompt exceeds 1 MiB.") }
         parsed.prompt = .Some(arg.clone())
     }
-    if parsed.options.url != "" && (parsed.options.server != "" || used.contains("--port") || parsed.options.yolo) {
-        fail error("--url attaches to an existing server. Leave out --server, --port and --yolo.")
+    if parsed.ready_file != "" && parsed.options.url != "" { fail error("Use --attach or --url, never both.") }
+    if (parsed.options.url != "" || parsed.ready_file != "") && (parsed.options.server != "" || used.contains("--port") || parsed.options.yolo) {
+        fail error("Attaching uses an existing server. Leave out --server, --port and --yolo.")
     }
     parsed
 }

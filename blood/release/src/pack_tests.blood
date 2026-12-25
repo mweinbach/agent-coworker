@@ -40,16 +40,10 @@ test "refuse source links that leave the tree or cycle, keep an old output on fa
         std.sys.write_text(tmp.join("src/Framework/Versions/A/bin")?, "file")?
         std.sys.Fs.symlink("A", tmp.join("src/Framework/Versions/Current")?)?
         std.sys.Fs.symlink("Versions/Current/bin", tmp.join("src/Framework/bin")?)?
-        let stats = pack(src,out,"App.app",3) catch {
-            updater.Error { message } => { std.sys.Stdio.eprintln(message); fail updater.refused(message) }
-            std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
-        }
+        let stats = pack(src, out, "App.app", 3)?
         assert stats.symlinks == 2
         let root = tmp.join("root")?
-        let unpacked = updater.unpack(out,root,"App.app") catch {
-            updater.Error { message } => { std.sys.Stdio.eprintln(message); fail updater.refused(message) }
-            std.sys.IoError { kind, path } => fail std.sys.io(kind,path)
-        }
+        let unpacked = updater.unpack(out, root, "App.app")?
         assert unpacked == stats
         assert std.sys.Fs.read_text(tmp.join("root/App.app/Framework/bin")?)? == "file"
         let previous = std.sys.Fs.read(out)?

@@ -67,7 +67,18 @@ test "an isolated server streams a one-shot turn through the CLI and loads persi
                 assert run_cli(["--dir",cwd.clone()]) == 0
                 let resumed = std.sys.Stdio.Capture.stdout_text()?
                 assert resumed.contains(id) && resumed.contains("loopback answer")
-                assert resumed.contains("Started new thread:") && store.lookup(cwd) != .Some(id)
+                assert resumed.contains("Started new thread:") && store.lookup(cwd) != .Some(id.clone())
+                // Make the thread containing the test answer this workspace's saved resume point.
+                store.remember(cwd,id)?
+                let other = scratch.join("second")?
+                std.sys.Fs.make_dir_all(other)?
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.feed_text("/model\n/resume $id\n/cwd $other\n/exit\n")
+                assert run_cli(["--dir",other.clone()]) == 0
+                let travel = std.sys.Stdio.Capture.stdout_text()?
+                assert travel.contains("restarting server there...") && travel.contains("Workspace: ${field(config.canonicalize(cwd))}")
+                assert travel.contains("loopback answer") && store.lookup(cwd) == .Some(id.clone())
+                assert store.lookup(other).is_some() && store.lookup(other) != .Some(id.clone())
                 assert !resumed.contains("\x1b") && !resumed.contains("blocked")
                 // Scripted and one-shot inputs have no interactive history.
                 assert store.lines().lines.len() == 0

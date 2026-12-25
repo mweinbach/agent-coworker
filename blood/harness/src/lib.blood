@@ -1,11 +1,52 @@
 /// The owner of session state. Wire framing and listening sockets belong to server.
-/// A development profile has one workspace. Model changes affect the local loopback endpoint.
+/// Different from Rust on purpose:
+/// - A development profile has one workspace. The process explicitly enables each provider.
+///   No shell, project, RPC option or inherited login decides where a saved key goes. Only
+///   the bundled public address can receive one. Local test servers get a synthetic key.
+/// - Agent programs must already be available. No discovery, installation or sign-in as
+///   a side effect of a turn. Claude Code uses only the user's own sign-in inside that app.
+/// - Model changes retain the transcript, usage and turn receipts. Provider continuations
+///   belong to one model at one address and expire on a change of model or settings.
 /// Only the initiating socket may answer a tool request. Reattachment projects at most
 /// 16 MiB in a single suffix and keeps committed turns that predate the journal.
 /// Clients cannot supply the root of the store.
 namespace harness
 
-pub struct Home { pub cwd: str, pub root: str, pub sandboxed_writes: bool = false, pub endpoint: Option<str> = .None, pub model: str, pub provider: protocol.ProviderId }
+pub struct Home {
+    pub cwd: str,
+    pub root: str,
+    pub sandboxed_writes: bool = false,
+    pub compaction_threshold: Option<u64> = .None,
+    pub endpoint: Option<str> = .None,
+    pub model: str,
+    pub provider: protocol.ProviderId,
+    pub profile: Option<Profile> = .None,
+    pub provider_options: Option<protocol.ProviderOptions> = .None,
+    pub tool_calling: Option<protocol.ToolCallingConfig> = .None,
+    pub max_steps: u64 = 16,
+    pub workspace_settings: Option<protocol.SessionConfig> = .None,
+    pub enable_mcp: bool = false,
+    /// A process grant. Workspace files and model requests cannot opt themselves in.
+    pub local_tools: bool = false,
+    /// The exact spelling supplied at startup, for a supervisor using /tmp on macOS.
+    pub launch_path: Option<str> = .None,
+}
+
+/// Only the owner of the server can supply this. A profile carries no inherited environment.
+/// `paths` opts in to the private development store. An injected store is useful in tests.
+pub struct Profile {
+    pub enabled: Vec<protocol.ProviderId> = [],
+    pub connectors: bool = false,
+    pub lmstudio_cli: Option<str> = .None,
+    pub runtime_updates: bool = false,
+    pub paths: Option<config.CoworkPaths> = .None,
+    pub saved: Option<config.ConnectionStore> = .None,
+    pub programs: providers.Programs = providers.Programs {},
+    pub aws: providers.AwsLogin = providers.AwsLogin {},
+    pub loopback: Vec<Loopback> = [],
+}
+
+pub struct Loopback { pub provider: protocol.ProviderId, pub endpoint: str }
 
 pub fn fresh_id() -> str needs { std.sys.Random } fails { protocol.Fault } {
     let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail protocol.Fault.new(-32603,"Could not allocate an id") }

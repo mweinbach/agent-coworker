@@ -1,0 +1,320 @@
+/// How the window is divided, and the column at the right: tabs for the project's files, for what the chat uses, for its
+/// sources, and for every open file.
+///
+/// A file stands beside the chat while [[State.screen]] is the chat. On the page `.Preview` it fills the main part.
+/// The editor has one document, [[State.preview]]. Those of the other tabs wait in [[Chrome.parked]].
+namespace desktop
+
+/// Below this the sidebar and the right column are drawers over the page.
+const NARROW: f32 = 720.0
+const RAIL_MIN: f32 = 260.0
+const RAIL_MAX: f32 = 520.0
+const FILE_MIN: f32 = 340.0
+/// The narrowest chat beside the right column.
+const CHAT_MIN: f32 = 300.0
+
+@derive(Eq)
+enum RailTab { Files, Context, Sources, File(str) }
+
+/// The widths of the parts, in points. A part that doesn't show has none.
+@derive(Copy)
+struct Frame { narrow: bool, side: f32, rail: f32, page: f32, file_fills: bool }
+
+fn State.has_frame(s: State) -> bool { !(s.screen is .Settings | .Models) }
+
+fn State.frame(s: State, w: f32) -> Frame {
+    let narrow = w < NARROW
+    let side = if s.mode == .Main && s.side && !narrow && s.has_frame() { std.num.min(s.chrome.side_width,std.num.max(SIDE_MIN,w-CHAT_MIN)) } else { 0.0 }
+    let left = w-side
+    let file = s.chrome.tab is .File(_)
+    let shows = s.files_open && s.has_rail() && (s.screen == .Chat || (s.screen == .Preview && !file))
+    if !shows { return Frame { narrow, side, rail: 0.0, page: left, file_fills: false } }
+    if narrow || (file && left < CHAT_MIN+FILE_MIN+1.0) { return Frame { narrow, side, rail: 0.0, page: left, file_fills: file } }
+    let rail = if file { std.num.clamp(if s.chrome.file_width > 0.0 { s.chrome.file_width } else { left*0.623 },FILE_MIN,left-CHAT_MIN-1.0) }
+        else { std.num.clamp(s.chrome.rail_width,RAIL_MIN,std.num.max(RAIL_MIN,std.num.min(RAIL_MAX,left-CHAT_MIN-20.0))) }
+    Frame { narrow, side, rail, page: left-rail-1.0, file_fills: false }
+}
+
+/// Whether there is anything for the right column. A chat without a project has only its context.
+fn State.has_rail(s: State) -> bool { s.mode == .Main && s.root != "" && !s.choosing_first_project && s.widget.source == "" && s.screen is .Chat | .Preview }
+
+/// The width that the open file has.
+fn State.file_width(s: State, w: f32) -> f32 {
+    let f = s.frame(w)
+    if s.screen == .Preview || f.file_fills || f.rail == 0.0 { f.page } else { f.rail }
+}
+
+/// Whether the open file is on the screen, beside the chat or instead of it.
+fn State.file_shown(s: State) -> bool {
+    s.preview.path != "" && (s.screen == .Preview || (s.screen == .Chat && s.files_open && s.chrome.tab == .File(s.preview.path.clone())))
+}
+
+fn State.showing_file(s: State, path: str) -> bool { s.preview.path == path && s.file_shown() }
+
+fn RailTab.label(t: RailTab) -> str {
+    match t { .Files => "Files", .Context => "Context", .Sources => "Sources & Plugins", .File(path) => std.path.file_name(path) ?? path.clone() }
+}
+
+priv fn RailTab.picture(t: RailTab) -> (str,Hue) {
+    match t { .Files => ("side-folder",.Plain), .Context => ("side-right",.Plain), .Sources => ("globe",.Plain), .File(path) => file_icon(path) }
+}
+
+enum RailAction { Show(RailTab), Close(RailTab), Width(f32), Maximize, Restore, Over(bool), Breakdown, Agent(str), Run(str) }
+
+fn State.rail_action(mut s: State, move action: RailAction) {
+    match move action {
+        .Show(tab) => s.show_tab(tab)
+        .Close(tab) => s.close_tab(tab)
+        .Width(w) => if s.chrome.tab is .File(_) { s.chrome.file_width = std.num.clamp(w,FILE_MIN,4000.0) } else { s.chrome.rail_width = std.num.clamp(w,RAIL_MIN,RAIL_MAX) }
+        .Maximize => if s.preview.path != "" { s.screen = .Preview; s.files_open = false }
+        .Restore => { s.screen = .Chat; s.files_open = true }
+        .Over(on) => { s.chrome.rail_over = on; if on { s.drawer = false; s.show_tab_contents() } }
+        .Breakdown => s.chrome.breakdown = !s.chrome.breakdown
+        .Agent(id) => s.open_sheet(.Agent(id))
+        .Run(id) => s.open_sheet(.Run(id))
+    }
+}
+
+priv fn State.show_tab(mut s: State, tab: RailTab) {
+    if tab is .File(path) { s.chrome.rail_over = false; s.open_file(path); return }
+    if s.screen == .Chat && !s.flush_editor() { return }
+    if !s.chrome.rail.contains(tab) { s.chrome.rail.push(tab.clone()) }
+    s.chrome.tab = tab.clone()
+    s.files_open = true
+    s.show_tab_contents()
+}
+
+priv fn State.show_tab_contents(mut s: State) {
+    match s.chrome.tab { .Files => s.ensure_files(), .Context => s.ask_agents(), _ => {} }
+}
+
+fn State.toggle_files(mut s: State) {
+    s.drawer = false
+    s.chrome.rail_over = false
+    if s.files_open && !s.flush_editor() { return }
+    s.files_open = !s.files_open
+    if s.files_open { s.show_tab_contents() }
+}
+
+/// Closes a tab and shows its neighbour. The last one takes the column with it.
+priv fn State.close_tab(mut s: State, tab: RailTab) {
+    if tab is .File(path) {
+        if s.preview.path == path { if !s.flush_editor() { return } }
+        else if s.chrome.parked.get_view(path) is .Some(d) && d.dirty && !s.unpark(path) { s.error = "Finish saving before closing this file."; return }
+        if s.preview.path == path && s.file_edited() {
+            if s.word_open() { s.leave_word(.Close) } else if s.pdf_open() { s.leave_pdf(.Close) } else { s.discard_requested = true }
+            return
+        }
+    }
+    s.remove_tab(tab)
+}
+
+fn State.remove_tab(mut s: State, tab: RailTab) {
+    if tab is .File(path) {
+        let _ = s.chrome.parked.remove(path)
+        s.forget_pages(path)
+        if s.preview.path == path { s.preview = Document {}; s.edit.set("") }
+        if s.screen == .Preview && s.preview.path == "" { s.screen = .Chat }
+    }
+    for i in 0..s.chrome.rail.len() {
+        if s.chrome.rail[i] != tab { continue }
+        let _ = s.chrome.rail.try_remove(i)
+        if s.chrome.tab != tab { return }
+        if s.chrome.rail.is_empty() {
+            s.chrome.rail = [.Files]
+            s.chrome.tab = .Files
+            s.files_open = false
+            s.chrome.rail_over = false
+            return
+        }
+        let next = s.chrome.rail[std.num.min(i,s.chrome.rail.len()-1)].clone()
+        s.show_tab(next)
+        // A file that has to be read again may never come. Until then its place is not empty.
+        s.chrome.tab = move next
+        return
+    }
+}
+
+/// Forgets the open file without a question.
+fn State.forget_preview(mut s: State) {
+    let path = s.preview.path.clone()
+    if path != "" { s.remove_tab(.File(path)) }
+}
+
+fn State.drop_file_tab(mut s: State, path: str) {
+    for tab in s.chrome.rail.clone() {
+        if tab is .File(open) && (open == path || std.path.is_under_in(std.path.host_flavor(),open,path)) { s.remove_tab(tab) }
+    }
+}
+
+fn State.move_file_tab(mut s: State, old: str, new: str) {
+    for tab in mut s.chrome.rail { if tab is .File(path) && path == old { tab = .File(new.clone()) } }
+    if s.chrome.tab == .File(old.clone()) { s.chrome.tab = .File(new.clone()) }
+    if s.chrome.parked.remove(old) is .Some(d) { d.path = new.clone(); s.chrome.parked.insert(new.clone(),move d) }
+}
+
+/// The open file gets its tab and the place beside the chat, or stays maximized.
+fn State.file_opened(mut s: State) {
+    let tab = RailTab.File(s.preview.path.clone())
+    if !s.chrome.rail.contains(tab) { s.chrome.rail.push(tab.clone()) }
+    s.chrome.tab = move tab
+    s.chrome.rail_over = false
+    if s.screen != .Preview { s.screen = .Chat; s.files_open = true }
+}
+
+const PARKED: u64 = 6
+
+/// Puts the open document aside for another. One with edits always stays in memory. An unchanged one can be read again.
+fn State.park(mut s: State) {
+    if s.preview.path == "" { return }
+    // The window holds one picture, which the next document replaces.
+    let keeps = s.park_pages(s.preview.kind != .Picture && (s.preview.dirty || s.chrome.parked.len() < PARKED))
+    s.preview.close_layout()
+    let d = std.mem.replace(mut s.preview,Document {})
+    s.edit.set("")
+    if !keeps { return }
+    d.picked = .None
+    let path = d.path.clone()
+    s.chrome.parked.insert(path,move d)
+}
+
+/// Shows a document that was put aside.
+fn State.unpark(mut s: State, path: str) -> bool {
+    if s.is_saving() || !s.chrome.parked.contains(path) { return false }
+    s.park()
+    let .Some(d) = s.chrome.parked.remove(path) else { return false }
+    s.preview = move d
+    s.unpark_pages(path)
+    s.query.set("")
+    s.file_opened()
+    true
+}
+
+/// A document that was read. The same file again keeps its place, and edits are never replaced.
+fn State.file_arrived(mut s: State, move d: Document) {
+    if !s.flush_editor() { return }
+    if s.preview.path == d.path {
+        if s.preview.dirty || s.saving.is_some() || s.preview.layout.is_some() { return }
+        d.page = std.num.min(s.preview.page,d.pages.saturating_sub(1))
+        d.zoom = s.preview.zoom
+        d.top_row = s.preview.top_row
+        d.left_column = s.preview.left_column
+        s.preview = move d
+        s.edit.set("")
+        return
+    }
+    if s.is_saving() { s.error = "Finish saving before opening another file."; return }
+    s.park()
+    s.preview = move d
+    s.query.set("")
+    s.edit.set("")
+    s.file_opened()
+}
+
+/// A turn can have written to the open files. Those without edits are read again.
+fn State.reread_open_files(mut s: State) {
+    for path in s.chrome.parked.keys_cloned() {
+        if s.chrome.parked.get_view(path) is .Some(d) && !d.dirty { let _ = s.chrome.parked.remove(path); s.forget_pages(path) }
+    }
+    if s.file_shown() && !s.file_edited() && s.preview.layout.is_none() && !s.browser.busy { s.fetch_file(s.preview.path.clone()) }
+}
+
+fn rail(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, over: bool) {
+    v.stack("rail",ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+        let q = p.on(p.panel)
+        let bg = fill(mut v,p.panel)
+        v.col("body",ui.Box { h: .Fill, style: bg }) { mut v =>
+            v.row("tabs",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: 12.0 } }) { mut v =>
+                // Tabs get narrower together. The menu lists all open files too, for when even that is not enough.
+                let room = std.num.clamp((width-88.0)/s.chrome.rail.len().to_f32()-4.0,28.0,220.0)
+                v.row("strip",ui.Box { h: .Fill, align: .Center, gap: 4.0, style: v.style(ui.Style { clip_children: true }) }) { mut v => for i in 0..s.chrome.rail.len() { tab_pill(s,s.chrome.rail[i],i,room,mut v,q) } }
+                menu_button(mut v,q,s,"add-tab","plus","Open tab") { tab_menu(s) }
+                glyph(mut v,q,"hide","side-right",if over { "Close sidebar" } else { "Hide sidebar" },!over,if over { .Rail(.Over(false)) } else { .Inspector })
+            }
+            hairline(mut v,"under-tabs",q)
+            match s.chrome.tab {
+                .Files => file_tree(s,mut v,q)
+                .Context => context_tab(s,mut v,q)
+                .Sources => sources_tab(s,mut v,q)
+                .File(path) => if s.screen == .Preview && s.preview.path == path {
+                    empty_state(mut v,q,"elsewhere","maximize-2",("This file is open in the main area.","")) { mut v => action(mut v,q,"here","Show it here",.Soft,.Rail(.Restore)) }
+                } else { file_pane(s,mut v,p) }
+            }
+        }
+        if !over {
+            v.row("edge",ui.Box { h: .Fill }) { mut v =>
+                v.row("resize",grip(mut v,p)) { mut v => v.decorative(); v.on_drag() { e => .Some(if e.kind is .End | .Cancel { .Chrome(.WidthDone) } else { .Rail(.Width(width-e.dx)) }) } }
+            }
+        }
+    }
+}
+
+priv fn tab_pill(s: State, tab: RailTab, i: u64, room: f32, mut v: ui.View<Msg>, p: Paint) {
+    let on = tab == s.chrome.tab
+    let (name,h) = tab.picture()
+    let label = tab.label()
+    let letters = std.num.max(0.0,(room-if on { 48.0 } else { 32.0 })/6.6).to_u64()
+    let style = v.style(ui.Style { bg: .Some(if on { p.soft } else { p.ground }), hover_bg: .Some(if on { p.soft } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.row("tab-$i",ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets { left: 7.0, right: if on { 4.0 } else { 7.0 } } }) { mut v =>
+        v.on_click(.Rail(.Show(tab.clone())))
+        symbol(mut v,"icon",name,13.0,if h == .Plain { if on { p.text } else { p.dim } } else { hue(p,h) })
+        if letters >= 4 { caption(mut v,"label",shorten(label,letters),if on { p.text } else { p.dim },13.0,1,false) }
+        if on { small_glyph(mut v,p,"close","x","Close $label",false,.Rail(.Close(tab.clone()))) }
+        else if tab is .File(path) && s.chrome.parked.get_view(path) is .Some(d) && d.dirty { dot(mut v,p,"edited",.Accent) }
+    }
+}
+
+priv fn tab_menu(s: State) -> Vec<MenuItem> {
+    let open = s.chrome.rail
+    let items: Vec<MenuItem> = [
+        MenuItem { label: "Files", icon: "side-folder", msg: .Rail(.Show(.Files)), checked: open.contains(.Files) },
+        MenuItem { label: "Context", icon: "side-right", msg: .Rail(.Show(.Context)), checked: open.contains(.Context) },
+    ]
+    if !s.sources().is_empty() || open.contains(.Sources) { items.push(MenuItem { label: "Sources & Plugins", icon: "globe", msg: .Rail(.Show(.Sources)), checked: open.contains(.Sources) }) }
+    let first = true
+    for tab in open {
+        if tab is .File(path) {
+            items.push(MenuItem { label: tab.label(), icon: file_icon(path).0, msg: .Rail(.Show(tab.clone())), checked: s.showing_file(path), group: if first { .Some("Open files") } else { .None } })
+            first = false
+        }
+    }
+    items
+}
+
+/// The open file below a bar with its name and what can be done with it.
+fn file_pane(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d = s.preview
+    let full = s.screen == .Preview
+    let q = p.on(p.panel)
+    let bg = fill(mut v,p.panel)
+    v.col("file",ui.Box { h: .Fill }) { mut v =>
+        if d.path == "" || !s.file_shown() {
+            v.col("wait",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if s.browser.busy { caption(mut v,"words","Loading preview…",p.dim,14.0,0,false) }
+                else if s.chrome.tab is .File(path) { empty_state(mut v,p,"gone","file",("This file is not loaded.","")) { mut v => action(mut v,p,"again","Open it again",.Soft,.ViewFile(path.clone())) } }
+            }
+            return
+        }
+        let (name,h) = file_icon(d.path)
+        v.row("bar",ui.Box { h: .Fixed { pt: 38.0 }, style: bg, align: .Center, gap: 2.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+            if s.frame(v.vp().w).file_fills { glyph(mut v,q,"chat","arrow-left","Back to chat",false,.Inspector) }
+            symbol(mut v,"icon",name,16.0,hue(q,h))
+            v.spacer("gap",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
+            caption(mut v,"name",std.path.file_name(d.path) ?? d.path.clone(),q.text,14.0,1,true)
+            if s.file_edited() { badge(mut v,q,"edited","Edited",.Accent) }
+            if s.word_open() { word_edit_button(s,mut v,q) }
+            match std.text.ascii_lower_str(std.path.extension(d.path) ?? "") { "pdf" => badge(mut v,q,"kind","PDF"), "md" | "markdown" => badge(mut v,q,"kind","MD"), _ => {} }
+            if attachment_name(s.root,d.path).is_some() && !s.attachments.contains(d.path) { glyph(mut v,q,"attach","paperclip","Attach to chat",false,.Attached(d.path.clone())) }
+            if full { glyph(mut v,q,"size","minimize-2","Restore split view",false,.Rail(.Restore)) }
+            else if !s.frame(v.vp().w).file_fills { glyph(mut v,q,"size","maximize-2","Maximize preview",false,.Rail(.Maximize)) }
+            glyph(mut v,q,"outside","side-popout","Open in default app",false,.Chrome(.OpenOutside(d.path.clone())))
+            glyph(mut v,q,"reveal","side-folder",reveal_label(),false,.Chrome(.Reveal(d.path.clone())))
+            glyph(mut v,q,"close","x","Close preview",false,.Rail(.Close(.File(d.path.clone()))))
+        }
+        hairline(mut v,"under-bar",q)
+        document_view(s,mut v,p)
+    }
+}
+
+/// What the file manager of this computer calls it.
+fn reveal_label() -> str { match std.os.target() { .MacOs => "Reveal in Finder", .Windows => "Show in Explorer", _ => "Show in file manager" } }

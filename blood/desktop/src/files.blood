@@ -4,23 +4,29 @@
 namespace desktop
 
 const MAX_FILE: u64 = 12 * 1024 * 1024
-const BATCH: u64 = 80
 /// The most that the server gives of a file. What is as long as this may have been cut off.
 priv const MAX_READ: u64 = 15 * 1024 * 1024
+/// The folders inside one another that the tree goes down, and the rows it draws before "Show more".
+const TREE_DEPTH: u64 = 12
+const TREE_ROWS: u64 = 300
 
 struct Entry { path: str, name: str, folder: bool, bytes: u64 }
 
 struct Browser {
-    self_refresh: bool = false,
+    /// The project folder, once its entries are here.
     folder: str = "",
     items: Vec<Entry> = [],
+    /// The entries of the folders below it.
+    inside: std.BTreeMap<str,Vec<Entry>> = std.BTreeMap.new(),
+    open: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    /// Folders that the server was asked for.
+    asked: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    most: u64 = TREE_ROWS,
+    renaming: str = "",
+    rename_error: str = "",
+    /// The file that is opening.
     stamp: u64 = 0,
     busy: bool = false,
-    first: u64 = 0,
-    below_root: bool = false,
-    filter: ui.TextField = ui.TextField {},
-    matches: Vec<u64> = [],
-    address: ui.TextField = ui.TextField {},
 }
 
 fn allowed(root: str, path: str) -> bool {
@@ -32,44 +38,55 @@ fn allowed(root: str, path: str) -> bool {
     clean == path && (clean == dir || std.path.is_under_in(host,clean,dir))
 }
 
-fn State.browse(mut s: State, path: str) {
-    let folder = if path == "" { s.root.clone() } else { path.clone() }
-    s.read_path(folder,true)
+/// Reads a folder again, or the project folder for "".
+fn State.browse(mut s: State, path: str) { s.list_folder(path,false) }
+
+priv fn State.list_folder(mut s: State, path: str, quiet: bool) {
+    let folder = if path == "" { s.root.clone() } else { s.full_path(path) }
+    if !s.can_read_files(quiet) || s.browser.asked.contains(folder) { return }
+    if !allowed(s.root,folder) { s.error = "Choose a path inside this project."; return }
+    if s.pending.len() >= 64 { return }
+    let encoded = ""
+    std.url.encode_component(mut encoded,folder)
+    s.serial += 1
+    let id = "desktop-file-${s.serial}"
+    s.browser.asked.insert(folder.clone(),true)
+    s.pending.insert(id.clone(),Pending { method: "fs/list", value: folder, thread: if quiet { "quiet" } else { "" }, stamp: s.serial })
+    s.effects.push(.File { id, path: "/cowork/fs/list?path=$encoded" })
 }
 
-fn State.open_file(mut s: State, path: str) { s.read_path(path,false) }
+priv fn State.can_read_files(mut s: State, quiet: bool) -> bool {
+    if s.project_folder() && s.link == .Open && !s.reconnect { return true }
+    if !quiet { s.error = "Connect to a project before reading its files." }
+    false
+}
 
-priv fn State.read_path(mut s: State, path: str, dir: bool) {
-    if !s.project_folder() || s.link != .Open || s.reconnect {
-        s.error = "Connect to a project before reading its files."
-        return
-    }
-    let full = if std.path.is_abs(path) { path.clone() } else { std.path.join(s.root,path) }
+priv fn State.full_path(s: State, path: str) -> str { if std.path.is_abs(path) { path.clone() } else { std.path.join(s.root,path) } }
+
+fn State.open_file(mut s: State, path: str) {
+    let full = s.full_path(path)
+    if full == s.preview.path && full != "" { s.file_opened(); return }
+    if s.is_saving() { s.error = "Finish saving before opening another file."; return }
+    if !s.flush_editor() { return }
+    if s.unpark(full) { return }
+    if !s.can_read_files(false) { return }
     if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
-    if s.pending.len() >= 64 || s.browser.busy {
-        s.error = "Choose a project entry after the previous preview has loaded."
-        return
-    }
-    if !dir && !s.flush_editor() { return }
-    if !dir && s.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
-    if !dir && full == s.preview.path && s.preview.dirty { s.screen = .Preview; return }
-    if !dir && s.word_open() && s.preview.dirty { s.leave_word(.Open(full)); return }
-    if !dir && s.pdf_open() && s.preview.dirty { s.leave_pdf(.Open(full)); return }
-    if !dir && s.preview.dirty { s.error = "Save a copy or discard your edits before opening another file."; return }
-    let encoded = ""
-    std.url.encode_component(mut encoded,full)
-    let method = if dir { "fs/list" } else { "fs/preview" }
-    s.serial += 1
-    let stamp = s.serial
-    let id = "desktop-file-$stamp"
-    let uri = if dir { "/cowork/fs/list?path=$encoded" } else { "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_READ}" }
-    s.pending.insert(id.clone(),Pending { method, value: full, stamp })
-    s.effects.push(.File { id, path: uri })
-    s.browser.self_refresh = false
-    s.browser.stamp = stamp
-    s.browser.busy = true
+    if s.browser.busy { s.error = "Wait for the previous file to open."; return }
     s.error = ""
     s.info = ""
+    s.fetch_file(full)
+}
+
+fn State.fetch_file(mut s: State, full: str) {
+    if s.pending.len() >= 64 || !s.can_read_files(true) || !allowed(s.root,full) { return }
+    let encoded = ""
+    std.url.encode_component(mut encoded,full)
+    s.serial += 1
+    let id = "desktop-file-${s.serial}"
+    s.pending.insert(id.clone(),Pending { method: "fs/preview", value: full.clone(), stamp: s.serial })
+    s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_READ}" })
+    s.browser.stamp = s.serial
+    s.browser.busy = true
 }
 
 fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
@@ -78,205 +95,275 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
         if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
         return
     }
-    if !(q.method is "fs/list" | "fs/preview") || q.stamp != s.browser.stamp { return }
+    if q.method == "fs/list" { s.got_folder(q,status,move body); return }
+    if q.method != "fs/preview" || q.stamp != s.browser.stamp { return }
     s.browser.busy = false
-    let quietly = s.browser.self_refresh
-    s.browser.self_refresh = false
-    if status != 200 && quietly { return }
-    if status != 200 {
-        s.error = match status {
-            403 => "The workspace denied access to this file."
-            404 => "That file is no longer available."
-            409 => "The file changed. Refresh the folder and try again."
-            _ => "Could not open the project file (HTTP $status)."
-        }
-        return
-    }
-    if q.method == "fs/list" {
-        if body.len() > 2097152 { s.error = "Folder listing exceeds 2 MiB."; return }
-        let .Ok(data) = try std.json.Value.parse_bytes(body.view_of()) else { s.error = "Malformed folder listing."; return }
-        let .List { items } = data else { s.error = "Invalid folder listing."; return }
-        let entries: Vec<Entry> = []
-        for i in 0..std.num.min(4096,items.len()) {
-            let name = string(items[i],"name")
-            if name == "" || name == "." || name == ".." || name.len() > 512 { continue }
-            let path = string(items[i],"path")
-            if path != std.path.join(q.value,name) || !allowed(s.root,path) || (std.path.file_name(path) ?? "") != name { continue }
-            entries.push(Entry { path, name, folder: get(items[i],"isDirectory").as_bool() ?? false,
-                bytes: loose.count_at(items[i],"sizeBytes") ?? 0 })
-        }
-        let filter = if s.browser.folder == q.value { s.browser.filter.value.clone() } else { "" }
-        s.browser.folder = q.value.clone()
-        s.browser.below_root = s.browser.folder != s.root
-        s.browser.items = move entries
-        s.browser.filter_items(filter)
-        s.browser.address.set(s.browser.folder)
-        return
-    }
+    if status != 200 { s.stop_reloading(); s.error = file_problem(status); return }
     let is_pdf = format(q.value) == .Pdf
-    if body.len() >= MAX_READ || (!is_pdf && body.len() > MAX_FILE) { s.error = "This preview exceeds ${if is_pdf { "15" } else { "12" }} MiB. Attach the file to ask about it."; return }
+    if body.len() >= MAX_READ || (!is_pdf && body.len() > MAX_FILE) {
+        s.stop_reloading()
+        s.error = "This preview exceeds ${if is_pdf { "15" } else { "12" }} MiB. Attach the file to ask about it."
+        return
+    }
+    if s.shows_same_pages(q.value,body.view_of()) { return }
     s.browser.busy = true
     if is_pdf { s.read_pdf(q.value,move body); return }
     if is_word_file(q.value) { s.work.push(.Word { stamp: q.stamp, read: WordRead { path: q.value.clone(), bytes: move body }, is_new: true }); return }
     s.work.push(.Inspect { stamp: q.stamp, path: q.value.clone(), bytes: move body })
 }
 
-/// A directory request updates the cache shared by the Files tab and inspector.
-/// Navigation happens on input. An arriving list must never take focus from a chat.
+priv fn file_problem(status: u16) -> str {
+    match status {
+        403 => "The workspace denied access to this file."
+        404 => "That file is no longer available."
+        409 => "The file changed. Refresh the folder and try again."
+        _ => "Could not open the project file (HTTP $status)."
+    }
+}
+
+priv fn State.got_folder(mut s: State, q: Pending, status: u16, move body: Vec<u8>) {
+    // The answer can be about the project before this one.
+    if s.browser.asked.remove(q.value).is_none() || !allowed(s.root,q.value) { return }
+    let quiet = q.thread == "quiet"
+    if status != 200 {
+        // A folder that is gone closes. Its parent no longer lists it after the next look.
+        let _ = s.browser.open.remove(q.value)
+        let _ = s.browser.inside.remove(q.value)
+        if !quiet { s.error = file_problem(status) }
+        return
+    }
+    if body.len() > 2097152 { s.error = "Folder listing exceeds 2 MiB."; return }
+    let .Ok(data) = try std.json.Value.parse_bytes(body.view_of()) else { s.error = "Malformed folder listing."; return }
+    let .List { items } = data else { s.error = "Invalid folder listing."; return }
+    let entries: Vec<Entry> = []
+    for i in 0..std.num.min(4096,items.len()) {
+        let name = string(items[i],"name")
+        if name == "" || name == "." || name == ".." || name.len() > 512 { continue }
+        let path = string(items[i],"path")
+        if path != std.path.join(q.value,name) || !allowed(s.root,path) || (std.path.file_name(path) ?? "") != name { continue }
+        entries.push(Entry { path, name, folder: get(items[i],"isDirectory").as_bool() ?? false, bytes: loose.count_at(items[i],"sizeBytes") ?? 0 })
+    }
+    if q.value == s.root { s.browser.folder = q.value.clone(); s.browser.items = move entries }
+    else { s.browser.inside.insert(q.value.clone(),move entries) }
+}
+
+/// Loads the tree when it shows for the first time.
 fn State.ensure_files(mut s: State) {
-    if !s.project_folder() { return }
-    if s.browser.busy { s.browser.self_refresh = false; return }
-    if s.link == .Open && s.browser.folder == "" && s.browser.items.is_empty() { s.browse("") }
+    if s.project_folder() && s.link == .Open && s.browser.folder == "" { s.list_folder("",true) }
 }
 
-fn State.toggle_files(mut s: State) {
-    if !s.project_folder() { return }
-    s.drawer = false
-    s.files_open = !s.files_open
-    if s.files_open { s.ensure_files() }
+/// Looks again at the folders that show, after a turn that may have changed them.
+fn State.reread_files(mut s: State) {
+    if s.browser.folder == "" || !s.files_open { return }
+    s.list_folder("",true)
+    for path in s.browser.open.keys_cloned() { s.list_folder(path,true) }
 }
 
-fn Browser.current(b: Browser, root: str) -> str {
-    if b.folder == "" { root.clone() } else { b.folder.clone() }
-}
+enum FileAction { Fold(str), Rename(str), RenameDone, RenameCancel, More }
 
-/// Rebuild the small index on filter changes and directory responses, never
-/// on a chat frame. An unfiltered listing indexes its entries directly.
-fn Browser.filter_items(mut b: Browser, value: str) {
-    b.filter.set(shorten(value,512))
-    b.first = 0
-    b.matches.clear()
-    if b.filter.value.is_empty() { return }
-    let term = b.filter.value.trim().lower()
-    for i in 0..b.items.len() {
-        if b.items[i].name.lower().contains(term) { b.matches.push(i) }
-    }
-}
-
-fn Browser.visible_count(b: Browser) -> u64 {
-    if b.filter.value.is_empty() { b.items.len() } else { b.matches.len() }
-}
-
-fn Browser.visible_entry(b: Browser, position: u64) -> u64 {
-    if b.filter.value.is_empty() { position } else { b.matches[position] }
-}
-
-fn State.address_intent(s: State) -> Msg {
-    let value = s.browser.address.value
-    let path = if std.path.is_abs(value) { value.clone() } else { std.path.join(s.root,value) }
-    if value == "" || path == s.root || path == s.browser.folder
-        || s.browser.items.any({ e => e.path == path && e.folder }) {
-        return .Browse(value.clone())
-    }
-    .ViewFile(value.clone())
-}
-
-fn files(s: State, mut v: ui.View<Msg>, p: Paint) {
-    if s.screen is .Preview && !s.preview.path.is_empty() {
-        if s.files_open && s.project_folder() && v.vp().w >= 1260.0 {
-            v.row("reader-files",ui.Box { h: .Fill }) { mut v =>
-                document_view(s,mut v,p)
-                files_panel(s,mut v,p)
-            }
-        } else { document_view(s,mut v,p) }
-        return
-    }
-    let narrow = v.vp().w < 600.0
-    v.col("files",ui.Box { h: .Fill, pad: ui.Insets.xy(if narrow { 12.0 } else { 20.0 },13.0), gap: 10.0 }) { mut v =>
-        folder_browser(s,mut v,p,false)
-    }
-}
-
-fn files_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let bg = fill(mut v,p.well)
-    v.col("files-panel",ui.Box { w: .Fixed { pt: 296.0 }, h: .Fill, pad: ui.Insets.xy(12.0,10.0), gap: 8.0, style: bg }) { mut v =>
-        v.row("head",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-            line(mut v,"Files",p.text,15.0,1)
-            v.space()
-            action(mut v,p,"expand","Full view",.Muted,.Navigate(.Files))
-            action(mut v,p,"hide","Close",.Muted,.Inspector)
+fn State.file_action(mut s: State, move action: FileAction) {
+    match move action {
+        .Fold(path) => {
+            if s.browser.open.remove(path).is_some() || s.browser.open.len() >= 256 { return }
+            s.browser.open.insert(path.clone(),true)
+            s.list_folder(path,false)
         }
-        rule(mut v,"separator",p)
-        folder_browser(s,mut v,p,true)
+        .Rename(path) => {
+            s.rename.set(std.path.file_name(path) ?? "")
+            s.browser.rename_error = ""
+            s.browser.renaming = move path
+        }
+        .RenameCancel => { s.browser.renaming = ""; s.browser.rename_error = "" }
+        .RenameDone => {
+            let old = std.path.file_name(s.browser.renaming) ?? ""
+            let name = s.rename.value.trim()
+            s.browser.rename_error = name_problem(name)
+            if s.browser.rename_error != "" { return }
+            let path = std.mem.replace(mut s.browser.renaming,"")
+            if name != old && allowed(s.root,path) && path != s.root { s.effects.push(.RenameFile(path,name)) }
+        }
+        .More => s.browser.most += TREE_ROWS
     }
 }
 
-priv fn folder_browser(s: State, mut v: ui.View<Msg>, p: Paint, panel: bool) {
-    if !s.project_folder() {
-        action(mut v,p,"choose","Add project folder…",.Primary,.ChooseFolder)
-        return
+fn name_problem(name: str) -> str {
+    if name == "" { return "Entry name cannot be empty." }
+    if name == "." || name == ".." || name.len() > 255 { return "Invalid entry name." }
+    if name.contains("/") || name.contains("\\") || name.contains("\u{0}") { return "Name cannot contain path separators." }
+    ""
+}
+
+/// A file or folder has a new name on the disk.
+fn State.file_renamed(mut s: State, old: str, new: str) {
+    if s.preview.path == old { s.preview.path = new.clone() }
+    s.move_file_tab(old,new)
+    s.rename_pages(old,new)
+    let _ = s.browser.open.remove(old)
+    s.list_folder(std.path.parent(old) ?? "",true)
+}
+
+/// Does what changes the disk or shows the file elsewhere. Only paths below the project get here.
+fn State.rename_file(mut s: State, path: str, name: str) needs { std.sys.Fs } {
+    let to = std.path.join(std.path.parent(path) ?? "",name)
+    if !allowed(s.root,path) || !allowed(s.root,to) || path == s.root { return }
+    // Some disks treat "a" and "A" as one name, and changing only that is fine.
+    if to.lower() != path.lower() && (std.sys.Fs.exists(to) ?? true) { s.error = "Something here already has that name."; return }
+    if (try std.sys.Fs.rename(path,to)).is_err() { s.error = "Could not rename it."; return }
+    s.file_renamed(path,to)
+}
+
+fn State.trash_file(mut s: State, path: str) needs { std.sys.Process } {
+    if !allowed(s.root,path) || path == s.root { return }
+    let ok = match std.os.target() {
+        .MacOs => run_quietly("/usr/bin/trash",[path.clone()])
+        .Windows => false
+        _ => run_quietly("gio",["trash","--",path.clone()])
     }
-    let b = s.browser
-    let folder = b.current(s.root)
-    let tight = panel || v.vp().w < 530.0
-    v.row("toolbar",ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        if b.below_root {
-            let up = std.path.parent(folder) ?? s.root.clone()
-            action(mut v,p,"parent","Up",.Soft,.Browse(up))
-        }
-        let style = label_style(mut v,p.text,14.0,1)
-        let name = folder_title(folder)
-        v.text_box("name",shorten(name,if tight { 18 } else { 56 }),.Fill,.Fixed { pt: 21.0 },style)
-        if !b.busy {
-            if b.below_root { action(mut v,p,"root","Root",.Muted,.Browse("")) }
-            action(mut v,p,"refresh","Refresh",.Muted,.Browse(folder.clone()))
-        }
+    if !ok { s.error = "Could not move it to the trash."; return }
+    s.drop_file_tab(path)
+    s.list_folder(std.path.parent(path) ?? "",true)
+    s.toast(Toast { key: "trash", title: "Moved to Trash", about: std.path.file_name(path) ?? "" })
+}
+
+fn State.open_outside(mut s: State, path: str) needs { std.sys.Process } {
+    if !allowed(s.root,path) { return }
+    let ok = match std.os.target() {
+        .MacOs => run_quietly("/usr/bin/open",["--",path.clone()])
+        .Windows => run_quietly("explorer.exe",[path.clone()])
+        _ => run_quietly("xdg-open",[path.clone()])
     }
-    if !panel {
-        let spec = field_style(mut v,p,b.address.value == "")
-        v.field("path","Project file or folder path",b.address.value,spec) { move value => .Project(.FilePath(move value)) }
-        v.on_key(.Enter,ui.Mods {},s.address_intent())
-        v.row("path-actions",ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            action(mut v,p,"jump","Go to folder",.Soft,.Browse(b.address.value.clone()))
-            action(mut v,p,"view","Open file",.Soft,.ViewFile(b.address.value.clone()))
-            if !tight {
-                v.space()
-                action(mut v,p,"switch","Switch project",.Muted,.Navigate(.Projects))
-            }
-        }
-    }
-    if !s.preview.path.is_empty() && s.screen != .Preview {
-        let file = folder_title(s.preview.path)
-        let label = if s.pending_file_changes() { "Unsaved edits" } else { "Resume preview" }
-        nav(mut v,p,"resume","$label  ·  ${shorten(file,if tight { 17 } else { 56 })}",false,.Navigate(.Preview))
-    }
-    let spec = field_style(mut v,p,b.filter.value == "")
-    v.field("filter","Filter this folder",b.filter.value,spec) { move value => .Project(.FileFilter(move value)) }
-    let count = b.visible_count()
-    if count == 1 && !b.busy {
-        let entry = b.items[b.visible_entry(0)]
-        v.on_key(.Enter,ui.Mods {},entry.open_intent())
-    }
-    if b.busy { line(mut v,"Reading project files…",p.dim,13.0) }
-    if s.screen != .Chat && !s.attachments.is_empty() {
-        action(mut v,p,"compose","Back to chat  ·  ${s.attachments.len()} attached",.Accent,.Navigate(.Chat))
-    }
-    v.scroll("entries-${b.first}-${b.folder}",ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-        if count == 0 && !b.busy {
-            line(mut v,if b.filter.value != "" { "No matching entries" } else { "No visible entries" },p.dim)
-        }
-        let left = std.num.min(b.first,count)
-        let end = std.num.min(left+BATCH,count)
-        if left > 0 { action(mut v,p,"older","Previous entries",.Soft,.FileRange(left - std.num.min(left,BATCH))) }
-        for i in left..end {
-            let j = b.visible_entry(i)
-            let entry = b.items[j]
-            v.row_ix(j,ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                icon(mut v,p,"icon",if entry.folder { "folder" } else { "file-text" })
-                nav(mut v,p,"open",shorten(entry.name,if tight { 24 } else { 74 }),entry.path == s.preview.path,entry.open_intent())
-                if !entry.folder {
-                    if !tight { line(mut v,"${entry.bytes/1024} KiB",p.faint,12.0) }
-                    if s.attachments.contains(entry.path) { line(mut v,"Attached",p.green,12.0,1) }
-                    else if attachment_name(s.root,entry.path).is_some() { action(mut v,p,"attach","Attach",.Soft,.Attached(entry.path.clone())) }
-                }
-            }
-        }
-        if end < count { action(mut v,p,"next","Next entries",.Soft,.FileRange(end)) }
+    if !ok { s.error = "Could not open this file in another app." }
+}
+
+priv fn run_quietly(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd,a) }
+    std.sys.timeout(mut cmd,20_000_000_000)
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return false }
+    out.status is .Code { code: 0 }
+}
+
+/// The tree of the project folder.
+fn file_tree(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.scroll("tree",ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 12.0 } }) { mut v =>
+        if !s.project_folder() { tree_note(mut v,p,"No workspace selected."); return }
+        if s.browser.folder == "" { tree_note(mut v,p,if s.link is .Open | .Starting { "Loading files…" } else { "Reconnect to see the files." }); return }
+        if s.browser.items.is_empty() { tree_note(mut v,p,"This folder is empty."); return }
+        let left = s.browser.most
+        tree_rows(s,s.browser.items,0,mut left,mut v,p)
+        if left == 0 { tree_line(mut v,p,"more",0) { mut v => action(mut v,p,"show","Show more",.Muted,.File(.More)) } }
     }
 }
 
-priv fn Entry.open_intent(e: Entry) -> Msg {
-    if e.folder { .Browse(e.path.clone()) } else { .ViewFile(e.path.clone()) }
+priv fn tree_note(mut v: ui.View<Msg>, p: Paint, words: str) {
+    v.row("note",ui.Box { pad: ui.Insets.all(8.0) }) { mut v => paragraph(mut v,"words",words,p.dim) }
+}
+
+priv fn tree_line(mut v: ui.View<Msg>, _p: Paint, key: str, depth: u64, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key,ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 24.0+16.0*depth.to_f32() } }) { mut v => body(mut v) }
+}
+
+priv fn tree_rows(s: State, items: Vec<Entry>, depth: u64, mut left: u64, mut v: ui.View<Msg>, p: Paint) {
+    for e in items {
+        if left == 0 { return }
+        left -= 1
+        if s.browser.renaming == e.path { rename_entry(s,e,depth,mut v,p); continue }
+        let open = e.folder && s.browser.open.contains(e.path)
+        tree_row(s,e,depth,open,mut v,p)
+        if !open || depth+1 >= TREE_DEPTH { continue }
+        match s.browser.inside.get_view(e.path) {
+            .None => tree_line(mut v,p,"loading ${e.path}",depth) { mut v => caption(mut v,"words","Loading…",p.faint,14.0,0,false) }
+            .Some(inner) => if inner.is_empty() { tree_line(mut v,p,"empty ${e.path}",depth) { mut v => caption(mut v,"words","Empty folder",p.faint,14.0,0,false) } }
+                else { tree_rows(s,inner,depth+1,mut left,mut v,p) }
+        }
+    }
+}
+
+priv fn tree_row(s: State, e: Entry, depth: u64, open: bool, mut v: ui.View<Msg>, p: Paint) {
+    let shown = s.showing_file(e.path)
+    let style = v.style(ui.Style { bg: .Some(if shown { p.select } else { p.ground }), hover_bg: .Some(if shown { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.row("entry ${e.path}",ui.Box { h: .Fixed { pt: 28.0 }, style, align: .Center, gap: 6.0, pad: ui.Insets { left: 4.0+16.0*depth.to_f32(), right: 4.0 } }) { mut v =>
+        v.on_click(if e.folder { .File(.Fold(e.path.clone())) } else { .ViewFile(e.path.clone()) })
+        entry_icons(mut v,p,e,open)
+        caption(mut v,"label",e.name,p.text,14.0,0,true)
+        if s.attachments.contains(e.path) { symbol(mut v,"attached","paperclip",13.0,p.accent) }
+        if !e.folder { caption(mut v,"size",file_size(e.bytes),p.faint,13.0,0,false) }
+        let menu = "file-menu ${e.path}"
+        small_glyph(mut v,p,"menu","ellipsis","File actions",s.popup.key != menu,.Popup(.Close))
+        opens_popup(mut v) { at => Popup { key: menu.clone(), at, items: entry_menu(s,e,open), right: true } }
+    }
+    on_context(mut v,"file ${e.path}") { entry_menu(s,e,open) }
+}
+
+priv fn entry_icons(mut v: ui.View<Msg>, p: Paint, e: Entry, open: bool) {
+    if e.folder { symbol(mut v,"chevron",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim) } else { v.spacer("indent",.Fixed { pt: 14.0 },.Fixed { pt: 1.0 }) }
+    let (name,h) = if e.folder { ("side-folder",Hue.Plain) } else { file_icon(e.name) }
+    symbol(mut v,"icon",name,16.0,hue(p,h))
+}
+
+priv fn entry_menu(s: State, e: Entry, open: bool) -> Vec<MenuItem> {
+    let path = e.path.clone()
+    let items: Vec<MenuItem> = [
+        MenuItem { label: if !e.folder { "Open file" } else if open { "Collapse folder" } else { "Expand folder" }, icon: if e.folder { "folder" } else { "file" },
+            msg: if e.folder { .File(.Fold(path.clone())) } else { .ViewFile(path.clone()) } },
+        MenuItem { label: "Rename", icon: "pencil", msg: .File(.Rename(path.clone())) },
+    ]
+    if !e.folder {
+        if attachment_name(s.root,path).is_some() && !s.attachments.contains(path) { items.push(MenuItem { label: "Attach to chat", icon: "paperclip", msg: .Attached(path.clone()) }) }
+        items.push(MenuItem { label: "Open in default app", icon: "external-link", msg: .Chrome(.OpenOutside(path.clone())) })
+    }
+    items.push(MenuItem { label: reveal_label(), icon: "folder-open", msg: .Chrome(.Reveal(path.clone())), group: .Some("") })
+    items.push(MenuItem { label: "Copy full path", icon: "copy", msg: .Project(.CopyPath(path.clone())) })
+    items.push(MenuItem { label: "Move to Trash", icon: "trash-2", msg: .Chrome(.AskTrash(path.clone())), danger: true, group: .Some("") })
+    items
+}
+
+priv fn rename_entry(s: State, e: Entry, depth: u64, mut v: ui.View<Msg>, p: Paint) {
+    let bad = s.browser.rename_error != ""
+    v.col("entry ${e.path}",ui.Box { gap: 2.0 }) { mut v =>
+        let bg = v.style(ui.Style { bg: .Some(p.hover), radius: 8.0 })
+        v.row("edit",ui.Box { h: .Fixed { pt: 28.0 }, style: bg, align: .Center, gap: 6.0, pad: ui.Insets { left: 4.0+16.0*depth.to_f32(), right: 4.0 } }) { mut v =>
+            entry_icons(mut v,p,e,false)
+            let style = v.style(ui.Style { bg: .Some(p.input), color: .Some(p.text), caret_ink: .Some(p.accent), font: font(14.0,0), radius: 6.0, border: .Some(if bad { p.danger } else { p.focus }), border_w: 1.0, pad: ui.Insets.xy(5.0,2.0) })
+            v.field("name","Rename ${e.name}",s.rename.value,ui.FieldSpec { style, h: .Fixed { pt: 24.0 } }) { move value => .Text { input: .Name, value: move value } }
+            v.on_key(.Enter,ui.Mods {},.File(.RenameDone))
+            v.on_key(.Escape,ui.Mods {},.File(.RenameCancel))
+            small_glyph(mut v,p,"save","check","Save name",false,.File(.RenameDone))
+            small_glyph(mut v,p,"cancel","x","Cancel rename",false,.File(.RenameCancel))
+        }
+        if bad { v.row("problem",ui.Box { pad: ui.Insets { left: 40.0+16.0*depth.to_f32() } }) { mut v => paragraph(mut v,"words",s.browser.rename_error,p.danger,13.0) } }
+    }
+}
+
+fn file_size(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let (unit,name): (f64,str) = if n < 1048576 { (1024.0,"KB") } else if n < 1073741824 { (1048576.0,"MB") } else { (1073741824.0,"GB") }
+    let out = ""
+    std.text.push_f64_ties_even(mut out,n.to_f64()/unit,1)
+    "$out $name"
+}
+
+/// The picture of a file and its colour, by its name.
+fn file_icon(path: str) -> (str,Hue) {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "heic" | "heif" | "avif" => ("type-image",.Accent)
+        "svg" | "ai" | "eps" | "fig" => ("type-drawing",.Accent)
+        "pdf" => ("type-pdf",.Bad)
+        "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf" | "odt" | "pages" => ("type-doc",.Info)
+        "md" | "markdown" | "mdx" => ("type-markdown",.Info)
+        "xls" | "xla" | "xlt" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" | "csv" | "tsv" | "ods" | "numbers" | "parquet" => ("type-sheet",.Good)
+        "ppt" | "pps" | "pot" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "key" | "odp" => ("type-slides",.Warning)
+        "txt" | "log" => ("type-text",.Plain)
+        "json" | "jsonc" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "ini" | "env" | "lock" => ("type-json",.Warning)
+        "rs" | "blood" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "kt" | "kts" | "swift" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "cs" | "rb"
+        | "php" | "sh" | "bash" | "zsh" | "fish" | "sql" | "html" | "htm" | "css" | "scss" | "sass" | "less" | "vue" | "svelte" | "zig" | "lua" | "r" | "scala" | "dart" | "ex"
+        | "exs" | "erl" | "hs" | "ml" | "clj" | "proto" | "graphql" | "gql" | "tf" | "nix" => ("type-code",.Info)
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "dmg" | "zst" => ("type-archive",.Warning)
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "aiff" | "aif" => ("type-audio",.Info)
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" | "flv" => ("type-video",.Accent)
+        "db" | "sqlite" | "sqlite3" | "duckdb" => ("type-database",.Info)
+        _ => ("type-file",.Plain)
+    }
 }
 
 /// Only expose document actions for a path the sidecar can resolve under the
@@ -294,10 +381,8 @@ fn project_attachment(path: str) -> bool {
 }
 
 fn State.scan_starters(mut s: State) {
-    if !s.project_folder() || s.link != .Open || s.reconnect || s.browser.busy || s.pending.len() > 16 { return }
-    let folder = s.browser.current(s.root)
-    s.browse(folder)
-    s.browser.self_refresh = s.browser.busy
+    if !s.project_folder() || s.link != .Open || s.reconnect || s.pending.len() > 16 { return }
+    s.list_folder("",true)
 }
 
 fn starters_from_project(s: State, mut v: ui.View<Msg>, p: Paint) {

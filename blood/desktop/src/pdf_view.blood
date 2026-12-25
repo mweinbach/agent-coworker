@@ -64,7 +64,6 @@ enum PdfAction {
     Leave { saves: bool }
     Stay
     Close
-    Reveal
     CloseProblem
     Refocus
 }
@@ -72,7 +71,8 @@ enum PdfAction {
 @derive(Copy,Eq)
 enum PdfFindStep { Toggle, Open, Close, Next, Previous }
 
-enum PdfLeave { Close, Reload, Open(str) }
+@derive(Copy)
+enum PdfLeave { Close, Reload }
 
 struct PdfStrip {
     piece: PdfPiece
@@ -152,6 +152,8 @@ struct PdfDoc {
     changing: u64 = 0
     is_scanning: bool = false
     is_saving: bool = false
+    /// The file is being read again to replace this one, with its edits.
+    is_reloading: bool = false
     is_stale: bool = false
     is_conflict: bool = false
     /// Why saving failed.
@@ -161,19 +163,17 @@ struct PdfDoc {
     leave: Option<PdfLeave> = .None
 }
 
-/// How a document was shown before it was opened again.
-struct PdfPose { path: str, zoom: PdfZoom, page: u64, into: f64, left: f64, is_editing: bool }
-
 struct PdfOpening { id: u64, path: str }
 
 struct PdfView {
     /// At most one.
     doc: Vec<PdfDoc> = []
+    /// Those of other tabs, by their paths. The worker keeps their files too.
+    parked: std.BTreeMap<str,PdfDoc> = std.BTreeMap.new()
     opening: Option<PdfOpening> = .None
     jobs: Vec<PdfJob> = []
     /// How many questions the worker has.
     asked: u64 = 0
-    pose: Option<PdfPose> = .None
     /// Pictures of a closed document that the window still has.
     unused: Vec<ui.ImageId> = []
 }
@@ -190,80 +190,110 @@ fn PdfDoc.is_dirty(d: PdfDoc) -> bool { d.status.is_changed || d.changing > 0 }
 // Opening and closing
 
 fn State.read_pdf(mut s: State, path: str, move bytes: Vec<u8>) {
+    if s.pdf.opening is .Some(before) { s.pdf.jobs.push(PdfJob { doc: before.id, ask: .Close }) }
     s.serial += 1
     s.pdf.opening = .Some(PdfOpening { id: s.serial, path: path.clone() })
-    s.pdf.jobs.clear()
     s.pdf.jobs.push(PdfJob { doc: s.serial, ask: .Open { bytes: move bytes } })
 }
 
 fn State.close_pdf(mut s: State) {
     if s.pdf.doc.is_empty() { return }
-    s.pdf.unused.append_copy(s.pdf.doc[0].unused)
-    for strip in s.pdf.doc[0].strips { if !strip.image.is_none() { s.pdf.unused.push(strip.image) } }
-    if s.pdf.opening.is_none() { s.pdf.jobs.clear(); s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Close }) }
+    s.pdf.release_strips()
+    s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Close })
     s.pdf.doc.clear()
 }
 
+/// Lets go of the drawn pages and their texts. The window drops the pictures at its next turn.
+fn PdfView.release_strips(mut w: PdfView) {
+    w.unused.append_move(std.mem.take(mut w.doc[0].unused))
+    for strip in std.mem.take(mut w.doc[0].strips) { if !strip.image.is_none() { w.unused.push(strip.image) } }
+    w.doc[0].layers = std.BTreeMap.new()
+    w.doc[0].asked_layers.clear()
+}
+
 priv fn State.show_pdf(mut s: State, path: str, id: u64, move status: PdfStatus, hash: str) {
-    if s.preview.dirty { s.error = "Save or discard your edits before opening another file."; return }
-    s.close_word()
-    s.close_pdf()
-    s.preview = Document { path: path.clone(), kind: .Pdf }
     let doc = PdfDoc { id, path: path.clone(), hash: hash.clone(), status: move status }
-    if std.mem.take(mut s.pdf.pose) is .Some(pose) && pose.path == path && !doc.status.pages.is_empty() {
-        doc.zoom = pose.zoom
-        doc.here = std.num.min(pose.page,doc.status.pages.len()-1)
-        doc.top = pose.into
-        doc.left = pose.left
-        doc.is_editing = pose.is_editing
+    if s.pdf_open() && s.pdf.doc[0].path == path {
+        // The same file again keeps its place, and edits are never replaced without a question.
+        if s.pdf.doc[0].is_saving || (s.pdf.doc[0].is_dirty() && !s.pdf.doc[0].is_reloading) {
+            s.pdf.doc[0].is_stale = true
+            s.pdf.jobs.push(PdfJob { doc: id, ask: .Close })
+            return
+        }
+        doc.keep_place(s.pdf.doc[0])
+    } else if s.is_saving() {
+        s.pdf.jobs.push(PdfJob { doc: id, ask: .Close })
+        s.error = "Finish saving before opening another file."
+        return
     }
+    s.replace_preview(Document { path: path.clone(), kind: .Pdf })
     s.pdf.doc.push(move doc)
-    s.screen = .Preview
+}
+
+/// Shows the same page and zoom as an older version of the file.
+priv fn PdfDoc.keep_place(mut d: PdfDoc, old: PdfDoc) {
+    if d.status.pages.is_empty() { return }
+    d.zoom = old.zoom
+    d.here = std.num.min(old.here,d.status.pages.len()-1)
+    d.top = if old.tops.is_empty() { 0.0 } else { old.top-old.tops[old.here] }
+    d.left = old.left
+    d.is_editing = old.is_editing
 }
 
 /// Leaves the document, or asks first when that would drop changes.
-fn State.leave_pdf(mut s: State, move next: PdfLeave) {
+fn State.leave_pdf(mut s: State, next: PdfLeave) {
     if s.pdf_open() && (s.pdf.doc[0].is_dirty() || s.pdf.doc[0].is_saving) {
-        s.pdf.doc[0].leave = .Some(move next)
-        s.screen = .Preview
+        s.pdf.doc[0].leave = .Some(next)
+        s.file_opened()
         return
     }
-    s.finish_leaving_pdf(move next)
+    s.finish_leaving_pdf(next)
 }
 
-priv fn State.finish_leaving_pdf(mut s: State, move next: PdfLeave) {
-    s.preview.dirty = false
-    match move next {
+priv fn State.finish_leaving_pdf(mut s: State, next: PdfLeave) {
+    match next {
         .Close => s.forget_preview()
         .Reload => {
             if s.pdf.doc.is_empty() { return }
-            let d: view PdfDoc = s.pdf.doc[0]
-            let pose = PdfPose { path: d.path.clone(), zoom: d.zoom, page: d.here, into: if d.tops.is_empty() { 0.0 } else { d.top-d.tops[d.here] }, left: d.left, is_editing: d.is_editing }
-            let path = pose.path.clone()
-            s.pdf.pose = .Some(move pose)
-            s.open_file(path)
+            s.fetch_file(s.pdf.doc[0].path.clone())
+            s.pdf.doc[0].is_reloading = s.browser.busy
+            if !s.browser.busy { s.pdf.doc[0].error = "Reconnect to the workspace to read this file again." }
         }
-        .Open(path) => { s.forget_preview(); s.open_file(path) }
     }
 }
 
-fn State.pdf_changed_on_disk(mut s: State, path: str, hash: str) {
-    if s.pdf.doc.is_empty() || path != s.pdf.doc[0].path || hash == "" || hash == s.pdf.doc[0].hash { return }
-    if s.pdf.doc[0].is_dirty() || s.pdf.doc[0].is_saving { s.pdf.doc[0].is_stale = true; return }
+fn State.pdf_changed_on_disk(mut s: State, hash: str) {
+    if hash == s.pdf.doc[0].hash { return }
+    // Another file that is opening goes first.
+    if s.pdf.doc[0].is_dirty() || s.pdf.doc[0].is_saving || s.browser.busy { s.pdf.doc[0].is_stale = true; return }
     s.finish_leaving_pdf(.Reload)
 }
 
 /// The connection was made anew. The worker still has the document, but what it was asked last may be lost.
 fn State.restart_pdf(mut s: State) {
     s.pdf.asked = 0
-    if s.pdf.doc.is_empty() { return }
-    for strip in mut s.pdf.doc[0].strips { strip.asked = .None }
-    s.pdf.doc[0].asked_layers.clear()
-    if std.mem.take(mut s.pdf.doc[0].find) is .Some(find) { let again = find; again.is_asked = false; s.pdf.doc[0].find = .Some(move again) }
-    s.pdf.doc[0].changing = 0
-    s.pdf.doc[0].is_scanning = false
-    s.pdf.doc[0].is_saving = false
-    s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Look })
+    if s.pdf.opening is .Some(opening) && !s.pdf.jobs.any({ job => job.doc == opening.id }) {
+        s.pdf.jobs.push(PdfJob { doc: opening.id, ask: .Close })
+        s.pdf.opening = .None
+        s.browser.busy = false
+    }
+    if s.pdf_open() { s.pdf.doc[0].restart(); s.pdf.jobs.push(PdfJob { doc: s.pdf.doc[0].id, ask: .Look }) }
+    for path in s.pdf.parked.keys_cloned() {
+        let .Some(d) = s.pdf.parked.remove(path) else { continue }
+        d.restart()
+        s.pdf.jobs.push(PdfJob { doc: d.id, ask: .Look })
+        s.pdf.parked.insert(path.clone(),move d)
+    }
+}
+
+priv fn PdfDoc.restart(mut d: PdfDoc) {
+    for strip in mut d.strips { strip.asked = .None }
+    d.asked_layers.clear()
+    if std.mem.take(mut d.find) is .Some(find) { let again = find; again.is_asked = false; d.find = .Some(move again) }
+    d.changing = 0
+    d.is_scanning = false
+    d.is_saving = false
+    d.is_reloading = false
 }
 
 // Questions and answers
@@ -276,8 +306,7 @@ fn State.next_pdf_job(mut s: State) -> Option<PdfJob> {
         s.pdf.asked += 1
         return .Some(move job)
     }
-    // A document that is about to be replaced asks for nothing more.
-    if s.pdf.doc.is_empty() || s.pdf.opening.is_some() { return .None }
+    if s.pdf.doc.is_empty() { return .None }
     let id = s.pdf.doc[0].id
     let .Some(ask) = s.pdf.doc[0].missing() else { return .None }
     s.pdf.asked += 1
@@ -346,17 +375,12 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
         s.browser.busy = false
         match move answer {
             .Opened { status, hash } => s.show_pdf(path,doc,move status,hash)
-            .Unreadable(why) => {
-                s.error = move why
-                s.pdf.pose = .None
-                // Its worker has no document any more.
-                if s.pdf_open() { s.preview.dirty = false; s.forget_preview() }
-            }
+            .Unreadable(why) => { s.stop_reloading(); s.error = move why }
             _ => {}
         }
         return
     }
-    if s.pdf.doc.is_empty() || s.pdf.doc[0].id != doc { return }
+    if !s.pdf_open() || s.pdf.doc[0].id != doc { s.parked_answer(doc,move answer); return }
     match move answer {
         .Copied(text) => if text != "" { s.copy_request = .Some(move text) }
         .Packed { bytes, edits } => {
@@ -366,6 +390,21 @@ fn State.pdf_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
         other => s.pdf.doc[0].take(move other)
     }
     s.pdf_status()
+    // The changes are on the disk now, so that nothing is left to ask.
+    if s.pdf.doc[0].leave is .Some(next) && !s.preview.dirty { s.finish_leaving_pdf(next) }
+}
+
+/// An answer for a document in another tab, that was asked for while it showed.
+priv fn State.parked_answer(mut s: State, doc: u64, move answer: PdfAnswer) {
+    for path in s.pdf.parked.keys_cloned() {
+        if !(s.pdf.parked.get_view(path) is .Some(d) && d.id == doc) { continue }
+        let .Some(d) = s.pdf.parked.remove(path) else { return }
+        d.take(move answer)
+        let is_dirty = d.is_dirty()
+        s.pdf.parked.insert(path.clone(),move d)
+        if s.chrome.parked.remove(path) is .Some(file) { file.dirty = is_dirty; s.chrome.parked.insert(path.clone(),move file) }
+        return
+    }
 }
 
 priv fn PdfDoc.take(mut d: PdfDoc, move answer: PdfAnswer) {
@@ -625,14 +664,13 @@ fn State.pdf_action(mut s: State, move a: PdfAction) {
     let id = s.pdf.doc[0].id
     match move a {
         .Close => s.leave_pdf(.Close)
-        .Reload => s.finish_leaving_pdf(.Reload)
+        .Reload => s.leave_pdf(.Reload)
         .Leave { saves } => {
             if saves { s.save_pdf(false); return }
             if s.pdf.doc[0].is_saving { return }
-            if std.mem.take(mut s.pdf.doc[0].leave) is .Some(next) { s.finish_leaving_pdf(move next) }
+            if std.mem.take(mut s.pdf.doc[0].leave) is .Some(next) { s.finish_leaving_pdf(next) }
         }
         .Save { overwrites } => s.save_pdf(overwrites)
-        .Reveal => s.effects.push(.Reveal(s.pdf.doc[0].path.clone()))
         .Release => if s.pdf.doc[0].release() is .Some(url) { if safe_link(url) { s.effects.push(.OpenUrl(url)) } }
         other => {
             let asks = s.pdf.doc[0].step(move other)
@@ -708,7 +746,7 @@ priv fn PdfDoc.step(mut d: PdfDoc, move a: PdfAction) -> Vec<PdfAsk> {
             else { d.range = .None }
         }
         .Stay => d.leave = .None
-        .Close | .Reload | .Leave { .. } | .Save { .. } | .Reveal | .Release | .CloseProblem | .Refocus => {}
+        .Close | .Reload | .Leave { .. } | .Save { .. } | .Release | .CloseProblem | .Refocus => {}
     }
     []
 }
@@ -787,10 +825,10 @@ priv fn PdfDoc.press_at(mut d: PdfDoc, x: f32, y: f32, clicks: u32, extends: boo
     if extends && d.range is .Some(r) {
         d.press = .Some(PdfPress { x, y, grain: 1, anchor: .Some(PdfRange { from: r.from, to: r.from }), is_moved: true })
         d.drag(x,y)
-        return []
+    } else {
+        d.range = if grain > 1 { anchor } else { .None }
+        d.press = .Some(PdfPress { x, y, grain, anchor, is_moved: grain > 1 })
     }
-    d.range = if grain > 1 { anchor } else { .None }
-    d.press = .Some(PdfPress { x, y, grain, anchor, is_moved: grain > 1 })
     []
 }
 

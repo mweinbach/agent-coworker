@@ -127,7 +127,7 @@ test "print preview retains a typed formula, the selected cell and editor naviga
     assert copy.fields[7].formula.contains("+250")
     assert copy.value(7) != copy.edit_text(7)
     s.act(.CloseFile)
-    assert s.screen == .Preview && s.preview.layout.is_none()
+    assert s.file_shown() && s.preview.layout.is_none()
     assert s.preview.picked == .Some(7) && s.edit.value == "=SUM(B2:B3)+250"
     s.act(.UndoFile)
     assert s.edit.value == formula && !s.pending_file_changes()
@@ -232,6 +232,7 @@ test "a preview can save a new copy through the guarded export effect without ov
         let target = temp.join("With changes.xlsx")?
         let s = fixture("formula-bar")
         s.preview.path = source.clone()
+        s.screen = .Preview
         let old = s.preview.original.clone()
         std.sys.Fs.write_atomic(source,old.view_of())?
         s.edit.set("=SUM(B2:B3)+250")

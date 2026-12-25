@@ -25,7 +25,7 @@ priv const HIGHLIGHTS: [Swatch; 8] = [
 ]
 priv const FONTS: [str; 10] = ["Aptos","Arial","Calibri","Cambria","Courier New","Garamond","Georgia","Helvetica","Times New Roman","Verdana"]
 priv const SIZES: [u64; 14] = [8,9,10,11,12,14,16,18,20,24,28,36,48,72]
-priv const ZOOMS: [u64; 6] = [50,75,100,125,150,200]
+const ZOOMS: [u64; 6] = [50,75,100,125,150,200]
 const TABLE_ROWS: u64 = 6
 const TABLE_COLUMNS: u64 = 8
 
@@ -114,7 +114,7 @@ priv fn bar_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str
     let is_open = s.popup.key == "word-$key"
     let style = v.style(ui.Style {
         bg: .Some(if is_open { p.pressed } else { p.soft }), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.edge_strong), radius: 8.0,
-        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.row("$key-gap",ui.Box { w: .Fixed { pt: width+4.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
         v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
@@ -293,8 +293,7 @@ fn word_card(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
 }
 
 priv fn painted(is_ink: bool, value: str) -> Msg {
-    let value: Option<str> = .Some("$value")
-    .Word(.Text(if is_ink { doc_edit.TextFormat { color: move value } } else { doc_edit.TextFormat { highlight: move value } }))
+    .Word(.Text(if is_ink { doc_edit.TextFormat { color: .Some("$value") } } else { doc_edit.TextFormat { highlight: .Some("$value") } }))
 }
 
 priv fn swatches(mut v: ui.View<Msg>, p: Paint, none: str, all: [Swatch], now: Option<drawing.Color>, is_ink: bool) {
@@ -307,7 +306,7 @@ priv fn swatches(mut v: ui.View<Msg>, p: Paint, none: str, all: [Swatch], now: O
                     let is_now = now == .Some(one.paint())
                     let style = v.style(ui.Style {
                         bg: .Some(color(one.rgb)), radius: 5.0, border: .Some(if is_now { p.focus } else { p.edge_strong }), border_w: if is_now { 2.0 } else { 1.0 },
-                        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+                        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
                     })
                     v.button_box("color-$i","${one.name}",.Fixed { pt: 22.0 },.Fixed { pt: 22.0 },style,painted(is_ink,one.value))
                     v.describe(if is_now { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
@@ -327,7 +326,7 @@ priv fn table_picker(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
                     let is_in = y < rows && x < columns
                     let style = v.style(ui.Style {
                         bg: .Some(if is_in { p.tint(p.accent,0.35) } else { p.soft }), radius: 3.0, border: .Some(if is_in { p.accent } else { p.edge }), border_w: 1.0,
-                        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+                        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
                     })
                     v.button_box("size-$x","${y+1} by ${x+1}",.Fixed { pt: 20.0 },.Fixed { pt: 18.0 },style,.Word(.NewTable { rows: y+1, columns: x+1 }))
                     v.on_input() { move e => if e.kind is .Move { .Send(.Word(.TableSize { rows: y+1, columns: x+1 })) } else { .Pass } }

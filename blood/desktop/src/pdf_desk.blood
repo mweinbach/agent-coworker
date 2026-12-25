@@ -68,7 +68,9 @@ enum PdfAnswer {
     Done
 }
 
-struct PdfDesk { doc: u64 = 0, viewer: Vec<pdf_tools.Viewer> = [] }
+struct PdfOnDesk { doc: u64, viewer: pdf_tools.Viewer }
+
+struct PdfDesk { open: Vec<PdfOnDesk> = [] }
 
 fn PdfDesk.answer(mut d: PdfDesk, move job: PdfJob, installed: Vec<drawing_fonts.Installed>) -> PdfAnswer
     needs { drawing_fonts.FontFiles, pdf_tools.Ocr, std.sys.Clock }
@@ -76,18 +78,19 @@ fn PdfDesk.answer(mut d: PdfDesk, move job: PdfJob, installed: Vec<drawing_fonts
     let PdfJob { doc, ask } = move job
     if ask is .Open { .. } {
         let .Open { bytes } = move ask else { return .Done }
-        d.viewer.clear()
-        d.doc = doc
         let hash = sha_name(bytes.view_of())
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.new(installed.clone()))
         let viewer = pdf_tools.Viewer.open(move bytes,move fonts) catch { tool_core.Error { message, .. } => return .Unreadable(shorten(message,300)) }
         let status = status_of(viewer)
-        d.viewer.push(move viewer)
+        d.open.push(PdfOnDesk { doc, viewer: move viewer })
         return .Opened { status: move status, hash }
     }
-    if d.viewer.is_empty() || d.doc != doc { return .Unreadable("This PDF is no longer open. Open it again.") }
-    if ask is .Close { d.viewer.clear(); return .Done }
-    d.viewer[0].reply(move ask) catch { tool_core.Error { message, .. } => .Refused(shorten(message,300)) }
+    for i in 0..d.open.len() {
+        if d.open[i].doc != doc { continue }
+        if ask is .Close { let _ = d.open.try_remove(i); return .Done }
+        return d.open[i].viewer.reply(move ask) catch { tool_core.Error { message, .. } => .Refused(shorten(message,300)) }
+    }
+    if ask is .Close { .Done } else { .Unreadable("This PDF is no longer open. Open it again.") }
 }
 
 priv fn status_of(v: pdf_tools.Viewer) -> PdfStatus {

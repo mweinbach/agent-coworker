@@ -1,0 +1,495 @@
+/// The small windows beside the main one: quick chat, a chat of its own, and the overview.
+///
+/// All windows share one connection to the server. Every small window has its own [[State]], whose request numbers
+/// start at [[SPAN]] times its number, so an answer or a finished job tells by its number which window asked.
+/// The overview only shows the state of the main window.
+///
+/// A window that closes during a turn lives on unseen until the turn ends, because the server refuses questions
+/// that no window takes. A new question brings the window back.
+namespace desktop
+
+const SPAN: u64 = 1099511627776
+/// The system-wide shortcut for quick chat.
+const QUICK_KEY: u32 = 1
+
+enum WindowAction { ToMain, Open(str), Fresh, Quick, QuitAll }
+
+struct AllWindows {
+    main: State,
+    small: Vec<State> = [],
+    made: u64 = 0,
+    /// Whether the main window holds the system-wide shortcut now.
+    key_on: bool = false,
+}
+
+fn AllWindows.at(d: AllWindows, id: u64) -> Option<u64> {
+    for i in 0..d.small.len() { if d.small[i].chrome.window == id { return .Some(i) } }
+    .None
+}
+
+/// The window that a request or job number belongs to.
+fn window_of(id: str) -> Option<u64> {
+    if !id.starts_with("desktop-") { return .None }
+    let parts = id.split("-")
+    let n = std.num.parse_u64(parts[parts.len()-1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(n/SPAN)
+}
+
+/// Opens a small window. There is one for quick chat, and one for each chat.
+fn AllWindows.open(mut d: AllWindows, mode: Mode, chat: str) {
+    for s in mut d.small {
+        if s.mode == mode && (mode != .Thread || s.active == chat) {
+            if !s.chrome.unseen { d.main.info = if mode == .Quick { "Quick Chat is already open." } else { "This is already open in its own window." } }
+            s.chrome.unseen = false
+            return
+        }
+    }
+    if mode != .Utility && (d.main.root == "" || d.main.link != .Open) {
+        if mode == .Quick && d.main.choosing_first_project { d.main.chrome.then_quick = true; d.main.act(.QuickSpace) }
+        else { d.main.error = "Connect to a project before opening another window." }
+        return
+    }
+    d.made += 1
+    let m = d.main
+    let s = State {
+        mode, root: m.root.clone(), one_off: m.one_off, home: m.home.clone(), server: m.server.clone(), launch: m.launch.clone(),
+        profile_loaded: true, link: m.link, ready_once: true, tool_lineage: m.tool_lineage, side: false, serial: d.made*SPAN,
+        next_provider: m.next_provider.clone(), next_model: m.next_model.clone(), tools: m.tools, trace: m.trace,
+        chats: m.chats.clone(), active: chat.clone(), providers: m.providers.clone(), choices: m.choices.clone(),
+    }
+    s.for_next_chat()
+    s.chrome.window = d.made
+    s.copy_looks(m)
+    if m.chat_at(chat) is .Some(at) {
+        s.title = m.chats[at].title.clone()
+        s.model = m.chats[at].model.clone()
+        s.provider = m.chats[at].provider.clone()
+    }
+    if mode != .Utility { s.ready() }
+    d.small.push(move s)
+}
+
+priv fn State.copy_looks(mut s: State, m: State) {
+    s.dark = m.dark
+    s.accent = m.accent
+    s.contrast = m.contrast
+    s.notify = m.notify
+    s.chrome.scale = m.chrome.scale
+}
+
+/// Closes a small window. What is written in it goes to the main one.
+fn AllWindows.close(mut d: AllWindows, i: u64) {
+    d.keep_draft(i)
+    let s = d.small[i].clone()
+    if s.mode != .Utility && (s.busy() || s.prompt.is_some()) {
+        d.small[i].chrome.unseen = true
+        d.small[i].chrome.asked = if s.prompt is .Some(q) { q.ticket } else { 0 }
+        // The window takes its pictures with it.
+        d.small[i].widget = Widget {}
+        d.small[i].texture = ui.ImageId.none()
+        d.small[i].generated_texture = ui.ImageId.none()
+        return
+    }
+    let _ = d.small.try_remove(i)
+}
+
+priv fn AllWindows.keep_draft(mut d: AllWindows, i: u64) {
+    let s = d.small[i].clone()
+    if !s.has_draft_content() && s.attachments.is_empty() && s.references.is_empty() { return }
+    let m = d.main
+    let same = m.root == s.root && m.active == s.active
+    if same && !m.has_draft_content() && m.attachments.is_empty() && m.references.is_empty() {
+        d.main.set_draft(s.draft_text())
+        d.main.attachments = s.attachments.clone()
+        d.main.references = s.references.clone()
+        return
+    }
+    let key = s.draft_key()
+    if !same && !m.drafts.contains(key) { d.main.drafts.insert(key,Draft { text: s.draft_text(), files: s.attachments.clone(), mentions: s.references.clone() }) }
+}
+
+/// Shows the chat of a small window in the main one. The small one closes, which brings the main one to the front.
+fn AllWindows.to_main(mut d: AllWindows, i: u64) {
+    let (chat,root) = (d.small[i].active.clone(),d.small[i].root.clone())
+    d.keep_draft(i)
+    if root != d.main.root && !d.small[i].one_off { d.main.act(.Chrome(.Elsewhere(root,chat.clone()))) }
+    else if chat == "" { d.main.act(.New) }
+    else { d.main.act(.Select(chat.clone())) }
+    if d.main.active != chat { d.small[i].error = d.main.error.clone(); return }
+    d.small[i].draft.set("")
+    d.small[i].previous_lines = ""
+    d.small[i].following_lines = ""
+    d.small[i].attachments.clear()
+    d.small[i].references.clear()
+    d.close(i)
+}
+
+/// What only the main window can show.
+priv fn for_main(msg: Msg) -> bool {
+    msg is .Settings(_) | .ChooseFolder | .Workspace(_) | .ViewFile(_) | .Browse(_) | .Rail(_) | .Inspector | .Reconnect | .QuickSpace
+        | .Theme(_) | .Accent(_) | .Contrast | .ToggleArchived | .Chrome(.QuickWindow) | .Chrome(.OpenWindow(_)) | .Chrome(.Scale(_)) | .Chrome(.Elsewhere(_,_))
+        || (msg is .Navigate(page) && page != .Chat)
+}
+
+/// A message from a window. The main one is number 0.
+fn AllWindows.update(mut d: AllWindows, id: u64, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if id == 0 { update(mut d.main,move msg,mut cmds); return }
+    let .Some(i) = d.at(id) else { return }
+    if d.small[i].mode == .Utility { d.from_overview(i,move msg); return }
+    if for_main(msg) {
+        d.main.act(move msg)
+        d.small[i].toast(Toast { key: "main", title: "Shown in the main window" })
+        return
+    }
+    match msg {
+        .Quit => d.close(i)
+        .Window(.ToMain) => d.to_main(i)
+        .Window(.QuitAll) => d.main.act(.Quit)
+        .New => if d.small[i].mode == .Thread { d.main.act(.New) } else { update(mut d.small[i],.New,mut cmds) }
+        _ => update(mut d.small[i],msg.clone(),mut cmds)
+    }
+}
+
+fn AllWindows.from_overview(mut d: AllWindows, i: u64, move msg: Msg) {
+    match move msg {
+        .Window(.Open(id)) => d.main.act(.Select(id))
+        .Window(.Fresh) => d.main.act(.New)
+        .Window(.QuitAll) => { d.main.act(.Quit); return }
+        .Window(.Quick) => { let _ = d.small.try_remove(i); d.open(.Quick,""); return }
+        .Window(.ToMain) | .Quit => {}
+        _ => return
+    }
+    let _ = d.small.try_remove(i)
+}
+
+/// The same buttons when the app was started as one of the small windows and there is no other.
+fn State.window_action(mut s: State, move action: WindowAction) {
+    if action is .QuitAll { s.act(.Quit); return }
+    s.mode = if action is .Quick { .Quick } else { .Main }
+    s.side = s.mode == .Main
+    match move action {
+        .Open(id) => s.act(.Select(id))
+        .Fresh | .Quick => s.act(.New)
+        .ToMain | .QuitAll => {}
+    }
+}
+
+/// Gives a frame of the server to the window that it is for.
+fn AllWindows.receive(mut d: AllWindows, raw: str) {
+    if d.small.is_empty() || raw.len() > MAX_FRAME { d.main.receive(raw); return }
+    let frame = client.decode(raw) catch { client.Error { .. } => { d.main.receive(raw); return } }
+    if frame is .Answer { id: .Text(id), .. } {
+        if window_of(id) is .Some(n) {
+            if n == 0 { d.main.take_frame(move frame) } else if d.at(n) is .Some(i) { d.small[i].take_frame(move frame) }
+            return
+        }
+    }
+    if frame is .Request { params, .. } {
+        let thread = string(params ?? .Null,"threadId")
+        let found = false
+        for s in mut d.small { if s.mode != .Utility && s.active == thread && thread != "" { s.take_frame(frame.clone()); found = true } }
+        if found && d.main.active != thread { return }
+    } else {
+        for s in mut d.small { if s.mode != .Utility { s.take_frame(frame.clone()) } }
+    }
+    d.main.take_frame(move frame)
+}
+
+/// Runs what the windows asked for, and gives them what the server and the document worker have.
+fn AllWindows.pump(mut d: AllWindows, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let dirty = false
+    let began = std.sys.Clock.now()
+    for _ in 0..48 {
+        let .Some(e) = worker.poll() else { break }
+        dirty = true
+        match move e {
+            .Ready(lineage) => {
+                d.main.tool_lineage = lineage
+                d.main.ready()
+                d.main.remote.opened()
+                for s in mut d.small {
+                    if s.root != d.main.root || s.mode == .Utility { continue }
+                    s.tool_lineage = lineage
+                    s.ready()
+                }
+                if d.main.chrome.then_quick { d.main.chrome.then_quick = false; d.open(.Quick,"") }
+            }
+            .Frame(frame) => d.receive(frame)
+            .Closed(reason) => {
+                d.main.remote.disconnect()
+                d.main.closed(reason)
+                for s in mut d.small { s.closed(reason) }
+            }
+            .File { id, status, body } => {
+                let n = window_of(id) ?? 0
+                if n == 0 { d.main.got_file(id,status,move body) } else if d.at(n) is .Some(i) { d.small[i].got_file(id,status,move body) }
+            }
+        }
+        if std.sys.Clock.now() - began > 4_000_000 { break }
+    }
+    if d.main.pump_remote(worker) { dirty = true }
+    if d.main.run_effects(worker) { dirty = true }
+    for s in mut d.small { if s.run_effects(worker) { dirty = true } }
+    dirty
+}
+
+/// Keeps the small windows in step with the main one. Says whether something on the screen changed.
+fn AllWindows.settle(mut d: AllWindows) -> bool {
+    let dirty = false
+    if std.mem.take(mut d.main.chrome.opening) is .Some((mode,chat)) { d.open(mode,chat); dirty = true }
+    let i: u64 = 0
+    while i < d.small.len() {
+        let id = d.small[i].active.clone()
+        d.small[i].copy_looks(d.main)
+        let away = d.small[i].root != d.main.root && d.small[i].mode != .Utility
+        if away != d.small[i].chrome.away {
+            d.small[i].chrome.away = away
+            if away { d.small[i].closed("") ; d.small[i].error = "" }
+            dirty = true
+        }
+        if d.small[i].mode == .Thread && id != "" {
+            if d.main.chrome.gone.contains(id) { d.small[i].active = ""; dirty = true }
+            else if d.main.chat_at(id) is .Some(at) && d.small[i].title != d.main.chats[at].title { d.small[i].title = d.main.chats[at].title.clone(); dirty = true }
+        }
+        if !d.small[i].chrome.unseen { i += 1; continue }
+        // The main window took the chat over, with the questions that wait in it.
+        if d.main.active == id && !away {
+            if d.main.prompt.is_none() && d.small[i].prompt.is_some() {
+                d.main.prompt = d.small[i].prompt.clone()
+                d.main.questions = d.small[i].questions.clone()
+            }
+            let _ = d.small.try_remove(i)
+            dirty = true
+            continue
+        }
+        if away || (!d.small[i].busy() && d.small[i].prompt.is_none()) { let _ = d.small.try_remove(i); continue }
+        if d.small[i].prompt is .Some(q) && q.ticket != d.small[i].chrome.asked { d.small[i].chrome.unseen = false; dirty = true }
+        i += 1
+    }
+    d.main.chrome.gone.clear()
+    dirty
+}
+
+fn AllWindows.start_jobs(mut d: AllWindows, requests: std.sync.Channel<WorkerInput>) {
+    d.main.start_jobs(requests)
+    for s in mut d.small { s.start_jobs(requests) }
+}
+
+fn AllWindows.finish_jobs(mut d: AllWindows, replies: std.sync.Channel<Completion>) -> bool {
+    let dirty = false
+    for _ in 0..4 {
+        let .Ok(result) = replies.try_recv() else { break }
+        dirty = true
+        let n = result.stamp()/SPAN
+        if n == 0 { d.main.accept_job(move result) } else if d.at(n) is .Some(i) { d.small[i].accept_job(move result) }
+    }
+    dirty
+}
+
+/// How long the loop may sleep, in thousandths of a second.
+fn AllWindows.pause(d: AllWindows) -> u64 {
+    let least = d.main.pause()
+    for s in d.small { if s.mode != .Utility { least = std.num.min(least,s.pause()) } }
+    least
+}
+
+priv fn State.pause(s: State) -> u64 {
+    if s.pdf.is_busy() { 8 }
+    else if s.word.has_work || s.word_busy() || s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 }
+    else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 }
+}
+
+/// Declares the windows that are open.
+fn shell(d: AllWindows, mut sh: ui.app.Shell<u64,Msg>) {
+    let name = window_name(d.main)
+    if d.main.remote.host != "" && d.main.link is .Open { name.push("   ·   Remote Access on") }
+    declare(mut sh,0,name,d.main.mode)
+    for s in d.small { if !s.chrome.unseen { declare(mut sh,s.chrome.window,window_name(s),s.mode) } }
+    sh.on_quit(.Quit)
+}
+
+priv fn window_name(s: State) -> str {
+    match s.mode { .Main | .Utility => "Cowork", .Quick => "Quick Chat", .Thread => if s.active == "" { "Chat unavailable" } else { shorten(s.page_title(),120) } }
+}
+
+priv fn declare(mut sh: ui.app.Shell<u64,Msg>, id: u64, name: str, mode: Mode) {
+    let size = match mode {
+        .Quick => ui.app.Size { w: 740.0, h: 490.0 }
+        .Thread => ui.app.Size { w: 896.0, h: 708.0 }
+        .Utility => ui.app.Size { w: 514.0, h: 578.0 }
+        .Main => ui.app.Size { w: 1200.0, h: 800.0 }
+    }
+    sh.window_with(id,name,ui.app.WindowSpec { kind: .Standard { initial_size: size, toolbar: .Unified {}, close: .Ask }, capacity: 8192 })
+    sh.on_close(.Quit)
+}
+
+fn draw_window(id: u64, d: AllWindows, mut v: ui.View<Msg>) {
+    if id == 0 { draw(d.main,mut v); return }
+    let .Some(i) = d.at(id) else { return }
+    if d.small[i].mode == .Utility { v.stack("window",ui.Box.fill()) { mut v => overview(d.main,mut v,d.main.paint()) } } else { draw(d.small[i],mut v) }
+}
+
+/// One turn of the event loop. It is `ui.app.Runner.next`, which does not say which window a message came from.
+fn turn(mut r: ui.app.Runner<u64,Msg>, mut d: AllWindows) -> bool needs { ui.WindowHost } {
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+    let tries: u8 = 0
+    r.sh.clear()
+    shell(d,mut r.sh)
+    r.reconcile_windows()
+    let pump = r.begin_pre_shell()
+    loop {
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if tries < 4 {
+                        tries += 1
+                        r.sh.clear()
+                        shell(d,mut r.sh)
+                        r.reconcile_windows()
+                        pump = r.begin_pre_shell()
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    pump = r.begin_step()
+                    if !(pump is .Done) { continue }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0 { r.sample_clock() }
+                pump = r.maybe_queue_quit()
+                if !(pump is .Done) { continue }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let id = r.slot_id(slot)
+                if r.take_slot(slot) is .Some(lent) {
+                    draw_window(id,d,mut lent.session.scene.draft)
+                    r.restore_slot(slot,move lent)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let id = if slot is .Some(i) { r.slot_id(i) } else { 0 }
+                let sink = r.begin_on_any(slot)
+                d.update(id,move msg,mut sink)
+                pump = r.end_on_any(slot,move sink)
+            }
+            .ShellChange { slot, info } => {
+                r.sh.begin_change_probe(r.slot_id(slot),info)
+                shell(d,mut r.sh)
+                pump = r.finish_shell_change(slot,info)
+            }
+        }
+    }
+    clean = true
+    !r.should_exit()
+}
+
+/// The bar of a small window, right of the window buttons. `room` is the width that its parts share.
+priv fn small_bar(mut v: ui.View<Msg>, q: Paint, body: |mut ui.View<Msg>, Paint, f32| -> ()) {
+    let left = std.num.max(window_controls(),0.0)+12.0
+    let room = std.num.max(0.0,v.width()-left-8.0)
+    let bg = fill(mut v,q.ground)
+    v.row("bar",ui.Box { h: .Fixed { pt: BAR }, style: bg, align: .Center, gap: if room < 150.0 { 2.0 } else if room < 200.0 { 4.0 } else { 8.0 }, pad: ui.Insets { left, right: 8.0 } }) { mut v => body(mut v,q,room) }
+    hairline(mut v,"under-bar",q)
+}
+
+fn chat_window_bar(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let project = if s.project_folder() { folder_title(s.root) } else { "" }
+    small_bar(mut v,p.on(p.well)) { mut v, q, room =>
+        if s.mode == .Quick {
+            if room >= 180.0 { symbol(mut v,"mark","side-sparkles",16.0,q.accent) }
+            caption(mut v,"title",if room < 136.0 { "Chat" } else { "Quick Chat" },q.text,14.0,1,false)
+            if project != "" && room >= 300.0 { caption(mut v,"project",shorten(project,((room-240.0)/6.6).to_u64()),q.dim,13.0,0,false) }
+            v.space()
+            glyph(mut v,q,"new","plus","New chat",false,.New)
+            glyph(mut v,q,"main","side-popout","Open in main window",false,.Window(.ToMain))
+            return
+        }
+        symbol(mut v,"mark","side-chat",16.0,q.accent)
+        caption(mut v,"title",if s.active == "" { "Chat unavailable" } else { s.page_title() },q.text,14.0,1,true)
+        if project != "" && room >= 400.0 { caption(mut v,"project",shorten(project,(room*0.28/6.6).to_u64()),q.dim,13.0,0,false) }
+        if room < 250.0 { glyph(mut v,q,"main","side-popout","Open in main window",false,.Window(.ToMain)) }
+        else { action(mut v,q,"main","Open in main",.Quiet,.Window(.ToMain)) }
+    }
+}
+
+/// Whether a small window has no chat to show, with the words for it.
+fn State.chat_missing(s: State) -> Option<str> {
+    if s.chrome.away { return .Some("This chat belongs to a project that is no longer open.") }
+    if s.mode == .Thread && s.active == "" { return .Some("This chat was deleted or is no longer available in this window.") }
+    .None
+}
+
+fn missing_chat(s: State, why: str, mut v: ui.View<Msg>, p: Paint) {
+    v.col("missing",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        empty_state(mut v,p,"state","side-chat",("Chat unavailable",why.clone())) { mut v => if s.chrome.away { action(mut v,p,"open","Open its project",.Soft,.Window(.ToMain)) } }
+    }
+}
+
+const RECENT: u64 = 6
+
+/// The project, the way to a new chat, and the newest chats.
+fn overview(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let busy: u64 = 0
+    for c in s.chats { if c.busy || s.busy_chat(c.id) { busy += 1 } }
+    let back = fill(mut v,p.bg)
+    v.col("overview",ui.Box { h: .Fill, style: back }) { mut v =>
+        small_bar(mut v,p) { mut v, q, room =>
+            if room >= 124.0 { symbol(mut v,"mark","side-sparkles",16.0,q.accent) }
+            caption(mut v,"title","Cowork",q.text,14.0,1,false)
+            if busy > 0 && room >= 210.0 { badge(mut v,q,"active","$busy active") }
+            v.space()
+            glyph(mut v,q,"main","side-popout","Open main window",false,.Window(.ToMain))
+        }
+        v.scroll("body",ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            let folder = if s.project_folder() { s.root.clone() } else if !s.projects.is_empty() { s.projects[0].clone() } else { "" }
+            if folder != "" {
+                let frame = surface(mut v,p,p.bg)
+                v.row("project",ui.Box { style: frame, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0,10.0) }) { mut v =>
+                    symbol(mut v,"icon","side-folder",18.0,p.dim)
+                    v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                        caption(mut v,"name",folder_title(folder),p.text,14.0,1,true)
+                        caption(mut v,"path",shorten(folder,240),p.dim,13.0,0,true)
+                    }
+                }
+            }
+            v.row("new",ui.Box { gap: 8.0 }) { mut v =>
+                action_icon(mut v,p,"chat","plus","New chat",.Primary,.Window(.Fresh))
+                action_icon(mut v,p,"quick","side-chat","Quick Chat",.Soft,.Window(.Quick))
+            }
+            v.row("head",ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"label","Recent conversations",p.dim,13.0,1,true) }
+            let shown: u64 = 0
+            v.col("recent",ui.Box { gap: 1.0 }) { mut v =>
+                for c in s.chats {
+                    if c.archived || shown == RECENT { continue }
+                    shown += 1
+                    recent_row(s,c,mut v,p)
+                }
+            }
+            if shown == 0 {
+                v.col("none",ui.Box { align: .Center, pad: ui.Insets { top: std.num.max(0.0,(v.vp().h-460.0)/2.0) } }) { mut v =>
+                    empty_state(mut v,p,"state","side-chat",("No recent conversations","Chats you start will show up here.")) { _ => }
+                }
+            }
+        }
+    }
+}
+
+priv fn recent_row(s: State, c: Chat, mut v: ui.View<Msg>, p: Paint) {
+    let style = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.row("chat-${c.id}",ui.Box { h: .Fixed { pt: ROW }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        v.on_click(.Window(.Open(c.id.clone())))
+        symbol(mut v,"icon","side-chat",16.0,p.dim)
+        caption(mut v,"label",chat_title(c),p.text,14.0,0,true)
+        if s.wants_input(c) { badge(mut v,p,"state","Waiting for input",.Warning) }
+        else if c.busy || s.busy_chat(c.id) { badge(mut v,p,"state","Running",.Accent) }
+    }
+}

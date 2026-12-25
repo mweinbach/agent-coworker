@@ -47,6 +47,7 @@ enum WordAction {
     Settle { verdict: doc_session.Verdict, edit: Option<u64> }
     ShowChange(u64)
     Zoom(PageZoom)
+    ZoomStep(bool)
     /// Shows or hides the comments and changes.
     Notes
     Dismiss
@@ -54,8 +55,6 @@ enum WordAction {
     /// Editing goes on although the author restricted it. Only the user can say so.
     Override(bool)
     File(WordFileStep)
-    /// Shows the file in Finder or its like.
-    Reveal
     /// The caret shows or hides, unless something happened since this was sent.
     Blink(u64)
     /// Gives the keyboard to where typing should go now.
@@ -99,6 +98,8 @@ struct WordEdit { from: u64, to: u64 }
 struct TableSize { rows: u64 = 0, columns: u64 = 0 }
 
 struct WordDoc {
+    /// Answers of the workspace name the document that they are for.
+    id: u64
     session: doc_session.Session
     fonts: drawing_text.TextFonts
     file: WordFile
@@ -151,6 +152,8 @@ enum WordWish { None, Clipboard(doc_session.Clip), Paste(bool), Picture, Open(st
 struct WordView {
     /// At most one.
     doc: Vec<WordDoc> = []
+    /// Those of other tabs, by their paths.
+    parked: std.BTreeMap<str,WordParked> = std.BTreeMap.new()
     todo: Vec<WordAction> = []
     /// The size of the pane for the pages, and the pixels for a point there.
     pane: ui.Size = ui.Size { w: 0.0, h: 0.0 }
@@ -259,7 +262,6 @@ fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFil
         match move a {
             .File(step) => s.word_file(move step)
             .Focus(on) => { s.word.is_focused = on; if !on && !s.word.doc.is_empty() { s.word.doc[0].composing = "" } }
-            .Reveal => if s.preview.path != "" { s.effects.push(.Reveal(s.preview.path.clone())) }
             .Point { x, y, at } => {
                 if s.word.doc.is_empty() { continue }
                 s.word.doc[0].point_at(x,y)
@@ -367,7 +369,7 @@ priv fn WordDoc.link_here(d: WordDoc) -> WordWish {
 priv fn WordAction.only_reads(a: WordAction) -> bool {
     if a is .Find(step) { return !(step is .Replace | .ReplaceAll) }
     a is .Key { .. } | .Press { .. } | .Drag { .. } | .Release | .Scroll { .. } | .ScrollTo(_) | .Copy | .OpenLink | .ShowChange(_)
-        | .Zoom(_) | .Notes | .Dismiss | .Field { .. } | .Comment(.Show(_))
+        | .Zoom(_) | .ZoomStep(_) | .Notes | .Dismiss | .Field { .. } | .Comment(.Show(_))
 }
 
 /// Does one thing. A refused change leaves the document as it was and says why.
@@ -385,7 +387,10 @@ priv fn WordDoc.run(mut d: WordDoc, move a: WordAction, clip: Option<doc_session
 }
 
 fn WordDoc.refuse(mut d: WordDoc, message: str, kind: doc_edit.ErrorKind) {
-    d.problem = shorten(message,400)
+    // The engine speaks to agents too, who have to ask. The user has the buttons for it above.
+    let end = if kind == .Restricted { message.find(" The restrictions can be overridden") ?? message.len() } else { message.len() }
+    let words: str = message[..end].clone()
+    d.problem = shorten(words,400)
     d.is_refused = kind == .Restricted
 }
 
@@ -448,6 +453,12 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
         .Settle { verdict, edit } => { let ids = d.ids_of(edit); d.session.settle_changes(verdict,ids)? }
         .ShowChange(i) => if i < d.changes.len() && d.session.change_spot(d.changes[i]) is .Some(spot) { d.session.select(spot); d.reveals = true }
         .Zoom(zoom) => { d.view.zoom = zoom; d.reveals = d.is_editable }
+        .ZoomStep(closer) => {
+            let now = d.zoom_percent()
+            let to = now
+            if closer { for n in ZOOMS { if n > now { to = n; break } } } else { for n in ZOOMS { if n < now { to = n } } }
+            if to != now { d.view.zoom = .Percent(to) }
+        }
         .Notes => d.notes_choice = .Some(!d.shows_notes())
         .Dismiss => { d.problem = ""; d.is_refused = false }
         .Field { field, value } => d.enter(field,move value)
@@ -456,7 +467,7 @@ priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_sessio
             d.problem = ""
             d.is_refused = false
         }
-        .Focus(_) | .File(_) | .Point { .. } | .Reveal | .Blink(_) | .Refocus => {}
+        .Focus(_) | .File(_) | .Point { .. } | .Blink(_) | .Refocus => {}
     }
     .None
 }
@@ -573,8 +584,8 @@ priv fn WordDoc.chord(mut d: WordDoc, c: u32, m: ui.Mods) -> WordWish needs { dr
 }
 
 /// Pastes what was copied here with everything in it, as long as the clipboard still holds it.
-priv fn WordDoc.paste(mut d: WordDoc, text: str, is_plain: bool, clip: Option<doc_session.Clip>) fails { doc_session.Error } {
-    let text = text.replace("\r\n","\n")
+priv fn WordDoc.paste(mut d: WordDoc, copied: str, is_plain: bool, clip: Option<doc_session.Clip>) fails { doc_session.Error } {
+    let text = copied.replace("\r\n","\n")
     if text == "" { return }
     if !is_plain && clip is .Some(own) && own.is_on_clipboard(text,own.html_text()) {
         if d.session.paste(own)? is .Some(note) { d.problem = note.clone() }
@@ -681,11 +692,11 @@ priv fn WordDoc.find_step(mut d: WordDoc, step: WordFindStep) needs { drawing_fo
 
 /// The address that somebody meant: with `https://` or `mailto:` when they left it out.
 fn whole_address(typed: str) -> str {
-    let typed = typed.trim()
-    if typed == "" { return "none" }
-    for start in ["#","mailto:","http://","https://"] { if typed.starts_with(start) { return typed } }
-    if typed.contains("@") && !typed.contains("/") { return "mailto:$typed" }
-    "https://$typed"
+    let link = typed.trim()
+    if link == "" { return "none" }
+    for start in ["#","mailto:","http://","https://"] { if link.starts_with(start) { return link } }
+    if link.contains("@") && !link.contains("/") { return "mailto:$link" }
+    "https://$link"
 }
 
 priv fn WordDoc.link_step(mut d: WordDoc, step: WordLinkStep) fails { doc_session.Error } {

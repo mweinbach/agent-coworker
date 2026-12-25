@@ -39,7 +39,7 @@ fn State.load_office_scene(mut s: State, name: str) {
 test "edited office files reopen with marks and formulas intact" {
     for name in ["slides-editor","sheet-editor","comparison-csv"] {
         let s = fixture(name)
-        assert s.screen is .Preview
+        assert s.file_shown()
         assert s.preview.fields.len() > 1
         assert s.preview.fields[0].page == 0
         let first = s.preview.fields[0].value.clone()
@@ -78,4 +78,3 @@ fn sample_pdf() -> str {
     }
     "${file}${xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${file.len()}\n%%EOF\n"
 }
-

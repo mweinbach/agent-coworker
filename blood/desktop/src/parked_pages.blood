@@ -1,0 +1,122 @@
+/// The Word documents and PDFs of tabs that don't show. They wait here with their edits, their undo steps and their place,
+/// next to the plain documents in [[Chrome.parked]]. The pages on screen have one of each at most.
+namespace desktop
+
+struct WordParked { doc: WordDoc, file: WordFiles, todo: Vec<WordAction> }
+
+/// Whether a file is on its way to the disk. Its tab stays until that is over.
+fn State.is_saving(s: State) -> bool {
+    s.saving.is_some() || s.word.file.saving.is_some() || s.word.retry.is_some() || (s.pdf_open() && s.pdf.doc[0].is_saving)
+}
+
+/// Puts the pages of the open file aside, or closes them. False if nothing is kept.
+fn State.park_pages(mut s: State, keeps: bool) -> bool {
+    if s.word_shows() {
+        if !keeps || !s.word_open() { s.close_word(); return false }
+        s.word.release_paper()
+        let doc = s.word.doc.pop() ?? return false
+        doc.press = .None
+        doc.composing = ""
+        let file = std.mem.replace(mut s.word.file,WordFiles {})
+        file.asked = .None
+        file.leave = .None
+        s.word.is_focused = false
+        let path = doc.file.path.clone()
+        s.word.parked.insert(path,WordParked { doc: move doc, file: move file, todo: std.mem.take(mut s.word.todo) })
+        return true
+    }
+    if s.pdf_open() {
+        if !keeps { s.close_pdf(); return false }
+        s.pdf.release_strips()
+        let doc = s.pdf.doc.pop() ?? return false
+        doc.press = .None
+        doc.leave = .None
+        let path = doc.path.clone()
+        s.pdf.parked.insert(path,move doc)
+        return true
+    }
+    keeps
+}
+
+/// Shows the pages of a file that were put aside.
+fn State.unpark_pages(mut s: State, path: str) {
+    if s.word.parked.remove(path) is .Some(d) {
+        let WordParked { doc, file, todo } = move d
+        s.word.doc.push(move doc)
+        s.word.file = move file
+        s.word.todo = move todo
+    }
+    if s.pdf.parked.remove(path) is .Some(d) { s.pdf.doc.push(move d) }
+}
+
+/// Closes the pages of a file, wherever they are.
+fn State.forget_pages(mut s: State, path: str) {
+    let _ = s.word.parked.remove(path)
+    if s.pdf.parked.remove(path) is .Some(d) { s.pdf.jobs.push(PdfJob { doc: d.id, ask: .Close }) }
+    if s.preview.path == path { s.close_word(); s.close_pdf() }
+}
+
+fn State.close_all_pages(mut s: State) {
+    s.close_word()
+    s.close_pdf()
+    s.word.parked.clear()
+    for path in s.pdf.parked.keys_cloned() { s.forget_pages(path) }
+}
+
+/// A file has a new name on the disk.
+fn State.rename_pages(mut s: State, old: str, new: str) {
+    if s.word_open() && s.word.doc[0].file.path == old { s.word.doc[0].file.path = new.clone() }
+    if s.word.parked.remove(old) is .Some(d) { d.doc.file.path = new.clone(); s.word.parked.insert(new.clone(),move d) }
+    if s.pdf_open() && s.pdf.doc[0].path == old { s.pdf.doc[0].path = new.clone() }
+    if s.pdf.parked.remove(old) is .Some(d) { d.path = new.clone(); s.pdf.parked.insert(new.clone(),move d) }
+}
+
+/// Another program or an agent wrote a file of the workspace.
+fn State.changed_on_disk(mut s: State, path: str, hash: str) {
+    if path == "" || hash == "" { return }
+    if s.word_open() && s.word.doc[0].file.path == path { s.word_changed_on_disk(hash); return }
+    if s.pdf_open() && s.pdf.doc[0].path == path { s.pdf_changed_on_disk(hash); return }
+    let is_dirty = s.chrome.parked.get_view(path) is .Some(d) && d.dirty
+    if s.word.parked.remove(path) is .Some(d) {
+        let is_same = d.doc.file.hash == hash
+        if !is_same { d.file.is_stale = true; d.file.error = "$CHANGED_ON_DISK" }
+        s.word.parked.insert(path.clone(),move d)
+        if is_same || is_dirty { return }
+    } else if s.pdf.parked.remove(path) is .Some(d) {
+        let is_same = d.hash == hash
+        if !is_same { d.is_stale = true }
+        s.pdf.parked.insert(path.clone(),move d)
+        if is_same || is_dirty { return }
+    } else { return }
+    // It is read again when its tab shows.
+    let _ = s.chrome.parked.remove(path)
+    s.forget_pages(path)
+}
+
+/// Whether the file that was read again is the one that shows. Edits stay when it is another one by now.
+fn State.shows_same_pages(mut s: State, path: str, bytes: [u8]) -> bool {
+    if s.word_open() && s.word.doc[0].file.path == path && !s.word.file.is_reloading {
+        if sha_name(bytes) == s.word.doc[0].file.hash { return true }
+        if !s.word.doc[0].is_dirty() { return false }
+        s.word.file.is_stale = true
+        s.word.file.error = "$CHANGED_ON_DISK"
+        return true
+    }
+    if s.pdf_open() && s.pdf.doc[0].path == path && !s.pdf.doc[0].is_reloading {
+        if sha_name(bytes) == s.pdf.doc[0].hash { return true }
+        s.pdf.doc[0].is_stale = s.pdf.doc[0].is_dirty()
+        return s.pdf.doc[0].is_stale
+    }
+    false
+}
+
+/// The file could not be read again, so the pages stay as they are.
+fn State.stop_reloading(mut s: State) {
+    s.word.file.is_reloading = false
+    if s.pdf_open() { s.pdf.doc[0].is_reloading = false }
+}
+
+/// The message that saves the open file.
+fn State.save_message(s: State) -> Msg {
+    if s.pdf_open() { .Pdf(.Save { overwrites: false }) } else if s.word_open() { .Word(.File(.Save)) } else { .SaveCopy }
+}

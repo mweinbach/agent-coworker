@@ -77,7 +77,7 @@ priv fn State.pdf_scene_does(mut s: State, name: str, step: u64) -> bool {
         ("pdf-leave",2) => s.pdf_action(.Rotate)
         ("pdf-leave",3) => s.pdf_action(.Close)
         ("pdf-changed",2) => s.pdf_action(.Rotate)
-        ("pdf-changed",3) => { let path = s.preview.path.clone(); s.pdf_changed_on_disk(path,"another") }
+        ("pdf-changed",3) => s.changed_on_disk(s.preview.path.clone(),"another")
         _ => return false
     }
     true

@@ -62,11 +62,12 @@ struct WordFile {
 }
 
 /// What happens once the changes are saved or dropped.
-enum WordLeave { Done, Close, Reload, Open(str) }
+@derive(Copy)
+enum WordLeave { Done, Close, Reload }
 
 /// Why the workspace was asked for the file.
 @derive(Copy,Eq)
-enum WordAsk { Edit, Reload, Compare }
+enum WordAsk { Edit, Compare }
 
 @derive(Copy,Eq)
 struct WordSaving { stamp: u64, revision: u64, number: u64 }
@@ -81,6 +82,8 @@ struct WordFiles {
     error: str = ""
     /// The file is another one on disk now.
     is_stale: bool = false
+    /// The file is being read again to replace this one, with its edits.
+    is_reloading: bool = false
     locked: Option<WordLocked> = .None
 }
 
@@ -184,11 +187,18 @@ fn State.word_busy(s: State) -> bool { s.word.file.asked.is_some() || s.word.fil
 
 fn State.show_word(mut s: State, move opened: WordOpened) {
     let WordOpened { session, fonts, file } = move opened
-    s.close_word()
-    s.close_pdf()
-    s.preview = Document { path: file.path.clone(), kind: .Word }
-    s.word.doc.push(WordDoc { session: move session, fonts: move fonts, file: move file, paper: Paper.new() })
-    s.screen = .Preview
+    s.replace_preview(Document { path: file.path.clone(), kind: .Word })
+    s.serial += 1
+    s.word.doc.push(WordDoc { id: s.serial, session: move session, fonts: move fonts, file: move file, paper: Paper.new() })
+}
+
+/// Puts the open file aside for another one, or replaces it when it is the same file.
+fn State.replace_preview(mut s: State, move d: Document) {
+    if s.preview.path == d.path { s.close_word(); s.close_pdf() } else { s.park() }
+    s.preview = move d
+    s.query.set("")
+    s.edit.set("")
+    s.file_opened()
 }
 
 /// The pictures of the pages go away with the next upload.
@@ -196,9 +206,14 @@ fn State.close_word(mut s: State) {
     s.word.file = WordFiles {}
     s.word.is_focused = false
     if s.word.doc.is_empty() { return }
-    s.word.doc[0].paper.clear()
-    s.word.unused = std.mem.take(mut s.word.doc[0].paper.unused)
+    s.word.release_paper()
     s.word.doc.clear()
+}
+
+/// Lets go of the drawn pages. The window drops their pictures at its next turn.
+fn WordView.release_paper(mut w: WordView) {
+    w.doc[0].paper.clear()
+    w.unused.append_move(std.mem.take(mut w.doc[0].paper.unused))
 }
 
 /// Puts a newer version of the file in place of the open one, and keeps the place on the page.
@@ -214,6 +229,7 @@ priv fn State.renew_word(mut s: State, move opened: WordOpened) {
     s.word.doc[0].came_with_changes = s.word.doc[0].came_with_changes || !s.word.doc[0].session.changes().is_empty()
     s.word.doc[0].read_at = .None
     s.word.file.is_stale = false
+    s.word.file.is_reloading = false
     s.word.file.error = ""
 }
 
@@ -228,7 +244,7 @@ fn State.word_status(mut s: State) {
 priv fn State.ask_word(mut s: State, why: WordAsk) {
     if s.word.doc.is_empty() || s.word.file.asked.is_some() { return }
     let data = loose.object([("cwd",loose.text(s.root)),("path",loose.text(s.word.doc[0].file.path)),("includeFile",loose.flag(true))])
-    if s.issue(WORD_OPEN,data,"","${why == .Compare}") { s.word.file.asked = .Some((s.serial,why)) }
+    if s.issue(WORD_OPEN,data,"","${s.word.doc[0].id}") { s.word.file.asked = .Some((s.serial,why)) }
 }
 
 fn State.word_file(mut s: State, move step: WordFileStep) needs { drawing_fonts.FontFiles } {
@@ -245,7 +261,11 @@ fn State.word_file(mut s: State, move step: WordFileStep) needs { drawing_fonts.
         .Reload => s.leave_word(.Reload)
         .Save => s.save_word()
         .SaveAs => if !s.word_busy() { s.effects.push(.WordSaveAs) }
-        .SaveTo(path) => { s.word.doc[0].file.is_asking = false; s.pack_word(path,0) }
+        .SaveTo(path) => {
+            s.word.doc[0].file.is_asking = false
+            if s.chrome.parked.get_view(path) is .Some(d) && d.dirty { s.word.file.error = "${folder_title(path)} is open in another tab with unsaved changes. Choose another name." }
+            else { s.pack_word(path,0) }
+        }
         .Macros(keeps) => {
             s.word.doc[0].file.is_asking = false
             s.word.doc[0].file.keeps_macros = keeps
@@ -282,31 +302,28 @@ priv fn WordView.begin_editing(mut w: WordView) {
 /// Asks first when changes would be lost.
 fn State.leave_word(mut s: State, move next: WordLeave) {
     let has_edits = !s.word.doc.is_empty() && (s.word.doc[0].is_dirty() || s.word.file.saving.is_some())
-    if has_edits { s.word.file.leave = .Some(move next); s.screen = .Preview; return }
+    if has_edits { s.word.file.leave = .Some(next); s.file_opened(); return }
     s.finish_leaving(move next)
 }
 
 priv fn State.finish_leaving(mut s: State, move next: WordLeave) {
     match move next {
         .Done => {
-            // Dropped changes go away with the version from disk.
-            if s.word.doc[0].is_dirty() { s.reopen_word(); return }
             s.word.doc[0].is_editable = false
+            // Dropped changes go away with the version from disk.
+            if s.word.doc[0].is_dirty() { s.reopen_word() }
             s.word.doc[0].draft = .None
             s.word.doc[0].link = .None
         }
-        .Close => { s.close_word(); s.forget_preview() }
+        .Close => s.forget_preview()
         .Reload => s.reopen_word()
-        .Open(path) => { s.close_word(); s.preview = Document {}; s.open_file(path) }
     }
 }
 
 priv fn State.reopen_word(mut s: State) {
-    let path = s.preview.path.clone()
-    s.preview.dirty = false
-    s.close_word()
-    s.preview = Document {}
-    s.open_file(path)
+    s.fetch_file(s.preview.path.clone())
+    s.word.file.is_reloading = s.browser.busy
+    if !s.browser.busy { s.word.file.error = "Reconnect to the workspace to read this file again." }
 }
 
 priv fn State.save_word(mut s: State) needs { drawing_fonts.FontFiles } {
@@ -337,6 +354,7 @@ fn State.pack_word(mut s: State, target: str, number: u64) needs { drawing_fonts
         s.word.file.error = "This file is larger than 28 MB, which is too large to save here. Remove or shrink some pictures."
         return
     }
+    // The workspace compares the contents only.
     let version = s.word.doc[0].file.version.clone() ?? protocol.FileVersion { modified_at_ms: 0.0, change_time_ms: 0.0, size: 0, fingerprint: s.word.doc[0].file.hash.clone() }
     let .Ok(known) = try std.json.Value.parse(wire.encode(version)) else { return }
     let params: Vec<(str,std.json.Value)> = [
@@ -345,7 +363,7 @@ fn State.pack_word(mut s: State, target: str, number: u64) needs { drawing_fonts
     ]
     if target != "" { params.push(("saveAs",loose.text(target))) }
     let revision = s.word.doc[0].session.revision()
-    if !s.issue(WORD_SAVE,loose.object(params),"","") { s.word.file.leave = .None; return }
+    if !s.issue(WORD_SAVE,loose.object(params),"","${s.word.doc[0].id}") { s.word.file.leave = .None; return }
     s.word.file.error = ""
     s.word.file.saving = .Some(WordSaving { stamp: s.serial, revision, number })
 }
@@ -359,7 +377,11 @@ fn State.read_word(mut s: State, move read: WordRead) {
 
 fn is_word_rpc(p: Pending) -> bool { p.method == WORD_OPEN || p.method == WORD_SAVE }
 
+/// Whether an answer is about the open document. One that was closed or put aside no longer waits for it.
+priv fn State.is_for_word(s: State, p: Pending) -> bool { s.word_open() && p.value == "${s.word.doc[0].id}" }
+
 fn State.word_failed(mut s: State, p: Pending, message: str) {
+    if !s.is_for_word(p) { return }
     let words = if message == "" { "The workspace could not edit this document." } else { shorten(message,400) }
     if p.method == WORD_OPEN {
         // Looking whether the file is another one now can go wrong. The next save says so.
@@ -375,8 +397,8 @@ fn State.word_failed(mut s: State, p: Pending, message: str) {
 }
 
 fn State.word_result(mut s: State, p: Pending, v: std.json.Value) {
-    if s.word.doc.is_empty() { return }
-    let reply = wire.decode<protocol.OfficeOpenResult>(v) catch { _ => { s.word_failed(p,"Could not read the editable document from this workspace."); return } }
+    if !s.is_for_word(p) { return }
+    let .Ok(reply) = try wire.decode<protocol.OfficeOpenResult>(v) else { s.word_failed(p,"Could not read the editable document from this workspace."); return }
     if p.method == WORD_OPEN { s.word_read(p,move reply) } else { s.word_saved(p,move reply) }
 }
 
@@ -421,18 +443,19 @@ priv fn State.word_saved(mut s: State, p: Pending, move reply: protocol.OfficeOp
     s.word.file.error = ""
     if path != before {
         s.info = if was_copy { "Saved as ${folder_title(path)}. ${folder_title(before)} stays as it was." } else { "Saved as ${folder_title(path)}." }
-        s.browser.self_refresh = true
+        // The new file takes the place of an older one with the same name.
+        s.remove_tab(.File(path.clone()))
+        s.move_file_tab(before,path)
+        s.reread_files()
     }
     s.word_status()
     // Typing went on while the file was being saved.
     if s.word.doc[0].is_dirty() { s.word.file.leave = .None; return }
-    if std.mem.take(mut s.word.file.leave) is .Some(next) { s.finish_leaving(next.clone()) }
+    if std.mem.take(mut s.word.file.leave) is .Some(next) { s.finish_leaving(next) }
 }
 
-/// Another program or an agent wrote a file of the workspace.
-fn State.word_changed_on_disk(mut s: State, p: std.json.Value) {
-    if s.word.doc.is_empty() || string(p,"path") != s.word.doc[0].file.path { return }
-    if string(get(p,"version"),"fingerprint") == s.word.doc[0].file.hash || s.word_busy() { return }
+fn State.word_changed_on_disk(mut s: State, hash: str) {
+    if hash == s.word.doc[0].file.hash || s.word_busy() { return }
     if s.word.doc[0].is_dirty() { s.word.file.is_stale = true; s.word.file.error = "$CHANGED_ON_DISK"; return }
     s.ask_word(.Compare)
 }
@@ -444,16 +467,26 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
         s.browser.busy = false
         match move result {
             .Opened(opened) => {
-                if s.preview.dirty { s.error = "Save or discard your changes before changing files."; return }
+                if s.word_open() && s.word.doc[0].file.path == opened.file.path {
+                    if s.word.doc[0].is_dirty() && !s.word.file.is_reloading { s.word.file.is_stale = true; s.word.file.error = "$CHANGED_ON_DISK"; return }
+                    s.renew_word(move opened)
+                    return
+                }
+                if s.is_saving() { s.error = "Finish saving before opening another file."; return }
                 s.show_word(move opened)
             }
             .Locked(locked) => {
-                s.close_word()
-                s.preview = Document { path: locked.path.clone(), kind: .Word }
+                if s.word_open() && s.word.doc[0].file.path == locked.path {
+                    s.word.file.is_reloading = false
+                    s.word.file.is_stale = true
+                    s.word.file.error = "Another program changed this file. It has a password now."
+                    return
+                }
+                if s.is_saving() { s.error = "Finish saving before opening another file."; return }
+                s.replace_preview(Document { path: locked.path.clone(), kind: .Word })
                 s.word.file.locked = .Some(move locked)
-                s.screen = .Preview
             }
-            .Failed(message) => s.error = message
+            .Failed(message) => { s.stop_reloading(); s.error = message }
         }
         return
     }

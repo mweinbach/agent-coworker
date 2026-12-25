@@ -1,0 +1,292 @@
+/// The frame around the pages: how wide its parts are, what the sidebar shows, the notices at the bottom and the sheets on top.
+namespace desktop
+
+const SIDE_WIDTH: f32 = 268.0
+const SIDE_MIN: f32 = 210.0
+const SIDE_MAX: f32 = 420.0
+
+struct Chrome {
+    side_width: f32 = 268.0,
+    /// The server's name for the open folder, which sections belong to.
+    space: str = "",
+    sections: Vec<ChatSection> = [],
+    /// Sections of the sidebar and folders that are folded.
+    folded: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+    asks_only: bool = false,
+    renaming: str = "",
+    changes: Vec<ChatChange> = [],
+    /// The chat that memory is made from.
+    remembering: str = "",
+    /// The chats of folders that were open before. The server only knows those of the open one.
+    elsewhere: std.BTreeMap<str,Vec<Chat>> = std.BTreeMap.new(),
+    toasts: Vec<Toast> = [],
+    sheet: Sheet = .None,
+    /// The folder that the search looks in, where "" is the chats without one.
+    scope: Option<str> = .None,
+    /// The size of everything in the window, in thousandths, and what the window has now.
+    scale: i32 = 1000,
+    scale_now: i32 = 1000,
+    /// Seconds since 1970, for ages. The event loop keeps it.
+    now: u64 = 0,
+    /// The tabs of the right column, the one that shows, and its widths. A file gets its own.
+    rail: Vec<RailTab> = [.Files],
+    tab: RailTab = .Files,
+    rail_width: f32 = 340.0,
+    file_width: f32 = 0.0,
+    /// The right column lies over a narrow window.
+    rail_over: bool = false,
+    /// The documents of the file tabs that don't show.
+    parked: std.BTreeMap<str,Document> = std.BTreeMap.new(),
+    breakdown: bool = false,
+    facts: Facts = Facts {},
+    /// The message of `State.error` or `State.info` that shows, and when it goes away.
+    said: str = "",
+    said_until: u64 = 0,
+    /// The number of a small window. The main one is 0.
+    window: u64 = 0,
+    /// It closed during a turn, and the number of the question that it had then.
+    unseen: bool = false,
+    asked: u64 = 0,
+    /// The main window went on to another project.
+    away: bool = false,
+    /// A small window to open, and quick chat to open once the server is there.
+    opening: Option<(Mode,str)> = .None,
+    then_quick: bool = false,
+    /// Chats that were deleted since the small windows last looked.
+    gone: Vec<str> = [],
+    /// Whether the system-wide shortcut opens quick chat.
+    quick_key: bool = true,
+}
+
+enum ChromeAction {
+    SideWidth(f32), WidthDone,
+    AsksOnly, Fold(str),
+    Rename(str), RenameDone, RenameCancel,
+    Change(str,ChangeKind,str), Remember(str),
+    Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), AskTrash(str),
+    CloseToast(str), Undo(str),
+    CloseSheet, Scope(Option<str>), FollowLink, AskDelete(str), AskSection(str), MakeSection, DropSection(str), ToTrash(str),
+    Scale(i32), Command(str), OpenWindow(str), QuickWindow, Overview, QuickKey,
+}
+
+/// A notice at the bottom of the window.
+struct Toast {
+    key: str, title: str, about: str = "", tone: Hue = .Plain,
+    /// The chat that "Undo" takes out of the archive.
+    undo: str = "",
+    /// When it goes away, in seconds since 1970. An error stays longer.
+    until: u64 = 0,
+}
+
+const MAX_TOASTS: u64 = 5
+const MIN_SCALE: i32 = 800
+const MAX_SCALE: i32 = 1600
+
+/// What the window looks like next time.
+fn Chrome.saved(c: Chrome) -> std.json.Value {
+    let folded: Vec<std.json.Value> = []
+    for name in c.folded.keys_cloned() { folded.push(loose.text(name)) }
+    loose.object([("side",number(c.side_width.to_u64())),("rail",number(c.rail_width.to_u64())),("file",number(c.file_width.to_u64())),("scale",number(c.scale.to_u64())),("quickKey",loose.flag(c.quick_key)),("folded",loose.list(folded))])
+}
+
+fn Chrome.restore(mut c: Chrome, v: std.json.Value) {
+    c.side_width = std.num.clamp((loose.count_at(v,"side") ?? 268).to_f32(),SIDE_MIN,SIDE_MAX)
+    c.rail_width = std.num.clamp((loose.count_at(v,"rail") ?? 340).to_f32(),RAIL_MIN,RAIL_MAX)
+    c.file_width = std.num.min(4000.0,(loose.count_at(v,"file") ?? 0).to_f32())
+    c.scale = std.num.clamp(std.num.min(loose.count_at(v,"scale") ?? 1000,4000).to_i32(),MIN_SCALE,MAX_SCALE)
+    c.quick_key = get(v,"quickKey").as_bool() ?? true
+    if get(v,"folded") is .List { items } {
+        for i in 0..std.num.min(items.len(),512) { if items[i].as_str() is .Some(name) { c.folded.insert(name.clone(),true) } }
+    }
+}
+
+/// Messages that leave an open sheet where it is. The others close it.
+fn State.sheet_keeps(_s: State, msg: Msg) -> bool {
+    msg is .Chrome(_) | .Popup(_) | .Text { .. } | .StepResult(_) | .ChooseResult(_) | .Error(_) | .Dismiss | .Refresh
+}
+
+/// Pages of the first window that now lie over it or beside the chat. Says whether this was one.
+fn State.shows_in_frame(mut s: State, page: Page) -> bool {
+    match page {
+        .Search => { s.open_sheet(.Search); true }
+        .Palette => { s.open_sheet(.Palette); true }
+        .Files => { if !s.project_folder() { return false }; s.screen = .Chat; s.act(.Rail(.Show(.Files))); true }
+        .Preview => { if s.preview.path != "" { s.file_opened() }; true }
+        .Activity | .Progress => { s.screen = .Chat; if s.asks() > 0 { s.side = true; s.chrome.asks_only = true } else { s.act(.Rail(.Show(.Context))) }; true }
+        _ => false
+    }
+}
+
+fn State.toast(mut s: State, move t: Toast) {
+    let stay: u64 = if t.tone == .Bad { 12 } else if t.undo != "" { 8 } else { 5 }
+    t.until = s.chrome.now+stay
+    s.close_toast(t.key)
+    if s.chrome.toasts.len() >= MAX_TOASTS { let _ = s.chrome.toasts.try_remove(0) }
+    s.chrome.toasts.push(move t)
+}
+
+priv fn State.close_toast(mut s: State, key: str) {
+    for i in 0..s.chrome.toasts.len() { if s.chrome.toasts[i].key == key { let _ = s.chrome.toasts.try_remove(i); return } }
+}
+
+/// Moves the clock and takes old notices away. Says whether something on the screen changed.
+fn State.tick(mut s: State, now: u64) -> bool {
+    s.chrome.now = now
+    let old: Vec<str> = []
+    for t in s.chrome.toasts { if t.until <= now { old.push(t.key.clone()) } }
+    for key in old { s.close_toast(key) }
+    let words = "${s.error}${s.info}"
+    if words != s.chrome.said {
+        s.chrome.said = move words
+        s.chrome.said_until = now+12
+    } else if words != "" && now >= s.chrome.said_until && s.link == .Open && s.shows_toasts() {
+        s.error = ""
+        s.info = ""
+        s.chrome.said = ""
+        return true
+    }
+    !old.is_empty()
+}
+
+fn State.chrome_action(mut s: State, move action: ChromeAction) {
+    match move action {
+        .SideWidth(w) => s.chrome.side_width = std.num.clamp(w,SIDE_MIN,SIDE_MAX)
+        .WidthDone => s.effects.push(.Remember)
+        .AsksOnly => s.chrome.asks_only = !s.chrome.asks_only
+        .Fold(name) => {
+            if s.chrome.folded.contains(name) { let _ = s.chrome.folded.remove(name) } else { s.chrome.folded.insert(name.clone(),true) }
+        }
+        .Rename(id) => if s.chat_at(id) is .Some(at) {
+            s.chrome.renaming = id.clone()
+            s.rename.set(s.chats[at].title)
+        }
+        .RenameDone => {
+            let id = std.mem.replace(mut s.chrome.renaming,"")
+            let title = shorten(s.rename.value.trim(),500)
+            if title != "" && s.chat_at(id) is .Some(at) && s.chats[at].title != title { s.change_chat(id,.Title,title) }
+        }
+        .RenameCancel => s.chrome.renaming = ""
+        .Change(id,kind,value) => { s.chrome.sheet = .None; s.change_chat(id,kind,value) }
+        .Remember(id) => s.make_memory(id)
+        .Elsewhere(path,id) => {
+            if path == "" { s.act(.QuickSpace) } else { s.change_project(path,false) }
+            if s.root == path { s.select(id) }
+        }
+        .MoveProject(path,down) => s.move_project(path,down)
+        .Reveal(path) => s.effects.push(.Reveal(path))
+        .OpenOutside(path) => if allowed(s.root,path) { s.effects.push(.OpenFile(path)) }
+        .AskTrash(path) => if allowed(s.root,path) && path != s.root { s.open_sheet(.Trash(path)) }
+        .CloseToast(key) => s.close_toast(key)
+        .CloseSheet => { s.chrome.sheet = .None; s.query.set("") }
+        .Scope(path) => { s.chrome.scope = move path; s.highlighted = 0 }
+        .FollowLink => if std.mem.replace(mut s.chrome.sheet,.None) is .Link(url) { s.effects.push(.OpenUrl(url)) }
+        .AskDelete(id) => if s.chat_at(id) is .Some(at) { let title = shorten(chat_title(s.chats[at]),120); s.open_sheet(.Delete(id,title)) }
+        .AskSection(id) => { s.rename.set(""); s.open_sheet(.Section(id)) }
+        .MakeSection => if !s.rename.value.trim_view().is_empty() {
+            if std.mem.replace(mut s.chrome.sheet,.None) is .Section(id) { let name = s.rename.value.clone(); s.make_section(name,id) }
+        }
+        .DropSection(id) => s.drop_section(id)
+        .ToTrash(path) => { s.chrome.sheet = .None; s.effects.push(.Trash(path)) }
+        .Scale(step) => {
+            s.chrome.scale = if step == 0 { 1000 } else { std.num.clamp(s.chrome.scale+100*step,MIN_SCALE,MAX_SCALE) }
+            s.effects.push(.Remember)
+        }
+        .Command(name) => { s.draft.set(name); s.run_command(name) }
+        .OpenWindow(id) => s.chrome.opening = .Some((.Thread,id))
+        .QuickWindow => s.chrome.opening = .Some((.Quick,""))
+        .Overview => s.chrome.opening = .Some((.Utility,""))
+        .QuickKey => { s.chrome.quick_key = !s.chrome.quick_key; s.effects.push(.Remember) }
+        .Undo(id) => { s.close_toast("archived $id"); s.change_chat(id,.Archived,"false") }
+    }
+}
+
+priv fn State.move_project(mut s: State, path: str, down: bool) {
+    let n = s.projects.len()
+    for i in 0..n {
+        if s.projects[i] != path { continue }
+        if (down && i+1 == n) || (!down && i == 0) { return }
+        let to = if down { i+1 } else { i-1 }
+        let other = s.projects[to].clone()
+        s.projects[to] = path.clone()
+        s.projects[i] = move other
+        s.effects.push(.Remember)
+        return
+    }
+}
+
+/// How long ago, as in "5m", "2h", "3d", "2w", "4mo" and "1y".
+fn age(then: u64, now: u64) -> str {
+    if then == 0 || now == 0 { return "" }
+    let mins = now.saturating_sub(then)/60
+    if mins == 0 { return "now" }
+    if mins < 60 { return "${mins}m" }
+    if mins < 1440 { return "${mins/60}h" }
+    let days = mins/1440
+    if days < 7 { return "${days}d" }
+    if days < 35 { return "${days/7}w" }
+    if days < 365 { return "${std.num.max(1,std.num.min(11,days/30))}mo" }
+    "${days/365}y"
+}
+
+fn seconds_of(stamp: str) -> u64 {
+    if stamp == "" || stamp.len() > 64 { return 0 }
+    let .Ok(t) = try std.time.parse_rfc3339(stamp) else { return 0 }
+    if t.ns <= 0 { return 0 }
+    (t.ns/1_000_000_000).to_u64()
+}
+
+/// The notices, newest at the bottom.
+fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let plain = s.shows_toasts() && (s.error != "" || s.info != "")
+    if s.chrome.toasts.is_empty() && !plain { return }
+    v.col("toasts",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
+        if plain { message_card(s,mut v,p) }
+    }
+}
+
+/// Whether messages float at the bottom. Settings shows them on its page, and questions in their card.
+priv fn State.shows_toasts(s: State) -> bool {
+    !(s.screen is .Settings | .Models | .Onboarding) && !s.verifying_exit && !s.discard_requested && !s.server_failed()
+}
+
+priv fn message_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let frame = floating(mut v,p)
+    let q = p.on(p.popup)
+    let bad = s.error != ""
+    v.row("message",ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        symbol(mut v,"icon",if bad { "circle-alert" } else { "info" },16.0,if bad { q.danger } else { q.dim })
+        paragraph(mut v,"words",shorten(if bad { s.error.clone() } else { s.info.clone() },400),q.text,14.0)
+        small_glyph(mut v,q,"close","x","Dismiss",false,.Dismiss)
+    }
+}
+
+priv fn toast_card(t: Toast, mut v: ui.View<Msg>, p: Paint) {
+    let frame = floating(mut v,p)
+    let q = p.on(p.popup)
+    v.row(t.key,ui.Box { w: .Fixed { pt: std.num.min(420.0,v.vp().w-32.0) }, style: frame, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        symbol(mut v,"icon",match t.tone { .Good => "circle-check", .Bad | .Warning => "circle-alert", _ => "info" },16.0,hue(q,t.tone))
+        v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+            paragraph(mut v,"title",t.title,q.text,14.0,1)
+            if t.about != "" { paragraph(mut v,"about",t.about,q.dim,13.0) }
+        }
+        if t.undo != "" { action(mut v,q,"undo","Undo",.Soft,.Chrome(.Undo(t.undo.clone()))) }
+        small_glyph(mut v,q,"close","x","Dismiss",false,.Chrome(.CloseToast(t.key.clone())))
+    }
+}
+
+/// A 20 point button. A quiet one only shows while the pointer is in the row around it.
+fn small_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, quiet: bool, move msg: Msg) {
+    let look = v.style(ui.Style { opacity: if quiet { 0.0 } else { 1.0 }, hover_opacity: if quiet { .Some(1.0) } else { .None }, inherit_hover: quiet })
+    v.stack(key,ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: look }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.edge_strong), radius: 5.0,
+            font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        })
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,14.0,p.dim)
+        }
+    }
+}

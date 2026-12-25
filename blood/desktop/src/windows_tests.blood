@@ -1,0 +1,95 @@
+namespace desktop
+
+priv fn two_chats() -> AllWindows {
+    let d = AllWindows { main: State { link: .Open, root: "/Example/Notes", ready_once: true, active: "a" } }
+    d.main.chats = [Chat { id: "a", title: "First" },Chat { id: "b", title: "Second" }]
+    d
+}
+
+priv fn asks(thread: str) -> str {
+    let raw = r#"{"id":"q","method":"item/commandExecution/requestApproval","params":{"threadId":"CHAT","turnId":"t","requestId":"q","itemId":"i","title":"Run command","command":"ls","reason":"","dangerous":false}}"#
+    raw.replace("CHAT",thread)
+}
+
+test "each window gets the answers to its own requests" {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.open(.Quick,"")
+    assert d.small.len() == 2
+    let mine = "desktop-${d.main.serial+1}"
+    assert window_of(mine) == .Some(0)
+    for s in d.small {
+        assert !s.pending.is_empty()
+        s.pending.for_each() { id, _ => assert window_of(id) == .Some(s.chrome.window) }
+    }
+    assert window_of("other-1").is_none() && window_of("desktop-x").is_none()
+    let before = d.main.pending.len()
+    let id = ""
+    d.small[0].pending.for_each() { key, _ => id = key.clone() }
+    d.receive(client.answer(.Text(id.clone()),loose.object([])))
+    assert d.main.pending.len() == before && !d.small[0].pending.contains(id)
+}
+
+test "a chat has one window, and a question goes to the window that shows it" {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.open(.Thread,"b")
+    assert d.small.len() == 1 && d.main.info != ""
+    d.receive(asks("b"))
+    assert d.small[0].prompt.is_some() && d.main.prompt.is_none()
+}
+
+test "a window that closes during a turn waits unseen and comes back for a question" {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.small[0].running = "t"
+    d.close(0)
+    assert d.small.len() == 1 && d.small[0].chrome.unseen
+    d.settle()
+    assert d.small[0].chrome.unseen
+    d.receive(asks("b"))
+    d.settle()
+    assert !d.small[0].chrome.unseen && d.small[0].prompt.is_some()
+    d.small[0].prompt = .None
+    d.close(0)
+    d.small[0].running = ""
+    d.settle()
+    assert d.small.is_empty()
+}
+
+test "open in main takes the chat and the words not sent yet" {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.small[0].set_draft("Still writing")
+    d.to_main(0)
+    assert d.small.is_empty() && d.main.active == "b" && d.main.draft_text() == "Still writing"
+}
+
+test "the words of a closed window wait in the drafts of its chat" {
+    let d = two_chats()
+    d.main.set_draft("In the first chat")
+    d.open(.Thread,"b")
+    d.small[0].set_draft("In the second chat")
+    d.close(0)
+    assert d.small.is_empty() && d.main.draft_text() == "In the first chat"
+    d.main.act(.Select("b"))
+    assert d.main.draft_text() == "In the second chat"
+}
+
+test "a deleted chat leaves its window without one" {
+    let d = two_chats()
+    d.open(.Thread,"b")
+    d.main.chrome.gone.push("b")
+    d.settle()
+    assert d.small[0].chat_missing().is_some()
+}
+
+test "the overview opens a chat in the main window and leaves" {
+    let d = two_chats()
+    d.open(.Utility,"")
+    d.from_overview(0,.Window(.Open("b")))
+    assert d.small.is_empty() && d.main.active == "b"
+    d.open(.Utility,"")
+    d.from_overview(0,.Window(.Quick))
+    assert d.small.len() == 1 && d.small[0].mode == .Quick
+}

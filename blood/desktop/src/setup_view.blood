@@ -2,34 +2,28 @@
 /// pinned while the body scrolls on short windows or with a long catalog.
 namespace desktop
 
-fn setup_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+fn setup_dialog(s: State, mut v: ui.View<Msg>, page: Paint) {
+    if s.setup.confirm { skip_question(mut v,page); return }
+    let p = page.on(page.popup)
     let small = v.vp().w < 560.0 || v.vp().h < 560.0
     let edge: f32 = if small { 12.0 } else { 24.0 }
-    let full: f32 = if s.setup.confirm { 234.0 } else { 648.0 }
     // A guide that nearly fills the window starts below the window controls.
-    let top = if window_controls() > 0.0 && v.vp().h < full+2.0*BAR { BAR-8.0 } else { edge }
-    let h = std.num.min(full,std.num.max(0.0,v.vp().h-top-edge))
-    let w: f32 = if s.setup.confirm { 420.0 } else { 520.0 }
-    let shade = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000,if s.dark { 0.72 } else { 0.29 }))
-    })
-    let card = v.style(ui.Style {
-        radius: 16.0, bg: .Some(p.panel), border_w: 0.7, border: .Some(p.rim),
-        shadow_alpha: 0.38, shadow_blur: 28.0, shadow_dy: 10.0,
-    })
+    let top = if window_controls() > 0.0 && v.vp().h < 648.0+2.0*BAR { BAR-8.0 } else { edge }
+    let h = std.num.min(648.0,std.num.max(0.0,v.vp().h-top-edge))
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim) })
+    let card = floating(mut v,p,16.0)
     v.col("onboarding",ui.Box { h: .Fill, pad: ui.Insets { left: edge, right: edge, top, bottom: edge }, style: shade, align: .Center, justify: .Center }) { mut v =>
-        v.col("guide",ui.Box { max_w: w, h: .Fixed { pt: h }, style: card,
+        v.col("guide",ui.Box { max_w: 520.0, h: .Fixed { pt: h }, style: card,
             pad: ui.Insets.all(if small { 16.0 } else { 24.0 }), gap: if small { 12.0 } else { 20.0 } }) { mut v =>
             v.describe_dialog()
             let cmd = ui.Mods { cmd: true }
             v.key(.Char { ch: 'q' },cmd,.Quit)
             v.key(.Char { ch: 'w' },cmd,.Quit)
             v.key(.Escape,ui.Mods {},.Setup(.Close))
-            if s.setup.confirm { skip_question(mut v,p); return }
             if s.setup.return_page.is_none() { setup_header(s,mut v,p) }
             v.scroll("step-${s.setup.step}",ui.Box { gap: 16.0, h: .Fill }) { mut v =>
-                if s.error != "" { paragraph(mut v,"error",shorten(s.error,320),p.danger) }
-                if s.info != "" { paragraph(mut v,"info",shorten(s.info,320),p.dim) }
+                if s.error != "" { notice(mut v,p,"error",.Bad,shorten(s.error,320)) { _ => } }
+                if s.info != "" { notice(mut v,p,"info",.Info,shorten(s.info,320)) { _ => } }
                 match s.setup.step {
                     0 => welcome(mut v,p)
                     1 => workspace_step(s,mut v,p)
@@ -50,19 +44,17 @@ priv fn setup_header(s: State, mut v: ui.View<Msg>, p: Paint) {
     let at = s.setup.step
     v.row("progress",ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 28.0 } }) { mut v =>
         let pages = ["Welcome","Workspace","Provider","Defaults","First chat"]
-        v.row("steps",ui.Box { w: .Fixed { pt: 86.0 }, gap: 0.0, align: .Center }) { mut v =>
+        v.row("steps",ui.Box { w: .Hug, align: .Center }) { mut v =>
             for i in 0..5 {
                 let width: f32 = if i == at { 24.0 } else { 6.0 }
-                let ink = if i == at { p.accent } else if i <= s.setup.reached {
-                    ui.Color.mix_srgb(p.panel,p.accent,0.52)
-                } else { ui.Color.mix_srgb(p.panel,p.dim,0.26) }
+                let ink = if i == at { p.accent } else if i <= s.setup.reached { p.tint(p.accent,0.45) } else { p.tint(p.dim,0.24) }
                 let dot = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
-                v.stack("step-$i",ui.Box.fixed(width+7.0,28.0)) { mut v =>
+                v.stack("step-$i",ui.Box.fixed(width+6.0,28.0)) { mut v =>
                     if i != at && i <= s.setup.reached {
-                        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0,0), pad: ui.Insets.zero() })
-                        v.button_box("go","Go to ${pages[i]}",.Fill,.Fill,hit,.Setup(.Go(i)))
+                        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero() })
+                        v.button_box("go","Step ${i+1}: ${pages[i]}",.Fill,.Fill,hit,.Setup(.Go(i)))
                     }
-                    v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.col("overlay",ui.Box { h: .Fill, justify: .Center }) { mut v =>
                         v.decorative()
                         v.rect("dot",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 6.0 }, style: dot })
                     }
@@ -70,16 +62,33 @@ priv fn setup_header(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
         }
         v.space()
-        line(mut v,"${at + 1} / 5",p.dim,13.0,ui.FACE_MEDIUM)
+        caption(mut v,"count","${at + 1} / 5",p.dim,12.0,0,false)
         glyph(mut v,p,"close","x","Close onboarding",false,.Setup(.Close))
     }
 }
 
-fn setup_title(mut v: ui.View<Msg>, p: Paint, title: str, description: str) {
-    v.col("heading",ui.Box { gap: 8.0 }) { mut v =>
-        paragraph(mut v,"title",title,p.text,22.0,ui.FACE_BOLD)
-        v.describe_heading()
-        paragraph(mut v,"subtitle",description,p.dim,14.5,ui.FACE_MEDIUM)
+/// The name of a step and what it is for, with a state at the right.
+fn setup_title(mut v: ui.View<Msg>, p: Paint, title: str, about: str, state: str = "", good: bool = false) {
+    v.col("heading",ui.Box { gap: 6.0 }) { mut v =>
+        v.row("line",ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            paragraph(mut v,"title",title,p.text,21.0,ui.FACE_SEMIBOLD)
+            v.describe_heading()
+            if state != "" { badge(mut v,p,"state",state,if good { .Good } else { .Plain }) }
+        }
+        paragraph(mut v,"subtitle",about,p.dim)
+    }
+}
+
+/// An outlined card in the guide.
+fn setup_card(mut v: ui.View<Msg>, p: Paint) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(p.on(p.bg).hairline), border_w: 1.0, clip_children: true })
+}
+
+priv fn tinted_tile(mut v: ui.View<Msg>, p: Paint, picture: str) {
+    let style = v.style(ui.Style { bg: .Some(p.accent_soft), radius: 8.0 })
+    v.row("tile",ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",picture,16.0,p.accent)
     }
 }
 
@@ -97,19 +106,14 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
         let label = if finish { "Start blank chat" } else if s.setup.step == 0 { "Get started" } else { "Continue" }
         if s.setup_can_continue() {
             let msg = Msg.Setup(if finish { .Finish } else { .Next })
-            let primary = v.style(ui.Style {
-                bg: .Some(p.strong), color: .Some(p.on_strong), hover_bg: .Some(p.strong_hover), text_trim: .Cap,
-                radius: 9.0, font: ui.Font.sized(14.0,ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0,0.0),
-            })
-            v.button_box("next",label,.Hug,.Fixed { pt: 32.0 },primary,msg.clone())
+            action(mut v,p,"next",label,.Primary,msg.clone())
             if !s.setup.manual && s.setup.step != 2 && s.setup.step != 3 { v.key(.Enter,ui.Mods {},move msg) }
         } else {
-            let soft = ui.Color.mix_srgb(p.panel,p.strong,0.36)
             let style = v.style(ui.Style {
-                bg: .Some(soft), color: .Some(p.dim), font: ui.Font.sized(14.0,ui.FACE_SEMIBOLD), radius: 9.0,
+                bg: .Some(p.tint(p.strong,0.45)), color: .Some(p.tint(p.on_strong,0.55)), font: font(13.0,1), radius: 8.0,
                 text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0)
             })
-            v.button_box("next",label,.Hug,.Fixed { pt: 32.0 },style,.Setup(.Next))
+            v.button_box("next",label,.Hug,.Fixed { pt: CONTROL },style,.Setup(.Next))
             v.describe(ui.DISABLED,"")
         }
     }
@@ -117,73 +121,79 @@ priv fn setup_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 priv fn welcome(mut v: ui.View<Msg>, p: Paint) {
     setup_title(mut v,p,"Welcome to Cowork","A local-first AI assistant that runs on your machine.")
-    let card = surface(mut v,p,p.bg,12.0)
+    let card = setup_card(mut v,p)
+    let q = p.on(p.bg)
     v.col("steps",ui.Box { style: card }) { mut v =>
-        feature(mut v,p,"directory",("folder-plus","Choose a workspace","Pick a folder on disk for Cowork to read and write files in."))
-        rule(mut v,"next-provider",p)
-        feature(mut v,p,"provider",("sparkles","Connect a provider","Add an API key, sign in with OAuth, or connect a local model."))
-        rule(mut v,"next-model",p)
-        feature(mut v,p,"defaults",("sliders-horizontal","Review defaults","Confirm your default model and workspace safety options."))
+        feature(mut v,q,"directory",("side-folder-plus","Choose a workspace","Pick a folder on disk for Cowork to read and write files in."))
+        hairline(mut v,"next-provider",q)
+        feature(mut v,q,"provider",("side-sparkles","Connect a provider","Add an API key, sign in with OAuth, or connect LM Studio."))
+        hairline(mut v,"next-model",q)
+        feature(mut v,q,"defaults",("side-settings","Review defaults","Confirm your default model and workspace safety options."))
     }
     v.row("privacy",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         symbol(mut v,"approval","circle-check",16.0,p.accent)
-        paragraph(mut v,"hint","You choose which folders Cowork can access. Setup never sends a message.",p.dim,13.0,ui.FACE_MEDIUM)
+        paragraph(mut v,"hint","Command approvals stay on by default. Cowork always asks before running commands.",p.dim,12.0)
     }
 }
 
 priv fn feature(mut v: ui.View<Msg>, p: Paint, key: str, content: (str,str,str)) {
     let (picture,heading,detail) = content
-    let bg = ui.Color.mix_srgb(p.bg,p.accent,0.13)
-    let badge = v.style(ui.Style { bg: .Some(bg), radius: 8.0 })
-    v.row(key,ui.Box { pad: ui.Insets.xy(16.0,14.0), gap: 12.0, align: .Center }) { mut v =>
-        v.col("badge",ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: badge, align: .Center, justify: .Center }) { mut v =>
-            symbol(mut v,"feature",picture,17.0,p.accent)
-        }
-        v.col("text",ui.Box { gap: 3.0 }) { mut v =>
-            paragraph(mut v,"label",heading,p.text,14.5,ui.FACE_SEMIBOLD)
-            paragraph(mut v,"explain",detail,p.dim,14.0,ui.FACE_MEDIUM)
+    v.row(key,ui.Box { pad: ui.Insets.xy(16.0,12.0), gap: 12.0, align: .Center }) { mut v =>
+        tinted_tile(mut v,p,picture)
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            paragraph(mut v,"label",heading,p.text)
+            paragraph(mut v,"explain",detail,p.dim)
         }
     }
 }
 
 priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
     let chosen = s.setup_workspace()
-    let more = s.projects.any(|path| path != s.root && project_path(path))
-    let compact = v.vp().w < 500.0
+    let known: Vec<str> = []
+    for path in s.projects { if project_path(path) { known.push(path.clone()) } }
+    let more = known.any(|path| path != s.root)
     setup_title(mut v,p,if more { "Choose a workspace" } else { "Add a workspace" },
         if more { "Select an existing project folder or add another folder from this computer." }
         else { "Choose a folder on your machine. This is where Cowork will read and write files." })
-    let card = surface(mut v,p,p.bg)
-    v.col("workspace",ui.Box { style: card, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+    if more {
+        v.row("pick",ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            paragraph(mut v,"label","Active workspace",p.text)
+            let width = std.num.min(260.0,v.vp().w*0.5)
+            choice_box(mut v,p,s,"workspace","Active workspace",if chosen { folder_title(s.root) } else { "Choose one" },width) { =>
+                let items: Vec<MenuItem> = []
+                for path in known { items.push(MenuItem { label: folder_title(path), msg: .Workspace(path.clone()), checked: path == s.root }) }
+                items
+            }
+        }
+    }
+    let narrow = v.vp().w < 500.0
+    let card = setup_card(mut v,p)
+    let q = p.on(p.bg)
+    v.col("workspace",ui.Box { style: card, pad: ui.Insets.xy(16.0,if chosen { 12.0 } else { 16.0 }), gap: 8.0 }) { mut v =>
         v.row("project",ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            symbol(mut v,"icon","folder-plus",22.0,p.accent)
-            v.col("details",ui.Box { gap: 4.0 }) { mut v =>
+            tinted_tile(mut v,q,if chosen { "side-folder" } else { "side-folder-plus" })
+            v.col("details",ui.Box { gap: 2.0 }) { mut v =>
                 if chosen {
-                    let name = std.path.file_name(s.root) ?? s.root.clone()
-                    paragraph(mut v,"selected",shorten(name,72),p.text,15.0,1)
-                    paragraph(mut v,"path",shorten(s.root,196),p.dim,12.0)
-                    let status = if s.reconnect || s.link == .Starting { "Starting…" }
-                        else if s.link is .Open { "Ready" } else { "Stopped" }
-                    line(mut v,status,if status == "Ready" { p.green } else { p.dim },13.0,1)
+                    caption(mut v,"selected",folder_title(s.root),q.text,14.0,0,true)
+                    caption(mut v,"path",shorten(s.root,196),q.dim,12.5,ui.FACE_MONO,true)
                 } else {
-                    paragraph(mut v,"empty","No folder selected yet",p.text,14.0,1)
-                    paragraph(mut v,"runtime","Cowork launches a separate workspace server for each folder.",p.dim)
+                    paragraph(mut v,"empty","No folder selected yet",q.text)
+                    paragraph(mut v,"runtime","Cowork launches an isolated workspace runtime for each folder.",q.dim)
                 }
             }
-            if !compact && !chosen { action(mut v,p,"choose","Choose folder",.Soft,.ChooseFolder) }
+            if chosen {
+                if s.reconnect || s.link == .Starting { badge(mut v,q,"state","Starting…") }
+                else if s.link == .Open { badge(mut v,q,"state","Ready",.Good) }
+                else { badge(mut v,q,"state","Not running") }
+            } else if !narrow { action_icon(mut v,q,"choose","folder-plus","Choose folder",.Soft,.ChooseFolder) }
         }
-        if compact || chosen {
-            action(mut v,p,"change",if chosen { "Choose another folder" } else { "Choose folder" },.Soft,.ChooseFolder)
+        if chosen && !s.reconnect && s.link == .Offline {
+            paragraph(mut v,"stopped","The workspace server is stopped.",q.dim,12.0)
+            action(mut v,q,"retry","Start server",.Soft,.Reconnect)
         }
-        if chosen && !s.reconnect && s.link == .Offline { action(mut v,p,"retry","Retry",.Primary,.Reconnect) }
     }
-    for i in 0..std.num.min(8,s.projects.len()) {
-        let recent = s.projects[i]
-        if recent == s.root || !project_path(recent) { continue }
-        let name = std.path.file_name(recent) ?? recent.clone()
-        nav(mut v,p,"recent-$i",shorten(name,40),false,.Workspace(recent.clone()))
-    }
-    action(mut v,p,"manual",if s.setup.manual { "Hide path" } else { "Enter folder path…" },.Muted,.Setup(.Manual))
+    if chosen || narrow { action_icon(mut v,p,"change","folder-plus",if chosen { "Choose different folder" } else { "Choose folder" },.Soft,.ChooseFolder) }
+    // Only where the system has no folder dialog.
     if s.setup.manual {
         field(mut v,p,"path","Absolute folder path",s.path,.Path)
         action(mut v,p,"open","Open this folder",.Soft,.Workspace(s.path.value.clone()))
@@ -195,29 +205,30 @@ priv fn workspace_step(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn setup_first_chat(s: State, mut v: ui.View<Msg>, p: Paint) {
     setup_title(mut v,p,"Start your first chat","Pick a starter prompt or open a blank chat.")
     let rows = landing_hints(s)
-    let card = surface(mut v,p,p.bg)
-    for i in 0..std.num.min(3,rows.len()) {
-        v.col_ix(i,ui.Box { gap: 5.0, pad: ui.Insets.xy(14.0,11.0), style: card }) { mut v =>
-            v.on_click(.Setup(.Starter(i)))
-            v.row("caption",ui.Box { gap: 9.0, align: .Center }) { mut v =>
-                symbol(mut v,"message","message-square",16.0,p.accent)
-                line(mut v,rows[i].0,p.text,14.0,1)
-                v.space()
-                symbol(mut v,"open","chevron-right",16.0,p.dim)
+    let q = p.on(p.bg)
+    let card = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed), radius: 12.0, border: .Some(q.hairline), border_w: 1.0 })
+    v.col("starters",ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..std.num.min(3,rows.len()) {
+            v.col_ix(i,ui.Box { gap: 2.0, pad: ui.Insets.xy(14.0,10.0), style: card }) { mut v =>
+                v.on_click(.Setup(.Starter(i)))
+                v.row("caption",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    symbol(mut v,"message","side-chat",16.0,q.accent)
+                    caption(mut v,"title",rows[i].0,q.text,14.0,1,true)
+                    symbol(mut v,"open","arrow-right",16.0,q.faint)
+                }
+                paragraph(mut v,"detail",rows[i].1,q.dim,13.0)
             }
-            paragraph(mut v,"detail",rows[i].1,p.dim,13.0)
         }
     }
 }
 
 priv fn skip_question(mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,"Skip setup?",p.text,21.0,1)
-    v.scroll("detail",ui.Box { h: .Fill }) { mut v =>
-        paragraph(mut v,"explain","You haven’t finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings → General.",p.dim)
-    }
-    v.row("footer",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        action(mut v,p,"skip","Skip for now",.Soft,.Setup(.Skip))
-        v.space()
-        action(mut v,p,"keep","Continue setup",.Primary,.Setup(.Stay))
+    dialog(mut v,p,"setup-skip","Skip setup?",420.0,{ => .Setup(.Stay) }) { mut v, q =>
+        paragraph(mut v,"explain","You haven't finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings → Diagnostics.",q.dim)
+        v.row("footer",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            action(mut v,q,"skip","Skip for now",.Soft,.Setup(.Skip))
+            action(mut v,q,"keep","Continue setup",.Primary,.Setup(.Stay))
+        }
     }
 }

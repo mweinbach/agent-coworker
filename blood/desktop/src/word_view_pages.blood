@@ -41,6 +41,9 @@ fn PageView.scale(v: PageView, pages: doc_layout.Pages) -> f64 {
     }
 }
 
+/// The zoom that shows, also while the pages fit the width.
+fn WordDoc.zoom_percent(d: WordDoc) -> u64 { std.num.max(0.0,std.f64.round(d.scale/FULL_SIZE*100.0)).to_u64() }
+
 /// The top of a page, from the top of all of them.
 fn PageView.page_top(v: PageView, pages: doc_layout.Pages, page: u64) -> f64 { pages.above(page)*v.scale(pages)+page.to_f64()*PAGE_GAP+PAGE_GAP/2.0 }
 
@@ -301,8 +304,7 @@ fn Paper.upload(mut p: Paper, mut win: ui.Window) -> bool needs { ui.WindowHost 
 fn put_at(mut v: ui.View<Msg>, key: str, at: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
     let (x,y) = (std.num.min(at.x,0.0),std.num.min(at.y,0.0))
     v.col(key,ui.Box { h: .Fill, pad: ui.Insets { left: at.x-x, top: at.y-y } }) { mut v =>
-        let cut = v.style(ui.Style { clip_children: true })
-        v.col("cut",ui.Box { w: .Fixed { pt: at.w+x }, h: .Fixed { pt: at.h+y }, justify: .End, align: .End, style: cut }) { mut v =>
+        v.col("cut",ui.Box { w: .Fixed { pt: at.w+x }, h: .Fixed { pt: at.h+y }, justify: .End, align: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             v.col("at",ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, min_w: at.w, min_h: at.h }) { mut v => body(mut v) }
         }
     }

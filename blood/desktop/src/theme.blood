@@ -30,6 +30,10 @@ enum Accent { KhakiSand, OchreAmber, BurntOrange }
 /// The names in the Rust settings file.
 fn Accent.id(a: Accent) -> str { match a { .KhakiSand => "khaki-sand", .OchreAmber => "ochre-amber", .BurntOrange => "burnt-orange" } }
 fn Accent.label(a: Accent) -> str { match a { .KhakiSand => "Khaki Sand", .OchreAmber => "Ochre Amber", .BurntOrange => "Burnt Orange" } }
+/// The window mixes light, not color values. These shares look like Rust's 0.56 and 0.32.
+const SCRIM_DARK: f32 = 0.68
+const SCRIM_LIGHT: f32 = 0.53
+
 const ACCENTS: [Accent; 3] = [.KhakiSand,.OchreAmber,.BurntOrange]
 
 /// Accent, filled button, send button and focus ring.
@@ -50,6 +54,8 @@ fn wash(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb,alpha) }
 /// The colours that the user chose.
 fn State.paint(s: State) -> Paint {
     let p = washes(s.dark,s.accent,s.contrast)
+    // A small window has no sidebar to stand out from: its page is dark and its bar light.
+    if s.mode is .Quick | .Thread { let page = if s.dark || s.contrast { p.well } else { color(0xf5f4f1) }; p.well = p.bg; p.bg = page }
     p.on(p.bg)
 }
 
@@ -58,7 +64,7 @@ fn Paint.on(p: Paint, surface: ui.Color) -> Paint {
     let raw = washes(p.dark,p.shade,p.contrast)
     Paint {
         ground: surface, hover: mixed(surface,raw.hover), select: mixed(surface,raw.select), soft: mixed(surface,raw.soft), pressed: mixed(surface,raw.pressed), hairline: mixed(surface,raw.hairline),
-        edge: mixed(surface,raw.edge), edge_strong: mixed(surface,raw.edge_strong), accent_soft: mixed(surface,raw.accent_soft), marked: mixed(surface,raw.marked), code: mixed(surface,raw.code), ..raw
+        edge: mixed(surface,raw.edge), edge_strong: mixed(surface,raw.edge_strong), accent_soft: mixed(surface,raw.accent_soft), marked: mixed(surface,raw.marked), code: mixed(surface,raw.code), bg: p.bg, well: p.well, ..raw
     }
 }
 
@@ -80,7 +86,7 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
         text: color(0xf5f4ef), dim: color(0xb5b3ab), faint: color(0xa9a79f), hover: wash(0xffffff,veil), select: wash(0xffffff,0.08),
         green: color(0x5ecc7e), danger: color(0xf99e9a), warning: color(0xf3b01d), info: color(0x6aacfa),
         input: color(0x30302e), popup: color(0x30302e), soft: wash(0xffffff,0.08), pressed: wash(0xffffff,0.10),
-        hairline: wash(0xffffff,0.07), edge: wash(0xffffff,0.11), edge_strong: wash(0xffffff,0.18), scrim: wash(0,0.56), code: wash(0,0.30),
+        hairline: wash(0xffffff,0.07), edge: wash(0xffffff,0.11), edge_strong: wash(0xffffff,0.18), scrim: wash(0,SCRIM_DARK), code: wash(0,0.30),
     }
     if dark {
         if contrast {
@@ -98,13 +104,13 @@ priv fn washes(dark: bool, accent: Accent, contrast: bool) -> Paint {
         green: color(0x17703a), danger: color(0xb03434), warning: color(0x8a5a00), info: color(0x005cc0),
         input: color(0xffffff), popup: color(0xffffff), soft: wash(base,0.06), pressed: wash(base,0.09),
         hairline: wash(base,if contrast { 0.24 } else { 0.08 }), edge: wash(0x1f1f1c,if contrast { 0.34 } else { 0.12 }),
-        edge_strong: wash(0x1f1f1c,if contrast { 0.50 } else { 0.22 }), scrim: wash(base,0.32), code: wash(base,0.04),
+        edge_strong: wash(0x1f1f1c,if contrast { 0.50 } else { 0.22 }), scrim: wash(base,SCRIM_LIGHT), code: wash(base,0.04),
         ..shared
     }
 }
 
 fn label_style(mut v: ui.View<Msg>, ink: ui.Color, size: f32, face: u8 = 0) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size,face) })
+    v.style(ui.Style { color: .Some(ink), font: font(size,face) })
 }
 
 fn line(mut v: ui.View<Msg>, label: str, ink: ui.Color, size: f32 = 14.0, face: u8 = 0) {
@@ -151,9 +157,9 @@ fn controls_gap(edge: f32) -> f32 {
 }
 
 /// Stroke one generated outline, scaled from its 24-unit grid.
-fn trace_outline(mut c: ui.canvas.Ctx, points: [f32], size: f32, ink: ui.Color) {
+fn trace_outline(mut c: ui.canvas.Ctx, points: [f32], size: f32, ink: ui.Color, weight: f32 = 1.9) {
     let k = size/24.0
-    let stroke = ui.canvas.StrokeStyle { ink, width: std.num.max(1.25,1.9*k), caps: ui.CAP_ROUND }
+    let stroke = ui.canvas.StrokeStyle { ink, width: std.num.max(if weight < 1.9 { 1.0 } else { 1.25 },weight*k), caps: ui.CAP_ROUND }
     for i in 0..points.len()/6 {
         let at = i*6
         let from = ui.canvas.Pt.new(points[at]*k,points[at+1]*k)
@@ -173,7 +179,7 @@ fn icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { symbol(mut v,key,n
 
 /// Centred on its capitals. Plain labels hang from the top of a taller box.
 fn caption(mut v: ui.View<Msg>, key: str, label: str, ink: ui.Color, size: f32, face: u8, grow: bool) {
-    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size,face), text_trim: .Cap })
+    let style = v.style(ui.Style { color: .Some(ink), font: font(size,face), text_trim: .Cap })
     v.text_box(key,label,if grow { .Fill } else { .Hug },.Fixed { pt: size+7.0 },style)
 }
 
@@ -187,7 +193,7 @@ fn nav(mut v: ui.View<Msg>, p: Paint, key: str, label: str, chosen: bool, move m
     let style = v.style(ui.Style {
         bg: .Some(if chosen { p.select } else { ui.Color.clear() }),
         hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
-        font: ui.Font.sized(14.0,0), text_align: .Some(.Left), radius: 8.0,
+        font: font(14.0,0), text_align: .Some(.Left), radius: 8.0,
         pad: ui.Insets.xy(10.0, 0.0), text_trim: .Cap,
     })
     v.button_box(key,label,.Fill,.Fixed { pt: 32.0 },style,move msg)
@@ -225,7 +231,7 @@ priv fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
 priv fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
     let (bg,fg) = tone_colors(p,tone)
     v.style(ui.Style {
-        bg: .Some(bg), color: .Some(fg), font: ui.Font.sized(13.0,1), text_trim: .Cap,
+        bg: .Some(bg), color: .Some(fg), font: font(13.0,1), text_trim: .Cap,
         hover_bg: .Some(if tone == .Primary { p.strong_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }),
         pressed_bg: .Some(if tone == .Primary { p.strong } else { p.pressed }),
         border: .Some(p.rim), border_w: if tone == .Border { 1.0 } else { 0.0 },
@@ -255,7 +261,7 @@ fn glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: boo
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { ui.Color.clear() }),
         hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0,
-        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.stack(key,ui.Box.fixed(CONTROL,CONTROL)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,move msg)
@@ -278,7 +284,7 @@ fn glyph_off(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
 fn field_style(mut v: ui.View<Msg>, p: Paint, empty: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
         bg: .Some(p.well), radius: 8.0, color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent),
-        border: .Some(p.rim), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: ui.Font.sized(14.0,0),
+        border: .Some(p.rim), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: font(14.0,0),
     })
     ui.FieldSpec { style }
 }

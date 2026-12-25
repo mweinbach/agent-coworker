@@ -88,7 +88,8 @@ priv fn sample_changes(mut s: doc_session.Session) fails { doc_session.Error } {
 /// Opens the sample with what the scene is about. `installed` are the fonts to use beside the bundled ones.
 fn State.word_scene(mut s: State, name: str, installed: Vec<drawing_fonts.Installed>, size: ui.Size) -> bool needs { drawing_fonts.FontFiles } {
     if !WORD_SCENES.lines().any({ line => line == name }) { return false }
-    s.screen = .Preview
+    // Beside the chat in the two scenes that Rust has too, and maximized in the others.
+    s.screen = if name is "word" | "word-editor" { .Chat } else { .Preview }
     s.popup = Popup {}
     if name == "word-locked" {
         s.preview = Document { path: std.path.join(s.root,"Salaries.docx"), kind: .Word }

@@ -155,10 +155,14 @@ test "the active draft survives a full per-project cache when navigating away" {
 }
 
 test "editing an open document before a background read arrives preserves the unsaved revision" {
-    let s = fixture("word-editor")
+    let s = fixture("slides-editor")
+    s.act(.ChangeBlock(1))
     s.edit.set("Typed after the picker was opened")
     let (path,body) = office_sample("sheet-editor")?
     s.accept_job(.Document { stamp: s.browser.stamp, result: try document(path,move body) })
-    assert s.preview.dirty && s.error != ""
-    assert s.preview.kind is .Word
+    assert s.preview.kind is .Grid && !s.preview.dirty && s.error == ""
+    assert s.chrome.parked.len() == 1 && s.pending_file_changes()
+    s.act(.Rail(.Show(s.chrome.rail[1].clone())))
+    assert s.preview.kind is .Deck && s.preview.dirty
+    assert s.preview.value(1) == "Typed after the picker was opened"
 }

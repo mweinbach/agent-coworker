@@ -63,6 +63,8 @@ fn State.closed(mut s: State, reason: str) {
     s.effects.clear()
     s.starting = false
     s.clear_decisions()
+    s.chrome.changes.clear()
+    s.chrome.remembering = ""
     s.running = ""
     s.waiting = false
     s.loading = false
@@ -183,21 +185,6 @@ fn State.interrupt(mut s: State) {
     s.ask("turn/interrupt",p,id)
 }
 
-fn State.rename_chat(mut s: State) {
-    let title = s.rename.value.trim()
-    if title == "" || title.len() > 512 || s.active == "" { s.error = "Enter a title under 512 bytes."; return }
-    let data = loose.object([("threadId",loose.text(s.active)),("title",loose.text(title))])
-    let id = s.active.clone()
-    let _ = s.issue("cowork/session/title/set",data,id,title)
-}
-
-fn State.set_flag(mut s: State, method: str, key: str, value: bool) {
-    if s.active == "" || s.waiting || s.running != "" { return }
-    let data = loose.object([("threadId",loose.text(s.active)),(key.clone(),loose.flag(value))])
-    let id = s.active.clone()
-    s.ask(method,data,id)
-}
-
 fn State.fork_chat(mut s: State) {
     if s.active == "" || s.waiting || s.running != "" { return }
     let id = s.active.clone()
@@ -235,13 +222,20 @@ fn State.switch_model(mut s: State, provider: str) {
     let _ = s.issue("cowork/session/model/set",o.finish(),id,model)
 }
 
+/// An edited Word file comes back whole.
+const MAX_FRAME: u64 = 40 * 1024 * 1024
+
 fn State.receive(mut s: State, raw: str) {
-    if raw.len() > 40 * 1024 * 1024 {
+    if raw.len() > MAX_FRAME {
         s.error = "The server response is larger than 40 MiB. Reconnect to load a smaller session."
         s.reconnect = true
         return
     }
     let frame = client.decode(raw) catch { client.Error { .. } => { s.error = "Could not read a server message."; return } }
+    s.take_frame(move frame)
+}
+
+fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
     match move frame {
         .Answer { id: .Text(id), answer } => {
             if id.starts_with("desktop-attachment-") { return }
@@ -262,6 +256,7 @@ fn State.receive(mut s: State, raw: str) {
 
 fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
+    if is_chat_change(p) { s.chat_change_reply(p,.Some(message.clone())); return }
     if is_backup_rpc(p) { s.backup_failed(p); return }
     if is_word_rpc(p) { s.word_failed(p,message); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
@@ -325,6 +320,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
+    if is_chat_change(p) { s.chat_change_reply(p,.None); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
     if is_word_rpc(p) { s.word_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
@@ -377,6 +373,8 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             let next = Feed {}
             s.running = next.load(t,get(v,"coworkSnapshot"))
             s.feed = move next
+            s.learn_plans(t)
+            if s.chrome.tab == .Context { s.ask_agents() }
             let seq = loose.count_at(v,"journalTailSeq") ?? loose.count_at(t,"lastEventSeq") ?? 0
             let data = loose.object([("threadId",loose.text(p.thread)),("afterSeq",number(seq))])
             s.ask("thread/resume",data,p.thread)
@@ -421,8 +419,6 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             }
         }
         "turn/interrupt" => if get(v,"interrupted").as_bool() == .Some(false) { s.info = "That turn has already ended." }
-        "cowork/session/title/set" => { s.title = p.value.clone(); s.screen = .Chat; s.refresh() }
-        "thread/pinned/set" | "thread/archived/set" => { s.screen = .Chat; s.refresh() }
         "cowork/provider/catalog/read" => s.models(get(v,"event"))
         "cowork/provider/authMethods/read" => s.signin_methods(get(v,"event"))
         "cowork/provider/auth/authorize" | "cowork/provider/auth/logout" | "cowork/provider/auth/callback"
@@ -447,10 +443,11 @@ fn parse_chat(v: std.json.Value) -> Option<Chat> {
     let id = string(v,"id")
     if id.is_empty() || id.len() > 1024 { return .None }
     .Some(Chat {
-        id, title: shorten(loose.text_at(v,"title") ?? "Untitled", 320), preview: shorten(string(v,"preview"), 512),
+        id, title: shorten(loose.text_at(v,"title") ?? "", 320), preview: shorten(string(v,"preview"), 512),
         model: shorten(string(v,"model"),200), provider: shorten(string(v,"modelProvider"),128),
         pinned: get(v,"pinned").as_bool() ?? false, archived: get(v,"archived").as_bool() ?? false,
         unread: get(v,"unread").as_bool() ?? false,
+        section: shorten(string(v,"sectionId"),256), updated: seconds_of(string(v,"updatedAt")), busy: string(get(v,"status"),"type") == "active",
         attention: (get(v,"hasPendingAsk").as_bool() ?? false) || (get(v,"hasPendingApproval").as_bool() ?? false),
     })
 }
@@ -471,12 +468,11 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         s.usage_event(method,p)
         return
     }
-    if method == "cowork/workspace/fileChanged" {
-        s.word_changed_on_disk(p)
-        s.pdf_changed_on_disk(string(p,"path"),string(get(p,"version"),"fingerprint"))
-        return
-    }
-    if string(p,"threadId") != s.active || s.active == "" { return }
+    if method == "cowork/workspace/fileChanged" { s.changed_on_disk(string(p,"path"),string(get(p,"version"),"fingerprint")); return }
+    if s.work_notice(method,p) { return }
+    let thread = string(p,"threadId")
+    if method is "turn/started" | "turn/completed" { if s.chat_at(thread) is .Some(at) { s.chats[at].busy = method == "turn/started" } }
+    if thread != s.active || thread == "" { return }
     let turn = string(p,"turnId")
     let item = string(p,"itemId")
     match method {
@@ -498,9 +494,12 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
             }
             s.refresh()
             s.request_usage()
+            s.reread_files()
+            s.reread_open_files()
         }
         "item/started" | "item/completed" => {
             let data = get(p,"item")
+            s.learn_plan(data)
             let tag = string(data,"clientMessageId")
             if tag != "" && string(data,"type") == "userMessage"
                 && s.feed.rows.any({ row => row.turn == turn && row.item == tag && row.role is .User }) { return }

@@ -11,8 +11,9 @@ priv const MAX_COMMENTS: u64 = 200
 
 /// Where the view of a file is in the window, to give a part of it the keyboard and to read the size of the pages.
 fn preview_root(s: State) -> ui.Id {
-    let main = in_window("shell").child("main")
-    if s.files_open && s.project_folder() && s.word.window >= 1260.0 { main.child("reader-files") } else { main }
+    let f = s.frame(s.word.window)
+    let shell = in_window("shell")
+    (if s.screen == .Preview || f.file_fills || f.rail == 0.0 { shell.child("main") } else { shell.child("rail").child("body") }).child("file")
 }
 
 fn word_root(s: State) -> ui.Id { preview_root(s).child("word") }
@@ -22,8 +23,6 @@ fn word_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
         if s.word.doc.is_empty() { word_locked(s,mut v,p); return }
         let d: view WordDoc = s.word.doc[0]
         let width = if s.word.pane.w > 0.0 { s.word.width } else { v.vp().w }
-        word_head(s,d,mut v,p)
-        hairline(mut v,"head-line",p)
         if d.is_editable { word_toolbar(s,d,mut v,p,width) } else { word_reading_bar(s,d,mut v,p) }
         hairline(mut v,"bar-line",p)
         word_notices(s,d,mut v,p)
@@ -51,18 +50,12 @@ fn word_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-priv fn word_head(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
-    v.row("head",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, right: 8.0 } }) { mut v =>
-        symbol(mut v,"kind","file-text",16.0,p.info)
-        v.spacer("gap",.Fixed { pt: 4.0 },.Fixed { pt: 1.0 })
-        caption(mut v,"name",folder_title(d.file.path),p.text,14.0,1,true)
-        if s.word.file.asked is .Some((_,why)) && why == .Edit { caption(mut v,"opening","Opening…",p.dim,13.0,0,false) }
-        else if d.is_editable { action(mut v,p,"done","Done",.Soft,.Word(.File(.Done))) }
-        else if can_edit_word(d.file.path) { action_icon(mut v,p,"edit","pencil","Edit",.Quiet,.Word(.File(.Edit))) }
-        if attachment_name(s.root,d.file.path).is_some() { glyph(mut v,p,"attach","paperclip","Attach to the chat",s.attachments.contains(d.file.path),.Attached(d.file.path.clone())) }
-        glyph(mut v,p,"reveal","folder",if std.os.macos() { "Show in Finder" } else { "Show in folder" },false,.Word(.Reveal))
-        glyph(mut v,p,"close","x","Close",false,.Word(.File(.Close)))
-    }
+/// Changes between reading and editing, in the bar with the name of the file.
+fn word_edit_button(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d: view WordDoc = s.word.doc[0]
+    if s.word.file.asked is .Some((_,why)) && why == .Edit { caption(mut v,"opening","Opening…",p.dim,13.0,0,false) }
+    else if d.is_editable { action(mut v,p,"done","Done",.Soft,.Word(.File(.Done))) }
+    else if can_edit_word(d.file.path) { action_icon(mut v,p,"edit","pencil","Edit",.Quiet,.Word(.File(.Edit))) }
 }
 
 /// A file that opens with a password.
@@ -444,9 +437,9 @@ priv fn word_caret(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
     if d.composing != "" {
         // The text of an input method stands over the page until it is finished.
         let size = std.num.max(box.h*0.74,8.0)
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x,box.y,v.measure_text(d.composing,ui.Font.sized(size,0))+2.0,box.h), fill: ui.Color.from_rgb(0xffffff,1.0) })
-        let _ = v.paint_text(d.composing,ui.PaintText { at: ui.Rect.new(box.x+1.0,box.y,1.0,box.h), pin_y: .Center, font: ui.Font.sized(size,0), color: ui.Color.from_rgb(0x1a1a1a,1.0) })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x,box.y+box.h-1.5,v.measure_text(d.composing,ui.Font.sized(size,0))+2.0,1.5), fill: p.accent })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x,box.y,v.measure_text(d.composing,font(size,0))+2.0,box.h), fill: ui.Color.from_rgb(0xffffff,1.0) })
+        let _ = v.paint_text(d.composing,ui.PaintText { at: ui.Rect.new(box.x+1.0,box.y,1.0,box.h), pin_y: .Center, font: font(size,0), color: ui.Color.from_rgb(0x1a1a1a,1.0) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x,box.y+box.h-1.5,v.measure_text(d.composing,font(size,0))+2.0,1.5), fill: p.accent })
         return
     }
     if d.session.has_selection() || (s.word.is_caret_off && s.word.is_focused) { return }

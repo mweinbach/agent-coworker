@@ -6,7 +6,7 @@ namespace desktop
 enum Page { Chat, Search, Settings, Files, Preview, Models, Workspace, Activity, Palette, Onboarding, Progress, Projects }
 
 @derive(Copy, Eq)
-enum Section { Connectors, ProtocolServers, General, Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
+enum Section { Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
 
 @derive(Copy, Eq)
 enum Link { Offline, Starting, Open }
@@ -41,7 +41,8 @@ struct State {
     endpoint: str = "",
     link: Link = .Offline,
     screen: Page = .Chat,
-    settings: Section = .General,
+    settings: Section = .Models,
+    pages: Pages = Pages {},
     importer: ConversationImport = ConversationImport {},
     backups: BackupPanel = BackupPanel {},
     remote: RemoteAccess = RemoteAccess {},
@@ -60,6 +61,8 @@ struct State {
     error: str = "",
     info: str = "",
     quit: bool = false,
+    /// Bring the window to the front.
+    raise: bool = false,
     verifying_exit: bool = false,
     discard_requested: bool = false,
     reconnect: bool = false,
@@ -191,9 +194,11 @@ enum Effect {
     CheckRelease,
     OpenUrl(str),
     SaveCopy,
+    ReadLook, SaveReport, Reveal(str), OpenLogs, ShowWindow,
 }
 
 enum Msg {
+    Set(SettingAction),
     Popup(PopupAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
@@ -257,6 +262,7 @@ fn State.act(mut s: State, move msg: Msg) {
         s.drawer = false
     }
     match move msg {
+        .Set(action) => s.setting_action(move action)
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Project(action) => s.project_action(move action)
         .Setup(action) => s.setup_action(move action)
@@ -343,7 +349,10 @@ fn State.act(mut s: State, move msg: Msg) {
             s.show_topics = false
             s.disconnect_for = ""
             s.screen = .Settings
-            s.settings = tab
+            s.settings = if s.has_section(tab) { tab } else { .Models }
+            s.pages.list_open = false
+            s.pages.ask = .Nothing
+            s.pages.wipe_secrets()
             s.load_section()
         }
         .New => { s.mode = if s.mode is .Thread { .Main } else { s.mode }; s.select("") }
@@ -446,7 +455,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .CancelChange => s.resources.confirmation = .None
         .CreateMemory => s.create_memory()
         .RefreshModels => s.study_models()
-        .Theme(dark) => { s.dark = dark; s.effects.push(.Remember) }
+        .Theme(dark) => s.setting_action(.Theme(if dark { .Dark } else { .Light }))
         .Accent(accent) => { s.accent = accent; s.effects.push(.Remember) }
         .Contrast => { s.contrast = !s.contrast; s.effects.push(.Remember) }
         .SettingsSave => s.effects.push(.Remember)

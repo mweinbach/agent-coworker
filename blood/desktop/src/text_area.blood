@@ -1,0 +1,344 @@
+/// A field of several lines, and one that hides what it holds. The native field of the UI library shows one line in the
+/// clear, so this one keeps its own caret. It breaks lines with the widths of single characters, which also turn a click
+/// into a place in the text.
+namespace desktop
+
+/// The field that has the keyboard. The selection goes from `from` to `at`, both in bytes.
+struct Typing {
+    name: str = "",
+    at: u64 = 0,
+    from: u64 = 0,
+    /// The first line that shows. It follows the caret until the wheel moves it.
+    top: u64 = 0,
+    follow: bool = true,
+    /// The mouse button is down, so moving it selects.
+    drag: bool = false,
+    /// Earlier texts, for undo.
+    before: Vec<(str,u64)> = [],
+    /// Whether the last change only added letters, which undo takes back together.
+    letters: bool = false,
+}
+
+enum TypingAction {
+    Focus(str), Blur(str),
+    Place { name: str, at: u64, extend: bool },
+    Press { name: str, at: u64, extend: bool }, Release,
+    Insert(str),
+    /// Removes from the caret to this place, or the selection.
+    Remove(u64),
+    Wheel(u64), All, Copy(bool), Paste, Undo,
+}
+
+const AREA_LINE: f32 = 20.0
+const MAX_FIELD: u64 = 262144
+
+/// Where the lines of a text begin and end, and how far from the left each byte is.
+struct Layout { lines: Vec<(u64,u64)>, xs: Vec<f32> }
+
+/// Breaks `text` into lines of `width`, at spaces where it can.
+priv fn measured_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Layout {
+    let lines: Vec<(u64,u64)> = []
+    let xs: Vec<f32> = Vec.with_capacity(text.len()+1)
+    let start: u64 = 0
+    let space: u64 = 0
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < text.len() {
+        let next = i+1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        let byte = text.byte(i)
+        if byte == 10 {
+            xs.push(x)
+            lines.push((start,i))
+            start = next
+            space = next
+            x = 0.0
+        } else {
+            let w = v.measure_text(text[i..next],font)
+            if x+w > width && i > start && byte != 32 {
+                let cut = if space > start { space } else { i }
+                lines.push((start,cut))
+                let left = if cut < i { xs[cut] } else { x }
+                for k in cut..i { xs[k] = xs[k]-left }
+                x -= left
+                start = cut
+                space = cut
+            }
+            for _ in i..next { xs.push(x) }
+            x += w
+            if byte == 32 { space = next }
+        }
+        i = next
+    }
+    xs.push(x)
+    lines.push((start,text.len()))
+    Layout { lines, xs }
+}
+
+priv fn Layout.line_of(l: Layout, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = l.lines.len()
+    while high-low > 1 {
+        let mid = (low+high)/2
+        if l.lines[mid].0 <= at { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// The place in a line that is nearest to `x`.
+priv fn Layout.place(l: Layout, text: str, row: u64, x: f32) -> u64 {
+    let (start,end) = l.lines[std.num.min(row,l.lines.len()-1)]
+    // The end of a wrapped line is the start of the one below.
+    let last = if row+1 < l.lines.len() && l.lines[row+1].0 == end && end > start { back(text,end) } else { end }
+    let best = start
+    let near: f32 = 1.0e9
+    let i = start
+    loop {
+        let far = if l.xs[i] > x { l.xs[i]-x } else { x-l.xs[i] }
+        if far < near { near = far; best = i }
+        if i >= last { return best }
+        i = ahead(text,i)
+    }
+}
+
+priv fn ahead(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let i = at+1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+priv fn back(text: str, at: u64) -> u64 { if at == 0 { 0 } else { text.floor_char_boundary(at-1) } }
+
+priv fn letter(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+priv fn word_ahead(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !letter(text.byte(i)) { i += 1 }
+    while i < text.len() && letter(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn word_back(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !letter(text.byte(i-1)) { i -= 1 }
+    while i > 0 && letter(text.byte(i-1)) { i -= 1 }
+    i
+}
+
+/// What a key does. `.Pass` leaves it to the window.
+priv fn area_key(key: ui.KeyIn, m: ui.Mods, text: str, l: Layout, t: Typing, one_line: bool) -> ui.Reply<Msg> {
+    let cmd = m.cmd || m.ctrl
+    let row = l.line_of(t.at)
+    let (start,end) = l.lines[row]
+    let x = l.xs[t.at]
+    let to: u64 = match key {
+        .Left => if cmd { start } else if m.opt { word_back(text,t.at) } else if t.at != t.from && !m.shift { std.num.min(t.at,t.from) } else { back(text,t.at) }
+        .Right => if cmd { end } else if m.opt { word_ahead(text,t.at) } else if t.at != t.from && !m.shift { std.num.max(t.at,t.from) } else { ahead(text,t.at) }
+        .Up => if cmd || row == 0 { 0 } else { l.place(text,row-1,x) }
+        .Down => if cmd || row+1 >= l.lines.len() { text.len() } else { l.place(text,row+1,x) }
+        .Home => start
+        .End => end
+        .Backspace => return .Send(typed(.Remove(if cmd { start } else if m.opt { word_back(text,t.at) } else { back(text,t.at) })))
+        .Delete => return .Send(typed(.Remove(if cmd { end } else if m.opt { word_ahead(text,t.at) } else { ahead(text,t.at) })))
+        .Enter => return if one_line || cmd { .Pass } else { .Send(typed(.Insert("\n"))) }
+        .Space => return .Send(typed(.Insert(" ")))
+        .Char { ch } => {
+            if !cmd { return .Pass }
+            return match ch {
+                'a' => .Send(typed(.All))
+                'c' => .Send(typed(.Copy(false)))
+                'x' => .Send(typed(.Copy(true)))
+                'v' => .Send(typed(.Paste))
+                'z' => .Send(typed(.Undo))
+                _ => .Pass
+            }
+        }
+        _ => return .Pass
+    }
+    .Send(typed(.Place { name: t.name.clone(), at: to, extend: m.shift }))
+}
+
+priv fn typed(move a: TypingAction) -> Msg { .Set(.Typing(move a)) }
+
+/// How a [[text_area]] looks and what it is for.
+@derive(Copy)
+struct Area { rows: u64 = 4, width: f32, secret: bool = false }
+
+/// Draws the field `name` of the forms in [[Pages]]. `label` is its accessible name.
+fn text_area(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, hint: str, a: Area) {
+    let value = s.pages.text(name)
+    let shown = if a.secret { "•".repeat(std.num.min(value.char_count(),256)) } else { value.clone() }
+    let t = s.pages.typing
+    let on = t.name == name
+    // A dot takes three bytes, so the places of a hidden text are counted in characters.
+    let places = if on && a.secret { Typing { name: t.name.clone(), at: 3*value[..t.at].char_count(), from: 3*value[..t.from].char_count() } } else { Typing { name: name.clone(), at: if on { t.at } else { 0 }, from: if on { t.from } else { 0 } } }
+    let font = ui.Font.sized(14.0,0)
+    let l = measured_lines(mut v,shown,font,if a.secret { 1.0e6 } else { a.width-22.0 })
+    let row = l.line_of(places.at)
+    let most = l.lines.len()-std.num.min(l.lines.len(),a.rows)
+    let top = std.num.min(if on { t.top } else { 0 },most)
+    if on && t.follow { top = std.num.clamp(top,if row+1 > a.rows { row+1-a.rows } else { 0 },row) }
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0, border: .Some(p.focus), border_w: if on { 1.5 } else { 0.0 }, clip_children: true, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+    let tall = AREA_LINE*a.rows.to_f32()+if a.secret { 12.0 } else { 16.0 }
+    v.stack(name,ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+        v.button_box("input",label,.Fill,.Fill,style,typed(.Focus(name.clone())))
+        v.describe(0u8,if a.secret { "" } else { value })
+        v.on_input() { move e =>
+            match move e.kind {
+                .Focus => .Send(typed(.Focus(name.clone())))
+                .Blur => .Send(typed(.Blur(name.clone())))
+                .Down { button, clicks } => {
+                    if button != .Left { return .Pass }
+                    if clicks > 2 { return .Send(typed(.All)) }
+                    let at = area_place(l,shown,e.x,e.y,top)
+                    .Send(typed(.Press { name: name.clone(), at: real_place(value,at,a.secret), extend: e.mods.shift }))
+                }
+                .Move => {
+                    if !on || !t.drag { return .Pass }
+                    .Send(typed(.Place { name: name.clone(), at: real_place(value,area_place(l,shown,e.x,e.y,top),a.secret), extend: true }))
+                }
+                .Up { .. } | .Cancel => .Send(typed(.Release))
+                .Wheel { dy, .. } => {
+                    if !on || most == 0 || dy == 0.0 { return .Pass }
+                    let step = if dy > 0.0 { std.num.min(most,top+1) } else { top-std.num.min(top,1) }
+                    if step == top { .Pass } else { .Send(typed(.Wheel(step))) }
+                }
+                .Key { key, .. } => {
+                    if a.secret { secret_key(key,e.mods,value,t) } else { area_key(key,e.mods,value,l,places,false) }
+                }
+                .Text { text } => .Send(typed(.Insert(move text)))
+                _ => .Pass
+            }
+        }
+        v.col("lines",ui.Box { h: .Fill, pad: ui.Insets.xy(10.0,if a.secret { 6.0 } else { 8.0 }) }) { mut v =>
+            v.decorative()
+            if value == "" && !on { area_line(mut v,p,0,hint,p.faint) }
+            for i in top..std.num.min(l.lines.len(),top+a.rows) {
+                let (start,end) = l.lines[i]
+                v.stack_ix(i+1,ui.Box { h: .Fixed { pt: AREA_LINE } }) { mut v =>
+                    if on { selected_part(mut v,p,l,places,i,shown,font) }
+                    area_line(mut v,p,0,shown[start..end],p.text)
+                }
+            }
+        }
+    }
+}
+
+priv fn area_line(mut v: ui.View<Msg>, p: Paint, i: u64, words: str, ink: ui.Color) {
+    let _ = p
+    let style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(14.0,0) })
+    v.text_box("text-$i",words,.Fixed { pt: 4000.0 },.Fixed { pt: AREA_LINE },style)
+}
+
+/// The caret, or the selection behind the words of line `i`.
+priv fn selected_part(mut v: ui.View<Msg>, p: Paint, l: Layout, t: Typing, i: u64, text: str, font: ui.Font) {
+    let (start,end) = l.lines[i]
+    let a = std.num.max(start,std.num.min(t.at,t.from))
+    let b = std.num.min(end,std.num.max(t.at,t.from))
+    let caret = t.at == t.from
+    if caret && l.line_of(t.at) != i { return }
+    if !caret && a >= b { return }
+    let x = v.measure_text(text[start..a],font)
+    let w: f32 = if caret { 1.5 } else { v.measure_text(text[a..b],font) }
+    let style = fill(mut v,if caret { p.accent } else { p.marked })
+    v.row("mark",ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.spacer("before",.Fixed { pt: x },.Fixed { pt: 1.0 })
+        v.rect("part",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 18.0 }, style })
+    }
+}
+
+priv fn area_place(l: Layout, text: str, x: f32, y: f32, top: u64) -> u64 {
+    let row = top+std.num.max(0.0,(y-8.0)/AREA_LINE).to_u64()
+    l.place(text,std.num.min(row,l.lines.len()-1),x-10.0)
+}
+
+/// Turns a place among the dots of a hidden text into one in the text.
+priv fn real_place(value: str, at: u64, secret: bool) -> u64 {
+    if !secret { return at }
+    let i: u64 = 0
+    for _ in 0..at/3 { i = ahead(value,i) }
+    i
+}
+
+/// The keys of a hidden text. None of them tells where its words end.
+priv fn secret_key(key: ui.KeyIn, m: ui.Mods, value: str, t: Typing) -> ui.Reply<Msg> {
+    let line = Layout { lines: [(0,value.len())], xs: Vec.filled(value.len()+1,0.0) }
+    if key is .Char { ch } && ch is 'c' | 'x' { return .Pass }
+    area_key(key,ui.Mods { cmd: m.cmd || m.ctrl || m.opt, shift: m.shift },value,line,t,true)
+}
+
+fn Pages.text(o: Pages, name: str) -> str { o.form.get_cloned(name) ?? "" }
+
+/// Puts `value` into a form field that nobody is typing in.
+fn Pages.put(mut o: Pages, name: str, value: str) {
+    o.form.insert(name.clone(),value.clone())
+    if o.typing.name == name { o.typing = Typing { name: name.clone(), at: value.len(), from: value.len() } }
+}
+
+fn State.typing_action(mut s: State, move action: TypingAction) {
+    let name = s.pages.typing.name.clone()
+    match move action {
+        .Focus(field) => if name != field { let n = s.pages.text(field).len(); s.pages.typing = Typing { name: field, at: n, from: n } }
+        .Blur(field) => if name == field { s.pages.typing = Typing {} }
+        .Place { name: field, at, extend } => {
+            let end = std.num.min(at,s.pages.text(field).len())
+            if name != field { s.pages.typing = Typing { name: field, at: end, from: end }; return }
+            s.pages.typing.at = end
+            if !extend { s.pages.typing.from = end }
+            s.pages.typing.follow = true
+            s.pages.typing.letters = false
+        }
+        .Press { name: field, at, extend } => {
+            s.typing_action(.Place { name: field, at, extend })
+            s.pages.typing.drag = true
+        }
+        .Release => s.pages.typing.drag = false
+        .Insert(words) => s.type_over(s.pages.typing.at,words)
+        .Remove(to) => s.type_over(to,"")
+        .Wheel(top) => { s.pages.typing.top = top; s.pages.typing.follow = false }
+        .All => { s.pages.typing.from = 0; s.pages.typing.at = s.pages.text(name).len() }
+        .Copy(cut) => {
+            let (a,b) = s.pages.typing.span()
+            if a == b { return }
+            s.copy_request = .Some(s.pages.text(name)[a..b].clone())
+            if cut { s.type_over(a,"") }
+        }
+        .Paste => s.paste_requested = name != ""
+        .Undo => {
+            let .Ok((text,at)) = try s.pages.typing.before.pop() else { return }
+            s.pages.form.insert(name,text)
+            s.pages.typing.at = at
+            s.pages.typing.from = at
+            s.pages.typing.letters = false
+        }
+    }
+}
+
+priv fn Typing.span(t: Typing) -> (u64,u64) { (std.num.min(t.at,t.from),std.num.max(t.at,t.from)) }
+
+/// Replaces the selection, or what is between the caret and `to`.
+fn State.type_over(mut s: State, to: u64, words: str) {
+    let name = s.pages.typing.name.clone()
+    if name == "" { return }
+    let old = s.pages.text(name)
+    let (a,b) = s.pages.typing.span()
+    if a == b { a = std.num.min(a,to); b = std.num.min(old.len(),std.num.max(b,to)) }
+    if b > old.len() || (a == b && words == "") { return }
+    let clean = std.text.replace(std.text.replace(words,"\r\n","\n"),"\r","\n")
+    if old.len()+clean.len() > MAX_FIELD { s.error = "This text is too long."; return }
+    let letters = clean.len() == 1 && clean != " " && clean != "\n" && a == b
+    if !(letters && s.pages.typing.letters) && !name.starts_with("secret") {
+        if s.pages.typing.before.len() >= 100 { let .Ok(_) = try s.pages.typing.before.remove(0) else { return } }
+        s.pages.typing.before.push((old.clone(),s.pages.typing.at))
+    }
+    let out = old[..a].clone()
+    out.push(clean)
+    let at = out.len()
+    out.push(old[b..])
+    s.pages.form.insert(name,out)
+    s.pages.typing.at = at
+    s.pages.typing.from = at
+    s.pages.typing.follow = true
+    s.pages.typing.letters = letters
+}

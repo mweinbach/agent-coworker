@@ -1,0 +1,42 @@
+/// Settings, Updates. A release file that was chosen by hand is checked against the keys in this build.
+namespace desktop
+
+priv fn State.release_state(s: State) -> updater.State { s.release_result.clone() ?? updater.initial(s.release) }
+
+fn updates_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let off = s.release_state().status is "disabled" | "unavailable"
+    press(mut v,p,"check","","Check for updates",.Soft,!off,.CheckRelease)
+}
+
+priv fn release_word(state: updater.State) -> (str,Hue) {
+    match state.status {
+        "checking" => ("Checking",.Plain)
+        "available" => ("Update available",.Warning)
+        "downloading" => ("Downloading",.Plain)
+        "downloaded" => ("Ready to install",.Good)
+        "installing" => ("Installing",.Plain)
+        "up-to-date" | "not-available" => ("Up to date",.Good)
+        "disabled" => (if state.packaged { "Unavailable" } else { "Not available in dev mode" },.Plain)
+        "unavailable" => ("Unavailable",.Plain)
+        "error" => ("Error",.Bad)
+        _ => ("Idle",.Plain)
+    }
+}
+
+fn updates_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let state = s.release_state()
+    let off = state.status is "disabled" | "unavailable"
+    let above: f32 = 0.0
+    if state.error is .Some(problem) { notice(mut v,p,"problem",.Bad,shorten(problem,260)) { mut v => nothing(mut v) }; above = 28.0 }
+    section_header(mut v,p,"updates","Application updates","App version status and restart-based installer controls.",above) { mut v => nothing(mut v) }
+    let (word,h) = release_word(state)
+    let version = if state.current_version.starts_with("development") { "Cowork Desktop" } else { "Cowork Desktop v${state.current_version}" }
+    setting(mut v,p,"version",Setting { title: version, about: if state.packaged { "Packaged desktop build" } else { "Development build" }, first: true }) { mut v => badge(mut v,p,"state",word,h) }
+    let detail = if (state.available_version ?? state.version ?? "") != "" { "Latest detected version: v${state.available_version ?? state.version ?? ""}" }
+        else if off && !state.packaged { "This is a development build, so in-app update checks are disabled." }
+        else if off { "Automatic in-app updates are unavailable for this build." }
+        else { "Choose a signed release file to see what it holds. Checking never downloads or installs an app." }
+    setting(mut v,p,"status",Setting { title: "Release status", about: detail }) { mut v => caption(mut v,"pending",if off { "Unavailable" } else { "No pending restart" },p.dim,14.0,0,false) }
+    section_header(mut v,p,"notes","Release notes","",28.0) { mut v => press(mut v,p,"open","external-link","View online",.Soft,true,.OpenUrl(updater.RELEASE_NOTES_URL)) }
+    if state.notes is .Some(notes) { v.col("text",ui.Box { pad: ui.Insets.xy(0.0,14.0) }) { mut v => prose(mut v,"notes",shorten(notes,8192),p.dim) } }
+}

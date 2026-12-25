@@ -5,6 +5,7 @@ fn in_window(name: str) -> ui.Id { ui.key("window").child(name) }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window",ui.Box.fill()) { mut v =>
+        v.key(.Hotkey { id: CHORD_ID },ui.Mods {},.Set(.Shortcut(.Pressed)))
         draw_page(s,mut v)
         popup_layer(s,mut v,s.paint())
     }
@@ -79,7 +80,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, collapsed: bool)
             sidebar_sections(s,mut v,p)
         }
         rule(mut v,"rule",p)
-        sidebar_link(mut v,p,"settings","settings","Settings",s.screen == .Settings,.Settings(.General))
+        sidebar_link(mut v,p,"settings","settings","Settings",s.screen == .Settings,.Navigate(.Settings))
     }
 }
 
@@ -130,7 +131,7 @@ priv fn toolbar(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         if !(s.screen is .Chat | .Onboarding) { action(mut v,p,"back",if small || empty { "Back" } else { "Back to chat" },.Soft,.Navigate(.Chat)) }
         if empty {
-            if (!s.side || width < 840.0) && s.screen != .Onboarding { action(mut v,p,"settings","Settings",.Muted,.Settings(.General)) }
+            if (!s.side || width < 840.0) && s.screen != .Onboarding { action(mut v,p,"settings","Settings",.Muted,.Navigate(.Settings)) }
         } else if small && s.screen == .Chat && s.active != "" {
             glyph(mut v,p,"options","ellipsis","Chat options",false,.Navigate(.Palette))
         }

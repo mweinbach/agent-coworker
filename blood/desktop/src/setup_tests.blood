@@ -80,8 +80,8 @@ test "skip requires confirmation and can be undone or reopened without any works
     s.act(.New)
     s.act(.Navigate(.Files))
     assert s.screen == .Workspace && s.effects.is_empty() && s.root == ""
-    s.act(.Settings(.General))
-    assert s.screen == .Settings && s.settings == .General
+    s.act(.Settings(.Desktop))
+    assert s.screen == .Settings && s.settings == .Desktop
     s.act(.Navigate(.Onboarding))
     assert s.setup.step == 0 && s.setup.status == .Pending && s.screen == .Onboarding
     assert s.effects.all(|e| e is .Remember)

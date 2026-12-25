@@ -2,6 +2,7 @@ namespace desktop
 
 test "Remote Access requires fresh confirmation for every launch and never persists the listener" {
     let s = State { link: .Open }
+    s.act(.Set(.Flag("remoteAccess")))
     assert s.take_mobile_host() == ""
     s.act(.Remote(.Enable))
     assert s.remote.review.is_none()
@@ -72,7 +73,7 @@ test "Remote Access drops an unused or hidden invitation on navigation, timeout 
         assert s.pump(w)
         assert !s.remote.showing && !s.remote.needs_image()
         s.remote.showing = true
-        s.act(.Settings(.General))
+        s.act(.Settings(.Desktop))
         let _ = s.pump_remote(w)
         s.remote.accept(.Pairing { code: std.Redacted.new("cowork-pair://ignored"), expires_ms: 60 },0)
         assert !s.remote.needs_image()
@@ -89,8 +90,9 @@ test "Remote Access inactive control cannot redirect an old invitation or author
         assert !w.manage(.Forget(".."))
         assert !w.manage(.Forget("x".repeat(1025)))
         let s = State { link: .Open, screen: .Settings, settings: .Access }
+        s.act(.Set(.Flag("remoteAccess")))
         s.act(.Remote(.Enable))
-        s.act(.Settings(.General))
+        s.act(.Settings(.Desktop))
         let _ = s.pump_remote(w)
         s.act(.Settings(.Access))
         s.act(.Remote(.Confirm))
@@ -256,6 +258,7 @@ test "Remote Access uploads the synthetic invitation and releases the transient 
 
 test "an explicit relay grant still needs separate review and is consumed on reconnect" {
     let s = State { link: .Open }
+    s.act(.Set(.Flag("remoteAccess")))
     s.act(.Settings(.Access))
     s.act(.Remote(.Relay))
     assert s.remote.review.is_none() && !s.reconnect

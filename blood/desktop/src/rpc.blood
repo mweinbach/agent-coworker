@@ -434,6 +434,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.screen = .Chat
             s.refresh()
         }
+        method if method == SERVER_HEALTH => s.server_health(v)
         "cowork/session/config/set" => s.info = "Updated the session."
         _ => {}
     }

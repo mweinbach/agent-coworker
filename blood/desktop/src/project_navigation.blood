@@ -105,7 +105,7 @@ fn State.workspace_label(s: State) -> str {
 
 fn State.files_intent(s: State, width: f32) -> Msg {
     if !s.project_folder() { return .Navigate(.Projects) }
-    if s.screen == .Chat && s.widget.source == "" && width >= 1080.0 { return .Inspector }
+    if s.screen == .Chat && s.widget.source == "" && s.flag("canvas") && width >= 1080.0 { return .Inspector }
     .Navigate(.Files)
 }
 

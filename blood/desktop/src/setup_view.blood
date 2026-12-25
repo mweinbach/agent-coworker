@@ -213,7 +213,7 @@ priv fn setup_first_chat(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn skip_question(mut v: ui.View<Msg>, p: Paint) {
     line(mut v,"Skip setup?",p.text,21.0,1)
     v.scroll("detail",ui.Box { h: .Fill }) { mut v =>
-        paragraph(mut v,"explain","You haven’t finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings → General.",p.dim)
+        paragraph(mut v,"explain","You haven’t finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings, Diagnostics.",p.dim)
     }
     v.row("footer",ui.Box { gap: 8.0, align: .Center }) { mut v =>
         action(mut v,p,"skip","Skip for now",.Soft,.Setup(.Skip))

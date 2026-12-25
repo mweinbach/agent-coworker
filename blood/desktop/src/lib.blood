@@ -121,6 +121,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
     s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
@@ -135,8 +136,9 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     while !s.quit && s.choosing_first_project {
         r.set_idle_wait_ms(750)
         if !r.next(mut s, shell, window, update) { return 0 }
-        if (s.paste_requested || s.copy_request.is_some()) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+        if (s.paste_requested || s.copy_request.is_some() || s.window_stale()) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
             let changed = s.clipboard(mut slot.sh)
+            if s.tend_window(mut slot.sh) { changed = true }
             r.restore_slot(i,move slot)
             if changed { r.invalidate(0) }
         }
@@ -150,6 +152,11 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .SaveDiagnostics => s.export_diagnostics()
                 .CheckRelease => s.review_release()
                 .OpenUrl(url) => s.launch_link(url)
+                .ReadLook => s.act(.Set(.SystemLook(system_is_dark())))
+                .SaveReport => s.save_report()
+                .Reveal(path) => s.show_in_folder(path)
+                .OpenLogs => s.open_logs()
+                .ShowWindow => s.raise = true
                 _ => {}
             }
             r.invalidate(0)
@@ -183,8 +190,9 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 let complete = s.finish_jobs(results)
                 let reflow = false
                 s.feed.settle()
-                if (s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+                if (s.paste_requested || s.copy_request.is_some() || s.window_stale() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
                     if s.clipboard(mut slot.sh) { dirty = true }
+                    if s.tend_window(mut slot.sh) { dirty = true }
                     s.images(mut slot.sh)
                     s.remote.update_image(mut slot.sh)
                     reflow = s.feed.measured(slot.session.scene)
@@ -211,7 +219,10 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     let dirty = false
     if s.paste_requested {
         s.paste_requested = false
-        if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
+        if s.pages.typing.name != "" {
+            if win.clipboard_read() is .Some(body) { s.act(.Set(.Typing(.Insert(body)))) }
+            dirty = true
+        } else if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
             if win.clipboard_read() is .Some(body) { s.insert_lines(body) }
             else { s.error = "The clipboard has no text." }
             dirty = true
@@ -225,7 +236,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     dirty
 }
 
-fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let dirty = false
     let began = std.sys.Clock.now()
     for _ in 0..48 {
@@ -264,6 +275,11 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             .Remember => { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
+            .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
+            .SaveReport => { s.save_report(); dirty = true }
+            .Reveal(path) => { s.show_in_folder(path); dirty = true }
+            .OpenLogs => { s.open_logs(); dirty = true }
+            .ShowWindow => s.raise = true
         }
         if !ok {
             worker.stop()
@@ -316,6 +332,7 @@ priv fn shell(s: State, mut sh: ui.app.Shell<u8,Msg>) {
         kind: .Standard { initial_size: size, toolbar: .Unified {}, close: .Ask }
         capacity: 8192
     })
+    sh.on_change { info => .Set(.Seen(info.focused)) }
     sh.on_close(.Quit)
     sh.on_quit(.Quit)
 }

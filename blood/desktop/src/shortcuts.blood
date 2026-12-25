@@ -34,7 +34,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
     v.key(.Char { ch: 'k' },cmd,.Navigate(.Palette))
     v.key(.Char { ch: 'f' },shifted,.Navigate(.Search))
     v.key(.Char { ch: 'k' },shifted,.Settings(.Tools))
-    v.key(.Char { ch: ',' },cmd,.Settings(.General))
+    v.key(.Char { ch: ',' },cmd,.Navigate(.Settings))
     v.key(.Char { ch: 'o' },cmd,.ChooseFolder)
     v.key(.Char { ch: 'p' },shifted,.Navigate(.Projects))
     v.key(.Char { ch: 'r' },cmd,.Refresh)

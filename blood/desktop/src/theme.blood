@@ -30,6 +30,11 @@ enum Accent { KhakiSand, OchreAmber, BurntOrange }
 /// The names in the Rust settings file.
 fn Accent.id(a: Accent) -> str { match a { .KhakiSand => "khaki-sand", .OchreAmber => "ochre-amber", .BurntOrange => "burnt-orange" } }
 fn Accent.label(a: Accent) -> str { match a { .KhakiSand => "Khaki Sand", .OchreAmber => "Ochre Amber", .BurntOrange => "Burnt Orange" } }
+fn Accent.about(a: Accent) -> str {
+    match a { .KhakiSand => "Warm limestone and muted brass sand.", .OchreAmber => "Burnished golden ochre and warm amber.", .BurntOrange => "Muted terracotta and warm burnt orange." }
+}
+/// The colour that stands for it in the settings.
+fn Accent.swatch(a: Accent, p: Paint) -> ui.Color { color(accent_seed(a,p.dark,p.contrast).0) }
 const ACCENTS: [Accent; 3] = [.KhakiSand,.OchreAmber,.BurntOrange]
 
 /// Accent, filled button, send button and focus ring.
@@ -134,6 +139,8 @@ fn rule(mut v: ui.View<Msg>, key: str, p: Paint) {
 /// macOS reserves for a unified toolbar, so the window controls share its centre.
 const BAR: f32 = 52.0
 const CONTROL: f32 = 30.0
+/// Below this width the settings list is a drawer and the rows of a page stack.
+const COMPACT: f32 = 960.0
 
 /// The serif of the greeting. `display_font` loads it for each window.
 const FACE_DISPLAY: u8 = 16
@@ -210,7 +217,7 @@ fn nav_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chos
 @derive(Copy,Eq)
 enum Tone { Quiet, Soft, Primary, Danger, Border, Accent, Muted }
 
-priv fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
+fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
     match tone {
         .Primary => (p.strong,p.on_strong)
         .Danger => (p.soft,p.danger)
@@ -277,8 +284,7 @@ fn glyph_off(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
 /// An empty field paints its label in the text colour, so it needs its own ink.
 fn field_style(mut v: ui.View<Msg>, p: Paint, empty: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
-        bg: .Some(p.well), radius: 8.0, color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent),
-        border: .Some(p.rim), border_w: 1.0, pad: ui.Insets.xy(10.0,4.0), font: ui.Font.sized(14.0,0),
+        bg: .Some(p.soft), radius: 8.0, color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent), pad: ui.Insets.xy(10.0,4.0), font: ui.Font.sized(14.0,0),
     })
     ui.FieldSpec { style }
 }

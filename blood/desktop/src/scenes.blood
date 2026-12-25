@@ -57,7 +57,6 @@ mcp-servers
 connectors
 memory
 agent-profiles
-settings-privacy
 settings-memory
 settings-mcp
 settings-connectors
@@ -416,19 +415,18 @@ fn fixture(name: str) -> State {
             s.settings = match name {
                 "memory" | "settings-memory" => .Memory
                 "agent-profiles" | "settings-agents" => .Agents
-                "connectors" | "settings-connectors" => .Connectors
-                _ => .ProtocolServers
+                "connectors" | "settings-connectors" => .Access
+                _ => .Tools
             }
             s.resources = Catalog { stamp: 2, tab: s.settings, loaded: true }
             let data = match s.settings {
                 .Memory => r#"{"event":{"memories":[{"id":"date","content":"Include release dates in the Friday handoff.","scope":"workspace","updatedAt":"Nov 8, 2026"}]}}"#
-                .Connectors => r#"{"event":{"connectors":[{"id":"notes","name":"Team documents","isEnabled":true,"isAccessible":true,"description":"Search shared working notes."}]}}"#
+                .Access => r#"{"event":{"connectors":[{"id":"notes","name":"Team documents","isEnabled":true,"isAccessible":true,"description":"Search shared working notes."}]}}"#
                 .Agents => r#"{"event":{"catalog":{"profiles":[{"scope":"workspace","profile":{"id":"review","displayName":"Editorial review","description":"Check clarity and consistency in the draft."}}]}}}"#
                 _ => r#"{"event":{"servers":[{"name":"Design library","source":"workspace","enabled":true,"transport":{"type":"stdio"}},{"name":"Research notes","source":"user","enabled":false}]}}"#
             }
             s.resource_result(Pending { method: "cowork/mcp/servers/read", value: "2" },std.json.Value.parse(data) ?? .Null)
         }
-        "settings-privacy" => { s.screen = .Settings; s.settings = .Privacy }
         "settings-defaults" => { s.screen = .Settings; s.settings = .Defaults; s.behavior = sample_behavior() }
         "project-picker" => {
             s.root = ""

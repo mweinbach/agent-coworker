@@ -4,7 +4,7 @@
 namespace desktop
 
 struct Catalog {
-    stamp: u64 = 0, tab: Section = .General,
+    stamp: u64 = 0, tab: Section = .Models,
     entries: Vec<Resource> = [],
     loading: bool = false, changing: bool = false, loaded: bool = false,
     notice: str = "", confirmation: Option<u64> = .None,
@@ -24,8 +24,8 @@ fn State.read_resources(mut s: State) {
     if s.link != .Open || s.resources.changing { return }
     if s.resources.tab == s.settings && s.resources.loading { return }
     let route = match s.settings {
-        .Connectors => "cowork/connectors/openai-native/list"
-        .ProtocolServers => "cowork/mcp/servers/read"
+        .Access => "cowork/connectors/openai-native/list"
+        .Tools => "cowork/mcp/servers/read"
         .Agents => "cowork/agentProfiles/catalog/read"
         .Memory => "cowork/memory/list"
         _ => return
@@ -61,8 +61,8 @@ fn State.resource_result(mut s: State, p: Pending, data: std.json.Value) {
     s.resources.loading = false
     s.resources.loaded = true
     let payload = match tab {
-        .Connectors => get(event,"connectors")
-        .ProtocolServers => get(event,"servers")
+        .Access => get(event,"connectors")
+        .Tools => get(event,"servers")
         .Agents => get(get(event,"catalog"),"profiles")
         .Memory => get(event,"memories")
         _ => return
@@ -72,7 +72,7 @@ fn State.resource_result(mut s: State, p: Pending, data: std.json.Value) {
     for i in 0..std.num.min(items.len(),96) {
         let item = items[i]
         let row = match tab {
-            .ProtocolServers => {
+            .Tools => {
                 let name = string(item,"name")
                 let source = string(item,"source")
                 let x = get(item,"transport")
@@ -84,7 +84,7 @@ fn State.resource_result(mut s: State, p: Pending, data: std.json.Value) {
                     editable: (source is "workspace" | "user") && !s.tools_active(),
                 }
             }
-            .Connectors => Resource {
+            .Access => Resource {
                 id: string(item,"id"), name: shorten(string(item,"name"),140), source: "OpenAI",
                 text: shorten(string(item,"description"),256),
                 enabled: get(item,"isEnabled").as_bool() ?? false,
@@ -130,7 +130,7 @@ fn State.apply_change(mut s: State, stamp: u64, at: u64) {
     let body = std.json.object()
     body.push("cwd",loose.text(s.root))
     let api = match e.tab {
-        .ProtocolServers => {
+        .Tools => {
             if !(row.source is "workspace" | "user") { return }
             body.push("name",loose.text(row.id))
             body.push("source",loose.text(row.source))
@@ -142,7 +142,7 @@ fn State.apply_change(mut s: State, stamp: u64, at: u64) {
             body.push("disabled",loose.flag(row.enabled))
             "cowork/agentProfiles/workspaceAvailability/set"
         }
-        .Connectors => {
+        .Access => {
             body.push("connectorId",loose.text(row.id))
             body.push("enabled",loose.flag(!row.enabled))
             "cowork/connectors/openai-native/setEnabled"
@@ -173,8 +173,8 @@ fn State.create_memory(mut s: State) {
 fn resource_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
     let r = s.resources
     let note = match s.settings {
-        .ProtocolServers => "View the local tool servers and their scopes. Enabling an entry lets this project request its tools."
-        .Connectors => "Choose which connected services this project can use."
+        .Tools => "View the local tool servers and their scopes. Enabling an entry lets this project request its tools."
+        .Access => "Choose which connected services this project can use."
         .Agents => "Agent profiles available to this project. Built-in and managed profiles are read-only."
         .Memory => "New notes are scoped to this project. Review the contents before saving."
         _ => ""
@@ -215,8 +215,8 @@ fn resource_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 test "connection settings exclude private fields and require a current confirmation" {
-    let s = State { link: .Open, screen: .Settings, settings: .ProtocolServers }
-    s.resources.tab = .ProtocolServers
+    let s = State { link: .Open, screen: .Settings, settings: .Tools }
+    s.resources.tab = .Tools
     s.resources.stamp = 9
     let data = std.json.Value.parse(r#"{"event":{"servers":[{"name":"notes","enabled":true,"source":"workspace","transport":{"type":"stdio","env":{"REDACT":"example"}}},{"name":"system notes","source":"system","enabled":false}]}}"#)?
     s.resource_result(Pending { method: "cowork/mcp/servers/read", value: "9" },data)

@@ -1,0 +1,49 @@
+namespace desktop
+
+fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.row("manual",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        field(mut v,p,"name","Model identifier",s.model_input,.Model)
+        action(mut v,p,"apply","Use model",.Primary,.SetModel)
+    }
+    field(mut v,p,"filter","Filter models",s.query,.Search)
+    let q = s.query.value.lower()
+    if s.link == .Open {
+        v.row("catalog",ui.Box { gap: 8.0 }) { mut v =>
+            if s.mode == .Main && s.server == "" {
+                action(mut v,p,"connect","Set up providers…",.Primary,.Setup(.Providers))
+            }
+            action(mut v,p,"refresh-catalog","Refresh providers",.Soft,.RefreshModels)
+        }
+    } else if s.choosing_first_project {
+        action(mut v,p,"setup","Choose a workspace…",.Soft,.Navigate(.Onboarding))
+    }
+    if s.providers.is_empty() {
+        line(mut v,if s.link is .Open { "The catalog is empty." } else { "Connect to a project to load its catalog." },p.dim)
+    }
+    let shown: u64 = 0
+    for k in 0..s.providers.len() {
+        let provider = s.providers[k]
+        let panel = surface(mut v,p,p.panel)
+        v.col_ix(k,ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 6.0 }) { mut v =>
+            v.row("provider",ui.Box { align: .Center }) { mut v =>
+                line(mut v,provider.name,p.text,16.0,1)
+                v.space()
+                line(mut v,if provider.ready { "Connected" } else { "Not connected" },if provider.ready { p.green } else { p.dim },13.0)
+            }
+            if provider.status != "" { paragraph(mut v,"status",provider.status,p.dim,13.0) }
+            if s.needs_provider_permission(provider.id) && s.mode == .Main && s.server == "" {
+                paragraph(mut v,"review","Review this provider in Set up providers to enable it for this window.",p.dim,13.0)
+            } else { sign_in_panel(s,provider,mut v,p) }
+            for i in 0..s.choices.len() {
+                let m = s.choices[i]
+                if shown >= 96 { break }
+                if m.provider != provider.id { continue }
+                if q != "" && !m.label.lower().contains(q) && !m.id.lower().contains(q) { continue }
+                shown += 1
+                let picked = m.id == s.model && m.provider == s.provider
+                nav_icon(mut v,p,"model-$i","",m.label,picked,.UseModel(i),if picked { "check" } else { "" })
+            }
+        }
+    }
+}
+

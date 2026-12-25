@@ -1,0 +1,76 @@
+/// Settings, Privacy & Telemetry. The choices are kept on this computer. This program has no reporting service yet, and the page says so.
+namespace desktop
+
+/// Something that could leave this computer.
+@derive(Copy,Eq)
+enum Channel { Crashes, Analytics, Traces, Payloads, Bundles, Sync }
+
+const CHANNELS: [Channel; 6] = [.Crashes,.Analytics,.Traces,.Payloads,.Bundles,.Sync]
+
+fn Channel.id(c: Channel) -> str {
+    match c { .Crashes => "crashReports", .Analytics => "productAnalytics", .Traces => "aiTraces", .Payloads => "aiTracePayloads", .Bundles => "diagnosticsUpload", .Sync => "cloudSync" }
+}
+
+fn State.allows(s: State, c: Channel) -> bool { s.pages.options.channels.contains(c) }
+
+fn State.flip_channel(mut s: State, c: Channel) {
+    let was = s.allows(c)
+    if !was && c == .Payloads {
+        if !s.allows(.Traces) { return }
+        // The first press asks, and the button in that question comes here again.
+        if !(s.pages.ask is .FullTraces) { s.pages.ask = .FullTraces; return }
+    }
+    s.pages.ask = .Nothing
+    let kept: Vec<Channel> = []
+    for old in s.pages.options.channels { if old != c && !(was && c == .Traces && old == .Payloads) { kept.push(old) } }
+    if !was { kept.push(c) }
+    s.pages.options.channels = move kept
+    s.effects.push(.Remember)
+}
+
+fn privacy_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    notice(mut v,p,"local",.Plain,"Telemetry preferences are stored locally and respected immediately across new sessions. This build has no reporting service, so it sends nothing whatever you choose.") { mut v => nothing(mut v) }
+    section_header(mut v,p,"reports","Telemetry & reporting","Control optional crash reports, usage metrics, and AI trace consent.",28.0) { mut v => nothing(mut v) }
+    channel(s,mut v,p,.Crashes,Setting { title: "Crash reports", first: true, about: "Send anonymized crash stacks when the desktop client terminates unexpectedly." },true)
+    channel(s,mut v,p,.Analytics,Setting { title: "Product analytics", about: "Share aggregate feature usage events without file contents or prompts." },true)
+    let traces = s.allows(.Traces)
+    let full = s.allows(.Payloads)
+    channel(s,mut v,p,.Traces,Setting { title: "AI trace metadata", about: "Record latency, token counts, and tool error summaries for reliability diagnostics.",
+        badge: if full { "Full payload" } else if traces { "Metadata only" } else { "Disabled" }, hue: if full { .Warning } else if traces { .Good } else { .Plain } },true)
+    channel(s,mut v,p,.Payloads,Setting { title: "AI trace payloads", about: "Include prompt and tool payload samples in AI traces. Requires AI trace metadata.",
+        badge: if !traces { "Requires metadata" } else if full { "Full payload" } else { "Disabled" }, hue: if full { .Warning } else { .Plain },
+        meta: "Enabling full-payload capture prompts for confirmation because traces include prompt and tool data." },traces)
+    channel(s,mut v,p,.Bundles,Setting { title: "Diagnostics bundle uploads", about: "Allow uploading generated diagnostic bundles when requesting support.",
+        badge: if s.allows(.Bundles) { "Local only" } else { "Disabled" }, hue: if s.allows(.Bundles) { .Warning } else { .Plain } },true)
+    channel(s,mut v,p,.Sync,Setting { title: "Cloud preferences sync", about: "Sync desktop settings and model preferences across signed-in devices." },true)
+
+    let quiet = s.pages.options.channels.is_empty()
+    section_header(mut v,p,"quick","Quick controls","",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"summary",Setting { title: "Consent summary", first: true, badge: if quiet { "Minimal" } else { "Custom" }, hue: if quiet { .Good } else { .Plain },
+        about: if quiet { "All optional crash, analytics, and trace telemetry channels are turned off." } else { "One or more optional reporting channels are enabled." } }) { mut v =>
+        press(mut v,p,"none","","Disable all",.Soft,!quiet,.Set(.Ask(.NoTelemetry)))
+    }
+}
+
+priv fn channel(s: State, mut v: ui.View<Msg>, p: Paint, c: Channel, move row: Setting, enabled: bool) {
+    if row.badge == "" { row.badge = if s.allows(c) { "Enabled" } else { "Disabled" }; row.hue = if s.allows(c) { .Good } else { .Plain } }
+    setting(mut v,p,c.id(),row) { mut v => switch(mut v,p,"switch",row.title,s.allows(c),.Set(.Telemetry(c)),enabled) }
+}
+
+test "prompts are only added to traces after a question, and never outlive the traces" {
+    let s = State {}
+    s.act(.Set(.Telemetry(.Payloads)))
+    assert s.pages.options.channels.is_empty() && s.pages.ask is .Nothing
+    s.act(.Set(.Telemetry(.Traces)))
+    s.act(.Set(.Telemetry(.Payloads)))
+    assert !s.allows(.Payloads) && s.pages.ask is .FullTraces
+    s.act(.Set(.Telemetry(.Payloads)))
+    assert s.allows(.Payloads) && s.pages.ask is .Nothing
+    let kept = Options.read(s.pages.options.saved(),true)
+    assert kept.channels.contains(.Payloads) && kept.channels.contains(.Traces)
+    s.act(.Set(.Telemetry(.Traces)))
+    assert s.pages.options.channels.is_empty()
+    s.act(.Set(.Telemetry(.Crashes)))
+    s.act(.Set(.NoTelemetry))
+    assert s.pages.options.channels.is_empty()
+}

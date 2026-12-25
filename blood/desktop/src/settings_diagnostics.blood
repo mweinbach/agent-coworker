@@ -1,0 +1,119 @@
+/// Settings, Diagnostics: a report to hand over, the state of the server, and switches for people who look inside.
+namespace desktop
+
+struct ReportState {
+    path: str = "",
+    note: str = "",
+    /// The server's own counters, in words.
+    server: str = "",
+}
+
+const SERVER_HEALTH: str = "cowork/runtime/diagnostics/read"
+
+fn State.read_server(mut s: State) { let _ = s.issue(SERVER_HEALTH,loose.object([]),"","") }
+
+fn State.server_health(mut s: State, v: std.json.Value) {
+    let d = get(v,"diagnostics")
+    let (queue,journal,locks) = (get(d,"sendQueue"),get(d,"journal"),get(d,"dbLocks"))
+    s.pages.report.server = "Startup: ${if get(get(d,"startup"),"ready").as_bool() ?? false { "Ready" } else { "Starting / degraded" }} · Queued sends: ${count(queue,"queuedSends")} (dropped deltas: ${count(queue,"droppedDeltas")}, send failures: ${count(queue,"sendFailures")}) · Journal pending: ${count(journal,"pendingThreadCount")} threads (failed writes: ${count(journal,"failedWriteCount")}) · DB waits: ${count(locks,"waitCount")} (max ${count(locks,"maxWaitMs")} ms)"
+}
+
+priv fn count(v: std.json.Value, key: str) -> u64 { loose.count_at(v,key) ?? 0 }
+
+const NO_HEALTH: str = "No runtime snapshot loaded yet. Select an active workspace and refresh diagnostics."
+
+fn State.report_summary(s: State) -> str {
+    let system = match std.os.target() { .MacOs => "macos", .Windows => "windows", _ => "linux" }
+    "Cowork Desktop ${s.release.current_version} ($system)\nBundle path: ${if s.pages.report.path == "" { "none" } else { s.pages.report.path.clone() }}\n${if s.pages.report.server == "" { NO_HEALTH } else { s.pages.report.server.clone() }}"
+}
+
+fn diagnostics_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let r = s.pages.report
+    let open = s.link == .Open
+    let above: f32 = 0.0
+    if s.previous_exit_unclean {
+        notice(mut v,p,"unclean",.Warning,"The previous window closed unexpectedly. Check your most recent conversation before retrying.") { mut v => nothing(mut v) }
+        above = 28.0
+    }
+    section_header(mut v,p,"bundle","Diagnostics bundle","Local logs and redacted technical metadata.",above) { mut v =>
+        let on = s.allows(.Bundles)
+        badge(mut v,p,"uploads",if on { "Uploads allowed" } else { "Uploads off" },if on { .Good } else { .Plain })
+    }
+    v.col("actions",ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            prose(mut v,"title","Bundle actions",p.text)
+            prose(mut v,"about","Export a redacted diagnostics report excluding prompts, completions, file contents, and credentials.",p.dim)
+        }
+        let buttons: Vec<(str,str,Tone,bool,Msg)> = [("archive-restore","Create Diagnostics Bundle",.Primary,true,.Set(.MakeReport)),("save","Save a copy…",.Soft,true,.ExportDiagnostics),("folder","Open Logs Folder",.Soft,true,.Set(.OpenLogs))]
+        if r.path != "" { buttons.push(("","Reveal Bundle",.Soft,true,.Set(.ShowReport))) }
+        buttons.push(("refresh-ccw","Refresh diagnostics",.Soft,open,.Set(.ReadServer)))
+        buttons.push(("","Copy Diagnostic Summary",.Soft,true,.Set(.CopySummary)))
+        button_flow(mut v,p,"buttons",buttons,page_width(v))
+    }
+    setting(mut v,p,"last",Setting { title: "Last bundle", about: if r.path == "" { "No bundle recorded in this session. Use Create Diagnostics Bundle above." } else { r.path.clone() }, meta: r.note.clone() }) { mut v => nothing(mut v) }
+    setting(mut v,p,"server",Setting { title: "Server runtime telemetry", about: if r.server == "" { NO_HEALTH } else { r.server.clone() } }) { mut v =>
+        badge(mut v,p,"loaded",if r.server == "" { "Not loaded" } else { "Loaded" },if r.server == "" { .Plain } else { .Good })
+    }
+
+    section_header(mut v,p,"link","Workspace connection","The server behind this window.",28.0) { mut v => press(mut v,p,"again","","Reconnect",.Soft,s.root != "" && s.link != .Starting,.Reconnect) }
+    setting(mut v,p,"state",Setting { title: match s.link { .Open => "Connected", .Starting => "Connecting…", .Offline => "Offline" }, about: s.root.clone(), first: true }) { mut v =>
+        badge(mut v,p,"waiting","${counted(s.pending.len(),"request")} waiting",.Plain)
+    }
+
+    section_header(mut v,p,"files","File explorer","Configure how files are displayed in the workspace.",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"hidden",Setting { title: "Show hidden files", about: "Display dotfiles and other hidden system files.", first: true }) { mut v => switch(mut v,p,"hidden","Show hidden files",s.pages.options.hidden_files,.Set(.HiddenFiles)) }
+
+    section_header(mut v,p,"system","System & debugging","Internal visibility and event tracking.",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"developer",Setting { title: "Developer mode", about: "Show internal system notices in the chat feed.", first: true }) { mut v => switch(mut v,p,"developer","Developer mode",s.pages.options.developer,.Set(.Developer)) }
+    setting(mut v,p,"activity",Setting { title: "Activity details", about: "Show the reasoning and progress events that the session supplies." }) { mut v => switch(mut v,p,"activity","Activity details",s.trace,.Trace) }
+    let (word,h): (str,Hue) = match s.setup.status { .Completed => ("Completed",.Good), .Dismissed => ("Dismissed",.Plain), .Pending => ("Active",.Warning) }
+    setting(mut v,p,"setup",Setting { title: "Onboarding", about: "First-time desktop setup walkthrough status.", wide: 260.0 }) { mut v =>
+        v.row("again",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            badge(mut v,p,"state",word,h)
+            press(mut v,p,"run","","Run onboarding again",.Soft,true,.Set(.Ask(.RunSetup)))
+        }
+    }
+}
+
+/// Buttons in rows that break where the page ends.
+fn button_flow(mut v: ui.View<Msg>, p: Paint, key: str, move buttons: Vec<(str,str,Tone,bool,Msg)>, width: f32) {
+    let rows: Vec<Vec<(str,str,Tone,bool,Msg)>> = [[]]
+    let x: f32 = 0.0
+    for b in move buttons {
+        let w = v.measure_text(b.1,ui.Font.sized(13.0,1))+24.0+if b.0 == "" { 0.0 } else { 21.0 }
+        if x > 0.0 && x+w > width { rows.push([]); x = 0.0 }
+        x += w+8.0
+        let last = rows.len()-1
+        rows[last].push(move b)
+    }
+    v.col(key,ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i,ui.Box { gap: 8.0 }) { mut v =>
+                for (name,label,tone,on,msg) in rows[i] { press(mut v,p,label,name,label,tone,on,msg.clone()) }
+            }
+        }
+    }
+}
+
+/// The dialogs that a settings page can open.
+fn settings_dialogs(s: State, mut v: ui.View<Msg>, p: Paint) {
+    match s.pages.ask {
+        .Nothing => {}
+        .FullTraces => confirm(mut v,p,"Enable full-payload AI traces?","Full-payload traces include prompt text, tool inputs and outputs, shell commands, log lines, and workspace file paths when AI trace metadata is enabled. Leave this off unless actively debugging.",
+            "Enable full payloads",true,.Set(.Telemetry(.Payloads)))
+        .NoTelemetry => confirm(mut v,p,"Disable all optional telemetry?","Turns off crash reports, product analytics, AI trace diagnostics, full-payload traces, diagnostics uploads, and cloud preference sync.",
+            "Disable all",true,.Set(.NoTelemetry))
+        .RunSetup => confirm(mut v,p,"Run onboarding again?","This opens the first-time setup walkthrough. Your chats, projects and settings stay as they are.","Run onboarding again",false,.Set(.RunSetup))
+    }
+}
+
+/// A question with one button that goes on and one that goes back.
+fn confirm(mut v: ui.View<Msg>, p: Paint, title: str, about: str, label: str, danger: bool, move yes: Msg) {
+    dialog(mut v,p,"confirm",title,440.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        prose(mut v,"about",about,p.dim)
+        v.row("answer",ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            press(mut v,p,"cancel","","Cancel",.Soft,true,.Set(.Ask(.Nothing)))
+            press(mut v,p,"go","",label,if danger { .Danger } else { .Primary },true,yes.clone())
+        }
+    }
+}

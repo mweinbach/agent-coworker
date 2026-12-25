@@ -123,7 +123,7 @@ fn floating(mut v: ui.View<Msg>, p: Paint, radius: f32 = 12.0) -> ui.StyleId {
 }
 
 /// Covers the window, so that nothing behind takes the click that closes what is open.
-priv fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
+fn backdrop(mut v: ui.View<Msg>, scrim: ui.Color, move msg: Msg) {
     let style = v.style(ui.Style { bg: .Some(scrim), pad: ui.Insets.zero() })
     v.rect("backdrop",ui.Box { w: .Fill, h: .Fill, style })
     v.on_click(move msg)
@@ -227,8 +227,8 @@ fn menu_button(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, lab
 fn choice_box(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, value: str, width: f32, items: || -> Vec<MenuItem>) {
     let open = s.popup.key == key
     let style = v.style(ui.Style {
-        bg: .Some(p.input), hover_bg: .Some(ui.Color.over_srgb(p.input,p.text,0.05)), pressed_bg: .Some(ui.Color.over_srgb(p.input,p.text,0.09)), radius: 8.0,
-        border: .Some(if open { p.focus } else { p.edge }), border_w: 1.0, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        bg: .Some(p.soft), hover_bg: .Some(p.tint(p.text,0.12)), pressed_bg: .Some(p.pressed), radius: 8.0,
+        border: .Some(if open { p.focus } else { p.soft }), border_w: if open { 1.5 } else { 0.0 }, font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.stack(key,ui.Box.fixed(width,32.0)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,.Popup(.Close))

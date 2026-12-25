@@ -35,7 +35,14 @@ binary, with an `.exe` suffix on Windows. The server flag takes priority over
 cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH]
 ```
 
-Launch permissions are off unless selected in this process. Both native clients accept `--allow-provider-settings` for local sign-in controls, `--enable-provider NAME` for each allowed model source, `--enable-tools` for the full catalog and `--enable-mcp` for configured servers. `--provider-program NAME=/absolute/path` additionally binds a CLI executable to an already enabled provider. The server rechecks every selected path. Selecting an executable does not sign you in. The Claude Code CLI owns its own sign-in. Remote access is a separate, per-connection confirmation on the settings page. It starts on loopback and requires a new grant to bind a chosen LAN address.
+The preview starts with provider access off. You can grant access to one provider
+in guided setup or **Settings → Models → Set up providers**. Review the access
+request, then confirm it to restart the workspace server. The grant lasts for
+this window and applies to the projects you choose in it. The preview never
+saves grants or executable paths to desktop preferences. A custom server uses
+only its launcher settings.
+
+Both native clients accept `--allow-provider-settings` for local sign-in controls, `--enable-provider NAME` for each allowed model source, `--enable-tools` for the full catalog and `--enable-mcp` for configured servers. `--provider-program NAME=/absolute/path` additionally binds a CLI executable to an already enabled provider. The server rechecks every selected path. Selecting an executable does not sign you in. The Claude Code CLI owns its own sign-in. Remote access is a separate, per-connection confirmation on the settings page. It starts on loopback and requires a new grant to bind a chosen LAN address.
 
 An unspecified home uses
 `COWORK_HOME_OVERRIDE`, then `~/.cowork-blood-desktop`. The preview does not adopt or migrate the
@@ -51,17 +58,51 @@ to off, even with tools enabled.
 
 ## Choosing a project
 
-Starting the window and opening a project are separate actions. The project
-picker runs before the provider catalog, chat history, mobile listener or
-project server exist. Use the native chooser, type the full folder path and press
-Enter, or select a recent folder. Closing the picker leaves the sidecar stopped.
+### First launch
 
-An explicit `--dir` always selects that project. Without it, automatic
-startup can reuse the current directory only if the desktop profile already
-remembers the folder. A new profile, an unfamiliar directory and launches
-from a filesystem root start at the picker. Use Settings → Privacy to change
-startup, clear recent folders, stop recording folder paths, control turn alerts or
-save a local diagnostics report. These actions leave project files and chats alone.
+A fresh profile opens **Welcome to Cowork** over New chat. A profile from
+the earlier folder picker also gets the guide once. **Get started** walks
+through five pages.
+
+1. Review where the assistant works and what the guide will do.
+2. Pick a workspace. Use **Choose folder**, choose a recent project or expand
+   **Enter folder path**. Wait for **Ready**. The server starts in that folder.
+3. Expand a provider. Review its access, then follow the connection steps.
+   Closing the dialog never accepts a grant. Settings can reopen the provider
+   page on its own later, including from a quick chat.
+4. Confirm the default provider and model and review MCP servers and Backups.
+   The preview checks the effective project settings after saving each change.
+5. Open a blank chat or choose a suggestion. A suggestion fills the editable
+   composer. Only Send starts the turn.
+
+**Not now** asks before dismissing an unfinished guide. Choose **Skip for now**
+to enter New chat without choosing a folder or signing in. **Settings → General → Restart setup** reopens the guide. The preview remembers a dismissal or
+completion across restarts. If interrupted, the guide asks you to confirm the
+folder again before resuming. No pending sign-in is saved.
+
+### Chats, projects and Files
+
+A fresh profile starts without a project, a sidecar or a provider connection.
+Type a draft, open **Settings** or add a folder under **Projects**. Starting a
+quick chat, opening Chats or asking for the model list creates or reopens an
+isolated chat folder in the preview profile. A random folder ID lets you
+revisit those chats across launches. The folder stays out of Recent projects.
+Cowork never opens the working directory simply because the window launched
+there.
+
+**Add project folder…** opens the system folder chooser. The project list also
+accepts a full path. Each project has its own chats, drafts and files. **Manage**
+can remove a recent folder shortcut without deleting any files or history.
+Use **Files** in the toolbar or under the active project. Wide windows open the
+folder beside the conversation. Narrow windows use the full file browser. Use
+the folder filter or enter a project-relative path. Select a file to preview
+it, or choose **Attach** to include it in a draft. Choosing files for starter
+ideas only uses filenames. It never attaches their contents.
+
+An explicit `--dir` selects that folder. Otherwise automatic startup can reuse
+the current directory only if the desktop profile already remembers it. Use Settings → Privacy
+to change startup, clear recent folders, stop recording folder paths, control
+turn alerts or save a local diagnostics report. These actions leave project files and chats alone.
 The report contains activity counts. It omits provider replies, file paths,
 secrets and message content.
 
@@ -156,6 +197,10 @@ before it accepts a retry. It can refuse an incomplete, uncertain or already
 resolved attempt. The button requires tools and a server that advertised
 `toolRetryLineage` at connection time. Older servers keep the ordinary feed.
 
+* **New chat** shows starter suggestions, a workspace switcher and the message
+  composer. Pick a folder with **Add project folder…** or open **Chats** to
+  return to quick conversations. Open the palette for File commands, recent
+  projects and chat actions. **Files** stays next to chat at 1260 points and up.
 * The sidebar lists projects, pinned and archived chats, search and settings.
   Narrow windows open the sidebar as a drawer. The search screen supports
   keyboard selection and shortcuts to the first nine matching conversations.
@@ -197,10 +242,11 @@ the installed Blood host.
 
 | Keys | Action |
 | --- | --- |
-| Command N, O, R | New chat, choose folder, refresh |
+| Command N, Shift Command N | New chat, quick chat |
+| Command O, Shift Command P, Command R | Choose folder, manage projects, refresh |
 | Command K, Shift Command F | Open the palette or search chats |
 | Arrow keys, Enter, Command 1–9 | Navigate and open filtered results |
-| Command B, Shift Command B | Sidebar or file inspector |
+| Command B, Shift Command B | Sidebar or project files |
 | Command comma, Shift Command K | Settings or tools |
 | Shift Command O | Attach a project file |
 | Command Enter, Command period | Send or stop the current turn |
@@ -252,6 +298,9 @@ command-palette compact-drawer queued-decisions awaiting-receipt file-approval l
 multiline-composer draft-reader formula-bar formula-edit settings-chats conversation-import
 conversation-import-review conversation-import-complete settings-backups backup-restore settings-usage
 usage-models usage-limit usage-error project-picker settings-defaults
+first-launch setup-project setup-workspace-ready setup-provider setup-provider-permission
+setup-provider-expanded setup-defaults setup-starters project-files project-home
+chat-files-pane setup-dismiss home-no-project guided-setup
 ```
 
 `--ui-perf` runs a 1280 × 820 offscreen CPU frame benchmark with Blood outline

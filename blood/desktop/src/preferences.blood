@@ -32,8 +32,12 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
         s.for_next_chat()
     }
     s.projects.clear()
+    s.chat_space_id = ""
     let history = strings(data,"projects",8)
     for i in 0..history.len() { s.track_project(history[history.len()-1-i]) }
+    let quick = string(data,"quickSpace")
+    if chat_space_id_ok(quick) { s.chat_space_id = quick }
+    s.setup.restore(data)
     s.profile_loaded = true
     true
 }
@@ -44,6 +48,7 @@ priv fn State.preference_body(s: State) -> str {
         for i in 0..std.num.min(8,s.projects.len()) { paths.push(loose.text(s.projects[i])) }
     }
     loose.object([
+        ("setup",s.setup.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("tools",loose.flag(s.tools)),
         ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)),
@@ -129,6 +134,9 @@ test "turning off recent folders also prevents automatic workspace selection aft
     let next = State {}
     assert next.read_preferences(s.preference_body())
     next.prepare_project("/Example/Launch notes",false)
+    assert next.screen == .Onboarding
+    next.act(.Setup(.Close))
+    next.act(.Setup(.Skip))
     assert next.choosing_first_project && next.root == "" && next.projects.is_empty()
     next.act(.Workspace("/Example/Launch notes"))
     assert next.root == "/Example/Launch notes" && next.projects.is_empty()
@@ -151,4 +159,159 @@ test "viewing a thread and saving appearance must never silently choose that mod
     assert s.active == "" && s.provider == "openai" && s.model == "chosen"
     s.act(.InheritModel)
     assert s.model == "" && s.provider == "" && s.next_model == ""
+}
+
+test "onboarding dismissal and completion survive launch even with an empty history" {
+    for status in [SetupStatus.Dismissed,.Completed] {
+        let s = State { setup: Setup { status }, persist_projects: false }
+        let restored = State {}
+        assert restored.read_preferences(s.preference_body())
+        restored.prepare_project("/Unknown",false)
+        assert restored.choosing_first_project && restored.root == "" && restored.screen == .Chat
+        assert restored.setup.status == status
+        restored.act(.Settings(.General))
+        restored.act(.Navigate(.Onboarding))
+        assert restored.screen == .Onboarding && restored.setup.step == 0 && restored.effects.len() == 1
+        restored.act(.Setup(.Next))
+        let next = State {}
+        assert next.read_preferences(restored.preference_body())
+        next.prepare_project("",false)
+        assert next.setup.status == .Pending && next.setup.step == 1 && next.screen == .Onboarding
+        assert next.root == "" && next.effects.is_empty() && next.link == .Offline
+    }
+}
+
+test "a legacy desktop profile can see setup even when the user previously saved appearance or picked a folder" {
+    for body in [r#"{"format":"desktop-1","dark":false}"#,
+        r#"{"format":"desktop-1","projects":["/Projects/Design"],"setup":{"reached":9999999999}}"#,
+        r#"{"format":"desktop-1","setup":{"status":"pending","reached":4}}"#] {
+        let s = State {}
+        assert s.read_preferences(body)
+        s.prepare_project("/Arbitrary",false)
+        assert s.screen == .Onboarding && s.setup.step <= 1 && s.setup.status == .Pending && s.root == ""
+        assert s.effects.is_empty() && s.pending.is_empty()
+        assert !s.preference_body().contains("Arbitrary")
+    }
+    let s = State { persist_projects: false }
+    s.prepare_project("",false)
+    s.act(.Setup(.Next))
+    s.act(.Workspace("/Work/Secret"))
+    assert !s.preference_body().contains("Secret") && s.projects.is_empty()
+}
+
+test "quick chat creation uses the preview profile only and never becomes a recent project" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.join("profile")?
+        let unknown = tmp.join("unselected")?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(unknown)?
+        let nonce = "0123456789abcdef0123456789abcdef"
+        let s = State { home: data.clone(), launch: nonce.clone() }
+        s.prepare_project(unknown,false)
+        s.act(.QuickSpace)
+        assert s.effects.is_empty() && s.root == ""
+        s.act(.Setup(.Close))
+        s.act(.Setup(.Skip))
+        s.store_preferences()
+        assert !std.sys.Fs.exists(std.path.join(data,"chats"))?
+        s.effects.clear()
+        s.act(.Compose("A small draft"))
+        s.act(.Send)
+        s.act(.Send)
+        assert s.effects.len() == 1 && s.effects[0] is .QuickHome
+        s.effects.clear()
+        s.open_quick_home()
+        assert s.one_off && chat_space_id_ok(s.chat_space_id) && s.chat_space_id != nonce
+        assert s.root == std.path.join(std.path.join(data,"chats"),"oneoff-${s.chat_space_id}")
+        assert !s.preference_body().contains(nonce)
+        s.store_preferences()
+        assert s.projects.is_empty() && !s.preference_body().contains("oneoff-")
+        assert s.root != unknown && s.root != s.home && s.draft.value == "A small draft" && s.link == .Offline
+        s.act(.Compose("An edit before the connection came up"))
+        s.reconnect = false
+        s.ready()
+        assert s.quick_send.is_none() && !s.starting && s.draft.value == "An edit before the connection came up"
+        assert s.effects.all(|e| !(e is .Send(raw)) || !raw.contains("thread/start"))
+        assert private_chat_folder(data,"../text").is_none()
+        assert private_chat_folder(data,"g".repeat(32)).is_none()
+        let legacy = State { home: data.clone() }
+        legacy.restore_preferences()
+        legacy.prepare_project(unknown,false)
+        assert legacy.screen == .Chat && legacy.root == "" && legacy.setup.status == .Dismissed
+        let previous = legacy.launch.clone()
+        assert !legacy.chat_space_id.is_empty() && legacy.chat_space_id != previous
+        legacy.act(.Navigate(.Models))
+        assert legacy.root == "" && legacy.open_models_after_launch
+        assert legacy.effects.len() == 1 && legacy.effects[0] is .QuickHome
+        legacy.effects.clear()
+        legacy.open_quick_home()
+        assert legacy.root == s.root && legacy.screen == .Models && legacy.one_off
+        assert legacy.quick_send.is_none() && legacy.pending.is_empty()
+        assert legacy.projects.is_empty() && legacy.launch == previous
+        legacy.reconnect = false
+        legacy.ready()
+        assert legacy.screen == .Models && legacy.effects.all(|e| !(e is .Send(frame)) || !frame.contains("thread/start"))
+        let folders = std.sys.Fs.list(unknown)?
+        assert folders.is_empty()
+    }
+}
+
+test "desktop startup without switches allows explicit, window-scoped provider consent only" {
+    let s = fixture("setup-provider")
+    s.setup_models.grants = client.Startup {}
+    s.act(.SetupModel(.Allow))
+    s.act(.SetupModel(.Expand("misspelled")))
+    s.act(.SetupModel(.Request))
+    assert s.setup_models.requested.is_none() && s.setup_models.grants.empty()
+    s.act(.SetupModel(.Expand("openai")))
+    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Expand("anthropic")))
+    assert s.setup_models.requested == .Some(.Openai) && s.setup_models.expanded == "openai"
+    s.act(.SetupModel(.CancelRequest))
+    s.act(.SetupModel(.Allow))
+    assert s.setup_models.grants.empty() && !s.reconnect && s.pending.is_empty()
+    assert s.effects.is_empty() && s.challenge.is_none()
+    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Allow))
+    assert s.reconnect && s.setup_models.grants.settings && s.setup_models.grants.providers == [.Openai]
+    assert !s.setup_models.grants.mcp && !s.setup_models.grants.tools && s.setup_models.grants.programs.is_empty()
+    assert s.effects.is_empty() && s.challenge.is_none() && !s.setup_connected() && s.setup_models.grants.valid()
+    s.closed("")
+    assert s.setup_models.grants.providers == [.Openai] && s.setup_models.grants.settings
+    let restored = State {}
+    assert restored.read_preferences(s.preference_body())
+    assert restored.setup_models.grants.empty()
+    for flag in ["--enable-provider","programs","allow-provider-settings","grantProvider"] {
+        assert !s.preference_body().contains(flag)
+    }
+}
+
+test "enabling the installed Claude client selects a program without accessing any sign-in" {
+    let s = fixture("setup-provider")
+    s.setup_models.grants = client.Startup {}
+    s.providers.push(Provider { id: "claude-sdk", name: "Claude Code", status: "", ready: false, model: "" })
+    s.act(.SetupModel(.Expand("claude-sdk")))
+    s.act(.SetupModel(.Allow))
+    assert s.effects.is_empty()
+    s.act(.SetupModel(.Request))
+    s.act(.SetupModel(.Allow))
+    s.act(.SetupModel(.Allow))
+    assert s.effects.len() == 1 && s.effects[0] is .ProviderProgram(.ClaudeSdk)
+    assert s.setup_models.grants.empty() && s.pending.is_empty() && !s.reconnect
+    s.effects.clear()
+    s.accept_provider_permission(.Openai,"")
+    s.accept_provider_permission(.ClaudeSdk,"relative")
+    assert !s.reconnect && !s.pending_auth && s.setup_models.grants.empty()
+    s.act(.SetupModel(.CancelRequest))
+    s.accept_provider_permission(.ClaudeSdk,"/Example/Installed clients/claude")
+    assert !s.reconnect && s.setup_models.grants.empty()
+    s.act(.SetupModel(.Request))
+    s.accept_provider_permission(.ClaudeSdk,"/Example/Installed clients/claude")
+    assert s.setup_models.grants.valid()
+    assert s.setup_models.grants.programs.len() == 1 && s.setup_models.has_program("claude-sdk")
+    assert s.setup_models.grants.programs[0].1 == "/Example/Installed clients/claude"
+    assert s.reconnect && s.setup_models.grants.providers == [.ClaudeSdk] && !s.setup_models.grants.settings
+    assert !s.preference_body().contains("Installed clients") && s.pending.is_empty() && s.effects.is_empty()
 }

@@ -1,0 +1,543 @@
+namespace desktop
+
+priv const SETUP_TEST_ROOT: str = "/Example/Launch notes"
+
+priv fn onboarding_project() -> State {
+    let s = State { root: SETUP_TEST_ROOT, link: .Open, screen: .Onboarding }
+    s.setup.step = 2
+    s.models(std.json.Value.parse(r#"{
+        "all":[{"id":"openai","name":"OpenAI","defaultModel":"gpt-5.4","models":[
+           {"id":"gpt-5.4","displayName":"GPT-5.4"},{"id":"gpt-5.4-mini","displayName":"GPT-5.4 mini"},
+           {"id":"disabled","enabled":false}]},
+           {"id":"anthropic","name":"Anthropic","models":[{"id":"other","displayName":"Alternate"}]}],
+        "connected":["openai"]
+    }"#) ?? .Null)
+    s.setup_models.grants = client.Startup { providers: [.Openai,.Anthropic], settings: true, mcp: true }
+    s
+}
+
+test "setup grants and connection status both gate provider continuation" {
+    let s = onboarding_project()
+    assert s.setup_connected()
+    s.act(.SetupModel(.Expand("openai")))
+    assert s.setup_models.expanded == "openai"
+    s.setup_models.grants = client.Startup {}
+    assert !s.setup_connected() && !s.setup_models.grants.mcp
+    s.reset_setup_models()
+    assert s.setup_models.expanded == "" && !s.setup_models.grants.settings
+}
+
+test "setup defaults Continue waits until a workspace read confirms the chosen model" {
+    let s = onboarding_project()
+    s.setup.step = 3
+    s.setup_load_defaults()
+    assert !s.setup_defaults_ready()
+    s.receive(client.answer(.Text("desktop-1"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(true,false))))
+    assert s.setup_defaults_ready()
+    s.act(.SetupModel(.Model("openai","gpt-5.4-mini")))
+    assert s.effects.len() == 2 && !s.setup_defaults_ready()
+    s.receive(r#"{"id":"desktop-2","result":{"event":{"type":"session_config","sessionId":"scope","config":{}}}}"#)
+    assert s.effects.len() == 3 && !s.setup_defaults_ready()
+    s.receive(client.answer(.Text("desktop-3"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4-mini",(true,false))))
+    assert s.setup_defaults_ready()
+}
+
+priv fn draw_setup_fixture(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.dark)
+    v.scroll("setup",ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+        if s.setup.step == 2 { setup_providers(s,mut v,p) }
+        else { setup_defaults(s,mut v,p) }
+    }
+}
+
+test "setup views share native controls in wide and compact layouts without starting sign-in" {
+    let s = onboarding_project()
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#)?)
+    s.act(.SetupModel(.Expand("anthropic")))
+    for width in [288.0f32,460.0f32] {
+        let w = ui.Scene.open<Msg>(4096,width,680.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw_setup_fixture)
+        let tree = accessibility_tree(w)
+        assert semantic_ids_ok(w) && tree.contains("Connect a provider")
+        assert tree.contains("OpenAI") && tree.contains("Anthropic") && tree.contains("Choose API key")
+        assert s.effects.is_empty()
+    }
+    s.setup.step = 3
+    s.setup_load_defaults()
+    s.receive(client.answer(.Text("desktop-1"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(true,false))))
+    for width in [288.0f32,460.0f32,1100.0f32] {
+        let w = ui.Scene.open<Msg>(4096,width,680.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},draw_setup_fixture)
+        let tree = accessibility_tree(w)
+        assert semantic_ids_ok(w) && tree.contains("Review defaults")
+        assert tree.contains("Default provider") && tree.contains("MCP servers") && tree.contains("Backups")
+        assert tree.contains("GPT-5.4") && tree.contains("OpenAI")
+        assert s.effects.len() == 1
+    }
+}
+
+priv fn startup_patch(s: State) -> std.json.Value {
+    let .Send(frame) = s.effects[s.effects.len()-1] else { assert false; return .Null }
+    let packet = std.json.Value.parse(frame) ?? return .Null
+    assert string(packet,"method") == FOLDER_SET
+    let params = get(packet,"params")
+    let .Ok(.SessionDefaultsApply(args)) = try protocol.Request.of(FOLDER_SET,.Some(params.clone())) else { assert false; return .Null }
+    assert args.cwd == .Some(s.root.clone()) && args.thread_id.is_none()
+    params
+}
+
+priv fn setup_read() -> State {
+    let s = onboarding_project()
+    s.setup.step = 3
+    s.setup_load_defaults()
+    s.receive(client.answer(.Text("desktop-1"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(false,false))))
+    assert s.setup_defaults_ready()
+    s
+}
+
+test "setup never enables ungranted MCP, attaches to a chat or infers backup permission from the tool switch" {
+    let s = setup_read()
+    s.active = "existing"
+    s.tools = false
+    s.setup_models.grants = client.Startup { providers: [.Openai] }
+    s.act(.SetupModel(.Mcp(true)))
+    assert s.effects.len() == 1 && s.setup_defaults_ready()
+    s.act(.SetupModel(.Backups(true)))
+    let args = startup_patch(s)
+    assert get(get(args,"config"),"backupsEnabled").as_bool() == .Some(true)
+    assert get(args,"enableMcp") is .Null && get(args,"provider") is .Null && get(args,"model") is .Null
+    assert s.active == "existing" && !s.tools
+    s.act(.SetupModel(.Mcp(true)))
+    s.act(.SetupModel(.Backups(false)))
+    s.act(.SetupModel(.Reload))
+    assert s.effects.len() == 2 && !s.setup_defaults_ready()
+    s.receive(r#"{"id":"desktop-2","result":{"event":{"type":"session_config","sessionId":"scope","config":{}}}}"#)
+    s.receive(client.answer(.Text("desktop-3"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(false,false))))
+    assert !s.setup_defaults_ready() && s.setup_models.problem != ""
+    s.act(.SetupModel(.Reload))
+    s.receive(client.answer(.Text("desktop-4"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(false,true))))
+    assert s.setup_defaults_ready() && s.setup_models.confirmed is .Some(d) && d.backups && !d.mcp
+}
+
+test "setup host-authorized MCP changes send no other settings and reconnect preserves launch policy" {
+    let s = setup_read()
+    s.act(.SetupModel(.Mcp(true)))
+    let params = startup_patch(s)
+    assert get(params,"enableMcp").as_bool() == .Some(true)
+    assert get(params,"config") is .Null && get(params,"model") is .Null
+    s.receive(r#"{"id":"desktop-2","result":{"event":{"type":"session_config","sessionId":"scope","config":{}}}}"#)
+    s.receive(client.answer(.Text("desktop-3"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(true,false))))
+    assert s.setup_defaults_ready() && s.setup_models.confirmed is .Some(d) && d.mcp && !d.backups
+    s.closed("Test disconnect")
+    assert s.setup_models.confirmed.is_none() && !s.setup_defaults_ready()
+    assert s.setup_models.grants.mcp && s.setup_models.grants.settings && s.setup_models.grants.providers.contains(.Openai)
+    s.ready()
+    assert s.setup_models.ticket != "" && s.setup_models.root == s.root
+}
+
+test "setup only submits exact enabled provider and model pairs and does not retarget an open chat" {
+    let s = setup_read()
+    s.active = "existing"
+    s.provider = "local"
+    s.model = "active-model"
+    s.next_model = "manual-override"
+    s.act(.SetupModel(.Model("openai","disabled")))
+    s.act(.SetupModel(.Model("openai","other")))
+    s.act(.SetupModel(.Model("openai","GPT-5.4 mini")))
+    s.act(.SetupModel(.Model("openai","gpt-5.4-mini\n")))
+    s.act(.SetupModel(.Provider("anthropic")))
+    s.act(.SetupModel(.Model("anthropic","other")))
+    assert s.effects.len() == 1 && s.setup_defaults_ready()
+    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"anthropic","authorized":true}]}"#)?)
+    s.act(.SetupModel(.Provider("anthropic")))
+    let args = startup_patch(s)
+    assert string(args,"provider") == "anthropic" && string(args,"model") == "other"
+    assert string(get(args,"config"),"preferredChildModelRef") == "anthropic:other"
+    assert get(get(args,"config"),"backupsEnabled") is .Null && get(args,"enableMcp") is .Null
+    assert !s.setup_defaults_ready()
+    s.receive(r#"{"id":"desktop-2","result":{"event":{"type":"session_config","sessionId":"scope","config":{}}}}"#)
+    s.receive(client.answer(.Text("desktop-3"),setup_snapshot(SETUP_TEST_ROOT,"anthropic","other",(false,false))))
+    assert s.setup_defaults_ready()
+    assert s.provider == "local" && s.model == "active-model" && s.next_model == "manual-override"
+}
+
+test "setup replaces an unavailable saved provider with the connected provider’s enabled default" {
+    let s = onboarding_project()
+    s.setup.step = 3
+    s.providers[0].model = "gpt-5.4-mini"
+    s.setup_load_defaults()
+    s.receive(client.answer(.Text("desktop-1"),setup_snapshot(SETUP_TEST_ROOT,"anthropic","other",(false,false))))
+    assert !s.setup_defaults_ready()
+    assert s.effects.len() == 2
+    let body = startup_patch(s)
+    assert string(body,"provider") == "openai" && string(body,"model") == "gpt-5.4-mini"
+    s.receive(r#"{"id":"desktop-2","error":{"code":-32602,"message":"fixture-private-value"}}"#)
+    assert s.setup_models.ticket.is_empty() && s.setup_models.problem != ""
+    assert !s.setup_defaults_ready() && !s.error.contains("fixture-private-value")
+    assert !s.setup_models.problem.contains("fixture-private-value") && s.effects.len() == 2
+    s.act(.SetupModel(.Reload))
+    s.receive(client.answer(.Text("desktop-3"),setup_snapshot(SETUP_TEST_ROOT,"anthropic","other",(false,false))))
+    assert s.effects.len() == 3 && !s.setup_defaults_ready()
+    s.act(.SetupModel(.Provider("openai")))
+    assert s.effects.len() == 4 && string(startup_patch(s),"provider") == "openai"
+}
+
+test "setup drops old reads after reconnect, cancellation, a different folder, or a return to the provider step" {
+    let s = onboarding_project()
+    s.setup.step = 3
+    s.setup_load_defaults()
+    let first = setup_snapshot(SETUP_TEST_ROOT,"anthropic","other",(true,false))
+    s.reset_setup_models()
+    s.setup_load_defaults()
+    let token = s.setup_models.ticket.clone()
+    s.receive(client.answer(.Text("desktop-1"),first))
+    assert s.setup_models.ticket == token && s.setup_models.confirmed.is_none() && s.effects.len() == 2
+    s.setup.step = 2
+    s.receive(client.answer(.Text("desktop-2"),first))
+    assert s.setup_models.ticket.is_empty() && s.setup_models.confirmed.is_none() && s.effects.len() == 2
+    s.setup.step = 3
+    s.setup_load_defaults()
+    s.root = "/Elsewhere"
+    s.receive(client.answer(.Text("desktop-3"),first))
+    assert !s.setup_defaults_ready() && s.effects.len() == 3
+    s.setup_load_defaults()
+    s.receive(client.answer(.Text("desktop-4"),first))
+    assert !s.setup_defaults_ready() && s.setup_models.problem != "" && s.effects.len() == 4
+    s.screen = .Chat
+    s.act(.SetupModel(.Backups(true)))
+    s.act(.SetupModel(.Reload))
+    assert s.effects.len() == 4
+}
+
+test "setup native authentication only follows the chosen provider and Codex never asks for a code file" {
+    let s = onboarding_project()
+    s.setup_models.grants = client.Startup { providers: [.CodexCli,.ClaudeSdk], settings: true,
+        programs: [(.CodexCli,"/fixture/codex"),(.ClaudeSdk,"/fixture/claude")] }
+    s.providers = [Provider { id: "claude-sdk", name: "Claude Code", ready: false, status: "", model: "" },
+        Provider { id: "codex-cli", name: "Codex", ready: false, status: "", model: "" }]
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{
+        "claude-sdk":[{"id":"api_key","label":"Bad method","type":"api"}],
+        "codex-cli":[{"id":"oauth_cli","label":"Sign in","type":"oauth"}]
+    }}"#)?)
+    s.act(.SetupModel(.Expand("claude-sdk")))
+    let w = ui.Scene.open<Msg>(4096,288.0,580.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw_setup_fixture)
+    let tree = accessibility_tree(w)
+    assert tree.contains("Claude Code") && tree.contains("/login")
+    assert !tree.contains("Choose API key") && !tree.contains("Choose code file")
+    assert s.effects.is_empty() && s.challenge.is_none()
+    s.act(.SetupModel(.Expand("codex-cli")))
+    s.act(.SetupModel(.SignIn("codex-cli","oauth_cli")))
+    assert s.pending_auth && !s.setup_connected()
+    s.receive(r#"{"id":"desktop-1","result":{"event":{"type":"provider_auth_challenge","provider":"codex-cli","methodId":"oauth_cli","challenge":{"instructions":"Complete sign-in in the app."}}}}"#)
+    assert s.challenge.is_some() && s.effects.len() == 1 && !s.setup_connected()
+    s.act(.SetupModel(.FinishClientLogin))
+    assert s.pending_auth && s.effects.len() == 2
+    let .Send(reply) = s.effects[1] else { assert false; return }
+    assert reply.contains("cowork/provider/auth/callback") && !reply.contains("codeFile") && !reply.contains("apiKey")
+}
+
+priv fn setup_click(mut w: ui.Scene<Msg>, mut s: State, key: ui.Id, width: f32) {
+    let host = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s,mut host,ui.OutlineText {},draw_setup_fixture)
+    let .Some(r) = w.rect_of(key) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    assert r.w > 20.0 && r.h > 20.0 && r.x >= 0.0 && r.x + r.w <= width + 0.5 && y < 640.0
+    w.input_with(mut s,.Move { x,y },draw_setup_fixture,on_scene)
+    w.input_with(mut s,.Down { x,y },draw_setup_fixture,on_scene)
+    assert w.pressed() == key
+    w.input_with(mut s,.Up { x,y },draw_setup_fixture,on_scene)
+}
+
+test "setup controls dispatch their native click messages from compact and wide cards" {
+    for width in [288.0f32,460.0f32] {
+        let s = onboarding_project()
+        s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#)?)
+        let w = ui.Scene.open<Msg>(4096,width,640.0)
+        let panel = ui.key("setup").child("provider-1")
+        setup_click(mut w,mut s,panel.child("summary").child("expand"),width)
+        assert s.setup_models.expanded == "anthropic"
+        setup_click(mut w,mut s,panel.child("signin-0"),width)
+        assert s.challenge is .Some(c) && c.provider == "anthropic" && c.method == "api_key"
+        assert s.effects.is_empty() && !s.setup_connected()
+        setup_click(mut w,mut s,panel.child("continue").child("cancel"),width)
+        assert s.challenge.is_none() && s.effects.is_empty() && s.setup_connected()
+        let d = setup_read()
+        let card = ui.key("setup").child("onboarding-defaults-card")
+        let menu = card.child("model")
+        setup_click(mut w,mut d,menu.child("onboarding-default-model"),width)
+        assert d.setup_models.picker == .Model
+        setup_click(mut w,mut d,menu.child("options").child("model-1"),width)
+        assert !d.setup_defaults_ready() && d.effects.len() == 2
+        assert string(startup_patch(d),"model") == "gpt-5.4-mini"
+    }
+}
+
+test "setup enables continuation only after a pending provider refresh settles, and respects a newer sign-out" {
+    let s = onboarding_project()
+    let _ = s.issue("cowork/provider/status/refresh",loose.object([]),"","")
+    assert !s.setup_connected()
+    s.act(.SetupModel(.Refresh))
+    assert s.effects.len() == 1
+    s.receive(r#"{"id":"desktop-1","result":{"event":{"providers":[{"provider":"openai","authorized":false},{"provider":"anthropic","authorized":true}]}}}"#)
+    assert s.setup_connected() && s.providers[1].ready && !s.providers[0].ready
+    s.act(.SetupModel(.Expand("openai")))
+    assert s.setup_models.order == ["anthropic","openai"]
+    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"openai","authorized":true},{"provider":"anthropic","authorized":false}]}"#)?)
+    assert s.setup_models.expanded == "openai" && s.setup_models.order == ["anthropic","openai"]
+    s.act(.SetupModel(.Expand("openai")))
+    assert s.setup_models.order.is_empty()
+    s.link = .Offline
+    assert !s.setup_connected()
+}
+
+test "setup rejects missing booleans, duplicate settings or mixed control sessions and never accepts a foreign acknowledgement" {
+    let s = onboarding_project()
+    let before = setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(false,false)).encode()
+    let base = setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(false,false))
+    let wrong_project = std.json.Value.parse(before.replace(SETUP_TEST_ROOT,"/Other"))?
+    let bad_mcp = std.json.Value.parse(before.replace("\"enableMcp\":false","\"enableMcp\":0"))?
+    let bad_control = std.json.Value.parse(before.replace("\"scope\",\"enableMcp\"","\"chat\",\"enableMcp\""))?
+    let missing = std.json.Value.parse(before.replace("session_settings","thread_settings"))?
+    let entries = get(base,"events")
+    let .List { items } = entries else { assert false; return }
+    let duplicate = loose.object([("events",loose.list([items[0].clone(),items[1].clone(),items[2].clone(),items[1].clone()]))])
+    for bad in [wrong_project,bad_mcp,bad_control,missing,duplicate] {
+        s.setup.step = 3
+        s.setup_load_defaults()
+        let ticket = s.serial
+        s.receive(client.answer(.Text("desktop-$ticket"),bad))
+        assert !s.setup_defaults_ready() && s.setup_models.problem != "" && s.setup_models.confirmed.is_none()
+        assert s.effects.len() == ticket
+    }
+    let t = setup_read()
+    t.act(.SetupModel(.Backups(true)))
+    t.receive(r#"{"id":"desktop-2","result":{"event":{"type":"session_config","sessionId":"foreign","config":{"backupsEnabled":true}}}}"#)
+    assert t.effects.len() == 2 && !t.setup_defaults_ready() && t.setup_models.problem != ""
+}
+
+test "setup LM Studio checks are explicit, scoped and never offer to start an unavailable server" {
+    let s = onboarding_project()
+    s.providers.push(Provider { id: "lmstudio", name: "LM Studio", ready: false, status: "", model: "" })
+    s.act(.SetupModel(.Expand("lmstudio")))
+    s.act(.SetupModel(.CheckStudio))
+    s.act(.SetupModel(.StartStudio))
+    assert s.effects.is_empty()
+    s.setup_models.grants = client.Startup { providers: [.Openai,.Lmstudio], programs: [(.Lmstudio,"/fixture/lms")] }
+    s.act(.SetupModel(.StartStudio))
+    assert s.effects.is_empty()
+    s.act(.SetupModel(.CheckStudio))
+    s.act(.SetupModel(.StartStudio))
+    assert s.effects.len() == 1 && !s.setup_connected()
+    let .Send(read) = s.effects[0] else { assert false; return }
+    assert read.contains("cowork/provider/lmstudio/local/status") && !read.contains("baseUrl")
+    s.receive(r#"{"id":"desktop-1","result":{"status":{"running":false,"canAutoStart":false}}}"#)
+    s.act(.SetupModel(.StartStudio))
+    assert s.effects.len() == 1 && s.setup_connected()
+    s.act(.SetupModel(.CheckStudio))
+    s.receive(r#"{"id":"desktop-2","result":{"status":{"running":false,"canAutoStart":true}}}"#)
+    assert s.setup_models.studio == .Startable && s.effects.len() == 2
+    s.act(.SetupModel(.StartStudio))
+    assert s.effects.len() == 3 && !s.setup_connected()
+    let .Send(start) = s.effects[2] else { assert false; return }
+    assert start.contains("cowork/provider/lmstudio/local/start") && !start.contains("baseUrl")
+    s.receive(r#"{"id":"desktop-3","result":{"status":{"ok":true,"installed":true,"running":true}}}"#)
+    assert s.effects.len() == 5 && s.setup_models.studio == .Running && !s.setup_connected()
+    let .Send(refresh) = s.effects[3] else { assert false; return }
+    let body = get(std.json.Value.parse(refresh)?,"params")
+    assert string(body,"provider") == "lmstudio" && get(body,"refresh").as_bool() == .Some(true)
+    assert string(body,"cwd") == s.root
+}
+
+test "setup ignores stale provider sign-in controls, subscription methods and settings without account access" {
+    let s = onboarding_project()
+    s.providers.push(Provider { id: "claude-sdk", name: "Claude Code", ready: false, status: "", model: "" })
+    s.providers.push(Provider { id: "codex-cli", name: "Codex", ready: false, status: "", model: "" })
+    s.setup_models.grants = client.Startup { providers: [.Anthropic,.ClaudeSdk,.CodexCli], settings: true }
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{
+        "anthropic":[{"id":"api_key","type":"api","label":"API key"},{"id":"tool_key","type":"api","label":"Other"}],
+        "codex-cli":[{"id":"oauth_cli","type":"oauth","label":"Installed program"}],
+        "claude-sdk":[{"id":"api_key","type":"api","label":"Untrusted"},{"id":"oauth_client","type":"oauth","label":"CLI"}]
+    }}"#)?)
+    s.act(.SetupModel(.Expand("claude-sdk")))
+    s.act(.SetupModel(.SignIn("claude-sdk","api_key")))
+    s.act(.SetupModel(.SignIn("claude-sdk","oauth_client")))
+    s.act(.SetupModel(.Expand("codex-cli")))
+    s.act(.SetupModel(.SignIn("codex-cli","oauth_cli")))
+    s.act(.SetupModel(.SignIn("anthropic","api_key")))
+    s.act(.SetupModel(.Expand("anthropic")))
+    s.act(.SetupModel(.SignIn("anthropic","tool_key")))
+    s.setup_models.grants = client.Startup { providers: [.Anthropic] }
+    s.act(.SetupModel(.SignIn("anthropic","api_key")))
+    assert s.challenge.is_none() && s.effects.is_empty() && !s.pending_auth
+    s.setup_models.grants = client.Startup { providers: [.Anthropic], settings: true }
+    s.act(.SetupModel(.SignIn("anthropic","api_key")))
+    assert s.challenge.is_some() && s.effects.is_empty()
+    s.reset_setup_models()
+    assert s.challenge.is_none() && s.effects.is_empty()
+}
+
+test "a provider permission cannot be added from an open turn, custom server or stale prompt" {
+    for cause in ["turn","challenge","switch","server","exit"] {
+        let s = onboarding_project()
+        s.setup_models.grants = client.Startup {}
+        s.act(.SetupModel(.Expand("openai")))
+        s.act(.SetupModel(.Request))
+        match cause {
+            "turn" => s.running = "active"
+            "challenge" => s.pending_auth = true
+            "switch" => s.reset_setup_models()
+            "server" => s.server = "/Example/Custom"
+            _ => s.verifying_exit = true
+        }
+        s.act(.SetupModel(.Allow))
+        assert s.setup_models.grants.empty() && !s.reconnect
+        assert s.effects.is_empty() && s.pending.is_empty()
+    }
+}
+
+test "the integrated setup screen walks live reducer frames all the way to a draft without sending" {
+    let s = onboarding_project()
+    let tree = ui.Scene.open<Msg>(8192,1160.0,748.0)
+    let host = ui.FakeShell {}
+    let guide = ui.key("setup").child("onboarding").child("guide")
+    let next = guide.child("footer").child("next")
+    s.setup.step = 0
+    for i in 0..5 {
+        tree.invalidate()
+        let _ = tree.step_with(s,mut host,ui.OutlineText {},draw)
+        assert semantic_ids_ok(tree)
+        let tree_text = accessibility_tree(tree)
+        assert tree_text.contains(["Welcome to Cowork","Add a workspace","Connect a provider","Review defaults","Start your first chat"][i])
+        let index = i+1
+        assert tree_text.contains("$index / 5") && !tree_text.contains("New chat")
+        assert s.setup.step == i && s.screen == .Onboarding
+        if i == 3 {
+            assert s.setup_models.ticket != "" && !s.setup_can_continue()
+            s.receive(client.answer(.Text("desktop-${s.serial}"),setup_snapshot(SETUP_TEST_ROOT,"openai","gpt-5.4",(false,true))))
+            assert s.setup_defaults_ready()
+            tree.invalidate()
+            let _ = tree.step_with(s,mut host,ui.OutlineText {},draw)
+        }
+        if i == 2 {
+            // Keep the fixture catalog. An empty Auth Methods response
+            // must not mark a provider ready that was not in the status list.
+            assert s.pending.len() == 3
+            s.pending.clear()
+            s.effects.clear()
+            assert s.setup_connected()
+        }
+        tree.invalidate()
+        let _ = tree.step_with(s,mut host,ui.OutlineText {},draw)
+        let .Some(b) = tree.rect_of(next) else { assert false; return }
+        let x = b.x+b.w*0.5
+        let y = b.y+b.h*0.5
+        tree.input_with(mut s,.Move { x,y },draw,on_scene)
+        tree.input_with(mut s,.Down { x,y },draw,on_scene)
+        assert tree.pressed() == next
+        tree.input_with(mut s,.Up { x,y },draw,on_scene)
+    }
+    assert s.screen == .Chat && s.setup.status == .Completed && !s.effects.any(|e| e is .Send(raw) && (raw.contains("turn/start") || raw.contains("thread/start")))
+    assert !s.quick_send.is_some() && !s.waiting && !s.starting && s.active == ""
+}
+
+/// This uses only the launch defaults and an empty profile. Read the three
+/// provider discovery replies just as they arrive at the live workspace step.
+/// No sign-in, API credential, account lookup on the host or model call.
+priv fn setup_round_trip(mut s: State, worker: client.Worker) -> bool {
+    let queue = std.mem.take(mut s.effects)
+    for effect in move queue {
+        if effect is .Remember { continue }
+        let .Send(raw) = move effect else { return false }
+        let .Ok(req) = try std.json.Value.parse(raw) else { return false }
+        let route = string(req,"method")
+        if !(route is "cowork/provider/catalog/read" | "cowork/provider/status/refresh"
+            | "cowork/provider/authMethods/read") && route != FOLDER_GET { return false }
+        let id = string(req,"id")
+        if id == "" || !worker.send(raw) { return false }
+        for _ in 0..24 {
+            let .Some(.Frame(data)) = worker.wait(5000) else { return false }
+            s.receive(data)
+            if !s.pending.contains(id) { break }
+        }
+        if s.pending.contains(id) || s.error != "" { return false }
+    }
+    s.pending.is_empty()
+}
+
+test "onboarding on an isolated local sidecar lists providers with no grants and reads folder defaults" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scope = client.Startup {}
+        assert scope.empty() && scope.valid()
+        let .Some(binary) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let temp = std.test.TempDir.new()?
+        defer temp.close_quiet()
+        let project = temp.join("folder")?
+        let home = temp.join("empty-home")?
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.make_dir_all(home)?
+        let root = std.sys.Fs.resolve(project)?
+        let w = client.Worker.new()
+        defer w.release()
+        let opts = client.Options { dir: root.clone(), home, server: binary, startup: move scope, name: "cowork-desktop" }
+        scope {
+            let io = fork { w.run(opts) }
+            defer io.join_ok()
+            defer w.stop()
+            assert w.wait(30_000) is .Some(.Ready(_))
+            let s = State { screen: .Onboarding, root: root.clone(), link: .Open }
+            s.setup.step = 1
+            assert s.setup_can_continue()
+            s.act(.Setup(.Next))
+            assert s.pending.len() == 3 && setup_round_trip(mut s,w)
+            assert s.setup.step == 2 && !s.setup_connected() && !s.setup_can_continue()
+            assert s.setup_models.grants.empty() && s.challenge.is_none() && s.active == ""
+            assert s.providers.any(|row| row.id == "openai") && s.providers.any(|row| row.id == "claude-sdk")
+            s.act(.SetupModel(.Expand("openai")))
+            s.act(.SetupModel(.Request))
+            assert s.setup_models.requested == .Some(.Openai) && s.effects.is_empty() && !s.reconnect
+            s.act(.SetupModel(.CancelRequest))
+            // Exercise the same effective defaults reader without granting,
+            // starting or signing in to a test provider.
+            s.setup.step = 3
+            s.setup_load_defaults()
+            assert setup_round_trip(mut s,w)
+            assert s.setup_models.confirmed is .Some(d) && d.provider != "" && d.model != ""
+            assert s.setup_models.root == root && !s.setup_can_continue() && s.active == ""
+        }
+    }
+}
+
+test "opening provider access from Models preserves the project, current conversation and guide status" {
+    for page in [Page.Models,.Settings] {
+        let s = fixture("setup-provider")
+        s.setup = Setup { status: .Completed, reached: 4 }
+        s.setup_models.grants = client.Startup {}
+        s.active = "keep-current"
+        s.set_draft("Don’t discard this draft")
+        s.screen = page
+        s.act(.Setup(.Providers))
+        assert s.screen == .Onboarding && s.setup.step == 2 && s.setup.return_page == .Some(page)
+        assert s.effects.len() == 3 && s.pending.len() == 3 && s.setup_models.grants.empty()
+        s.effects.clear()
+        s.pending.clear()
+        s.act(.Setup(.Go(1)))
+        s.act(.Setup(.Skip))
+        s.act(.Setup(.Next))
+        assert s.setup.step == 2 && s.screen == .Onboarding
+        s.act(.SetupModel(.Expand("openai")))
+        s.act(.SetupModel(.Request))
+        assert s.setup_models.requested == .Some(.Openai)
+        s.act(.Setup(.Close))
+        assert s.screen == .Onboarding && s.setup_models.requested.is_none()
+        s.act(.Setup(.Close))
+        assert s.setup.status == .Completed && s.screen == page && s.setup.return_page.is_none()
+        assert s.active == "keep-current" && s.draft_text() == "Don’t discard this draft"
+        assert s.effects.is_empty() && s.setup_models.grants.empty() && !s.reconnect
+    }
+}

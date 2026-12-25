@@ -1,0 +1,590 @@
+namespace desktop
+
+/// Startup grants belong to the process. All other data belongs to the
+/// current visit to a workspace and is discarded on reconnect or dismissal.
+struct SetupModels {
+    grants: client.Startup = client.Startup {},
+    requested: Option<protocol.ProviderId> = .None,
+    studio: StudioSetup = .Unchecked,
+    expanded: str = "",
+    order: Vec<str> = [],
+    picker: SetupPicker = .Closed,
+    root: str = "",
+    ticket: str = "",
+    confirmed: Option<SetupDefaults> = .None,
+    saving: Option<SetupDefaults> = .None,
+    problem: str = "",
+}
+
+@derive(Eq)
+struct SetupDefaults {
+    session: str, provider: str, model: str, mcp: bool, backups: bool,
+}
+
+@derive(Copy,Eq)
+enum SetupPicker { Closed, Provider, Model }
+
+@derive(Copy,Eq)
+enum StudioSetup { Unchecked, Running, Stopped, Startable, Failed }
+
+priv const STUDIO_STATUS: str = "cowork/provider/lmstudio/local/status"
+priv const STUDIO_START: str = "cowork/provider/lmstudio/local/start"
+
+enum SetupModelAction {
+    Expand(str), Request, CancelRequest, Allow, Refresh, Reload, Menu(SetupPicker), CheckStudio, StartStudio,
+    Provider(str), Model(str,str), Mcp(bool), Backups(bool), SignIn(str,str), FinishClientLogin,
+}
+
+fn State.reset_setup_models(mut s: State) {
+    s.setup_models = SetupModels { grants: s.setup_models.grants.clone() }
+    if s.screen == .Onboarding && !s.pending_auth { s.challenge = .None; s.disconnect_for = "" }
+}
+
+fn SetupModels.enabled(m: SetupModels, id: str) -> bool {
+    setup_visible(id) && m.grants.providers.any(|p| p.text() == id)
+}
+
+fn SetupModels.has_program(m: SetupModels, provider: str) -> bool {
+    m.grants.programs.any({ entry => entry.0.text() == provider })
+}
+
+priv fn setup_visible(id: str) -> bool {
+    !(id is "bedrock" | "baseten") && protocol.ProviderId.parse(id) is .Some(p) && p.text() == id
+}
+
+// Only the provider’s primary key and Codex's supported browser flow belong
+// here. An optional tool key cannot connect a model.
+priv fn SetupModels.offers(m: SetupModels, id: str, choice: SignIn) -> bool {
+    if !m.grants.settings || !m.enabled(id) || id is "claude-sdk" | "lmstudio" { return false }
+    if choice.api { return choice.method == "api_key" && choice.fields.is_empty() }
+    id == "codex-cli" && choice.method == "oauth_cli" && m.has_program("codex-cli")
+}
+
+priv fn State.setup_online(s: State) -> bool {
+    s.link == .Open && !s.reconnect && s.root != ""
+}
+
+priv fn State.checking_providers(s: State) -> bool {
+    let busy = false
+    s.pending.for_each({ _,r => if r.method.starts_with("cowork/provider/") { busy = true } })
+    busy
+}
+
+priv fn State.setup_usable(s: State, id: str) -> bool {
+    s.setup_models.enabled(id) && s.providers.any({ row => row.id == id && row.ready })
+}
+
+fn State.setup_connected(s: State) -> bool {
+    s.setup_online() && !s.pending_auth && s.challenge.is_none() && !s.checking_providers()
+        && s.providers.any({ row => row.ready && s.setup_models.enabled(row.id) })
+}
+
+fn State.setup_defaults_ready(s: State) -> bool {
+    let m = s.setup_models
+    if s.screen != .Onboarding || !(s.setup.step is 3 | 4) || m.root != s.root
+        || m.ticket != "" || m.problem != "" || !s.setup_connected() { return false }
+    m.confirmed is .Some(d) && s.setup_usable(d.provider) && !d.model.is_empty()
+}
+
+priv fn State.setup_editing(s: State) -> bool {
+    s.screen == .Onboarding && s.setup.step == 3 && s.setup_online()
+}
+
+fn is_setup_model_rpc(r: Pending) -> bool {
+    r.value.starts_with("setup:") && (project_policy(r.method) || r.method == STUDIO_STATUS || r.method == STUDIO_START)
+}
+
+fn State.setup_load_defaults(mut s: State) {
+    if !s.setup_editing() || s.setup_models.ticket != "" { return }
+    s.reset_setup_models()
+    s.setup_models.root = s.root.clone()
+    s.setup_request(FOLDER_GET,loose.object([("cwd",loose.text(s.root))]))
+}
+
+priv fn State.setup_request(mut s: State, method: str, body: std.json.Value) {
+    let token = "setup:${s.serial+1}"
+    if s.issue(method,body,"",token) { s.setup_models.ticket = token }
+    else { s.setup_models.problem = "Couldn’t reach the project server. Reload to try again." }
+}
+
+/// The three notices belong to one project control session. A defaults write
+/// acknowledges only session_config, so re-read the effective settings before
+/// displaying success or allowing Continue.
+priv fn read_setup_state(data: std.json.Value, root: str) -> Option<SetupDefaults> {
+    // The backup reader already binds the effective project flag to the
+    // working directory and control session, including duplicate rejection.
+    let .Some((session,backups)) = backup_default(data,root) else { return .None }
+    let .Some(.List { items }) = data.get_view("events") else { return .None }
+    let provider = ""
+    let model = ""
+    let mcp: Option<bool> = .None
+    for i in 0..items.len() {
+        let item = items[i]
+        match string(item,"type") {
+            "config_updated" => {
+                let cfg = get(item,"config")
+                provider = string(cfg,"provider")
+                model = string(cfg,"model")
+            }
+            "session_settings" => {
+                if mcp.is_some() || string(item,"sessionId") != session { return .None }
+                mcp = get(item,"enableMcp").as_bool()
+            }
+            _ => {}
+        }
+    }
+    if provider == "" || provider.len() > 128 || model == "" || model.len() > 512 { return .None }
+    .Some(SetupDefaults { session, provider, model, mcp: mcp ?? return .None, backups })
+}
+
+fn State.setup_model_reply(mut s: State, r: Pending, reply: std.json.Value) {
+    if r.value != s.setup_models.ticket { return }
+    if s.screen != .Onboarding || !s.setup_online() || s.setup_models.root != s.root { s.reset_setup_models(); return }
+    s.setup_models.ticket = ""
+    if r.method == STUDIO_STATUS || r.method == STUDIO_START {
+        if s.setup.step != 2 || !s.setup_models.enabled("lmstudio") { return }
+        let status = get(reply,"status")
+        let running = get(status,"running").as_bool()
+        if running == .Some(true) {
+            s.setup_models.studio = .Running
+            s.ask("cowork/provider/catalog/read",loose.object([
+                ("cwd",loose.text(s.root)),("provider",loose.text("lmstudio")),("refresh",loose.flag(true)),
+            ]),"")
+            s.ask("cowork/provider/status/refresh",loose.object([("cwd",loose.text(s.root))]),"")
+        } else if r.method == STUDIO_STATUS && running == .Some(false) {
+            s.setup_models.studio = if s.setup_models.has_program("lmstudio")
+                && get(status,"canAutoStart").as_bool() == .Some(true) { .Startable } else { .Stopped }
+        } else { s.setup_models.studio = .Failed }
+        return
+    }
+    if !s.setup_editing() { s.reset_setup_models(); return }
+    if r.method == FOLDER_SET {
+        let event = get(reply,"event")
+        if s.setup_models.saving is .Some(target) {
+            if string(event,"type") == "session_config" && string(event,"sessionId") == target.session {
+                s.setup_request(FOLDER_GET,loose.object([("cwd",loose.text(s.root))]))
+                return
+            }
+        }
+        s.setup_models.problem = "The server couldn’t confirm that change. Check launch permissions and reload."
+        return
+    }
+    let .Some(current) = read_setup_state(reply,s.root) else {
+        s.setup_models.problem = "Couldn’t verify the defaults for this folder. Reload to try again."
+        return
+    }
+    let expected = std.mem.take(mut s.setup_models.saving)
+    let initial = s.setup_models.confirmed.is_none()
+    s.setup_models.confirmed = .Some(current.clone())
+    if expected is .Some(saved) {
+        if saved != current {
+            s.setup_models.problem = "The saved settings differ from your choice. Reload to review them."
+        }
+        return
+    }
+    // Match Rune on entry. An explicit reload after a refusal must be read-only.
+    if !initial || !s.setup_connected() || s.setup_usable(current.provider) { return }
+    for row in s.providers {
+        if !row.ready || !s.setup_models.enabled(row.id) { continue }
+        if s.setup_first_choice(row.id) is .Some(model) {
+            let id = row.id.clone()
+            s.setup_model_action(.Model(move id,move model))
+            return
+        }
+    }
+}
+
+priv fn setup_model_id(raw: str) -> bool {
+    raw.len() <= 200 && raw.trim_view() == raw && !raw.contains("\n") && reviewable_command(raw)
+}
+
+/// A model must be enabled for this provider in the current bounded catalog.
+/// Never save a display label or derive an id by truncating a string.
+priv fn State.setup_first_choice(s: State, provider: str) -> Option<str> {
+    let selected = ""
+    for row in s.providers { if row.id == provider { selected = row.model.clone(); break } }
+    let first: Option<str> = .None
+    for choice in s.choices {
+        if choice.provider != provider || !setup_model_id(choice.id) { continue }
+        if choice.id == selected { return .Some(choice.id.clone()) }
+        if first.is_none() { first = .Some(choice.id.clone()) }
+    }
+    first
+}
+
+fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
+    if s.screen != .Onboarding || !s.setup_online() { return }
+    if s.setup.step == 2 {
+        if s.pending_auth { return }
+        if action is .Request | .CancelRequest | .Allow { s.provider_permission(action); return }
+        if s.setup_models.requested.is_some() { return }
+        if s.challenge is .Some(c) {
+            // CLI sign-in completes in the client. No browser code or subscription
+            // credential is read from a file or accepted by the onboarding UI.
+            if action is .FinishClientLogin && s.setup_models.grants.settings && s.setup_models.enabled(c.provider)
+                && c.provider == "codex-cli" && c.method == "oauth_cli" && c.url == "" {
+                s.pending_auth = s.issue("cowork/provider/auth/callback",loose.object([
+                    ("provider",loose.text(c.provider)),("methodId",loose.text(c.method)),
+                ]),"",c.provider)
+            }
+            return
+        }
+        match action {
+            .SignIn(id,method) => {
+                if s.setup_models.expanded != id || s.checking_providers() || !s.providers.any({ row => row.id == id && !row.ready }) { return }
+                let .Some(entry) = s.auth_method(id,method) else { return }
+                if s.setup_models.offers(id,entry) { s.connect_provider(id,method) }
+            }
+            .Refresh => if !s.checking_providers() { s.study_models() }
+            .CheckStudio | .StartStudio => {
+                if s.checking_providers() || !s.setup_models.enabled("lmstudio") || s.setup_models.expanded != "lmstudio" { return }
+                if action is .StartStudio {
+                    if s.setup_models.studio != .Startable || !s.setup_models.has_program("lmstudio") { return }
+                }
+                let method = if action is .StartStudio { STUDIO_START } else { STUDIO_STATUS }
+                s.setup_models.root = s.root.clone()
+                s.setup_request(method,loose.object([("cwd",loose.text(s.root))]))
+            }
+            .Expand(id) => {
+                if !setup_visible(id) || !s.providers.any({ row => row.id == id }) { return }
+                if s.setup_models.expanded == id {
+                    s.setup_models.expanded = ""
+                    s.setup_models.order.clear()
+                } else {
+                    if s.setup_models.order.is_empty() { s.setup_models.order = s.setup_provider_order() }
+                    s.setup_models.expanded = id.clone()
+                }
+                s.disconnect_for = ""
+            }
+            _ => {}
+        }
+        return
+    }
+    if !s.setup_editing() || s.setup_models.ticket != "" { return }
+    if action is .Reload {
+        if s.setup_models.root != s.root { s.setup_load_defaults(); return }
+        s.setup_models.problem = ""
+        s.setup_models.saving = .None
+        s.setup_models.picker = .Closed
+        s.setup_request(FOLDER_GET,loose.object([("cwd",loose.text(s.root))]))
+        return
+    }
+    if s.setup_models.root != s.root || s.setup_models.problem != "" || !s.setup_connected() { return }
+    let .Some(before) = s.setup_models.confirmed else { return }
+    let after = before.clone()
+    let body = std.json.object()
+    body.push("cwd",loose.text(s.root))
+    match move action {
+        .Menu(which) => {
+            s.setup_models.picker = if s.setup_models.picker == which { .Closed } else { which }
+            return
+        }
+        .Provider(id) => {
+            if id == before.provider { s.setup_models.picker = .Closed; return }
+            let .Some(model) = s.setup_first_choice(id) else { return }
+            s.setup_model_action(.Model(move id,move model))
+            return
+        }
+        .Model(id,model) => {
+            if !s.setup_usable(id) || !s.choices.any({ m => m.provider == id && m.id == model })
+                || !setup_model_id(model) { return }
+            body.push("provider",loose.text(id))
+            body.push("model",loose.text(model))
+            body.push("config",loose.object([("preferredChildModel",loose.text(model)),("preferredChildModelRef",loose.text("$id:$model"))]))
+            after.provider = move id
+            after.model = move model
+        }
+        .Mcp(on) => {
+            if on && !s.setup_models.grants.mcp { return }
+            body.push("enableMcp",loose.flag(on))
+            after.mcp = on
+        }
+        .Backups(on) => {
+            body.push("config",loose.object([("backupsEnabled",loose.flag(on))]))
+            after.backups = on
+        }
+        _ => return
+    }
+    s.setup_models.picker = .Closed
+    if before == after { return }
+    s.setup_models.saving = .Some(move after)
+    s.setup_request(FOLDER_SET,body.finish())
+}
+
+priv fn State.setup_provider_order(s: State) -> Vec<str> {
+    // Keep the active panel in place during a status refresh.
+    let order = s.setup_models.order.clone()
+    for connected in [true,false] {
+        for row in s.providers {
+            if !setup_visible(row.id) || order.contains(row.id) { continue }
+            if (row.ready && s.setup_models.enabled(row.id)) == connected { order.push(row.id.clone()) }
+        }
+    }
+    order
+}
+
+priv fn setup_name(row: Provider) -> str {
+    if row.name.is_empty() { row.id.clone() } else { row.name.clone() }
+}
+
+priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
+    if s.needs_provider_permission(row.id) {
+        provider_access(s,row,mut v,p)
+        return
+    }
+    if row.status != "" { paragraph(mut v,"status",row.status,p.dim,13.0) }
+    if row.id == "lmstudio" {
+        let detail = match s.setup_models.studio {
+            .Unchecked => "Run a local model in LM Studio, then check its server."
+            .Running => "LM Studio is running. Check again after loading a model."
+            .Stopped => "Start the server in LM Studio, then check again."
+            .Startable => "The server is stopped. Start it with the installed LM Studio program."
+            .Failed => "Couldn’t reach LM Studio. Check its local server and try again."
+        }
+        paragraph(mut v,"local",detail,p.dim,13.0)
+        if s.checking_providers() {
+            line(mut v,"Checking LM Studio…",p.dim,13.0)
+        } else {
+            v.row("local-actions",ui.Box { gap: 6.0 }) { mut v =>
+                action(mut v,p,"check","Check server",.Soft,.SetupModel(.CheckStudio))
+                if s.setup_models.studio == .Startable {
+                    action(mut v,p,"start","Start server",.Soft,.SetupModel(.StartStudio))
+                }
+            }
+        }
+        return
+    }
+    if row.id == "claude-sdk" {
+        paragraph(mut v,"client","Manage your sign-in in Claude Code. Use /login there, then refresh this list.",p.dim,13.0)
+        return
+    }
+    if s.pending_auth { line(mut v,"Waiting for the server…",p.dim,13.0); return }
+    if s.challenge is .Some(c) {
+        if c.provider != row.id { return }
+        let current = s.auth_method(c.provider,c.method)
+        if !(current is .Some(method) && s.setup_models.offers(row.id,method)) {
+            paragraph(mut v,"changed","The sign-in options changed. Cancel and refresh to try again.",p.dim,13.0)
+            action(mut v,p,"cancel","Cancel",.Soft,.CancelAuth)
+            return
+        }
+        if c.method == "oauth_cli" && c.url == "" {
+            paragraph(mut v,"login",c.instructions,p.text,13.0)
+            v.row("client",ui.Box { gap: 6.0 }) { mut v =>
+                action(mut v,p,"done","I’ve signed in",.Soft,.SetupModel(.FinishClientLogin))
+                action(mut v,p,"cancel","Cancel",.Quiet,.CancelAuth)
+            }
+            return
+        }
+        sign_in_panel(s,row,mut v,p)
+        return
+    }
+    if row.ready {
+        if row.model != "" { paragraph(mut v,"model","Default model   ·   ${row.model}",p.dim,13.0) }
+        return
+    }
+    let available = false
+    if s.methods.get_view(row.id) is .Some(methods) {
+        for i in 0..methods.len() {
+            let method = methods[i]
+            if !s.setup_models.offers(row.id,method) { continue }
+            let label = if method.api { "Choose API key…" } else { "Sign in with Codex" }
+            action(mut v,p,"signin-$i",label,.Primary,.SetupModel(.SignIn(row.id.clone(),method.method.clone())))
+            available = true
+        }
+    }
+    if !available {
+        paragraph(mut v,"missing","No supported sign-in method is available here. Check the provider setup, then refresh.",p.dim,13.0)
+    }
+}
+
+fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let order = s.setup_provider_order()
+    let n: u64 = 0
+    for id in order { if s.setup_usable(id) { n += 1 } }
+    let busy = s.checking_providers()
+    v.row("provider-title",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        paragraph(mut v,"title","Connect a provider",p.text,22.0,1)
+        if busy { line(mut v,"Checking…",p.dim,12.0) }
+        else if n > 0 { line(mut v,"$n connected",p.green,12.0,1) }
+    }
+    if !s.setup_online() {
+        paragraph(mut v,"offline","Connect to your project server to check providers.",p.dim)
+        return
+    }
+    paragraph(mut v,"help",if s.setup.return_page.is_some() { "Review provider access for this window. Your current chat and workspace defaults stay the same." }
+        else if n > 0 { "Continue to choose a default model, or connect another provider." }
+        else { "Choose the provider you’d like to use for your chats." },p.dim)
+    if s.setup_models.requested.is_some() {
+        for row in s.providers {
+            if row.id == s.setup_models.expanded { provider_access(s,row,mut v,p); return }
+        }
+        action(mut v,p,"cancel","Back to providers",.Soft,.SetupModel(.CancelRequest))
+        return
+    }
+    if s.setup_models.grants.providers.is_empty() {
+        paragraph(mut v,"consent","Choose a provider below. You’ll review access before Cowork connects.",p.dim,13.0)
+    }
+    if !busy && s.challenge.is_none() && !s.pending_auth {
+        action(mut v,p,"refresh","Refresh providers",.Soft,.SetupModel(.Refresh))
+    }
+    if order.is_empty() {
+        paragraph(mut v,"empty",if busy { "Loading providers…" } else { "The server returned no providers." },p.dim)
+        return
+    }
+    let card = surface(mut v,p,p.well)
+    let title = v.style(ui.Style {
+        font: ui.Font.sized(14.0,1), color: .Some(p.text), text_align: .Some(.Left),
+        hover_bg: .Some(p.hover), radius: 7.0, pad: ui.Insets.xy(7.0,0.0), text_trim: .Cap,
+    })
+    for i in 0..order.len() {
+        let id = order[i]
+        for row in s.providers {
+            if row.id != id { continue }
+            let expanded = if s.challenge is .Some(c) { c.provider == id } else { s.setup_models.expanded == id }
+            let on = s.setup_models.enabled(id)
+            let status = if !on { "Disabled" } else if row.ready { "Connected" } else { "Not connected" }
+            let ink = if on && row.ready { p.green } else { p.dim }
+            let arrow = if expanded { "⌄" } else { "›" }
+            let chip = v.style(ui.Style { bg: .Some(p.hover), color: .Some(ink), font: ui.Font.sized(12.0,1),
+                radius: 6.0, pad: ui.Insets.xy(6.0,0.0) })
+            v.col("provider-$i",ui.Box { style: card, gap: 7.0, pad: ui.Insets.xy(9.0,6.0) }) { mut v =>
+                v.row("summary",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    v.button_box("expand",setup_name(row),.Fill,.Fixed { pt: 33.0 },title,.SetupModel(.Expand(id.clone())))
+                    v.button_box("status","$status   $arrow",.Hug,.Fixed { pt: 23.0 },chip,.SetupModel(.Expand(id.clone())))
+                }
+                if expanded {
+                    rule(mut v,"rule",p)
+                    setup_provider_details(s,row,mut v,p)
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn setup_select(s: State, d: SetupDefaults, which: SetupPicker, mut v: ui.View<Msg>, p: Paint) {
+    let provider = which == .Provider
+    let title = if provider { "Default provider" } else { "Default model" }
+    let name = if provider { d.provider.clone() } else { d.model.clone() }
+    if provider {
+        for row in s.providers { if row.id == d.provider { name = setup_name(row); break } }
+    } else {
+        for entry in s.choices {
+            if entry.provider == d.provider && entry.id == d.model && entry.label != "" { name = entry.label.clone(); break }
+        }
+    }
+    let open = s.setup_models.picker == which
+    let arrow = if open { "⌃" } else { "⌄" }
+    let style = v.style(ui.Style {
+        bg: .Some(p.hover), hover_bg: .Some(p.select), pressed_bg: .Some(p.rim), color: .Some(p.text),
+        radius: 8.0, pad: ui.Insets.xy(10.0,0.0), text_align: .Some(.Left), font: ui.Font.sized(14.0,0), text_trim: .Cap,
+    })
+    let slim = v.vp().w < 530.0
+    let key = if provider { "onboarding-default-provider" } else { "onboarding-default-model" }
+    let note = if provider { "Used for new chats in this project." } else { "You can switch models in each chat." }
+    if slim {
+        line(mut v,title,p.text,14.0,1)
+        v.button_box(key,"$name    $arrow",.Fill,.Fixed { pt: 32.0 },style,.SetupModel(.Menu(which)))
+    } else {
+        v.row("setting",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.col("label",ui.Box { gap: 4.0 }) { mut v =>
+                line(mut v,title,p.text,14.0,1)
+                paragraph(mut v,"detail",note,p.dim,13.0)
+            }
+            v.button_box(key,"$name    $arrow",.Fixed { pt: 192.0 },.Fixed { pt: 32.0 },style,.SetupModel(.Menu(which)))
+        }
+    }
+    if !open { return }
+    let menu = surface(mut v,p,p.bg,8.0)
+    v.col("options",ui.Box { style: menu, pad: ui.Insets.all(4.0), gap: 2.0 }) { mut v =>
+        if provider {
+            for i in 0..s.providers.len() {
+                let row = s.providers[i]
+                if !s.setup_usable(row.id) { continue }
+                if s.setup_first_choice(row.id).is_none() {
+                    paragraph(mut v,"no-model-$i","${setup_name(row)}   ·   No enabled models",p.dim,13.0)
+                } else {
+                    nav(mut v,p,"provider-$i",setup_name(row),d.provider == row.id,.SetupModel(.Provider(row.id.clone())))
+                }
+            }
+        } else {
+            let count: u64 = 0
+            for i in 0..s.choices.len() {
+                let item = s.choices[i]
+                if item.provider != d.provider || !setup_model_id(item.id) { continue }
+                let label = if item.label == "" { item.id.clone() } else { item.label.clone() }
+                nav(mut v,p,"model-$i",label,d.model == item.id,.SetupModel(.Model(item.provider.clone(),item.id.clone())))
+                count += 1
+            }
+            if count == 0 { paragraph(mut v,"unavailable","No enabled models. Choose another provider or go back to refresh.",p.dim,13.0) }
+        }
+    }
+}
+
+priv fn setup_toggle(s: State, d: SetupDefaults, which: SetupModelAction, mut v: ui.View<Msg>, p: Paint) {
+    let mcp = which is .Mcp(_)
+    let granted = !mcp || s.setup_models.grants.mcp
+    let on = if mcp { d.mcp } else { d.backups }
+    let title = if mcp { "MCP servers" } else { "Backups" }
+    let info = if mcp {
+        if granted { "Allow external tool servers configured for this project." }
+        else { "Start Cowork with --enable-mcp to allow external tool servers." }
+    } else { "Save a local snapshot before the first turn and after changes to project files." }
+    v.row("option",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("description",ui.Box { gap: 4.0 }) { mut v =>
+            line(mut v,title,p.text,14.0,1)
+            paragraph(mut v,"detail",info,p.dim,13.0)
+        }
+        let label = if on { "On" } else { "Off" }
+        if granted {
+            action(mut v,p,"toggle",label,if on { .Primary } else { .Soft },.SetupModel(which.clone()))
+            v.describe_switch(on)
+        } else {
+            line(mut v,label,p.faint,13.0,1)
+        }
+    }
+}
+
+fn setup_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let m = s.setup_models
+    line(mut v,"Review defaults",p.text,22.0,1)
+    let folder = std.path.file_name(s.root) ?? s.root.clone()
+    paragraph(mut v,"help","Defaults for ${shorten(folder,72)}. You can always change these later in Settings.",p.dim)
+    if !s.setup_online() { paragraph(mut v,"offline","Reconnect to review your project defaults.",p.dim); return }
+    if m.problem != "" {
+        paragraph(mut v,"problem",m.problem,p.danger)
+        action(mut v,p,"reload","Reload defaults",.Soft,.SetupModel(.Reload))
+        return
+    }
+    if m.ticket != "" {
+        line(mut v,if m.saving.is_some() { "Saving and checking defaults…" } else { "Loading project defaults…" },p.dim)
+        return
+    }
+    if !s.setup_connected() {
+        paragraph(mut v,"connect",if s.checking_providers() { "Checking provider status…" }
+            else { "Go back to connect a provider for this project." },p.dim)
+        return
+    }
+    if m.root != s.root || m.confirmed.is_none() {
+        action(mut v,p,"reload","Load project defaults",.Soft,.SetupModel(.Reload))
+        return
+    }
+    let .Some(d) = m.confirmed else { return }
+    let frame = surface(mut v,p,p.panel)
+    v.col("onboarding-defaults-card",ui.Box { style: frame, gap: 14.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.col("provider",ui.Box { gap: 6.0 }) { mut v => setup_select(s,d,.Provider,mut v,p) }
+        rule(mut v,"provider-rule",p)
+        v.col("model",ui.Box { gap: 6.0 }) { mut v => setup_select(s,d,.Model,mut v,p) }
+        rule(mut v,"model-rule",p)
+        v.col("mcp",ui.Box {}) { mut v => setup_toggle(s,d,.Mcp(!d.mcp),mut v,p) }
+        rule(mut v,"mcp-rule",p)
+        v.col("backups",ui.Box {}) { mut v => setup_toggle(s,d,.Backups(!d.backups),mut v,p) }
+    }
+    if !s.setup_usable(d.provider) {
+        paragraph(mut v,"unavailable","Choose a connected provider with an available model.",p.danger)
+    }
+    if s.next_model != "" {
+        paragraph(mut v,"override","A desktop preference overrides the project model for new chats.",p.dim,13.0)
+        action(mut v,p,"inherit","Use project defaults",.Border,.InheritModel)
+    }
+}

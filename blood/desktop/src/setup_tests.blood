@@ -1,0 +1,228 @@
+/// Real launch routing, reducer, native hit targets and dialog semantics.
+/// No process, home directory or provider is inherited from the caller.
+namespace desktop
+
+priv fn first_window() -> State {
+    let s = State { home: "/Example/Home" }
+    s.prepare_project("/Unexpected/process/folder",false)
+    s
+}
+
+priv fn skip_guide(mut s: State) {
+    s.act(.Setup(.Close))
+    s.act(.Setup(.Skip))
+}
+
+test "first launch is the welcome sheet with no project or provider activity" {
+    let s = first_window()
+    assert s.screen == .Onboarding && s.setup.step == 0 && s.setup.status == .Pending
+    assert s.choosing_first_project && s.root == "" && s.projects.is_empty() && s.link == .Offline
+    for m in [Msg.New,.Reconnect,.Navigate(.Chat),.Settings(.Models),.Send,.QuickSpace,
+        .Compose("not a setup event"),.ChooseFolder,.Workspace("/Unchosen"),.Setup(.Go(4)),.Setup(.Finish),.Setup(.Skip)] {
+        s.act(m.clone())
+    }
+    assert s.screen == .Onboarding && !s.reconnect && s.root == "" && s.setup.step == 0
+    assert s.draft.value == "" && s.effects.is_empty() && s.pending.is_empty()
+    s.act(.Setup(.Next))
+    assert s.setup.step == 1 && s.effects.len() == 1 && s.effects[0] is .Remember
+    s.effects.clear()
+    s.act(.Setup(.Next))
+    assert s.setup.step == 1 && s.root == "" && !s.reconnect
+    s.act(.ChooseFolder)
+    s.act(.ChooseFolder)
+    assert s.effects.len() == 1 && s.effects[0] is .Folder
+    s.effects.clear()
+    // Dismissing an OS panel produces no paths or navigation events.
+    s.act(.Setup(.Manual))
+    s.act(.Text { input: .Path, value: "related" })
+    s.act(.Workspace(s.path.value.clone()))
+    assert s.choosing_first_project && s.error != "" && s.root == ""
+    for folder in ["", "/", "/Docs/..", "/A\u{0}B", "/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        assert !project_path(folder)
+        s.act(.Workspace(folder.clone()))
+        assert s.root == "" && s.error != "" && s.effects.is_empty()
+    }
+    s.act(.Text { input: .Path, value: "/Example/Design" })
+    s.act(.Workspace(s.path.value.clone()))
+    assert !s.choosing_first_project && s.root == "/Example/Design"
+    assert !s.one_off && s.screen == .Onboarding && s.setup.step == 1 && s.reconnect
+    assert s.projects == ["/Example/Design"] && s.pending.is_empty()
+    s.act(.Setup(.Next))
+    assert s.setup.step == 1
+    s.reconnect = false
+    s.link = .Open
+    s.act(.Setup(.Next))
+    assert s.setup.step == 2 && !s.setup_can_continue()
+    assert s.pending.len() == 3
+    s.act(.Setup(.Next))
+    s.act(.Setup(.Go(4)))
+    assert s.setup.step == 2 && s.screen == .Onboarding
+    s.act(.Setup(.Back))
+    s.act(.Workspace("/Other"))
+    assert s.screen == .Onboarding && s.setup.step == 1 && s.setup.reached == 1 && s.root == "/Other"
+    assert !s.setup_can_continue() && s.reconnect
+}
+
+test "skip requires confirmation and can be undone or reopened without any workspace" {
+    let s = first_window()
+    s.act(.Setup(.Close))
+    assert s.setup.confirm
+    s.act(.Setup(.Next))
+    s.act(.ChooseFolder)
+    s.act(.Navigate(.Chat))
+    assert s.screen == .Onboarding && s.setup.confirm && s.setup.step == 0 && s.effects.is_empty()
+    s.act(.Setup(.Stay))
+    assert !s.setup.confirm && s.screen == .Onboarding
+    skip_guide(mut s)
+    assert !s.setup.confirm && s.screen == .Chat && s.setup.status == .Dismissed
+    assert s.effects.len() == 1 && s.effects[0] is .Remember && !s.reconnect && s.root == ""
+    s.effects.clear()
+    s.act(.New)
+    s.act(.Navigate(.Files))
+    assert s.screen == .Workspace && s.effects.is_empty() && s.root == ""
+    s.act(.Settings(.General))
+    assert s.screen == .Settings && s.settings == .General
+    s.act(.Navigate(.Onboarding))
+    assert s.setup.step == 0 && s.setup.status == .Pending && s.screen == .Onboarding
+    assert s.effects.all(|e| e is .Remember)
+    skip_guide(mut s)
+    s.effects.clear()
+    s.act(.Navigate(.Projects))
+    s.act(.ChooseFolder)
+    assert s.effects.len() == 1 && s.effects[0] is .Folder && !s.reconnect
+    s.act(.Workspace("/Launch"))
+    assert s.root == "/Launch" && !s.choosing_first_project && s.reconnect && s.screen == .Chat
+    assert s.projects == ["/Launch"] && s.setup.status == .Dismissed
+}
+
+test "the welcome and skip dialogs use real pointer controls, ignore clicks underneath and restore the chat" {
+    for (width,height) in [(390.0f32,630.0f32),(1200.0f32,800.0f32)] {
+        let s = first_window()
+        let scene = ui.Scene.open<Msg>(4096,width,height)
+        let host = ui.FakeShell {}
+        let ui_modal = ui.key("setup").child("onboarding").child("guide")
+        let footer = ui_modal.child("footer")
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        let tree = accessibility_tree(scene)
+        assert tree.contains("Welcome to Cowork") && tree.contains("Get started") && tree.contains("Choose a workspace")
+        assert !tree.contains("Absolute folder path") && !tree.contains("Attach workspace files")
+        assert !tree.contains("New chat") && !tree.contains("Send ↑") && !tree.contains("Back to chat")
+        let .Some(rect) = scene.rect_of(ui_modal) else { assert false; return }
+        assert rect.w <= 520.0 && rect.h <= 648.0 && rect.x >= 0.0 && rect.y >= 0.0
+        assert rect.x+rect.w <= width+0.5 && rect.y+rect.h <= height+0.5
+        for key in ["next","back","not-now","keep","not-now","skip"] {
+            let id = footer.child(key)
+            let .Some(box) = scene.rect_of(id) else { assert false; return }
+            let x = box.x+box.w/2.0
+            let y = box.y+box.h/2.0
+            assert x > 0.0 && y > 0.0 && x < width && y < height
+            scene.input_with(mut s,.Move { x,y },draw,on_scene)
+            scene.input_with(mut s,.Down { x,y },draw,on_scene)
+            assert scene.pressed() == id && scene.focused() == id
+            scene.input_with(mut s,.Up { x,y },draw,on_scene)
+            if key == "next" { assert s.setup.step == 1 }
+            if key == "back" { assert s.setup.step == 0 && !s.setup.confirm }
+            if key == "not-now" { assert s.setup.confirm }
+            if key == "keep" { assert !s.setup.confirm && s.setup.status == .Pending }
+            scene.invalidate()
+            let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        }
+        let home = accessibility_tree(scene)
+        assert home.contains("New chat") && !home.contains("Welcome to Cowork")
+        assert s.screen == .Chat && !s.reconnect && s.root == "" && s.setup.status == .Dismissed
+    }
+}
+
+test "setup handles native shortcuts before opening a window on disk" {
+    let s = first_window()
+    let win = ui.Scene.open<Msg>(2048,480.0,660.0)
+    let host = ui.FakeShell {}
+    let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
+    let cmd = ui.Mods { cmd: true }
+    win.input_with(mut s,.Key { key: .Char { ch: 'n' }, mods: cmd },draw,on_scene)
+    assert s.root == "" && !s.reconnect && s.screen == .Onboarding
+    win.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
+    assert s.setup.step == 1 && s.effects.len() == 1
+    s.effects.clear()
+    win.invalidate()
+    let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
+    win.input_with(mut s,.Key { key: .Char { ch: 'o' }, mods: cmd },draw,on_scene)
+    assert s.effects.len() == 1 && s.effects[0] is .Folder && s.choosing_first_project
+    s.effects.clear()
+    s.act(.Setup(.Manual))
+    s.act(.Text { input: .Path, value: "/Example/Chosen folder" })
+    win.invalidate()
+    let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
+    win.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
+    assert !s.choosing_first_project && s.root == "/Example/Chosen folder" && s.screen == .Onboarding
+    assert s.setup.step == 1 && !s.setup_can_continue() && s.reconnect
+}
+
+test "the workspace server can only use an explicit folder or the previously granted working folder" {
+    let s = State { profile_loaded: true, projects: ["/Opened directory"], setup: Setup { status: .Completed } }
+    s.prepare_project("/Other",false)
+    assert s.root == "" && s.screen == .Chat && s.choosing_first_project
+    s.prepare_project("/",false)
+    assert s.root == "" && s.choosing_first_project && !s.reconnect
+    s.prepare_project("/Opened directory",false)
+    assert s.root == "/Opened directory" && s.screen == .Chat && !s.choosing_first_project
+    let thread = State { profile_loaded: true, auto_start: false, projects: ["/Opened directory"], active: "requested", mode: .Thread }
+    thread.prepare_project("/Opened directory",false)
+    assert thread.root == "" && thread.screen == .Workspace
+    thread.act(.Workspace("/Explicit"))
+    assert thread.root == "/Explicit" && thread.active == "requested" && thread.screen == .Chat
+    let quick = State { mode: .Quick, side: false }
+    quick.prepare_project("/Unselected",false)
+    assert quick.screen == .Chat && quick.root == "" && quick.effects.is_empty()
+    let manual = State { auto_start: false, mode: .Quick }
+    manual.prepare_project("/Explicit",true)
+    assert manual.root == "/Explicit" && manual.screen == .Chat
+    let fresh = State {}
+    fresh.prepare_project("/Explicit",true)
+    assert fresh.root == "/Explicit" && fresh.screen == .Onboarding
+    let cancel = first_window()
+    cancel.act(.Quit)
+    assert cancel.quit && cancel.root == "" && !cancel.reconnect && cancel.effects.is_empty()
+}
+
+test "setup first chat starters are editable unsent drafts and preserve existing work" {
+    let s = fixture("setup-starters")
+    assert s.setup_can_continue()
+    s.act(.Setup(.Starter(99)))
+    assert s.screen == .Onboarding && s.effects.is_empty()
+    let choices = landing_hints(s)
+    assert choices.len() >= 3
+    s.act(.Setup(.Starter(0)))
+    assert s.screen == .Chat && s.draft_text() == choices[0].2 && s.setup.status == .Completed
+    assert !s.effects.any(|e| e is .Send(_)) && !s.starting && !s.waiting
+    let another = fixture("setup-starters")
+    another.set_draft("Do not replace me.")
+    another.act(.Setup(.Starter(1)))
+    assert another.screen == .Onboarding && another.error != ""
+    another.act(.Setup(.Finish))
+    assert another.screen == .Chat && another.draft.value == "Do not replace me."
+    let busy = fixture("chat-demo")
+    busy.running = "turn"
+    busy.act(.Navigate(.Onboarding))
+    assert busy.screen == .Chat && busy.error != ""
+}
+
+test "a visited step dot has a native hit target and never skips an unvisited step" {
+    let s = first_window()
+    s.act(.Setup(.Next))
+    let scene = ui.Scene.open<Msg>(4096,960.0,760.0)
+    let host = ui.FakeShell {}
+    let steps = ui.key("setup").child("onboarding").child("guide").child("progress").child("steps")
+    for i in [3u64,0u64,1u64] {
+        scene.invalidate()
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        let .Some(box) = scene.rect_of(steps.child("step-$i")) else { assert false; return }
+        let x = box.x+box.w/2.0
+        let y = box.y+box.h/2.0
+        scene.input_with(mut s,.Move { x,y },draw,on_scene)
+        scene.input_with(mut s,.Down { x,y },draw,on_scene)
+        scene.input_with(mut s,.Up { x,y },draw,on_scene)
+        let expected: u64 = if i == 3 { 1 } else { i }
+        assert s.setup.step == expected && s.setup.reached == 1 && s.root == ""
+    }
+}

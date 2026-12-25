@@ -9,7 +9,7 @@ fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
                 nav(mut v,p,"close","‹  Back to chat",false,.Navigate(.Chat))
                 spacer(mut v,"split",8.0)
                 for (section,name) in topics() {
-                    nav(mut v,p,name,name,if s.screen is .Models | .Onboarding { section == .Models } else { s.settings == section },.Settings(section))
+                    nav(mut v,p,name,name,if s.screen == .Models { section == .Models } else { s.settings == section },.Settings(section))
                 }
             }
         }
@@ -23,11 +23,11 @@ fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
             if slim && s.show_topics {
                 for (section,name) in topics() {
-                    nav(mut v,p,name,name,if s.screen is .Onboarding | .Models { section == .Models } else { s.settings == section },.Settings(section))
+                    nav(mut v,p,name,name,if s.screen == .Models { section == .Models } else { s.settings == section },.Settings(section))
                 }
             }
             if s.error != "" { paragraph(mut v,"notice",s.error,p.danger) }
-            if s.screen is .Models | .Onboarding || s.settings == .Models {
+            if s.screen == .Models || s.settings == .Models {
                 model_page(s,mut v,p)
             } else if s.settings == .Access {
                 remote_page(s,mut v,p)
@@ -52,23 +52,23 @@ fn topics() -> Vec<(Section,str)> {
 }
 
 fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
-    line(mut v,if s.screen is .Onboarding { "Welcome to Cowork" } else { "Models" },p.text,28.0,1)
-    if s.screen is .Onboarding { paragraph(mut v,"intro","Choose a provider to get started. A project keeps its own conversations and tool permissions.",p.dim,15.0) }
-    if s.screen is .Onboarding {
-        let project = std.path.file_name(s.root) ?? s.root.clone()
-        v.row("onboard-project",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            action(mut v,p,"folder","Project    ·    ${shorten(project,30)}",.Soft,.ChooseFolder)
-            v.space()
-            action(mut v,p,"begin","Continue to chat",.Primary,.Navigate(.Chat))
-        }
-    }
+    line(mut v,"Models",p.text,28.0,1)
     v.row("manual",ui.Box { gap: 8.0 }) { mut v =>
         field(mut v,p,"name","Model identifier",s.model_input,.Model)
         action(mut v,p,"apply","Use model",.Primary,.SetModel)
     }
     field(mut v,p,"filter","Filter models",s.query,.Search)
     let q = s.query.value.lower()
-    if s.link is .Open { action(mut v,p,"refresh-catalog","Refresh providers",.Soft,.RefreshModels) }
+    if s.link == .Open {
+        v.row("catalog",ui.Box { gap: 8.0 }) { mut v =>
+            if s.mode == .Main && s.server == "" {
+                action(mut v,p,"connect","Set up providers…",.Primary,.Setup(.Providers))
+            }
+            action(mut v,p,"refresh-catalog","Refresh providers",.Soft,.RefreshModels)
+        }
+    } else if s.choosing_first_project {
+        action(mut v,p,"setup","Choose a workspace…",.Soft,.Navigate(.Onboarding))
+    }
     if s.providers.is_empty() {
         line(mut v,if s.link is .Open { "The catalog is empty." } else { "Connect to a project to load its catalog." },p.dim)
     }
@@ -83,7 +83,9 @@ fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
                 line(mut v,if provider.ready { "Connected" } else { "Not connected" },if provider.ready { p.green } else { p.dim },13.0)
             }
             if provider.status != "" { paragraph(mut v,"status",provider.status,p.dim,13.0) }
-            sign_in_panel(s,provider,mut v,p)
+            if s.needs_provider_permission(provider.id) && s.mode == .Main && s.server == "" {
+                paragraph(mut v,"review","Review this provider in Set up providers to enable it for this window.",p.dim,13.0)
+            } else { sign_in_panel(s,provider,mut v,p) }
             for i in 0..s.choices.len() {
                 let m = s.choices[i]
                 if shown >= 96 { break }
@@ -111,6 +113,15 @@ fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
             }
             paragraph(mut v,"shortcut","Show or hide the sidebar with ⌘ B. Start a new conversation with ⌘ N.",p.dim)
             action(mut v,p,"sidebar",if s.side { "Hide sidebar" } else { "Show sidebar" },.Soft,.Sidebar)
+        }
+        if s.settings == .General {
+            v.row("setup",ui.Box { gap: 12.0, align: .Center, style: bg, pad: ui.Insets.all(16.0) }) { mut v =>
+                v.col("guide",ui.Box { gap: 4.0 }) { mut v =>
+                    line(mut v,"Guided setup",p.text,16.0,1)
+                    paragraph(mut v,"about","Choose a workspace, connect a provider and review defaults.",p.dim,13.0)
+                }
+                action(mut v,p,"restart","Restart setup",.Soft,.Navigate(.Onboarding))
+            }
         }
         v.col("project",ui.Box { pad: ui.Insets.all(18.0), gap: 12.0, style: bg }) { mut v =>
             line(mut v,"Project",p.text,17.0,1)

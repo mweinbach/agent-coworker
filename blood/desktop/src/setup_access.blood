@@ -1,0 +1,114 @@
+/// Provider access is a local launcher decision. No catalog, project file,
+/// stored preference or protocol reply can authorize an account or executable.
+/// The worker restarts only after explicit confirmation in the main window.
+namespace desktop
+
+priv fn client_name(id: protocol.ProviderId) -> str {
+    match id {
+        .ClaudeSdk => "Claude Code"
+        .CodexCli => "Codex CLI"
+        .AntigravityAcp => "Antigravity"
+        _ => ""
+    }
+}
+
+priv fn account_access(id: protocol.ProviderId) -> bool { !(id is .ClaudeSdk | .Lmstudio | .AntigravityAcp) }
+
+fn State.needs_provider_permission(s: State, name: str) -> bool {
+    let .Some(id) = protocol.ProviderId.parse(name) else { return false }
+    let m = s.setup_models
+    !m.enabled(name) || (client_name(id) != "" && !m.has_program(name)) || (account_access(id) && !m.grants.settings)
+}
+
+priv fn State.can_grant_provider(s: State, id: protocol.ProviderId) -> bool {
+    s.screen == .Onboarding && s.setup.step == 2 && (s.setup_workspace() || s.setup.return_page.is_some()) && s.link == .Open && !s.reconnect
+        && !s.setup.confirm && s.setup_models.expanded == id.text() && s.needs_provider_permission(id.text())
+        && !s.pending_auth && s.challenge.is_none() && !s.quit && !s.verifying_exit
+        && !s.backups.writing() && !s.behavior.saving && s.saving.is_none() && !s.pending_file_changes()
+        && !s.waiting && !s.starting && s.prompt.is_none() && s.running == ""
+        && s.providers.any(|row| row.id == id.text()) && setup_visible(id.text()) && s.server == ""
+}
+
+fn State.provider_permission(mut s: State, action: SetupModelAction) {
+    if action is .CancelRequest { s.setup_models.requested = .None; return }
+    let .Some(id) = protocol.ProviderId.parse(s.setup_models.expanded) else { return }
+    if !s.can_grant_provider(id) { return }
+    if action is .Request && s.setup_models.requested.is_none() {
+        s.setup_models.requested = .Some(id)
+        return
+    }
+    if action is .Allow && s.setup_models.requested == .Some(id) {
+        if client_name(id) != "" && !s.setup_models.has_program(id.text()) {
+            if !s.effects.any(|e| e is .ProviderProgram(_)) { s.effects.push(.ProviderProgram(id)) }
+        } else { s.accept_provider_permission(id,"") }
+    }
+}
+
+/// Session-only, like a launcher switch. The server rechecks the installed
+/// program against the workspace before it can start a provider.
+fn State.accept_provider_permission(mut s: State, id: protocol.ProviderId, file: str) {
+    if !s.can_grant_provider(id) || s.setup_models.requested != .Some(id) { return }
+    let needs_client = client_name(id) != "" && !s.setup_models.has_program(id.text())
+    if needs_client {
+        if file.len() > 4096 || !std.path.is_abs(file) || file.contains("\u{0}") || file.contains("\n") || file.contains("\r") {
+            s.error = "Choose the installed program, without command-line arguments."
+            return
+        }
+    } else if file != "" { return }
+    let launch = s.setup_models.grants.clone()
+    if !launch.providers.contains(id) { launch.providers.push(id) }
+    if account_access(id) { launch.settings = true }
+    if needs_client { launch.programs.push((id,file.clone())) }
+    if !launch.valid() { return }
+    s.setup_models.grants = move launch
+    s.setup_models.requested = .None
+    s.setup_models.problem = ""
+    s.info = "Restarting the project to apply your choice…"
+    s.error = ""
+    s.reconnect = true
+}
+
+fn State.choose_provider_program(mut s: State, id: protocol.ProviderId) needs { ui.desktop.Host } {
+    if s.setup_models.requested != .Some(id) || client_name(id) == "" || !s.can_grant_provider(id) { return }
+    let title = "Choose the installed ${client_name(id)} executable"
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some(title)
+        can_choose_directories: false, can_choose_files: true, allows_multiple: false,
+    }
+    let .Ok(chosen) = try ui.desktop.open_files(opts) else {
+        s.error = "The program picker is unavailable. You can also launch Cowork with an explicit provider program."
+        return
+    }
+    let .Some(paths) = move chosen else { return }
+    if paths.len() == 1 { s.accept_provider_permission(id,paths[0]) }
+}
+
+fn provider_access(s: State, row: Provider, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(id) = protocol.ProviderId.parse(row.id) else { return }
+    let installed = client_name(id)
+    let needs_client = installed != "" && !s.setup_models.has_program(row.id)
+    let title = if installed == "" { shorten(if row.name == "" { row.id.clone() } else { row.name.clone() },64) } else { installed.clone() }
+    if s.server != "" {
+        paragraph(mut v,"custom","A custom server is selected. Enable this provider at launch or use Cowork’s built-in server to review access here.",p.dim,13.0)
+        return
+    }
+    if s.setup_models.requested == .Some(id) {
+        paragraph(mut v,"request-title","Allow $title for this launch?",p.text,17.0,1)
+        let detail = match id {
+            .ClaudeSdk => "Choose the installed Claude Code executable. Claude Code handles sign-in itself. Cowork never asks for your subscription token."
+            .CodexCli | .AntigravityAcp => "Select the installed client you trust. Cowork may launch it to check status, sign in at your request and run your chats."
+            .Lmstudio => "Cowork may check the LM Studio server on this computer and use local models for chats."
+            _ => "Cowork may use this provider in the projects you open. Models may incur charges when you send a message."
+        }
+        paragraph(mut v,"access",detail,p.dim)
+        paragraph(mut v,"duration","This restarts the workspace server and applies to this window until you quit. No message will be sent.",p.dim,13.0)
+        if account_access(id) && !s.setup_models.grants.settings {
+            paragraph(mut v,"accounts","Also allow this window to manage provider sign-in for the local desktop profile.",p.dim,13.0)
+        }
+        action(mut v,p,"confirm",if needs_client { "Allow and choose program…" } else { "Allow for this launch" },.Primary,.SetupModel(.Allow))
+        action(mut v,p,"cancel","Cancel",.Soft,.SetupModel(.CancelRequest))
+        return
+    }
+    paragraph(mut v,"access-info","Review how Cowork can use $title in this window.",p.dim,13.0)
+    action(mut v,p,"review","Review access",.Primary,.SetupModel(.Request))
+}

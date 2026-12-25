@@ -159,3 +159,202 @@ test "per-thread drafts and close checks include inactive lines and replies" {
     s.act(.Quit)
     assert s.verifying_exit && !s.quit
 }
+
+priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool, width: f32) {
+    let compact = width < 520.0
+    let first = s.root == "" && s.choosing_first_project && (s.screen is .Chat | .Onboarding)
+    let ready = (s.has_draft_content() || (!first && !s.attachments.is_empty()))
+        && !s.waiting && !s.starting && !s.loading && s.running == "" && !s.reconnect
+        && (first || s.link == .Open) && !s.usage.stopped()
+    let panel = v.style(ui.Style {
+        bg: .Some(p.panel), radius: 14.0, border_w: 1.0, border: .Some(p.rim),
+        shadow_alpha: 0.14, shadow_blur: 10.0, shadow_dy: 3.0,
+    })
+    let field_ink = v.style(ui.Style {
+        bg: .Some(p.panel), color: .Some(p.text), border_w: 0.0,
+        caret_ink: .Some(p.accent), font: ui.Font.sized(15.0,0), pad: ui.Insets.xy(6.0,3.0),
+    })
+    v.col("composer",ui.Box { gap: 5.0, max_w: if landing { 696.0 } else { 768.0 },
+        pad: ui.Insets.xy(11.0,10.0), style: panel }) { mut v =>
+        if s.active != "" { usage_link(s,mut v,p) }
+        if s.has_draft_lines() { draft_navigation(s,mut v,p) }
+        else if !first { composer_options(s,mut v,p) }
+        if !s.attachments.is_empty() {
+            v.scroll("files",ui.Box { max_h: 84.0, gap: 4.0 }) { mut v =>
+                for i in 0..s.attachments.len() {
+                    let name = std.path.file_name(s.attachments[i]) ?? s.attachments[i].clone()
+                    nav(mut v,p,"detach-$i","×   Remove ${shorten(name,65)}",false,.Detach(i))
+                }
+            }
+        }
+        let hint = if first || compact {
+            if landing { "Ask anything…" } else { "Reply…" }
+        } else if landing { "Ask anything, @ for skills or / for commands" }
+        else { "Reply, @ for skills or / for commands" }
+        v.text_field("draft",hint,s.draft,ui.FieldSpec {
+            h: .Fixed { pt: if landing { 52.0 } else { 37.0 } }, style: field_ink, font: .Some(ui.Font.sized(15.0,0))
+        }, Msg.Draft)
+        v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
+        v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true, shift: true },.PasteLines)
+        v.on_key(.Up,ui.Mods { opt: true },.JumpLine(false))
+        v.on_key(.Down,ui.Mods { opt: true },.JumpLine(true))
+        if !s.has_draft_lines() && s.draft.value.starts_with("/") && is_command(s.draft.value) {
+            v.on_key(.Enter,ui.Mods {},.Command(s.draft.value.clone()))
+        } else if ready { v.on_key(.Enter,ui.Mods {},.Send) }
+        v.row("actions",ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+            if first {
+                chat_icon(mut v,p,"attach","folder.badge.plus","Choose a folder to attach files",.ChooseFolder)
+            } else {
+                chat_icon(mut v,p,"attach","paperclip","Attach files",.Attach)
+            }
+            if width >= 345.0 {
+                chat_icon(mut v,p,"paste-lines","doc.on.clipboard","Paste multiple lines",.PasteLines)
+            }
+            if !first && !compact {
+                action(mut v,p,"tools",if s.tools { "Tools on" } else { "Tools off" },.Muted,.ToggleTools)
+            }
+            v.space()
+            let name = if s.model == "" { "Select model" } else { shorten(s.model,if compact { 14 } else { 28 }) }
+            let style = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.select), radius: 6.0 })
+            v.row("model",ui.Box { w: .Hug, max_w: if compact { 132.0 } else { 212.0 },
+                h: .Fixed { pt: 28.0 }, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0,0.0), style }) { mut v =>
+                v.on_click(.Navigate(.Models))
+                line(mut v,name,if s.model == "" { p.dim } else { p.text },13.0,1)
+                v.system_symbol("chevron","chevron.down",14.0,10.0,1,.Color { color: p.dim })
+            }
+            if s.running != "" {
+                action(mut v,p,"stop","Stop",.Danger,.Interrupt)
+            } else if s.upload.request != "" {
+                action(mut v,p,"cancel-upload","Cancel send",.Danger,.Interrupt)
+            } else if s.waiting || s.starting || s.loading {
+                line(mut v,"Waiting…",p.faint,13.0)
+            } else if s.link is .Offline && !first {
+                action(mut v,p,"reconnect","Reconnect",.Primary,.Reconnect)
+            } else if s.usage.stopped() {
+                action(mut v,p,"limits","Limits",.Danger,.Settings(.Usage))
+            } else {
+                chat_icon(mut v,p,"submit","arrow.up","Send message",.Send,ready)
+            }
+        }
+    }
+    if ready { v.key(.Enter,ui.Mods { cmd: true },.Send) }
+    if s.running != "" || s.upload.request != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
+}
+
+/// The native symbol is decorative. The underlying button owns the name,
+/// hit area and keyboard focus, including when the toolbar has no text.
+priv fn chat_icon(mut v: ui.View<Msg>, p: Paint, key: str, symbol: str, label: str, move msg: Msg,
+    enabled: bool = true) {
+    let submit = msg is .Send
+    let ink = if submit && enabled { p.on_accent } else { p.dim }
+    let base = if submit { if enabled { p.accent } else { p.hover } } else { ui.Color.clear() }
+    let hover = if submit && enabled { ui.Color.mix_srgb(p.accent,p.text,0.12) } else { p.hover }
+    let style = v.style(ui.Style {
+        bg: .Some(base), hover_bg: .Some(hover), radius: if submit { 15.0 } else { 7.0 },
+        font: ui.Font.sized(0.0,0), pad: ui.Insets.zero(),
+    })
+    v.stack(key,ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        if enabled { v.button_box("action",label,.Fill,.Fill,style,move msg) }
+        else {
+            v.text_box("action",label,.Fill,.Fill,style)
+            v.describe(ui.DISABLED,"")
+        }
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon",symbol,20.0,16.0,if submit { 1 } else { 0 },.Color { color: ink })
+        }
+    }
+}
+
+priv fn first_chat(s: State, mut v: ui.View<Msg>) {
+    chat(s,mut v,palette(s.dark))
+}
+
+/// Capture the explicit request at the reducer boundary. The startup owner
+/// provisions the single-use folder, which this input test must never do.
+priv fn first_input(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Send { s.info = "Send requested"; return move cmds }
+    on_scene(mut s,move msg,move cmds)
+}
+
+test "a folderless composer stays offline until an explicit, nonblank Send" {
+    let s = State { choosing_first_project: true, screen: .Chat }
+    let w = ui.Scene.open<Msg>(4096,390.0,680.0)
+    let shell = ui.FakeShell {}
+    let box = ui.key("chat").child("home").child("composer")
+    let field = box.child("draft")
+    let submit = box.child("actions").child("submit").child("action")
+    for body in ["","  \n  ","An unsent idea"] {
+        s.set_draft(body)
+        w.invalidate()
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},first_chat)
+        let tree = accessibility_tree(w)
+        assert tree.contains("Quick chat") && tree.contains("Send message")
+        assert !tree.contains("Reconnect") && !tree.contains("Tools on")
+        let .Some(bounds) = w.rect_of(field) else { assert false; return }
+        let x = bounds.x + 8.0
+        let y = bounds.y + 8.0
+        w.input_with(mut s,.Down { x,y },first_chat,first_input)
+        w.input_with(mut s,.Up { x,y },first_chat,first_input)
+        assert w.focused() == field && s.info == "" && s.effects.is_empty()
+        if body == "An unsent idea" {
+            w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods { shift: true } },first_chat,first_input)
+            assert s.has_draft_lines() && s.info == "" && s.effects.is_empty()
+            s.set_draft(body)
+            w.invalidate()
+            let _ = w.step_with(s,mut shell,ui.OutlineText {},first_chat)
+            let .Some(button) = w.rect_of(submit) else { assert false; return }
+            let x = button.x+button.w/2.0
+            let y = button.y+button.h/2.0
+            w.input_with(mut s,.Down { x,y },first_chat,first_input)
+            assert w.pressed() == submit && s.info == ""
+            w.input_with(mut s,.Up { x,y },first_chat,first_input)
+            assert s.info == "Send requested"
+        } else {
+            w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },first_chat,first_input)
+            w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods { cmd: true } },first_chat,first_input)
+            assert s.info == ""
+        }
+        assert s.root == "" && !s.reconnect && s.pending.is_empty() && s.effects.is_empty() && s.draft_text() == body
+    }
+}
+
+test "composer enters known slash commands locally and reconnects only a selected folder" {
+    let s = fixture("default")
+    let w = ui.Scene.open<Msg>(4096,380.0,650.0)
+    let shell = ui.FakeShell {}
+    s.set_draft("/search")
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let .Some(input) = w.rect_of(composer_key(true)) else { assert false; return }
+    let x = input.x+10.0
+    let y = input.y+10.0
+    w.input_with(mut s,.Down { x,y },draw,on_scene)
+    w.input_with(mut s,.Up { x,y },draw,on_scene)
+    w.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
+    assert s.screen == .Search && s.draft_text() == "" && s.effects.is_empty()
+    s.act(.New)
+    s.link = .Offline
+    s.set_draft("Keep writing")
+    w.invalidate()
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert accessibility_tree(w).contains("Reconnect") && s.effects.is_empty()
+    assert w.rect_of(composer_key(true)).is_some() && s.draft_text() == "Keep writing"
+}
+
+test "New chat keeps a pending landing draft, while folder changes isolate text and attachments" {
+    let s = fixture("default")
+    let root = s.root.clone()
+    let note = std.path.join(root,"notes.md")
+    s.act(.Compose("Keep the heading\n\nSecond line"))
+    s.act(.Attached(note.clone()))
+    s.act(.New)
+    assert s.draft_text() == "Keep the heading\n\nSecond line" && s.attachments == [note.clone()]
+    s.act(.Workspace("/Sample/Two"))
+    assert s.draft_text().is_empty() && s.attachments.is_empty()
+    s.act(.Compose("Other project's idea"))
+    s.act(.Workspace(root.clone()))
+    assert s.draft_text() == "Keep the heading\n\nSecond line" && s.attachments == [note.clone()]
+    s.act(.Workspace("/Sample/Two"))
+    assert s.draft_text() == "Other project's idea" && s.attachments.is_empty()
+    assert !s.effects.any(|e| e is .Send(_) | .File { .. } | .Attach | .StarterFiles)
+}

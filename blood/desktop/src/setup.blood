@@ -1,0 +1,226 @@
+/// First run is a five-step dialog over the ordinary shell. Keeping guided
+/// setup independent of the workspace transport lets a user skip before
+/// granting access. Only an explicit choice can start a workspace.
+namespace desktop
+
+@derive(Copy,Eq)
+enum SetupStatus { Pending, Dismissed, Completed }
+
+@derive(Copy)
+struct Setup {
+    status: SetupStatus = .Pending,
+    step: u64 = 0,
+    reached: u64 = 0,
+    confirm: bool = false,
+    manual: bool = false,
+    // An account review from Models uses just the provider sheet and must
+    // not change whether the first-run guide will appear on the next launch.
+    return_page: Option<Page> = .None,
+}
+
+@derive(Copy)
+enum SetupAction {
+    Providers, Back, Next, Go(u64), Close, Stay, Skip, Finish, Starter(u64), Manual,
+}
+
+fn Setup.restore(mut setup: Setup, data: std.json.Value) {
+    let guide = get(data,"setup")
+    setup.status = match string(guide,"status") {
+        "dismissed" => .Dismissed
+        "completed" => .Completed
+        _ => .Pending
+    }
+    // Do not re-open a folder, resume sign-in or assume a live server based
+    // on persisted progress. Always let the user confirm the workspace.
+    if setup.status == .Pending && loose.count_at(guide,"reached") is .Some(n) && n >= 1 && n <= 4 {
+        setup.step = 1
+        setup.reached = 1
+    }
+}
+
+fn Setup.saved(setup: Setup) -> std.json.Value {
+    let status = match setup.status {
+        .Pending => "pending"
+        .Dismissed => "dismissed"
+        .Completed => "completed"
+    }
+    loose.object([("status",loose.text(status)),("reached",number(setup.reached))])
+}
+
+fn State.start_setup(mut s: State, providers_only: bool = false) {
+    if s.mode != .Main { s.error = "Open the main window to restart setup."; return }
+    if s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.pending_auth
+        || s.backups.writing() || s.saving.is_some() || s.pending_file_changes() {
+        s.error = "Finish the current action or save your changes before restarting setup."
+        return
+    }
+    if providers_only {
+        if s.link != .Open || s.reconnect || s.root == "" || !(s.screen is .Settings | .Models) { return }
+        s.setup.step = 2
+        s.setup.return_page = .Some(s.screen)
+    } else { s.setup = Setup {} }
+    s.reset_setup_models()
+    s.screen = .Onboarding
+    s.query.set("")
+    s.drawer = false
+    s.path.set(if s.one_off { "" } else { s.root.clone() })
+    s.error = ""
+    s.info = ""
+    if providers_only { s.study_models() }
+    else { s.effects.push(.Remember) }
+}
+
+fn State.setup_workspace_changed(mut s: State) {
+    s.setup.step = 1
+    s.setup.manual = false
+    s.setup.reached = 1
+    s.error = ""
+    s.info = ""
+}
+
+fn State.setup_workspace(s: State) -> bool { s.root != "" && !s.one_off && !s.choosing_first_project }
+
+fn State.setup_can_continue(s: State) -> bool {
+    if s.setup.confirm || s.pending_auth || s.challenge.is_some() || s.setup_models.requested.is_some() || s.quit { return false }
+    if s.setup.step == 0 { return true }
+    if !s.setup_workspace() || s.reconnect || s.link != .Open { return false }
+    if s.setup.step == 1 { return true }
+    if !s.setup_connected() { return false }
+    if s.setup.step == 2 { return true }
+    s.setup_defaults_ready()
+}
+
+/// The content underneath a modal should never handle a global shortcut,
+/// a stale pointer press, or an accessibility command from the last frame.
+fn State.setup_accepts(s: State, msg: Msg) -> bool {
+    if msg is .Quit | .KeepOpen | .ConfirmClose | .Dismiss | .Error(_) | .Setup(_) { return true }
+    if s.setup.confirm || s.verifying_exit { return false }
+    if s.setup_models.requested.is_some() { return msg is .SetupModel(.CancelRequest) | .SetupModel(.Allow) }
+    match msg {
+        .ChooseFolder | .Workspace(_) | .Text { input: .Path, .. } => s.setup.step == 1
+        .Reconnect => (s.setup_workspace() || s.setup.return_page.is_some()) && s.link == .Offline
+        .ContinueAuth | .CancelAuth => s.setup.step == 2
+        .OpenUrl(url) => s.setup.step == 2 && s.challenge is .Some(c) && c.url != "" && c.url == url
+        .RefreshModels => s.setup.step is 2 | 3
+        .SetupModel(_) => s.setup.step is 2 | 3
+        .InheritModel => s.setup.step == 3 && s.setup_models.ticket == ""
+        _ => false
+    }
+}
+
+fn State.setup_action(mut s: State, move action: SetupAction) {
+    if s.verifying_exit || s.quit { return }
+    if s.screen != .Onboarding {
+        if action is .Providers { s.start_setup(true) }
+        return
+    }
+    if s.setup.confirm {
+        match action {
+            .Stay | .Back | .Close => s.setup.confirm = false
+            .Skip => s.end_setup(.Dismissed)
+            _ => {}
+        }
+        return
+    }
+    let step = s.setup.step
+    if s.setup_models.requested.is_some() {
+        if action is .Close | .Back { s.setup_models.requested = .None }
+        return
+    }
+    if s.setup.return_page is .Some(page) {
+        if action is .Close | .Back | .Finish {
+            if s.pending_auth { s.error = "Finish the account action before leaving."; return }
+            if s.challenge.is_some() { s.challenge = .None; return }
+            s.reset_setup_models()
+            s.setup.return_page = .None
+            s.setup.step = 0
+            s.info = ""
+            s.error = ""
+            s.screen = page
+        }
+        return
+    }
+    match action {
+        .Providers => {}
+        .Close => {
+            if s.setup_models.saving.is_some() && s.setup_models.ticket != "" {
+                s.error = "Wait for the project settings to finish saving."
+                return
+            }
+            if s.pending_auth { s.error = "Complete the account action before closing setup."; return }
+            if !s.setup_workspace() || !s.setup_connected() { s.setup.confirm = true }
+            else { s.end_setup(.Dismissed) }
+        }
+        .Manual => if step == 1 {
+            s.setup.manual = !s.setup.manual
+            s.path.set("")
+            s.error = ""
+            s.info = ""
+        }
+        .Go(i) => if i < step || (i <= s.setup.reached && i <= 4 && (i < 2 || s.setup_workspace())
+            && (i < 3 || s.setup_connected()) && (i != 4 || s.setup_defaults_ready())) {
+            s.go_to_setup_step(i)
+        }
+        .Back => if step > 0 { s.go_to_setup_step(step-1) }
+        .Next => {
+            if step >= 4 || !s.setup_can_continue() { return }
+            s.go_to_setup_step(step+1)
+        }
+        .Finish => if step == 4 && s.setup_can_continue() { s.finish_setup("") }
+        .Starter(i) => {
+            if step != 4 || i >= 3 || !s.setup_can_continue() { return }
+            let choices = landing_hints(s)
+            if i < choices.len() { s.finish_setup(choices[i].2.clone()) }
+        }
+        .Stay | .Skip => {}
+    }
+}
+
+priv fn State.go_to_setup_step(mut s: State, step: u64) {
+    if step > 4 || step == s.setup.step { return }
+    if s.pending_auth { s.error = "Finish signing in before going back."; return }
+    if s.setup.step == 3 && s.link == .Open && s.setup_models.saving.is_some() && s.setup_models.ticket != "" {
+        s.error = "Wait for the workspace settings to finish saving."
+        return
+    }
+    s.challenge = .None
+    s.disconnect_for = ""
+    s.error = ""
+    s.info = ""
+    s.setup.manual = false
+    s.setup.step = step
+    if step > s.setup.reached {
+        s.setup.reached = step
+        s.effects.push(.Remember)
+    }
+    if step == 2 { s.study_models() }
+    if step == 3 { s.setup_load_defaults() }
+}
+
+priv fn State.end_setup(mut s: State, status: SetupStatus) {
+    s.setup = Setup { status, reached: if status == .Completed { 4 } else { 0 } }
+    s.reset_setup_models()
+    s.challenge = .None
+    s.disconnect_for = ""
+    s.screen = .Chat
+    s.drawer = false
+    s.path.set(s.root)
+    s.error = ""
+    s.info = ""
+    s.effects.push(.Remember)
+}
+
+priv fn State.finish_setup(mut s: State, text: str) {
+    // A starter is a draft. Only Send may start a turn. Preserve drafts and
+    // attachments that existed before the guide was reopened from Settings.
+    s.error = ""
+    s.select("")
+    if s.error != "" || s.active != "" || s.screen != .Chat { s.screen = .Onboarding; return }
+    if text != "" && (s.has_draft_content() || !s.attachments.is_empty() || !s.references.is_empty()) {
+        s.screen = .Onboarding
+        s.error = "There is already a draft in this project. Open the chat to continue editing it."
+        return
+    }
+    s.end_setup(.Completed)
+    if text != "" { s.set_draft(text) }
+}

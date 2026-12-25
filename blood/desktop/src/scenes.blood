@@ -2,7 +2,7 @@
 /// ordinary reducer, native renderer and accessibility projection are used.
 namespace desktop
 
-priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nchart-reader\nchart-long-labels\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit\nsettings-chats\nconversation-import\nconversation-import-review\nconversation-import-complete\nsettings-backups\nbackup-restore\nsettings-usage\nusage-models\nusage-limit\nusage-error\nproject-picker\nsettings-defaults"
+priv const SCENES: str = "default\nlight\ndark\nchat\nchat-demo\nrelease-check\nchart-reader\nchart-long-labels\nsettings\nmodels\nonboarding\nsearch\nhistory\nneeds-input\napproval\nactivity\nstreaming\ninsights\ngenui\nquick-chat\nthread-window\nutility\nfiles\ncomparison-csv\nword\nword-editor\nsheet-editor\nslides-editor\nupdates\nplugins\narchived\nhandoff\ncomparison\nfile-starters\ndiagnostics\nsettings-general\nsettings-models\nsettings-tools\nsettings-desktop\nsettings-updates\nmarkdown\ngenui-card\nreconnecting\ngenui-toggle\ngenui-svg\npreview-error\neditor-dirty\nsign-in\nprovider-status\nextensions\nmcp-servers\nconnectors\nmemory\nagent-profiles\nsettings-privacy\nsettings-memory\nsettings-mcp\nsettings-connectors\nsettings-agents\nvector-preview\npdf-preview\nworkspace-markdown\ncommands\nmentions\nsettings-project\nunsaved-before-close\nquit-draft\ndiscard-edits\nthread-compact\nquick-compose\nsettings-account\ncredential-error\neditor-undo\nsheet-dirty\naccount-switch\ncomposer-attachments\nsmoke-compact\nmessage-reader\ncommand-palette\ncompact-drawer\nqueued-decisions\nawaiting-receipt\nfile-approval\nlong-question\nmultiline-composer\ndraft-reader\nformula-bar\nformula-edit\nsettings-chats\nconversation-import\nconversation-import-review\nconversation-import-complete\nsettings-backups\nbackup-restore\nsettings-usage\nusage-models\nusage-limit\nusage-error\nproject-picker\nsettings-defaults\nfirst-launch\nsetup-project\nsetup-workspace-ready\nsetup-provider\nsetup-provider-permission\nsetup-provider-expanded\nsetup-defaults\nsetup-starters\nproject-files\nproject-home\nchat-files-pane\nsetup-dismiss\nhome-no-project\nguided-setup"
 
 priv struct Selection {
     scene: str = "default",
@@ -95,6 +95,16 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     0
 }
 
+fn setup_snapshot(folder: str, provider: str, model: str, options: (bool,bool)) -> std.json.Value {
+    let (mcp,enabled) = options
+    let cfg = loose.object([("provider",loose.text(provider)),("model",loose.text(model)),("workingDirectory",loose.text(folder))])
+    let settings = loose.object([("type",loose.text("session_settings")),("sessionId",loose.text("scope")),("enableMcp",loose.flag(mcp))])
+    let notice = loose.object([("type",loose.text("config_updated")),("sessionId",loose.text("scope")),("config",cfg)])
+    let defaults = loose.object([("type",loose.text("session_config")),("sessionId",loose.text("scope")),
+        ("config",loose.object([("defaultBackupsEnabled",loose.flag(enabled))]))])
+    loose.object([("events",loose.list([notice,settings,defaults]))])
+}
+
 fn fixture(name: str) -> State {
     let s = State { root: "/Example/Launch notes", active: "", link: .Open, launch: "fixture", model: "gpt-5.4", provider: "openai", ready_once: true }
     s.path.set(s.root)
@@ -110,16 +120,49 @@ fn fixture(name: str) -> State {
         ])),
         ("connected",loose.list([loose.text("openai")]))
     ]))
-    if name is "default" | "light" | "dark" | "onboarding" | "quick-chat" | "utility" | "file-starters" {
+    if name is "onboarding" | "first-launch" | "guided-setup" | "setup-project" | "setup-dismiss" | "home-no-project" {
+        let welcome = State { dark: name != "light" }
+        welcome.prepare_project("",false)
+        if name == "setup-project" { welcome.act(.Setup(.Next)) }
+        if name == "setup-dismiss" { welcome.act(.Setup(.Close)) }
+        if name == "home-no-project" {
+            welcome.act(.Setup(.Close))
+            welcome.act(.Setup(.Skip))
+        }
+        // The fixture represents startup after the profile was saved.
+        welcome.effects.clear()
+        return welcome
+    }
+    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-defaults" | "setup-starters" {
+        s.screen = .Onboarding
+        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" => 2, "setup-defaults" => 3, _ => 4 }
+        s.setup.reached = s.setup.step
+        s.setup_models.grants = client.Startup { providers: [.Openai,.Anthropic], settings: true, mcp: true }
+        s.setup_models.root = s.root.clone()
+        if name is "setup-provider-permission" | "setup-provider-expanded" {
+            s.setup_models.grants = client.Startup {}
+            s.act(.SetupModel(.Expand("openai")))
+            if name == "setup-provider-permission" { s.act(.SetupModel(.Request)) }
+        }
+        if s.setup.step >= 3 {
+            s.setup.step = 3
+            s.setup_load_defaults()
+            let response = setup_snapshot(s.root,s.provider,s.model,(false,false))
+            s.receive(client.answer(.Text("desktop-1"),response))
+            s.effects.clear()
+            if name == "setup-starters" { s.setup.step = 4 }
+        }
+        return s
+    }
+    if name is "default" | "light" | "dark" | "quick-chat" | "utility" | "file-starters" | "project-home" {
         if name is "quick-chat" | "utility" { s.side = false; s.mode = if name == "quick-chat" { .Quick } else { .Utility } }
         if name == "utility" { s.screen = .Activity; s.ready_once = true }
-        if name == "file-starters" {
+        if name is "file-starters" | "project-home" {
             s.browser.folder = s.root.clone()
             for file in ["Budget.xlsx","Planning.csv","Launch brief.docx"] {
                 s.browser.items.push(Entry { path: std.path.join(s.root,file), name: file.clone(), bytes: 1218, folder: false })
             }
         }
-        if name == "onboarding" { s.screen = .Onboarding }
         return s
     }
     s.chats = [
@@ -264,8 +307,14 @@ fn fixture(name: str) -> State {
         "search" => { s.screen = .Search; s.query.set("project") }
         "history" => s.screen = .Palette
         "archived" => s.show_archived = true
-        "files" => {
-            s.screen = .Files
+        "files" | "chat-files-pane" | "project-files" => {
+            s.screen = if name == "files" { .Files } else { .Chat }
+            s.files_open = s.screen == .Chat
+            s.browser.folder = s.root.clone()
+            if name == "project-files" { s.active = ""; s.feed = Feed {}; s.title = "New chat" }
+            if s.files_open {
+                s.browser.items.push(Entry { path: std.path.join(s.root,"Design"), name: "Design", bytes: 0, folder: true })
+            }
             for path in ["Launch brief.docx","Budget.xlsx","Presentation.pptx","Planning.csv","Notes.md"] {
                 s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
@@ -510,10 +559,55 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     0
 }
 
+/// Run first-use input through the window host too. Consume only in-memory
+/// state, even for the final folder command. An actual OS chooser belongs to
+/// the live loop and should never be presented during verification.
+priv fn verify_first_window() -> bool needs { MainThread } {
+    let s = State {}
+    s.prepare_project("/Example/Not a selected project",false)
+    let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    let dialog = ui.key("setup").child("onboarding").child("guide")
+    let footer = dialog.child("footer")
+    for button in ["next","back","not-now","skip","choose-project"] {
+        if !r.next(mut s,shell,window,update) || !r.is_open(0) || r.open_error_count() != 0 { return false }
+        let .Some(i) = r.find_slot(0) else { return false }
+        let .Some(slot) = r.take_slot(i) else { return false }
+        let tree = accessibility_tree(slot.session.scene)
+        if s.root != "" || s.reconnect || !s.pending.is_empty() { return false }
+        if button == "choose-project" {
+            if s.screen != .Chat || s.setup.status != .Dismissed || tree.contains("Welcome to Cowork")
+                || !tree.contains("New chat") || !tree.contains("Add project folder") { return false }
+            slot.session.scene.input_with(mut s,.Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } },draw,on_scene)
+        } else {
+            if !semantic_ids_ok(slot.session.scene) || tree.contains("New chat") || tree.contains("Absolute folder path") { return false }
+            let key = footer.child(button)
+            let .Some(box) = slot.session.scene.rect_of(key) else { return false }
+            let x = box.x + box.w*0.5
+            let y = box.y + box.h*0.5
+            slot.session.scene.input_with(mut s,.Move { x,y },draw,on_scene)
+            slot.session.scene.input_with(mut s,.Down { x,y },draw,on_scene)
+            if slot.session.scene.pressed() != key { return false }
+            slot.session.scene.input_with(mut s,.Up { x,y },draw,on_scene)
+        }
+        slot.session.scene.invalidate()
+        r.restore_slot(i,move slot)
+    }
+    r.request_quit()
+    s.choosing_first_project && !s.reconnect && s.root == "" && s.effects.len() == 3
+        && s.effects[0] is .Remember && s.effects[1] is .Remember && s.effects[2] is .Folder
+}
+
 /// Verify the native runner's shell reconciliation path without creating a
 /// normal window or a file picker. Use the same window spec, ids, keyboard
 /// router and UI handlers as run(). No server or desktop account is loaded.
 fn verify_window() -> u8 needs { MainThread } {
+    if !verify_first_window() {
+        std.sys.Stdio.eprintln("Initial setup did not reach the empty chat and project chooser.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("First launch, workspace, skip, empty chat and Add project folder passed offscreen.")
     let state = fixture("chat-demo")
     state.feed.settle()
     let r = ui.app.Runner.open_headless<u8,Msg>(.Scale1x)

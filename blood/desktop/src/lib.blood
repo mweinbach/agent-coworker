@@ -6,7 +6,11 @@
 /// Unlike the Rust desktop, retry actions identify one failed call at a time.
 /// Retrying preserves the draft and attachments and never reuses a tool decision.
 /// Chat search covers the visible history page. Paging keeps the open draft.
-/// A new profile starts at the project picker before any sidecar or provider runs.
+/// First launch opens guided setup over New chat. Dismissing the guide keeps the
+/// sidecar stopped until the user opens a workspace or requests a private chat.
+/// In this preview each provider grant expires when the window closes. Only a
+/// user action can grant access or send a draft from setup. The Rust reference
+/// can submit a starter directly and keep permission across launches.
 /// Project defaults are separate from the model override for new chats. Spending
 /// totals cover recently opened root chats and preserve missing prices.
 /// The chat expands one locally validated report series as labeled bars.
@@ -83,6 +87,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         i += 1
     }
     if !startup.valid() { std.sys.Stdio.eprintln("A provider program needs an explicit --enable-provider."); return 2 }
+    // Resolve an environment override before drawing a built-in permission
+    // prompt. A custom server must be configured by its launcher.
+    if s.server == "" { s.server = std.sys.Env.var("COWORK_SERVER_BINARY") ?? "" }
+    s.setup_models.grants = move startup
     if s.home == "" { s.home = std.sys.Env.var("COWORK_HOME_OVERRIDE") ?? "" }
     if s.home == "" {
         // The Blood preview gets a dedicated development profile. It never
@@ -116,15 +124,32 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     let r = ui.app.Runner.open<u8,Msg>()
     defer r.close()
     r.set_quit_policy(.Ask)
-    // Run the project picker before allocating any worker, listener or model catalog.
+    // Guided setup and the empty chat shell run without a worker or listener.
+    // Folder selection or starting an isolated chat grants a working directory.
     while !s.quit && s.choosing_first_project {
         r.set_idle_wait_ms(750)
         if !r.next(mut s, shell, window, update) { return 0 }
+        if (s.paste_requested || s.copy_request.is_some()) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
+            let changed = s.clipboard(mut slot.sh)
+            r.restore_slot(i,move slot)
+            if changed { r.invalidate(0) }
+        }
         let actions = std.mem.take(mut s.effects)
         for e in move actions {
-            if e is .Folder && !s.quit && s.choosing_first_project { s.choose(true); r.invalidate(0) }
+            if s.quit && !(e is .Remember) { continue }
+            match move e {
+                .Folder => if s.choosing_first_project { s.choose(.Workspace) }
+                .QuickHome => if s.choosing_first_project { s.open_quick_home() }
+                .Remember => s.store_preferences()
+                .SaveDiagnostics => s.export_diagnostics()
+                .CheckRelease => s.review_release()
+                .OpenUrl(url) => s.launch_link(url)
+                _ => {}
+            }
+            r.invalidate(0)
         }
     }
+    if s.root.is_empty() { return 0 }
     s.reconnect = true
     while !s.quit && s.reconnect {
         s.reconnect = false
@@ -134,7 +159,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let phone = s.take_mobile_host()
         let options = client.Options {
             dir: s.root.clone(), name: "cowork-desktop", home: s.home.clone(),
-            server: s.server.clone(), mobile_host: phone.clone(), startup: startup.clone(),
+            server: s.server.clone(), mobile_host: phone.clone(), startup: s.setup_models.grants.clone(),
             relay: if client.Relay.matches(s.phone_relay,phone) { s.phone_relay.clone() } else { .None },
         }
         let inputs = std.sync.Channel.new<WorkerInput>(2)
@@ -153,19 +178,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 let reflow = false
                 s.feed.settle()
                 if (s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
-                    if s.paste_requested {
-                        s.paste_requested = false
-                        if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
-                            if slot.sh.clipboard_read() is .Some(body) { s.insert_lines(body) }
-                            else { s.error = "The clipboard has no text." }
-                            dirty = true
-                        }
-                    }
-                    if std.mem.take(mut s.copy_request) is .Some(text) {
-                        if slot.sh.clipboard_write(text) { s.info = "Copied to clipboard." }
-                        else { s.error = "The system clipboard is unavailable." }
-                        dirty = true
-                    }
+                    if s.clipboard(mut slot.sh) { dirty = true }
                     s.images(mut slot.sh)
                     s.remote.update_image(mut slot.sh)
                     reflow = s.feed.measured(slot.session.scene)
@@ -184,7 +197,29 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     if r.open_error_count() == 0 { 0 } else { 2 }
 }
 
-fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs } {
+priv fn State.launch_link(mut s: State, url: str) needs { ui.desktop.Host } {
+    if !safe_link(url) || (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." }
+}
+
+priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    let dirty = false
+    if s.paste_requested {
+        s.paste_requested = false
+        if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
+            if win.clipboard_read() is .Some(body) { s.insert_lines(body) }
+            else { s.error = "The clipboard has no text." }
+            dirty = true
+        }
+    }
+    if std.mem.take(mut s.copy_request) is .Some(text) {
+        if win.clipboard_write(text) { s.info = "Copied to clipboard." }
+        else { s.error = "The system clipboard is unavailable." }
+        dirty = true
+    }
+    dirty
+}
+
+fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let dirty = false
     let began = std.sys.Clock.now()
     for _ in 0..48 {
@@ -206,10 +241,13 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
         match move e {
             .Send(raw) => ok = worker.send(raw)
             .File { id, path } => ok = worker.fetch(id,path)
-            .Folder => { s.choose(true); dirty = true }
-            .Attach => { s.choose(false); dirty = true }
+            .Folder => { s.choose(.Workspace); dirty = true }
+            .QuickHome => { s.open_quick_home(); dirty = true }
+            .Attach => { s.choose(.Files); dirty = true }
+            .StarterFiles => { s.choose(.Starters); dirty = true }
             .SaveCopy => { s.save_as(); dirty = true }
             .WriteCopy { stamp, prepared } => { s.write_copy(stamp,move prepared); dirty = true }
+            .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
             .Notify => {
                 if s.notify {
@@ -218,7 +256,7 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
             }
             .SaveDiagnostics => { s.export_diagnostics(); dirty = true }
             .Remember => { s.store_preferences(); dirty = true }
-            .OpenUrl(url) => { if safe_link(url) { if (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." } }; dirty = true }
+            .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
         }
         if !ok {
@@ -230,18 +268,24 @@ fn State.pump(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Ho
     dirty
 }
 
-fn State.choose(mut s: State, project: bool) needs { ui.desktop.Host } {
+@derive(Copy)
+enum Pickup { Workspace, Files, Starters }
+
+fn State.choose(mut s: State, purpose: Pickup) needs { ui.desktop.Host } {
+    let project = purpose is .Workspace
     let opts = ui.desktop.OpenFileOptions {
-        title: .Some(if project { "Choose a project" } else { "Attach workspace files" })
+        title: .Some(if project { "Choose a project" } else if purpose is .Starters { "Choose files for suggestions" } else { "Attach workspace files" })
         can_choose_directories: project, can_choose_files: !project, allows_multiple: !project,
         directory: if s.root == "" { .None } else { .Some(s.root.clone()) }
     }
     let .Ok(chosen) = try ui.desktop.open_files(opts) else {
-            s.screen = if project { .Workspace } else { .Files }
+            if s.screen == .Onboarding { s.setup.manual = true }
+            else { s.screen = if project { .Workspace } else { .Files } }
             s.info = "File dialogs are unavailable here. Enter the path instead."
             return
     }
     let .Some(paths) = move chosen else { return }
+    if purpose is .Starters { s.act(.StarterFiles(move paths)); return }
     for i in 0..std.num.min(8,paths.len()) {
         if project { s.act(.Workspace(paths[i].clone())); return }
         s.act(.Attached(paths[i].clone()))

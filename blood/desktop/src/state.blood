@@ -28,6 +28,14 @@ struct State {
     persist_projects: bool = true,
     auto_start: bool = true,
     choosing_first_project: bool = false,
+    setup: Setup = Setup {},
+    setup_models: SetupModels = SetupModels {},
+    one_off: bool = false,
+    chat_space_id: str = "",
+    open_models_after_launch: bool = false,
+    project_nav: ProjectNav = ProjectNav {},
+    quick_send: Option<str> = .None,
+    starter_files: Vec<str> = [],
     home: str = "",
     server: str = "",
     endpoint: str = "",
@@ -170,7 +178,8 @@ enum Effect {
     WriteCopy { stamp: u64, prepared: Document },
     Send(str),
     File { id: str, path: str },
-    Folder,
+    Folder, QuickHome, StarterFiles,
+    ProviderProgram(protocol.ProviderId),
     Attach,
     Credential { provider: str, method: str, callback: bool },
     Notify,
@@ -182,6 +191,7 @@ enum Effect {
 }
 
 enum Msg {
+    Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
     Usage(UsageAction),
@@ -210,17 +220,22 @@ enum Msg {
     Generate { row: u64, part: u64 }, WidgetEvent { stamp: u64, key: u64 },
 }
 
-fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let compose = msg is .Compose(_) | .Setup(.Starter(_)) | .Setup(.Finish)
     s.act(move msg)
+    if compose && s.screen == .Chat && s.widget.source == "" {
+        cmds.focus(composer_key(s.active == "" && s.feed.rows.is_empty()))
+    }
 }
 
 fn State.act(mut s: State, move msg: Msg) {
-    if s.backups.writing() && msg is .Workspace(_) | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
+    if s.backups.writing() && msg is .Workspace(_) | .QuickSpace | .Reconnect | .Send | .Retry | .RetryTool(_) | .SaveCopy {
         s.error = "Wait for the backup operation to finish first."
         return
     }
     if s.backups.review.is_some() && !(msg is .Backup(_)) { s.backups.review = .None }
-    if s.choosing_first_project { s.project_intent(move msg); return }
+    if s.screen == .Onboarding && !s.setup_accepts(msg) { return }
+    if s.choosing_first_project && !s.before_worker(msg) { return }
     if s.preview.layout.is_some() {
         if msg is .UndoFile | .RedoFile { s.preview.close_layout() }
         if msg is .ChangeBlock(_) | .GridMove(_,_) | .WalkCells(_,_) | .EditEmpty(_,_) | .Sheet(_) | .CommitEdit { return }
@@ -230,6 +245,12 @@ fn State.act(mut s: State, move msg: Msg) {
         s.drawer = false
     }
     match move msg {
+        .Project(action) => s.project_action(move action)
+        .Setup(action) => s.setup_action(move action)
+        .SetupModel(action) => s.setup_model_action(move action)
+        .QuickSpace => s.request_quick_chat(false)
+        .PickStarterFiles => s.pick_starter_files()
+        .StarterFiles(paths) => s.set_starter_files(paths)
         .ConversationImport(action) => s.import_action(move action)
         .Backup(action) => s.backup_action(move action)
         .Usage(action) => s.usage_action(move action)
@@ -264,7 +285,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .Drawer => s.drawer = !s.drawer
         .StepResult(forward) => s.move_result(forward)
         .ChooseResult(position) => s.jump_result(position)
-        .Inspector => { s.files_open = !s.files_open; if s.files_open { s.browse("") } }
+        .Inspector => s.toggle_files()
         .Browse(path) => s.browse(path)
         .ViewFile(path) => s.open_file(path)
         .FileRange(n) => s.browser.first = n
@@ -282,7 +303,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .UndoFile => s.undo_edit(false)
         .RedoFile => s.undo_edit(true)
         .SaveCopy => if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
-        .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else if s.flush_editor() { s.screen = .Files }
+        .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else { s.act(.Navigate(.Files)) }
         .ResetFile => {
             if s.pending_file_changes() { s.discard_requested = true }
             else { s.forget_preview() }
@@ -295,13 +316,14 @@ fn State.act(mut s: State, move msg: Msg) {
         .Navigate(page) => {
             s.show_topics = false
             if page != .Preview && s.screen == .Preview && !s.flush_editor() { return }
-            if page == .Files && s.browser.items.is_empty() && !s.browser.busy { s.browse("") }
-            if page is .Chat && s.screen is .Onboarding { s.effects.push(.Remember) }
+            if page == .Files { s.ensure_files() }
+            s.remember_page(page)
+            if page is .Onboarding { s.start_setup(); return }
             s.screen = page
             s.query.set("")
             s.highlighted = 0
             if page == .Settings { s.load_section() }
-            else if page is .Models | .Onboarding { s.study_models() }
+            else if page is .Models { s.study_models() }
         }
         .Topics => s.show_topics = !s.show_topics
         .Settings(tab) => {
@@ -333,13 +355,13 @@ fn State.act(mut s: State, move msg: Msg) {
             if !s.has_draft_lines() && s.draft.value == "@" && s.extensions.skills.is_empty() && s.tools { s.read_extensions() }
         }
         .Text { input, value } => {
-            let value = shorten(value, 4096)
+            let value = if input == .Path { value.clone() } else { shorten(value,4096) }
             match input {
                 .BackupFilter => s.filter_backups(value)
                 .Search | .Find => { s.query.set(value); s.highlighted = 0 }
                 .NewMemory => s.memory_draft.set(value)
                 .Answer => s.answer.set(value)
-                .Path => s.path.set(value)
+                .Path => s.enter_project_path(value)
                 .Title | .Name => s.rename.set(value)
                 .Preview | .Formula => s.edit.set(value)
                 .Model => s.model_input.set(value)
@@ -348,7 +370,7 @@ fn State.act(mut s: State, move msg: Msg) {
                 .Secret => {}
             }
         }
-        .Compose(value) => s.set_draft(value)
+        .Compose(value) => { s.starter_files.clear(); s.set_draft(value) }
         .Send => s.send()
         .Interrupt => s.interrupt()
         .PickAnswer(ticket,index) => if s.prompt is .Some(q) && q.ticket == ticket && !q.sent && index < q.options.len() {
@@ -362,54 +384,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .Rename => s.rename_chat()
         .Fork => s.fork_chat()
         .ToggleArchived => s.show_archived = !s.show_archived
-        .ChooseFolder => s.effects.push(.Folder)
-        .Workspace(path) => {
-            if s.pending_auth { s.error = "Complete the account action before switching folders."; return }
-            if s.saving.is_some() { s.error = "Finish saving the copy before changing projects."; return }
-            if !s.flush_editor() { return }
-            if s.preview.dirty { s.error = "Save a copy or discard your local file edits first."; return }
-            if !std.path.is_abs(path) || path.len() > 4096 || path.contains("\u{0}") {
-                s.error = "Choose an absolute project path."
-                return
-            }
-            if s.running != "" || s.waiting || s.starting || s.prompt.is_some() {
-                s.error = "Finish this turn before changing projects."
-                return
-            }
-            if path == s.root && s.link is .Open { s.screen = .Chat; return }
-            if !s.remember_draft() { return }
-            s.reset_send()
-            s.generation += 1
-            s.root = path
-            s.behavior = Behavior {}
-            s.track_project(s.root)
-            s.screen = .Chat
-            s.active = ""
-            s.usage = UsageBook {}
-            s.for_next_chat()
-            s.chats.clear()
-            s.chat_range = ChatRange {}
-            s.list_generation += 1
-            s.browser = Browser {}
-            s.backups = BackupPanel {}
-            s.extensions = Registry {}
-            s.resources = Catalog {}
-            s.memory_draft.set("")
-            s.reading = .None
-            s.copy_request = .None
-            s.preview = Document {}
-            s.widget = Widget {}
-            s.challenge = .None
-            s.disconnect_for = ""
-            s.pending_auth = false
-            s.methods.clear()
-            s.work.clear()
-            s.path.set(s.root)
-            s.feed = Feed {}
-            s.restore_draft()
-            s.reconnect = true
-            s.effects.push(.Remember)
-        }
+        .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
+        .Workspace(path) => s.change_project(path,false)
         .Behavior(edit) => s.behavior_change(move edit)
         .InheritModel => {
             s.next_model = ""
@@ -483,6 +459,79 @@ fn State.act(mut s: State, move msg: Msg) {
     }
 }
 
+fn State.change_project(mut s: State, path: str, quick: bool) {
+    if s.pending_auth { s.error = "Complete the account action before switching folders."; return }
+    if s.saving.is_some() { s.error = "Finish saving the copy before changing projects."; return }
+    if !s.flush_editor() { return }
+    if s.preview.dirty { s.error = "Save a copy or discard your local file edits first."; return }
+    if !project_path(path) {
+        s.error = "Choose an absolute project folder below the filesystem root."
+        return
+    }
+    if s.running != "" || s.waiting || s.starting || s.prompt.is_some() {
+        s.error = "Finish this turn before changing projects."
+        return
+    }
+    let setup = s.screen == .Onboarding
+    if path == s.root && s.link is .Open {
+        if !setup { s.screen = .Chat }
+        return
+    }
+    if s.choosing_first_project {
+        if !quick && (!s.attachments.is_empty() || !s.references.is_empty()) {
+            s.error = "Remove attachments or mentions before choosing a project."
+            return
+        }
+        s.open_first_project(path,quick)
+        s.effects.push(.Remember)
+        return
+    }
+    if !s.memory_draft.value.trim_view().is_empty() {
+        s.error = "Save or clear your memory draft before changing projects."
+        return
+    }
+    if !s.remember_draft() { return }
+    s.reset_send()
+    s.generation += 1
+    s.root = path.clone()
+    s.behavior = Behavior {}
+    if !quick { s.quick_send = .None }
+    s.reset_setup_models()
+    s.starter_files.clear()
+    s.one_off = quick
+    if !quick { s.track_project(s.root) }
+    s.screen = if setup { .Onboarding } else { .Chat }
+    s.active = ""
+    s.usage = UsageBook {}
+    s.for_next_chat()
+    s.chats.clear()
+    s.chat_range = ChatRange {}
+    s.list_generation += 1
+    s.browser = Browser {}
+    s.project_nav = ProjectNav {}
+    s.files_open = false
+    s.show_archived = false
+    s.backups = BackupPanel {}
+    s.extensions = Registry {}
+    s.resources = Catalog {}
+    s.memory_draft.set("")
+    s.reading = .None
+    s.copy_request = .None
+    s.preview = Document {}
+    s.widget = Widget {}
+    s.challenge = .None
+    s.disconnect_for = ""
+    s.pending_auth = false
+    s.methods.clear()
+    s.work.clear()
+    s.path.set(s.root)
+    s.feed = Feed {}
+    s.restore_draft()
+    s.reconnect = true
+    if setup { s.setup_workspace_changed() }
+    s.effects.push(.Remember)
+}
+
 /// Dynamic keys are tree ordered. Drafts never move between workspaces or threads.
 /// Protect the composer from failed sends. Only a successful turn/start can clear it.
 fn State.draft_key(s: State) -> str { "${s.root.len()}:${s.root}${s.active}" }
@@ -522,6 +571,7 @@ fn State.select(mut s: State, id: str) {
         }
         s.reset_send()
         s.active = id.clone()
+        s.starter_files.clear()
         s.restore_draft()
         s.feed = Feed {}
         s.widget = Widget {}

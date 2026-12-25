@@ -1,0 +1,347 @@
+/// Suggestions use explicitly selected names and the cached project root.
+/// Choosing one only fills the native draft. Attaching bytes is a separate action.
+namespace desktop
+
+priv fn has_project(s: State) -> bool { s.root != "" && !s.one_off }
+
+priv fn can_pick_starters(s: State) -> bool {
+    has_project(s) && s.screen == .Chat && s.active == "" && s.prompt.is_none()
+        && !s.has_draft_content() && s.attachments.is_empty() && s.references.is_empty()
+}
+
+fn State.pick_starter_files(mut s: State) {
+    if can_pick_starters(s) && !s.effects.any(|e| e is .StarterFiles) { s.effects.push(.StarterFiles) }
+}
+
+/// The picker returns absolute paths. Retain only relative names and keep
+/// the previous selection if any of the chosen paths is outside this project.
+fn State.set_starter_files(mut s: State, paths: Vec<str>) {
+    if !can_pick_starters(s) { return }
+    let names: Vec<str> = []
+    for path in paths {
+        if path == s.root || !allowed(s.root,path) {
+            s.error = "Choose files inside the current workspace folder."
+            return
+        }
+        names.push(std.path.relative(s.root,path))
+    }
+    names.sort()
+    names.dedup()
+    s.starter_files = move names
+}
+
+priv fn meeting_notes(path: str) -> bool {
+    let name = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
+    let last = std.text.rfind(name,".") ?? name.len()
+    if last < name.len() && !(name[last+1..] is "txt" | "md" | "markdown" | "doc" | "docx" | "odt" | "rtf" | "pdf" | "vtt" | "srt") {
+        return false
+    }
+    let start: u64 = 0
+    for i in 0..=last {
+        if i < last && (name.byte(i) >= 128 || std.text.is_ascii_alnum(name.byte(i))) { continue }
+        if name[start..i] is "meeting" | "meetingnotes" | "meetingminutes" | "minutes" | "standup" | "sync" | "transcript" | "retro" { return true }
+        start = i+1
+    }
+    false
+}
+
+priv fn file_prompt(task: str, files: Vec<str>, notes_only: bool = false) -> str {
+    let text = "$task\n\nWorkspace files:"
+    for name in files {
+        if !notes_only || meeting_notes(name) {
+            text.push("\n- ")
+            text.push(loose.text(name).encode())
+        }
+    }
+    move text
+}
+
+/// Label, explanatory text and editable prompt. Setup shares the same suggestions.
+fn landing_hints(s: State) -> Vec<(str,str,str)> {
+    if has_project(s) && !s.starter_files.is_empty() {
+        let files = s.starter_files
+        let cards: Vec<(str,str,str)> = []
+        if files.len() == 2 {
+            cards.push(("Compare these","Compare the key trade-offs",file_prompt(
+                "Compare these two workspace files in a concise side-by-side handoff. Link each source file, highlight the important differences, and call out any decision still open.",files)))
+        }
+        if files.any(meeting_notes) {
+            cards.push(("Pull out decisions","Find decisions and owners",file_prompt(
+                "Pull out the decisions recorded in these meeting notes. Separate confirmed decisions from open questions, and name owners where stated.",files,true)))
+        }
+        cards.push(("Summarize the selection","Turn the main points into a brief",file_prompt(
+            "Write a concise brief of the main points in the selected workspace files.",files)))
+        return move cards
+    }
+    if has_project(s) && s.browser.folder == s.root && s.browser.items.any(|e| !e.folder
+        && e.name is "Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml" | "CMakeLists.txt") {
+        return [
+            ("Summarize this repo","Get oriented in the codebase",
+                "Summarize this repository: structure, main technologies, and how to get started."),
+            ("Explain this folder","Understand how the pieces connect",
+                "Explain the current folder: purpose, important files, and how pieces connect."),
+            ("Find rough edges","Spot bugs and brittle behavior",
+                "Scan the workspace for rough edges, bugs, or brittle spots worth fixing next."),
+            ("Suggest tests","Protect the behavior that matters",
+                "Suggest high-value tests for the most important behavior in this workspace.")
+        ]
+    }
+    [
+        ("Draft a plan","Turn an idea into next steps","Help me turn an idea into a clear, actionable plan."),
+        ("Brainstorm options","Explore approaches and trade-offs","Help me brainstorm several approaches and compare their trade-offs."),
+        ("Polish writing","Make your message clear","Help me make this writing clearer, tighter, and more persuasive."),
+        ("Break down a topic","Get a step-by-step explanation","Break down this topic clearly with key trade-offs and concrete examples.")
+    ]
+}
+
+priv fn starter_symbol(label: str) -> (str,str) {
+    match label {
+        "Summarize this repo" => ("book","Repo overview")
+        "Explain this folder" => ("safari","Explain folder")
+        "Find rough edges" => ("viewfinder","Review code")
+        "Compare these" => ("square.grid.2x2","Compare these")
+        "Pull out decisions" => ("checklist","Find decisions")
+        "Summarize the selection" => ("doc.text","Summarize")
+        "Brainstorm options" => ("lightbulb","Brainstorm")
+        "Polish writing" => ("pencil","Polish writing")
+        "Break down a topic" => ("book","Explain a topic")
+        _ => ("checklist",label.clone())
+    }
+}
+
+fn landing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let compact = s.mode == .Quick || width < 540.0
+    let pad: f32 = if compact { 18.0 } else { 24.0 }
+    let gap: f32 = if compact { 12.0 } else { 18.0 }
+    let inner = std.num.min(696.0,width-2.0*pad)
+    v.scroll("chat",ui.Box { h: .Fill, pad: ui.Insets.all(pad) }) { mut v =>
+        v.col("home",ui.Box { h: .Fill, justify: .Center, align: .Center, gap }) { mut v =>
+            greeting(s,mut v,p,compact,inner)
+            composer(s,mut v,p,true,inner)
+            // Keep the grid's footprint while editing so the first character
+            // doesn't move the composer out from under the caret.
+            starters(s,mut v,p,compact,inner)
+        }
+    }
+}
+
+priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
+    v.col("hello",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        v.row("intro",ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            if !compact {
+                // Cowork's folder-and-prompt mark, matching the Rune greeting.
+                let ink = p.accent
+                v.stack("cowork",ui.Box.fixed(34.0,34.0)) { mut v =>
+                    v.decorative()
+                    v.system_symbol("folder","folder",34.0,34.0,1,.Color { color: ink })
+                    v.canvas_static("prompt",ui.Size { w: 34.0, h: 34.0 }) { mut c =>
+                        let stroke = ui.canvas.StrokeStyle { ink, width: 2.1, caps: ui.CAP_ROUND }
+                        c.line(ui.canvas.Pt.new(11.0,15.0),ui.canvas.Pt.new(14.5,18.5),stroke)
+                        c.line(ui.canvas.Pt.new(14.5,18.5),ui.canvas.Pt.new(11.0,22.0),stroke)
+                        c.line(ui.canvas.Pt.new(18.5,22.0),ui.canvas.Pt.new(23.5,22.0),stroke)
+                    }
+                }
+            }
+            let size: f32 = if width < 272.0 { 18.0 } else if width < 328.0 { 21.0 } else if compact { 24.0 } else { 32.0 }
+            line(mut v,"What should we work on?",p.text,size)
+            v.describe_heading()
+        }
+        let style = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.select), radius: 8.0 })
+        v.row("target",ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            let project = has_project(s)
+            let name = if project { std.path.file_name(s.root) ?? s.root.clone() } else { "Quick chat" }
+            v.row("workspace",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center,
+                pad: ui.Insets.xy(8.0,0.0), style }) { mut v =>
+                v.on_click(.Navigate(.Workspace))
+                icon(mut v,p,"target-icon",if project { "folder" } else { "message" })
+                line(mut v,shorten(name,if compact { 16 } else { 32 }),p.dim,13.0)
+                v.system_symbol("chevron","chevron.down",16.0,11.0,1,.Color { color: p.dim })
+            }
+            if project && !compact {
+                v.row("quick",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center,
+                    style, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                    v.on_click(.QuickSpace)
+                    line(mut v,"Quick chat",p.dim,13.0)
+                }
+            }
+            if !project && !compact {
+                v.row("choose-folder",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0,
+                    style, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
+                    v.on_click(.ChooseFolder)
+                    icon(mut v,p,"folder-plus","folder.badge.plus")
+                    line(mut v,"Add workspace folder...",p.dim,13.0)
+                }
+            } else { chat_icon(mut v,p,"choose-folder","folder.badge.plus","Add workspace folder...",.ChooseFolder) }
+        }
+    }
+}
+
+priv fn file_summary(files: Vec<str>) -> str {
+    let first = std.path.file_name(files[0]) ?? files[0].clone()
+    if files.len() == 2 { "$first · ${std.path.file_name(files[1]) ?? files[1].clone()}" }
+    else if files.len() > 2 { "$first + ${files.len()-1} more" }
+    else { move first }
+}
+
+priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
+    let selected = !s.starter_files.is_empty()
+    let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 7.0 })
+    v.row("selection",ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        if selected {
+            let label = label_style(mut v,p.dim,13.0)
+            v.text_box("filenames",shorten(file_summary(s.starter_files),if compact { 15 } else { 53 }),.Fill,.Fixed { pt: 20.0 },label)
+        }
+        v.row("choose",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 5.0,
+            pad: ui.Insets.xy(7.0,0.0), style }) { mut v =>
+            v.on_click(.PickStarterFiles)
+            v.describe(0,"Suggest starters using workspace filenames only. Nothing is read or uploaded.")
+            icon(mut v,p,"file","doc.text")
+            line(mut v,if selected { "Change files" } else { "Choose files for starters" },p.dim,13.0,1)
+        }
+        if selected {
+            chat_icon(mut v,p,"clear","xmark.circle","Clear file selection",.StarterFiles([]))
+        }
+    }
+}
+
+priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: f32) {
+    let row_h: f32 = if compact { 40.0 } else { 60.0 }
+    let gap: f32 = if compact { 8.0 } else { 10.0 }
+    if s.has_draft_content() || !s.attachments.is_empty() || !s.references.is_empty() {
+        let reserved = 2.0*row_h+gap + if has_project(s) { 30.0+gap } else { 0.0 }
+        spacer(mut v,"suggestions-gap",reserved)
+        return
+    }
+    let hints = landing_hints(s)
+    let rows = (hints.len()+1)/2
+    v.col("starters",ui.Box { max_w: 696.0, gap }) { mut v =>
+        if has_project(s) { starter_picker(s,mut v,p,compact) }
+        for i in 0..rows {
+            v.row("row-$i",ui.Box { gap }) { mut v =>
+                for n in i*2..std.num.min(i*2+2,hints.len()) {
+                    let (title,note,task) = hints[n]
+                    let (symbol,chip) = starter_symbol(title)
+                    let border = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear()), radius: 12.0, border_w: 0.8, border: .Some(p.rim),
+                        hover_border: .Some(p.faint), hover_bg: .Some(p.hover), pressed_bg: .Some(p.select),
+                    })
+                    let pad: f32 = if compact { 8.0 } else { 14.0 }
+                    v.col("card-$n",ui.Box { h: .Fixed { pt: row_h }, gap: 2.0, justify: .Center,
+                        pad: ui.Insets.xy(pad,0.0), style: border }) { mut v =>
+                        v.on_click(.Compose(task.clone()))
+                        v.row("header",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            if width >= 298.0 || !compact {
+                                v.system_symbol("symbol",symbol,16.0,14.0,0,.Color { color: p.accent })
+                                v.decorative()
+                            }
+                            let style = label_style(mut v,p.text,if compact { 13.0 } else { 14.0 },1)
+                            v.text_box("title",if compact { chip } else { title },.Fill,.Hug,style)
+                        }
+                        if !compact { paragraph(mut v,"detail",note,p.dim,13.0) }
+                    }
+                }
+            }
+        }
+        if rows == 1 { spacer(mut v,"spare-row",row_h) }
+    }
+}
+
+test "landing hints respond only to the active project's cached root and explicit file selection" {
+    let s = State { root: "/Sample/Work", link: .Open }
+    let plain = landing_hints(s)
+    assert plain.len() == 4 && plain[0].0 == "Draft a plan"
+    s.browser.folder = s.root.clone()
+    s.browser.items.push(Entry { name: "Cargo.toml", path: "/Sample/Work/Cargo.toml", folder: false, bytes: 0 })
+    let repo = landing_hints(s)
+    assert repo.len() == 4 && repo[0].0 == "Summarize this repo"
+    s.browser.folder = "/Sample/Work/deps"
+    assert landing_hints(s) == plain
+    s.set_starter_files(["/Sample/Work/book/Budget.pdf","/Sample/Work/notes/Meeting 1.MD","/Sample/Work/book/Budget.pdf"])
+    let selected = landing_hints(s)
+    assert selected.len() == 3
+    assert selected[0].2.contains("\"book/Budget.pdf\"") && selected[0].2.contains("\"notes/Meeting 1.MD\"")
+    assert selected[1].2.contains("notes/Meeting 1.MD") && !selected[1].2.contains("Budget")
+    assert s.draft_text() == "" && s.attachments.is_empty() && s.effects.is_empty()
+    assert !meeting_notes("minutes.rs") && !meeting_notes("outstanding.md")
+    assert meeting_notes("meeting-notes.ODT") && meeting_notes("Minutes")
+    s.set_starter_files(["/Sample/Work/x.md","/Sample/Workspace/y.txt"])
+    assert s.error != "" && s.starter_files.len() == 2
+    s.set_starter_files(["/Sample/Work/A \"quote\".md"])
+    assert landing_hints(s)[0].2.contains("\\\"quote\\\"")
+    s.one_off = true
+    assert landing_hints(s) == plain
+}
+
+test "landing presents a centered composer and four pressable suggestions across window sizes" {
+    for (width,height) in [(320.0f32,440.0f32),(360.0f32,520.0f32),(390.0f32,700.0f32),(1200.0f32,800.0f32)] {
+        let s = fixture("default")
+        let scene = ui.Scene.open<Msg>(4096,width,height)
+        let host = ui.FakeShell {}
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        assert semantic_ids_ok(scene)
+        let tree = accessibility_tree(scene)
+        assert tree.contains("What should we work on?")
+        let id = ui.key("shell").child("main").child("chat").child("home")
+        let .Some(rect) = scene.rect_of(composer_key(true)) else { assert false; return }
+        assert rect.x >= 0.0 && rect.y >= 0.0 && rect.x+rect.w <= width && rect.y+rect.h <= height
+        assert rect.h >= 30.0 && rect.w <= 696.0
+        let .Some(chat) = scene.rect_of(ui.key("shell").child("main").child("chat")) else { assert false; return }
+        assert std.f32.abs((rect.x+rect.w*0.5) - (chat.x+chat.w*0.5)) < 1.0
+        if width > 900.0 { assert rect.y > height/4.0 }
+        assert tree.contains("Choose files for starters") && tree.contains("Attach files")
+        assert tree.contains("Send message") && tree.contains("Add workspace folder...")
+        let .Some(button) = scene.rect_of(id.child("starters").child("row-1").child("card-3")) else { assert false; return }
+        assert button.w >= 92.0 && button.x+button.w <= width && button.y+button.h <= height
+        press_home(mut scene,mut s,button)
+        assert s.draft_text() == landing_hints(s)[3].2 && s.effects.is_empty()
+        scene.invalidate()
+        let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+        let .Some(editing) = scene.rect_of(composer_key(true)) else { assert false; return }
+        assert std.f32.abs(editing.y-rect.y)<1.0
+        assert scene.rect_of(id.child("starters")).is_none()
+        assert scene.focused() == composer_key(true)
+        assert s.effects.is_empty() && s.pending.is_empty()
+    }
+}
+
+priv fn press_home(mut scene: ui.Scene<Msg>, mut s: State, box: ui.Rect) {
+    let x = box.x+box.w/2.0
+    let y = box.y+box.h/2.0
+    scene.input_with(mut s,.Move { x,y },draw,on_scene)
+    scene.input_with(mut s,.Down { x,y },draw,on_scene)
+    scene.input_with(mut s,.Up { x,y },draw,on_scene)
+}
+
+test "landing workspace, native picker and file suggestions use separate actions without submitting the draft" {
+    let s = fixture("default")
+    let window = ui.Scene.open<Msg>(4096,1040.0,760.0)
+    let sh = ui.FakeShell {}
+    let home = ui.key("shell").child("main").child("chat").child("home")
+    let target = home.child("hello").child("target")
+    let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
+    let .Some(add) = window.rect_of(target.child("choose-folder")) else { assert false; return }
+    press_home(mut window,mut s,add)
+    assert s.effects.len() == 1 && s.effects[0] is .Folder
+    s.effects.clear()
+    let picker = home.child("starters").child("selection")
+    let .Some(choose) = window.rect_of(picker.child("choose")) else { assert false; return }
+    press_home(mut window,mut s,choose)
+    assert s.effects.len() == 1 && s.effects[0] is .StarterFiles
+    s.effects.clear()
+    s.act(.StarterFiles([std.path.join(s.root,"a/notes.md"),std.path.join(s.root,"b/notes.md")]))
+    assert s.effects.is_empty() && s.starter_files.len() == 2 && s.attachments.is_empty()
+    window.invalidate()
+    let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
+    let .Some(compare) = window.rect_of(home.child("starters").child("row-0").child("card-0")) else { assert false; return }
+    press_home(mut window,mut s,compare)
+    assert s.draft_text().contains("a/notes.md") && s.draft_text().contains("b/notes.md")
+    assert s.attachments.is_empty() && s.starter_files.is_empty() && s.pending.is_empty() && s.effects.is_empty()
+    let text = s.draft_text()
+    s.act(.StarterFiles([std.path.join(s.root,"late.md")]))
+    assert s.starter_files.is_empty() && s.draft_text() == text
+    let .Some(workspace) = window.rect_of(target.child("workspace")) else { assert false; return }
+    press_home(mut window,mut s,workspace)
+    assert s.screen == .Workspace && s.draft_text() == text
+    s.act(.New)
+    assert s.screen == .Chat && s.draft_text() == text
+}

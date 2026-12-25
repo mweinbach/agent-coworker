@@ -1,144 +1,25 @@
 namespace desktop
 
 fn chat(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let small = v.vp().w < 740.0
-    let gap: f32 = if small { 12.0 } else { 24.0 }
-    v.col("chat",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(gap,14.0) }) { mut v =>
-        let landing = s.feed.rows.is_empty() && s.active == "" && s.prompt.is_none() && !s.loading
-        if landing {
-            v.space()
-            if s.mode == .Quick {
-                line(mut v,"Quick chat",p.text,22.0,1)
-                line(mut v,shorten(std.path.file_name(s.root) ?? s.root.clone(),64),p.dim,14.0)
-            } else { greeting(s,mut v,p,small) }
-        } else {
-            conversation(s,mut v,p)
-        }
+    // Match the actual chat pane. The sidebar consumes width only when docked.
+    let window = v.width()
+    let width = if window >= 840.0 && s.mode == .Main && s.side { window-264.0 } else { window }
+    if s.feed.rows.is_empty() && s.active == "" && s.prompt.is_none() && !s.loading {
+        landing(s,mut v,p,width)
+        return
+    }
+    let inset: f32 = if width < 520.0 { 12.0 } else { 24.0 }
+    v.col("chat",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(inset,10.0) }) { mut v =>
+        conversation(s,mut v,p)
         if s.prompt is .Some(q) { approval(s,q,mut v,p) }
-        else { composer(s,mut v,p,landing) }
-        if landing {
-            if s.mode != .Quick && s.message_length() == 0 && v.vp().h > 570.0 {
-                starters(mut v,p,small)
-                if v.vp().h > 705.0 { starters_from_project(s,mut v,p) }
-            }
-            else if v.vp().h > 640.0 && s.mode != .Quick { spacer(mut v,"suggestions-gap",106.0) }
-            v.space()
-        }
+        else { composer(s,mut v,p,false,width-2.0*inset) }
     }
 }
 
-priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
-    v.col("hello",ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0,14.0) }) { mut v =>
-        v.row("intro",ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-            v.system_symbol("spark","folder.badge.plus",32.0,26.0,1,.Color { color: p.accent })
-            line(mut v,"What should we work on?",p.text,if compact { 22.0 } else { 31.0 },1)
-        }
-        let name = std.path.file_name(s.root) ?? "Quick chat"
-        action(mut v,p,"workspace","${shorten(name,44)}  ⌄",.Muted,.Navigate(.Workspace))
-    }
-}
-
-priv fn starters(mut v: ui.View<Msg>, p: Paint, compact: bool) {
-    v.col("prompts",ui.Box { gap: 10.0, max_w: 696.0, pad: ui.Insets { top: 9.0 } }) { mut v =>
-        v.row("first",ui.Box { gap: 10.0 }) { mut v =>
-            starter(mut v,p,"plan",PromptCard {
-                    symbol: "checklist", label: "Draft a plan", note: "Turn an idea into next steps",
-                    task: "Help me make a plan. Start by asking about the goal and deadline."
-                })
-            if !compact { starter(mut v,p,"options",PromptCard {
-                    symbol: "lightbulb", label: "Brainstorm options", note: "Explore approaches and trade-offs",
-                    task: "Let's brainstorm ways to approach this. Compare the trade-offs and pick a starting point."
-                }) }
-        }
-        v.row("second",ui.Box { gap: 10.0 }) { mut v =>
-            starter(mut v,p,"polish",PromptCard {
-                    symbol: "pencil", label: "Polish writing", note: "Make your message clear",
-                    task: "Edit the following for clarity. Keep my voice and explain the changes: "
-                })
-            if !compact { starter(mut v,p,"topic",PromptCard {
-                    symbol: "book", label: "Break down a topic", note: "Get a step-by-step explanation",
-                    task: "Walk me through the following topic using a small worked example: "
-                }) }
-        }
-    }
-}
-
-struct PromptCard { symbol: str, label: str, note: str, task: str }
-
-priv fn starter(mut v: ui.View<Msg>, p: Paint, key: str, prompt: PromptCard) {
-    let card = v.style(ui.Style {
-        border_w: 0.8, border: .Some(p.rim), hover_border: .Some(p.faint), hover_bg: .Some(p.hover), radius: 12.0
-    })
-    v.col(key,ui.Box { gap: 4.0, pad: ui.Insets.xy(14.0,9.0), style: card }) { mut v =>
-        v.on_click(.Compose(prompt.task.clone()))
-        v.row("label",ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            v.system_symbol("symbol",prompt.symbol,16.0,13.0,1,.Color { color: p.accent })
-            line(mut v,prompt.label,p.text,14.0,1)
-        }
-        line(mut v,prompt.note,p.dim,13.0)
-    }
-}
-
-priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool) {
-    let compact = v.vp().w < 770.0
-    let panel = v.style(ui.Style {
-        bg: .Some(p.panel), radius: 15.0, border_w: 1.0, border: .Some(p.rim),
-        shadow_alpha: 0.14, shadow_blur: 10.0, shadow_dy: 3.0,
-    })
-    let field_ink = v.style(ui.Style {
-        bg: .Some(p.panel), color: .Some(p.text), border_w: 0.0,
-        caret_ink: .Some(p.accent), font: ui.Font.sized(15.0,0), pad: ui.Insets.xy(6.0,3.0),
-    })
-    v.col("composer",ui.Box { gap: 5.0, max_w: if landing { 696.0 } else { 768.0 },
-        pad: ui.Insets.xy(11.0,10.0), style: panel }) { mut v =>
-        if s.active != "" { usage_link(s,mut v,p) }
-        if s.has_draft_lines() { draft_navigation(s,mut v,p) }
-        else { composer_options(s,mut v,p) }
-        if !s.attachments.is_empty() {
-            v.scroll("files",ui.Box { max_h: 84.0, gap: 4.0 }) { mut v =>
-                for i in 0..s.attachments.len() {
-                    let name = std.path.file_name(s.attachments[i]) ?? s.attachments[i].clone()
-                    nav(mut v,p,"detach-$i","×   Remove ${shorten(name,65)}",false,.Detach(i))
-                }
-            }
-        }
-        v.text_field("draft",if v.vp().w < 530.0 { "Ask anything" } else { "Ask anything, @ for skills or / for commands" },s.draft,ui.FieldSpec {
-            h: .Fixed { pt: if landing { 50.0 } else { 37.0 } }, style: field_ink, font: .Some(ui.Font.sized(15.0,0))
-        }, Msg.Draft)
-        v.on_key(.Enter,ui.Mods { shift: true },.InsertLine)
-        v.on_key(.Char { ch: 'v' },ui.Mods { cmd: true, shift: true },.PasteLines)
-        v.on_key(.Up,ui.Mods { opt: true },.JumpLine(false))
-        v.on_key(.Down,ui.Mods { opt: true },.JumpLine(true))
-        v.on_key(.Enter,ui.Mods {},if !s.has_draft_lines() && s.draft.value.starts_with("/") && is_command(s.draft.value) {
-            .Command(s.draft.value.clone())
-        } else { .Send })
-        v.row("actions",ui.Box { align: .Center, gap: 5.0 }) { mut v =>
-            action(mut v,p,"attach",if compact { "+" } else { "+ Attach" },.Muted,.Attach)
-            if v.vp().w >= 380.0 { action(mut v,p,"paste-lines","Paste",.Muted,.PasteLines) }
-            if !compact {
-                action(mut v,p,"tools",if s.tools { "Tools on" } else { "Tools off" },.Muted,.ToggleTools)
-            }
-            v.space()
-            let name = if s.model == "" { "Select model" } else { shorten(s.model,if v.vp().w < 530.0 { 12 } else if compact { 20 } else { 28 }) }
-            action(mut v,p,"model","$name  ⌄",.Muted,.Navigate(.Models))
-            if s.running != "" {
-                action(mut v,p,"stop","Stop",.Danger,.Interrupt)
-            } else if s.upload.request != "" {
-                action(mut v,p,"cancel-upload","Cancel send",.Danger,.Interrupt)
-            } else if s.waiting || s.starting || s.loading {
-                line(mut v,"Waiting…",p.faint,13.0)
-            } else if s.link is .Offline {
-                action(mut v,p,"reconnect","Connect",.Primary,.Reconnect)
-            } else if s.usage.stopped() {
-                action(mut v,p,"limits","Limits",.Danger,.Settings(.Usage))
-            } else {
-                let send = s.has_draft_content() || !s.attachments.is_empty()
-                action(mut v,p,"submit","Send ↑",if send { .Primary } else { .Soft },.Send)
-            }
-        }
-    }
-    v.key(.Enter,ui.Mods { cmd: true },.Send)
-    if s.running != "" || s.upload.request != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
+fn composer_key(landing: bool) -> ui.Id {
+    let chat = ui.key("shell").child("main").child("chat")
+    let host = if landing { chat.child("home") } else { chat }
+    host.child("composer").child("draft")
 }
 
 priv fn answer_field(move text: str) -> Msg { .Text { input: .Answer, value: move text } }

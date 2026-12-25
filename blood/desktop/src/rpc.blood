@@ -23,17 +23,22 @@ fn State.ask(mut s: State, method: str, data: std.json.Value, thread: str) {
 fn State.ready(mut s: State) {
     s.link = .Open
     s.ready_once = true
+    if s.screen == .Onboarding { s.info = "" }
     s.error = ""
     s.refresh()
     s.study_models()
+    if s.screen == .Onboarding && s.setup.step == 3 { s.setup_load_defaults() }
     s.scan_starters()
+    s.complete_quick_launch()
     if s.backup_page() { s.read_backups() }
     if s.screen == .Settings && !(s.settings is .Models | .Backups) { s.load_section() }
     if s.active != "" { let id = s.active.clone(); s.load(id) }
 }
 
 fn State.closed(mut s: State, reason: str) {
+    s.reset_setup_models()
     s.link = .Offline
+    s.quick_send = .None
     if s.importer.stage == .Applying { s.info = "Import status unknown. Reconnect and check your chats before scanning again." }
     s.importer = ConversationImport {}
     s.behavior = Behavior {}
@@ -262,6 +267,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         if p.method == "thread/read" && p.value == s.usage.reading { s.usage_read(p,.Null) }
         return
     }
+    if is_setup_model_rpc(p) { s.setup_model_reply(p,.Null); return }
     if project_policy(p.method) { s.behavior_failed(p); return }
     if p.method == UPLOAD_METHOD {
         if s.take_attachment_request(p) { s.error = "The workspace could not stage the attachment. Retry or remove the file." }
@@ -317,6 +323,7 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
+    if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
     if project_policy(p.method) { s.behavior_result(p,v); return }
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
     if resource_method(p.method) { s.resource_result(p,v); return }

@@ -1,0 +1,114 @@
+/// Folder history is a list of shortcuts. Only Workspace opens a folder,
+/// so the same draft, editor, backup and turn checks apply to every switch.
+namespace desktop
+
+struct ProjectNav {
+    back: Vec<Page> = [],
+    forward: Vec<Page> = [],
+    replay: bool = false,
+    hide_chats: bool = false,
+    hide_projects: bool = false,
+    hide_current: bool = false,
+    all_chats: bool = false,
+    removing: str = "",
+}
+
+enum ProjectAction {
+    Back, Forward, CopyFolder,
+    FoldChats, FoldProjects, FoldCurrent, ShowMore,
+    ReviewRemoval(str), Forget(str),
+    FileFilter(str), FilePath(str),
+}
+
+fn State.project_folder(s: State) -> bool {
+    !s.choosing_first_project && !s.one_off && s.root != ""
+}
+
+fn State.project_action(mut s: State, move action: ProjectAction) {
+    match move action {
+        .Back => s.step_page(false)
+        .Forward => s.step_page(true)
+        .CopyFolder => if s.project_folder() {
+            s.copy_request = .Some(s.root.clone())
+        }
+        .FoldChats => s.project_nav.hide_chats = !s.project_nav.hide_chats
+        .FoldProjects => s.project_nav.hide_projects = !s.project_nav.hide_projects
+        .FoldCurrent => s.project_nav.hide_current = !s.project_nav.hide_current
+        .ShowMore => s.project_nav.all_chats = !s.project_nav.all_chats
+        .ReviewRemoval(path) => {
+            if path == "" || (path != s.root && s.projects.contains(path)) {
+                s.project_nav.removing = move path
+            }
+        }
+        .Forget(path) => {
+            if path == "" || path == s.root || path != s.project_nav.removing || !s.projects.contains(path) { return }
+            let kept: Vec<str> = []
+            for recent in s.projects {
+                if recent != path { kept.push(recent.clone()) }
+            }
+            s.projects = move kept
+            s.project_nav.removing = ""
+            s.effects.push(.Remember)
+        }
+        .FileFilter(value) => s.browser.filter_items(value)
+        .FilePath(value) => s.browser.address.set(shorten(value,4096))
+    }
+}
+
+/// View history belongs to one workspace. Do not replay a folder grant,
+/// thread selection, settings command or editor operation from history.
+fn State.remember_page(mut s: State, page: Page) {
+    if s.project_nav.replay || s.screen == page { return }
+    if s.screen is .Settings | .Models | .Onboarding | .Preview {
+        s.project_nav.forward.clear()
+        return
+    }
+    if s.project_nav.back.len() >= 32 { let _ = s.project_nav.back.remove(0) ?? .Chat }
+    s.project_nav.back.push(s.screen)
+    s.project_nav.forward.clear()
+}
+
+priv fn State.step_page(mut s: State, forward: bool) {
+    let previous = s.screen
+    let path = if forward { s.project_nav.forward } else { s.project_nav.back }
+    if path.is_empty() { return }
+    let page = path[path.len()-1]
+    s.project_nav.replay = true
+    s.act(.Navigate(page))
+    s.project_nav.replay = false
+    if s.screen != page { return }
+    if forward {
+        let _ = s.project_nav.forward.pop() ?? .Chat
+        s.project_nav.back.push(previous)
+    } else {
+        let _ = s.project_nav.back.pop() ?? .Chat
+        s.project_nav.forward.push(previous)
+    }
+}
+
+fn folder_title(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// An active project can be missing from history when the user disabled recents.
+fn State.folder_label(s: State, path: str) -> str {
+    let name = folder_title(path)
+    if (s.project_folder() && path != s.root && folder_title(s.root) == name)
+        || s.projects.any({ other => other != path && folder_title(other) == name }) {
+        let parent = std.path.parent(path) ?? ""
+        return "${shorten(name,16)}  ·  ${shorten(folder_title(parent),13)}"
+    }
+    shorten(name,31)
+}
+
+fn State.workspace_label(s: State) -> str {
+    if s.project_folder() { folder_title(s.root) } else if s.one_off { "Chats" } else { "Projects" }
+}
+
+fn State.files_intent(s: State, width: f32) -> Msg {
+    if !s.project_folder() { return .Navigate(.Projects) }
+    if s.screen == .Chat && s.widget.source == "" && width >= 1080.0 { return .Inspector }
+    .Navigate(.Files)
+}
+
+fn State.showing_files(s: State, width: f32) -> bool {
+    s.screen is .Files | .Preview || (s.screen == .Chat && s.files_open && width >= 1080.0 && s.widget.source == "")
+}

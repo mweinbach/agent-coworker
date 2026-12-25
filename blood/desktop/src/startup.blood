@@ -1,6 +1,5 @@
-/// No workspace is granted by an app launch, a missing working directory
-/// or a request to show the picker. In those cases the window loop starts on
-/// its own. Only a project selection can progress to the client worker.
+/// The welcome guide and home screen do not confer filesystem access.
+/// No worker is created for the process working directory on first launch.
 namespace desktop
 
 fn project_path(path: str) -> bool {
@@ -10,147 +9,165 @@ fn project_path(path: str) -> bool {
 }
 
 fn State.prepare_project(mut s: State, folder: str, explicit: bool) {
-    // Recent folders are suggestions. The current directory is eligible for
-    // automatic startup only when this profile has already opened that path.
-    if explicit || (s.profile_loaded && s.auto_start && folder != s.home && s.projects.contains(folder) && project_path(folder)) {
-        s.open_first_project(folder)
-        return
+    let known = s.profile_loaded && s.auto_start && folder != s.home && project_path(folder) && s.projects.contains(folder)
+    if explicit || known {
+        s.open_first_project(folder,false)
+    } else {
+        s.choosing_first_project = true
+        s.root = ""
+        s.path.set("")
+        s.link = .Offline
+        s.screen = if s.mode is .Main | .Quick { .Chat } else { .Workspace }
     }
-    s.choosing_first_project = true
-    s.screen = .Workspace
-    s.root = ""
-    s.path.set("")
-    s.link = .Offline
+    // Preview builds used to treat the mere existence of a settings file as
+    // completion. Show the guide once to those profiles too.
+    if s.mode == .Main && s.setup.status == .Pending {
+        s.screen = .Onboarding
+        if s.setup.step > 1 && s.root == "" { s.setup.step = 1 }
+    }
 }
 
-priv fn State.open_first_project(mut s: State, folder: str) {
-    if !project_path(folder) { s.error = "Choose an absolute project folder below the filesystem root."; return }
+fn State.open_first_project(mut s: State, folder: str, quick: bool) {
+    if !project_path(folder) {
+        s.error = "Choose an absolute project folder below the filesystem root."
+        return
+    }
     s.root = folder.clone()
     s.path.set(folder)
-    s.track_project(folder)
+    s.one_off = quick
+    if !quick {
+        s.quick_send = .None
+        s.track_project(folder)
+    }
     s.choosing_first_project = false
-    s.screen = if s.mode == .Main && !s.profile_loaded { .Onboarding } else { .Chat }
+    if s.screen == .Onboarding { s.setup_workspace_changed() }
+    else { s.screen = .Chat }
     s.error = ""
+    s.info = ""
     s.reconnect = true
 }
 
-/// Only controls on this view can be used until the server has a project.
-/// In particular Reconnect, Chat and the global command shortcuts cannot
-/// identify a directory on the user's behalf.
-fn State.project_intent(mut s: State, move msg: Msg) {
-    match move msg {
-        .ChooseFolder => if s.effects.is_empty() { s.effects.push(.Folder) }
-        .Workspace(path) => s.open_first_project(path)
-        .Text { input: .Path, value } => {
-            if value.len() > 4096 || value.contains("\u{0}") {
-                s.path.set("")
-                s.error = "Choose a shorter folder path."
-                return
-            }
-            s.path.set(value)
-            s.error = ""
+/// The shell can be used before a workspace exists. Keep all server operations
+/// out of this phase. Opening Settings or editing a draft is purely local.
+fn State.before_worker(mut s: State, msg: Msg) -> bool {
+    match msg {
+        .Workspace(_) | .ChooseFolder | .Quit | .Error(_) | .Dismiss | .ConfirmClose | .KeepOpen
+        | .Setup(_) | .SetupModel(_) | .Project(_) | .Sidebar | .Drawer | .New | .QuickSpace
+        | .Text { .. } | .Draft(_) | .Compose(_) | .InsertLine | .JumpLine(_) | .JoinLine | .ReadDraft | .ExitReader
+        | .Navigate(.Chat) | .Navigate(.Workspace) | .Navigate(.Projects) | .Navigate(.Onboarding)
+        | .Navigate(.Search) | .Navigate(.Palette) | .Navigate(.Settings) | .Command(_) | .PasteLines
+        | .Settings(_) | .Topics | .SettingsSave | .Theme(_) | .Notifications | .KeepProjects | .ClearProjects
+        | .Startup | .ToggleTools | .Trace | .Select(_) | .StepResult(_) | .ChooseResult(_) => true
+        .Attach | .PickStarterFiles | .Navigate(.Files) | .Inspector => {
+            s.info = "Choose a project to work with its files."
+            s.screen = .Workspace
+            false
         }
-        .Dismiss => { s.error = ""; s.info = "" }
-        .Error(reason) => s.error = shorten(reason,320)
-        .Quit => s.quit = true
-        _ => {}
+        .Navigate(.Models) | .Settings(.Models) => {
+            // A catalog belongs to a connection. Opening the model picker is
+            // an explicit request for it, but never permission to start a turn.
+            s.request_quick_chat(false)
+            s.open_models_after_launch = true
+            false
+        }
+        .Reconnect | .RefreshModels => {
+            s.info = "Choose a project or start a quick chat to connect."
+            s.screen = .Workspace
+            false
+        }
+        .Send => {
+            if s.has_draft_content() { s.request_quick_chat(true) }
+            false
+        }
+        _ => false
     }
 }
 
-fn pick_project(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let bg = fill(mut v,p.bg)
-    let cmd = ui.Mods { cmd: true }
-    v.key(.Char { ch: 'o' },cmd,.ChooseFolder)
-    v.key(.Char { ch: 'w' },cmd,.Quit)
-    v.key(.Char { ch: 'q' },cmd,.Quit)
-    v.row("launch",ui.Box { h: .Fill, style: bg }) { mut v =>
-        v.space()
-        v.scroll("welcome",ui.Box { h: .Fill, max_w: 620.0, gap: 14.0, pad: ui.Insets.all(24.0) }) { mut v =>
-            line(mut v,"Cowork",p.accent,16.0,1)
-            line(mut v,"Choose a project",p.text,27.0,1)
-            paragraph(mut v,"description","Open a folder to see its files and conversations. The project server starts when you choose a folder.",p.dim,15.0)
-            action(mut v,p,"select","Choose folder…",.Primary,.ChooseFolder)
-            field(mut v,p,"path","Absolute folder path",s.path,.Path)
-            if s.path.value != "" {
-                action(mut v,p,"open","Open this folder",.Soft,.Workspace(s.path.value.clone()))
-                v.key(.Enter,ui.Mods {},.Workspace(s.path.value.clone()))
-            }
-            if s.error != "" { paragraph(mut v,"problem",shorten(s.error,260),p.danger) }
-            if s.info != "" { paragraph(mut v,"info",shorten(s.info,260),p.dim) }
-            if !s.projects.is_empty() {
-                rule(mut v,"divider",p)
-                line(mut v,"Recent projects",p.text,16.0,1)
-                for i in 0..std.num.min(s.projects.len(),8) {
-                    nav(mut v,p,"recent-$i",s.projects[i],false,.Workspace(s.projects[i].clone()))
-                }
-            }
-        }
-        v.space()
+fn State.enter_project_path(mut s: State, value: str) {
+    if value.len() > 4096 || value.contains("\u{0}") {
+        s.path.set("")
+        s.error = "Choose a shorter folder path."
+        return
     }
+    s.path.set(value)
+    s.error = ""
 }
 
-test "first launch, unrecognized directories, volume roots and picker mode keep the server stopped" {
-    let s = State { home: "/User/Profile" }
-    s.prepare_project("/Working",false)
-    assert s.choosing_first_project && s.root == "" && s.projects.is_empty()
-    for m in [Msg.New,.Reconnect,.Navigate(.Chat),.Settings(.Models),.Send] { s.act(m.clone()) }
-    assert s.link is .Offline && s.root == "" && !s.reconnect && s.effects.is_empty()
-    assert s.screen == .Workspace
-    s.act(.Workspace("relative"))
-    assert s.choosing_first_project && s.error != "" && s.root == ""
-    assert !project_path("/") && !project_path("/Documents/..")
-    assert !project_path("/A\u{0}B")
-    s.act(.ChooseFolder)
-    s.act(.ChooseFolder)
-    assert s.effects.len() == 1 && s.effects[0] is .Folder && s.root == ""
-    s.effects.clear()
-    s.act(.Text { input: .Path, value: "/Working" })
-    s.act(.Workspace(s.path.value.clone()))
-    assert !s.choosing_first_project && s.root == "/Working" && s.screen == .Onboarding
-    assert s.reconnect && s.projects == ["/Working"] && s.effects.is_empty()
+/// A chat outside a project gets a private working directory on explicit
+/// request. Never offer that directory as a user's project or use the
+/// launch directory as a fallback. The home itself is never a workspace.
+fn State.request_quick_chat(mut s: State, send: bool) {
+    if s.screen == .Onboarding || s.mode is .Thread || s.quit || s.verifying_exit { return }
+    if s.one_off { s.select(""); return }
+    if s.effects.any(|e| e is .QuickHome) { return }
+    if send {
+        if !s.choosing_first_project || s.screen != .Chat || s.root != "" || !s.has_draft_content()
+            || !s.attachments.is_empty() || !s.references.is_empty() || s.message_length() > MAX_DRAFT_BYTES { return }
+        s.quick_send = .Some(s.draft_text())
+    }
+    if !send { s.quick_send = .None }
+    s.effects.push(.QuickHome)
 }
 
-test "startup grants a named project or reopens the known current directory only by preference" {
-    let s = State { profile_loaded: true, projects: ["/Opened directory"] }
-    s.prepare_project("/Different",false)
-    assert s.root == "" && s.choosing_first_project
-    s.prepare_project("/",false)
-    assert s.root == "" && s.choosing_first_project
-    s.prepare_project("/Opened directory",false)
-    assert s.root == "/Opened directory" && !s.choosing_first_project
-    let s = State { profile_loaded: true, auto_start: false, projects: ["/Opened directory"], active: "requested", mode: .Thread }
-    s.prepare_project("/Opened directory",false)
-    assert s.root == "" && s.screen == .Workspace
-    s.act(.Workspace("/Explicit"))
-    assert s.root == "/Explicit" && s.active == "requested" && s.screen == .Chat
-    let manual = State { auto_start: false, mode: .Quick }
-    manual.prepare_project("/Named",true)
-    assert manual.root == "/Named" && manual.screen == .Chat
-    let cancel = State {}
-    cancel.prepare_project("/Other",false)
-    cancel.act(.Quit)
-    assert cancel.quit && !cancel.reconnect && cancel.root == "" && cancel.effects.is_empty()
+fn State.open_quick_home(mut s: State) needs { std.sys.Fs, std.sys.Random } {
+    let models = s.open_models_after_launch
+    s.open_models_after_launch = false
+    // Reuse the private workspace across launches without storing the
+    // process identity or accepting a path from the preferences file.
+    let key = s.chat_space_id.clone()
+    if key == "" {
+        let .Ok(bytes) = try std.sys.Random.bytes(16) else {
+            s.quick_send = .None
+            s.error = "Could not create a private chat identity."
+            return
+        }
+        key = std.enc.hex_str(bytes.view_of())
+    }
+    let dir = private_chat_folder(s.home,key)
+    let .Some(path) = move dir else {
+        s.quick_send = .None
+        s.error = "Could not prepare a private chat folder. Choose a project or check the desktop home."
+        return
+    }
+    s.change_project(path,true)
+    if !s.one_off { s.quick_send = .None; return }
+    s.chat_space_id = move key
+    if models { s.screen = .Models }
+    if !s.effects.any(|e| e is .Remember) { s.effects.push(.Remember) }
 }
 
-test "an empty profile routes only local picker input through the real keyboard handler" {
-    let s = State {}
-    s.prepare_project("",false)
-    let win = ui.Scene.open<Msg>(1024,480.0,660.0)
-    let host = ui.FakeShell {}
-    let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
-    assert win.a11y_count() > 4 && s.link == .Offline && s.pending.is_empty()
-    let cmd = ui.Mods { cmd: true }
-    win.input_with(mut s,.Key { key: .Char { ch: 'n' }, mods: cmd },draw,on_scene)
-    assert s.root == "" && !s.reconnect && s.screen == .Workspace
-    win.input_with(mut s,.Key { key: .Char { ch: 'o' }, mods: cmd },draw,on_scene)
-    assert s.effects.len() == 1 && s.effects[0] is .Folder && s.choosing_first_project
-    s.effects.clear()
-    s.act(.Text { input: .Path, value: "/Example/Selected folder" })
-    win.invalidate()
-    let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
-    win.input_with(mut s,.Key { key: .Enter, mods: ui.Mods {} },draw,on_scene)
-    assert !s.choosing_first_project && s.root == "/Example/Selected folder" && s.effects.is_empty()
-    win.invalidate()
-    let _ = win.step_with(s,mut host,ui.OutlineText {},draw)
-    assert win.a11y_count() > 8 && s.screen is .Onboarding
+fn chat_space_id_ok(nonce: str) -> bool {
+    if nonce.len() != 32 { return false }
+    for c in std.bytes.of_str(nonce) {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn private_chat_folder(home: str, nonce: str) -> Option<str> needs { std.sys.Fs } {
+    if !project_path(home) || !chat_space_id_ok(nonce) { return .None }
+    let .Ok(parent) = try std.sys.Fs.lstat(home) else { return .None }
+    if parent.kind != .Dir { return .None }
+    let chats = std.path.join(home,"chats")
+    if !(std.sys.Fs.exists(chats) ?? true) {
+        if (try std.sys.Fs.create_dir_mode(chats,448)).is_err() { return .None }
+    }
+    let .Ok(stat) = try std.sys.Fs.lstat(chats) else { return .None }
+    if stat.kind != .Dir { return .None }
+    let path = std.path.join(chats,"oneoff-$nonce")
+    if !project_path(path) { return .None }
+    if !(std.sys.Fs.exists(path) ?? true) {
+        if (try std.sys.Fs.create_dir_mode(path,448)).is_err() { return .None }
+    }
+    let .Ok(dir) = try std.sys.Fs.lstat(path) else { return .None }
+    if dir.kind != .Dir { return .None }
+    .Some(move path)
+}
+
+fn State.complete_quick_launch(mut s: State) {
+    let .Some(text) = std.mem.take(mut s.quick_send) else { return }
+    if s.one_off && s.active == "" && s.screen == .Chat && s.draft_text() == text
+        && s.attachments.is_empty() && s.references.is_empty() {
+        s.send()
+    }
 }

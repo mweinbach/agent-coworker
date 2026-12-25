@@ -30,11 +30,13 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
     let cmd = ui.Mods { cmd: true }
     let shifted = ui.Mods { cmd: true, shift: true }
     v.key(.Char { ch: 'n' },cmd,.New)
+    if s.mode == .Main { v.key(.Char { ch: 'n' },shifted,.QuickSpace) }
     v.key(.Char { ch: 'k' },cmd,.Navigate(.Palette))
     v.key(.Char { ch: 'f' },shifted,.Navigate(.Search))
     v.key(.Char { ch: 'k' },shifted,.Settings(.Tools))
     v.key(.Char { ch: ',' },cmd,.Settings(.General))
     v.key(.Char { ch: 'o' },cmd,.ChooseFolder)
+    v.key(.Char { ch: 'p' },shifted,.Navigate(.Projects))
     v.key(.Char { ch: 'r' },cmd,.Refresh)
     v.key(.Char { ch: 'w' },cmd,.Quit)
     v.key(.Char { ch: 'q' },cmd,.Quit)
@@ -51,9 +53,16 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
         v.key(.Up,ui.Mods {},.StepResult(false))
         v.key(.Enter,ui.Mods {},.ChooseResult(s.highlighted))
     }
+    if !s.choosing_first_project && !(s.screen is .Preview | .Settings | .Models | .Onboarding) {
+        v.key(.Char { ch: '[' },cmd,.Project(.Back))
+        v.key(.Char { ch: ']' },cmd,.Project(.Forward))
+    }
     if s.screen is .Chat && s.widget.source == "" {
-        v.key(.Char { ch: 'i' },ui.Mods { cmd: true, opt: true },.Inspector)
-        v.key(.Char { ch: 'b' },shifted,.Inspector)
+        if s.project_folder() {
+            let width = v.vp().w
+            v.key(.Char { ch: 'i' },ui.Mods { cmd: true, opt: true },s.files_intent(width))
+            v.key(.Char { ch: 'b' },shifted,s.files_intent(width))
+        }
         v.key(.Char { ch: 'o' },shifted,.Attach)
     }
     if s.screen == .Preview {
@@ -67,6 +76,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, show: bool) {
         v.key(.Char { ch: '0' },cmd,.Zoom(100-s.preview.zoom))
     }
     if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
+    else if s.screen == .Chat && s.showing_files(v.vp().w) { v.key(.Escape,ui.Mods {},.Inspector) }
     else if s.screen == .Preview { v.key(.Escape,ui.Mods {},.CloseFile) }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
     else if s.widget.source != "" { v.key(.Escape,ui.Mods {},.EndWidget) }

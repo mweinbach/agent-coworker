@@ -1,0 +1,328 @@
+/// All paths and replies here are synthetic. No test opens a panel, starts a
+/// worker or gives the workspace server access to a real directory.
+namespace desktop
+
+test "project sidebar shows all recent folders, disambiguates repeat names and keeps chats with the active root" {
+    let s = fixture("chat-demo")
+    s.projects = [s.root.clone(),"/Example/Work/Notes","/Example/Home/Notes","/Example/Sketches",
+        "/Example/Travel","/Example/Field","/Example/Budget","/Example/Planning"]
+    assert s.folder_label(s.projects[1]) != s.folder_label(s.projects[2])
+    let w = ui.Scene.open<Msg>(4096,1280.0,900.0)
+    let host = ui.FakeShell {}
+    let font = ui.OutlineText {}
+    let _ = w.step_with(s,mut host,font,draw)
+    let tree = accessibility_tree(w)
+    assert semantic_ids_ok(w)
+    assert tree.contains("New chat") && tree.contains("Search") && tree.contains("Settings")
+    assert tree.contains("Projects") && tree.contains("Chats") && tree.contains("Files")
+    assert tree.contains("Add project folder") && tree.contains("Planning") && tree.contains("Pinned")
+    assert tree.contains(s.chats[0].title)
+    assert s.effects.is_empty()
+    s.act(.Project(.FoldCurrent))
+    assert s.project_nav.hide_current && !s.project_nav.hide_projects
+    s.act(.Project(.FoldChats))
+    s.act(.Project(.FoldProjects))
+    assert s.project_nav.hide_chats && s.project_nav.hide_projects && s.effects.is_empty()
+    s.act(.Project(.FoldProjects))
+    assert !s.project_nav.hide_projects && s.project_nav.hide_current
+}
+
+test "recent project removal needs confirmation and changes only that shortcut" {
+    let s = State { root: "/Example/Active", projects: ["/Example/Active","/Example/Other","/Example/Third"] }
+    s.act(.Project(.Forget("/Example/Other")))
+    s.act(.Project(.ReviewRemoval("/Example/Active")))
+    s.act(.Project(.Forget("/Example/Active")))
+    assert s.projects.len() == 3 && s.effects.is_empty()
+    s.act(.Project(.ReviewRemoval("/Example/Other")))
+    s.act(.Project(.Forget("/Example/Third")))
+    s.act(.Project(.ReviewRemoval("")))
+    s.act(.Project(.Forget("/Example/Other")))
+    assert s.projects.len() == 3 && s.effects.is_empty()
+    s.act(.Project(.ReviewRemoval("/Example/Other")))
+    s.act(.Project(.Forget("/Example/Other")))
+    assert s.projects == ["/Example/Active","/Example/Third"] && s.root == "/Example/Active"
+    assert s.effects.len() == 1 && s.effects[0] is .Remember && !s.reconnect
+}
+
+test "a workspace switch cannot replace dirty editor text and clears file history only after acceptance" {
+    let s = fixture("word-editor")
+    let project = s.root.clone()
+    let original = s.preview.path.clone()
+    s.edit.set("A draft in progress")
+    s.files_open = true
+    s.act(.Navigate(.Projects))
+    s.act(.Workspace("/Example/Other"))
+    assert s.root == project && s.preview.dirty && s.preview.path == original
+    assert !s.reconnect && s.files_open
+    s.act(.Navigate(.Files))
+    assert s.preview.dirty && s.preview.path == original
+    s.act(.Navigate(.Preview))
+    assert s.pending_file_changes()
+    let chat = fixture("default")
+    chat.act(.Compose("Do not move this to the new folder."))
+    chat.act(.Navigate(.Projects))
+    chat.files_open = true
+    chat.browser.folder = project.clone()
+    chat.act(.Workspace("/Example/Other"))
+    assert chat.reconnect && chat.root == "/Example/Other" && chat.screen == .Chat
+    assert chat.draft.value == "" && !chat.drafts.is_empty()
+    assert !chat.files_open && chat.browser.folder == "" && chat.project_nav.back.is_empty()
+    chat.act(.Workspace(project.clone()))
+    assert chat.draft.value == "Do not move this to the new folder."
+}
+
+test "back and forward navigate within the project without replaying a folder choice" {
+    let s = fixture("default")
+    s.act(.Navigate(.Projects))
+    s.act(.Navigate(.Search))
+    s.act(.Project(.Back))
+    assert s.screen == .Projects
+    s.act(.Project(.Back))
+    assert s.screen == .Chat && s.project_nav.back.is_empty()
+    s.act(.Project(.Forward))
+    assert s.screen == .Projects
+    s.act(.Navigate(.Activity))
+    assert s.project_nav.forward.is_empty() && s.effects.is_empty() && !s.reconnect
+    s.act(.Project(.Forward))
+    assert s.screen == .Activity
+}
+
+priv fn nav_listing(mut s: State, data: str) {
+    let .Ok(.File { id, path }) = try s.effects.pop() else { assert false; return }
+    assert path.starts_with("/cowork/fs/list?path=") && s.browser.busy
+    s.got_file(id,200,std.bytes.of_str(data))
+    assert !s.browser.busy && s.error == ""
+}
+
+test "Files keeps the chat on screen, filters across pages and walks folders only inside the current project" {
+    let s = State { root: "/Example", link: .Open }
+    s.path.set("/Other workspace")
+    s.act(s.files_intent(1280.0))
+    assert s.screen == .Chat && s.files_open && s.browser.busy
+    s.act(.Inspector)
+    nav_listing(mut s,r#"[{"name":"Docs","path":"/Example/Docs","isDirectory":true},
+        {"name":"summary.md","path":"/Example/summary.md","isDirectory":false,"sizeBytes":2048},
+        {"name":"outside","path":"/Sibling/outside"},{"name":"Docs/x","path":"/Example/Docs/x"}]"#)
+    assert !s.files_open && s.screen == .Chat && s.browser.folder == s.root
+    assert s.browser.items.len() == 2 && s.browser.items[0].folder
+    assert s.path.value == "/Other workspace" && s.browser.address.value == s.root
+    assert s.address_intent() is .Browse("/Example")
+    s.act(s.files_intent(1200.0))
+    assert s.files_open && s.effects.is_empty()
+    s.act(.Project(.FileFilter("  SUMMARY  ")))
+    assert s.browser.matches == [1] && s.browser.visible_count() == 1
+    s.act(.Browse(s.browser.folder.clone()))
+    nav_listing(mut s,r#"[{"name":"summary.md","path":"/Example/summary.md","isDirectory":false},
+        {"name":"Docs","path":"/Example/Docs","isDirectory":true}]"#)
+    assert s.browser.matches == [0] && s.browser.filter.value == "  SUMMARY  "
+    s.act(.Project(.FilePath("summary.md")))
+    assert s.address_intent() is .ViewFile("summary.md")
+    s.act(.Project(.FilePath("Docs")))
+    assert s.address_intent() is .Browse("Docs")
+    assert s.browser.address.value == "Docs" && s.path.value == "/Other workspace"
+    s.act(.Browse(s.browser.address.value.clone()))
+    nav_listing(mut s,r#"[{"name":"Brief.md","path":"/Example/Docs/Brief.md","sizeBytes":2048}]"#)
+    assert s.screen == .Chat && s.browser.folder == "/Example/Docs"
+    assert s.browser.below_root && s.browser.filter.value == "" && s.browser.items.len() == 1
+    s.act(.Attached(s.browser.items[0].path.clone()))
+    assert s.attachments == ["/Example/Docs/Brief.md"] && s.effects.is_empty()
+    s.act(.Browse("/Sibling"))
+    assert !s.browser.busy && !s.error.is_empty() && s.effects.is_empty()
+    s.act(.Browse(""))
+    s.act(.Navigate(.Search))
+    nav_listing(mut s,"[]")
+    assert s.screen == .Search && s.browser.folder == s.root && !s.browser.below_root
+    s.act(.Navigate(.Files))
+    assert s.screen == .Files && s.effects.is_empty()
+}
+
+test "file matches use the entire listing and never grant another folder" {
+    let s = State { root: "/Example", link: .Open }
+    for i in 0..BATCH+3 {
+        s.browser.items.push(Entry { name: "Note-$i.md", path: "/Example/Note-$i.md", bytes: i, folder: false })
+    }
+    s.act(.FileRange(BATCH))
+    s.act(.Project(.FileFilter("NOTE-0.md")))
+    assert s.browser.first == 0 && s.browser.matches == [0]
+    s.act(.Project(.FileFilter("")))
+    assert s.browser.visible_count() == BATCH+3 && s.browser.matches.is_empty()
+    s.act(.ViewFile("../outside"))
+    assert s.effects.is_empty() && !s.browser.busy
+    s.one_off = true
+    s.act(.Inspector)
+    s.act(.Browse(""))
+    s.act(.ViewFile("/Example/readme.md"))
+    assert !s.files_open && !s.browser.busy && s.effects.is_empty()
+}
+
+test "compact and wide project routes show the current folder, Files, and the add-folder control" {
+    for width in [390.0f32,840.0f32,1280.0f32] {
+        let s = fixture("default")
+        s.screen = .Projects
+        let w = ui.Scene.open<Msg>(4096,width,780.0)
+        let host = ui.FakeShell {}
+        let font = ui.OutlineText {}
+        let _ = w.step_with(s,mut host,font,draw)
+        let tree = accessibility_tree(w)
+        assert semantic_ids_ok(w) && tree.contains("Projects") && tree.contains("Add project folder")
+        assert tree.contains(s.root) && tree.contains("New chat") && tree.contains("Files")
+        assert tree.contains(s.projects[1]) && s.effects.is_empty()
+        let .Some(rect) = w.rect_of(ui.key("shell").child("main").child("folders").child("heading").child("choose")) else {
+            assert false
+            return
+        }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        assert x > 0.0 && x < width && y > 0.0 && y < 780.0
+        w.input_with(mut s,.Down { x,y },draw,on_scene)
+        w.input_with(mut s,.Up { x,y },draw,on_scene)
+        assert s.effects.len() == 1 && s.effects[0] is .Folder && !s.reconnect
+    }
+}
+
+test "Files command and shortcut choose the inspector or full page using the real viewport" {
+    for width in [390.0f32,830.0f32,1080.0f32,1280.0f32] {
+        let s = fixture("default")
+        let w = ui.Scene.open<Msg>(4096,width,720.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        let .Some(rect) = w.rect_of(ui.key("shell").child("main").child("bar").child("files")) else { assert false; return }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        assert x > 0.0 && x < width && y > 0.0 && y < 720.0
+        w.input_with(mut s,.Down { x,y },draw,on_scene)
+        w.input_with(mut s,.Up { x,y },draw,on_scene)
+        assert s.showing_files(width) && s.browser.busy && s.effects.len() == 1
+        nav_listing(mut s,"[]")
+        assert !s.drawer
+        if width >= 1080.0 {
+            assert s.screen == .Chat && s.files_open
+            w.input_with(mut s,.Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true, shift: true } },draw,on_scene)
+            assert !s.files_open && s.screen == .Chat
+        } else { assert s.screen == .Files }
+    }
+}
+
+/// Exercise the two navigation surfaces that also render behind onboarding.
+/// The parent owns the launch overlay and the empty-state composer.
+priv fn navigation_home(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.dark)
+    let width = v.vp().w
+    let compact = width < 840.0
+    v.row("nav-home",ui.Box { h: .Fill }) { mut v =>
+        if !compact || s.drawer { sidebar(s,mut v,p,if compact { width } else { 264.0 },compact) }
+        if !compact || !s.drawer {
+            v.col("content",ui.Box { h: .Fill }) { mut v =>
+                toolbar(s,mut v,p)
+            }
+        }
+    }
+}
+
+test "fresh sidebar exposes Settings, Chats and Add project folder without an implicit workspace" {
+    for width in [390.0f32,1240.0f32] {
+        let s = State { choosing_first_project: true, screen: .Chat, drawer: width < 840.0 }
+        let w = ui.Scene.open<Msg>(2048,width,720.0)
+        let host = ui.FakeShell {}
+        let _ = w.step_with(s,mut host,ui.OutlineText {},navigation_home)
+        let tree = accessibility_tree(w)
+        assert semantic_ids_ok(w) && tree.contains("New chat") && tree.contains("Search")
+        assert tree.contains("Chats") && tree.contains("No chats yet") && tree.contains("Projects")
+        assert tree.contains("Settings") && tree.contains("Add project folder")
+        assert s.root == "" && !s.reconnect && s.pending.is_empty() && s.effects.is_empty()
+        let id = ui.key("nav-home").child("sidebar").child("navigation").child("add")
+        let .Some(rect) = w.rect_of(id) else { assert false; return }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        assert rect.w > 160.0 && rect.h >= 30.0 && x < width && y < 720.0
+        w.input_with(mut s,.Move { x,y },navigation_home,on_scene)
+        w.input_with(mut s,.Down { x,y },navigation_home,on_scene)
+        w.input_with(mut s,.Up { x,y },navigation_home,on_scene)
+        assert s.effects.len() == 1 && s.effects[0] is .Folder
+        assert s.choosing_first_project && !s.reconnect && s.link == .Offline && s.pending.is_empty()
+    }
+}
+
+test "a wide inspector can remain next to a preview and closing it preserves the editor" {
+    let s = fixture("word-editor")
+    s.files_open = true
+    s.browser.folder = s.root.clone()
+    s.browser.items = [Entry { path: "/Example/Notes.md", name: "Notes.md", bytes: 1229, folder: false }]
+    s.edit.set("Keep my paragraph")
+    let w = ui.Scene.open<Msg>(8192,1440.0,900.0)
+    let host = ui.FakeShell {}
+    let font = ui.OutlineText {}
+    let _ = w.step_with(s,mut host,font,draw)
+    let tree = accessibility_tree(w)
+    assert semantic_ids_ok(w) && tree.contains("Filter this folder") && tree.contains("Notes.md")
+    let id = ui.key("shell").child("main").child("reader-files").child("files-panel").child("head").child("hide")
+    let .Some(rect) = w.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    assert x > 1100.0 && x < 1440.0 && y < 900.0
+    w.input_with(mut s,.Move { x,y },draw,on_scene)
+    w.input_with(mut s,.Down { x,y },draw,on_scene)
+    w.input_with(mut s,.Up { x,y },draw,on_scene)
+    assert !s.files_open && s.screen == .Preview && s.pending_file_changes()
+    assert s.edit.value == "Keep my paragraph" && s.effects.is_empty()
+    s.act(.ViewFile("/Example/Notes.md"))
+    assert s.pending_file_changes() && s.effects.is_empty()
+}
+
+test "background starters never reveal the loose Chats directory or a stale project's entries" {
+    let private_chat = State { root: "/Example/Chats", one_off: true, link: .Open }
+    private_chat.scan_starters()
+    assert private_chat.effects.is_empty() && private_chat.error == ""
+    let s = State { root: "/Example", link: .Open }
+    s.act(.Navigate(.Files))
+    let .Ok(.File { id, .. }) = try s.effects.pop() else { assert false; return }
+    s.act(.Workspace("/Example/Second"))
+    s.got_file(id,200,std.bytes.of_str(r#"[{"name":"old.md","path":"/Example/old.md"}]"#))
+    assert s.browser.items.is_empty() && !s.browser.busy && s.root == "/Example/Second"
+    assert s.preview.path.is_empty() && s.screen == .Chat
+}
+
+test "copying the current folder leaves the browser and the project selection alone" {
+    let s = State { root: "/Example/Current" }
+    s.act(.Project(.CopyFolder))
+    assert s.copy_request is .Some(path) && path == s.root
+    assert s.effects.is_empty() && s.pending.is_empty()
+    let no_folder = State { root: "/Example/Chats", one_off: true }
+    no_folder.act(.Project(.CopyFolder))
+    assert no_folder.copy_request.is_none() && no_folder.effects.is_empty()
+}
+
+test "the File commands open projects and Files from the palette without sending a turn or choosing a default directory" {
+    for width in [390.0f32,860.0f32,1440.0f32] {
+        for folder in [false,true] {
+            let s = if folder { fixture("default") } else { fixture("home-no-project") }
+            assert s.effects.is_empty()
+            s.act(.Navigate(.Palette))
+            let scene = ui.Scene.open<Msg>(4096,width,810.0)
+            let host = ui.FakeShell {}
+            let _ = scene.step_with(s,mut host,ui.OutlineText {},draw)
+            let path = ui.key("shell").child("main").child("search").child("file")
+            assert semantic_ids_ok(scene)
+            let tree = accessibility_tree(scene)
+            assert tree.contains("Add project folder") && tree.contains("Quick chat")
+            assert tree.contains("Project files") == folder && tree.contains("Workspace settings") == (folder && width >= 780.0)
+            let target = if folder { path.child("project-actions").child("files") }
+                else { path.child("folder-actions").child("choose") }
+            let .Some(r) = scene.rect_of(target) else { assert false; return }
+            assert r.x >= 0.0 && r.x+r.w <= width+0.5 && r.y+r.h <= 810.0
+            let x = r.x+r.w*0.5
+            let y = r.y+r.h*0.5
+            scene.input_with(mut s,.Move { x,y },draw,on_scene)
+            scene.input_with(mut s,.Down { x,y },draw,on_scene)
+            assert scene.pressed() == target
+            scene.input_with(mut s,.Up { x,y },draw,on_scene)
+            if folder {
+                assert s.screen == .Files && s.browser.busy && s.effects.len() == 1
+                assert s.effects[0] is .File { path: url, .. } && url.starts_with("/cowork/fs/list?")
+            } else {
+                assert s.effects.len() == 1 && s.effects[0] is .Folder
+                assert !s.reconnect && s.root == "" && s.active == ""
+            }
+        }
+    }
+}

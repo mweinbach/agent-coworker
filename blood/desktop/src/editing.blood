@@ -349,7 +349,7 @@ fn prepare_export_file(d: Document) -> Document fails { FileError } {
 }
 
 test "undo, redo and re-export are specific to the selected office block" {
-    let s = fixture("slides-editor")
+    let s = fixture("sheet-editor")
     let index = s.preview.picked ?? 0
     let before = s.preview.value(index)
     s.edit.set("New paragraph")

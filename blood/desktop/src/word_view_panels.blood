@@ -65,8 +65,7 @@ priv fn word_locked(s: State, mut v: ui.View<Msg>, p: Paint) {
         symbol(mut v,"icon","lock",24.0,p.faint)
         caption(mut v,"title","${folder_title(locked.path)} has a password",p.text,15.0,1,false)
         v.col("form",ui.Box { w: .Fixed { pt: std.num.min(320.0,v.vp().w-48.0) }, gap: 8.0 }) { mut v =>
-            let spec = field_style(mut v,p,locked.password == "")
-            v.field("password","Password",locked.password,spec) { move value => .Word(.Field { field: .Password, value: move value }) }
+            text_area(s,mut v,p,WORD_PASSWORD,"Password","Password",Area { rows: 1, width: std.num.min(320.0,v.vp().w-48.0), secret: true })
             v.on_key(.Enter,ui.Mods {},.Word(.File(.Unlock)))
             if locked.is_wrong { paragraph(mut v,"wrong","That is not the password.",p.danger,13.0) }
             v.row("actions",ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -106,7 +105,7 @@ priv fn word_notices(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
             action(mut v,p,"close","Got it",.Quiet,.Word(.File(.GotIt)))
         }
     }
-    if d.is_editable { word_restrictions(d,mut v,p) }
+    if d.is_editable { word_restrictions(s,d,mut v,p) }
     if d.problem != "" {
         v.row("problem",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 8.0, top: 4.0, bottom: 4.0 } }) { mut v =>
             paragraph(mut v,"words",d.problem,p.danger,13.0)
@@ -116,7 +115,7 @@ priv fn word_notices(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// What the author allows, and the way around it, which only the user can take.
-priv fn word_restrictions(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
+priv fn word_restrictions(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
     let shield = d.restrictions.protection
     if !shield.is_restricting() && !(d.is_refused && d.restrictions.locked_controls > 0) { return }
     if d.session.restraint() == .Override {
@@ -135,9 +134,8 @@ priv fn word_restrictions(d: WordDoc, mut v: ui.View<Msg>, p: Paint) {
     }
     note_box(mut v,p,"restricted",words) { mut v =>
         if shield.password.is_some() {
-            let spec = field_style(mut v,p,d.file.password == "")
             v.col("password-box",ui.Box { w: .Fixed { pt: 170.0 } }) { mut v =>
-                v.field("password","Author's password",d.file.password,spec) { move value => .Word(.Field { field: .Password, value: move value }) }
+                text_area(s,mut v,p,WORD_PASSWORD,"Author's password","Author's password",Area { rows: 1, width: 170.0, secret: true })
                 v.on_key(.Enter,ui.Mods {},.Word(.File(.Unprotect)))
             }
         }
@@ -174,7 +172,7 @@ priv fn bar_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: st
                 v.on_key(.Enter,ui.Mods {},.Word(.Link(.Put)))
                 v.on_key(.Escape,ui.Mods {},.Word(.Link(.Close)))
             }
-            .Comment | .Password => {}
+            .Comment => {}
         }
     }
 }

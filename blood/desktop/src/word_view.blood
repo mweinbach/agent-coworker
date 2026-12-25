@@ -68,7 +68,7 @@ enum WordAction {
 enum WordFocus { Pages, Find, Link, Comment }
 
 @derive(Copy,Eq)
-enum WordField { Query, With, Address, Comment, Password }
+enum WordField { Query, With, Address, Comment }
 @derive(Copy,Eq)
 enum WordLinkStep { Open, Put, Remove, Close }
 @derive(Copy,Eq)
@@ -275,10 +275,7 @@ fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFil
                 let _ = s.popup_action(.Open(Popup { key: "word-context", at, items: move items }))
             }
             other => {
-                if s.word.doc.is_empty() {
-                    if move other is .Field { value, .. } { s.word.file.type_password(move value) }
-                    continue
-                }
+                if s.word.doc.is_empty() { continue }
                 s.word.doc[0].session.set_date(now)
                 if !other.keeps_focus() { s.word.doc[0].focus = .Pages }
                 match s.word.doc[0].run(move other,s.word.clip) {
@@ -624,7 +621,6 @@ priv fn WordDoc.enter(mut d: WordDoc, field: WordField, move value: str) needs {
         .With => if std.mem.take(mut d.find) is .Some(find) { d.find = .Some(WordFind { with: shorten(value,4096), ..find.clone() }) }
         .Address => if d.link.is_some() { d.link = .Some(shorten(value,4096)) }
         .Comment => if d.draft is .Some(draft) { d.draft = .Some(WordDraft { answers: draft.answers.clone(), text: shorten(value,16384) }) }
-        .Password => d.file.password = shorten(value,512)
     }
 }
 

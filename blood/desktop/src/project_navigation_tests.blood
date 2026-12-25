@@ -168,7 +168,7 @@ test "a file takes a new name only after it is checked" {
 }
 
 test "a file with edits waits behind its tab and comes back as it was" {
-    let s = fixture("slides-editor")
+    let s = fixture("sheet-editor")
     let first = s.preview.path.clone()
     s.act(.ChangeBlock(1))
     s.edit.set("Keep my paragraph")

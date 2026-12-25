@@ -57,8 +57,6 @@ struct WordFile {
     is_asking: bool = false
     /// What happened last, such as "Saved", until the next edit.
     outcome: str = ""
-    /// The password that is being typed to take the restrictions off.
-    password: str = ""
 }
 
 /// What happens once the changes are saved or dropped.
@@ -73,7 +71,7 @@ enum WordAsk { Edit, Compare }
 struct WordSaving { stamp: u64, revision: u64, number: u64 }
 
 /// A file that needs its password first.
-struct WordLocked { path: str, bytes: Vec<u8>, password: str = "", is_wrong: bool = false }
+struct WordLocked { path: str, bytes: Vec<u8>, is_wrong: bool = false }
 
 struct WordFiles {
     asked: Option<(u64,WordAsk)> = .None
@@ -95,11 +93,14 @@ fn WordFiles.disconnect(mut f: WordFiles) {
     f.leave = .None
 }
 
-/// The password of a file that isn't open yet.
-fn WordFiles.type_password(mut f: WordFiles, move value: str) {
-    let .Some(locked) = std.mem.take(mut f.locked) else { return }
-    locked.password = shorten(value,512)
-    f.locked = .Some(move locked)
+/// The field for the password of a file, or for the one that takes off what the author restricted.
+const WORD_PASSWORD: str = "secret word password"
+
+/// Takes the typed password out of its field.
+priv fn State.word_password(mut s: State) -> str {
+    let word = shorten(s.pages.text(WORD_PASSWORD),512)
+    s.pages.wipe_secrets()
+    word
 }
 
 /// A document that the worker opened.
@@ -281,11 +282,12 @@ fn State.word_file(mut s: State, move step: WordFileStep) needs { drawing_fonts.
         .Stay => { s.word.file.leave = .None; s.word.doc[0].file.is_asking = false }
         .Unlock => {
             let .Some(locked) = std.mem.take(mut s.word.file.locked) else { return }
-            if locked.password == "" { s.word.file.locked = .Some(move locked); return }
-            s.read_word(WordRead { path: locked.path, bytes: locked.bytes, password: locked.password })
+            let password = s.word_password()
+            if password == "" { s.word.file.locked = .Some(move locked); return }
+            s.read_word(WordRead { path: locked.path, bytes: locked.bytes, password })
         }
         .Unprotect => {
-            let password = std.mem.take(mut s.word.doc[0].file.password)
+            let password = s.word_password()
             s.word.doc[0].session.stop_restricting(if password == "" { .None } else { .Some(password) }) catch {
                 doc_session.Error { message, kind } => s.word.doc[0].refuse(message,kind)
             }
@@ -499,4 +501,17 @@ fn State.word_ready(mut s: State, stamp: u64, is_new: bool, move result: WordRes
         .Locked(_) => { s.word.file.is_stale = true; s.word.file.error = "Another program changed this file. It has a password now." }
         .Failed(message) => { s.word.file.is_stale = true; s.word.file.error = "Another program changed this file. $message" }
     }
+}
+
+test "the password of a file stays in a field that hides it until the file opens" {
+    let s = State { root: "/project" }
+    s.word.file.locked = .Some(WordLocked { path: "/project/Pay.docx", bytes: [] })
+    s.preview = Document { path: "/project/Pay.docx", kind: .Word }
+    s.act(.Word(.File(.Unlock)))
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_turn(WORD_NOW) }
+    assert s.word.file.locked.is_some()
+    s.act(.Set(.Type { name: WORD_PASSWORD, value: "open sesame" }))
+    s.act(.Word(.File(.Unlock)))
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_turn(WORD_NOW) }
+    assert s.word.file.locked.is_none() && s.pages.text(WORD_PASSWORD) == ""
 }

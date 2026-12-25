@@ -299,10 +299,8 @@ fn check_given(v: std.json.Value, move names: Vec<str>, fields: [Field]) fails {
     }
 }
 
-/// Checks fields in the order of their names.
+/// Checks fields in the order in which they are written.
 fn check_names(v: std.json.Value, move names: Vec<str>, fields: [Field]) fails { Error } {
-    names.sort()
-    names.dedup()
     for name in names {
         let at = index_of(name, fields) ?? fail unknown_field(name, fields)
         let value = v.get_view(name) ?? continue

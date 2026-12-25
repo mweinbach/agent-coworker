@@ -1,6 +1,7 @@
 //! Fixtures for `blood/slide_layout`, see [`super`]. The slides and charts are in the folder `source` next to them.
 
-use super::expect;
+use super::pictures::pixels_differ;
+use super::{expect, expect_like, expect_near};
 
 const AREA: &str = "slide_layout";
 
@@ -141,7 +142,7 @@ mod slides {
         use tiny_skia::PathSegment;
         use zip::write::SimpleFileOptions;
 
-        use super::super::{AREA, expect};
+        use super::super::{AREA, expect, expect_like, expect_near, pixels_differ};
         use super::check::check;
         use super::deck::Deck;
         use super::draw::{DrawOptions, DrawnSlide, ShapeBox, draw_slide};
@@ -739,11 +740,9 @@ mod slides {
         fn compare(name: &str, bytes: &[u8]) -> Deck {
             expect(AREA, &format!("{name}.pptx"), bytes);
             let deck = Deck::open(bytes).expect("a deck");
-            expect(
-                AREA,
-                &format!("{name}.json"),
-                drawn(&deck, &DrawOptions::default()),
-            );
+            // They are rounded to a hundredth, which can go either way.
+            let made = drawn(&deck, &DrawOptions::default());
+            expect_near(AREA, &format!("{name}.json"), &made, 0.0, 0.0101);
             deck
         }
 
@@ -768,11 +767,8 @@ mod slides {
                 let made = draw_slide(&deck, &chain, &shared, 7, options.clone());
                 lines.push(format!("\"{name}\": {}", slide(&made, shared.take_notes())));
             }
-            expect(
-                AREA,
-                "editor.json",
-                format!("{{\n{}\n}}\n", lines.join(",\n")),
-            );
+            let made = format!("{{\n{}\n}}\n", lines.join(",\n"));
+            expect_near(AREA, "editor.json", &made, 0.0, 0.0101);
 
             // Small pictures of some slides.
             for name in [
@@ -797,7 +793,7 @@ mod slides {
                 };
                 let png =
                     encode_png(&rasterize(&page, options).expect("pixels")).expect("a picture");
-                expect(AREA, &format!("pixels/{name}.png"), png);
+                expect_like(AREA, &format!("pixels/{name}.png"), &png, pixels_differ);
             }
         }
 

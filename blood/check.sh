@@ -42,7 +42,8 @@ run_tests() {
     local files=()
     while IFS= read -r file; do files+=("$file"); done < <(grep -rlE --include='*.blood' '^test "' "$dir" | sort)
     echo "== $dir"
-    blood test "${files[@]}" "$@" </dev/null || failed+=("$dir")
+    # Some tests change files thousands of times, which takes a small machine longer than the usual 30 seconds.
+    blood test "${files[@]}" --timeout 120 "$@" </dev/null || failed+=("$dir")
   done < <(
     for dir in "${pkgs[@]}"; do
       lines="$(grep -rlE --include='*.blood' '^test "' "$dir" | tr '\n' '\0' | xargs -0 cat | wc -l || true)"

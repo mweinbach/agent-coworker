@@ -31,7 +31,10 @@ test "an overwrite and append keep metadata, never transferring set-id" {
         assert std.sys.Fs.read_text(path)? == "replace appending"
         let final = std.sys.Fs.lstat(path)?
         assert final.mode & 0o777 == 0o751
-        assert first.version is .Some(old) && final.file_id() != old.file_id()
+        // Each save makes a new file. Linux can give the third one the number of the first, which is gone by then.
+        let .Some(old) = first.version else { fail tool_core.error("no version") }
+        let .Some(middle) = second.version else { fail tool_core.error("no version") }
+        assert middle.file_id() != old.file_id() && final.file_id() != middle.file_id()
         if std.os.target() is .MacOs {
             assert command("/bin/ls", ["-le", path.clone()])?.contains(entry)
             assert command("/usr/bin/xattr", ["-p", "test.note", path.clone()])?.trim() == "a marker"

@@ -58,6 +58,10 @@ test "a workspace can't be moved or replaced by a link" {
             scope.extra = ["/tmp"]
             scope.output = .Some("${w.ws}/out")
             let _ = w.sh(scope, "mv \"$$PWD\" \"$$TMPDIR/ws\"; mv ../ws /tmp/cowork-moved; rmdir ../ws; rm -r ../ws/.git; mv .git src/git; mv pack \"$$TMPDIR/pack\"; mv pack/lib /tmp/cowork-lib")?
+            // Where the workspace can't be renamed, `mv` on Linux copies it and deletes what a command may delete.
+            if !on_macos() {
+                for own in ["src","out"] { if !std.sys.Fs.exists("${w.ws}/$own")? { std.sys.Fs.create_dir("${w.ws}/$own")? } }
+            }
             assert names_in(w.ws)? == ".cowork .git out pack src" && names_in("${w.ws}/pack/lib/.git")? == "hooks"
             // The output folder is only a part of the workspace, so a link there leads nowhere new.
             let _ = w.sh(scope, "rmdir out && ln -s ../outside out")?

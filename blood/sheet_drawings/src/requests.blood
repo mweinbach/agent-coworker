@@ -40,13 +40,10 @@ fn check_outer(json: std.json.Value, fields: [Field], is_shape: bool) fails { Er
         if is_shape && index_of(keys[i], fields).is_none() { look.push(keys[i].clone()) } else { own.push(keys[i].clone()) }
     }
     if !is_shape { return check_given(json, move own, fields)? }
-    // The look is one field for Rust, which comes in its place among the others.
-    let before: Vec<str> = []
-    let after: Vec<str> = []
-    for name in own { if std.text.cmp(name, "look") == .Less { before.push(name.clone()) } else { after.push(name.clone()) } }
-    check_names(json, move before, fields)?
+    // The look is one field for Rust, which puts it after the others.
+    check_names(json, move own, fields)?
     check_names(json, move look, LOOK)?
-    check_given(json, move after, fields)?
+    check_given(json, [], fields)?
 }
 
 fn request_from(op: str, v: std.json.Value) -> DrawingRequest fails { Error } {

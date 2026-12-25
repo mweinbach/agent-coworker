@@ -106,6 +106,83 @@ fn first_difference(kept: &[u8], made: &[u8]) -> Option<String> {
     ))
 }
 
+/// As [`expect`] for a text, whose numbers may differ by `relative` of their size or by `absolute`. The mathematics of
+/// another system can give another last digit.
+pub(crate) fn expect_near(area: &str, name: &str, made: &str, relative: f64, absolute: f64) {
+    expect_like(area, name, made.as_bytes(), |kept, made| {
+        let texts = std::str::from_utf8(kept)
+            .ok()
+            .zip(std::str::from_utf8(made).ok());
+        let is_near = texts.is_some_and(|(kept, made)| {
+            let (mut kept, mut made) = (pieces(kept), pieces(made));
+            loop {
+                match (kept.next(), made.next()) {
+                    (None, None) => return true,
+                    (Some(a), Some(b)) if a == b => {}
+                    (Some(a), Some(b)) => match (a.parse::<f64>(), b.parse::<f64>()) {
+                        (Ok(a), Ok(b)) if (a - b).abs() <= absolute.max(a.abs() * relative) => {}
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+        });
+        if is_near {
+            None
+        } else {
+            first_difference(kept, made)
+        }
+    });
+}
+
+/// The numbers of a text, and what is between them.
+fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let is_number = rest.chars().next()?.is_ascii_digit();
+        let end = if is_number {
+            let digits =
+                |from: usize| from + rest[from..].bytes().take_while(u8::is_ascii_digit).count();
+            let mut end = digits(0);
+            if rest[end..].starts_with('.') && digits(end + 1) > end + 1 {
+                end = digits(end + 1);
+            }
+            if let Some(power) = rest[end..].strip_prefix(['e', 'E']) {
+                let sign = usize::from(power.starts_with(['+', '-']));
+                if digits(end + 1 + sign) > end + 1 + sign {
+                    end = digits(end + 1 + sign);
+                }
+            }
+            end
+        } else {
+            rest.find(|c: char| c.is_ascii_digit())
+                .unwrap_or(rest.len())
+        };
+        let (piece, after) = rest.split_at(end);
+        rest = after;
+        Some(piece)
+    })
+}
+
+#[test]
+fn numbers_are_pieces_of_their_own() {
+    let parts: Vec<&str> = pieces("[\"*#N/A,0.5\",-1.25E-7,3.x 2e]").collect();
+    assert_eq!(
+        parts,
+        [
+            "[\"*#N/A,",
+            "0.5",
+            "\",-",
+            "1.25E-7",
+            ",",
+            "3",
+            ".x ",
+            "2",
+            "e]"
+        ]
+    );
+}
+
 /// `expect` with a value as readable JSON.
 pub(crate) fn expect_json(area: &str, name: &str, made: &impl serde::Serialize) {
     let mut text = serde_json::to_string_pretty(made).expect("JSON");

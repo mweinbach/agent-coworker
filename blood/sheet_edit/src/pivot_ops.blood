@@ -91,7 +91,7 @@ pub struct SlicerChoice {
 
 /// Reads one of these operations, or gives none for another name.
 fn pivot_action(name: str, v: std.json.Value) -> Option<Action> fails { Error } {
-    let f = Faults {}
+    let f = Faults.of(v)
     let op: [str] = ["op"]
     let action: Action = match name {
         "create_pivot" => {
@@ -109,18 +109,18 @@ fn pivot_action(name: str, v: std.json.Value) -> Option<Action> fails { Error } 
             .ChangePivot(own)
         }
         "refresh_pivot" => {
-            f.know(v, ["name", "sheet", "overwrite", "forget", "from_file", "source", "data"], op)
+            f.know(["name", "sheet", "overwrite", "forget", "from_file", "source", "data"], op)
             .RefreshPivot(PivotRefresh {
                 name: f.text(v, "name"), sheet: f.text(v, "sheet"), overwrite: f.is_on(v, "overwrite"), forget: f.is_on(v, "forget"), from_file: f.text(v, "from_file")
                 source: f.text(v, "source"), data: f.text(v, "data")
             })
         }
         "delete_pivot" => {
-            f.know(v, ["name", "sheet"], op)
+            f.know(["name", "sheet"], op)
             .DeletePivot(PivotName { name: f.need_text(v, "name"), sheet: f.text(v, "sheet") })
         }
         "add_slicer" => {
-            f.know(v, ["pivot", "table", "field", "timeline", "sheet", "at", "caption", "columns", "style", "width", "height"], op)
+            f.know(["pivot", "table", "field", "timeline", "sheet", "at", "caption", "columns", "style", "width", "height"], op)
             .AddSlicer(NewSlicer {
                 pivot: f.text(v, "pivot"), table: f.text(v, "table"), field: f.need_text(v, "field"), timeline: f.is_on(v, "timeline")
                 sheet: f.text(v, "sheet"), at: f.text(v, "at"), caption: f.text(v, "caption"), columns: f.count(v, "columns")
@@ -128,7 +128,7 @@ fn pivot_action(name: str, v: std.json.Value) -> Option<Action> fails { Error } 
             })
         }
         "change_slicer" => {
-            f.know(v, ["slicer", "caption", "show_caption", "columns", "row_height", "style", "level", "pivots"], op)
+            f.know(["slicer", "caption", "show_caption", "columns", "row_height", "style", "level", "pivots"], op)
             .ChangeSlicer(SlicerChange {
                 slicer: f.need_text(v, "slicer"), caption: f.text(v, "caption"), show_caption: f.bit(v, "show_caption")
                 columns: f.count(v, "columns"), row_height: f.number(v, "row_height"), style: f.text(v, "style"), level: f.text(v, "level")
@@ -136,7 +136,7 @@ fn pivot_action(name: str, v: std.json.Value) -> Option<Action> fails { Error } 
             })
         }
         "slice" => {
-            f.know(v, ["slicer", "select", "from", "to", "clear", "overwrite"], op)
+            f.know(["slicer", "select", "from", "to", "clear", "overwrite"], op)
             .Slice(SlicerChoice {
                 slicer: f.need_text(v, "slicer"), select: f.items(v, "select") { label => try label_from(label) }
                 from: f.label(v, "from"), to: f.label(v, "to"), clear: f.is_on(v, "clear"), overwrite: f.is_on(v, "overwrite")
@@ -171,7 +171,7 @@ fn Faults.wish(mut f: Faults, v: std.json.Value, outer: [str]) -> sheet_pivots.W
         own.push(values[i].clone())
     }
     sheet_pivots.Wish.from_json(std.json.Value.Object { keys: names.items, values: own.items }) catch { sheet_pivots.Error { message } => {
-        f.note("wish", message)
+        f.note_gathered(message)
         return sheet_pivots.Wish {}
     } }
 }

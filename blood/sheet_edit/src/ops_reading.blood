@@ -1,35 +1,54 @@
 /// Reads operations from JSON.
 ///
 /// The words about what is wrong are the ones that models know from the app: they come from a common way to read JSON in Rust,
-/// which goes through the fields in the order of their names and stops at the first one that is wrong.
+/// which goes through the fields in the order in which they are written and stops at the first one that is wrong.
 namespace sheet_edit
 
 /// What is wrong with the fields of an object.
 struct Faults {
-    /// The first field in the order of names that is wrong.
-    key: str = ""
+    /// The names of the object's fields, as they are written.
+    names: Vec<str>
+    /// Where the first field that is wrong is among them.
+    place: u64 = 0
     message: str = ""
     /// The first field that is missing. It counts only when nothing else is wrong.
     missing: str = ""
 }
 
+fn Faults.of(v: std.json.Value) -> Faults {
+    let std.json.Value.Object { keys, .. } = v else { return Faults { names: [] } }
+    let names: Vec<str> = Vec.with_capacity<str>(keys.len())
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    Faults { names }
+}
+
 fn Faults.note(mut f: Faults, key: str, message: str) {
-    if !f.message.is_empty() && f.key.cmp(key) != .Greater { return }
-    f.key = key.clone()
+    let place: u64 = 0
+    while place < f.names.len() && f.names[place] != key { place += 1 }
+    f.note_at(place, message)
+}
+
+fn Faults.note_at(mut f: Faults, place: u64, message: str) {
+    if !f.message.is_empty() && f.place <= place { return }
+    f.place = place
     f.message = message.clone()
 }
+
+/// Notes what is wrong with the fields that Rust gathers in one, which it puts after all others.
+fn Faults.note_gathered(mut f: Faults, message: str) { f.note_at(f.names.len(), message) }
 
 fn Faults.settle(f: Faults) fails { Error } {
     if !f.message.is_empty() { fail Error { message: f.message.clone() } }
     if !f.missing.is_empty() { fail error("missing field `${f.missing}`") }
 }
 
-/// Notes the keys that don't belong here. `others` are fine too, but nobody is told about them.
-fn Faults.know(mut f: Faults, v: std.json.Value, keys: [str], others: [str]) {
-    let std.json.Value.Object { keys: names, .. } = v else { return }
-    for i in 0..names.len() {
-        if contains_text(keys, names[i]) || contains_text(others, names[i]) { continue }
-        f.note(names[i], unknown_word("field", names[i], keys))
+/// Notes the first key that doesn't belong here. `others` are fine too, but nobody is told about them.
+fn Faults.know(mut f: Faults, keys: [str], others: [str]) {
+    for i in 0..f.names.len() {
+        if contains_text(keys, f.names[i]) || contains_text(others, f.names[i]) { continue }
+        let message = unknown_word("field", f.names[i], keys)
+        f.note_at(i, message)
+        return
     }
 }
 
@@ -333,8 +352,8 @@ const BORDERS: [str; 9] = ["all", "outline", "inside", "inside_horizontal", "ins
 
 fn borders_from(v: std.json.Value) -> BorderSpec fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "struct BorderSpec")) }
-    let f = Faults {}
-    f.know(v, BORDERS, [])
+    let f = Faults.of(v)
+    f.know(BORDERS, [])
     let spec = BorderSpec {
         all: f.text(v, "all")
         outline: f.text(v, "outline")
@@ -352,8 +371,8 @@ fn borders_from(v: std.json.Value) -> BorderSpec fails { Error } {
 
 fn gradient_from(v: std.json.Value) -> Gradient fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "struct Gradient")) }
-    let f = Faults {}
-    f.know(v, ["angle", "colors"], [])
+    let f = Faults.of(v)
+    f.know(["angle", "colors"], [])
     if v.get_view("angle") is .Some(angle) { if angle.is_null() { f.note("angle", wrong_type(angle, "f64")) } }
     if v.get_view("colors") is .Some(colors) { if colors.is_null() { f.note("colors", wrong_type(colors, "a sequence")) } }
     let _ = f.need(v, "colors")
@@ -370,8 +389,8 @@ const LOOKS: [str; 22] = [
 /// Reads a look. `others` are fields of the operation that it stands in.
 fn look_from(v: std.json.Value, others: [str]) -> Look fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "struct Look")) }
-    let f = Faults {}
-    f.know(v, LOOKS, others)
+    let f = Faults.of(v)
+    f.know(LOOKS, others)
     let look = Look {
         number_format: f.text(v, "number_format")
         bold: f.bit(v, "bold")
@@ -413,7 +432,7 @@ fn look_from(v: std.json.Value, others: [str]) -> Look fails { Error } {
 /// The look of an operation whose looks stand next to the rest.
 fn Faults.look(mut f: Faults, v: std.json.Value, others: [str]) -> Look {
     look_from(v, others) catch { Error { message } => {
-        f.note("look", message)
+        f.note_gathered(message)
         return Look {}
     } }
 }
@@ -425,8 +444,8 @@ fn point_from(v: std.json.Value) -> RulePoint fails { Error } {
     if v.is_number() { return RulePoint { kind: "number", value: .Some(v.clone()) } }
     if v.as_str() is .Some(word) { return RulePoint { kind: word } }
     if !v.is_object() { fail error(wrong_type(v, "a point such as {\"type\": \"percent\", \"value\": 50}")) }
-    let f = Faults {}
-    f.know(v, ["type", "value", "color", "above", "icon"], [])
+    let f = Faults.of(v)
+    f.know(["type", "value", "color", "above", "icon"], [])
     let kind = f.text(v, "type") ?? if given(v, "value").is_some() { "number" } else { "min" }
     let own = RulePoint { kind, value: some_value(v, "value"), color: f.text(v, "color"), above: f.bit(v, "above") ?? false, icon: f.text(v, "icon") }
     f.settle()?
@@ -486,10 +505,10 @@ fn condition_from(v: std.json.Value) -> Condition fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "internally tagged enum Rule")) }
     let .Some(tag) = v.get_view("type") else { fail error("missing field `type`") }
     let kind = tag.as_str() ?? fail error(wrong_type(tag, "variant identifier"))
-    let f = Faults {}
+    let f = Faults.of(v)
     let rule: Condition = match kind {
         "cell" => {
-            f.know(v, ["operator", "value", "value2"], ["type"])
+            f.know(["operator", "value", "value2"], ["type"])
             let operator = f.need_text(v, "operator")
             let _ = f.need(v, "value")
             let value: std.json.Value = .Null
@@ -497,44 +516,44 @@ fn condition_from(v: std.json.Value) -> Condition fails { Error } {
             .Cell { operator, value, value2: some_value(v, "value2") }
         }
         "formula" => {
-            f.know(v, ["formula"], ["type"])
+            f.know(["formula"], ["type"])
             .Formula { formula: f.need_text(v, "formula") }
         }
         "text" => {
-            f.know(v, ["operator", "text"], ["type"])
+            f.know(["operator", "text"], ["type"])
             .Text { operator: f.text(v, "operator"), text: f.need_text(v, "text") }
         }
         "top" => {
-            f.know(v, ["count", "percent", "bottom"], ["type"])
+            f.know(["count", "percent", "bottom"], ["type"])
             .Top { count: f.count(v, "count"), percent: f.bit(v, "percent") ?? false, bottom: f.bit(v, "bottom") ?? false }
         }
         "average" => {
-            f.know(v, ["below", "equal", "deviations"], ["type"])
+            f.know(["below", "equal", "deviations"], ["type"])
             .Average { below: f.bit(v, "below") ?? false, equal: f.bit(v, "equal") ?? false, deviations: f.count(v, "deviations") }
         }
         "duplicates" => {
-            f.know(v, ["unique"], ["type"])
+            f.know(["unique"], ["type"])
             .Duplicates { unique: f.bit(v, "unique") ?? false }
         }
         "blanks" => {
-            f.know(v, ["filled"], ["type"])
+            f.know(["filled"], ["type"])
             .Blanks { filled: f.bit(v, "filled") ?? false }
         }
         "errors" => {
-            f.know(v, ["without"], ["type"])
+            f.know(["without"], ["type"])
             .Errors { without: f.bit(v, "without") ?? false }
         }
         "dates" => {
-            f.know(v, ["period"], ["type"])
+            f.know(["period"], ["type"])
             .Dates { period: f.need_text(v, "period") }
         }
         "color_scale" => {
-            f.know(v, ["colors", "points"], ["type"])
+            f.know(["colors", "points"], ["type"])
             if given(v, "points").is_none() { let _ = f.need(v, "colors") }
             .ColorScale { colors: f.texts_or_none(v, "colors"), points: f.points(v) }
         }
         "data_bar" => {
-            f.know(v, [
+            f.know([
                 "color", "min", "max", "gradient", "border", "negative_color", "negative_border", "axis", "axis_color", "direction", "min_length"
                 "max_length", "show_value"
             ], ["type"])
@@ -546,7 +565,7 @@ fn condition_from(v: std.json.Value) -> Condition fails { Error } {
             })
         }
         "icons" => {
-            f.know(v, ["set", "reverse", "points", "show_value"], ["type"])
+            f.know(["set", "reverse", "points", "show_value"], ["type"])
             .Icons { set: f.text(v, "set"), reverse: f.bit(v, "reverse") ?? false, points: f.points(v), show_value: f.bit(v, "show_value") ?? true }
         }
         _ => fail error(unknown_word("variant", kind, RULES))
@@ -559,8 +578,8 @@ const SORT_KEYS: [str; 7] = ["column", "row", "descending", "order", "fill", "fo
 
 fn sort_key_from(v: std.json.Value) -> SortKey fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "struct SortKey")) }
-    let f = Faults {}
-    f.know(v, SORT_KEYS, [])
+    let f = Faults.of(v)
+    f.know(SORT_KEYS, [])
     let key = SortKey {
         row: f.count(v, "row")
         descending: f.is_on(v, "descending")
@@ -583,8 +602,8 @@ const FILTERS: [str; 14] = ["column", "values", "dates", "blanks", "where", "any
 
 fn column_filter_from(v: std.json.Value) -> ColumnFilter fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "struct ColumnFilter")) }
-    let f = Faults {}
-    f.know(v, FILTERS, [])
+    let f = Faults.of(v)
+    f.know(FILTERS, [])
     let column: Column = .Number(0)
     if f.need(v, "column") {
         if v.get_view("column") is .Some(found) {
@@ -616,8 +635,8 @@ fn column_filter_from(v: std.json.Value) -> ColumnFilter fails { Error } {
 
 fn margins_from(v: std.json.Value) -> PageMargins fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "struct Margins")) }
-    let f = Faults {}
-    f.know(v, ["left", "right", "top", "bottom", "header", "footer"], [])
+    let f = Faults.of(v)
+    f.know(["left", "right", "top", "bottom", "header", "footer"], [])
     let margins = PageMargins {
         left: f.number(v, "left")
         right: f.number(v, "right")
@@ -634,9 +653,9 @@ const VIEW: [str; 6] = ["op", "sheet", "hidden", "tab_color", "gridlines", "acti
 const VIEW_MORE: [str; 8] = ["very_hidden", "zoom", "headings", "zeros", "formulas", "mode", "corner", "tabs"]
 
 fn view_from(v: std.json.Value) -> ViewChange fails { Error } {
-    let more = Faults {}
-    more.know(v, VIEW_MORE, VIEW)
-    let f = Faults {}
+    let more = Faults.of(v)
+    more.know(VIEW_MORE, VIEW)
+    let f = Faults.of(v)
     let change = ViewChange {
         sheet: f.text(v, "sheet")
         hidden: f.bit(v, "hidden")
@@ -652,7 +671,7 @@ fn view_from(v: std.json.Value) -> ViewChange fails { Error } {
         corner: more.text(v, "corner")
         tabs: more.bit(v, "tabs")
     }
-    if !more.message.is_empty() { f.note("view", more.message) }
+    if !more.message.is_empty() { f.note_gathered(more.message) }
     f.settle()?
     change
 }
@@ -661,9 +680,9 @@ const CHECK: [str; 10] = ["op", "range", "sheet", "type", "list", "operator", "v
 const CHECK_MORE: [str; 7] = ["title", "error_title", "error", "style", "ignore_blank", "dropdown", "show_message"]
 
 fn check_from(v: std.json.Value) -> NewCheck fails { Error } {
-    let more = Faults {}
-    more.know(v, CHECK_MORE, CHECK)
-    let f = Faults {}
+    let more = Faults.of(v)
+    more.know(CHECK_MORE, CHECK)
+    let f = Faults.of(v)
     let cells = f.cells(v)
     let check = NewCheck {
         cells
@@ -682,7 +701,7 @@ fn check_from(v: std.json.Value) -> NewCheck fails { Error } {
         dropdown: more.bit(v, "dropdown")
         show_message: more.bit(v, "show_message")
     }
-    if !more.message.is_empty() { f.note("more", more.message) }
+    if !more.message.is_empty() { f.note_gathered(more.message) }
     f.settle()?
     check
 }
@@ -696,9 +715,9 @@ const PAGE_MORE: [str; 10] = [
 ]
 
 fn page_from(v: std.json.Value) -> PageChange fails { Error } {
-    let more = Faults {}
-    more.know(v, PAGE_MORE, PAGE)
-    let f = Faults {}
+    let more = Faults.of(v)
+    more.know(PAGE_MORE, PAGE)
+    let f = Faults.of(v)
     let page = PageChange {
         sheet: f.text(v, "sheet")
         orientation: f.text(v, "orientation")
@@ -729,7 +748,7 @@ fn page_from(v: std.json.Value) -> PageChange fails { Error } {
             .Err(Error { message }) => more.note("margins", message)
         }
     }
-    if !more.message.is_empty() { f.note("more", more.message) }
+    if !more.message.is_empty() { f.note_gathered(more.message) }
     f.settle()?
     page
 }
@@ -745,11 +764,11 @@ fn values_from(v: std.json.Value) -> Vec<std.json.Value> fails { Error } {
 
 /// Reads the fields of an operation whose name is known.
 fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
-    let f = Faults {}
+    let f = Faults.of(v)
     let op: [str; 1] = ["op"]
     let action: Action = match name {
         "set" => {
-            f.know(v, ["range", "sheet", "value", "values", "cells", "as_typed", "array"], op)
+            f.know(["range", "sheet", "value", "values", "cells", "as_typed", "array"], op)
             let value: Option<std.json.Value> = if v.get_view("value") is .Some(found) { .Some(found.to_owned()) } else { .None }
             .Set(SetCells {
                 range: f.text(v, "range")
@@ -762,19 +781,19 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "clear" => {
-            f.know(v, ["range", "sheet", "what"], op)
+            f.know(["range", "sheet", "what"], op)
             .Clear(ClearCells { cells: f.cells(v), what: f.what(v) })
         }
         "copy" => {
-            f.know(v, ["from", "to", "sheet", "what"], op)
+            f.know(["from", "to", "sheet", "what"], op)
             .Copy(CopyCells { from: f.need_text(v, "from"), to: f.need_text(v, "to"), sheet: f.text(v, "sheet"), what: f.what(v) })
         }
         "move" => {
-            f.know(v, ["from", "to", "sheet"], op)
+            f.know(["from", "to", "sheet"], op)
             .Move(MoveCells { from: f.need_text(v, "from"), to: f.need_text(v, "to"), sheet: f.text(v, "sheet") })
         }
         "replace" => {
-            f.know(v, ["find", "replace", "range", "sheet", "whole_cell", "match_case"], op)
+            f.know(["find", "replace", "range", "sheet", "whole_cell", "match_case"], op)
             .Replace(ReplaceText {
                 find: f.need_text(v, "find")
                 replace: f.need_text(v, "replace")
@@ -785,7 +804,7 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "sort" => {
-            f.know(v, ["range", "sheet", "by", "header", "match_case", "across"], op)
+            f.know(["range", "sheet", "by", "header", "match_case", "across"], op)
             let cells = f.cells(v)
             if f.need(v, "by") { if v.get_view("by") is .Some(by) { if by.is_null() { f.note("by", wrong_type(by, "a sequence")) } } }
             .Sort(SortCells {
@@ -797,17 +816,17 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "insert_rows" | "delete_rows" => {
-            f.know(v, ["sheet", "at", "count"], op)
+            f.know(["sheet", "at", "count"], op)
             let change = RowChange { sheet: f.text(v, "sheet"), at: f.need_whole(v, "at", U32).to_u32(), count: f.count(v, "count") }
             if name == "insert_rows" { .InsertRows(change) } else { .DeleteRows(change) }
         }
         "insert_columns" | "delete_columns" => {
-            f.know(v, ["sheet", "at", "count"], op)
+            f.know(["sheet", "at", "count"], op)
             let change = ColumnChange { sheet: f.text(v, "sheet"), at: f.need_column(v), count: f.count(v, "count") }
             if name == "insert_columns" { .InsertColumns(change) } else { .DeleteColumns(change) }
         }
         "insert_cells" | "delete_cells" => {
-            f.know(v, ["range", "sheet", "shift"], op)
+            f.know(["range", "sheet", "shift"], op)
             let ways: [str; 2] = if name == "insert_cells" { ["down", "right"] } else { ["up", "left"] }
             let shift = f.text(v, "shift") ?? ways[0].clone()
             if !is_one_of(shift, ways) { f.note("shift", "\"$shift\" is not one of ${ways[0]}, ${ways[1]}.") }
@@ -815,49 +834,49 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             if name == "insert_cells" { .InsertCells(change) } else { .DeleteCells(change) }
         }
         "add_sheet" => {
-            f.know(v, ["name", "position"], op)
+            f.know(["name", "position"], op)
             .AddSheet(NewSheet { name: f.need_text(v, "name"), position: f.position(v, "position") })
         }
         "rename_sheet" => {
-            f.know(v, ["sheet", "name"], op)
+            f.know(["sheet", "name"], op)
             .RenameSheet(SheetRename { sheet: f.need_text(v, "sheet"), name: f.need_text(v, "name") })
         }
         "delete_sheet" => {
-            f.know(v, ["sheet"], op)
+            f.know(["sheet"], op)
             .DeleteSheet(f.need_text(v, "sheet"))
         }
         "move_sheet" => {
-            f.know(v, ["sheet", "position"], op)
+            f.know(["sheet", "position"], op)
             .MoveSheet(SheetMove { sheet: f.need_text(v, "sheet"), position: f.need_whole(v, "position", USIZE).to_u64() })
         }
         "sheet_view" => .SheetView(view_from(v)?)
         "copy_sheet" => {
-            f.know(v, ["sheet", "name", "position"], op)
+            f.know(["sheet", "name", "position"], op)
             .CopySheet(SheetCopy { sheet: f.need_text(v, "sheet"), name: f.text(v, "name"), position: f.position(v, "position") })
         }
         "protect_sheet" => {
-            f.know(v, ["sheet", "password", "allow"], op)
+            f.know(["sheet", "password", "allow"], op)
             .ProtectSheet(SheetLock { sheet: f.text(v, "sheet"), password: f.password(v), allow: f.texts(v, "allow") })
         }
         "unprotect_sheet" => {
-            f.know(v, ["sheet", "password"], op)
+            f.know(["sheet", "password"], op)
             .UnprotectSheet(SheetUnlock { sheet: f.text(v, "sheet"), password: f.password(v) })
         }
         "protect_workbook" | "unprotect_workbook" => {
-            f.know(v, ["password"], op)
+            f.know(["password"], op)
             let password = f.password(v)
             if name == "protect_workbook" { .ProtectWorkbook(password) } else { .UnprotectWorkbook(password) }
         }
         "allow_edits" => {
-            f.know(v, ["sheet", "name", "range", "password"], op)
+            f.know(["sheet", "name", "range", "password"], op)
             .AllowEdits(OpenCells { sheet: f.text(v, "sheet"), name: f.need_text(v, "name"), range: f.text(v, "range"), password: f.password(v) })
         }
         "calculation" => {
-            f.know(v, ["circles", "rounds", "change"], op)
+            f.know(["circles", "rounds", "change"], op)
             .Calculation(CalculationChange { circles: f.bit(v, "circles"), rounds: f.count(v, "rounds"), change: f.number(v, "change") })
         }
         "document_properties" => {
-            f.know(v, ["title", "subject", "keywords", "comments", "category", "custom"], op)
+            f.know(["title", "subject", "keywords", "comments", "category", "custom"], op)
             .DocumentProperties(PropertyChange {
                 title: f.text(v, "title")
                 subject: f.text(v, "subject")
@@ -868,7 +887,7 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "note" => {
-            f.know(v, ["range", "sheet", "text", "author", "visible", "width", "height"], op)
+            f.know(["range", "sheet", "text", "author", "visible", "width", "height"], op)
             .Note(NoteChange {
                 cells: f.cells(v)
                 text: f.text_or_null(v, "text")
@@ -888,11 +907,11 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             .FormatText(FormatLetters { cells, start: f.count(v, "start"), length: f.count(v, "length"), look })
         }
         "merge" => {
-            f.know(v, ["range", "sheet", "across"], op)
+            f.know(["range", "sheet", "across"], op)
             .Merge(MergeCells { cells: f.cells(v), across: f.is_on(v, "across") })
         }
         "unmerge" | "clear_conditional_formats" | "clear_validation" => {
-            f.know(v, ["range", "sheet"], op)
+            f.know(["range", "sheet"], op)
             let cells = f.cells(v)
             match name {
                 "unmerge" => .Unmerge(cells)
@@ -901,16 +920,15 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             }
         }
         "columns" => {
-            f.know(v, ["columns", "sheet", "width", "hidden"], op)
+            f.know(["columns", "sheet", "width", "hidden"], op)
             .Columns(ColumnLook { columns: f.need_text(v, "columns"), sheet: f.text(v, "sheet"), width: f.size(v, "width"), hidden: f.bit(v, "hidden") })
         }
         "rows" => {
-            f.know(v, ["rows", "sheet", "height", "hidden"], op)
+            f.know(["rows", "sheet", "height", "hidden"], op)
             .Rows(RowLook { rows: f.need_text(v, "rows"), sheet: f.text(v, "sheet"), height: f.size(v, "height"), hidden: f.bit(v, "hidden") })
         }
         "outline" => {
             f.know(
-                v
                 ["rows", "columns", "sheet", "by", "level", "collapsed", "show_rows", "show_columns", "summary_below", "summary_right", "clear"]
                 op
             )
@@ -929,11 +947,11 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "freeze" => {
-            f.know(v, ["sheet", "rows", "columns"], op)
+            f.know(["sheet", "rows", "columns"], op)
             .Freeze(FrozenPart { sheet: f.text(v, "sheet"), rows: f.count_or_zero(v, "rows"), columns: f.count_or_zero(v, "columns") })
         }
         "auto_filter" => {
-            f.know(v, ["range", "sheet", "remove", "columns"], op)
+            f.know(["range", "sheet", "remove", "columns"], op)
             .AutoFilter(FilterChange {
                 range: f.text(v, "range")
                 sheet: f.text(v, "sheet")
@@ -942,24 +960,23 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "add_table" => {
-            f.know(v, ["range", "sheet", "name", "style"], op)
+            f.know(["range", "sheet", "name", "style"], op)
             .AddTable(NewTable { cells: f.cells(v), name: f.text(v, "name"), style: f.text(v, "style") })
         }
         "resize_table" => {
-            f.know(v, ["name", "range"], op)
+            f.know(["name", "range"], op)
             .ResizeTable(TableSize { name: f.need_text(v, "name"), range: f.need_text(v, "range") })
         }
         "add_table_rows" => {
-            f.know(v, ["name", "at", "count", "push"], op)
+            f.know(["name", "at", "count", "push"], op)
             .AddTableRows(TableRows { name: f.need_text(v, "name"), at: f.count(v, "at"), count: f.count(v, "count"), push: f.is_on(v, "push") })
         }
         "delete_table_rows" => {
-            f.know(v, ["name", "at", "count"], op)
+            f.know(["name", "at", "count"], op)
             .DeleteTableRows(TableRows { name: f.need_text(v, "name"), at: .Some(f.need_whole(v, "at", U32).to_u32()), count: f.count(v, "count") })
         }
         "change_table" => {
             f.know(
-                v
                 ["name", "new_name", "style", "row_stripes", "column_stripes", "first_column", "last_column", "filter_button", "totals", "column_totals", "header_row"]
                 op
             )
@@ -978,23 +995,23 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "add_table_column" => {
-            f.know(v, ["name", "at", "header"], op)
+            f.know(["name", "at", "header"], op)
             .AddTableColumn(NewTableColumn { name: f.need_text(v, "name"), at: f.count(v, "at"), header: f.text(v, "header") })
         }
         "delete_table_column" => {
-            f.know(v, ["name", "column"], op)
+            f.know(["name", "column"], op)
             .DeleteTableColumn(TableColumnName { name: f.need_text(v, "name"), column: f.need_text(v, "column") })
         }
         "rename_table_column" => {
-            f.know(v, ["name", "column", "new_name"], op)
+            f.know(["name", "column", "new_name"], op)
             .RenameTableColumn(ColumnNaming { name: f.need_text(v, "name"), column: f.need_text(v, "column"), new_name: f.need_text(v, "new_name") })
         }
         "delete_table" => {
-            f.know(v, ["name"], op)
+            f.know(["name"], op)
             .DeleteTable(f.need_text(v, "name"))
         }
         "conditional_format" => {
-            f.know(v, ["range", "sheet", "rule", "format", "stop", "priority"], op)
+            f.know(["range", "sheet", "rule", "format", "stop", "priority"], op)
             let cells = f.cells(v)
             let rule: Condition = .Errors { without: false }
             if f.need(v, "rule") { if v.get_view("rule") is .Some(found) {
@@ -1008,7 +1025,7 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "change_conditional_format" => {
-            f.know(v, ["sheet", "number", "range", "rule", "format", "stop", "priority"], op)
+            f.know(["sheet", "number", "range", "rule", "format", "stop", "priority"], op)
             let rule = some_value(v, "rule")
             if rule is .Some(own) { if !own.is_object() { f.note("rule", wrong_type(own, "a rule")) } }
             .ChangeConditionalFormat(ConditionChange {
@@ -1017,12 +1034,12 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "delete_conditional_format" => {
-            f.know(v, ["sheet", "number"], op)
+            f.know(["sheet", "number"], op)
             .DeleteConditionalFormat(f.condition_place(v))
         }
         "validation" => .Validation(check_from(v)?)
         "define_name" => {
-            f.know(v, ["name", "refers_to", "sheet", "hidden", "comment"], op)
+            f.know(["name", "refers_to", "sheet", "hidden", "comment"], op)
             .DefineName(NameChange {
                 name: f.need_text(v, "name")
                 refers_to: f.text(v, "refers_to")
@@ -1032,11 +1049,11 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             })
         }
         "delete_name" => {
-            f.know(v, ["name", "sheet"], op)
+            f.know(["name", "sheet"], op)
             .DeleteName(NamePlace { name: f.need_text(v, "name"), sheet: f.text(v, "sheet") })
         }
         "link" => {
-            f.know(v, ["range", "sheet", "address", "text", "tip"], op)
+            f.know(["range", "sheet", "address", "text", "tip"], op)
             .Link(LinkChange { cells: f.cells(v), address: f.text_or_null(v, "address"), text: f.text(v, "text"), tip: f.text(v, "tip") })
         }
         "page_setup" => .PageSetup(page_from(v)?)

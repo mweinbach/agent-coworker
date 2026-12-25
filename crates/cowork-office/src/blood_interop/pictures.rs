@@ -168,7 +168,7 @@ fn expect_picture(name: &str, bytes: &[u8]) -> ImageData {
 
 /// How two PNGs differ. Processors round the powers and curves of filters differently, so a color may be
 /// off by [`ROUNDING`].
-fn pixels_differ(kept: &[u8], made: &[u8]) -> Option<String> {
+pub(super) fn pixels_differ(kept: &[u8], made: &[u8]) -> Option<String> {
     const ROUNDING: u8 = 2;
     let (Ok(kept), Ok(made)) = (ImageData::decode(kept), ImageData::decode(made)) else {
         return Some("One of them is no picture".to_owned());

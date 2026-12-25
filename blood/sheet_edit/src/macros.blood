@@ -16,8 +16,8 @@ pub struct MacroChange {
 }
 
 fn macros_from(v: std.json.Value) -> MacroChange fails { Error } {
-    let f = Faults {}
-    f.know(v, ["changes", "password"], ["op"])
+    let f = Faults.of(v)
+    f.know(["changes", "password"], ["op"])
     let changes: Vec<vba_projects.CodeChange> = []
     if v.get_view("changes") is .Some(list) {
         let read: Result<Vec<vba_projects.CodeChange>, vba_projects.Error> = try vba_projects.read_changes(list)

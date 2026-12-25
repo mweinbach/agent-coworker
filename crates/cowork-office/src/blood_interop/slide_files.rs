@@ -846,6 +846,10 @@ mod slides {
 
         #[test]
         fn charts() {
+            // The words of a chart take the room that the fonts of this computer give them.
+            if FontBook::shared().face("Arial", false, false).family != "Arial" {
+                return;
+            }
             let deck = sample();
             let chain = deck.chain("ppt/slides/charts.xml").expect("a slide");
             let sources: Map<String, Value> = serde_json::from_str(CHARTS).expect("charts");

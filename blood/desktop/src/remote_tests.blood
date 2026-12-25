@@ -241,6 +241,8 @@ test "Remote Access uploads the synthetic invitation and releases the transient 
     provide { std.sys.Host, ui.WindowHost } {
         let w = ui.Window.open(820.0,700.0,"Test",.Dark,.Headless { scale: .Scale1x })
         defer w.close()
+        // A build for Linux without a graphics library has no windows. macOS always has them.
+        if !w.is_open() && std.os.target() is .Linux { return }
         assert w.is_open()
         let a = RemoteAccess { showing: true }
         a.accept(.Pairing { code: std.Redacted.new("cowork-pair://synthetic"), expires_ms: 900 },0)

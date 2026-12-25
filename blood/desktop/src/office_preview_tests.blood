@@ -295,6 +295,8 @@ test "native page texture is uploaded, reused at fit and zoom, and released on r
             let w = ui.Scene.open<Msg>(4096,width,height)
             let host = ui.Window.open(width,height,"Test",.Dark,.Headless { scale: .Scale1x })
             defer host.close()
+            // A build for Linux without a graphics library has no windows. macOS always has them.
+            if !host.is_open() && std.os.target() is .Linux { return }
             assert host.is_open()
             s.images(mut host)
             assert !s.preview.image_id.is_none() && s.preview.image.is_none() && !s.has_images()

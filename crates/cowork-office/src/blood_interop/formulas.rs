@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 
 use std::fmt::Write;
 
-use super::expect;
+use super::{expect, expect_near};
 use crate::sheets::formula::parse::parse;
 use crate::sheets::formula::rewrite::{
     Reader, Relocation, Shift, anchored_shift, copy_shift, delete_sheet, from_file, has_relative,
@@ -556,7 +556,7 @@ fn functions() {
         add(&many);
         all.push(json!({"name": name, "cases": cases}));
     }
-    expect(AREA, "functions.json", lines(&all));
+    expect_near(AREA, "functions.json", &lines(&all), 1e-13, 1e-13);
 }
 
 const NUMBERS: &[&str] = &[

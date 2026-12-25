@@ -176,18 +176,24 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let slide_answers = std.sync.Channel.new<SlideAnswer>(32)
         defer slide_asks.release()
         defer slide_answers.release()
+        let show_asks = std.sync.Channel.new<ShowAsk>(32)
+        let show_frames = std.sync.Channel.new<ShowFrame>(4)
+        defer show_asks.release()
+        defer show_frames.release()
         let places = font_places()
         scope {
             let processor = fork { background(inputs,results) }
             let io = fork { worker.run(options) }
             let desk = fork { slides_worker(places,slide_asks,slide_answers) }
+            let projector = fork { show_worker(show_asks,show_frames) }
             while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if s.slides.owed > 0 { 5 } else if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                r.set_idle_wait_ms(if s.slides.show.kind != .Off { if s.slides.show.drawing { 2 } else { 12 } } else if s.slides.owed > 0 { 5 } else if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
                 if !r.next(mut s, shell, window, update) { s.quit = true; break }
                 let dirty = s.pump(worker)
                 if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
                 if s.slides_turn(slide_asks,slide_answers) { dirty = true }
+                if s.show_turn(show_asks,show_frames) { dirty = true }
                 let reflow = false
                 s.feed.settle()
                 if (s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || (!s.feed.rows.is_empty() && s.screen is .Chat)) && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
@@ -209,7 +215,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             results.close()
             slide_asks.close()
             slide_answers.close()
+            show_asks.close()
+            show_frames.close()
             desk.join_ok()
+            projector.join_ok()
             io.join_ok()
             processor.join_ok()
         }

@@ -83,6 +83,7 @@ fn Slides.place_picture(mut d: Slides, name: str, move bytes: Vec<u8>) {
 fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost, ui.desktop.Host } {
     if !s.slides.wants_window() { return false }
     let changed = s.slides.textures(mut win)
+    if std.mem.take(mut s.slides.show.screen) is .Some(on) && on != fills_screen(win) { ui.engine.Backend.fullscreen(mut win) }
     let scale = win.ui_scale().to_f64()
     if scale != s.slides.scale && scale > 0.0 { s.slides.scale = scale; changed = true }
     win.set_cursor(s.slides.pointer)
@@ -143,6 +144,16 @@ fn State.slides_turn(mut s: State, asks: std.sync.Channel<SlideAsk>, answers: st
     changed
 }
 
+/// Whether the window has the whole screen, which the user may have chosen.
+priv fn fills_screen(win: ui.Window) -> bool needs { ui.WindowHost } {
+    let .Some(display) = win.window_display() else { return false }
+    let size = win.pixel_size()
+    let r = display.frame_rect()
+    // Below a notch there is no window.
+    let notch = std.simd.f32x4.to_array(display.safe_insets)[1]
+    size.w.to_f32() >= r.w*display.scale-2.0 && size.h.to_f32() >= (r.h-notch)*display.scale-2.0
+}
+
 fn Slides.wants_window(d: Slides) -> bool { d.is_open() || !d.dropped.is_empty() }
 
 /// Uploads new pictures and frees those that nothing shows anymore.
@@ -157,6 +168,10 @@ fn Slides.textures(mut d: Slides, mut win: ui.Window) -> bool needs { ui.WindowH
             changed = true
         }
         d.view = .Some(own)
+    }
+    if std.mem.take(mut d.show.fresh) is .Some(pic) { d.show.image = win.replace_image(d.show.image,pic.rgba.view_of(),pic.width,pic.height); changed = true }
+    for row in mut d.gallery {
+        if std.mem.take(mut row.fresh) is .Some(pic) { row.image = win.replace_image(row.image,pic.rgba.view_of(),pic.width,pic.height); changed = true }
     }
     for t in mut d.thumbs {
         if std.mem.take(mut t.1.fresh) is .Some(pic) { t.1.image = win.replace_image(t.1.image,pic.rgba.view_of(),pic.width,pic.height); changed = true }

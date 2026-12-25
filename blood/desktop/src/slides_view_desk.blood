@@ -50,6 +50,8 @@ enum SlideAsk {
     Renew { bytes: Vec<u8> },
     /// The user wants to edit what its author marked as final or protected.
     Unguard,
+    /// Takes a slide apart for a show.
+    Scene { want: SceneWant },
     Close,
 }
 
@@ -98,6 +100,8 @@ enum SlideAnswer {
     Thumb { slide: str, stamp: u64, number: u64, hidden: bool, picture: Option<drawing.Picture> },
     Saved { bytes: Vec<u8>, mark: u64, name: str },
     Renewed(DeckFacts),
+    /// The slide for a player, and its pictures for a [[Projector]].
+    Scene { scene: SlideScene, parts: Option<SceneParts> },
     Closed,
 }
 
@@ -125,6 +129,7 @@ struct SlideDesk {
     count: u64 = 1,
     clip: Option<slide_edit.Clip> = .None,
     clip_token: u64 = 0,
+    scenes: u64 = 0,
     today: str = "",
     now: str = "",
 }
@@ -443,6 +448,10 @@ fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) 
             o.ed.deck.unguard()?
             o.settle(mut d.count,[])?
             .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] }
+        }
+        .Scene { want } => {
+            let (scene,parts) = d.scene(mut o,want)
+            .Scene { scene, parts }
         }
         _ => fail office_files.Error { message: "No presentation is open." }
     }

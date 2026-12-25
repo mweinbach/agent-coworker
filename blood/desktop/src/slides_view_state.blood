@@ -70,6 +70,9 @@ struct Slides {
     clip: SlidesClip = SlidesClip {},
     focus: SlidesFocus = .Stay,
     motion: SlideMotion = SlideMotion {},
+    show: SlideShow = SlideShow {},
+    /// Transitions side by side, for a scene.
+    gallery: Vec<GalleryRow> = [],
 }
 
 /// Where the keyboard goes next.
@@ -89,7 +92,8 @@ enum SlidesAction {
     ListWheel(f32), DragSlides { from: u64, to: Option<u64>, done: bool },
     NewSlide, NewSlideAs(str), SetLayout(str), SetSize(str), DuplicateSlides, DeleteSlides, HideSlides(bool), MoveSlide(bool), MoveSlides(u64),
     Undo, Redo,
-    MotionPanel, MotionColor(str), Present,
+    MotionPanel, MotionColor(str), Present, Rehearse(SceneMoves),
+    Show(ShowStep),
     /// A right click on the slide, and one on a slide in the list.
     ShapeMenu(ui.InputEvent), SlideMenu { index: u64, x: f32, y: f32 },
     Stage(ui.InputEvent),
@@ -184,7 +188,7 @@ fn Slides.keep_notes(mut d: Slides) {
 
 fn SlidesAction.waits(a: SlidesAction) -> bool {
     match a {
-        .ListWheel(_) | .Zoom(_) | .DragSlides { .. } | .File(_) | .NotesText(_) | .NotesComposing { .. } | .NotesKey { .. }
+        .Show(_) | .ListWheel(_) | .Zoom(_) | .DragSlides { .. } | .File(_) | .NotesText(_) | .NotesComposing { .. } | .NotesKey { .. }
             | .NotesPress { .. } | .NotesDrag(_) | .NotesUp | .NotesTo { .. } | .NotesRow(_) => false
         .Stage(e) => !(e.kind is .Wheel { .. } | .Leave | .Mods)
         _ => true
@@ -218,7 +222,7 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
     // A command from a menu needs the words that were typed before it.
     if a is .Run { .. } | .Arrange(_) | .Order(_) | .Group | .Ungroup | .Duplicate | .AddShape(_) | .AddLine(_) | .AddText | .AddTable | .AddChart(_)
         | .Paint { .. } | .TurnRight | .NewSlide | .NewSlideAs(_) | .SetLayout(_) | .SetSize(_) | .CopySlides(_) | .DuplicateSlides | .DeleteSlides | .HideSlides(_) | .MoveSlide(_) | .MoveSlides(_) | .Pick { .. }
-        | .Extend(_) | .Choose(_) | .Go(_) | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete {
+        | .Extend(_) | .Choose(_) | .Go(_) | .Undo | .Redo | .Copy(_) | .PastedPicture(_) | .PastedFiles(_) | .Delete | .Present {
         if !d.finish(a.clone()) { return }
     }
     match move a {
@@ -290,7 +294,9 @@ priv fn Slides.do(mut d: Slides, move a: SlidesAction) {
         .ChooseMedia => d.clip.choose_media = true
         .MotionPanel => d.motion.open = !d.motion.open
         .MotionColor(_) => {}
-        .Present => {}
+        .Present => d.begin_show()
+        .Rehearse(moves) => d.rehearse(moves)
+        .Show(step) => d.show.steps.push(step)
         .ShapeMenu(e) => d.stage_event(move e)
         .SlideMenu { index, .. } => { if !(index < d.facts.slides.len() && d.is_picked(d.facts.slides[index].id)) { d.go_to(index); d.picked = [] }; d.selected = [] }
         .Zoom(step) => d.zoom_by(step)
@@ -571,6 +577,7 @@ fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
     if d.skip > 0 { d.skip -= 1; return }
     match move answer {
         .Drawn(view) => { d.drawing = false; d.take_view(move view); return }
+        .Scene { scene, parts } => { d.take_scene(move scene,move parts); return }
         .Thumb { slide, stamp, number, picture, .. } => {
             d.asked_thumbs = [id.clone() for id in d.asked_thumbs if id != slide]
             d.take_thumb(slide,stamp,number,move picture)
@@ -691,7 +698,7 @@ fn Slides.fit(d: Slides, w: f64, h: f64) -> (f64,f64,f64) {
 }
 
 /// Pixels of the picture. Steps keep a window resize from drawing it again at every point.
-priv fn Slides.pixels(d: Slides) -> u64 {
+fn Slides.pixels(d: Slides) -> u64 {
     let (_,_,z) = d.fit(d.stage.0.to_f64(),d.stage.1.to_f64())
     let wide = std.f64.ceil(d.facts.w*z*d.scale/64.0)*64.0
     std.f64.clamp(wide,320.0,3840.0).to_u64()

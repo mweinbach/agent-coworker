@@ -16,6 +16,8 @@ slides-old
 slides-guarded
 slides-locked
 slides-problem
+slides-show
+slides-transitions
 """
 
 priv const REVIEW_DECK: str = r#"{"theme":"clean","title":"Third quarter review","slides":[
@@ -36,13 +38,25 @@ fn State.slides_scene(mut s: State, name: str) -> bool {
     true
 }
 
-/// Answers what the editor asks until it has nothing left to ask.
-fn State.answer_slides(mut s: State, mut desk: SlideDesk) needs { drawing_fonts.FontFiles, std.sys.Fs } {
+/// What the other threads do in the app.
+struct SlideStand {
+    desk: SlideDesk, projector: Projector, now: f64 = 0.0,
+    /// The transitions to show, with commas between them, each with a direction or without. An empty list means all of them.
+    transitions: str = "",
+}
+
+fn SlideStand.new(move book: drawing_fonts.FontBook) -> SlideStand { SlideStand { desk: SlideDesk.new(move book), projector: Projector.new() } }
+
+/// Answers what the editor and its show ask until they have nothing left to ask.
+fn State.answer_slides(mut s: State, mut stand: SlideStand) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
     for _ in 0..200 {
         s.slides.refresh()
+        let _ = s.slides.play(stand.now)
         let asks = std.mem.take(mut s.slides.outbox)
-        if asks.is_empty() { return }
-        for ask in move asks { s.slides.accept(desk.answer(move ask)) }
+        let frames = std.mem.take(mut s.slides.show.outbox)
+        if asks.is_empty() && frames.is_empty() { return }
+        for ask in move asks { s.slides.accept(stand.desk.answer(move ask)) }
+        for ask in move frames { if stand.projector.answer(move ask) is .Some(frame) { s.slides.take_frame(frame) } }
     }
 }
 
@@ -52,19 +66,20 @@ fn review_deck(move book: drawing_fonts.FontBook) -> slide_edit.Editor needs { d
     slide_edit.create(outline,slide_edit.Files.new(),drawer,"2026-10-05T09:00:00Z")?.editor
 }
 
-fn State.fill_slides_scene(mut s: State, name: str, mut desk: SlideDesk) needs { drawing_fonts.FontFiles, std.sys.Fs } {
+fn State.fill_slides_scene(mut s: State, name: str, mut stand: SlideStand) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
     if !s.slides.is_open() || name is "slides-locked" | "slides-problem" { return }
-    let ed = review_deck(desk.book.clone()) catch { office_files.Error { message, .. } => { s.slides.error = message; return } }
+    let ed = review_deck(stand.desk.book.clone()) catch { office_files.Error { message, .. } => { s.slides.error = message; return } }
     s.slides.file.loading = true
     s.slides.owed += 1
     s.slides.waiting += 1
-    s.slides.accept(desk.take(move ed,[],false))
+    s.slides.accept(stand.desk.take(move ed,[],false))
     s.slides.go_to(1)
-    s.answer_slides(mut desk)
+    s.answer_slides(mut stand)
+    if name == "slides-transitions" { s.slides.fill_gallery(mut stand); return }
     s.pose_slides(name)
-    s.answer_slides(mut desk)
+    s.answer_slides(mut stand)
     s.finish_slides_pose(name)
-    s.answer_slides(mut desk)
+    s.answer_slides(mut stand)
 }
 
 priv fn Slides.pick_text(mut d: Slides) {
@@ -92,6 +107,7 @@ priv fn State.pose_slides(mut s: State, name: str) {
         }
         "slides-picked" => s.slides.act(.Pick { index: 3, through: true })
         "slides-notices" => s.slides.act(.AddShape("star5"))
+        "slides-show" => s.slides.act(.Present)
         "slides-old" => s.slides.file.old = .Some(OldSlides { notes: ["Two drawings became pictures."], has_macros: true })
         _ => {}
     }
@@ -118,4 +134,68 @@ priv fn State.finish_slides_pose(mut s: State, name: str) {
     }
     if name == "slides-fill" { s.popup = Popup { key: "fill", at: ui.Rect.new(703.0,98.0,28.0,26.0), card: .Slides(.Fill), width: 234.0 } }
     if menu is .Some((key,x,y,items)) { s.popup = Popup { key, at: ui.Rect.new(x,y,if key.starts_with("context") { 0.0 } else { 28.0 },if key.starts_with("context") { 0.0 } else { 26.0 }), items } }
+}
+
+// Every transition at a few moments, side by side
+
+const MOMENTS: [f64; 5] = [0.1,0.3,0.5,0.7,0.9]
+const GALLERY_WIDTH: u64 = 230
+
+struct GalleryRow { name: str, image: ui.ImageId = ui.ImageId.none(), fresh: Option<Canvas> = .None }
+
+/// Fills the gallery with the first form of each transition.
+priv fn Slides.fill_gallery(mut d: Slides, mut stand: SlideStand) needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    d.show.width = GALLERY_WIDTH.to_f64()
+    let wanted: Vec<str> = [name.trim() for name in stand.transitions.split(",") if name.trim() != ""]
+    for info in slide_motion.transitions() {
+        if info.name == "none" || info.name == "random" { continue }
+        let directions: Vec<str> = if info.directions.is_empty() { [""] } else { info.directions.clone() }
+        for i in 0..directions.len() {
+            let name = "${info.name} ${directions[i]}".trim()
+            if if wanted.is_empty() { i > 0 } else { !wanted.contains(name) && !wanted.contains(info.name) } { continue }
+            let op = slide_op("set_transition",d.facts.slides[1].id,[("type",loose.text(info.name))])
+            if directions[i] != "" { add_fields(mut op,[("direction",loose.text(directions[i]))]) }
+            d.run([slide_op("set_background",d.facts.slides[1].id,[("fill",loose.text("F6D9B8"))]),op])
+            let asks = std.mem.take(mut d.outbox)
+            for ask in move asks { d.accept(stand.desk.answer(move ask)) }
+            d.gallery.push(GalleryRow { name, fresh: .Some(d.gallery_strip(mut stand)) })
+        }
+    }
+}
+
+/// The way from the first slide to the second.
+priv fn Slides.gallery_strip(mut d: Slides, mut stand: SlideStand) -> Canvas needs { drawing_fonts.FontFiles, std.sys.Fs, std.tasks.Tasks } {
+    let player = SlidePlayer {}
+    for i in 0..2u64 {
+        let want = d.scene_want(i,.All)
+        want.width = GALLERY_WIDTH*3
+        let .Scene { scene, parts } = stand.desk.answer(.Scene { want }) else { return no_canvas() }
+        if parts is .Some(_) { let .Some(own) = move parts else { return no_canvas() }; let _ = stand.projector.answer(.Keep(own)) }
+        player.enter(scene,i == 0,0.0)
+    }
+    let long = if player.change is .Some(own) { own.duration } else { 1.0 }
+    let (gap,wide): (u64,u64) = (12,GALLERY_WIDTH*2)
+    let high = std.f64.round(wide.to_f64()*d.facts.h/d.facts.w).to_u64()
+    let out = Canvas.clear(0,0,(wide+gap)*5-gap,high)
+    for i in 0..5u64 {
+        let .Some(want) = player.want(MOMENTS[i]*long,wide) else { continue }
+        want.is_moving = false
+        let .Some(frame) = stand.projector.answer(.Frame(want)) else { continue }
+        if frame.picture is .Some(pic) { out.put(pic,drawing.Transform.translate(((wide+gap)*i).to_f64(),0.0),1.0) }
+    }
+    out
+}
+
+fn slides_gallery(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d: view Slides = s.slides
+    let high = GALLERY_WIDTH.to_f32()*(d.facts.h/d.facts.w).to_f32()
+    v.col("slides-gallery",ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0), style: fill(mut v,p.bg) }) { mut v =>
+        for i in 0..d.gallery.len() {
+            let row: view GalleryRow = d.gallery[i]
+            v.col_ix(i,ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                caption(mut v,"name",row.name,p.dim,12.0,0,false)
+                v.image("frames",ui.Size { w: 1174.0, h: high },row.image)
+            }
+        }
+    }
 }

@@ -21,6 +21,8 @@ priv fn draw_page(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
+    if !s.slides.gallery.is_empty() { slides_gallery(s,mut v,p); return }
+    if s.showing_slides() && s.slides.is_showing() { show_page(s,mut v); return }
     workspace_shell(s,mut v,p)
 }
 

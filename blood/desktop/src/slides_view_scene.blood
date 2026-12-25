@@ -1,0 +1,214 @@
+/// A slide in finished pictures, ready to move. The desk makes them, since that takes a moment, and a [[Projector]] shows them.
+namespace desktop
+
+/// Pictures of one slide together, in areas of the slide. More are drawn less sharp.
+const MAX_SCENE_AREA: f64 = 6.0
+/// Shapes that grow are drawn larger, up to this many times.
+const MAX_SCENE_GROWTH: f64 = 3.0
+const MAX_SCENE_SIDE: u64 = 4096
+
+/// Which of its movements a slide shows. An animation is a line in the list of them, counted from 1.
+@derive(Copy,Eq)
+enum SceneMoves { All, Transition, Animation(u64) }
+
+@derive(Eq)
+struct SceneBefore { slide: str, stamp: u64, number: u64 }
+
+/// Which slide is wanted. Two equal wants look the same.
+@derive(Eq)
+struct SceneWant {
+    slide: str,
+    /// Changes whenever the slide does.
+    stamp: u64,
+    number: u64,
+    /// Pixels.
+    width: u64,
+    /// The slide before it, whose shapes a morph starts from.
+    before: Option<SceneBefore> = .None,
+    moves: SceneMoves = .All,
+}
+
+/// A shape that takes clicks in a show, for a trigger or because it is a video or sound.
+struct SceneSpot { shape: str, name: str, actor: u64, is_media: bool }
+
+/// What a player has to know of a slide.
+struct SlideScene {
+    id: u64,
+    want: SceneWant,
+    width: f64 = 16.0, height: f64 = 9.0,
+    timeline: slide_motion.Timeline = slide_motion.Timeline {},
+    transition: Option<slide_motion.Transition> = .None,
+    spots: Vec<SceneSpot> = [],
+}
+
+/// Pictures for a transition that moves only what is on the slides.
+struct SplitScene { new: Canvas, new_ground: Canvas, old_ground: Option<Canvas> = .None }
+
+/// The pictures of a slide.
+struct SceneParts {
+    id: u64,
+    pieces: SlidePieces,
+    /// The slide before with every shape by itself, when the transition needs that.
+    from: Option<SlidePieces> = .None,
+    pairs: Vec<MorphPair> = [],
+    split: Option<SplitScene> = .None,
+    spots: Vec<SceneSpot> = [],
+}
+
+/// Any number, for the choice of a random transition.
+priv fn seed_of(words: str) -> u64 {
+    let sum: u32 = 2_166_136_261
+    for b in std.bytes.of_str(words) { sum = std.u32.wrapping_mul(sum ^ b.to_u32(),16_777_619) }
+    sum.to_u64()
+}
+
+priv fn area_of(r: drawing.Rect) -> f64 { std.f64.max(r.w,0.0)*std.f64.max(r.h,0.0) }
+
+priv fn layer_area(layer: slide_shows.Layer) -> f64 {
+    let sum = area_of(layer.rect)
+    for own in layer.looks { sum += area_of(own.rect) }
+    for bit in layer.bits { sum += area_of(bit.rect); for own in bit.looks { sum += area_of(own.rect) } }
+    sum
+}
+
+/// How much smaller pictures have to be when they cover this much together.
+priv fn thrift(total: f64, slide: f64) -> f64 { std.f64.min(std.f64.sqrt(slide*MAX_SCENE_AREA/std.f64.max(total,1.0)),1.0) }
+
+priv fn growth_of(timeline: slide_motion.Timeline, shape: str) -> f64 {
+    let most: f64 = 1.0
+    for place in timeline.effects() { if timeline.effect(place) is .Some(own) && own.shape == shape { most = std.f64.max(most,own.growth()) } }
+    std.f64.min(most,MAX_SCENE_GROWTH)
+}
+
+fn no_canvas() -> Canvas { Canvas { width: 0, height: 0, rgba: [] } }
+
+priv fn SlideDesk.canvas(mut d: SlideDesk, mut drawer: slide_layout.Drawer, page: drawing.Page, scale: f64) -> Canvas needs { drawing_fonts.FontFiles } {
+    if page.ops.is_empty() && page.background.a == 0 { return no_canvas() }
+    drawer.fonts.read_pictures(page.ops)
+    Canvas.of(d.raster.draw(page,drawer.pictures,drawer.fonts,drawing_raster.Options { scale, max_side: MAX_SCENE_SIDE }) catch { drawing_raster.Error { .. } => return no_canvas() })
+}
+
+priv fn SlideDesk.looks(mut d: SlideDesk, mut drawer: slide_layout.Drawer, looks: Vec<slide_shows.Look>, scale: f64) -> Vec<(drawing.Rect,Canvas)> needs { drawing_fonts.FontFiles } {
+    let out: Vec<(drawing.Rect,Canvas)> = []
+    for own in looks { out.push((own.rect,d.canvas(mut drawer,own.page,scale))) }
+    out
+}
+
+priv fn SlideDesk.sprite(mut d: SlideDesk, mut drawer: slide_layout.Drawer, layer: slide_shows.Layer, scale: f64) -> Sprite needs { drawing_fonts.FontFiles } {
+    let out = Sprite { rect: layer.rect, frame: layer.frame, picture: d.canvas(mut drawer,layer.page,scale), looks: d.looks(mut drawer,layer.looks,scale) }
+    for bit in layer.bits { out.bits.push(Sprite { rect: bit.rect, frame: bit.frame, picture: d.canvas(mut drawer,bit.page,scale), looks: d.looks(mut drawer,bit.looks,scale) }) }
+    out
+}
+
+/// Draws the pieces of a slide.
+priv fn SlideDesk.pieces(mut d: SlideDesk, mut drawer: slide_layout.Drawer, stage: slide_shows.Stage, width: u64) -> SlidePieces needs { drawing_fonts.FontFiles } {
+    let full = width.to_f64()/std.f64.max(stage.width,1.0)
+    let total: f64 = 0.0
+    for layer in stage.stills { total += layer_area(layer) }
+    for actor in stage.actors {
+        let growth = growth_of(stage.timeline,actor.shape.id)
+        for layer in actor.layers { total += layer_area(layer)*growth*growth }
+    }
+    let scale = full*thrift(total,stage.width*stage.height)
+    let out = SlidePieces { width: stage.width, height: stage.height, order: stage.pieces.clone(), stills: [], actors: [], poses: slide_shows.Poses.of(stage), timeline: stage.timeline.clone() }
+    // The slide itself stays sharp.
+    for i in 0..stage.stills.len() { out.stills.push(d.sprite(mut drawer,stage.stills[i],if i == 0 { full } else { scale })) }
+    for actor in stage.actors {
+        let own = scale*growth_of(stage.timeline,actor.shape.id)
+        let layers: Vec<Sprite> = []
+        for layer in actor.layers { layers.push(d.sprite(mut drawer,layer,own)) }
+        out.actors.push(SlideActor { shape: actor.shape.id.clone(), rotation: actor.shape.placed.rotation, body: actor.shape.placed.rect, frame: actor.frame, area: around(layers,actor.frame), layers })
+    }
+    out
+}
+
+/// The box around pictures.
+priv fn around(layers: Vec<Sprite>, frame: drawing.Rect) -> drawing.Rect {
+    if layers.is_empty() { return frame }
+    let r = layers[0].rect
+    let (x0,y0,x1,y1) = (r.x,r.y,r.x+r.w,r.y+r.h)
+    for own in layers {
+        x0 = std.f64.min(x0,own.rect.x)
+        y0 = std.f64.min(y0,own.rect.y)
+        x1 = std.f64.max(x1,own.rect.x+own.rect.w)
+        y1 = std.f64.max(y1,own.rect.y+own.rect.h)
+    }
+    drawing.Rect.new(x0,y0,x1-x0,y1-y0)
+}
+
+/// Takes a slide apart for a show. One that can't be read stays dark.
+fn SlideDesk.scene(mut d: SlideDesk, mut o: OpenDeck, want: SceneWant) -> (SlideScene,Option<SceneParts>) needs { drawing_fonts.FontFiles } {
+    d.scenes += 1
+    let id = d.scenes
+    let made = try d.take_apart(mut o,want,id)
+    match move made {
+        .Ok((scene,parts)) => (scene,.Some(parts))
+        .Err(_) => (SlideScene { id, want: want.clone() },.None)
+    }
+}
+
+priv fn SlideDesk.take_apart(mut d: SlideDesk, mut o: OpenDeck, want: SceneWant, id: u64) -> (SlideScene,SceneParts) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let .Some((part,_)) = o.part_of(want.slide) else { fail office_files.Error { message: "The slide is gone." } }
+    let chain = o.ed.deck.chain(part)?
+    // A random transition is another one for every show.
+    let seed = seed_of("${d.now} ${want.slide} ${want.stamp}")
+    let found = slide_motion.Motion.of(o.ed.deck,chain).transition
+    let kind: Option<slide_motion.TransitionKind> = if want.moves is .Animation(_) { .None } else if found is .Some(own) && own.kind is .Some(k) { .Some(k.settled(seed)) } else { .None }
+    let by: Option<slide_motion.MorphBy> = if kind is .Some(.Morph(way)) { .Some(way) } else { .None }
+    let splits = kind is .Some(.Shade(own)) && own.kind.moves_content()
+    let old: Option<slide_shows.Stage> = .None
+    if want.before is .Some(before) && (by.is_some() || splits) && o.part_of(before.slide) is .Some((part,_)) {
+        old = .Some(slide_shows.Stage.of(mut o.ed.drawer,mut o.ed.deck,part,before.number,.Everything)?)
+    }
+    let stage = slide_shows.Stage.of(mut o.ed.drawer,mut o.ed.deck,part,want.number,if by.is_some() && old.is_some() { .Everything } else { .Moving })?
+    if stage.transition is .Some(_) {
+        let .Some(own) = std.mem.take(mut stage.transition) else { fail office_files.Error { message: "" } }
+        own.kind = kind
+        stage.transition = .Some(own)
+    }
+    match want.moves {
+        .All => {}
+        .Transition => stage.timeline = slide_motion.Timeline {}
+        .Animation(n) => { stage.timeline = stage.own.only(n); stage.transition = .None }
+    }
+    let spots: Vec<SceneSpot> = []
+    for i in 0..stage.actors.len() {
+        let shape: view slide_layout.ShapeBox = stage.actors[i].shape
+        let is_media = stage.media.find_index { m => m.shape == shape.id }.is_some()
+        let starts = stage.timeline.triggers.find_index { t => t.cause.is_click_on(shape.id) }.is_some()
+        if is_media || starts { spots.push(SceneSpot { shape: shape.id.clone(), name: shape.name.clone(), actor: i, is_media }) }
+    }
+    let scale = want.width.to_f64()/std.f64.max(stage.width,1.0)
+    let scene = SlideScene { id, want: want.clone(), width: stage.width, height: stage.height, timeline: stage.timeline.clone(), transition: stage.transition.clone(), spots: spots.clone() }
+    // The drawer forgets pictures when there are too many. Then the shapes don't travel, and the slides fade.
+    let old = if old is .Some(own) && !own.has_pictures(o.ed.drawer) { Option<slide_shows.Stage>.None } else { old }
+    let pairs: Vec<MorphPair> = []
+    if by is .Some(way) && old is .Some(own) {
+        let found = own.morph(stage,way,o.ed.drawer)
+        let total: f64 = 0.0
+        for pair in found { for passage in pair.passages { for look in passage.looks { total += area_of(look.rect) } } }
+        let scale = scale*thrift(total,stage.width*stage.height)
+        for pair in found {
+            let passages: Vec<MorphPassage> = []
+            for passage in pair.passages {
+                let pictures: Vec<Canvas> = []
+                for look in passage.looks { pictures.push(d.canvas(mut o.ed.drawer,look.page,scale)) }
+                passages.push(MorphPassage { way: passage.clone(), pictures })
+            }
+            pairs.push(MorphPair { from: pair.from, to: pair.to, passages })
+        }
+    }
+    let pieces = d.pieces(mut o.ed.drawer,stage,want.width)
+    let from: Option<SlidePieces> = .None
+    let old_ground: Option<Canvas> = .None
+    if old is .Some(own) {
+        if splits { old_ground = .Some(d.canvas(mut o.ed.drawer,own.opening(.Background),scale)) }
+        from = .Some(d.pieces(mut o.ed.drawer,own,want.width))
+    }
+    let split: Option<SplitScene> = .None
+    if splits {
+        let apart = slide_shows.Stage.of(mut o.ed.drawer,mut o.ed.deck,part,want.number,.Everything)?
+        split = .Some(SplitScene { new: d.canvas(mut o.ed.drawer,apart.opening(.Content),scale), new_ground: d.canvas(mut o.ed.drawer,apart.opening(.Background),scale), old_ground })
+    }
+    (scene,SceneParts { id, pieces, from, pairs, split, spots })
+}

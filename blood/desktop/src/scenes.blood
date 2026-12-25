@@ -178,7 +178,7 @@ priv fn scene_args(args: [str]) -> Option<Selection> {
     .Some(select)
 }
 
-fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost } {
+fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, std.tasks.Tasks } {
     if args.len == 1 && args[0] == "--list-scenes" {
         if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(scene_names(),"\n")}\n"))).is_err() { return 2 }
         return 0
@@ -188,11 +188,12 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     provide { system_fonts.Files } { show_scene(sel) }
 }
 
-priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, drawing_fonts.FontFiles } {
+priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, drawing_fonts.FontFiles, std.tasks.Tasks } {
     let s = fixture(sel.scene)
     if sel.scene != "light" { s.dark = sel.dark }
     s.resolve_fixture_jobs()
-    let desk = SlideDesk.new(if s.slides.is_open() { drawing_fonts.FontBook.new(system_fonts.list(font_places())) } else { drawing_fonts.FontBook.bundled_only() })
+    let desk = SlideStand.new(if s.slides.is_open() { drawing_fonts.FontBook.new(system_fonts.list(font_places())) } else { drawing_fonts.FontBook.bundled_only() })
+    desk.transitions = std.sys.Env.var("COWORK_SCENE_TRANSITIONS") ?? ""
     s.fill_slides_scene(sel.scene,mut desk)
     s.feed.settle()
     if sel.time { return benchmark(mut s,sel) }
@@ -652,7 +653,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
 
 /// Sample both responsive breakpoints offline. Each stage goes through the
 /// production renderer, native semantic projection and ordinary draw function.
-priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let count: u64 = 0
     let faults: u64 = 0
     for name in scene_names() {
@@ -660,7 +661,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let state = fixture(name)
             state.resolve_fixture_jobs()
             state.feed.settle()
-            let desk = SlideDesk.new(drawing_fonts.FontBook.bundled_only())
+            let desk = SlideStand.new(drawing_fonts.FontBook.bundled_only())
             provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.fill_slides_scene(name,mut desk) }
             let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
             let host = ui.FakeShell {}

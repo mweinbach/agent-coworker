@@ -85,6 +85,7 @@ fn State.open_slides(mut s: State, move path: str) {
 
 /// Empties the editor. Answers about the deck before don't count anymore.
 fn Slides.reset(mut d: Slides, path: str) {
+    d.end_show()
     let old = std.mem.replace(mut d,Slides {})
     d.skip = old.owed
     d.owed = old.owed
@@ -96,6 +97,7 @@ fn Slides.reset(mut d: Slides, path: str) {
     d.list_h = old.list_h
     d.scale = old.scale
     d.clip = old.clip
+    d.show = old.show
     d.file.path = path.clone()
     d.post(.Close)
     d.skip += 1
@@ -222,7 +224,7 @@ fn SlidesAction.edits(a: SlidesAction) -> bool {
     match a {
         .Stage(e) => e.kind is .Text { .. } | .Composing { .. } | .Down { button: .Left, clicks: 2 }
             || e.kind is .Key { key, .. } && !(key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Tab | .Escape | .Char { .. })
-        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .CopySlides(false) | .MotionPanel | .Present | .ShapeMenu(_) | .SlideMenu { .. } | .Zoom(_) | .DismissError | .Escape
+        .SelectAll | .SelectNext(_) | .Choose(_) | .Pick { .. } | .Extend(_) | .Go(_) | .ListWheel(_) | .Copy(false) | .CopySlides(false) | .MotionPanel | .Present | .Rehearse(_) | .Show(_) | .ShapeMenu(_) | .SlideMenu { .. } | .Zoom(_) | .DismissError | .Escape
             | .NotesFocus(_) | .NotesPress { .. } | .NotesDrag(_) | .NotesUp | .NotesTo { .. } | .NotesRow(_) | .File(_) => false
         .NotesKey { key, .. } => key is .Backspace | .Delete | .Enter | .Space
         _ => true

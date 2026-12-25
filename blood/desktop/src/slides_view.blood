@@ -409,13 +409,16 @@ priv fn slide_stage(d: Slides, mut v: ui.View<Msg>, p: Paint) {
         placed(mut v,"slide",ox.to_f32(),oy.to_f32()) { mut v =>
             v.stack("paper",ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: paper }) { mut v =>
                 let image = if d.image_slide == d.current { d.image } else { d.thumb(d.current) }
+                if d.show.kind == .Rehearsal && !d.show.image.is_none() { v.image("rehearsal",size,d.show.image); return }
                 if image.is_none() { v.space() } else { v.image("picture",size,image) }
             }
         }
         let place = StagePlace { ox, oy, z, w, h }
-        if d.typing.is_some() { typing_marks(d,mut v,p,place) } else { selection_marks(d,mut v,p,place) }
+        if d.show.kind == .Rehearsal {} else if d.typing.is_some() { typing_marks(d,mut v,p,place) } else { selection_marks(d,mut v,p,place) }
     }
     v.on_input() { move e =>
+        // A click on a rehearsal only ends it.
+        if d.show.kind == .Rehearsal { return if e.kind is .Down { .. } { .Send(.Slides(.Show(.End))) } else { .Pass } }
         match e.kind {
             .Down { button: .Right, .. } => .Send(.Slides(.ShapeMenu(e)))
             // Without a drag, a move only matters when it changes the cursor.
@@ -634,6 +637,11 @@ fn Slides.place_words(d: Slides) -> str {
 /// Takes the sizes of the canvas and the list from what was laid out. Returns whether they changed.
 fn Slides.measured(mut d: Slides, scene: ui.Scene<Msg>) -> bool {
     let changed = false
+    if d.is_showing() && scene.rect_of(in_window("slides-show")) is .Some(r) && r.w >= 1.0 && r.h >= 1.0 {
+        let wide = std.f64.min(r.w.to_f64(),r.h.to_f64()*d.facts.w/d.facts.h)
+        if std.f64.abs(wide-d.show.width) >= 0.5 { d.show.width = wide; changed = true }
+        return changed
+    }
     if scene.rect_of(stage_key()) is .Some(r) && r.w >= 1.0 && r.h >= 1.0 && r.w < 16384.0 && r.h < 16384.0 {
         if std.f32.abs(r.w-d.stage.0) >= 0.5 || std.f32.abs(r.h-d.stage.1) >= 0.5 { d.stage = (r.w,r.h); d.keep_in_sight(); changed = true }
     }

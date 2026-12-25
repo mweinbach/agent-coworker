@@ -1,0 +1,150 @@
+/// Plays one slide after the other: the transition between them, then the animations.
+namespace desktop
+
+/// Without motion, one slide only fades into the next, and quickly.
+const STILL_FADE: f64 = 0.2
+
+/// A slide and how far it has been played.
+struct SlideAct { scene: SlideScene, playing: slide_motion.Playing }
+
+/// The transition that runs now.
+struct SlideChange {
+    id: u64,
+    /// The scene of the slide before. The first slide comes out of the dark.
+    from: Option<(u64,slide_motion.Playing)>,
+    kind: slide_motion.TransitionKind,
+    at: f64,
+    duration: f64,
+}
+
+/// A sound to play at a moment, or a video.
+struct SlideCue { at: f64, sound: Option<slide_motion.Sound> = .None, shape: str = "" }
+
+struct SlidePlayer {
+    act: Option<SlideAct> = .None,
+    change: Option<SlideChange> = .None,
+    /// When the slide was there completely.
+    arrived: f64 = 0.0,
+    is_still: bool = false,
+    cues: Vec<SlideCue> = [],
+    /// Something started or ran since the last frame, so its end has yet to be drawn.
+    has_run: bool = false,
+    changes: u64 = 0,
+}
+
+/// Brings a slide on screen: with its transition, or as it was when it was left.
+fn SlidePlayer.enter(mut p: SlidePlayer, scene: SlideScene, back: bool, now: f64) {
+    let playing = if back { slide_motion.Playing.finished(scene.timeline) } else { slide_motion.Playing.new() }
+    playing.is_still = p.is_still
+    let from: Option<(u64,slide_motion.Playing)> = if p.act is .Some(own) { .Some((own.scene.id,own.playing.clone())) } else { .None }
+    p.act = .Some(SlideAct { scene: scene.clone(), playing })
+    p.arrived = now
+    p.has_run = true
+    p.change = .None
+    if back { return }
+    if scene.transition is .Some(own) {
+        if own.sound is .Some(sound) { p.cues.push(SlideCue { at: now, sound: .Some(sound.clone()) }) }
+        if own.kind is .Some(kind) && own.duration > 0.0 {
+            p.changes += 1
+            p.change = .Some(SlideChange {
+                id: p.changes, from, at: now, kind: if p.is_still { .Fade { through_black: false } } else { kind },
+                duration: if p.is_still { std.f64.min(own.duration,STILL_FADE) } else { own.duration },
+            })
+            return
+        }
+    }
+    p.begin()
+}
+
+/// Starts what runs without a click.
+priv fn SlidePlayer.begin(mut p: SlidePlayer) {
+    if p.act is .Some(act) && act.scene.timeline.starts_itself { let _ = p.next(p.arrived) }
+}
+
+/// Starts the next step. Returns whether there was one.
+priv fn SlidePlayer.next(mut p: SlidePlayer, now: f64) -> bool {
+    let .Some(act) = std.mem.take(mut p.act) else { return false }
+    let step = act.playing.next(act.scene.timeline,now)
+    p.cue(act.scene.timeline,step,now)
+    p.act = .Some(act)
+    step.is_some()
+}
+
+/// Notes the sounds of a step.
+priv fn SlidePlayer.cue(mut p: SlidePlayer, timeline: slide_motion.Timeline, place: Option<slide_motion.StepPlace>, now: f64) {
+    let .Some(at) = place else { return }
+    let .Some(step) = timeline.step(at) else { return }
+    for effect in step.effects {
+        if effect.sound is .Some(sound) { p.cues.push(SlideCue { at: now+effect.begin, sound: .Some(sound.clone()) }) }
+        if effect.command is .Some(.Play(_)) { p.cues.push(SlideCue { at: now+effect.begin, shape: effect.shape.clone() }) }
+    }
+}
+
+/// Ends the transition. Returns whether there was one.
+priv fn SlidePlayer.arrive(mut p: SlidePlayer, now: f64) -> bool {
+    if p.change.is_none() { return false }
+    p.change = .None
+    p.arrived = now
+    p.begin()
+    true
+}
+
+/// Goes one step on. Returns false when the slide has nothing left to do.
+fn SlidePlayer.forward(mut p: SlidePlayer, now: f64) -> bool {
+    p.has_run = true
+    p.arrive(now) || p.next(now)
+}
+
+/// Goes one step back. Returns false at the start of the slide.
+fn SlidePlayer.back(mut p: SlidePlayer) -> bool {
+    p.change = .None
+    let .Some(act) = std.mem.take(mut p.act) else { return false }
+    let moved = act.playing.back(act.scene.timeline)
+    p.act = .Some(act)
+    if moved { p.has_run = true; p.cues = [SlideCue { at: 0.0, sound: .Some(.Stop) }] }
+    moved
+}
+
+/// Plays what belongs to a click on a shape. Returns whether there was anything.
+fn SlidePlayer.press(mut p: SlidePlayer, shape: str, now: f64) -> bool {
+    if p.change.is_some() { return false }
+    p.has_run = true
+    let .Some(act) = std.mem.take(mut p.act) else { return false }
+    let step = act.playing.trigger(act.scene.timeline,slide_motion.Cause.click(shape),now)
+    p.cue(act.scene.timeline,step,now)
+    p.act = .Some(act)
+    step.is_some()
+}
+
+/// Moves on to `now`. Returns whether the picture changed.
+fn SlidePlayer.tick(mut p: SlidePlayer, now: f64) -> bool {
+    if p.change is .Some(own) && now >= own.at+own.duration { let _ = p.arrive(own.at+own.duration) }
+    let moving = p.is_moving(now)
+    std.mem.replace(mut p.has_run,moving) || moving
+}
+
+fn SlidePlayer.is_moving(p: SlidePlayer, now: f64) -> bool { p.change.is_some() || p.act is .Some(act) && act.playing.is_moving(now) }
+
+/// Whether everything started so far is over. Endless effects count one run.
+fn SlidePlayer.has_rested(p: SlidePlayer, now: f64) -> bool { p.change.is_none() && p.act is .Some(act) && now >= act.playing.settles() }
+
+/// When the show goes on by itself, if nothing else happens before.
+fn SlidePlayer.due(p: SlidePlayer) -> Option<f64> {
+    if p.change.is_some() { return .None }
+    let .Some(act) = p.act else { return .None }
+    let .Some(own) = act.scene.transition else { return .None }
+    let .Some(after) = own.after else { return .None }
+    .Some(std.f64.max(act.playing.ends(),p.arrived+after))
+}
+
+/// Whether a click goes on. Keys always do.
+fn SlidePlayer.takes_clicks(p: SlidePlayer) -> bool { if p.act is .Some(act) && act.scene.transition is .Some(own) { own.on_click } else { true } }
+
+/// The frame for this moment.
+fn SlidePlayer.want(p: SlidePlayer, now: f64, width: u64) -> Option<FrameWant> {
+    let .Some(act) = p.act else { return .None }
+    let change: Option<FrameChange> = if p.change is .Some(own) {
+        .Some(FrameChange { id: own.id, from: own.from.clone(), kind: own.kind, share: std.f64.clamp((now-own.at)/own.duration,0.0,1.0) })
+    } else { .None }
+    .Some(FrameWant { scene: act.scene.id, playing: act.playing.clone(), now, width, change, is_moving: p.is_moving(now) })
+}

@@ -169,7 +169,7 @@ fn Found.walk(mut f: Found, r: Reading, tree: Element, around: Surroundings, par
             if is_placed && is_own { f.box(id, "group", around.space.place(group), parent, "null,false") }
             let own_fill = Paint.child(r, mut f.notes, properties, .None)
             let fill = if own_fill.is_some() { own_fill } else { around.fill.clone() }
-            let inner = Surroundings { space: if is_placed { around.space.inside(group) } else { around.space }, fill, background: around.background.clone() }
+            let inner = Surroundings { space: if is_placed { around.space.inside(group) } else { around.space.clone() }, fill, background: around.background.clone() }
             f.walk(r, shape, inner, .Some(id), is_own)
             continue
         }

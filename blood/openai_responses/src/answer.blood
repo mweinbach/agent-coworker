@@ -167,12 +167,12 @@ priv fn AnswerReader.start_item(mut r: AnswerReader, place: Option<u64>, item: s
             OpenItem { slot, kind: .Call, id, key, name, text: loose.string_at(item, "arguments") ?? "" }
         }
         "tool_search_call" => {
-            out.push(.ToolCallStart { key: loose.text_at(item, "call_id") ?? id, name: SEARCH_TOOL.clone(), initial_args: unless_empty(arguments_in(item)) })
+            out.push(.ToolCallStart { key: loose.text_at(item, "call_id") ?? id.clone(), name: SEARCH_TOOL.clone(), initial_args: unless_empty(arguments_in(item)) })
             OpenItem { slot, kind: .Server, id }
         }
         "program" => {
             let code = code_in(item)
-            out.push(.ToolCallStart { key: loose.text_at(item, "call_id") ?? id, name: CODE_TOOL.clone(), initial_args: unless_empty(code_arguments(code)) })
+            out.push(.ToolCallStart { key: loose.text_at(item, "call_id") ?? id.clone(), name: CODE_TOOL.clone(), initial_args: unless_empty(code_arguments(code)) })
             OpenItem { slot, kind: .Server, id, text: code }
         }
         "tool_search_output" | "program_output" => OpenItem { slot, kind: .Server, id }

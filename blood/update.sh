@@ -2,7 +2,7 @@
 # Moves everything the Blood port builds with to its latest version. Nothing is pinned:
 #   - the Blood compiler, from its latest release, in ${BLOOD_HOME:-~/.blood}
 #   - vendor/psychoscript, from the tip of its `dev` branch
-#   - pkg/bsqlite, pkg/color, pkg/http, pkg/image, pkg/regex, pkg/schedule, pkg/svg, pkg/tar, pkg/tls, pkg/verify, pkg/xml, pkg/yaml and pkg/zip, from the compiler's own release
+#   - pkg/bsqlite, pkg/color, pkg/html, pkg/http, pkg/image, pkg/regex, pkg/schedule, pkg/svg, pkg/tar, pkg/tls, pkg/verify, pkg/xml, pkg/yaml and pkg/zip, from the compiler's own release
 #   - pdf, using the release of the compiler that just got installed
 # It also turns the JSON files in ../config into Blood code for `config_core`, and Noto Sans into Blood code for `drawing_fonts`.
 # Git ignores all of it. Set BLOOD_VERSION=X.Y.Z to try an older compiler.
@@ -39,7 +39,7 @@ fi
 curl -fsSL --retry 3 -o "$tmp/blood.tar.gz" \
   "https://github.com/anomalyco/blood/archive/refs/tags/v$version.tar.gz"
 mkdir -p pkg
-for name in bsqlite color http image regex schedule svg tar tls verify xml yaml zip; do
+for name in bsqlite color html http image regex schedule svg tar tls verify xml yaml zip; do
   tar -xzf "$tmp/blood.tar.gz" -C "$tmp" "blood-$version/pkg/$name"
   rm -rf "pkg/$name"
   mv "$tmp/blood-$version/pkg/$name" pkg/

@@ -333,7 +333,9 @@ fn add_edge_in_row(table: doc_files.Table, row: u64, skipped: u64, side: Side, m
     for i in skipped..cells.len() {
         let cell = if side == .Back { i } else { cells.len() - 1 - i }
         route.steps.push(Step { row, cell, block: 0 })
-        if add_edge(cells[cell].blocks, if side == .Back { 0 } else { cells[cell].blocks.len() }, side, mut route) { return true }
+        let blocks: view Vec<doc_files.Block> = cells[cell].blocks
+        let at = if side == .Back { 0 } else { blocks.len() }
+        if add_edge(blocks, at, side, mut route) { return true }
         let _ = route.steps.try_pop()
     }
     false

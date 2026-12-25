@@ -564,7 +564,8 @@ fn SheetReader.write(
         added.push(s.parts[i].name.clone())
     }
     for is_control in [false, true] {
-        let items = std.mem.take(mut if is_control { s.controls.children } else { s.objects.children })
+        let items = if is_control { std.mem.take(mut s.controls.children) }
+            else { std.mem.take(mut s.objects.children) }
         let kept = Element.new(if is_control { "controls" } else { "oleObjects" })
         for i in 0..items.len() {
             let .Element(item) = items[i] else { continue }

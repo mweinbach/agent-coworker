@@ -196,7 +196,7 @@ fn Pages.fill_notes(
         }
         let to = n.size.good_end(note.blocks, part.from, end - used, most)
         // Every page has at least some of it, so that this ends.
-        if to.is_none() && kind == .Rest && at.is_fresh && made.is_empty() { to = .Some(n.size.split(part.from, end - used, true) ?? last) }
+        if to.is_none() && kind == .Rest && at.is_fresh && made.is_empty() { to = .Some(n.size.split(part.from, end - used, true) ?? last.clone()) }
         if to is .Some(spot) {
             used += std.f64.min(n.size.height_between(part.from, spot), std.f64.max(end - used, n.size.lines_between(part.from, spot)))
             let next = NotePart { id: part.id.clone(), width: part.width, cut: part.cut, from: spot.clone(), key: part.key, mark: part.mark.clone() }

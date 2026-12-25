@@ -101,6 +101,7 @@ fn settings_dialogs(s: State, mut v: ui.View<Msg>, p: Paint) {
     match s.pages.ask {
         .Nothing => {}
         .NewProvider => new_provider_dialog(s,mut v,p)
+        .Helper => helper_dialog(s,mut v,p)
         .ModelList(id) => model_list_dialog(s,mut v,p,id)
     }
 }

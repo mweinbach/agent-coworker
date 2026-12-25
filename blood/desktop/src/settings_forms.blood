@@ -119,6 +119,53 @@ fn Pages.fill(mut o: Pages, name: str, value: str) {
 
 fn Pages.changed(o: Pages, name: str) -> bool { o.text(name) != (o.filled.get_cloned(name) ?? "") }
 
+/// Fills a form text whatever was typed.
+fn Pages.reset_text(mut o: Pages, name: str, value: str) {
+    o.put(name,value)
+    o.filled.insert(name.clone(),value.clone())
+}
+
+/// Something in a list: its letters, its name with `marks` after it, a line about it, and controls that are `needs` wide.
+/// The controls go below the words in a narrow window.
+fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, controls: |mut ui.View<Msg>| -> ()) {
+    let (name,about) = words
+    let whole = page_width(v)
+    let below = whole-needs < 300.0
+    let width = whole-16.0-44.0-if below { 0.0 } else { needs+12.0 }
+    let outer = if below { v.open_col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0,12.0) }) } else { v.open_row(key,ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0,12.0) }) }
+    v.row("words",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        monogram(mut v,p,"mark",name)
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            name_flow(mut v,p,name,marks,width)
+            if about != "" { prose(mut v,"about",about,p.dim) }
+        }
+    }
+    v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: if below { 44.0 } else { 0.0 } } }) { mut v => controls(mut v) }
+    v.end(move outer)
+}
+
+/// A name and its marks, in more rows when they do not fit.
+fn name_flow(mut v: ui.View<Msg>, p: Paint, name: str, marks: Vec<(str,Hue)>, width: f32) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let full = v.measure_text(name,ui.Font.sized(14.0,0))+1.0
+    let x = std.num.min(width,full)
+    for i in 0..marks.len() {
+        let w = std.num.min(width,v.measure_text(marks[i].0,ui.Font.sized(12.0,1))+22.0)
+        if x+w > width { rows.push([]); x = 0.0 }
+        x += w
+        let last = rows.len()-1
+        rows[last].push(i)
+    }
+    v.col("names",ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i,ui.Box { h: .Fixed { pt: 21.0 }, gap: 8.0, align: .Center }) { mut v =>
+                if i == 0 { caption(mut v,"name",name,p.text,14.0,0,full >= width) }
+                for k in rows[i] { badge(mut v,p,"mark-$k",marks[k].0,marks[k].1) }
+            }
+        }
+    }
+}
+
 /// A colour and the letters that stand for a name.
 fn monogram(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
     let h: i64 = 0
@@ -157,3 +204,7 @@ test "initials and typed forms" {
     o.fill("name","Bo")
     assert o.text("name") == "Anna" && o.changed("name")
 }
+
+// Until Tool Access has its page.
+fn State.server_names(s: State) -> Vec<str> { let out: Vec<str> = []; for e in s.resources.entries { out.push(e.id.clone()) }; out }
+fn State.skill_names(s: State) -> Vec<str> { let out: Vec<str> = []; for e in s.extensions.skills { if e.enabled { out.push(e.title.clone()) } }; out }

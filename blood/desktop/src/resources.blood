@@ -17,7 +17,7 @@ struct Resource {
 
 fn resource_method(method: str) -> bool {
     method.starts_with("cowork/mcp/") || method.starts_with("cowork/connectors/openai-native/")
-        || method.starts_with("cowork/agentProfiles/") || method.starts_with("cowork/memory/")
+        || method.starts_with("cowork/memory/")
 }
 
 fn State.read_resources(mut s: State) {
@@ -26,7 +26,6 @@ fn State.read_resources(mut s: State) {
     let route = match s.settings {
         .Access => "cowork/connectors/openai-native/list"
         .Tools => "cowork/mcp/servers/read"
-        .Agents => "cowork/agentProfiles/catalog/read"
         .Memory => "cowork/memory/list"
         _ => return
     }
@@ -63,7 +62,6 @@ fn State.resource_result(mut s: State, p: Pending, data: std.json.Value) {
     let payload = match tab {
         .Access => get(event,"connectors")
         .Tools => get(event,"servers")
-        .Agents => get(get(event,"catalog"),"profiles")
         .Memory => get(event,"memories")
         _ => return
     }
@@ -89,13 +87,6 @@ fn State.resource_result(mut s: State, p: Pending, data: std.json.Value) {
                 text: shorten(string(item,"description"),256),
                 enabled: get(item,"isEnabled").as_bool() ?? false,
                 editable: get(item,"isAccessible").as_bool() != .Some(false),
-            }
-            .Agents => {
-                let profile = get(item,"profile")
-                let can_edit = !(get(item,"locked").as_bool() ?? false) && !(get(item,"builtIn").as_bool() ?? false)
-                Resource { id: string(profile,"id"), name: shorten(string(profile,"displayName"),120),
-                    text: shorten(string(profile,"description"),256), source: shorten(string(item,"scope"),30),
-                    enabled: !(get(item,"workspaceDisabled").as_bool() ?? false), editable: can_edit }
             }
             .Memory => {
                 let scope = string(item,"scope")
@@ -137,11 +128,6 @@ fn State.apply_change(mut s: State, stamp: u64, at: u64) {
             body.push("enabled",loose.flag(!row.enabled))
             "cowork/mcp/server/setEnabled"
         }
-        .Agents => {
-            body.push("id",loose.text(row.id))
-            body.push("disabled",loose.flag(row.enabled))
-            "cowork/agentProfiles/workspaceAvailability/set"
-        }
         .Access => {
             body.push("connectorId",loose.text(row.id))
             body.push("enabled",loose.flag(!row.enabled))
@@ -175,7 +161,6 @@ fn resource_panel(s: State, mut v: ui.View<Msg>, p: Paint) {
     let note = match s.settings {
         .Tools => "View the local tool servers and their scopes. Enabling an entry lets this project request its tools."
         .Access => "Choose which connected services this project can use."
-        .Agents => "Agent profiles available to this project. Built-in and managed profiles are read-only."
         .Memory => "New notes are scoped to this project. Review the contents before saving."
         _ => ""
     }

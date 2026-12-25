@@ -11,6 +11,9 @@ settings-models-new
 settings-models-offline
 settings-behavior
 settings-behavior-question
+settings-agents
+settings-agents-empty
+settings-agents-editor
 """
 
 priv fn scene_value(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
@@ -18,7 +21,7 @@ priv fn scene_value(json: str) -> std.json.Value { std.json.Value.parse(json) ??
 fn State.server_page_scene(mut s: State, name: str) -> bool {
     if !SERVER_PAGE_SCENES.lines().contains(name) { return false }
     s.screen = .Settings
-    s.settings = if name.starts_with("settings-models") { .Models } else { .Defaults }
+    s.settings = if name.starts_with("settings-models") { .Models } else if name.starts_with("settings-agents") { .Agents } else { .Defaults }
     s.models(scene_value(CATALOG_SCENE))
     s.signin_methods(scene_value(METHODS_SCENE))
     s.statuses(scene_value(STATUS_SCENE))
@@ -36,6 +39,12 @@ fn State.server_page_scene(mut s: State, name: str) -> bool {
         "settings-models-new" => s.pages.ask = .NewProvider
         "settings-models-offline" => s.link = .Offline
         "settings-behavior-question" => s.act(ask_first("Enable YOLO mode","Enable YOLO mode? The agent will run shell commands on your machine without asking for approval and without the OS sandbox. Commands get full file and network access, and the server will restart to apply this change.","Enable",true,.Set(.Behavior(.Yolo))))
+        "settings-agents-empty" => s.pages.agents = SubagentsPage { loaded: true, folder: true }
+        "settings-agents" | "settings-agents-editor" => {
+            s.helpers_result(Pending { method: "cowork/agentProfiles/catalog/read" },scene_value(PROFILES_SCENE))
+            s.extensions.skills = [Extension { id: "a", title: "documents", scope: "user", description: "", enabled: true },Extension { id: "b", title: "spreadsheets", scope: "user", description: "", enabled: true }]
+            if name == "settings-agents-editor" { s.act(.Set(.Agents(.Edit(1)))) }
+        }
         _ => {}
     }
     s.pending.clear()
@@ -66,3 +75,9 @@ priv const STATUS_SCENE: str = r#"{"providers":[
 
 priv const CONFIG_SCENE: str = r#"{"yolo":false,"enableMemory":true,"memoryRequireApproval":false,"childModelRoutingMode":"same-provider","preferredChildModel":"claude-sonnet-4-5",
 "workflowMaxConcurrentAgents":12,"toolOutputOverflowChars":20000,"defaultToolOutputOverflowChars":20000,"backupsEnabled":true,"userName":"","toolCalling":{"codeMode":true,"deferredToolSearch":true,"strategy":"native"}}"#
+
+priv const PROFILES_SCENE: str = r#"{"event":{"catalog":{"profiles":[
+{"scope":"global","builtIn":true,"locked":true,"effective":true,"shadowed":false,"profile":{"id":"default","displayName":"Default","description":"General helper with every tool of the chat.","enabled":true,"baseRole":"default","prompt":"","allowedBuiltInTools":["bash","read"],"allowedMcpServers":[],"skillNames":[]}},
+{"scope":"global","builtIn":false,"effective":true,"shadowed":false,"workspaceDisabled":true,"profile":{"id":"editorial-review","displayName":"Editorial review","description":"Check clarity and consistency in the draft.","enabled":true,"baseRole":"reviewer","prompt":"Read the draft as its first reader would.\nPoint out what is unclear.","allowedBuiltInTools":["read","glob","grep"],"allowedMcpServers":[],"skillNames":["documents"],"model":"anthropic:claude-sonnet-4-5","reasoningEffort":"high"}},
+{"scope":"global","builtIn":true,"effective":true,"shadowed":false,"profile":{"id":"research","displayName":"Research","description":"","enabled":true,"baseRole":"research","prompt":"","allowedBuiltInTools":["read","webSearch","webFetch"],"allowedMcpServers":[],"skillNames":[]}}],
+"diagnostics":[{"scope":"workspace","path":".cowork/agents/draft.json","severity":"warning","message":"The profile has no name."}]}}}"#

@@ -606,13 +606,10 @@ fn State.open_link(mut s: State, at: CellSpot) -> bool needs { drawing_fonts.Fon
         if own.starts_with("'") && own.ends_with("'") && own.len() > 1 { own = own[1..own.len()-1].clone().replace("''","'").clone() }
         v.book().sheet_index(own)
     }
-    if area is .Some(a) && sheet is .Some(i) {
-        if i.to_u64() != s.sheet.sheet { s.turn_to_sheet(i.to_u64()) }
-        s.sheet.choose(CellSpot { row: a.top, col: a.left },CellSpot { row: a.bottom, col: a.right })
-        s.sheet.reveal_spot(CellSpot { row: a.top, col: a.left })
-        return true
-    }
-    s.sheet.notice = "The place \"$name\" of this link does not exist."
+    let (.Some(a),.Some(i)) = (area,sheet) else { s.sheet.notice = "The place \"$name\" of this link does not exist."; return true }
+    if i.to_u64() != s.sheet.sheet { s.turn_to_sheet(i.to_u64()) }
+    s.sheet.choose(CellSpot { row: a.top, col: a.left },CellSpot { row: a.bottom, col: a.right })
+    s.sheet.reveal_spot(CellSpot { row: a.top, col: a.left })
     true
 }
 

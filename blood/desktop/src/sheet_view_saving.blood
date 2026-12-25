@@ -148,7 +148,7 @@ priv fn State.start_save(mut s: State) {
     if s.sheet.save.sent_whole { s.effects.push(.WriteSheet(s.sheet.id)); return }
     let list = ""
     for op in s.sheet.save.sent { list.push("${if list == "" { "" } else { "," }}{\"type\":\"edit\",\"operation\":$op}") }
-    let ops = std.json.Value.parse("[$list]") catch { _ => { s.save_failed("This change can't be sent."); return } }
+    let ops = std.json.Value.parse("[$list]") catch { std.json.Bad { .. } => { s.save_failed("This change can't be sent."); return } }
     s.send_sheet(ops,"")
 }
 
@@ -158,7 +158,7 @@ priv fn State.send_sheet(mut s: State, ops: std.json.Value, name: str) {
     o.push("cwd",loose.text(s.root))
     o.push("path",loose.text(s.sheet.path))
     o.push("operations",ops)
-    if !(s.sheet.save.version is .Null) { o.push("expectedFileVersion",s.sheet.save.version.clone()) }
+    if !(s.sheet.save.version is .Null) { o.push("expectedFileVersion",s.sheet.save.version) }
     if name != "" { o.push("saveAs",loose.text(name)) }
     if s.sheet.save.person { o.push("userOverride",loose.flag(true)) }
     let id = "${s.sheet.id}"
@@ -185,7 +185,7 @@ priv fn State.write_front_sheet(mut s: State) needs { std.sys.Fs, std.sys.Clock 
         }
     }
     let op = if bytes.len() <= MAX_SENT_FILE { loose.object([("type",loose.text("restore")),("content",loose.text(std.enc.base64_str(bytes,.Standard)))]) } else {
-        let path = spreadsheet_files.stage(std.path.join(s.home,".cowork"),bytes) catch { _ => { s.save_failed("The new file could not be made."); return } }
+        let path = spreadsheet_files.stage(std.path.join(s.home,".cowork"),bytes) catch { std.sys.IoError { .. } => { s.save_failed("The new file could not be made."); return } }
         loose.object([("type",loose.text("replace")),("path",loose.text(path)),("size",std.json.Value.from_u64(bytes.len()))])
     }
     // An undone change passed the same checks when it was made, so the file as a whole may go where the author restricted parts of it.
@@ -227,7 +227,7 @@ fn State.save_failed(mut s: State, message: str) {
 
 /// Takes the answer to a request of the editor.
 fn State.sheet_saved(mut s: State, p: Pending, answer: std.json.Value) {
-    let id = std.num.parse_u64(p.value) catch { _ => return }
+    let id = std.num.parse_u64(p.value) ?? 0
     let moved: Option<(str,str)> = .None
     let leaves = ""
     s.with_sheet(id) { mut s =>
@@ -279,8 +279,8 @@ priv fn State.take_saved(mut s: State, answer: std.json.Value) -> Option<(str,st
     .None
 }
 
-fn State.sheet_unanswered(mut s: State, id: str, message: str) {
-    let id = std.num.parse_u64(id) catch { _ => return }
+fn State.sheet_unanswered(mut s: State, request: str, message: str) {
+    let id = std.num.parse_u64(request) ?? 0
     s.with_sheet(id) { mut s => if s.sheet.save.busy { s.save_failed(message) } }
 }
 

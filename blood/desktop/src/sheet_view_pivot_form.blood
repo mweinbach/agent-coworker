@@ -443,7 +443,7 @@ fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u3
                     let own = g.pivots.answer(question.name,choices)
                     let shown = ""
                     for c in choices { if c.value == own { shown = c.label.clone() } }
-                    filled_choice(mut v,p,key,shown,s.popup.key == key,true)
+                    filled_choice(mut v,p,key,shown,Press { on: s.popup.key == key })
                     opens_popup(mut v) { at =>
                         let items: Vec<MenuItem> = []
                         for c in choices { items.push(MenuItem { label: c.label.clone(), checked: c.value == own, msg: .Sheet(.Pivot(.Answer { name: question.name.clone(), value: c.value.clone() })) }) }

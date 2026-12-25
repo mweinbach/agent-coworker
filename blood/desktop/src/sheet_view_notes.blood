@@ -80,13 +80,13 @@ fn note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     let left = if r.x+r.w+8.0+wide < g.size.w { r.x+r.w+8.0 } else { std.num.max(r.x-wide-8.0,0.0) }
     v.col("note-place",ui.Box { h: .Fill, pad: ui.Insets { left, top: std.num.min(r.y,std.num.max(g.size.h-120.0,0.0)) } }) { mut v =>
         let panel = floating(mut v,p,8.0)
-        let p = p.on(p.popup)
+        let q = p.on(p.popup)
         v.col("note",ui.Box { w: .Fixed { pt: wide }, h: .Hug, max_h: 240.0, style: panel, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
-            if note.author != "" { caption(mut v,"author",note.author,p.dim,12.0,1,true) }
-            if note.talk.is_empty() { paragraph(mut v,"text",shorten(note.text,1200),p.text,13.0) }
+            if note.author != "" { caption(mut v,"author",note.author,q.dim,12.0,1,true) }
+            if note.talk.is_empty() { paragraph(mut v,"text",shorten(note.text,1200),q.text,13.0) }
             for i in 0..std.num.min(note.talk.len(),8) {
-                caption(mut v,"who-$i",note.talk[i].author,p.dim,12.0,1,true)
-                paragraph(mut v,"said-$i",shorten(note.talk[i].text,600),p.text,13.0)
+                caption(mut v,"who-$i",note.talk[i].author,q.dim,12.0,1,true)
+                paragraph(mut v,"said-$i",shorten(note.talk[i].text,600),q.text,13.0)
             }
         }
     }

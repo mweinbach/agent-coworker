@@ -408,25 +408,25 @@ fn drawing_card(s: State, mut v: ui.View<Msg>, p: Paint) {
     let left = std.num.max(std.num.min(r.x,g.size.w-wide-16.0),g.side()+4.0)
     v.col("card-place",ui.Box { h: .Fill, pad: ui.Insets { left, top: std.num.max(top,0.0) } }) { mut v =>
         let panel = floating(mut v,p,10.0)
-        let p = p.on(p.popup)
+        let q = p.on(p.popup)
         v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: panel }) { mut v =>
             v.row("first",ui.Box { h: .Fixed { pt: CARD_ROW }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
                 if g.picked_chart() is .Some(c) {
                     let name = "Combined"
                     let kind = chart_kind(c.view())
                     for k in CHART_KINDS { if k.1 == kind { name = k.0.clone() } }
-                    small_choice(mut v,p,s,"sheet-chart-kind",name,true) { g.kind_items() }
-                    card_field(mut v,p,"title","No title",g.chart.title,.Title)
-                    card_field(mut v,p,"range","Several ranges",g.chart.range,.Range)
-                    tool(mut v,p,"look","sheet-look","Colors, legend, and labels",g.look_open,true,.Sheet(.Do(.ChartLook)))
-                } else if slicer { slicer_settings(s,mut v,p) }
+                    small_choice(mut v,q,s,"sheet-chart-kind",name,true) { g.kind_items() }
+                    card_field(mut v,q,"title","No title",g.chart.title,.Title)
+                    card_field(mut v,q,"range","Several ranges",g.chart.range,.Range)
+                    tool(mut v,q,"look","sheet-look","Colors, legend, and labels",Press { on: g.look_open },.Sheet(.Do(.ChartLook)))
+                } else if slicer { slicer_settings(s,mut v,q) }
                 else {
                     let what = g.page().drawings[i]
-                    caption(mut v,"name",if what.name == "" { g.drawing_word() } else { "${g.drawing_word()}: ${what.name}" },p.text,13.0,0,true)
+                    caption(mut v,"name",if what.name == "" { g.drawing_word() } else { "${g.drawing_word()}: ${what.name}" },q.text,13.0,0,true)
                 }
-                tool(mut v,p,"delete","trash-2","Delete",false,true,.Sheet(.Do(.DeleteDrawing)))
+                tool(mut v,q,"delete","trash-2","Delete",Press {},.Sheet(.Do(.DeleteDrawing)))
             }
-            if g.look_open && g.picked_chart() is .Some(c) { chart_look(s,c.view(),mut v,p) }
+            if g.look_open && g.picked_chart() is .Some(c) { chart_look(s,c.view(),mut v,q) }
         }
         v.on_input() { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Take } else { .Pass } }
     }
@@ -453,7 +453,7 @@ priv fn chart_look(s: State, c: sheet_model.Chart, mut v: ui.View<Msg>, p: Paint
     v.row("words",ui.Box { h: .Fixed { pt: CARD_ROW }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         small_choice(mut v,p,s,"sheet-chart-legend","Legend",true) { legend_items(c) }
         let labels = c.plots.any({ plot => plot.series.any({ one => one.labels }) })
-        tool(mut v,p,"labels","sheet-labels","Data labels",labels,true,.Sheet(.SetChart("labels",if labels { "false" } else { "true" })))
+        tool(mut v,p,"labels","sheet-labels","Data labels",Press { on: labels },.Sheet(.SetChart("labels",if labels { "false" } else { "true" })))
         if !c.plots.is_empty() && !(c.plots[0].kind is .Pie(_)) {
             let bar = c.plots[0].kind is .Bar(_)
             card_field(mut v,p,"across",if bar { "Vertical axis title" } else { "Horizontal axis title" },g.chart.across,.Across)
@@ -467,8 +467,8 @@ priv fn chart_look(s: State, c: sheet_model.Chart, mut v: ui.View<Msg>, p: Paint
         for i in 0..std.num.min(colors.len(),16) {
             let key = "sheet-series-$i"
             let open = s.popup.key == key
-            let c = paper_ink(colors[i].color)
-            let style = v.style(ui.Style { bg: .Some(c), hover_bg: .Some(c), radius: 4.0, border: .Some(if open { p.accent } else { p.edge_strong }), border_w: if open { 2.0 } else { 1.0 }, font: font(0.0,0), pad: ui.Insets.zero() })
+            let ink = paper_ink(colors[i].color)
+            let style = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ink), radius: 4.0, border: .Some(if open { p.accent } else { p.edge_strong }), border_w: if open { 2.0 } else { 1.0 }, font: font(0.0,0), pad: ui.Insets.zero() })
             v.button_box("color-$i","Color of ${colors[i].name}",.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },style,.Popup(.Close))
             opens_popup(mut v) { at => Popup { key: "sheet-series-$i", at, card: .SheetSeries(i), width: SWATCHES_WIDE } }
         }

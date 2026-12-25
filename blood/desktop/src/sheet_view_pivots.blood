@@ -620,7 +620,7 @@ fn State.read_pivot_rows(mut s: State, path: str, source: str) needs { std.sys.F
     // The engine reads new workbooks and text files. Others become a new workbook first.
     if (std.path.extension(path) ?? "").lower() is "xls" | "xlt" | "xlsb" | "ods" | "ots" | "fods" {
         let fonts = sheet_fonts([])
-        bytes = try { let book = open_sheet_file(path,move bytes,s.sheet.clock,mut fonts)?; book.save()? } catch { _ => { s.sheet.notice = "$name could not be read."; return } }
+        bytes = try { let book = open_sheet_file(path,move bytes,s.sheet.clock,mut fonts)?; book.save()? } catch { FileError { .. } | workbooks.Error { .. } => { s.sheet.notice = "$name could not be read."; return } }
     }
     let members = "\"from_file\":${quoted(name)},\"data\":\"${std.enc.base64_str(bytes,.Standard)}\""
     if source != "" { members.push(",\"source\":${quoted(source)}") }
@@ -759,7 +759,7 @@ priv fn pivot_list(s: State, mut v: ui.View<Msg>, p: Paint, pivot: sheet_model.P
             let filtered = !(list is .Values) && pivot_field_at(pivot,list,at) is .Some(field) && hides_items(pivot,field)
             let shown = if filtered { "${names[at]} (filtered)" } else { names[at].clone() }
             let key = "sheet-pivot-${list.key()}-$at"
-            filled_choice(mut v,p,key,shown,s.popup.key == key,usable)
+            filled_choice(mut v,p,key,shown,Press { on: s.popup.key == key, usable })
             if usable { opens_popup(mut v) { r => Popup { key: key.clone(), at: r, items: chip_items(g,list,at,key,r), width: PIVOT_MENU, right: true } } }
         }
     }

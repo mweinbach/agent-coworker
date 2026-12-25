@@ -43,9 +43,11 @@ enum SheetDrag {
     SlicerBar { index: u64, from: f64, x: f64, y: f64 },
 }
 
+@derive(Copy)
 struct SheetStep { version: workbooks.FileVersion, sheet: u64, picked: Picked }
 
 /// A piece of the sheet as an image. `at` counts pieces from the corner of the sheet.
+@derive(Copy)
 struct SheetTile { x: i64, y: i64, stamp: u64, image: ui.ImageId, used: u64 }
 
 /// Cells that were copied.
@@ -346,10 +348,14 @@ fn SheetView.apply(mut v: SheetView, ops: Vec<str>) needs { drawing_fonts.FontFi
 }
 
 priv fn SheetView.trim_history(mut v: SheetView) {
-    while v.undo.len() > MAX_SHEET_STEPS || (v.undo.len() > 1 && v.file[0].history_bytes() > MAX_SHEET_HISTORY) {
-        let _ = v.undo.remove(0) ?? break
-        if !v.undo.is_empty() { let first = v.undo[0].version; v.file[0].forget_before(first) }
+    let all = v.undo.len()
+    let from = all.saturating_sub(MAX_SHEET_STEPS)
+    if from > 0 { v.file[0].forget_before(v.undo[from].version) }
+    while from+1 < all && v.file[0].history_bytes() > MAX_SHEET_HISTORY {
+        from += 1
+        v.file[0].forget_before(v.undo[from].version)
     }
+    if from > 0 { v.undo = v.undo.slice(from,all) }
 }
 
 /// Goes one step back or forward.

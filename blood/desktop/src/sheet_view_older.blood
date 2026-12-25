@@ -21,7 +21,7 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
         let usable = !g.save.busy
         older_question(mut v,p,"Save your changes before leaving?") { mut v =>
             small_button(mut v,p,"no","Keep editing",usable,.Sheet(.Answer(false)))
-            small_button(mut v,p,"other","Discard",usable,.Sheet(.Do(.Discard)),true)
+            small_button(mut v,p,"other","Discard",usable,.Sheet(.Do(.Discard)),.Danger)
             small_primary(mut v,p,"yes","Save changes",usable,.Sheet(.Answer(true)))
         }
         return
@@ -88,14 +88,14 @@ fn opening_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
     if open.words == "" || open.cancelled { return }
     v.col("sheet-opening",ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 32.0, bottom: 48.0, left: 16.0 } }) { mut v =>
         let panel = floating(mut v,p,12.0)
-        let p = p.on(p.popup)
+        let q = p.on(p.popup)
         v.row("card",ui.Box { w: .Fixed { pt: std.num.min(320.0f32,v.vp().w-48.0) }, h: .Hug, style: panel, gap: 12.0, pad: ui.Insets.all(12.0) }) { mut v =>
-            symbol(mut v,"icon","info",16.0,p.info)
+            symbol(mut v,"icon","info",16.0,q.info)
             v.col("words",ui.Box { gap: 6.0 }) { mut v =>
-                caption(mut v,"title","Opening ${open.name}",p.text,14.0,1,true)
-                caption(mut v,"state",open.words,p.dim,13.0,0,true)
+                caption(mut v,"title","Opening ${open.name}",q.text,14.0,1,true)
+                caption(mut v,"state",open.words,q.dim,13.0,0,true)
                 v.spacer("gap",.Fill,.Fixed { pt: 4.0 })
-                let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.select), radius: 8.0, color: .Some(p.text), font: font(14.0,1), text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0) })
+                let style = v.style(ui.Style { bg: .Some(q.soft), hover_bg: .Some(q.pressed), pressed_bg: .Some(q.select), radius: 8.0, color: .Some(q.text), font: font(14.0,1), text_trim: .Cap, pad: ui.Insets.xy(12.0,0.0) })
                 v.button_box("cancel","Cancel",.Hug,.Fixed { pt: 30.0 },style,.Sheet(.StopOpening))
             }
         }

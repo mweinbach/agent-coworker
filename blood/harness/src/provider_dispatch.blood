@@ -79,6 +79,7 @@ fn make_setup(
     tools.Setup {
         ctx, settings, features, endpoint: target, known, now_ms: std.sys.Clock.wall().ns.div_floor(1_000_000),
         has_key: auth.key.is_some(), runtime: control.runtime.clone(), servers: if no_tools { .None } else { control.servers.clone() },
+        threshold: control.threshold,
     }
 }
 

@@ -1,0 +1,212 @@
+/// What the settings pages keep between frames, and what their controls do.
+/// Each page has a file `settings_*.blood` with its drawing and, where it talks to the server, its requests.
+namespace desktop
+
+struct Pages {
+    options: Options = Options {},
+    /// Texts of fields by name. Names that begin with `secret` are wiped when their form closes.
+    form: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    typing: Typing = Typing {},
+    /// The end of what the server sent for a field, to tell whether someone changed it.
+    filled: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    /// The hidden field that shows its text.
+    reveal: str = "",
+    ask: Ask = .Nothing,
+    question: Option<Question> = .None,
+    /// The last actions of the Behavior page are open.
+    advanced: bool = false,
+    endpoint: Endpoint = Endpoint {},
+    models: ModelsPage = ModelsPage {},
+    agents: SubagentsPage = SubagentsPage {},
+    servers: ServersPage = ServersPage {},
+    memory: MemoryPage = MemoryPage {},
+    archive: Archive = Archive {},
+    /// How many seconds the local time is ahead of UTC. None until the computer said it.
+    zone: i64 = 0,
+    /// The settings list is open over the page in a narrow window.
+    list_open: bool = false,
+    shortcut: Recorder = Recorder {},
+    report: ReportState = ReportState {},
+    /// What the system shows when the theme follows it.
+    system_dark: bool = true,
+}
+
+/// The dialog that is open over the page.
+enum Ask { Nothing, NewProvider, ModelList(str), Helper, Tool(ToolDialog), Server, Memory, Estimates }
+
+enum SettingAction {
+    Typing(TypingAction), Type { name: str, value: str },
+    Ask(Ask), Question(Question), Answer(bool), Reveal(str), List(bool),
+    ReadDefaults, Behavior(BehaviorAction), Models(ModelsAction), Agents(HelperAction), Tool(ToolAction), Server(ServerAction), Memory(MemoryAction), Archive(ArchiveAction), Zone(i64), SearchOptions(std.json.Value),
+    Theme(Look), SystemLook(bool), Seen(bool), Motion(bool), Reduce, Flag(str),
+    Shortcut(ShortcutAction),
+    Telemetry(Channel), NoTelemetry,
+    HiddenFiles, Developer, RunSetup,
+    /// Part of the folder's settings: how much tool output stays in the chat.
+    Overflow(std.json.Value),
+    MakeReport, ShowReport, OpenLogs, CopySummary, ReadServer,
+}
+
+fn State.setting_action(mut s: State, move action: SettingAction) {
+    match move action {
+        .Typing(a) => s.typing_action(move a)
+        .Type { name, value } => { s.pages.form.insert(name,shorten(value,4096)) }
+        .Ask(ask) => { if ask is .Nothing { s.pages.wipe_secrets() }; s.pages.ask = move ask }
+        .Question(q) => s.pages.question = .Some(move q)
+        .Answer(yes) => {
+            let .Some(q) = std.mem.take(mut s.pages.question) else { return }
+            if yes { s.act(q.yes.get().clone()) }
+        }
+        .Reveal(name) => s.pages.reveal = move name
+        .ReadDefaults => s.read_defaults()
+        .Behavior(a) => s.behavior_action(move a)
+        .Models(a) => s.models_action(move a)
+        .Agents(a) => s.helper_action(move a)
+        .Tool(a) => s.tool_action(move a)
+        .Server(a) => s.server_action(move a)
+        .Memory(a) => s.memory_action(move a)
+        .Archive(a) => s.archive_action(move a)
+        .Zone(seconds) => s.pages.zone = seconds
+        .SearchOptions(all) => { let _ = s.save_config([("providerOptions",move all)]) }
+        .List(open) => s.pages.list_open = open
+        .Theme(look) => { s.pages.options.look = look; s.apply_look(); s.effects.push(.Remember); if look == .System { s.effects.push(.ReadLook) } }
+        .SystemLook(dark) => { s.pages.system_dark = dark; s.apply_look() }
+        // The theme and the time zone may have changed while another app was in front.
+        .Seen(focused) => if focused {
+            s.effects.push(.ReadZone)
+            if s.pages.options.look == .System { s.effects.push(.ReadLook) }
+        }
+        .Motion(lively) => { s.pages.options.lively = lively; s.effects.push(.Remember) }
+        .Reduce => { s.pages.options.still = !s.pages.options.still; s.effects.push(.Remember) }
+        .Flag(id) => s.flip_flag(id)
+        .Shortcut(a) => s.shortcut_action(a)
+        .Telemetry(channel) => s.flip_channel(channel)
+        .NoTelemetry => { s.pages.options.channels.clear(); s.effects.push(.Remember) }
+        .HiddenFiles => { s.pages.options.hidden_files = !s.pages.options.hidden_files; s.effects.push(.Remember) }
+        .Developer => { s.pages.options.developer = !s.pages.options.developer; s.effects.push(.Remember) }
+        .Overflow(config) => if s.save_defaults(loose.object([("config",move config)])) {
+            s.pages.reset_text("threshold","${loose.count_at(s.defaults.config,"toolOutputOverflowChars") ?? USUAL_OVERFLOW}")
+        }
+        .RunSetup => s.act(.Navigate(.Onboarding))
+        .MakeReport => s.effects.push(.SaveReport)
+        .ShowReport => if s.pages.report.path != "" { s.effects.push(.Reveal(s.pages.report.path.clone())) }
+        .OpenLogs => s.effects.push(.OpenLogs)
+        .CopySummary => { s.copy_request = .Some(s.report_summary()); s.pages.report.note = "Diagnostic summary copied to clipboard." }
+        .ReadServer => s.read_server()
+    }
+}
+
+/// The requests of the pages. Each page has its answers in its own file.
+fn page_method(method: str) -> bool {
+    models_method(method) || method.starts_with("cowork/agentProfiles/") || extension_method(method) || servers_method(method) || memory_method(method)
+}
+
+fn State.page_result(mut s: State, r: Pending, reply: std.json.Value) {
+    if models_method(r.method) { s.models_result(r,reply) }
+    else if extension_method(r.method) { s.extension_result(r,reply) }
+    else if servers_method(r.method) { s.servers_result(r,reply) }
+    else if memory_method(r.method) { s.memory_result(r,reply) }
+    else { s.helpers_result(r,reply) }
+}
+
+fn State.page_failed(mut s: State, r: Pending, reason: str) {
+    if models_method(r.method) { s.models_failed(r,reason) }
+    else if extension_method(r.method) { s.extension_failed(r,reason) }
+    else if servers_method(r.method) { s.servers_failed(r,reason) }
+    else if memory_method(r.method) { s.memory_failed(r,reason) }
+    else { s.helpers_failed(r,reason) }
+}
+
+fn Pages.wipe_secrets(mut o: Pages) {
+    let names: Vec<str> = []
+    for (name,_) in o.form.entries_cloned() { if name.starts_with("secret") { names.push(name.clone()) } }
+    for name in names { let _ = o.form.remove(name) }
+    if o.typing.name.starts_with("secret") { o.typing = Typing {} }
+}
+
+/// The desktop choices that only this computer keeps.
+struct Options {
+    look: Look = .Dark,
+    lively: bool = true,
+    still: bool = false,
+    hidden_files: bool = false,
+    developer: bool = false,
+    shortcut_on: bool = false,
+    shortcut: str = USUAL_CHORD,
+    channels: Vec<Channel> = [],
+    /// Days after which archived chats are deleted. 0 keeps them.
+    delete_after: u64 = 0,
+    /// What the server may do once it starts: use tools, MCP servers and saved memory, and skip every approval.
+    tools: bool = false,
+    mcp: bool = false,
+    memory: str = "",
+    yolo: bool = false,
+    /// Folders keep their own settings. Otherwise `shared` goes to each folder that opens.
+    per_folder: bool = false,
+    shared: std.json.Value = .Null,
+    /// LM Studio is left out, or these models of it.
+    no_studio: bool = false,
+    hidden_models: Vec<str> = [],
+    /// Flags that differ from their default, and flags that this version does not know.
+    flags: std.BTreeMap<str,bool> = std.BTreeMap.new(),
+}
+
+@derive(Copy,Eq)
+enum Look { System, Light, Dark }
+
+const LOOKS: [Look; 3] = [.System,.Light,.Dark]
+fn Look.id(l: Look) -> str { match l { .System => "system", .Light => "light", .Dark => "dark" } }
+
+fn State.apply_look(mut s: State) {
+    s.dark = match s.pages.options.look { .System => s.pages.system_dark, .Light => false, .Dark => true }
+}
+
+fn Options.saved(o: Options) -> std.json.Value {
+    let on: Vec<std.json.Value> = []
+    for c in o.channels { on.push(loose.text(c.id())) }
+    let flags = std.json.object()
+    for (id,value) in o.flags.entries_cloned() { flags.push(id,loose.flag(value)) }
+    loose.object([
+        ("look",loose.text(o.look.id())), ("lively",loose.flag(o.lively)), ("still",loose.flag(o.still)),
+        ("hiddenFiles",loose.flag(o.hidden_files)), ("developer",loose.flag(o.developer)),
+        ("shortcutOn",loose.flag(o.shortcut_on)), ("shortcut",loose.text(o.shortcut)),
+        ("deleteArchivedAfter",number(o.delete_after)), ("telemetry",loose.list(on)), ("flags",flags.finish()),
+        ("allowTools",loose.flag(o.tools)), ("allowMcp",loose.flag(o.mcp)), ("memory",loose.text(o.memory)), ("yolo",loose.flag(o.yolo)),
+        ("perFolder",loose.flag(o.per_folder)), ("shared",if o.shared.encode().len() > 32768 { .Null } else { o.shared.clone() }),
+        ("noStudio",loose.flag(o.no_studio)), ("hiddenModels",loose.list(texts(o.hidden_models))),
+    ])
+}
+
+/// Reads what [[Options.saved]] wrote. `dark` is the theme of files from before there were three.
+fn Options.read(v: std.json.Value, dark: bool) -> Options {
+    let o = Options { look: if dark { .Dark } else { .Light } }
+    for look in LOOKS { if string(v,"look") == look.id() { o.look = look } }
+    o.lively = get(v,"lively").as_bool() ?? true
+    o.still = get(v,"still").as_bool() ?? false
+    o.hidden_files = get(v,"hiddenFiles").as_bool() ?? false
+    o.developer = get(v,"developer").as_bool() ?? false
+    o.shortcut_on = get(v,"shortcutOn").as_bool() ?? false
+    o.delete_after = std.num.min(loose.count_at(v,"deleteArchivedAfter") ?? 0,3650)
+    o.tools = get(v,"allowTools").as_bool() ?? false
+    o.mcp = get(v,"allowMcp").as_bool() ?? false
+    if string(v,"memory") is "off" | "review" | "auto" { o.memory = string(v,"memory") }
+    o.yolo = get(v,"yolo").as_bool() ?? false
+    o.per_folder = get(v,"perFolder").as_bool() ?? false
+    o.shared = get(v,"shared")
+    o.no_studio = get(v,"noStudio").as_bool() ?? false
+    o.hidden_models = strings(v,"hiddenModels",512)
+    let keys = string(v,"shortcut")
+    if v.get_view("shortcut").is_some() && (keys == "" || Chord.read(keys).is_some()) { o.shortcut = keys }
+    let on = strings(v,"telemetry",16)
+    for c in CHANNELS { if on.contains(c.id()) { o.channels.push(c) } }
+    if get(v,"flags") is .Object { keys: ids, values } {
+        for i in 0..std.num.min(ids.len(),values.len()) { let id = ids[i]; if values[i].as_bool() is .Some(b) && id != "" && id.len() <= 64 && o.flags.len() < 64 { o.flags.insert(id.clone(),b) } }
+    }
+    o
+}
+
+fn texts(list: [str]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for x in list { out.push(loose.text(x)) }
+    out
+}

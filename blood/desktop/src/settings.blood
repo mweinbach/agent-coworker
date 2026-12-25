@@ -1,33 +1,51 @@
+/// The settings window: a list of pages at the left, and the open page with its title, its buttons and what it is for.
+/// In a narrow window the list opens over the page and the buttons move below the title.
 namespace desktop
 
 fn settings(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let slim = v.vp().w < 770.0
-    v.row("settings",ui.Box { h: .Fill }) { mut v =>
-        if !slim {
-            section_list(s,mut v,p.on(p.well))
-            divider(mut v,p)
-        }
-        v.col("page",ui.Box { h: .Fill }) { mut v =>
-            let side: f32 = if slim { 16.0 } else { 32.0 }
-            v.row("title-bar",ui.Box { h: .Fixed { pt: BAR }, gap: 8.0, align: .Center,
-                pad: ui.Insets { left: if slim { 16.0+controls_gap(16.0) } else { side }, right: side } }) { mut v =>
-                if slim { glyph(mut v,p,"back","arrow-left","Back to chat",false,.Navigate(.Chat)) }
-                caption(mut v,"title",section_title(s.settings_page()),p.text,15.0,1,true)
-                v.describe_heading()
-                v.space()
-                settings_actions(s,mut v,p)
-                if slim { glyph(mut v,p,"menu","list","All settings",s.show_topics,.Topics) }
+    let compact = v.vp().w < SETTINGS_WIDE
+    v.stack("settings-window",ui.Box { h: .Fill }) { mut v =>
+        v.row("settings",ui.Box { h: .Fill }) { mut v =>
+            if !compact {
+                section_list(s,mut v,p.on(p.well))
+                divider(mut v,p)
             }
-            v.scroll("content",ui.Box { h: .Fill }) { mut v =>
-                v.row("middle",ui.Box { justify: .Center, pad: ui.Insets { left: side, right: side, top: 8.0, bottom: 40.0 } }) { mut v =>
-                    v.col("column",ui.Box { gap: 12.0, max_w: 1040.0 }) { mut v =>
-                        if slim && s.show_topics { topic_links(s,mut v,p) }
-                        banner(s,mut v,p)
-                        settings_page(s,mut v,p)
-                    }
+            settings_body(s,mut v,p,compact)
+        }
+        if compact && s.pages.list_open { list_over_page(s,mut v,p) }
+        settings_dialogs(s,mut v,p)
+    }
+}
+
+priv fn settings_body(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
+    let page = s.settings_page()
+    v.col("page",ui.Box { h: .Fill }) { mut v =>
+        v.row("title-bar",ui.Box { h: .Fixed { pt: BAR }, gap: 8.0, align: .Center,
+            pad: ui.Insets { left: if compact { 12.0+controls_gap(12.0) } else { 12.0 }, right: 12.0 } }) { mut v =>
+            if compact { glyph(mut v,p,"list","panel-left","Show settings list",false,.Set(.List(true))) }
+            caption(mut v,"title",section_title(page),p.text,15.0,1,true)
+            v.describe_heading()
+            v.space()
+            if !compact { page_actions(s,mut v,p) }
+        }
+        v.scroll("content",ui.Box { h: .Fill }) { mut v =>
+            v.row("middle",ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 16.0, bottom: 28.0 } }) { mut v =>
+                v.col("column",ui.Box { max_w: 1040.0 }) { mut v =>
+                    page_intro(s,mut v,p)
+                    page_body(s,mut v,p)
                 }
             }
         }
+    }
+}
+
+/// What a page is for, and its buttons when the title bar has no room for them.
+fn page_intro(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let compact = v.vp().w < SETTINGS_WIDE
+    v.col("intro",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
+        prose(mut v,"about",section_about(s.settings_page()),p.dim)
+        if compact && has_actions(s) { v.row("actions",ui.Box { gap: 8.0, align: .Center }) { mut v => page_actions(s,mut v,p) } }
+        banner(s,mut v,p)
     }
 }
 
@@ -40,183 +58,132 @@ priv fn section_list(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
+priv fn list_over_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    v.stack("list-layer",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape,ui.Mods {},.Set(.List(false)))
+        backdrop(mut v,p.scrim,.Set(.List(false)))
+        v.row("drawer",ui.Box { h: .Fill }) { mut v =>
+            section_list(s,mut v,p.on(p.well))
+            divider(mut v,p)
+        }
+    }
+}
+
 /// The page that is open. The Models screen is the same page as the one here.
 fn State.settings_page(s: State) -> Section { if s.screen == .Models { .Models } else { s.settings } }
 
+priv fn has_actions(s: State) -> bool { s.settings_page() is .Models | .Agents | .Tools | .Defaults | .Access | .Backups | .Chats | .Usage | .Updates }
+
 /// Buttons for a page, at the right of its title.
-priv fn settings_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+priv fn page_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
     match s.settings_page() {
-        .Desktop => action_icon(mut v,p,"reset","refresh-ccw","Restart setup",.Border,.Navigate(.Onboarding))
+        .Models => models_actions(s,mut v,p)
+        .Agents => helpers_actions(s,mut v,p)
+        .Tools => tools_actions(s,mut v,p)
+        .Defaults => behavior_actions(s,mut v,p)
+        .Access => remote_actions(s,mut v,p)
+        .Backups => backups_actions(s,mut v,p)
+        .Chats => chats_actions(s,mut v,p)
+        .Usage => usage_actions(s,mut v,p)
+        .Updates => updates_actions(s,mut v,p)
         _ => {}
     }
 }
 
-priv fn settings_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+priv fn page_body(s: State, mut v: ui.View<Msg>, p: Paint) {
     match s.settings_page() {
-        .Models => model_page(s,mut v,p)
-        .Desktop => desktop_page(s,mut v,p)
+        .Models => models_page(s,mut v,p)
+        .Agents => helpers_page(s,mut v,p)
+        .Memory => memory_page(s,mut v,p)
+        .Tools => tools_page(s,mut v,p)
+        .Defaults => behavior_page(s,mut v,p)
         .Access => remote_page(s,mut v,p)
-        .Chats => conversation_import_page(s,mut v,p)
         .Backups => backups_page(s,mut v,p)
+        .Chats => chats_page(s,mut v,p)
         .Usage => usage_page(s,mut v,p)
-        _ => preferences(s,mut v,p)
+        .Privacy => privacy_page(s,mut v,p)
+        .Desktop => desktop_page(s,mut v,p)
+        .Updates => updates_page(s,mut v,p)
+        .Experiments => experiments_page(s,mut v,p)
+        .Diagnostics => diagnostics_page(s,mut v,p)
     }
 }
 
 /// The name of a page, the same in the list at the left and in the title bar.
 fn section_title(page: Section) -> str {
-    for (_,pages) in topics() { for (section,name,_) in pages { if section == page { return name.clone() } } }
-    "Settings"
+    match page {
+        .Models => "Models", .Agents => "Subagents", .Tools => "Tool Access",
+        .Defaults => "Behavior", .Memory => "Profile & Memory", .Access => "Remote access",
+        .Backups => "Backups", .Chats => "Chats", .Usage => "Usage",
+        .Privacy => "Privacy & Telemetry", .Desktop => "Desktop", .Updates => "Updates",
+        .Experiments => "Experiments", .Diagnostics => "Diagnostics"
+    }
 }
 
-/// The groups of the Rust settings sidebar, with the pages this window has.
-fn topics() -> Vec<(str,Vec<(Section,str,str)>)> {
+priv fn section_about(page: Section) -> str {
+    match page {
+        .Models => "Provider health, model defaults, and subagent routing."
+        .Agents => "Specialized child-agent profiles and scoped tool access."
+        .Tools => "Connect external tools and data sources."
+        .Defaults => "Defaults for models, tools, and behavior everywhere."
+        .Memory => "How Cowork should understand you and what it should remember."
+        .Access => "Connect a phone to this computer over your own network."
+        .Backups => "Recovery snapshots and restore points for chat sessions."
+        .Chats => "Archived chat history, restore actions, and retention."
+        .Usage => "Token usage and estimated cost across sessions."
+        .Privacy => "Optional crash reports, product analytics, and AI trace consent."
+        .Desktop => "Canvas, remote access, quick chat, and appearance settings."
+        .Updates => "App version and restart-based updates."
+        .Experiments => "Enable or disable experimental capabilities."
+        .Diagnostics => "Debug visibility, diagnostics, and advanced output handling."
+    }
+}
+
+/// The groups of the settings list, with the pages that this window has.
+fn topics(s: State) -> Vec<(str,Vec<(Section,str)>)> {
+    let workspace: Vec<(Section,str)> = [(.Defaults,"sliders-horizontal"),(.Memory,"user-round-cog")]
+    if s.flag("remoteAccess") || s.remote.host != "" { workspace.push((.Access,"wifi")) }
+    let advanced: Vec<(Section,str)> = [(.Diagnostics,"activity")]
+    if !s.release.packaged { advanced = [(.Experiments,"flask-conical"),(.Diagnostics,"activity")] }
     [
-        ("Models & tools",[(.Models,"Models","bot"),(.Tools,"Tool access","wrench"),(.Connectors,"Connectors","plug"),
-            (.ProtocolServers,"MCP servers","server"),(.Agents,"Agent profiles","users-round")]),
-        ("Workspace",[(.General,"General","sliders-horizontal"),(.Defaults,"Project defaults","folder"),
-            (.Memory,"Memory","user-round-cog")]),
-        ("History & data",[(.Backups,"Backups","archive-restore"),(.Chats,"Chats","message-square"),
-            (.Usage,"Usage","chart-column")]),
-        ("App",[(.Desktop,"Desktop","monitor"),(.Access,"Remote Access","smartphone"),
-            (.Privacy,"Privacy","shield-check"),(.Updates,"Updates","refresh-ccw")]),
-        ("Advanced",[(.Diagnostics,"Connection","activity")])
+        ("Models & tools",[(.Models,"bot"),(.Agents,"users-round"),(.Tools,"wrench")]),
+        ("Workspace",workspace),
+        ("History & data",[(.Backups,"archive-restore"),(.Chats,"history"),(.Usage,"chart-column")]),
+        ("App",[(.Privacy,"shield-check"),(.Desktop,"monitor"),(.Updates,"refresh-ccw")]),
+        ("Advanced",advanced),
     ]
 }
 
+/// Whether the settings list has this page now.
+fn State.has_section(s: State, page: Section) -> bool { topics(s).any(|group| group.1.any(|entry| entry.0 == page)) }
+
 priv fn topic_links(s: State, mut v: ui.View<Msg>, p: Paint) {
-    for (group,pages) in topics() {
+    let open = s.settings_page()
+    for (group,pages) in topics(s) {
         v.col(group,ui.Box { h: .Fixed { pt: 36.0 }, justify: .End, pad: ui.Insets { left: 10.0, bottom: 5.0 } }) { mut v =>
             caption(mut v,"group",group,p.faint,12.0,1,true)
         }
-        for (section,name,picture) in pages {
-            nav_icon(mut v,p,name,picture,name,if s.screen == .Models { section == .Models } else { s.settings == section },.Settings(section))
+        for (section,picture) in pages {
+            let name = section_title(section)
+            nav_icon(mut v,p,name,picture,name,section == open,.Settings(section))
         }
-    }
-}
-
-fn model_page(s: State, mut v: ui.View<Msg>, p: Paint) {
-    v.row("manual",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        field(mut v,p,"name","Model identifier",s.model_input,.Model)
-        action(mut v,p,"apply","Use model",.Primary,.SetModel)
-    }
-    field(mut v,p,"filter","Filter models",s.query,.Search)
-    let q = s.query.value.lower()
-    if s.link == .Open {
-        v.row("catalog",ui.Box { gap: 8.0 }) { mut v =>
-            if s.mode == .Main && s.server == "" {
-                action(mut v,p,"connect","Set up providers…",.Primary,.Setup(.Providers))
-            }
-            action(mut v,p,"refresh-catalog","Refresh providers",.Soft,.RefreshModels)
-        }
-    } else if s.choosing_first_project {
-        action(mut v,p,"setup","Choose a workspace…",.Soft,.Navigate(.Onboarding))
-    }
-    if s.providers.is_empty() {
-        line(mut v,if s.link is .Open { "The catalog is empty." } else { "Connect to a project to load its catalog." },p.dim)
-    }
-    let shown: u64 = 0
-    for k in 0..s.providers.len() {
-        let provider = s.providers[k]
-        let panel = surface(mut v,p,p.panel)
-        v.col_ix(k,ui.Box { style: panel, pad: ui.Insets.all(14.0), gap: 6.0 }) { mut v =>
-            v.row("provider",ui.Box { align: .Center }) { mut v =>
-                line(mut v,provider.name,p.text,16.0,1)
-                v.space()
-                line(mut v,if provider.ready { "Connected" } else { "Not connected" },if provider.ready { p.green } else { p.dim },13.0)
-            }
-            if provider.status != "" { paragraph(mut v,"status",provider.status,p.dim,13.0) }
-            if s.needs_provider_permission(provider.id) && s.mode == .Main && s.server == "" {
-                paragraph(mut v,"review","Review this provider in Set up providers to enable it for this window.",p.dim,13.0)
-            } else { sign_in_panel(s,provider,mut v,p) }
-            for i in 0..s.choices.len() {
-                let m = s.choices[i]
-                if shown >= 96 { break }
-                if m.provider != provider.id { continue }
-                if q != "" && !m.label.lower().contains(q) && !m.id.lower().contains(q) { continue }
-                shown += 1
-                let picked = m.id == s.model && m.provider == s.provider
-                nav_icon(mut v,p,"model-$i","",m.label,picked,.UseModel(i),if picked { "check" } else { "" })
-            }
-        }
-    }
-}
-
-fn preferences(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let bg = surface(mut v,p,p.panel)
-    if s.settings is .Connectors | .Agents | .Memory | .ProtocolServers {
-        resource_panel(s,mut v,p)
-    } else if s.settings is .General {
-        v.col("appearance",ui.Box { pad: ui.Insets.all(18.0), gap: 12.0, style: bg }) { mut v =>
-            line(mut v,"Appearance",p.text,17.0,1)
-            v.row("colors",ui.Box { gap: 10.0 }) { mut v =>
-                action(mut v,p,"dark","Dark",if s.dark { .Primary } else { .Soft },.Theme(true))
-                action(mut v,p,"light","Light",if !s.dark { .Primary } else { .Soft },.Theme(false))
-            }
-            paragraph(mut v,"shortcut","Show or hide the sidebar with ⌘ B. Start a new conversation with ⌘ N.",p.dim)
-            action(mut v,p,"sidebar",if s.side { "Hide sidebar" } else { "Show sidebar" },.Soft,.Sidebar)
-        }
-        if s.settings == .General {
-            v.row("setup",ui.Box { gap: 12.0, align: .Center, style: bg, pad: ui.Insets.all(16.0) }) { mut v =>
-                v.col("guide",ui.Box { gap: 4.0 }) { mut v =>
-                    line(mut v,"Guided setup",p.text,16.0,1)
-                    paragraph(mut v,"about","Choose a workspace, connect a provider and review defaults.",p.dim,13.0)
-                }
-                action(mut v,p,"restart","Restart setup",.Soft,.Navigate(.Onboarding))
-            }
-        }
-        v.col("project",ui.Box { pad: ui.Insets.all(18.0), gap: 12.0, style: bg }) { mut v =>
-            line(mut v,"Project",p.text,17.0,1)
-            paragraph(mut v,"directory",s.root,p.dim)
-            action(mut v,p,"change","Choose another folder…",.Soft,.ChooseFolder)
-            action(mut v,p,"startup",if s.auto_start { "Startup   ·   Reopen known folder" } else { "Startup   ·   Show project picker" },.Soft,.Startup)
-        }
-        if s.settings == .General {
-            line(mut v,if s.active == "" { "Model for new chats" } else { "Model for this chat" },p.text,16.0,1)
-            action(mut v,p,"select",if s.model == "" { "Choose a model" } else { shorten(s.model,80) },.Soft,.Settings(.Models))
-        }
-    } else if s.settings == .Tools {
-        v.col("approval",ui.Box { style: bg, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
-            line(mut v,if s.tools { "Tools enabled" } else { "Tools off" },p.text,17.0,1)
-            paragraph(mut v,"explain","This choice applies to new requests. Review the exact action and its target in chat when the server asks for permission.",p.dim)
-            action(mut v,p,"tools",if s.tools { "Turn tools off" } else { "Enable tools" },.Soft,.ToggleTools)
-        }
-        v.col("details",ui.Box { style: bg, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
-            line(mut v,"Activity",p.text,17.0,1)
-            paragraph(mut v,"explain","Show additional reasoning and progress events supplied by the session.",p.dim)
-            action(mut v,p,"trace",if s.trace { "Hide activity details" } else { "Show activity details" },.Soft,.Trace)
-            if s.running != "" { action(mut v,p,"activity","View turn activity",.Primary,.Navigate(.Activity)) }
-        }
-        extension_panel(s,mut v,p)
-    } else if s.settings == .Defaults {
-        behavior_section(s,mut v,p)
-    } else if s.settings == .Privacy {
-        privacy_panel(s,mut v,p)
-    } else if s.settings == .Diagnostics {
-        diagnostics(s,mut v,p)
-    } else if s.settings == .Updates {
-        let state = s.release_result ?? updater.initial(s.release)
-        v.col("updates",ui.Box { pad: ui.Insets.all(18.0), style: bg, gap: 12.0 }) { mut v =>
-            line(mut v,updater.version_banner(state.current_version),p.text,17.0,1)
-            if state.available_version is .Some(version) { line(mut v,"Version $version available",p.accent,15.0,1) }
-            if state.notes is .Some(notes) { paragraph(mut v,"notes",shorten(notes,2048),p.dim) }
-            if state.error is .Some(problem) { paragraph(mut v,"problem",shorten(problem,260),p.danger) }
-            if state.status != "disabled" {
-                action(mut v,p,"check","Verify signed release file…",.Primary,.CheckRelease)
-                paragraph(mut v,"limits","Checking a manifest never downloads or installs an app.",p.dim,13.0)
-            }
-        }
-        action(mut v,p,"notes","View release notes",.Soft,.OpenUrl(updater.RELEASE_NOTES_URL))
     }
 }
 
 fn State.load_section(mut s: State) {
     if s.screen != .Settings || s.link != .Open { return }
-    let tab = s.settings
-    if tab == .Backups { s.read_backups() }
-    if tab == .Defaults { s.read_behavior(false) }
-    if tab is .Agents | .Connectors | .ProtocolServers | .Memory { s.read_resources() }
-    if tab == .Tools { s.read_extensions() }
-    if tab is .Usage { s.request_usage() }
-    if tab is .Models { s.study_models() }
+    match s.settings {
+        .Backups => s.read_backups()
+        .Defaults | .Diagnostics => s.read_defaults()
+        .Agents => { s.read_helpers(); s.read_defaults(); s.read_extensions(); s.read_servers() }
+        .Memory => { s.read_memories(); s.read_defaults() }
+        .Tools => {
+            s.read_extensions(); s.read_markets(); s.read_servers(); s.read_defaults()
+            if s.flag("openAiNativeConnectors") { s.read_apps(false) }
+        }
+        .Chats => s.read_archive()
+        .Usage => s.request_usage()
+        .Models => { s.study_models(); s.read_defaults() }
+        _ => {}
+    }
 }

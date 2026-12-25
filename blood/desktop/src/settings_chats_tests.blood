@@ -1,0 +1,74 @@
+namespace desktop
+
+priv fn archive_state() -> State {
+    let s = State { link: .Open, root: "/work/site", screen: .Settings, settings: .Chats }
+    s.chrome.now = 1_795_000_000
+    s
+}
+
+priv fn stamp_days_ago(days: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (1_795_000_000-days*86400).to_i64()*1_000_000_000 })
+}
+
+priv fn listed_chat(id: str, days: u64, archived: bool = true) -> str {
+    r#"{"id":"ID","title":"Chat ID","archived":YES,"archivedAt":"AT","updatedAt":"AT"}"#.replace("ID",id).replace("YES","$archived").replace("AT",stamp_days_ago(days))
+}
+
+priv fn answer_last(mut s: State, json: str) { s.receive(client.answer(.Text("desktop-${s.serial}"),std.json.Value.parse(json) ?? .Null)) }
+
+priv fn sent_with(s: State, method: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for e in s.effects { if e is .Send(frame) { let v = std.json.Value.parse(frame) ?? .Null; if string(v,"method") == method { out.push(get(v,"params")) } } }
+    out
+}
+
+test "the archive reads every page of the chat list, newest first and each chat once" {
+    let s = archive_state()
+    s.act(.Set(.Archive(.Refresh)))
+    let old = s.serial
+    s.act(.Set(.Archive(.Refresh)))
+    s.receive(client.answer(.Text("desktop-$old"),std.json.Value.parse("{\"threads\":[],\"total\":0}") ?? .Null))
+    assert !s.pages.archive.loaded
+    answer_last(mut s,"{\"total\":4,\"threads\":[${listed_chat("a",9)},${listed_chat("open",1,false)}]}")
+    assert s.pages.archive.reading && loose.count_at(sent_with(s,"thread/list")[2],"offset") == .Some(2)
+    answer_last(mut s,"{\"total\":4,\"threads\":[${listed_chat("a",9)},${listed_chat("b",3)}]}")
+    let a = s.pages.archive
+    assert a.loaded && !a.reading && a.chats.len() == 2 && a.chats[0].id == "b" && a.chats[1].id == "a"
+    // Nothing goes before someone chose a period.
+    assert sent_with(s,"cowork/session/delete").is_empty()
+}
+
+test "a period deletes only what the server archived longer ago, with its own time" {
+    let s = archive_state()
+    s.active = "read"
+    s.act(.Set(.Archive(.Refresh)))
+    let list = "{\"total\":3,\"threads\":[${listed_chat("old",31)},${listed_chat("new",29)},${listed_chat("read",90)}]}"
+    answer_last(mut s,list)
+    assert s.keep_message(30) is .Set(.Question(_)) && s.keep_message(0) is .Set(.Archive(.Keep(_)))
+    s.act(.Set(.Archive(.Keep(30))))
+    assert sent_with(s,"cowork/session/delete").is_empty() && s.effects.any({ e => e is .Remember })
+    answer_last(mut s,list)
+    let gone = sent_with(s,"cowork/session/delete")
+    assert gone.len() == 1 && string(gone[0],"targetSessionId") == "old" && string(gone[0],"ifArchivedAt") == stamp_days_ago(31)
+    // A refusal keeps the chat and says nothing: someone restored it meanwhile.
+    s.failed(Pending { method: "cowork/session/delete", thread: "expired", value: "archive-page old" },"no longer archived")
+    assert s.pages.archive.chats.len() == 3 && s.pages.archive.problem == ""
+    let again = Options.read(s.pages.options.saved(),true)
+    assert again.delete_after == 30
+}
+
+test "restoring and deleting go to the server and the row leaves once it agrees" {
+    let s = archive_state()
+    s.act(.Set(.Archive(.Refresh)))
+    answer_last(mut s,"{\"total\":2,\"threads\":[${listed_chat("a",9)},${listed_chat("b",3)}]}")
+    s.act(.Set(.Archive(.Restore("a"))))
+    s.act(.Set(.Archive(.Restore("a"))))
+    let back = sent_with(s,"thread/archived/set")
+    assert back.len() == 1 && string(back[0],"threadId") == "a" && get(back[0],"archived").as_bool() == .Some(false)
+    assert s.pages.archive.chats.len() == 2
+    answer_last(mut s,"{}")
+    assert s.pages.archive.chats.len() == 1 && s.pages.archive.busy.is_empty()
+    s.act(.Set(.Archive(.Delete("b"))))
+    s.failed(Pending { method: "cowork/session/delete", value: "archive-page b" },"A turn runs.")
+    assert s.pages.archive.problem.contains("Could not delete \"Chat b\"") && s.pages.archive.chats.len() == 1
+}

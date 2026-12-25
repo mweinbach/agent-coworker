@@ -1,0 +1,210 @@
+/// Parts of the settings pages that hold what was typed: fields, selects, check boxes, tabs, and the dialogs with a question.
+namespace desktop
+
+/// A question with one button that goes on and one that goes back.
+struct Question { title: str, about: str, label: str, danger: bool = true, yes: Box<Msg> }
+
+/// The message that asks before it does `yes`.
+fn ask_first(title: str, about: str, label: str, danger: bool, move yes: Msg) -> Msg {
+    .Set(.Question(Question { title: title.clone(), about: about.clone(), label: label.clone(), danger, yes: std.Box.new(move yes) }))
+}
+
+fn question_dialog(mut v: ui.View<Msg>, p: Paint, q: Question) {
+    dialog(mut v,p,"confirm",q.title,440.0,|| -> Msg { .Set(.Answer(false)) }) { mut v,p =>
+        prose(mut v,"about",q.about,p.dim)
+        dialog_answer(mut v,p,q.label,if q.danger { .Danger } else { .Primary },true,.Set(.Answer(true)),.Set(.Answer(false)))
+    }
+}
+
+/// Cancel, and the button that does it, at the end of a dialog.
+fn dialog_answer(mut v: ui.View<Msg>, p: Paint, label: str, tone: Tone, enabled: bool, move yes: Msg, move no: Msg = .Set(.Ask(.Nothing))) {
+    v.row("answer",ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        press(mut v,p,"cancel","","Cancel",.Quiet,true,move no)
+        press(mut v,p,"go","",label,tone,enabled,move yes)
+    }
+}
+
+/// A field for the form text `name`.
+fn form_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, width: f32) {
+    let value = s.pages.text(name)
+    v.col(name,ui.Box { w: if width > 0.0 { .Fixed { pt: width } } else { .Fill }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        let spec = field_style(mut v,p,value == "")
+        v.field("text",label,value,spec) { move value => .Set(.Type { name: name.clone(), value: move value }) }
+    }
+}
+
+/// A field for a key or password, with an eye that shows it.
+fn secret_field(s: State, mut v: ui.View<Msg>, p: Paint, name: str, label: str, width: f32) {
+    let open = s.pages.reveal == name
+    v.row("$name-row",ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center }) { mut v =>
+        v.col("field",ui.Box { w: .Fill }) { mut v =>
+            if open { form_field(s,mut v,p,name,label,0.0) }
+            else { text_area(s,mut v,p,name,label,label,Area { rows: 1, width: width-32.0, secret: true }) }
+        }
+        glyph(mut v,p,"eye",if open { "eye-off" } else { "eye" },if open { "Hide key" } else { "Show key" },false,.Set(.Reveal(if open { "" } else { name.clone() })))
+    }
+}
+
+/// A select with (value, label) pairs. A value that is not among them shows as it is.
+fn pick(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: [(str,str)], value: str, width: f32, make: |str| -> Msg) {
+    let shown = value.clone()
+    for (id,name) in options { if id == value { shown = name.clone() } }
+    choice_box(mut v,p,s,key,label,shown,width) {
+        let items: Vec<MenuItem> = []
+        for (id,name) in options { items.push(MenuItem { label: name.clone(), msg: make(id), checked: id == value }) }
+        items
+    }
+}
+
+/// A box to tick, with its name.
+fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+    let on = state.on
+    let enabled = state.can
+    let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if enabled { .Some(p.hover) } else { .None }, opacity: if enabled { 1.0 } else { 0.4 } })
+    v.row(key,ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: hover, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+        if enabled { v.on_click(move msg); v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"") }
+        tick(mut v,p,on)
+        caption(mut v,"label",label,p.text,13.0,0,true)
+    }
+}
+
+fn tick(mut v: ui.View<Msg>, p: Paint, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(if on { p.strong } else { ui.Color.clear() }), border: .Some(if on { p.strong } else { p.edge_strong }), border_w: 1.0, radius: 4.0 })
+    v.row("tick",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        if on { symbol(mut v,"mark","check",12.0,p.on_strong) }
+    }
+}
+
+/// The parts of a page. They become a select in a narrow window.
+fn tabs(s: State, mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, open: |u64| -> Msg) {
+    if v.vp().w >= SETTINGS_WIDE { segments(mut v,p,key,labels,at) { i => open(i) }; return }
+    choice_box(mut v,p,s,key,"Page section",labels[at],224.0) {
+        let items: Vec<MenuItem> = []
+        for i in 0..labels.len() { items.push(MenuItem { label: labels[i].clone(), msg: open(i), checked: i == at }) }
+        items
+    }
+}
+
+/// The name above a field in a dialog.
+fn field_name(mut v: ui.View<Msg>, p: Paint, key: str, name: str) { caption(mut v,key,name,p.dim,12.0,1,true) }
+
+/// Several lines of a form with a name above.
+fn labelled(mut v: ui.View<Msg>, p: Paint, key: str, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key,ui.Box { gap: 4.0 }) { mut v =>
+        field_name(mut v,p,"name",name)
+        body(mut v)
+    }
+}
+
+/// A search field and what it found, above a list.
+fn list_search(s: State, mut v: ui.View<Msg>, p: Paint, name: str, hint: str, width: f32, found: str) {
+    v.row("$name-row",ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(0.0,8.0) }) { mut v =>
+        v.col("box",ui.Box { w: .Fill, max_w: width }) { mut v =>
+            search_text(mut v,p,"search",hint,s.pages.text(name)) { move value => .Set(.Type { name: name.clone(), value: move value }) }
+        }
+        if found != "" { badge(mut v,p,"found",found) }
+    }
+}
+
+/// Whether one of the texts has all of what was typed.
+fn found_in(words: str, texts: [str]) -> bool {
+    let q = words.trim().lower()
+    q == "" || texts.any(|t| t.lower().contains(q))
+}
+
+/// What the form holds unless someone typed something else since it was filled.
+fn Pages.fill(mut o: Pages, name: str, value: str) {
+    if o.text(name) == (o.filled.get_cloned(name) ?? "") { o.put(name,value) }
+    o.filled.insert(name.clone(),value.clone())
+}
+
+fn Pages.changed(o: Pages, name: str) -> bool { o.text(name) != (o.filled.get_cloned(name) ?? "") }
+
+/// Fills a form text whatever was typed.
+fn Pages.reset_text(mut o: Pages, name: str, value: str) {
+    o.put(name,value)
+    o.filled.insert(name.clone(),value.clone())
+}
+
+/// Something in a list: its letters, its name with `marks` after it, a line about it, and controls that are `needs` wide.
+/// The controls go below the words in a narrow window. `open` is for a click on the words.
+fn item_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str), marks: Vec<(str,Hue)>, needs: f32, move open: Option<Msg> = .None, controls: |mut ui.View<Msg>| -> ()) {
+    let (name,about) = words
+    let whole = page_width(v)
+    let below = whole-needs < 300.0
+    let width = whole-16.0-44.0-if below { 0.0 } else { needs+12.0 }
+    let outer = if below { v.open_col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0,12.0) }) } else { v.open_row(key,ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0,12.0) }) }
+    let style = if open.is_some() { v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) }) } else { ui.Box {}.style }
+    v.row("words",ui.Box { style, gap: 12.0, align: .Center }) { mut v =>
+        if open is .Some(msg) { v.on_click(msg.clone()) }
+        monogram(mut v,p,"mark",name)
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            name_flow(mut v,p,name,marks,width)
+            if about != "" { prose(mut v,"about",about,p.dim) }
+        }
+    }
+    v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: if below { 44.0 } else { 0.0 } } }) { mut v => controls(mut v) }
+    v.end(move outer)
+}
+
+/// A name and its marks, in more rows when they do not fit.
+fn name_flow(mut v: ui.View<Msg>, p: Paint, name: str, marks: Vec<(str,Hue)>, width: f32) {
+    let rows: Vec<Vec<u64>> = [[]]
+    let full = v.measure_text(name,font(14.0,0))+1.0
+    let x = std.num.min(width,full)
+    for i in 0..marks.len() {
+        let w = std.num.min(width,v.measure_text(marks[i].0,font(12.0,1))+22.0)
+        if x+w > width { rows.push([]); x = 0.0 }
+        x += w
+        let last = rows.len()-1
+        rows[last].push(i)
+    }
+    v.col("names",ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i,ui.Box { h: .Fixed { pt: 21.0 }, gap: 8.0, align: .Center }) { mut v =>
+                if i == 0 && name != "" { caption(mut v,"name",name,p.text,14.0,0,full >= width) }
+                for k in rows[i] { badge(mut v,p,"mark-$k",marks[k].0,marks[k].1) }
+            }
+        }
+    }
+}
+
+/// A colour and the letters that stand for a name.
+fn monogram(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
+    let h: i64 = 0
+    for ch in name.chars() { h = (h*31+ch.to_i64())%4294967296 }
+    if h >= 2147483648 { h -= 4294967296 }
+    let ink = match (if h < 0 { 0-h } else { h })%5 { 0 => p.dim, 1 => p.accent, 2 => p.info, 3 => p.warning, _ => p.green }
+    let style = v.style(ui.Style { bg: .Some(if h%5 == 0 { p.soft } else { p.tint(ink,0.14) }), radius: 8.0 })
+    v.row(key,ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        caption(mut v,"letters",initials(name),ink,12.0,1,false)
+    }
+}
+
+/// The first letters of the first two words.
+fn initials(name: str) -> str {
+    let out = ""
+    let words: Vec<str> = []
+    for w in std.text.replace(std.text.replace(name,"-"," "),"_"," ").split(" ") { if w.trim() != "" { words.push(w.trim()) } }
+    if words.is_empty() { return "?" }
+    for i in 0..std.num.min(2,words.len()) { out.push(first_letter(words[i])) }
+    out.upper()
+}
+
+priv fn first_letter(word: str) -> str {
+    let end: u64 = 1
+    while end < word.len() && !word.is_char_boundary(end) { end += 1 }
+    word[..end].clone()
+}
+
+test "initials and typed forms" {
+    assert initials("Claude Code") == "CC" && initials("google") == "G" && initials("é") == "É" && initials(" ") == "?"
+    let o = Pages {}
+    o.fill("name","Ann")
+    assert o.text("name") == "Ann" && !o.changed("name")
+    o.form.insert("name","Anna")
+    o.fill("name","Bo")
+    assert o.text("name") == "Anna" && o.changed("name")
+}

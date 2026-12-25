@@ -60,7 +60,7 @@ test "setup views share native controls in wide and compact layouts without star
         let _ = w.step_with(s,mut host,ui.OutlineText {},draw_setup_fixture)
         let tree = accessibility_tree(w)
         assert semantic_ids_ok(w) && tree.contains("Connect a provider")
-        assert tree.contains("OpenAI") && tree.contains("Anthropic") && tree.contains("Choose API key")
+        assert tree.contains("OpenAI") && tree.contains("Anthropic") && tree.contains("Save key")
         assert s.effects.is_empty()
     }
     s.setup.step = 3
@@ -227,7 +227,7 @@ test "setup native authentication only follows the chosen provider and Codex nev
     let _ = w.step_with(s,mut shell,ui.OutlineText {},draw_setup_fixture)
     let tree = accessibility_tree(w)
     assert tree.contains("Claude Code") && tree.contains("/login")
-    assert !tree.contains("Choose API key") && !tree.contains("Choose code file")
+    assert !tree.contains("Save key") && !tree.contains("Choose code file")
     assert s.effects.is_empty() && s.challenge.is_none()
     s.act(.SetupModel(.Expand("codex-cli")))
     s.act(.SetupModel(.SignIn("codex-cli","oauth_cli")))
@@ -262,11 +262,13 @@ test "setup controls dispatch their native click messages from compact and wide 
         let panel = ui.key("setup").child("providers").child("provider-1")
         setup_click(mut w,mut s,panel.child("summary"),width)
         assert s.setup_models.expanded == "anthropic"
-        setup_click(mut w,mut s,panel.child("details").child("signin-0"),width)
-        assert s.challenge is .Some(c) && c.provider == "anthropic" && c.method == "api_key"
-        assert s.effects.is_empty() && !s.setup_connected()
-        setup_click(mut w,mut s,panel.child("details").child("continue").child("cancel"),width)
-        assert s.challenge.is_none() && s.effects.is_empty() && s.setup_connected()
+        s.act(.Set(.Type { name: "secret key anthropic api_key", value: "sk-example" }))
+        setup_click(mut w,mut s,panel.child("details").child("signin-0").child("enter").child("save"),width)
+        assert s.pending_auth && s.effects.len() == 1 && !s.setup_connected()
+        let .Send(sent) = s.effects[0] else { assert false; return }
+        assert sent.contains("cowork/provider/auth/setApiKey") && sent.contains("sk-example")
+        s.act(.Setup(.Back))
+        assert s.pages.text("secret key anthropic api_key") == ""
         let d = setup_read()
         let card = ui.key("setup").child("onboarding-defaults-card")
         let menu = card.child("model")
@@ -382,9 +384,10 @@ test "setup ignores stale provider sign-in controls, subscription methods and se
     assert s.challenge.is_none() && s.effects.is_empty() && !s.pending_auth
     s.setup_models.grants = client.Startup { providers: [.Anthropic], settings: true }
     s.act(.SetupModel(.SignIn("anthropic","api_key")))
-    assert s.challenge.is_some() && s.effects.is_empty()
-    s.reset_setup_models()
-    assert s.challenge.is_none() && s.effects.is_empty()
+    assert s.effects.is_empty() && s.error != ""
+    s.act(.Set(.Type { name: "secret key anthropic api_key", value: "sk-example" }))
+    s.act(.SetupModel(.SignIn("anthropic","api_key")))
+    assert s.pending_auth && s.effects.len() == 1
 }
 
 test "a provider permission cannot be added from an open turn, custom server or stale prompt" {

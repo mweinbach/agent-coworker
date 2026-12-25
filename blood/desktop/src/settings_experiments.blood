@@ -1,0 +1,67 @@
+/// Settings, Experiments: features that can be switched before they are finished. Packaged builds have no such page.
+namespace desktop
+
+struct Flag { id: str, title: str, about: str, usual: bool, restart: bool = false }
+
+priv fn experiments() -> Vec<Flag> {
+    [
+        Flag { id: "menuBar", title: "Menu bar / tray", about: "Show a quick-access Cowork status item in the OS menu bar or tray.", usual: true },
+        Flag { id: "workspacePicker", title: "Workspace picker", about: "Expose the workspace selector control across header and sidebar surfaces.", usual: true },
+        Flag { id: "workspaceLifecycle", title: "Workspace lifecycle actions", about: "Enable stop, restart, and server process controls for local workspaces.", usual: true },
+        Flag { id: "openAiNativeConnectors", title: "OpenAI native connectors", about: "Enable the OpenAI Native Connectors settings view and Codex apps tooling.", usual: false, restart: true },
+        Flag { id: "workflows", title: "Workflows", about: "Enable multi-step workflow execution and run inspection.", usual: false, restart: true },
+    ]
+}
+
+/// Flags with a switch on the Desktop page.
+priv fn usual_flag(id: str) -> bool {
+    if id == "canvas" { return true }
+    for f in experiments() { if f.id == id { return f.usual } }
+    false
+}
+
+fn State.flag(s: State, id: str) -> bool { s.pages.options.flags.get_cloned(id) ?? usual_flag(id) }
+
+fn State.flip_flag(mut s: State, id: str) {
+    let on = !s.flag(id)
+    if !on && ((id == "canvas" && s.preview.dirty) || (id == "remoteAccess" && s.remote.host != "")) { return }
+    let known = id is "canvas" | "remoteAccess" || experiments().any(|f| f.id == id)
+    if known && on == usual_flag(id) { let _ = s.pages.options.flags.remove(id) } else { s.pages.options.flags.insert(id.clone(),on) }
+    if id == "canvas" && !on { s.files_open = false }
+    if s.settings == .Access && !s.has_section(.Access) { s.settings = .Models }
+    s.effects.push(.Remember)
+}
+
+fn experiments_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let flags = experiments()
+    notice(mut v,p,"about",.Plain,"Experimental flags change desktop surface availability. Flags marked Restart required take full effect after relaunch.") { mut v => nothing(mut v) }
+    section_header(mut v,p,"flags","Feature flags","Toggle pre-release capabilities for this local Cowork installation.",28.0) { mut v => nothing(mut v) }
+    for i in 0..flags.len() {
+        let f = flags[i]
+        let changed = s.pages.options.flags.contains(f.id)
+        setting(mut v,p,f.id,Setting { title: f.title.clone(), about: f.about.clone(), first: i == 0, meta: "Flag key: ${f.id}",
+            badge: if f.restart { "Restart required" } else if changed { "Override active" } else { "" }, hue: if f.restart { .Warning } else { .Plain } }) { mut v =>
+            switch(mut v,p,"switch",f.title,s.flag(f.id),.Set(.Flag(f.id.clone())))
+        }
+    }
+    let first = true
+    for (id,on) in s.pages.options.flags.entries_cloned() {
+        if id is "canvas" | "remoteAccess" || flags.any(|f| f.id == id) { continue }
+        if first { section_header(mut v,p,"custom","Custom flags","Additional feature keys present in local desktop configuration.",28.0) { mut v => nothing(mut v) } }
+        setting(mut v,p,"custom $id",Setting { title: id.clone(), about: "Custom flag loaded from persisted desktop state.", first }) { mut v => switch(mut v,p,"switch",id,on,.Set(.Flag(id.clone()))) }
+        first = false
+    }
+    if first { spacer(mut v,"above-count",28.0); paragraph(mut v,"count","${flags.len()} experimental flags configured",p.faint) }
+}
+
+test "a flag keeps only what differs from its default, and hides the page that needs it" {
+    let s = State { screen: .Settings }
+    assert s.flag("canvas") && !s.flag("remoteAccess") && !s.has_section(.Access)
+    s.act(.Set(.Flag("remoteAccess")))
+    assert s.has_section(.Access)
+    s.act(.Settings(.Access))
+    s.act(.Set(.Flag("remoteAccess")))
+    assert s.pages.options.flags.is_empty() && s.settings == .Models
+    s.act(.Set(.Flag("somethingNew")))
+    assert Options.read(s.pages.options.saved(),true).flags.get_cloned("somethingNew") == .Some(true)
+}

@@ -64,8 +64,8 @@ test "every icon in the generated list draws inside its square and an unknown na
 
 test "icon names used by the screens are in the generated list" {
     let known = ICON_NAMES.split(" ")
-    for (_,pages) in topics() {
-        for (_,_,name) in pages { assert known.contains(name) }
+    for (_,pages) in topics(State {}) {
+        for (_,name) in pages { assert known.contains(name) }
     }
     for (title,_,_) in landing_hints(State {}) { assert known.contains(starter_symbol(title).0) }
 }

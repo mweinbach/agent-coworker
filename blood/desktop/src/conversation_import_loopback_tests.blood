@@ -63,28 +63,22 @@ test "conversation import uses isolated exports and the real desktop worker only
             let s = State { root: dir.clone(), home: home.clone(), link: .Open, screen: .Settings, settings: .Chats }
             choose_synthetic_exports(mut s)
             assert s.effects.is_empty()
-            assert import_roundtrip(mut s,w,.Discover)
-            assert s.importer.stage == .Found && s.importer.sources[0].available && s.importer.sources[1].available
-            assert import_roundtrip(mut s,w,.Preview)
+            assert import_roundtrip(mut s,w,.Scan)
+            assert s.importer.stage == .Choosing && s.importer.sources[0].available && s.importer.sources[1].available
             assert s.importer.rows.len() == 2 && s.importer.selected() == 2 && !s.importer.can_validate()
-            for j in 0..s.importer.rows.len() { s.act(.ConversationImport(.Destination(j))) }
+            s.act(.ConversationImport(.AllHere))
             assert s.importer.can_validate()
-            assert import_roundtrip(mut s,w,.Validate)
-            assert s.importer.stage == .Review && s.chats.is_empty()
-            let ticket = s.importer.ticket
-            assert import_roundtrip(mut s,w,.Confirm(ticket))
-            assert s.importer.summary.contains("2 imported") && s.importer.failures.is_empty()
+            assert import_roundtrip(mut s,w,.Import)
+            assert s.importer.summary.contains("Imported 2") && s.importer.failures.is_empty()
             assert s.chats.len() == 2 && s.active == ""
             assert s.importer.rows.is_empty() && !s.importer.sources[0].enabled
             s.act(.ConversationImport(.Finish))
             choose_synthetic_exports(mut s)
-            assert import_roundtrip(mut s,w,.Discover)
-            assert import_roundtrip(mut s,w,.Preview)
+            assert import_roundtrip(mut s,w,.Scan)
             assert s.importer.rows.len() == 2 && s.importer.selected() == 0
             assert s.importer.rows[0].imported && s.importer.rows[1].imported
             s.act(.ConversationImport(.All(true)))
-            s.act(.ConversationImport(.Validate))
-            s.act(.ConversationImport(.Confirm(ticket)))
+            s.act(.ConversationImport(.Import))
             assert s.effects.is_empty() && s.chats.len() == 2
             for j in 0..2 {
                 let id = s.chats[j].id.clone()

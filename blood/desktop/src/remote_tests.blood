@@ -2,6 +2,7 @@ namespace desktop
 
 test "Remote Access requires fresh confirmation for every launch and never persists the listener" {
     let s = State { link: .Open }
+    s.act(.Set(.Flag("remoteAccess")))
     assert s.take_mobile_host() == ""
     s.act(.Remote(.Enable))
     assert s.remote.review.is_none()
@@ -72,7 +73,7 @@ test "Remote Access drops an unused or hidden invitation on navigation, timeout 
         assert s.pump_remote(w)
         assert !s.remote.showing && !s.remote.needs_image()
         s.remote.showing = true
-        s.act(.Settings(.General))
+        s.act(.Settings(.Desktop))
         let _ = s.pump_remote(w)
         s.remote.accept(.Pairing { code: std.Redacted.new("cowork-pair://ignored"), expires_ms: 60 },0)
         assert !s.remote.needs_image()
@@ -89,8 +90,9 @@ test "Remote Access inactive control cannot redirect an old invitation or author
         assert !w.manage(.Forget(".."))
         assert !w.manage(.Forget("x".repeat(1025)))
         let s = State { link: .Open, screen: .Settings, settings: .Access }
+        s.act(.Set(.Flag("remoteAccess")))
         s.act(.Remote(.Enable))
-        s.act(.Settings(.General))
+        s.act(.Settings(.Desktop))
         let _ = s.pump_remote(w)
         s.act(.Settings(.Access))
         s.act(.Remote(.Confirm))
@@ -109,22 +111,22 @@ test "Remote Access device controls require confirmation and accept only server 
     s.remote.accept(.Devices { port: 6400, devices: mobile_sample() },0)
     assert s.remote.devices.len() == 1 && s.remote.port == 6400
     for key in 0..7u64 {
-        s.act(.Remote(.Toggle(key)))
+        s.act(.Remote(.Toggle(0,key)))
         assert s.remote.review.is_some() && s.remote.request.is_none()
         s.act(.Remote(.Confirm))
         assert s.remote.request is .Some(.Set { id: "test-phone", permission, enabled: true }) && permission == key
         assert !s.remote.devices[0].permissions[key]
         s.remote.request = .None
     }
-    s.act(.Remote(.Toggle(7)))
+    s.act(.Remote(.Toggle(0,7)))
     assert s.remote.review.is_none()
-    s.act(.Remote(.Forget))
+    s.act(.Remote(.Forget(0)))
     s.act(.Remote(.Cancel))
     assert s.remote.request.is_none()
-    s.act(.Remote(.Forget))
+    s.act(.Remote(.Forget(0)))
     s.act(.Remote(.Confirm))
     assert s.remote.request is .Some(.Forget("test-phone"))
-    s.act(.Remote(.Toggle(0)))
+    s.act(.Remote(.Toggle(0,0)))
     assert s.remote.review.is_none()
     s.remote.request = .None
     s.act(.Remote(.ForgetAll))
@@ -147,7 +149,7 @@ test "Remote Access draws native settings without exposing pairing text or persi
             let host = ui.FakeShell {}
             let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
             assert semantic_ids_ok(w)
-            assert accessibility_tree(w).contains("Remote Access")
+            assert accessibility_tree(w).contains("Remote access")
             s.remote.host = "127.0.0.1"
             s.remote.accept(.Devices { port: 6400, devices: mobile_sample() },0)
             s.remote.showing = true
@@ -161,7 +163,7 @@ test "Remote Access draws native settings without exposing pairing text or persi
             let body = std.sys.Fs.read_text(scratch.join("prefs/desktop-preferences.json")?)?
             let private = "${body} ${s.diagnostic_json()}"
             assert !private.contains("test-only-pin") && !private.contains("cowork-pair://") && !private.contains("127.0.0.1")
-            s.act(.Remote(.Toggle(1)))
+            s.act(.Remote(.Toggle(0,1)))
             assert !s.remote.showing && !s.remote.needs_image()
             w.invalidate()
             let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
@@ -256,6 +258,7 @@ test "Remote Access uploads the synthetic invitation and releases the transient 
 
 test "an explicit relay grant still needs separate review and is consumed on reconnect" {
     let s = State { link: .Open }
+    s.act(.Set(.Flag("remoteAccess")))
     s.act(.Settings(.Access))
     s.act(.Remote(.Relay))
     assert s.remote.review.is_none() && !s.reconnect

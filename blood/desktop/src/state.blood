@@ -6,13 +6,13 @@ namespace desktop
 enum Page { Chat, Search, Settings, Files, Preview, Models, Workspace, Activity, Palette, Onboarding, Progress, Projects }
 
 @derive(Copy, Eq)
-enum Section { Connectors, ProtocolServers, General, Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
+enum Section { Models, Tools, Defaults, Memory, Access, Backups, Chats, Usage, Privacy, Desktop, Updates, Experiments, Diagnostics, Agents }
 
 @derive(Copy, Eq)
 enum Link { Offline, Starting, Open }
 
 @derive(Copy, Eq)
-enum Input { NewMemory, Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter }
+enum Input { Compose, Search, Answer, Path, Title, Preview, Secret, Model, Find, Formula, Name, MobileAddress, BackupFilter }
 
 @derive(Copy,Eq)
 enum Mode { Main, Quick, Utility, Thread }
@@ -41,7 +41,8 @@ struct State {
     endpoint: str = "",
     link: Link = .Offline,
     screen: Page = .Chat,
-    settings: Section = .General,
+    settings: Section = .Models,
+    pages: Pages = Pages {},
     importer: ConversationImport = ConversationImport {},
     backups: BackupPanel = BackupPanel {},
     remote: RemoteAccess = RemoteAccess {},
@@ -61,6 +62,8 @@ struct State {
     error: str = "",
     info: str = "",
     quit: bool = false,
+    /// Bring the window to the front.
+    raise: bool = false,
     verifying_exit: bool = false,
     discard_requested: bool = false,
     reconnect: bool = false,
@@ -72,8 +75,6 @@ struct State {
     active: str = "",
     title: str = "New chat",
     chats: Vec<Chat> = [],
-    resources: Catalog = Catalog {},
-    memory_draft: ui.TextField = ui.TextField {},
     extensions: Registry = Registry {},
     notify: bool = false,
     projects: Vec<str> = [],
@@ -103,7 +104,7 @@ struct State {
     model_input: ui.TextField = ui.TextField {},
     next_provider: str = "",
     next_model: str = "",
-    behavior: Behavior = Behavior {},
+    defaults: Defaults = Defaults {},
     model: str = "",
     provider: str = "",
     choices: Vec<Model> = [],
@@ -160,8 +161,6 @@ struct Chat {
 
 struct Draft { text: str, files: Vec<str>, mentions: Vec<Mention> = [] }
 
-struct Provider { id: str, name: str, model: str, status: str, ready: bool }
-
 struct Model { id: str, label: str, provider: str }
 
 struct Decision {
@@ -198,17 +197,19 @@ enum Effect {
     CheckRelease,
     OpenUrl(str),
     SaveCopy,
+    ReadLook, ReadZone, SaveReport, OpenLogs,
     Reveal(str), OpenFile(str), Trash(str), RenameFile(str,str),
 }
 
 enum Msg {
+    Set(SettingAction),
     Window(WindowAction),
     Popup(PopupAction), Chrome(ChromeAction), Rail(RailAction), File(FileAction),
     Project(ProjectAction), Setup(SetupAction), SetupModel(SetupModelAction), QuickSpace, PickStarterFiles, StarterFiles(Vec<str>),
     ConversationImport(ImportAction),
     Backup(BackupAction),
     Usage(UsageAction),
-    Behavior(BehaviorEdit), InheritModel,
+    InheritModel,
     Remote(RemoteAction),
     RetryTool(RowKey), InspectText(RowKey), InspectChart(ChartKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
     UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
@@ -216,9 +217,8 @@ enum Msg {
     ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
     Command(str), Mention(str,str,u64), Unmention(u64),
     InsertLine, JumpLine(bool), JoinLine, PasteLines, ReadDraft,
-    ReloadResources, RequestChange(u64,u64), ApplyChange(u64,u64), CancelChange, CreateMemory,
     Grant(str,str), SignOut(str), ContinueAuth, CancelAuth, RefreshModels,
-    ExportDiagnostics, ExtensionCatalog, ToggleExtension(ExtensionEdit), Notifications, TestNotification,
+    ExportDiagnostics, Notifications, TestNotification,
     ClearProjects, KeepProjects, Startup,
     Draft(ui.FieldChange), Text { input: Input, value: str }, Error(str), New, Sidebar, Inspector,
     Drawer, StepResult(bool), ChooseResult(u64),
@@ -271,6 +271,7 @@ fn State.act(mut s: State, move msg: Msg) {
         s.chrome.rail_over = false
     }
     match move msg {
+        .Set(action) => s.setting_action(move action)
         .Popup(action) => if s.popup_action(move action) is .Some(picked) { s.act(move picked) }
         .Chrome(action) => s.chrome_action(move action)
         .Window(action) => s.window_action(move action)
@@ -363,7 +364,10 @@ fn State.act(mut s: State, move msg: Msg) {
             s.show_topics = false
             s.disconnect_for = ""
             s.screen = .Settings
-            s.settings = tab
+            s.settings = if s.has_section(tab) { tab } else { .Models }
+            s.pages.list_open = false
+            s.pages.ask = .Nothing
+            s.pages.wipe_secrets()
             s.load_section()
         }
         .New => { s.mode = if s.mode is .Thread { .Main } else { s.mode }; s.select("") }
@@ -392,7 +396,6 @@ fn State.act(mut s: State, move msg: Msg) {
             match input {
                 .BackupFilter => s.filter_backups(value)
                 .Search | .Find => { s.query.set(value); s.highlighted = 0 }
-                .NewMemory => s.memory_draft.set(value)
                 .Answer => s.answer.set(value)
                 .Path => s.enter_project_path(value)
                 .Title | .Name => s.rename.set(value)
@@ -419,7 +422,6 @@ fn State.act(mut s: State, move msg: Msg) {
         .ToggleArchived => s.show_archived = !s.show_archived
         .ChooseFolder => if !s.effects.any(|e| e is .Folder) { s.effects.push(.Folder) }
         .Workspace(path) => s.change_project(path,false)
-        .Behavior(edit) => s.behavior_change(move edit)
         .InheritModel => {
             s.next_model = ""
             s.next_provider = ""
@@ -445,8 +447,6 @@ fn State.act(mut s: State, move msg: Msg) {
             s.effects.push(.Remember)
         }
         .ExportDiagnostics => s.effects.push(.SaveDiagnostics)
-        .ExtensionCatalog => s.read_extensions()
-        .ToggleExtension(edit) => s.toggle_extension(edit)
         .Notifications => { s.notify = !s.notify; s.effects.push(.Remember) }
         .TestNotification => if s.notify { s.effects.push(.Notify) }
         .ClearProjects => { s.projects.clear(); s.effects.push(.Remember) }
@@ -460,13 +460,8 @@ fn State.act(mut s: State, move msg: Msg) {
         .SignOut(provider) => s.disconnect_provider(provider)
         .ContinueAuth => s.continue_challenge()
         .CancelAuth => { if !s.pending_auth { s.challenge = .None; s.disconnect_for = "" } }
-        .ReloadResources => s.read_resources()
-        .RequestChange(stamp,at) => s.ask_change(stamp,at)
-        .ApplyChange(stamp,at) => s.apply_change(stamp,at)
-        .CancelChange => s.resources.confirmation = .None
-        .CreateMemory => s.create_memory()
         .RefreshModels => s.study_models()
-        .Theme(dark) => { s.dark = dark; s.effects.push(.Remember) }
+        .Theme(dark) => s.setting_action(.Theme(if dark { .Dark } else { .Light }))
         .Accent(accent) => { s.accent = accent; s.effects.push(.Remember) }
         .Contrast => { s.contrast = !s.contrast; s.effects.push(.Remember) }
         .SettingsSave => s.effects.push(.Remember)
@@ -521,16 +516,12 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
         s.effects.push(.Remember)
         return
     }
-    if !s.memory_draft.value.trim_view().is_empty() {
-        s.error = "Save or clear your memory draft before changing projects."
-        return
-    }
     if !s.remember_draft() { return }
     s.reset_send()
     s.generation += 1
     s.keep_elsewhere()
     s.root = path.clone()
-    s.behavior = Behavior {}
+    s.defaults = Defaults {}
     if !quick { s.quick_send = .None }
     s.reset_setup_models()
     s.starter_files.clear()
@@ -538,7 +529,7 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     if !quick { s.track_project(s.root) }
     s.screen = if setup { .Onboarding } else { .Chat }
     s.active = ""
-    s.usage = UsageBook {}
+    s.usage.switch_chat("")
     s.for_next_chat()
     s.chats = s.chrome.elsewhere.remove(if quick { "" } else { path.clone() }) ?? []
     s.chat_range = ChatRange {}
@@ -552,8 +543,8 @@ fn State.change_project(mut s: State, path: str, quick: bool) {
     s.show_archived = false
     s.backups = BackupPanel {}
     s.extensions = Registry {}
-    s.resources = Catalog {}
-    s.memory_draft.set("")
+    s.pages.servers = ServersPage {}
+    s.pages.memory = MemoryPage {}
     s.reading = .None
     s.copy_request = .None
     s.preview = Document {}

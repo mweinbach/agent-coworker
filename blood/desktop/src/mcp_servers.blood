@@ -1,0 +1,428 @@
+/// Connectors: the MCP servers of the person, the folder and the plugins, and what the page asks about them.
+/// A server's variables and headers may hold secrets. They leave this file only for the editor and the server's own answer.
+namespace desktop
+
+struct ServersPage {
+    list: Vec<Connector> = [],
+    loaded: bool = false,
+    warnings: Vec<str> = [],
+    problem: str = "",
+    /// The connectors that show their details.
+    open: Vec<str> = [],
+    /// What the last test or sign-in said, by connector.
+    said: std.BTreeMap<str,(bool,str)> = std.BTreeMap.new(),
+    /// The connector that waits for a sign-in code, and where to get one.
+    code: str = "", about: str = "", url: str = "",
+    draft: Option<ServerDraft> = .None,
+    saving: bool = false, fault: str = "",
+    apps: AppsList = AppsList {},
+}
+
+struct Connector {
+    name: str, source: str, kind: str, line: str, enabled: bool,
+    /// How it signs in, and how far that is.
+    auth: str, mode: str, message: str, plugin: str, plugin_id: str, plugin_scope: str,
+    raw: std.json.Value,
+}
+
+/// What the editor holds besides its texts.
+struct ServerDraft {
+    old: str = "", folder: bool = false, kind: str = "http", auth: str = "none", paste: bool = false,
+    required: bool = false, enabled: bool = true, more: bool = false, base: std.json.Value = .Null,
+}
+
+/// Apps of a ChatGPT account.
+struct AppsList { list: Vec<AppRow> = [], loaded: bool = false, signed_in: bool = false, note: str = "", problem: str = "" }
+struct AppRow { id: str, name: str, about: str, url: str, folder: bool, reachable: bool, enabled: bool }
+
+enum ServerAction {
+    Open(str), Switch(u64), Test(u64), SignIn(u64), Paste(str), SendCode(u64), SaveKey(u64), Remove(str,str), CopyPage,
+    New, Edit(u64), Kind(str), Auth(str), Place(bool), PasteCode(bool), Required, Enabled, More, Save,
+    App(str,bool), OnlyOn,
+}
+
+priv const SERVERS: str = "cowork/mcp/servers/read"
+priv const APPS: str = "cowork/connectors/openai-native/"
+
+fn servers_method(method: str) -> bool { method.starts_with("cowork/mcp/") || method.starts_with(APPS) }
+
+fn Connector.key(c: Connector) -> str { "${c.source}:${c.name}" }
+fn Connector.editable(c: Connector) -> bool { c.source is "user" | "workspace" }
+fn Connector.wants_sign_in(c: Connector) -> bool { (c.auth == "oauth" || c.mode is "oauth" | "oauth_pending") && c.mode is "missing" | "oauth_pending" | "error" }
+
+fn State.read_servers(mut s: State) { if s.link == .Open && !s.asking(SERVERS) { s.ask(SERVERS,s.here([]),"") } }
+fn State.read_apps(mut s: State, again: bool) {
+    let method = "$APPS${if again { "refresh" } else { "list" }}"
+    if s.link == .Open && !s.asking(method) { s.ask(method,s.here([]),"") }
+}
+
+fn State.server_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.pages.servers.list { if !out.contains(c.name) { out.push(c.name.clone()) } }
+    out
+}
+
+/// Asks something about one connector. Its answer comes back with the connector's key.
+priv fn State.server_request(mut s: State, at: u64, what: str, more: (str,std.json.Value)) -> bool {
+    let .Some(c) = s.pages.servers.list.get_cloned(at) else { return false }
+    if s.busy_with(c.key()) { return false }
+    let fields: Vec<(str,std.json.Value)> = [("name",loose.text(c.name)),("source",loose.text(c.source))]
+    if c.plugin_id != "" { fields.push(("pluginId",loose.text(c.plugin_id))) }
+    if c.plugin_scope != "" { fields.push(("pluginScope",loose.text(c.plugin_scope))) }
+    if more.0 != "" { fields.push((more.0.clone(),more.1.clone())) }
+    s.issue("cowork/mcp/server/$what",s.here(fields),"",c.key())
+}
+
+/// Whether a request about `key` waits for its answer.
+fn State.busy_with(s: State, key: str) -> bool {
+    for (_,p) in s.pending.entries_cloned() { if p.value == key && servers_method(p.method) { return true } }
+    false
+}
+
+fn State.server_action(mut s: State, move a: ServerAction) {
+    match move a {
+        .Open(key) => toggle_text(mut s.pages.servers.open,key)
+        .Switch(at) => if s.pages.servers.list.get_cloned(at) is .Some(c) { let _ = s.server_request(at,"setEnabled",("enabled",loose.flag(!c.enabled))) }
+        .Test(at) => { let _ = s.server_request(at,"validate",("",.Null)) }
+        .SignIn(at) => { let _ = s.server_request(at,"auth/authorize",("",.Null)) }
+        .Paste(key) => {
+            let o = s.pages.servers
+            s.pages.servers.code = if o.code == key { "" } else { key }
+            s.pages.servers.url = ""
+            s.pages.servers.about = ""
+            s.pages.put("secret connector code","")
+        }
+        .SendCode(at) => {
+            let code = s.pages.text("secret connector code").trim()
+            if code != "" && s.server_request(at,"auth/callback",("code",loose.text(code))) { s.pages.put("secret connector code","") }
+        }
+        .SaveKey(at) => {
+            let .Some(c) = s.pages.servers.list.get_cloned(at) else { return }
+            let form = "secret connector ${c.key()}"
+            let key = s.pages.text(form).trim()
+            if key == "" { return }
+            if invalid_credential(key) { s.error = "A key is one line without control characters."; return }
+            if s.server_request(at,"auth/setApiKey",("apiKey",loose.text(key))) { s.pages.put(form,"") }
+        }
+        .Remove(name,source) => { s.ask("cowork/mcp/server/delete",s.here([("name",loose.text(name)),("source",loose.text(source))]),"") }
+        .CopyPage => { s.copy_request = .Some(s.pages.servers.url.clone()) }
+        .New => s.edit_server(ServerDraft {},.Null)
+        .Edit(at) => {
+            let .Some(c) = s.pages.servers.list.get_cloned(at) else { return }
+            if !c.editable() { return }
+            let sign_in = get(c.raw,"auth")
+            s.edit_server(ServerDraft {
+                old: c.name.clone(), folder: c.source == "workspace", kind: if c.kind is "http" | "sse" { c.kind.clone() } else { "stdio" }, enabled: c.enabled,
+                auth: if c.auth is "api_key" | "oauth" { c.auth.clone() } else { "none" }, paste: string(sign_in,"oauthMode") == "code",
+                required: get(c.raw,"required").as_bool() ?? false, base: server_base(c.raw),
+            },c.raw)
+        }
+        .Save => s.save_server()
+        .App(id,on) => { let _ = s.issue("${APPS}setEnabled",s.here([("connectorId",loose.text(id)),("enabled",loose.flag(on))]),"",id) }
+        .OnlyOn => { s.pages.put("apps on",if s.pages.text("apps on") == "" { "yes" } else { "" }) }
+        edit => {
+            let .Some(d) = std.mem.take(mut s.pages.servers.draft) else { return }
+            s.pages.servers.fault = ""
+            match move edit {
+                .Kind(kind) => { if kind == "stdio" { d.auth = "none" }; d.kind = move kind }
+                .Auth(kind) => d.auth = move kind
+                .Place(folder) => if d.old == "" { d.folder = folder }
+                .PasteCode(on) => d.paste = on
+                .Required => d.required = !d.required
+                .Enabled => d.enabled = !d.enabled
+                .More => d.more = !d.more
+                _ => {}
+            }
+            s.pages.servers.draft = .Some(move d)
+        }
+    }
+}
+
+priv fn State.edit_server(mut s: State, move d: ServerDraft, raw: std.json.Value) {
+    let t = get(raw,"transport")
+    let sign_in = get(raw,"auth")
+    s.pages.reset_text("server name",d.old)
+    s.pages.reset_text("server command",string(t,"command"))
+    s.pages.reset_text("server args",joined_args(strings(t,"args",1024)))
+    s.pages.reset_text("server url",string(t,"url"))
+    s.pages.reset_text("server cwd",string(t,"cwd"))
+    s.pages.reset_text("secret server env",pair_lines(get(t,"env"),"="))
+    s.pages.reset_text("secret server headers",pair_lines(get(t,"headers"),": "))
+    s.pages.reset_text("server icon",string(raw,"icon"))
+    s.pages.reset_text("server retries",if loose.count_at(raw,"retries") is .Some(n) { "$n" } else { "" })
+    for (name,key) in [("server header","headerName"),("server prefix","prefix"),("server key id","keyId"),("server scope","scope"),("server resource","resource")] { s.pages.reset_text(name,string(sign_in,key)) }
+    s.pages.servers.draft = .Some(move d)
+    s.pages.servers.saving = false
+    s.pages.servers.fault = ""
+    s.pages.ask = .Server
+}
+
+priv fn State.save_server(mut s: State) {
+    let .Some(d) = s.pages.servers.draft else { return }
+    if s.pages.servers.saving { return }
+    match server_config(s.pages,d) {
+        .Err(reason) => s.pages.servers.fault = move reason
+        .Ok(config) => {
+            let fields: Vec<(str,std.json.Value)> = [("source",loose.text(if d.folder { "workspace" } else { "user" })),("server",move config)]
+            if d.old != "" && d.old != s.pages.text("server name").trim() { fields.push(("previousName",loose.text(d.old))) }
+            s.pages.servers.fault = ""
+            s.pages.servers.saving = s.issue("cowork/mcp/server/upsert",s.here(fields),"","")
+        }
+    }
+}
+
+/// The parts of a server that only the list has.
+priv const LIST_ONLY: [str; 9] = ["source","inherited","authMode","authScope","authMessage","pluginId","pluginName","pluginDisplayName","pluginScope"]
+
+priv fn server_base(raw: std.json.Value) -> std.json.Value { copied(raw,LIST_ONLY).finish() }
+
+/// An object with the fields of `v` that are not in `out_names`.
+priv fn copied(v: std.json.Value, out_names: [str]) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    if v is .Object { keys, values } { for i in 0..std.num.min(keys.len(),values.len()) { let key = keys[i]; if !out_names.any(|x| x == key) { o.push(key,values[i].clone()) } } }
+    o
+}
+
+/// The server that the form describes, or what is wrong with the form.
+priv fn server_config(o: Pages, d: ServerDraft) -> Result<std.json.Value,str> {
+    let name = o.text("server name").trim()
+    if name == "" { return .Err("Server name is required.") }
+    if name.len() > 128 || std.bytes.of_str(name).any(|c| !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+        return .Err("Server name may contain only letters, digits, '.', '_', or '-'.")
+    }
+    let retries = o.text("server retries").trim()
+    let tries: Option<u64> = if retries == "" { .None } else { (try (std.num.parse_u64(retries))).ok() }
+    if retries != "" && (tries.is_none() || (tries ?? 0) > 4294967295) { return .Err("Retries must be a non-negative integer.") }
+    let old = get(d.base,"transport")
+    let same = string(old,"type") == d.kind
+    let t = copied(if same { old } else { .Null },["type","command","args","cwd","env","url","headers","auth"])
+    t.push("type",loose.text(d.kind))
+    if d.kind == "stdio" {
+        let command = o.text("server command").trim()
+        if command == "" { return .Err("Command is required for stdio MCP servers.") }
+        t.push("command",loose.text(command))
+        let .Some(args) = split_args(o.text("server args")) else { return .Err("Unclosed quote or trailing escape in arguments.") }
+        if !args.is_empty() { t.push("args",loose.list(texts(args))) }
+        let folder = o.text("server cwd").trim()
+        if folder != "" { t.push("cwd",loose.text(folder)) }
+        match read_pairs(o.text("secret server env"),true) { .Err(e) => return .Err(e), .Ok(v) => if !(v is .Null) { t.push("env",v) } }
+    } else {
+        let url = o.text("server url").trim()
+        match web_address(url) { .None => {}, .Some(fault) => return .Err(fault) }
+        t.push("url",loose.text(url))
+        match read_pairs(o.text("secret server headers"),false) { .Err(e) => return .Err(e), .Ok(v) => if !(v is .Null) { t.push("headers",v) } }
+    }
+    let out = copied(d.base,["name","transport","enabled","required","retries","icon","auth"])
+    out.push("name",loose.text(name))
+    out.push("transport",t.finish())
+    out.push("enabled",loose.flag(d.enabled))
+    if d.required { out.push("required",loose.flag(true)) }
+    if tries is .Some(n) { out.push("retries",number(n)) }
+    let icon = o.text("server icon").trim()
+    if icon != "" { out.push("icon",loose.text(icon)) }
+    let before = get(d.base,"auth")
+    if d.kind == "stdio" { if same && !(before is .Null) { out.push("auth",before) } }
+    else if d.auth == "none" { if !(before is .Null) { out.push("auth",loose.object([("type",loose.text("none"))])) } }
+    else {
+        let kept = if string(before,"type") == d.auth { before.clone() } else { std.json.Value.Null }
+        let sign_in = copied(kept,["type","headerName","prefix","keyId","scope","resource","oauthMode"])
+        sign_in.push("type",loose.text(d.auth))
+        let parts: Vec<(str,str)> = if d.auth == "api_key" { [("headerName","server header"),("prefix","server prefix"),("keyId","server key id")] } else { [("scope","server scope"),("resource","server resource")] }
+        for (key,form) in parts { let value = o.text(form).trim(); if value != "" { sign_in.push(key,loose.text(value)) } }
+        if d.auth == "oauth" { sign_in.push("oauthMode",loose.text(if d.paste { "code" } else { "auto" })) }
+        out.push("auth",sign_in.finish())
+    }
+    .Ok(out.finish())
+}
+
+/// What is wrong with the address of a remote server.
+priv fn web_address(url: str) -> Option<str> {
+    let low = url.lower()
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { 0 }
+    if from == 0 { return .Some(if url.contains("://") { "Remote MCP URLs must use http:// or https:// with a host." } else { "Enter a valid http:// or https:// URL." }) }
+    let host: u64 = 0
+    for c in std.bytes.of_str(url[from..]) { if c <= 32 || c == 127 { return .Some("Enter a valid http:// or https:// URL.") } }
+    for c in std.bytes.of_str(url[from..]) { if c == '/' || c == '?' || c == '#' || c == ':' { break }; host += 1 }
+    if host == 0 { .Some("Remote MCP URLs must use http:// or https:// with a host.") } else { .None }
+}
+
+/// Reads `KEY=VALUE` or `Name: value` lines. Empty lines and lines that begin with `#` do not count.
+priv fn read_pairs(words: str, env: bool) -> Result<std.json.Value,str> {
+    let all: std.BTreeMap<str,str> = std.BTreeMap.new()
+    let n: u64 = 0
+    for raw in words.lines() {
+        n += 1
+        let row = raw.trim()
+        if row == "" || row.starts_with("#") { continue }
+        let .Ok(at) = try (row.find(if env { "=" } else { ":" })) else { return .Err(if env { "Line $n in Environment must use KEY=VALUE format." } else { "Line $n in Headers must use Name: value format." }) }
+        let key = row[..at].trim()
+        if key == "" || (!env && (key.contains(" ") || key.contains("\t"))) { return .Err(if env { "Line $n has an empty variable name." } else { "Line $n has an invalid header name." }) }
+        all.insert(key,row[at+1..].trim())
+    }
+    let o = std.json.object()
+    for (key,value) in all.entries_cloned() { o.push(key,loose.text(value)) }
+    .Ok(if all.len() == 0 { .Null } else { o.finish() })
+}
+
+priv fn pair_lines(v: std.json.Value, sep: str) -> str {
+    let all: std.BTreeMap<str,str> = std.BTreeMap.new()
+    if v is .Object { keys, values } { for i in 0..std.num.min(keys.len(),values.len()) { if values[i] is .Str { value } { all.insert(keys[i].clone(),value.clone()) } } }
+    let out: Vec<str> = []
+    for (key,value) in all.entries_cloned() { out.push("$key$sep$value") }
+    std.text.join(out,"\n")
+}
+
+/// Splits a command line at its spaces. Quotes hold words together. Inside double quotes a backslash stands before `"`, `\`,
+/// `$`, a backtick and spaces, and is itself elsewhere, so that Windows paths stay whole.
+priv fn split_args(words: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let any = false
+    let all = std.bytes.of_str(words)
+    let i: u64 = 0
+    while i < all.len() {
+        let c = all[i]
+        let next: u8 = if i+1 < all.len() { all[i+1] } else { 0 }
+        i += 1
+        let blank = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if quote == '"' && c == '\\' && (next == '"' || next == '\\' || next == '$' || next == '`' || next == ' ' || next == '\t') { now.push_byte(next); i += 1 }
+            else { now.push_byte(c) }
+        } else if c == '\\' {
+            if i >= all.len() { return .None }
+            now.push_byte(next)
+            i += 1
+            any = true
+        } else if c == '\'' || c == '"' { quote = c; any = true }
+        else if blank { if any { out.push(now.to_str() ?? ""); now.clear(); any = false } }
+        else { now.push_byte(c); any = true }
+    }
+    if quote != 0 { return .None }
+    if any { out.push(now.to_str() ?? "") }
+    .Some(out)
+}
+
+priv fn joined_args(args: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for a in args {
+        let plain = a != "" && !std.bytes.of_str(a).any(|c| c <= 32 || c == '"' || c == '\'' || c == '\\')
+        out.push(if plain { a.clone() } else { "\"${a.replace("\\","\\\\").replace("\"","\\\"")}\"" })
+    }
+    std.text.join(out," ")
+}
+
+fn ServersPage.adopt(mut o: ServersPage, event: std.json.Value) {
+    o.list.clear()
+    o.loaded = true
+    o.problem = ""
+    for item in loose.items_of(get(event,"servers")) { if o.list.len() < 1024 { if Connector.read(item) is .Some(c) { o.list.push(move c) } } }
+    o.list.sort_by(|a,b| { let (x,y) = (source_rank(a.source),source_rank(b.source)); if x != y { if x < y { .Less } else { .Greater } } else { a.name.lower().cmp(b.name.lower()) } })
+    o.warnings.clear()
+    for w in strings(event,"warnings",20) { o.warnings.push(shorten(w,400)) }
+    for f in loose.items_of(get(event,"files")) { if o.warnings.len() < 20 && string(f,"parseError") != "" { o.warnings.push(shorten("${string(f,"path")}: ${string(f,"parseError")}",400)) } }
+}
+
+priv fn source_rank(source: str) -> u64 { match source { "user" => 0, "workspace" => 1, "plugin" => 2, "system" => 3, _ => 9 } }
+
+priv fn Connector.read(v: std.json.Value) -> Option<Connector> {
+    let name = string(v,"name")
+    if name == "" || name.len() > 512 { return .None }
+    let t = get(v,"transport")
+    let kind = string(t,"type")
+    let command = string(t,"command").trim()
+    let line = if kind != "stdio" { string(t,"url") } else if command == "" { "stdio" } else { command }
+    if kind == "stdio" { for a in strings(t,"args",64) { line = "$line $a" } }
+    if line == "" { line = kind.upper() }
+    .Some(Connector {
+        name, source: string(v,"source"), line: shorten(line,1000), kind, enabled: get(v,"enabled").as_bool() ?? true,
+        auth: string(get(v,"auth"),"type"), mode: string(v,"authMode"), message: shorten(string(v,"authMessage"),600),
+        plugin: shorten(string(v,"pluginDisplayName"),120), plugin_id: string(v,"pluginId"), plugin_scope: string(v,"pluginScope"), raw: v.clone(),
+    })
+}
+
+fn State.servers_failed(mut s: State, r: Pending, reason: str) {
+    let why = shorten(reason,600)
+    if r.method.starts_with(APPS) { s.pages.servers.apps.loaded = true; s.pages.servers.apps.problem = why; return }
+    if r.method == "cowork/mcp/server/upsert" { s.pages.servers.saving = false; s.pages.servers.fault = why; return }
+    if r.value == "" { s.pages.servers.problem = why; return }
+    s.pages.servers.said.insert(r.value.clone(),(false,why))
+    if !s.pages.servers.open.contains(r.value) { s.pages.servers.open.push(r.value.clone()) }
+}
+
+fn State.servers_result(mut s: State, r: Pending, reply: std.json.Value) {
+    let event = get(reply,"event")
+    if r.method.starts_with(APPS) { s.pages.servers.apps.read(event); return }
+    if string(event,"type") == "mcp_servers" {
+        s.pages.servers.adopt(event)
+        if r.method == "cowork/mcp/server/upsert" {
+            s.pages.servers.saving = false
+            s.pages.servers.said.clear()
+            if s.pages.ask is .Server { s.act(.Set(.Ask(.Nothing))) }
+        }
+        return
+    }
+    if !s.pages.servers.open.contains(r.value) { s.pages.servers.open.push(r.value.clone()) }
+    if string(event,"type") == "mcp_server_auth_challenge" {
+        let c = get(event,"challenge")
+        let url = string(c,"url")
+        s.pages.servers.code = r.value.clone()
+        s.pages.servers.about = shorten(string(c,"instructions"),1000)
+        s.pages.servers.url = if url.len() <= 4096 && web_address(url).is_none() { url } else { "" }
+        return
+    }
+    let ok = get(event,"ok").as_bool() ?? false
+    let words = shorten(string(event,"message"),600)
+    if r.method == "cowork/mcp/server/validate" && ok && loose.count_at(event,"toolCount") is .Some(n) { words = "$words ${counted(n,"tool")} available.".trim() }
+    s.pages.servers.said.insert(r.value.clone(),(ok,if words != "" { words } else if ok { "It works." } else { "It did not work." }))
+    if r.method.starts_with("cowork/mcp/server/auth/") {
+        if ok { s.pages.servers.code = "" }
+        s.read_servers()
+    }
+}
+
+fn AppsList.read(mut a: AppsList, event: std.json.Value) {
+    a.loaded = true
+    a.problem = ""
+    a.signed_in = get(event,"authenticated").as_bool() ?? false
+    a.note = shorten(string(event,"message"),400)
+    a.list.clear()
+    for x in loose.items_of(get(event,"connectors")) {
+        let id = string(x,"id")
+        if id == "" || id.len() > 512 || a.list.len() >= 4096 { continue }
+        a.list.push(AppRow { id, name: shorten(string(x,"name"),120), about: shorten(string(x,"description"),600), url: string(x,"installUrl"), folder: get(x,"isWorkspaceConnector").as_bool() ?? false, reachable: get(x,"isAccessible").as_bool() ?? false, enabled: get(x,"isEnabled").as_bool() ?? false })
+    }
+}
+
+test "arguments, variables and headers read as they were written" {
+    assert split_args(r#"-y "my folder" 'it is' a\ b "C:\Users\x""#) == .Some(["-y","my folder","it is","a b",r"C:\Users\x"])
+    assert split_args(r#"a "b"#).is_none() && split_args(r"a\").is_none() && split_args(r#""""#) == .Some([""])
+    let args: Vec<str> = ["a b","c\"d",r"e\f","","plain"]
+    assert split_args(joined_args(args)) == .Some(args)
+    assert read_pairs("# note\nA=1=2\n\nB = x",true) is .Ok(v) && string(v,"A") == "1=2" && string(v,"B") == "x"
+    assert read_pairs("A=1\n=2",true) == .Err("Line 2 has an empty variable name.")
+    assert read_pairs("Bad name: x",false) == .Err("Line 1 has an invalid header name.")
+    assert web_address("https://a.example/mcp").is_none() && web_address("https:///x").is_some() && web_address("ftp://a").is_some() && web_address("a.example").is_some()
+}
+
+test "editing a connector keeps what the form does not show and sends no list fields" {
+    let s = State { link: .Open, root: "/Work" }
+    s.pages.servers.adopt(std.json.Value.parse(r#"{"servers":[{"name":"docs","source":"user","inherited":true,"authMode":"missing","authMessage":"","enabled":true,"extra":7,
+        "transport":{"type":"http","url":"https://docs.example/mcp","headers":{"X-Team":"red"},"timeout":5},"auth":{"type":"oauth","scope":"read","audience":"a"}}],"files":[]}"#)?)
+    assert s.pages.servers.list[0].wants_sign_in()
+    s.act(.Set(.Server(.Edit(0))))
+    s.pages.reset_text("server name","docs-2")
+    s.act(.Set(.Server(.Save)))
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    let p = get(std.json.Value.parse(frame)?,"params")
+    let server = get(p,"server")
+    assert string(p,"previousName") == "docs" && string(p,"source") == "user" && string(server,"name") == "docs-2"
+    assert loose.count_at(server,"extra") == .Some(7) && loose.count_at(get(server,"transport"),"timeout") == .Some(5)
+    assert string(get(server,"auth"),"audience") == "a" && string(get(server,"auth"),"scope") == "read"
+    assert server.get_view("source").is_none() && server.get_view("authMode").is_none()
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The file is read-only."}}"#)
+    assert s.pages.ask is .Server && s.pages.servers.fault.contains("read-only")
+    s.act(.Set(.Ask(.Nothing)))
+    assert s.pages.text("secret server headers") == ""
+}

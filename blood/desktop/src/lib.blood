@@ -121,6 +121,9 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     }
     s.launch = std.enc.hex_str(nonce.view_of())
     s.restore_preferences()
+    s.allow_from_options()
+    if s.pages.options.look == .System { s.act(.Set(.SystemLook(system_is_dark()))) }
+    s.pages.zone = time_zone()
     s.prepare_project(folder,explicit)
     let run_marker = start_marker(s.home,mut s)
     defer finish_marker(move run_marker)
@@ -145,6 +148,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
                 .CheckRelease => d.main.review_release()
                 .OpenUrl(url) => d.main.launch_link(url)
                 .Reveal(path) => d.main.reveal(path)
+                .ReadLook => d.main.act(.Set(.SystemLook(system_is_dark())))
+                .ReadZone => d.main.act(.Set(.Zone(time_zone())))
+                .SaveReport => d.main.save_report()
+                .OpenLogs => d.main.open_logs()
                 _ => {}
             }
             r.invalidate(0)
@@ -161,7 +168,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let phone = d.main.take_mobile_host()
         let options = client.Options {
             dir: d.main.root.clone(), name: "cowork-desktop", home: d.main.home.clone(),
-            server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(),
+            server: d.main.server.clone(), mobile_host: phone.clone(), startup: d.main.setup_models.grants.clone(), yolo: d.main.pages.options.yolo,
             relay: if client.Relay.matches(d.main.phone_relay,phone) { d.main.phone_relay.clone() } else { .None },
         }
         let inputs = std.sync.Channel.new<WorkerInput>(2)
@@ -202,24 +209,18 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
     let now = unix_now()
     if d.main.look_after(0,now,mut r) { dirty = true }
     for s in mut d.small { let id = s.chrome.window; if s.look_after(id,now,mut r) { dirty = true } }
-    if d.key_on != d.main.chrome.quick_key && r.find_slot(0) is .Some(i) && r.take_slot(i) is .Some(slot) {
-        d.key_on = d.main.chrome.quick_key
-        // Space, as each system numbers its keys.
-        if !d.key_on { let _ = slot.sh.unregister_hotkey(QUICK_KEY) }
-        else if slot.sh.has_cap(ui.CAP_HOTKEYS) { let _ = slot.sh.register_hotkey(QUICK_KEY,if std.os.macos() { 49 } else { 32 },ui.Mods { cmd: true, shift: true }) }
-        r.restore_slot(i,move slot)
-    }
     dirty
 }
 
 priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost } {
     let dirty = s.tick(now)
     s.feed.settle()
-    let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    let wants = s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
     if s.clipboard(mut slot.sh) { dirty = true }
+    if s.tend_window(mut slot.sh) { dirty = true }
     s.images(mut slot.sh)
     s.remote.update_image(mut slot.sh)
     if s.feed.measured(slot.session.scene) { dirty = true }
@@ -227,6 +228,10 @@ priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u
         s.chrome.scale_now = s.chrome.scale
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
         dirty = true
+    }
+    if s.chrome.still != s.pages.options.still {
+        s.chrome.still = s.pages.options.still
+        slot.session.set_motion(if s.chrome.still { .Reduced } else { .Full })
     }
     r.restore_slot(i,move slot)
     dirty
@@ -236,7 +241,7 @@ priv fn State.launch_link(mut s: State, url: str) needs { ui.desktop.Host } {
     if !safe_link(url) || (try ui.desktop.open_url(url)).is_err() { s.error = "Could not open the link." }
 }
 
-priv fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
+fn State.reveal(mut s: State, path: str) needs { ui.desktop.Host } {
     if (try ui.desktop.reveal_file(path)).is_err() { s.error = "Could not show this file." }
 }
 
@@ -246,7 +251,10 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     let dirty = false
     if s.paste_requested {
         s.paste_requested = false
-        if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
+        if s.pages.typing.name != "" {
+            if win.clipboard_read() is .Some(body) { s.act(.Set(.Typing(.Insert(body)))) }
+            dirty = true
+        } else if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
             if win.clipboard_read() is .Some(body) { s.insert_lines(body) }
             else { s.error = "The clipboard has no text." }
             dirty = true
@@ -261,7 +269,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
 }
 
 /// Does what the reducer asked for outside the window.
-fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process } {
+fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
     if s.effects.is_empty() { return false }
     let dirty = false
     let actions = std.mem.take(mut s.effects)
@@ -288,6 +296,10 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .Remember => if s.chrome.window == 0 { s.store_preferences(); dirty = true }
             .OpenUrl(url) => { s.launch_link(url); dirty = true }
             .CheckRelease => { s.review_release(); dirty = true }
+            .ReadLook => { s.act(.Set(.SystemLook(system_is_dark()))); dirty = true }
+            .ReadZone => { s.act(.Set(.Zone(time_zone()))); dirty = true }
+            .SaveReport => { s.save_report(); dirty = true }
+            .OpenLogs => { s.open_logs(); dirty = true }
             .Reveal(path) => { s.reveal(path); dirty = true }
             .OpenFile(path) => { s.open_outside(path); dirty = true }
             .Trash(path) => { s.trash_file(path); dirty = true }

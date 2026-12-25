@@ -5,26 +5,76 @@ namespace desktop
 fn State.import_fixture(mut s: State, name: str) {
     s.screen = .Settings
     s.settings = .Chats
-    s.importer = ConversationImport { root: s.root.clone(), ticket: 4 }
+    s.archive_fixture()
+    s.importer = ConversationImport { open: true, root: s.root.clone(), ticket: 4 }
     s.importer.sources[0].enabled = true
+    if name == "conversation-import-start" { return }
     s.importer.sources[0].path.set("Exports/Codex")
-    if name == "settings-chats" { return }
+    s.importer.sources[0].status = "2 found"
     s.importer.sources[1].enabled = true
     s.importer.sources[1].path.set("Exports/Claude")
+    s.importer.sources[1].status = "1 found"
+    for src in mut s.importer.sources { src.available = true }
     s.importer.stage = .Choosing
     s.importer.rows = [
-        ImportRow { source: "codex", fingerprint: "sample-a", title: "Plan the release checklist",
-            details: "Codex  ·  14 messages  ·  3 tools  ·  2026-11-08", imported: false, matched: true, selected: true, warning: "" },
-        ImportRow { source: "claude-code", fingerprint: "sample-b", title: "Review the new navigation",
-            details: "Claude Code  ·  8 messages  ·  1 tool  ·  2026-11-06", imported: false, matched: false, selected: true,
+        ImportRow { source: "codex", fingerprint: "sample-a", title: "Plan the release checklist", folder: s.root.clone(),
+            details: "14 messages · 3 tool calls · gpt-5.4 · 2026-11-08", imported: false, matched: true, selected: true, warning: "" },
+        ImportRow { source: "claude-code", fingerprint: "sample-b", title: "Review the new navigation", folder: "/work/website",
+            details: "8 messages · 1 tool call · 2026-11-06", imported: false, matched: false, selected: true,
             warning: "The original folder is unavailable." },
-        ImportRow { source: "codex", fingerprint: "sample-c", title: "Prepare a project brief",
-            details: "Codex  ·  5 messages  ·  0 tools  ·  2026-11-03", imported: true, matched: true, selected: false, warning: "" },
+        ImportRow { source: "codex", fingerprint: "sample-c", title: "Prepare a project brief", folder: s.root.clone(),
+            details: "5 messages · 2026-11-03", imported: true, matched: true, selected: false, warning: "" },
     ]
-    if name == "conversation-import-review" { s.importer.rows[1].fallback = true; s.importer.stage = .Review }
-    if name == "conversation-import-complete" {
-        s.importer.stage = .Complete
-        s.importer.summary = "1 imported  ·  0 skipped  ·  1 failed"
-        s.importer.failures = ["Review the new navigation — The export changed after preview."]
+    if name == "conversation-import-missing" {
+        s.importer.sources[1].available = false
+        s.importer.sources[1].status = "missing"
+        s.importer.sources[1].warning = "The selected conversation source was not found."
+        s.importer.rows[0].matched = false
     }
+    if name == "conversation-import-complete" {
+        s.importer = ConversationImport { open: true, root: s.root.clone(), stage: .Complete, summary: "Imported 1, skipped 0, failed 1.",
+            failures: ["Review the new navigation — The export changed after preview."] }
+    }
+}
+
+const CHATS_SCENES: str = """
+settings-chats
+settings-chats-empty
+settings-chats-many
+settings-chats-delete
+settings-chats-retention
+conversation-import
+conversation-import-start
+conversation-import-missing
+conversation-import-complete
+"""
+
+priv const SCENE_NOW: u64 = 1_795_000_000
+
+priv fn old_chat(id: str, title: str, days: u64) -> OldChat {
+    let when = SCENE_NOW-days*86400
+    OldChat { id: id.clone(), title: title.clone(), at: std.time.format_rfc3339(std.time.Timestamp { ns: when.to_i64()*1_000_000_000 }), when }
+}
+
+fn State.archive_fixture(mut s: State) {
+    s.chrome.now = SCENE_NOW
+    s.pages.archive.loaded = true
+    s.pages.archive.chats = [old_chat("older","Original launch plan",2),old_chat("notes","Interview notes from the spring research round",12),old_chat("budget","Budget questions",41)]
+}
+
+fn State.chats_scene(mut s: State, name: str) -> bool {
+    if !CHATS_SCENES.lines().contains(name) || name == "" { return false }
+    if name.starts_with("conversation-import") { s.import_fixture(name); return true }
+    s.screen = .Settings
+    s.settings = .Chats
+    s.archive_fixture()
+    match name {
+        "settings-chats-empty" => s.pages.archive.chats.clear()
+        "settings-chats-many" => for i in 0..180 { s.pages.archive.chats.push(old_chat("chat-$i","Archived conversation $i",60+i)) }
+        "settings-chats-delete" => s.pages.question = .Some(Question { title: "Delete archived chat permanently?",
+            about: "Permanently deletes \"Budget questions\" and its transcript from this workspace. This cannot be undone.", label: "Delete chat", yes: std.Box.new(.Set(.Archive(.Refresh))) })
+        "settings-chats-retention" => s.act(s.keep_message(7))
+        _ => {}
+    }
+    true
 }

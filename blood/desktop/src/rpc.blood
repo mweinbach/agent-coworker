@@ -27,11 +27,13 @@ fn State.ready(mut s: State) {
     s.error = ""
     s.refresh()
     s.study_models()
+    s.share_defaults()
     if s.screen == .Onboarding && s.setup.step == 3 { s.setup_load_defaults() }
     s.scan_starters()
     s.complete_quick_launch()
     if s.backup_page() { s.read_backups() }
     if s.screen == .Settings && !(s.settings is .Models | .Backups) { s.load_section() }
+    if s.pages.options.delete_after > 0 && !s.pages.archive.reading { s.read_archive() }
     if s.active != "" { let id = s.active.clone(); s.load(id) }
 }
 
@@ -41,13 +43,17 @@ fn State.closed(mut s: State, reason: str) {
     s.quick_send = .None
     if s.importer.stage == .Applying { s.info = "Import status unknown. Reconnect and check your chats before scanning again." }
     s.importer = ConversationImport {}
-    s.behavior = Behavior {}
+    s.defaults = Defaults {}
+    s.pages.models.studio = .None
+    s.pages.agents = SubagentsPage { folder: s.pages.agents.folder, draft: s.pages.agents.draft.clone() }
     s.tool_lineage = false
     s.challenge = .None
     s.pending_auth = false
     s.disconnect_for = ""
     s.extensions = Registry {}
-    s.resources = Catalog {}
+    s.pages.servers = ServersPage {}
+    s.pages.archive = Archive {}
+    s.pages.memory.saving = false
     if s.backups.writing() { s.info = "Backup change interrupted. Check the workspace and refresh before trying again." }
     s.backups = BackupPanel {}
     s.methods.clear()
@@ -55,7 +61,7 @@ fn State.closed(mut s: State, reason: str) {
     s.provider_state.clear()
     s.choices.clear()
     s.cancel_attachment_send()
-    s.usage = UsageBook {}
+    s.usage.switch_chat("")
     s.pending.clear()
     s.chat_range.seeking = .None
     s.effects.clear()
@@ -254,6 +260,7 @@ fn State.take_frame(mut s: State, move frame: protocol.Incoming) {
 fn State.failed(mut s: State, p: Pending, message: str) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,.Null); return }
     if is_chat_change(p) { s.chat_change_reply(p,.Some(message.clone())); return }
+    if is_archive_rpc(p) { s.archive_reply(p,.Null,message); return }
     if is_backup_rpc(p) { s.backup_failed(p); return }
     if p.method == BUDGET_METHOD || (p.method == "thread/read" && p.value.starts_with("usage-")) {
         if p.thread != s.active || p.stamp != s.generation { return }
@@ -262,7 +269,9 @@ fn State.failed(mut s: State, p: Pending, message: str) {
         return
     }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,.Null); return }
-    if project_policy(p.method) { s.behavior_failed(p); return }
+    if defaults_method(p.method) { s.defaults_failed(p,message); return }
+    if p.method == ENDPOINT { s.endpoint_said(p,.Null,message); return }
+    if page_method(p.method) { s.page_failed(p,message); return }
     if p.method == UPLOAD_METHOD {
         if s.take_attachment_request(p) { s.error = "The workspace could not stage the attachment. Retry or remove the file." }
         return
@@ -300,11 +309,6 @@ fn State.failed(mut s: State, p: Pending, message: str) {
             return
         }
     }
-    if resource_method(p.method) { s.resource_failed(p); return }
-    if extension_method(p.method) {
-        s.extension_failed(p,message)
-        return
-    }
     if p.method.starts_with("cowork/provider/auth/") {
         s.pending_auth = false
         s.error = "The provider could not complete that sign-in request. Check the server’s authentication settings."
@@ -317,12 +321,13 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
     if p.method.starts_with("cowork/conversationImport/") { s.import_reply(p,v); return }
     if is_chat_change(p) { s.chat_change_reply(p,.None); return }
+    if is_archive_rpc(p) { s.archive_reply(p,v,""); return }
     if is_backup_rpc(p) { s.backup_result(p,v); return }
     if is_setup_model_rpc(p) { s.setup_model_reply(p,v); return }
-    if project_policy(p.method) { s.behavior_result(p,v); return }
+    if defaults_method(p.method) { s.defaults_result(p,v); return }
+    if p.method == ENDPOINT { s.endpoint_said(p,v,""); return }
+    if page_method(p.method) { s.page_result(p,v); return }
     if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
-    if resource_method(p.method) { s.resource_result(p,v); return }
-    if extension_method(p.method) { s.extension_result(p,v); return }
     if p.thread != "" && p.thread != s.active { return }
     if p.thread != "" && p.stamp != s.generation { return }
     if p.method == "thread/read" && p.value.starts_with("usage-") { s.usage_read(p,v); return }
@@ -417,7 +422,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         "cowork/provider/catalog/read" => s.models(get(v,"event"))
         "cowork/provider/authMethods/read" => s.signin_methods(get(v,"event"))
         "cowork/provider/auth/authorize" | "cowork/provider/auth/logout" | "cowork/provider/auth/callback"
-        | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig" => s.auth_result(get(v,"event"),p.value)
+        | "cowork/provider/auth/setApiKey" | "cowork/provider/auth/setConfig" | "cowork/provider/auth/copyApiKey" => s.auth_result(get(v,"event"),p.value)
         "cowork/provider/status/refresh" => s.statuses(get(v,"event"))
         "cowork/session/model/set" => {
             let cfg = get(get(v,"event"),"config")
@@ -429,6 +434,7 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.screen = .Chat
             s.refresh()
         }
+        method if method == SERVER_HEALTH => s.server_health(v)
         "cowork/session/config/set" => s.info = "Updated the session."
         _ => {}
     }
@@ -503,51 +509,5 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         "item/reasoning/delta" => s.feed.stream(turn,item,.Reason,string(p,"delta"))
         "serverRequest/resolved" => s.resolve_decision(string(p,"requestId"))
         _ => {}
-    }
-}
-
-fn State.models(mut s: State, event: std.json.Value) {
-    let .List { items } = get(event,"all") else { return }
-    let connected = strings(event,"connected",64)
-    s.providers.clear()
-    s.choices.clear()
-    for i in 0..std.num.min(64,items.len()) {
-        let value = items[i]
-        let id = string(value,"id")
-        if id == "" || id.len() > 256 { continue }
-        let provider = Provider {
-            id: id.clone(), name: shorten(string(value,"name"),100), model: shorten(string(value,"defaultModel"),160),
-            status: shorten(string(value,"message"),200), ready: connected.contains(id),
-        }
-        if s.provider_state.get_cloned(id) is .Some((ready,status)) {
-            provider.ready = ready
-            if status != "" { provider.status = status }
-        }
-        s.providers.push(move provider)
-        let .List { items: models } = get(value,"models") else { continue }
-        for j in 0..std.num.min(96,models.len()) {
-            let entry = models[j]
-            if get(entry,"enabled").as_bool() == .Some(false) { continue }
-            let model = string(entry,"id")
-            if model == "" || model.len() > 200 || s.choices.len() >= 512 { continue }
-            s.choices.push(Model { id: model.clone(), label: shorten(loose.text_at(entry,"displayName") ?? model.clone(),100), provider: id.clone() })
-        }
-    }
-}
-
-fn State.statuses(mut s: State, event: std.json.Value) {
-    let .List { items } = get(event,"providers") else { return }
-    for i in 0..std.num.min(64,items.len()) {
-        let v = items[i]
-        let id = string(v,"provider")
-        if id == "" || id.len() > 128 { continue }
-        if s.provider_state.len() < 64 || s.provider_state.contains(id) {
-            if get(v,"authorized").as_bool() is .Some(on) { s.provider_state.insert(id.clone(),(on,shorten(string(v,"message"),200))) }
-        }
-        for provider in mut s.providers {
-            if provider.id != id { continue }
-            provider.ready = get(v,"authorized").as_bool() ?? provider.ready
-            if string(v,"message") != "" { provider.status = shorten(string(v,"message"),200) }
-        }
     }
 }

@@ -1,0 +1,220 @@
+/// Settings, Behavior: what Cowork may do in this folder, how it calls tools, and the folder itself.
+namespace desktop
+
+const ENDPOINT: str = "cowork/provider/capabilities/check"
+
+/// What the last check of the provider's endpoint said, and for which settings.
+struct Endpoint { about: str = "", ticket: str = "", busy: bool = false, said: str = "" }
+
+enum BehaviorAction { Mcp, Yolo, Tools, Search, Code, Strategy(str), Check, More, PerFolder, ShareAll, Remove }
+
+/// The name of a folder for people.
+fn folder_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// The server learns only at its start whether it may use tools, configured MCP servers and saved memory. The choices made
+/// here say so for each start on this computer.
+fn State.allow_from_options(mut s: State) {
+    let o = s.pages.options
+    let g = s.setup_models.grants
+    if o.tools { g.tools = true }
+    if o.mcp { g.mcp = true }
+    if o.memory != "" && g.memory.is_none() { g.memory = .Some(o.memory.clone()) }
+    s.setup_models.grants = move g
+}
+
+/// Whether the running server was started with this permission. One that the user chose has its own.
+priv fn State.has_tools(s: State) -> bool { s.server != "" || s.setup_models.grants.tools }
+fn State.has_mcp(s: State) -> bool { s.server != "" || s.setup_models.grants.mcp }
+
+/// Starts the server again, after the changes that are on their way.
+fn State.restart_after(mut s: State) { if s.defaults.saving > 0 { s.defaults.restart = true } else { s.act(.Reconnect) } }
+
+fn State.behavior_action(mut s: State, move action: BehaviorAction) {
+    match move action {
+        .Mcp => {
+            let on = !(s.defaults.mcp && s.has_mcp())
+            if !s.save_defaults(loose.object([("enableMcp",loose.flag(on))])) { return }
+            s.pages.options.mcp = on
+            s.effects.push(.Remember)
+            if on && !s.has_mcp() { s.allow_from_options(); s.restart_after() }
+        }
+        .Yolo => { s.pages.options.yolo = !s.pages.options.yolo; s.effects.push(.Remember); s.act(.Reconnect) }
+        .Tools => {
+            let on = !(s.tools && s.has_tools())
+            if s.tools != on { s.act(.ToggleTools) }
+            s.pages.options.tools = on
+            s.effects.push(.Remember)
+            if on && !s.has_tools() { s.allow_from_options(); s.restart_after() }
+        }
+        .Search => { let on = s.defaults.tool_calls("deferredToolSearch"); let _ = s.save_tool_calls("deferredToolSearch",loose.flag(!on)) }
+        .Code => { let on = s.defaults.tool_calls("codeMode"); let _ = s.save_tool_calls("codeMode",loose.flag(!on)) }
+        .Strategy(name) => { let _ = s.save_tool_calls("strategy",loose.text(name)) }
+        .Check => s.check_endpoint()
+        .More => s.pages.advanced = !s.pages.advanced
+        .PerFolder => { s.pages.options.per_folder = true; s.pages.options.shared = .Null; s.effects.push(.Remember) }
+        .ShareAll => s.share_everywhere()
+        .Remove => s.remove_folder()
+    }
+}
+
+priv fn State.save_tool_calls(mut s: State, key: str, move value: std.json.Value) -> bool { s.save_config([("toolCalling",loose.object([(key.clone(),move value)]))]) }
+
+/// Forgets the open folder and goes to the one before it, or to a chat without a folder.
+priv fn State.remove_folder(mut s: State) {
+    let gone = s.root.clone()
+    let next = ""
+    let kept: Vec<str> = []
+    for path in s.projects { if path != gone { if next == "" { next = path.clone() }; kept.push(path.clone()) } }
+    if next == "" { s.request_quick_chat(false) } else { s.change_project(next,false) }
+    if s.root != gone || s.error == "" { s.projects = move kept; s.effects.push(.Remember) }
+}
+
+priv fn State.endpoint_target(s: State) -> std.json.Value {
+    let o = std.json.object()
+    o.push("cwd",loose.text(s.root))
+    let (provider,model) = s.default_model()
+    if provider != "" { o.push("provider",loose.text(provider)) }
+    if model != "" { o.push("model",loose.text(model)) }
+    let strategy = string(get(s.defaults.config,"toolCalling"),"strategy")
+    o.push("strategy",loose.text(if strategy == "" { "auto" } else { strategy }))
+    o.push("refresh",loose.flag(true))
+    o.finish()
+}
+
+priv fn State.check_endpoint(mut s: State) {
+    let target = s.endpoint_target()
+    let ticket = "${s.serial+1}"
+    if s.issue(ENDPOINT,target,"",ticket) { s.pages.endpoint = Endpoint { about: target.encode(), ticket, busy: true } }
+}
+
+fn State.endpoint_said(mut s: State, p: Pending, v: std.json.Value, problem: str) {
+    if p.value != s.pages.endpoint.ticket { return }
+    s.pages.endpoint.busy = false
+    s.pages.endpoint.said = if problem != "" { shorten(problem,400) } else if get(v,"capabilities") is .Object { .. } { endpoint_words(v) } else { "The provider returned no capability details." }
+}
+
+priv fn endpoint_words(v: std.json.Value) -> str {
+    let caps = get(v,"capabilities")
+    let source = match string(caps,"source") { "endpointCheck" => "Endpoint response", "runtimeFallback" => "Runtime fallback", _ => "Provider defaults" }
+    let words = "$source · ${shorten(string(v,"provider"),80)} · ${shorten(string(v,"model"),160)}\nTool search: ${tool_way(string(caps,"nativeToolSearch"))}\nProgrammatic calls: ${tool_way(string(caps,"nativeProgrammaticToolCalling"))}"
+    if string(caps,"detail") != "" { words.push("\n${shorten(string(caps,"detail"),512)}") }
+    words
+}
+
+priv fn tool_way(id: str) -> str {
+    match id {
+        "openAiResponses" => "OpenAI Responses", "openRouterResponses" => "OpenRouter Responses", "anthropicBm25" => "Anthropic BM25",
+        "anthropicRegex" => "Anthropic regex", "anthropicCodeExecution20260120" => "Anthropic code execution", "codexCodeMode" => "Codex code mode",
+        "" => "Cowork harness", other => shorten(other,80)
+    }
+}
+
+fn behavior_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.flag("workspaceLifecycle") { press(mut v,p,"add","plus","Add folder",.Soft,true,.ChooseFolder) }
+}
+
+fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    if s.root == "" {
+        empty_state(mut v,p,"none","folder",("No workspaces added yet","Add a folder to configure workspace defaults, tool calling behavior, and permissions.")) { mut v =>
+            if s.flag("workspaceLifecycle") { press(mut v,p,"add","plus","Add workspace",.Primary,true,.ChooseFolder) }
+        }
+        return
+    }
+    let open = s.link == .Open
+    let apart = s.pages.options.per_folder
+    defaults_notice(s,mut v,p)
+    let above: f32 = 0.0
+    if apart {
+        section_header(mut v,p,"target","Settings target","Selected project or chat group for this settings mode.",0.0) { mut v => nothing(mut v) }
+        setting(mut v,p,"folder",Setting { title: if s.one_off { "Quick chat" } else { folder_name(s.root) }, about: s.root.clone(), first: true }) { mut v =>
+            if s.flag("workspacePicker") && s.projects.len() > 1 {
+                choice_box(mut v,p,s,"folder-choice","Target workspace or chat",folder_name(s.root),220.0) {
+                    let items: Vec<MenuItem> = []
+                    for path in s.projects { items.push(MenuItem { label: folder_name(path), detail: path.clone(), msg: .Workspace(path.clone()), checked: path == s.root }) }
+                    items
+                }
+            }
+        }
+        above = 28.0
+    }
+    v.col("run-about",ui.Box { pad: ui.Insets { top: above, bottom: 4.0 } }) { mut v => prose(mut v,"about",if apart { "Execution and visibility options for this folder or chat." } else { "Execution and visibility options for all folders and chats." },p.dim) }
+    setting(mut v,p,"tools",Setting { title: "Tools", about: "Let Cowork read and edit files, run commands and search the web in your folders. The server restarts to apply this change.", first: true }) { mut v =>
+        switch(mut v,p,"switch","Tools",s.tools && s.has_tools(),.Set(.Behavior(.Tools)))
+    }
+    setting(mut v,p,"mcp",Setting { title: "MCP tools", about: "Allow configured MCP servers. In ChatGPT Subscription/Codex hybrid mode, Cowork exposes these as dynamic tools while Codex keeps local shell, files, and web native." }) { mut v =>
+        limited_switch(mut v,p,"switch","Enable MCP tools",Flip { on: s.defaults.mcp && s.has_mcp(), can: open },.Set(.Behavior(.Mcp)))
+    }
+    let yolo = s.pages.options.yolo
+    setting(mut v,p,"yolo",Setting { title: "YOLO mode", about: "Never ask for approval and run shell commands outside the OS sandbox with full file and network access.", danger: yolo }) { mut v =>
+        switch(mut v,p,"switch","YOLO mode",yolo,if yolo { ask_first("Disable YOLO mode","Disable YOLO mode? Approval prompts and the OS sandbox will be restored after the server restarts.","Disable",false,.Set(.Behavior(.Yolo))) }
+            else { ask_first("Enable YOLO mode","Enable YOLO mode? The agent will run shell commands on your machine without asking for approval and without the OS sandbox. Commands get full file and network access, and the server will restart to apply this change.","Enable",true,.Set(.Behavior(.Yolo))) })
+    }
+
+    section_header(mut v,p,"calls","Tool calling","Control deferred tool discovery, programmatic multi-tool execution, and native provider wire envelopes.",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"search",Setting { title: "Deferred tool search", about: "Keep non-core and MCP tool schemas out of the initial prompt and load them on demand when needed.", first: true }) { mut v =>
+        limited_switch(mut v,p,"switch","Enable deferred tool search",Flip { on: s.defaults.tool_calls("deferredToolSearch"), can: open },.Set(.Behavior(.Search)))
+    }
+    setting(mut v,p,"code",Setting { title: "Programmatic tool calling (Code Mode)", about: "Allow the model to orchestrate multi-step tool pipelines in code instead of sequential round-trips." }) { mut v =>
+        limited_switch(mut v,p,"switch","Enable programmatic tool calling",Flip { on: s.defaults.tool_calls("codeMode"), can: open },.Set(.Behavior(.Code)))
+    }
+    let strategy = string(get(s.defaults.config,"toolCalling"),"strategy")
+    setting(mut v,p,"strategy",Setting { title: "Execution strategy", about: "Auto probes the active provider endpoint and uses native OpenAI, Anthropic, or Codex envelopes when supported, falling back cleanly to the Cowork harness.", wide: 230.0 }) { mut v =>
+        pick(s,mut v,p,"strategy-choice","Execution strategy",[("auto","Auto (recommended)"),("native","Native provider wire format"),("harness","Cowork harness")],if strategy == "" { "auto" } else { strategy },230.0) { id => .Set(.Behavior(.Strategy(id.clone()))) }
+    }
+    let e = s.pages.endpoint
+    let mine = e.ticket != "" && e.about == s.endpoint_target().encode()
+    setting(mut v,p,"endpoint",Setting { title: "Endpoint capabilities", about: if mine && e.said != "" { e.said.clone() } else { "Check which tool features the current provider and model support." } }) { mut v =>
+        press(mut v,p,"check","",if mine && e.busy { "Checking…" } else { "Check endpoint" },.Soft,open && !(mine && e.busy),.Set(.Behavior(.Check)))
+    }
+    let (provider,model) = s.default_model()
+    if provider != "" {
+        v.col("active",ui.Box { gap: 8.0, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
+            hairline(mut v,"line",p)
+            v.col("title",ui.Box { pad: ui.Insets { top: 16.0 } }) { mut v => prose(mut v,"words","Active capabilities",p.text) }
+            v.row("pills",ui.Box { gap: 6.0 }) { mut v =>
+                badge(mut v,p,"model",if model == "" { provider } else { "$provider: $model" })
+                badge(mut v,p,"negotiated",if s.tool_lineage { "Capabilities negotiated" } else { "Cowork harness active" },.Good)
+            }
+        }
+    }
+
+    let more = s.pages.advanced
+    spacer(mut v,"above-advanced",12.0)
+    setting(mut v,p,"advanced",Setting { title: "Advanced actions", about: "Sharing, server restart, and folder/chat removal controls.", first: true }) { mut v =>
+        press(mut v,p,"more",if more { "chevron-down" } else { "chevron-right" },if more { "Hide" } else { "Show" },.Quiet,true,.Set(.Behavior(.More)))
+    }
+    if !more { return }
+    let name = if s.one_off { "Quick chat" } else { folder_name(s.root) }
+    setting(mut v,p,"apart",Setting { title: "Configure settings per folder or chat", about: "When enabled, each folder or one-off chat can keep different provider, model, and behavior settings." }) { mut v =>
+        limited_switch(mut v,p,"switch","Configure settings per folder or chat",Flip { on: apart, can: !apart || s.defaults.loaded },if apart {
+            ask_first("Share settings everywhere","All folders and chats will be synced to the settings from \"$name\". This will overwrite provider, model, and behavior settings on other folders and chats.","Share settings",true,.Set(.Behavior(.ShareAll)))
+        } else { .Set(.Behavior(.PerFolder)) })
+    }
+    if s.flag("workspaceLifecycle") {
+        let starting = s.link == .Starting
+        setting(mut v,p,"restart",Setting { title: "Restart server", about: "Restart the agent server for this folder or chat if unresponsive." }) { mut v =>
+            press(mut v,p,"again","refresh-ccw",if starting { "Restarting…" } else { "Restart" },.Soft,!starting,.Reconnect)
+        }
+        if !s.one_off {
+            setting(mut v,p,"remove",Setting { title: "Remove from Cowork", about: "Remove this folder or chat from the app. Files on disk are not affected.", danger: true }) { mut v =>
+                press(mut v,p,"remove","trash-2","Remove",.Danger,true,ask_first("Remove from Cowork","Remove \"$name\" from Cowork? Files on disk will not be affected.","Remove",true,.Set(.Behavior(.Remove))))
+            }
+        }
+    }
+}
+
+test "tools and MCP servers start again with the permission, and keep it" {
+    let s = State { link: .Open, root: "/Example", tools: false }
+    s.act(.Set(.Behavior(.Tools)))
+    assert s.tools && s.reconnect && s.setup_models.grants.tools
+    let next = State {}
+    next.pages.options = Options.read(s.pages.options.saved(),true)
+    next.allow_from_options()
+    assert next.setup_models.grants.tools && !next.setup_models.grants.mcp
+    // The server hears of the change before it goes.
+    let m = State { link: .Open, root: "/Example" }
+    m.act(.Set(.Behavior(.Mcp)))
+    assert !m.reconnect && m.defaults.saving == 1
+    m.defaults_result(Pending { method: FOLDER_SET },.Null)
+    assert m.reconnect && m.setup_models.grants.mcp
+}

@@ -26,6 +26,8 @@ struct Chrome {
     /// The size of everything in the window, in thousandths, and what the window has now.
     scale: i32 = 1000,
     scale_now: i32 = 1000,
+    /// The window was told to move less.
+    still: bool = false,
     /// Seconds since 1970, for ages. The event loop keeps it.
     now: u64 = 0,
     /// The tabs of the right column, the one that shows, and its widths. A file gets its own.
@@ -54,8 +56,6 @@ struct Chrome {
     then_quick: bool = false,
     /// Chats that were deleted since the small windows last looked.
     gone: Vec<str> = [],
-    /// Whether the system-wide shortcut opens quick chat.
-    quick_key: bool = true,
 }
 
 enum ChromeAction {
@@ -66,7 +66,7 @@ enum ChromeAction {
     Elsewhere(str,str), MoveProject(str,bool), Reveal(str), OpenOutside(str), AskTrash(str),
     CloseToast(str), Undo(str),
     CloseSheet, Scope(Option<str>), FollowLink, AskDelete(str), AskSection(str), MakeSection, DropSection(str), ToTrash(str),
-    Scale(i32), Command(str), OpenWindow(str), QuickWindow, Overview, QuickKey,
+    Scale(i32), Command(str), OpenWindow(str), QuickWindow, Overview,
 }
 
 /// A notice at the bottom of the window.
@@ -86,7 +86,7 @@ const MAX_SCALE: i32 = 1600
 fn Chrome.saved(c: Chrome) -> std.json.Value {
     let folded: Vec<std.json.Value> = []
     for name in c.folded.keys_cloned() { folded.push(loose.text(name)) }
-    loose.object([("side",number(c.side_width.to_u64())),("rail",number(c.rail_width.to_u64())),("file",number(c.file_width.to_u64())),("scale",number(c.scale.to_u64())),("quickKey",loose.flag(c.quick_key)),("folded",loose.list(folded))])
+    loose.object([("side",number(c.side_width.to_u64())),("rail",number(c.rail_width.to_u64())),("file",number(c.file_width.to_u64())),("scale",number(c.scale.to_u64())),("folded",loose.list(folded))])
 }
 
 fn Chrome.restore(mut c: Chrome, v: std.json.Value) {
@@ -94,7 +94,6 @@ fn Chrome.restore(mut c: Chrome, v: std.json.Value) {
     c.rail_width = std.num.clamp((loose.count_at(v,"rail") ?? 340).to_f32(),RAIL_MIN,RAIL_MAX)
     c.file_width = std.num.min(4000.0,(loose.count_at(v,"file") ?? 0).to_f32())
     c.scale = std.num.clamp(std.num.min(loose.count_at(v,"scale") ?? 1000,4000).to_i32(),MIN_SCALE,MAX_SCALE)
-    c.quick_key = get(v,"quickKey").as_bool() ?? true
     if get(v,"folded") is .List { items } {
         for i in 0..std.num.min(items.len(),512) { if items[i].as_str() is .Some(name) { c.folded.insert(name.clone(),true) } }
     }
@@ -195,7 +194,6 @@ fn State.chrome_action(mut s: State, move action: ChromeAction) {
         .OpenWindow(id) => s.chrome.opening = .Some((.Thread,id))
         .QuickWindow => s.chrome.opening = .Some((.Quick,""))
         .Overview => s.chrome.opening = .Some((.Utility,""))
-        .QuickKey => { s.chrome.quick_key = !s.chrome.quick_key; s.effects.push(.Remember) }
         .Undo(id) => { s.close_toast("archived $id"); s.change_chat(id,.Archived,"false") }
     }
 }

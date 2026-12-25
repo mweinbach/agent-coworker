@@ -76,7 +76,7 @@ test "usage edits validate thresholds and wait for a bounded matching response" 
 }
 
 test "usage fields render through native controls at wide and narrow sizes" {
-    for name in ["settings-usage","usage-models","usage-limit","usage-error"] {
+    for name in ["settings-usage","usage-models","usage-limit","usage-stopped","usage-error"] {
         for width in [1200.0f32,520.0,375.0] {
             let s = fixture(name)
             s.feed.settle()
@@ -169,7 +169,8 @@ test "usage action and pending replies cannot follow a switch, same-id reopen or
     s.act(.Usage(.DropStop(stale)))
     assert s.effects.len() == list && !s.usage.editor.edited
     s.act(.Workspace("/Another"))
-    assert s.active == "" && s.usage.recent.is_empty() && s.usage.current.is_none() && s.usage.last.is_none()
+    // What was used elsewhere still counts, under its own project.
+    assert s.active == "" && s.usage.recent.len() == 2 && s.usage_report().places.len() == 1 && s.usage.current.is_none() && s.usage.last.is_none()
     assert !s.usage.stopped()
 }
 
@@ -179,7 +180,7 @@ test "usage aggregates per provider and model, with one row per root, bounded an
     let r = s.usage_report()
     assert r.sessions == 1 && r.providers.len() == 2 && r.models.len() == 2
     assert r.totals.tokens == .Some(22900) && r.totals.cost == .Some(1.75)
-    assert r.providers[0].label == "openai" && r.providers[0].sessions == 1
+    assert r.providers[0].label == "openai" && r.providers[0].sessions == 1 && r.providers[0].names == ["Example large"]
     assert r.models[0].totals.tokens == .Some(14100)
     assert r.providers[1].totals.cost == .Some(0.25)
     s.usage.switch_chat("child")
@@ -315,7 +316,7 @@ test "usage warning and exceeded events work with either scope, refresh once and
     usage_reply(mut s,string(next,"id"),example_usage_read(s.active,example_usage(s.active)))
     assert s.usage.notice == "" && !s.usage.stopped()
     s.closed("Synthetic disconnect")
-    assert s.usage.current.is_none() && s.usage.status.is_none() && s.usage.recent.is_empty()
+    assert s.usage.current.is_none() && s.usage.status.is_none() && s.usage.recent.len() == 1
     assert s.usage.last.is_none() && s.usage.editor.saving == "" && s.usage.editor.warning.value == ""
 }
 
@@ -330,11 +331,7 @@ test "usage controls and summaries report authoritative counts without staging h
     assert s.effects.len() == 1 && !s.usage.warned
     usage_reply(mut s,string(request,"id"),example_usage_read(s.active,example_usage(s.active)))
     s.act(.Usage(.Tab(.Models)))
-    assert s.usage.tab == .Models && s.usage.page == 0
-    s.act(.Usage(.Rows(std.u64.MAX)))
-    assert s.usage.page <= USAGE_CHATS*USAGE_MODELS
-    s.act(.Usage(.Tab(.Providers)))
-    assert s.usage.page == 0
+    assert s.usage.tab == .Models
     assert s.usage.current is .Some(c) && c.tokens == .Some(22900) && c.turns == .Some(9)
     assert s.usage_report().totals.cost == .Some(1.75)
     assert s.effects.len() == 1

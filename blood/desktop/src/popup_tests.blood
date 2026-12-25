@@ -102,7 +102,7 @@ test "nothing behind an open popup takes a click, and switches and segments send
     let page = ui.key("window").child("page")
     d.click_on(mut s,page.child("contrast").child("action"))
     assert s.contrast
-    d.click_on(mut s,page.child("theme").child("part-0"))
+    d.click_on(mut s,page.child("theme").child("parts").child("part-0"))
     assert !s.dark
     let .Some(switch) = d.w.rect_of(page.child("contrast").child("action")) else { assert false; return }
     d.click_on(mut s,page.child("accent").child("action"))
@@ -118,4 +118,17 @@ test "an action closes the popup, and a stale row does nothing" {
     assert !s.popup.is_open()
     s.act(.Popup(.Take))
     assert !s.contrast && s.effects.len() == 1
+}
+
+test "a switch moves to its new place, and is there at once when motion is reduced" {
+    let s = State {}
+    let d = Desk.new(s)
+    let switch = ui.key("window").child("page").child("contrast")
+    let knob = switch.child("overlay").child("knob")
+    let .Some(off) = d.w.rect_of(knob) else { assert false; return }
+    d.click_on(mut s,switch.child("action"))
+    assert s.contrast && d.w.rect_of(knob) is .Some(r) && r.x < off.x+16.0
+    d.w.prefer(.Reduced)
+    d.show(s)
+    assert d.w.rect_of(knob) is .Some(end) && end.x == off.x+16.0
 }

@@ -1,0 +1,215 @@
+/// The providers of the server, their models and their accounts, as every page that names a model reads them.
+namespace desktop
+
+struct Provider {
+    id: str, name: str, model: str, status: str, ready: bool,
+    /// The server says that it can be used, which an account may say too.
+    configured: bool = false,
+    unreachable: bool = false,
+    message: str = "",
+    /// All models, best names first, also the ones that are off.
+    offers: Vec<Offer> = [],
+    account: Account = Account {},
+}
+
+/// A model that a provider has.
+struct Offer { id: str, name: str, on: bool = true, custom: bool = false, thinks: bool = false, compacts: bool = false }
+
+struct Account {
+    known: bool = false,
+    /// `api_key`, `oauth_client` and the like.
+    method: str = "",
+    failed: bool = false,
+    /// The end of each saved key and field, by its name.
+    keys: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    fields: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    limits: str = "",
+}
+
+fn Provider.title(p: Provider) -> str { if p.name.trim() == "" { p.id.clone() } else { p.name.clone() } }
+fn Provider.client_login(p: Provider) -> bool { p.ready && p.account.method == "oauth_client" }
+
+/// Whether the provider can answer in a chat now.
+fn State.connected(s: State, p: Provider) -> bool {
+    if p.id == "lmstudio" && s.pages.options.no_studio { return false }
+    if client_app(p.id) != "" && p.account.known { return p.ready }
+    p.ready || p.configured
+}
+
+/// The app that holds the account of a provider.
+fn client_app(id: str) -> str { match id { "codex-cli" => "Codex", "claude-sdk" => "Claude Code", "antigravity-acp" => "Antigravity CLI", _ => "" } }
+
+fn State.provider_named(s: State, id: str) -> Option<Provider> {
+    for p in s.providers { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+fn State.provider_title(s: State, id: str) -> str {
+    for p in s.providers { if p.id == id { return p.title() } }
+    id.clone()
+}
+
+fn State.model_title(s: State, provider: str, model: str) -> str {
+    for p in s.providers { if p.id == provider { for m in p.offers { if m.id == model { return m.name.clone() } } } }
+    model.clone()
+}
+
+fn State.models(mut s: State, event: std.json.Value) {
+    let .List { items } = get(event,"all") else { return }
+    let connected = strings(event,"connected",64)
+    let previous = std.mem.take(mut s.providers)
+    for value in items.view_of() {
+        let id = string(value,"id")
+        if id == "" || id.len() > 256 || s.providers.len() >= 64 { continue }
+        let provider = Provider {
+            id: id.clone(), name: shorten(string(value,"name"),100), model: shorten(string(value,"defaultModel"),256),
+            status: shorten(string(value,"message"),200), ready: connected.contains(id), configured: connected.contains(id),
+            message: shorten(string(value,"message"),400), unreachable: string(value,"state") == "unreachable",
+        }
+        for old in previous { if old.id == id && old.account.known { provider.account = old.account.clone(); provider.ready = old.ready } }
+        if s.provider_state.get_cloned(id) is .Some((ready,status)) {
+            provider.ready = ready
+            if status != "" { provider.status = status }
+        }
+        for entry in loose.items_of(get(value,"models")) {
+            let model = string(entry,"id")
+            if model == "" || model.len() > 200 { continue }
+            let options = get(entry,"runtimeOptions")
+            provider.offers.push(Offer {
+                name: shorten(loose.text_at(entry,"displayName") ?? model.clone(),160), id: model, on: get(entry,"enabled").as_bool() ?? true,
+                custom: string(options,"source") == "custom", thinks: get(entry,"reasoning") is .Object { .. }, compacts: string(options,"compaction") == "auto",
+            })
+        }
+        provider.offers.sort_by(|a,b| model_order(a,b))
+        s.providers.push(move provider)
+    }
+    s.list_choices()
+}
+
+/// The models that pickers show: the ones that are on.
+fn State.list_choices(mut s: State) {
+    s.choices.clear()
+    for p in s.providers {
+        let studio = p.id == "lmstudio"
+        if studio && s.pages.options.no_studio { continue }
+        for m in p.offers {
+            if !m.on || (studio && (!speaks(m.id) || s.pages.options.hidden_models.contains(m.id))) { continue }
+            s.choices.push(Model { id: m.id.clone(), label: shorten(m.name,100), provider: p.id.clone() })
+        }
+    }
+}
+
+/// LM Studio also lists models that cannot chat.
+fn speaks(id: str) -> bool {
+    let name = id.lower()
+    !["embed","rerank","whisper","tts"].any(|w| name.contains(w))
+}
+
+fn State.statuses(mut s: State, event: std.json.Value) {
+    for v in loose.items_of(get(event,"providers")) {
+        let id = string(v,"provider")
+        if id == "" || id.len() > 128 { continue }
+        let on = get(v,"authorized").as_bool()
+        let words = shorten(string(v,"message"),200)
+        if s.provider_state.len() < 64 || s.provider_state.contains(id) { if on is .Some(ready) { s.provider_state.insert(id.clone(),(ready,words.clone())) } }
+        for provider in mut s.providers {
+            if provider.id != id { continue }
+            provider.ready = on ?? provider.ready
+            if words != "" { provider.status = words.clone() }
+            provider.account = Account {
+                known: true, method: shorten(string(v,"methodId"),80), failed: string(v,"mode") == "error",
+                keys: short_texts(get(v,"savedApiKeyMasks")), fields: short_texts(get(v,"savedFieldMasks")), limits: limit_words(get(v,"usage")),
+            }
+        }
+    }
+}
+
+priv fn short_texts(v: std.json.Value) -> std.BTreeMap<str,str> {
+    let out: std.BTreeMap<str,str> = std.BTreeMap.new()
+    let .Object { keys, values } = v else { return out }
+    for i in 0..std.num.min(keys.len(),values.len()) { if values[i].as_str() is .Some(x) && out.len() < 64 { out.insert(shorten(keys[i],80),shorten(x,80)) } }
+    out
+}
+
+/// What is left of the limits of an account, as `5-hour limit: 32% used`.
+priv fn limit_words(usage: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for limit in loose.items_of(get(usage,"rateLimits")) {
+        for key in ["primaryWindow","secondaryWindow"] {
+            let w = get(limit,key)
+            let .Some(used) = get(w,"usedPercent").as_f64() else { continue }
+            let hours = std.num.clamp((get(w,"windowSeconds").as_f64() ?? 0.0)/3600.0,0.0,100000.0).to_u64()
+            let name = if hours == 0 { "Limit" } else if hours%24 == 0 { "${hours/24}-day limit" } else { "$hours-hour limit" }
+            if parts.len() < 6 { parts.push("$name: ${std.num.clamp(used,0.0,100.0).to_u64()}% used") }
+        }
+    }
+    std.text.join(parts," · ")
+}
+
+/// Built-in before custom, public before early access, then by name with the newest version first.
+fn model_order(a: Offer, b: Offer) -> Ordering {
+    if a.custom != b.custom { return if b.custom { .Less } else { .Greater } }
+    let (x,y) = (early(a),early(b))
+    if x != y { return if y { .Less } else { .Greater } }
+    let by_name = name_order(a.name.lower(),b.name.lower())
+    if by_name != .Equal { return by_name }
+    if a.id == b.id { .Equal } else if a.id < b.id { .Less } else { .Greater }
+}
+
+priv fn early(m: Offer) -> bool { let words = "${m.id} ${m.name}".lower(); words.contains("eap") || words.contains("confidential") }
+
+priv fn is_digit(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 }
+
+/// Compares names part by part: words by their letters, numbers with the higher one first, so `4.5` comes before `4` and `10` before `9`.
+priv fn name_order(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a,i) && is_digit(b,j) {
+            let (x,m) = number_at(a,i)
+            let (y,n) = number_at(b,j)
+            if x != y { return if x > y { .Less } else { .Greater } }
+            i = m
+            j = n
+            continue
+        }
+        let (x,y) = (a.byte(i),b.byte(j))
+        if x != y {
+            // A version that goes on is a later one.
+            if i > 0 && is_digit(a,i-1) && (x == 46) != (y == 46) { return if x == 46 { .Less } else { .Greater } }
+            return if x < y { .Less } else { .Greater }
+        }
+        i += 1
+        j += 1
+    }
+    if i >= a.len() && j >= b.len() { return .Equal }
+    let rest_a = i < a.len()
+    if (if rest_a { a.byte(i) } else { b.byte(j) }) == 46 { return if rest_a { .Less } else { .Greater } }
+    if rest_a { .Greater } else { .Less }
+}
+
+priv fn number_at(s: str, from: u64) -> (u64,u64) {
+    let i = from
+    let n: u64 = 0
+    while is_digit(s,i) { n = std.num.min(n,1000000000000)*10+s.byte(i).to_u64()-48; i += 1 }
+    (n,i)
+}
+
+test "models sort by newest version, with custom ones and early access last" {
+    let names = ["Claude Sonnet 4","Claude Opus 4","Claude Sonnet 4.5","Gemini 9","Gemini 10","Claude Opus 4.6 EAP"]
+    let list: Vec<Offer> = []
+    for n in names { list.push(Offer { id: n.clone(), name: n.clone() }) }
+    list.push(Offer { id: "a", name: "A", custom: true })
+    list.sort_by(|a,b| model_order(a,b))
+    let out: Vec<str> = []
+    for m in list { out.push(m.name.clone()) }
+    assert out == ["Claude Opus 4","Claude Sonnet 4.5","Claude Sonnet 4","Gemini 10","Gemini 9","Claude Opus 4.6 EAP","A"]
+}
+
+test "the catalog keeps models that are off and the masks of saved keys" {
+    let s = State {}
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"google","name":"Google","defaultModel":"g","state":"ready","models":[{"id":"g","displayName":"Gemini","runtimeOptions":{"compaction":"auto"}},{"id":"h","displayName":"Old","enabled":false}]}],"connected":["google"]}"#)?)
+    s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"google","authorized":true,"mode":"api_key","message":"","methodId":"api_key","savedApiKeyMasks":{"api_key":"…1234"},"usage":{"rateLimits":[{"primaryWindow":{"usedPercent":32.4,"windowSeconds":18000}}]}}]}"#)?)
+    assert s.choices.len() == 1 && s.providers[0].offers.len() == 2 && s.providers[0].offers[0].compacts
+    assert s.providers[0].account.keys.get_cloned("api_key") == .Some("…1234") && s.providers[0].account.limits == "5-hour limit: 32% used"
+}

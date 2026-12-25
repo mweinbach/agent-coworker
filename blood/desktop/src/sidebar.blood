@@ -29,7 +29,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, drawer: bool) {
                 }
                 hairline(mut v,"rule",p)
                 spacer(mut v,"above-settings",4.0)
-                side_link(mut v,p,"settings","side-settings","Settings",s.screen == .Settings,.Settings(.General))
+                side_link(mut v,p,"settings","side-settings","Settings",s.screen == .Settings,.Navigate(.Settings))
             }
             if !drawer { divider(mut v,p) }
         }

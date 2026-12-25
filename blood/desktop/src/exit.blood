@@ -22,7 +22,7 @@ fn State.parked_edits(s: State) -> str {
 
 fn State.unsaved_work(s: State) -> bool {
     s.pending_file_changes() || s.has_draft_content() || !s.attachments.is_empty()
-        || !s.references.is_empty() || !s.drafts.is_empty() || !s.memory_draft.value.trim_view().is_empty()
+        || !s.references.is_empty() || !s.drafts.is_empty()
         || s.prompt.is_some() || s.waiting || s.running != "" || s.starting
 }
 

@@ -2,9 +2,10 @@
 /// inspect a selected file in response to an unsolicited notification.
 namespace desktop
 
-struct FormItem { id: str, required: bool }
+struct FormItem { id: str, required: bool, label: str = "", secret: bool = false, hint: str = "" }
 
-struct SignIn { method: str, label: str, api: bool, fields: Vec<FormItem> = [] }
+/// `code` says that the sign-in page ends with a code to paste.
+struct SignIn { method: str, label: str, api: bool, code: bool = false, fields: Vec<FormItem> = [] }
 
 struct Challenge { provider: str, method: str, instructions: str, url: str }
 
@@ -31,11 +32,15 @@ fn State.signin_methods(mut s: State, event: std.json.Value) {
                     if name.is_empty() || name.len() > 64 || form.any(|it| it.id == name) || invalid_credential(name) {
                         break false
                     }
-                    form.push(FormItem { id: name, required: get(x,"required").as_bool() ?? true })
+                    let title = shorten(string(x,"label"),80)
+                    form.push(FormItem {
+                        required: get(x,"required").as_bool() ?? true, label: if title == "" { name.clone() } else { title }, id: name,
+                        secret: get(x,"secret").as_bool() ?? (string(x,"kind") == "password"), hint: shorten(string(x,"placeholder"),120),
+                    })
                 } else { true }
                 if !valid { continue }
             }
-            methods.push(SignIn { method, label, api, fields: move form })
+            methods.push(SignIn { method, label, api, code: string(items[k],"oauthMode") == "code", fields: move form })
         }
         s.methods.insert(id.clone(),move methods)
     }
@@ -152,10 +157,12 @@ fn State.auth_result(mut s: State, v: std.json.Value, provider: str) {
         }
         s.challenge = .Some(Challenge { provider: provider.clone(), method,
             instructions: shorten(string(challenge,"instructions"),1024), url })
+        if s.screen == .Settings { s.finish_sign_in(false) }
         return
     }
     if get(v,"ok").as_bool() == .Some(true) {
         s.challenge = .None
+        s.pages.wipe_secrets()
         s.info = "Account settings updated."
         s.study_models()
     } else { s.error = "Sign-in could not be completed. Review the provider setup and try again." }
@@ -210,7 +217,7 @@ test "provider prompts stay on the selected workspace and need an explicit actio
     assert s.effects.len() == 1
 }
 
-priv fn invalid_credential(value: str) -> bool {
+fn invalid_credential(value: str) -> bool {
     if value.is_empty() || value.len() > 4096 { return true }
     for c in std.bytes.of_str(value) { if c < 32 || c == 127 { return true } }
     false

@@ -662,6 +662,13 @@ priv const ICON_FLAG: [f32; 114] = [
     16.0, 16.0, 14.5, 16.0, 13.26, 15.48, 13.26, 15.48, 11.98, 15.04, 10.74, 14.52, 10.74, 14.52, 9.46, 14.07, 8.0, 14.0,
     8.0, 14.0, 5.71, 14.0, 4.0, 15.53,
 ]
+priv const ICON_FLASK_CONICAL: [f32; 90] = [
+    14.0, 2.0, 14.0, 2.0, 14.0, 8.0, 14.0, 8.0, 14.0, 8.51, 14.24, 8.96, 14.25, 8.96, 14.25, 8.96, 19.76, 19.04,
+    19.76, 19.04, 20.1, 19.67, 19.96, 20.38, 19.96, 20.38, 19.83, 21.08, 19.27, 21.54, 19.27, 21.54, 18.72, 22.0, 18.0, 22.0,
+    18.0, 22.0, 18.0, 22.0, 6.0, 22.0, 6.0, 22.0, 5.28, 22.0, 4.73, 21.54, 4.73, 21.54, 4.17, 21.08, 4.04, 20.38,
+    4.04, 20.38, 3.9, 19.67, 4.25, 19.04, 4.25, 19.04, 4.25, 19.04, 9.75, 8.96, 9.75, 8.96, 10.0, 8.51, 10.0, 8.0,
+    10.0, 8.0, 10.0, 8.0, 10.0, 2.0, 6.45, 15.0, 6.45, 15.0, 17.55, 15.0, 8.5, 2.0, 8.5, 2.0, 15.5, 2.0,
+]
 priv const ICON_FOLDER: [f32; 108] = [
     20.0, 20.0, 20.83, 20.0, 21.41, 19.41, 21.41, 19.41, 22.0, 18.83, 22.0, 18.0, 22.0, 18.0, 22.0, 18.0, 22.0, 8.0,
     22.0, 8.0, 22.0, 7.17, 21.41, 6.59, 21.41, 6.59, 20.83, 6.0, 20.0, 6.0, 20.0, 6.0, 20.0, 6.0, 12.1, 6.0,
@@ -1757,6 +1764,11 @@ priv const ICON_WAND_SPARKLES: [f32; 138] = [
     19.0, 14.0, 19.0, 14.0, 19.0, 18.0, 10.0, 2.0, 10.0, 2.0, 10.0, 4.0, 7.0, 8.0, 7.0, 8.0, 3.0, 8.0,
     21.0, 16.0, 21.0, 16.0, 17.0, 16.0, 11.0, 3.0, 11.0, 3.0, 9.0, 3.0,
 ]
+priv const ICON_WIFI: [f32; 42] = [
+    12.0, 20.0, 12.0, 20.0, 12.01, 20.0, 2.0, 8.82, 6.27, 5.0, 12.0, 5.0, 12.0, 5.0, 17.73, 5.0, 22.0, 8.82,
+    5.0, 12.86, 7.92, 10.0, 12.0, 10.0, 12.0, 10.0, 16.08, 10.0, 19.0, 12.86, 8.5, 16.43, 9.96, 15.0, 12.0, 15.0,
+    12.0, 15.0, 14.04, 15.0, 15.5, 16.43,
+]
 priv const ICON_WORKFLOW: [f32; 168] = [
     5.0, 3.0, 5.0, 3.0, 9.0, 3.0, 9.0, 3.0, 9.83, 3.0, 10.41, 3.59, 10.41, 3.59, 11.0, 4.17, 11.0, 5.0,
     11.0, 5.0, 11.0, 5.0, 11.0, 9.0, 11.0, 9.0, 11.0, 9.83, 10.41, 10.41, 10.41, 10.41, 9.83, 11.0, 9.0, 11.0,
@@ -2152,6 +2164,7 @@ fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
         "file-text" => trace_outline(mut c,ICON_FILE_TEXT,size,ink)
         "file-video" => trace_outline(mut c,ICON_FILE_VIDEO,size,ink)
         "flag" => trace_outline(mut c,ICON_FLAG,size,ink)
+        "flask-conical" => trace_outline(mut c,ICON_FLASK_CONICAL,size,ink)
         "folder" => trace_outline(mut c,ICON_FOLDER,size,ink)
         "folder-input" => trace_outline(mut c,ICON_FOLDER_INPUT,size,ink)
         "folder-open" => trace_outline(mut c,ICON_FOLDER_OPEN,size,ink)
@@ -2281,6 +2294,7 @@ fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
         "user-round-cog" => trace_outline(mut c,ICON_USER_ROUND_COG,size,ink)
         "users-round" => trace_outline(mut c,ICON_USERS_ROUND,size,ink)
         "wand-sparkles" => trace_outline(mut c,ICON_WAND_SPARKLES,size,ink)
+        "wifi" => trace_outline(mut c,ICON_WIFI,size,ink)
         "workflow" => trace_outline(mut c,ICON_WORKFLOW,size,ink)
         "wrench" => trace_outline(mut c,ICON_WRENCH,size,ink)
         "x" => trace_outline(mut c,ICON_X,size,ink)
@@ -2321,4 +2335,4 @@ fn trace_icon(name: str, mut c: ui.canvas.Ctx, size: f32, ink: ui.Color) {
     }
 }
 
-const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out side-search side-folder side-folder-plus side-folder-open side-chat side-settings side-plugins side-back side-forward side-refresh side-alert side-sparkles side-popout side-left side-right type-file type-text type-image type-drawing type-pdf type-doc type-sheet type-slides type-code type-json type-markdown type-archive type-audio type-video type-database"
+const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag flask-conical folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles wifi workflow wrench x zap zoom-in zoom-out side-search side-folder side-folder-plus side-folder-open side-chat side-settings side-plugins side-back side-forward side-refresh side-alert side-sparkles side-popout side-left side-right type-file type-text type-image type-drawing type-pdf type-doc type-sheet type-slides type-code type-json type-markdown type-archive type-audio type-video type-database"

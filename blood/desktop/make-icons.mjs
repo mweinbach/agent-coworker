@@ -13,7 +13,7 @@ chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circl
 circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy
 corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis
 ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json
-file-pen file-plus file-search file-spreadsheet file-text file-video flag folder folder-input folder-open
+file-pen file-plus file-search file-spreadsheet file-text file-video flag flask-conical folder folder-input folder-open
 folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading
 highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers
 layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock
@@ -24,7 +24,7 @@ refresh-ccw rotate-ccw rows-2 ruler save scan-search scissors scroll-text search
 share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check
 square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2
 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock
-upload user user-round user-round-cog users-round wand-sparkles workflow wrench x zap zoom-in zoom-out`.split(
+upload user user-round user-round-cog users-round wand-sparkles wifi workflow wrench x zap zoom-in zoom-out`.split(
     /\s+/,
   );
 

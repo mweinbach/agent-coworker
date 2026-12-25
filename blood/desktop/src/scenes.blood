@@ -33,15 +33,12 @@ word-editor
 sheet-editor
 slides-editor
 updates
-plugins
 archived
 handoff
 comparison
 file-starters
 diagnostics
 settings-general
-settings-models
-settings-tools
 settings-updates
 markdown
 genui-card
@@ -52,16 +49,6 @@ preview-error
 editor-dirty
 sign-in
 provider-status
-extensions
-mcp-servers
-connectors
-memory
-agent-profiles
-settings-privacy
-settings-memory
-settings-mcp
-settings-connectors
-settings-agents
 vector-preview
 pdf-preview
 workspace-markdown
@@ -91,24 +78,27 @@ multiline-composer
 draft-reader
 formula-bar
 formula-edit
-settings-chats
-conversation-import
-conversation-import-review
-conversation-import-complete
 settings-backups
+settings-backups-empty
+settings-backups-many
 backup-restore
 settings-usage
 usage-models
+usage-sessions
+usage-workspaces
+usage-stopped
+usage-estimates
+usage-empty
 usage-limit
 usage-error
 project-picker
-settings-defaults
 first-launch
 setup-project
 setup-workspace-ready
 setup-provider
 setup-provider-permission
 setup-provider-expanded
+setup-provider-key
 setup-defaults
 setup-starters
 project-files
@@ -121,7 +111,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -204,6 +194,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         s.images(mut sh)
+        s.remote.update_image(mut sh)
         for _ in 0..sel.frames {
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
@@ -273,9 +264,9 @@ fn fixture(name: str) -> State {
         welcome.effects.clear()
         return welcome
     }
-    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-defaults" | "setup-starters" {
+    if name is "setup-workspace-ready" | "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-provider-key" | "setup-defaults" | "setup-starters" {
         s.screen = .Onboarding
-        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" => 2, "setup-defaults" => 3, _ => 4 }
+        s.setup.step = match name { "setup-workspace-ready" => 1, "setup-provider" | "setup-provider-permission" | "setup-provider-expanded" | "setup-provider-key" => 2, "setup-defaults" => 3, _ => 4 }
         s.setup.reached = s.setup.step
         s.setup_models.grants = client.Startup { providers: [.Openai,.Anthropic], settings: true, mcp: true }
         s.setup_models.root = s.root.clone()
@@ -283,6 +274,10 @@ fn fixture(name: str) -> State {
             s.setup_models.grants = client.Startup {}
             s.act(.SetupModel(.Expand("openai")))
             if name == "setup-provider-permission" { s.act(.SetupModel(.Request)) }
+        }
+        if name == "setup-provider-key" {
+            s.signin_methods(std.json.Value.parse(r#"{"methods":{"anthropic":[{"id":"api_key","label":"API key","type":"api"}]}}"#) ?? .Null)
+            s.act(.SetupModel(.Expand("anthropic")))
         }
         if s.setup.step >= 3 {
             s.setup.step = 3
@@ -321,18 +316,16 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.shell_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) { return s }
     match name {
-        "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
-            s.import_fixture(name)
         "commands" => s.draft.set("/")
         "mentions" => {
             s.draft.set("@")
             s.extensions.skills.push(Extension { id: "summary", title: "summarize", description: "Summarize an attached report.", enabled: true, scope: "workspace" })
             s.extensions.plugins.push(Extension { id: "writer", title: "editorial", description: "Review a draft.", enabled: true, scope: "user" })
         }
-        "settings-backups" | "backup-restore" => s.backup_fixture(name)
-        "settings-usage" | "usage-models" | "usage-limit" | "usage-error" => s.usage_scene(name)
+        "settings-backups" | "settings-backups-empty" | "settings-backups-many" | "backup-restore" => s.backup_fixture(name)
+        "settings-usage" | "usage-models" | "usage-sessions" | "usage-workspaces" | "usage-stopped" | "usage-estimates" | "usage-empty" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
         "editor-undo" | "sheet-dirty" => {
@@ -386,8 +379,6 @@ fn fixture(name: str) -> State {
             if name == "discard-edits" { s.act(.ResetFile) } else { s.act(.Quit) }
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
-        "settings-tools" => { s.screen = .Settings; s.settings = .Tools }
-        "settings-models" => { s.screen = .Settings; s.settings = .Models }
         "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
         "reconnecting" => { s.link = .Offline; s.error = "The workspace server disconnected." }
         "handoff" | "comparison" => {
@@ -409,31 +400,6 @@ fn fixture(name: str) -> State {
             s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,"Notes.md"),std.bytes.of_str(content)) })
         }
         "updates" => { s.screen = .Settings; s.settings = .Updates }
-        "extensions" => {
-            s.screen = .Settings
-            s.settings = .Tools
-            s.extensions.plugins.push(Extension { id: "readme", title: "Project notes", enabled: true,
-                scope: "workspace", description: "Read and search project notes." })
-        }
-        "mcp-servers" | "settings-mcp" | "memory" | "settings-memory" | "connectors" | "settings-connectors" | "agent-profiles" | "settings-agents" => {
-            s.screen = .Settings
-            s.settings = match name {
-                "memory" | "settings-memory" => .Memory
-                "agent-profiles" | "settings-agents" => .Agents
-                "connectors" | "settings-connectors" => .Connectors
-                _ => .ProtocolServers
-            }
-            s.resources = Catalog { stamp: 2, tab: s.settings, loaded: true }
-            let data = match s.settings {
-                .Memory => r#"{"event":{"memories":[{"id":"date","content":"Include release dates in the Friday handoff.","scope":"workspace","updatedAt":"Nov 8, 2026"}]}}"#
-                .Connectors => r#"{"event":{"connectors":[{"id":"notes","name":"Team documents","isEnabled":true,"isAccessible":true,"description":"Search shared working notes."}]}}"#
-                .Agents => r#"{"event":{"catalog":{"profiles":[{"scope":"workspace","profile":{"id":"review","displayName":"Editorial review","description":"Check clarity and consistency in the draft."}}]}}}"#
-                _ => r#"{"event":{"servers":[{"name":"Design library","source":"workspace","enabled":true,"transport":{"type":"stdio"}},{"name":"Research notes","source":"user","enabled":false}]}}"#
-            }
-            s.resource_result(Pending { method: "cowork/mcp/servers/read", value: "2" },std.json.Value.parse(data) ?? .Null)
-        }
-        "settings-privacy" => { s.screen = .Settings; s.settings = .Privacy }
-        "settings-defaults" => { s.screen = .Settings; s.settings = .Defaults; s.behavior = sample_behavior() }
         "project-picker" => {
             s.root = ""
             s.active = ""
@@ -442,7 +408,6 @@ fn fixture(name: str) -> State {
             s.choosing_first_project = true
             s.screen = .Workspace
         }
-        "plugins" => { s.screen = .Settings; s.settings = .Tools }
         "models" => s.screen = .Models
         "search" => s.open_sheet(.Search)
         "history" => { s.open_sheet(.Search); s.query.set("project") }
@@ -663,7 +628,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             } else { false }
             let valid = w.node_count() > 8 && w.node_count() < 8192 && w.a11y_count() > 4 && semantic_ids_ok(w)
             if !settled || !valid || !state.work.is_empty() {
-                std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}.")
+                std.sys.Stdio.eprintln("Invalid layout or unhandled effects in $name. Nodes ${w.node_count()}, accessible nodes ${w.a11y_count()}. ${bad_node(w)}")
                 return 1
             }
             let fault = misplaced(w)
@@ -840,15 +805,21 @@ fn misplaced(w: ui.Scene<Msg>) -> str {
     ""
 }
 
-fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool {
+fn semantic_ids_ok(w: ui.Scene<Msg>) -> bool { bad_node(w) == "" }
+
+/// The first accessible node that has the id of an earlier one, or no place in the window.
+priv fn bad_node(w: ui.Scene<Msg>) -> str {
     let nodes: Vec<ui.engine.A11yNode> = []
     let removed: Vec<u64> = []
     let text: Vec<u8> = []
     let _ = w.a11y.pack_full(mut nodes,mut removed,mut text)
     let keys: std.BTreeSet<u64> = std.BTreeSet.new()
     for n in nodes {
-        if !keys.insert(n.id) || n.label_at.to_u64() + n.label_len.to_u64() > text.len() { return false }
-        if n.w < 0.0 || n.h < 0.0 || !n.x.is_finite() || !n.y.is_finite() || !n.w.is_finite() || !n.h.is_finite() { return false }
+        let end = n.label_at.to_u64()+n.label_len.to_u64()
+        let sized = n.w >= 0.0 && n.h >= 0.0 && n.x.is_finite() && n.y.is_finite() && n.w.is_finite() && n.h.is_finite()
+        if keys.insert(n.id) && end <= text.len() && sized { continue }
+        let label = if end <= text.len() { std.text.from_utf8_slice(text.view_of()[n.label_at.to_u64()..end]) ?? "" } else { "" }
+        return "The node \"$label\" at ${n.x},${n.y} repeats an id or has no size"
     }
-    true
+    ""
 }

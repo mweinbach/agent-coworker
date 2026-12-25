@@ -134,7 +134,7 @@ priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats>
             }
             "settings" => {
                 state.screen = .Settings
-                state.settings = match i % 4 { 0 => .General, 1 => .Models, 2 => .Desktop, _ => .Tools }
+                state.settings = match i % 4 { 0 => .Privacy, 1 => .Models, 2 => .Desktop, _ => .Tools }
             }
             "sidebar_toggle" => state.act(.Sidebar)
             "inspector_toggle" => state.act(.Inspector)

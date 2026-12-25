@@ -35,15 +35,31 @@ fn tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
     }
 }
 
-fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
-    let track = v.style(ui.Style {
-        bg: .Some(if on { p.strong } else { p.edge_strong }), hover_bg: .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }),
-        corners: .Capsule, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
-    })
-    v.stack(key,ui.Box.fixed(36.0,20.0)) { mut v =>
-        v.button_box("action",label,.Fill,.Fill,track,move msg)
-        v.describe_switch(on)
-        v.row("overlay",ui.Box { h: .Fill, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0,0.0) }) { mut v =>
+/// The springs of a switch, as in Rust's two styles of motion.
+const LIVELY: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.12 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.12 } }
+const CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.16, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.16, bounce: 0.0 } }
+
+/// Whether a control is on, and whether it can change now.
+@derive(Copy)
+struct Flip { on: bool, can: bool = true }
+
+/// An on and off switch.
+fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) { limited_switch(mut v,p,key,label,Flip { on },move msg) }
+
+/// A switch that can be out of reach. Then it is pale and takes no clicks.
+fn limited_switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+    let on = state.on
+    let size = ui.Box.fixed(36.0,20.0)
+    size.style = faded(mut v,state.can)
+    v.stack(key,size) { mut v =>
+        let at = v.spring("at",if on { 1.0 } else { 0.0 },if p.lively { LIVELY } else { CALM })
+        let track = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.edge_strong,p.strong,std.num.clamp(at,0.0,1.0))), hover_bg: if !state.can { .None } else { .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }) },
+            corners: .Capsule, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        })
+        if state.can { v.button_box("action",label,.Fill,.Fill,track,move msg); v.describe_switch(on) }
+        else { v.rect("action",ui.Box { h: .Fill, style: track }) }
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 2.0+16.0*at } }) { mut v =>
             v.decorative()
             let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), corners: .Circle })
             v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
@@ -51,84 +67,147 @@ fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move ms
     }
 }
 
-/// One of a few choices, all visible.
+priv fn faded(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId { v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.4 } }) }
+
+/// A button with an optional icon, which can be out of reach for now.
+fn press(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
+    let (bg,ink) = tone_colors(p,tone)
+    let style = v.style(ui.Style {
+        bg: .Some(bg), radius: 8.0, opacity: if enabled { 1.0 } else { 0.4 },
+        hover_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.strong_hover } else if tone is .Soft | .Danger { p.edge_strong } else { p.hover }) },
+        pressed_bg: if !enabled { .None } else { .Some(if tone == .Primary { p.strong } else { p.pressed }) },
+    })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, style, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        if name != "" { symbol(mut v,"icon",name,15.0,ink) }
+        caption(mut v,"label",label,ink,13.0,1,false)
+    }
+}
+
+/// One of a few choices, all visible and equally wide where there is room.
 fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
     let frame = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { p.soft }), radius: 9.0 })
-    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, align: .Center, gap: 2.0, pad: ui.Insets.all(3.0) }) { mut v =>
-        for i in 0..labels.len() {
-            let on = i == at
-            let rest = if p.dark { p.well } else { p.soft }
-            let style = v.style(ui.Style {
-                bg: .Some(if on { p.input } else { rest }), hover_bg: .Some(if on { p.input } else { ui.Color.over_srgb(rest,p.text,0.06) }),
-                border: if on { .Some(p.edge) } else { .None }, border_w: if on { 1.0 } else { 0.0 },
-                color: .Some(if on { p.text } else { p.dim }), font: font(13.0,1), text_trim: .Cap, radius: 6.0, pad: ui.Insets.xy(14.0,0.0),
-            })
-            v.button_box("part-$i",labels[i],.Hug,.Fill,style,pick(i))
-            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+    let wide: f32 = 0.0
+    for l in labels { wide = std.num.max(wide,v.measure_text(l,font(13.0,1))+28.0) }
+    let even = wide*labels.len().to_f32() < std.num.min(560.0,page_width(v))
+    v.stack(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, pad: ui.Insets.all(3.0) }) { mut v =>
+        let chosen = ui.Style { bg: .Some(p.input), border: .Some(p.edge), border_w: 1.0, radius: 6.0 }
+        // Parts of one width let the mark slide between them.
+        if even {
+            let slide = v.spring("at",at.to_f32(),if p.lively { LIVELY } else { CALM })
+            v.row("mark",ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(0.0,slide*(wide+2.0)) } }) { mut v =>
+                v.decorative()
+                v.rect("chosen",ui.Box { w: .Fixed { pt: wide }, h: .Fill, style: v.style(chosen) })
+            }
+        }
+        v.row("parts",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+            for i in 0..labels.len() {
+                let on = i == at
+                let style = if on && !even { chosen } else { ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if on { .None } else { .Some(ui.Color.over_srgb(if p.dark { p.well } else { p.soft },p.text,0.06)) }, radius: 6.0 } }
+                style.color = .Some(if on { p.text } else { p.dim })
+                style.font = font(13.0,1)
+                style.text_trim = .Cap
+                style.text_align = .Some(.Center)
+                style.pad = ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0)
+                v.button_box("part-$i",labels[i],if even { .Fixed { pt: wide } } else { .Hug },.Fill,v.style(style),pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+            }
         }
     }
 }
 
-/// The name of a group of settings, with a line below about all of them.
-fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str = "") {
-    v.col(key,ui.Box { gap: 3.0, pad: ui.Insets { top: 16.0, bottom: 4.0 } }) { mut v =>
-        line(mut v,title,p.text,15.0,1)
-        v.describe_heading()
-        if about != "" { paragraph(mut v,"about",about,p.dim,13.0) }
+/// Running text of 14 points. One line is 20 high. The lines of a longer text are closer, because text on macOS is drawn
+/// with the spacing of the font, whatever `line_height` says.
+fn prose(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, centred: bool = false) {
+    v.text_box(key,body,.Fill,.Hug,v.style(ui.Style { color: .Some(ink), font: font(14.0,0), pad: ui.Insets.xy(0.0,1.5), text_align: if centred { .Some(.Center) } else { .None } }))
+}
+
+/// The name of a group of settings and a line about all of them, with buttons at the right.
+/// `above` parts it from the group before.
+fn section_header(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, above: f32, controls: |mut ui.View<Msg>| -> ()) {
+    v.row(key,ui.Box { gap: 16.0, align: .End, justify: .SpaceBetween, pad: ui.Insets { top: above, bottom: 4.0 } }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
+            line(mut v,title,p.text,15.0,1)
+            v.describe_heading()
+            if about != "" { prose(mut v,"about",about,p.dim) }
+        }
+        controls(mut v)
     }
 }
 
-/// A setting: its name and what it does, and the control at the right. A line above parts it from the one before.
-@inline
-fn setting(mut v: ui.View<Msg>, p: Paint, key: str, title: str, about: str, first: bool, control: |mut ui.View<Msg>| -> ()) {
-    if !first { hairline(mut v,"$key-line",p) }
-    let narrow = v.vp().w < 560.0
-    v.row(key,ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0,if narrow { 12.0 } else { 16.0 }) }) { mut v =>
-        v.col("text",ui.Box { gap: 3.0, max_w: 580.0 }) { mut v =>
-            paragraph(mut v,"title",title,p.text,14.0,1)
-            if about != "" { paragraph(mut v,"about",about,p.dim,13.0) }
-        }
-        v.space()
-        control(mut v)
+/// A setting: its name, what it does and a remark. A line above parts it from the one before.
+/// `wide` is the width of a control that goes below the text in a narrow window.
+struct Setting {
+    title: str, about: str = "", meta: str = "",
+    /// The name whose letters stand before the text.
+    mark: str = "",
+    badge: str = "", hue: Hue = .Plain,
+    first: bool = false, danger: bool = false, wide: f32 = 0.0,
+}
+
+/// The width of a page of settings.
+fn page_width(v: ui.View<Msg>) -> f32 {
+    let w = v.vp().w
+    std.num.min(1040.0,if w < SETTINGS_WIDE { w-48.0 } else { w-269.0-48.0 })
+}
+
+/// Draws the setting, with its control at the right.
+fn setting(mut v: ui.View<Msg>, p: Paint, key: str, r: Setting, control: |mut ui.View<Msg>| -> ()) {
+    if !r.first { hairline(mut v,"$key-line",p) }
+    let pad = ui.Insets.xy(0.0,16.0)
+    let below = r.wide > 0.0 && page_width(v)-r.wide-24.0 < 208.0
+    let whole = if below { v.open_col(key,ui.Box { gap: 10.0, pad }) } else { v.open_row(key,ui.Box { gap: 24.0, align: .Center, justify: .SpaceBetween, pad }) }
+    let marked: Option<ui.Group> = if r.mark == "" { .None } else { .Some(v.open_row("marked",ui.Box { gap: 12.0, align: .Center })) }
+    if r.mark != "" { monogram(mut v,p,"mark",r.mark) }
+    v.col("text",ui.Box { gap: 2.0, max_w: 580.0 }) { mut v =>
+        prose(mut v,"title",r.title,if r.danger { p.danger } else { p.text })
+        if r.about != "" { prose(mut v,"about",r.about,p.dim) }
+        if r.meta != "" { prose(mut v,"meta",r.meta,p.faint) }
     }
+    if move marked is .Some(row) { v.end(move row) }
+    if r.badge == "" { control(mut v) }
+    else {
+        v.row("right",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            badge(mut v,p,"badge",r.badge,r.hue)
+            control(mut v)
+        }
+    }
+    v.end(move whole)
 }
 
 /// A thing in a list: a tile, its name and a line about it in `words`, and its controls at the right.
-@inline
 fn list_row(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
     let (title,about) = words
-    v.row(key,ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
+    v.row(key,ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0,12.0) }) { mut v =>
         if picture != "" { tile(mut v,p,"tile",picture) }
-        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
-            caption(mut v,"title",title,p.text,14.0,1,true)
-            if about != "" { paragraph(mut v,"about",about,p.dim,13.0) }
+        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+            caption(mut v,"title",title,p.text,14.0,0,true)
+            if about != "" { caption(mut v,"about",about,p.dim,14.0,0,true) }
         }
         controls(mut v)
     }
 }
 
 /// Something to know, washed in the colour of its state.
-@inline
 fn notice(mut v: ui.View<Msg>, p: Paint, key: str, h: Hue, words: str, controls: |mut ui.View<Msg>| -> ()) {
     let ink = hue(p,h)
-    let style = v.style(ui.Style { bg: .Some(p.tint(ink,0.10)), radius: 10.0 })
-    v.row(key,ui.Box { style, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,9.0) }) { mut v =>
-        symbol(mut v,"icon",match h { .Good => "check", .Warning | .Bad => "circle-alert", _ => "info" },16.0,ink)
-        paragraph(mut v,"words",words,p.text,13.0)
+    let ground = if h == .Plain { p.soft } else { p.tint(ink,0.12) }
+    let style = v.style(ui.Style { bg: .Some(ground), radius: 8.0 })
+    v.row(key,ui.Box { style, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        symbol(mut v,"icon",match h { .Good => "circle-check", .Warning | .Bad => "triangle-alert", _ => "info" },16.0,ink)
+        prose(mut v,"words",words,p.text)
         controls(mut v)
     }
 }
 
 /// What a page shows when it has nothing: a title and a line about it in `words`.
-@inline
 fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (str,str), controls: |mut ui.View<Msg>| -> ()) {
     let (title,about) = words
-    v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,40.0) }) { mut v =>
-        symbol(mut v,"icon",picture,24.0,p.faint)
-        caption(mut v,"title",title,p.text,15.0,1,false)
-        if about != "" {
-            let style = v.style(ui.Style { color: .Some(p.dim), font: font(13.0,0), text_align: .Some(.Center) })
-            v.row("words",ui.Box { max_w: 420.0 }) { mut v => v.text_box("about",about,.Fill,.Hug,style) }
+    v.col(key,ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        symbol(mut v,"icon",picture,24.0,p.dim)
+        v.col("text",ui.Box { align: .Center, gap: 2.0, max_w: 420.0 }) { mut v =>
+            prose(mut v,"title",title,p.text,true)
+            if about != "" { prose(mut v,"about",about,p.dim,true) }
         }
         controls(mut v)
     }
@@ -136,11 +215,15 @@ fn empty_state(mut v: ui.View<Msg>, p: Paint, key: str, picture: str, words: (st
 
 /// A field with a magnifier.
 fn search_field(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, f: ui.TextField, input: Input) {
-    let frame = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(p.edge), border_w: 1.0 })
+    search_text(mut v,p,key,hint,f.value) { move value => .Text { input, value: move value } }
+}
+
+fn search_text(mut v: ui.View<Msg>, p: Paint, key: str, hint: str, value: str, change: |move str| -> Msg) {
+    let frame = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
     v.row(key,ui.Box { h: .Fixed { pt: 32.0 }, style: frame, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
         symbol(mut v,"icon","search",15.0,p.dim)
-        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if f.value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
-        v.field("text",hint,f.value,ui.FieldSpec { style }) { move value => .Text { input, value: move value } }
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if value == "" { p.faint } else { p.text }), caret_ink: .Some(p.accent), font: font(14.0,0), pad: ui.Insets.xy(2.0,4.0) })
+        v.field("text",hint,value,ui.FieldSpec { style }) { move text => change(move text) }
     }
 }
 

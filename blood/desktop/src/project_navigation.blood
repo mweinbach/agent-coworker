@@ -2,22 +2,23 @@
 /// so the same draft, editor, backup and turn checks apply to every switch.
 namespace desktop
 
+/// A place to go back to: a page, or a chat on it.
+@derive(Eq)
+struct Spot { page: Page, chat: str }
+
 struct ProjectNav {
-    back: Vec<Page> = [],
-    forward: Vec<Page> = [],
+    back: Vec<Spot> = [],
+    forward: Vec<Spot> = [],
     replay: bool = false,
-    hide_chats: bool = false,
-    hide_projects: bool = false,
-    hide_current: bool = false,
     all_chats: bool = false,
     removing: str = "",
 }
 
 enum ProjectAction {
-    Back, Forward, CopyFolder,
-    FoldChats, FoldProjects, FoldCurrent, ShowMore,
+    Back, Forward, CopyFolder, CopyPath(str), ShowMore,
     ReviewRemoval(str), Forget(str),
-    FileFilter(str), FilePath(str),
+    /// Takes a folder out of the sidebar, where a notice says what stays.
+    Remove(str),
 }
 
 fn State.project_folder(s: State) -> bool {
@@ -31,14 +32,17 @@ fn State.project_action(mut s: State, move action: ProjectAction) {
         .CopyFolder => if s.project_folder() {
             s.copy_request = .Some(s.root.clone())
         }
-        .FoldChats => s.project_nav.hide_chats = !s.project_nav.hide_chats
-        .FoldProjects => s.project_nav.hide_projects = !s.project_nav.hide_projects
-        .FoldCurrent => s.project_nav.hide_current = !s.project_nav.hide_current
+        .CopyPath(path) => s.copy_request = .Some(path)
         .ShowMore => s.project_nav.all_chats = !s.project_nav.all_chats
         .ReviewRemoval(path) => {
             if path == "" || (path != s.root && s.projects.contains(path)) {
                 s.project_nav.removing = move path
             }
+        }
+        .Remove(path) => if path != s.root && s.projects.contains(path) {
+            s.project_nav.removing = path.clone()
+            s.act(.Project(.Forget(path)))
+            s.toast(Toast { key: "removed", title: "Removed from the sidebar", about: "The folder, files and chats stay on disk." })
         }
         .Forget(path) => {
             if path == "" || path == s.root || path != s.project_nav.removing || !s.projects.contains(path) { return }
@@ -50,39 +54,40 @@ fn State.project_action(mut s: State, move action: ProjectAction) {
             s.project_nav.removing = ""
             s.effects.push(.Remember)
         }
-        .FileFilter(value) => s.browser.filter_items(value)
-        .FilePath(value) => s.browser.address.set(shorten(value,4096))
     }
 }
 
-/// View history belongs to one workspace. Do not replay a folder grant,
-/// thread selection, settings command or editor operation from history.
-fn State.remember_page(mut s: State, page: Page) {
-    if s.project_nav.replay || s.screen == page { return }
+/// View history belongs to one workspace. Do not replay a folder grant, settings command or editor operation from history.
+fn State.remember_spot(mut s: State, page: Page, chat: str) {
+    if s.project_nav.replay || (s.screen == page && s.active == chat) { return }
     if s.screen is .Settings | .Models | .Onboarding | .Preview {
         s.project_nav.forward.clear()
         return
     }
-    if s.project_nav.back.len() >= 32 { let _ = s.project_nav.back.remove(0) ?? .Chat }
-    s.project_nav.back.push(s.screen)
+    if s.project_nav.back.len() >= 64 { let _ = s.project_nav.back.try_remove(0) }
+    s.project_nav.back.push(Spot { page: s.screen, chat: s.active.clone() })
     s.project_nav.forward.clear()
 }
 
 priv fn State.step_page(mut s: State, forward: bool) {
-    let previous = s.screen
+    let here = Spot { page: s.screen, chat: s.active.clone() }
     let path = if forward { s.project_nav.forward } else { s.project_nav.back }
     if path.is_empty() { return }
-    let page = path[path.len()-1]
-    s.project_nav.replay = true
-    s.act(.Navigate(page))
-    s.project_nav.replay = false
-    if s.screen != page { return }
+    let to = path[path.len()-1].clone()
+    let gone = to.chat != "" && s.chat_at(to.chat).is_none()
+    if !gone {
+        s.project_nav.replay = true
+        if to.chat != s.active { s.select(to.chat) }
+        if s.active == to.chat { s.act(.Navigate(to.page)) }
+        s.project_nav.replay = false
+        if s.screen != to.page || s.active != to.chat { return }
+    }
     if forward {
-        let _ = s.project_nav.forward.pop() ?? .Chat
-        s.project_nav.back.push(previous)
+        s.project_nav.forward.truncate(s.project_nav.forward.len()-1)
+        if !gone { s.project_nav.back.push(move here) }
     } else {
-        let _ = s.project_nav.back.pop() ?? .Chat
-        s.project_nav.forward.push(previous)
+        s.project_nav.back.truncate(s.project_nav.back.len()-1)
+        if !gone { s.project_nav.forward.push(move here) }
     }
 }
 
@@ -101,14 +106,4 @@ fn State.folder_label(s: State, path: str) -> str {
 
 fn State.workspace_label(s: State) -> str {
     if s.project_folder() { folder_title(s.root) } else if s.one_off { "Chats" } else { "Projects" }
-}
-
-fn State.files_intent(s: State, width: f32) -> Msg {
-    if !s.project_folder() { return .Navigate(.Projects) }
-    if s.screen == .Chat && s.widget.source == "" && width >= 1080.0 { return .Inspector }
-    .Navigate(.Files)
-}
-
-fn State.showing_files(s: State, width: f32) -> bool {
-    s.screen is .Files | .Preview || (s.screen == .Chat && s.files_open && width >= 1080.0 && s.widget.source == "")
 }

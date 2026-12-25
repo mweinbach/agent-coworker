@@ -12,7 +12,6 @@ struct ChatRange {
     seeking: Option<u64> = .None,
 }
 
-fn ChatRange.has_more(r: ChatRange) -> bool { r.start != 0 || r.after < r.total }
 
 fn State.history_page(mut s: State, offset: u64) {
     if s.link != .Open { return }
@@ -60,20 +59,29 @@ fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
     let shifted = s.chat_range.start != offset
     s.chat_range = ChatRange { start: offset, after: limit, total: if items.len() == 0 { 0 } else { total } }
     s.chats = move rows
+    s.read_sections(answer)
+    s.keep_changes()
     if shifted || s.highlighted >= s.chats.len() { s.highlighted = 0 }
 }
 
-fn history_links(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let r = s.chat_range
-    if !r.has_more() { return }
-    v.col("chat-pages",ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0,5.0) }) { mut v =>
-        if r.seeking.is_some() { line(mut v,"Loading chats…",p.dim,12.0,1) }
-        else {
-            line(mut v,"Chats ${r.start+1}–${r.after} of ${r.total}",p.dim,12.0,1)
-            v.row("pages",ui.Box { gap: 6.0 }) { mut v =>
-                if r.start != 0 { action(mut v,p,"newer","Newer",.Soft,.HistoryPage(false)) }
-                if r.after < r.total { action(mut v,p,"older","Older",.Soft,.HistoryPage(true)) }
-            }
-        }
+priv fn State.read_sections(mut s: State, answer: std.json.Value) {
+    if string(answer,"projectId") != "" { s.chrome.space = string(answer,"projectId") }
+    let .List { items } = get(answer,"sections") else { return }
+    s.chrome.sections.clear()
+    for i in 0..std.num.min(items.len(),256) {
+        let id = string(items[i],"id")
+        if id == "" || id.len() > 256 { continue }
+        s.chrome.sections.push(ChatSection { id, name: shorten(string(items[i],"name"),80), position: loose.count_at(items[i],"position") ?? i })
     }
+    s.chrome.sections.sort_by({ a, b => a.position.cmp(b.position) })
+}
+
+/// Keeps the list for when another folder is open.
+fn State.keep_elsewhere(mut s: State) {
+    if s.root == "" { return }
+    if s.chat_range.start == 0 && !s.chats.is_empty() { s.chrome.elsewhere.insert(if s.one_off { "" } else { s.root.clone() },s.chats.clone()) }
+    s.chrome.sections.clear()
+    s.chrome.space = ""
+    s.chrome.renaming = ""
+    s.chrome.asks_only = false
 }

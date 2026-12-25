@@ -33,6 +33,10 @@ fn State.slides_scene(mut s: State, name: str) -> bool {
     s.screen = .Preview
     s.slides.file.path = std.path.join(s.root,if name == "slides-old" { "Quarterly review.ppt" } else { "Quarterly review.pptx" })
     s.slides.file.loading = false
+    s.slides.deck = 1
+    s.decks.made = 1
+    s.chrome.tab = .File(s.slides.file.path.clone())
+    s.chrome.rail = [.Files,s.chrome.tab.clone()]
     if name == "slides-locked" { s.slides.file.locked = true; s.slides.file.password = "plan" }
     if name == "slides-problem" { s.slides.file.problem = "The file is damaged. Its list of slides is missing." }
     true
@@ -55,7 +59,7 @@ fn State.answer_slides(mut s: State, mut stand: SlideStand) needs { drawing_font
         let asks = std.mem.take(mut s.slides.outbox)
         let frames = std.mem.take(mut s.slides.show.outbox)
         if asks.is_empty() && frames.is_empty() { return }
-        for ask in move asks { s.slides.accept(stand.desk.answer(move ask)) }
+        for ask in move asks { s.slides.accept(stand.desk.answer(s.slides.deck,move ask)) }
         for ask in move frames { if stand.projector.answer(move ask) is .Some(frame) { s.slides.take_frame(frame) } }
     }
 }
@@ -72,7 +76,7 @@ fn State.fill_slides_scene(mut s: State, name: str, mut stand: SlideStand) needs
     s.slides.file.loading = true
     s.slides.owed += 1
     s.slides.waiting += 1
-    s.slides.accept(stand.desk.take(move ed,[],false))
+    s.slides.accept(stand.desk.take(s.slides.deck,move ed,[],false))
     s.slides.go_to(1)
     s.answer_slides(mut stand)
     if name == "slides-transitions" { s.slides.fill_gallery(mut stand); return }
@@ -157,7 +161,7 @@ priv fn Slides.fill_gallery(mut d: Slides, mut stand: SlideStand) needs { drawin
             if directions[i] != "" { add_fields(mut op,[("direction",loose.text(directions[i]))]) }
             d.run([slide_op("set_background",d.facts.slides[1].id,[("fill",loose.text("F6D9B8"))]),op])
             let asks = std.mem.take(mut d.outbox)
-            for ask in move asks { d.accept(stand.desk.answer(move ask)) }
+            for ask in move asks { d.accept(stand.desk.answer(d.deck,move ask)) }
             d.gallery.push(GalleryRow { name, fresh: .Some(d.gallery_strip(mut stand)) })
         }
     }
@@ -169,7 +173,7 @@ priv fn Slides.gallery_strip(mut d: Slides, mut stand: SlideStand) -> Canvas nee
     for i in 0..2u64 {
         let want = d.scene_want(i,.All)
         want.width = GALLERY_WIDTH*3
-        let .Scene { scene, parts } = stand.desk.answer(.Scene { want }) else { return no_canvas() }
+        let .Scene { scene, parts } = stand.desk.answer(d.deck,.Scene { want }) else { return no_canvas() }
         if parts is .Some(_) { let .Some(own) = move parts else { return no_canvas() }; let _ = stand.projector.answer(.Keep(own)) }
         player.enter(scene,i == 0,0.0)
     }
@@ -189,7 +193,7 @@ priv fn Slides.gallery_strip(mut d: Slides, mut stand: SlideStand) -> Canvas nee
 fn slides_gallery(s: State, mut v: ui.View<Msg>, p: Paint) {
     let d: view Slides = s.slides
     let high = GALLERY_WIDTH.to_f32()*(d.facts.h/d.facts.w).to_f32()
-    v.col("slides-gallery",ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0), style: fill(mut v,p.bg) }) { mut v =>
+    v.col("slides-gallery",ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets { left: 8.0, top: 44.0, right: 8.0, bottom: 8.0 }, style: fill(mut v,p.bg) }) { mut v =>
         for i in 0..d.gallery.len() {
             let row: view GalleryRow = d.gallery[i]
             v.col_ix(i,ui.Box { h: .Hug, gap: 2.0 }) { mut v =>

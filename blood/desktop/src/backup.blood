@@ -246,6 +246,7 @@ priv fn State.issue_backup(mut s: State, op: BackupOp, key: BackupKey) {
             // if the server disconnects after committing the restore.
             s.browser = Browser {}
             s.preview = Document {}
+            s.drop_all_slides()
             s.edit.set("")
         }
     }

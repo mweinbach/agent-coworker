@@ -15,6 +15,8 @@ fn no_pan() -> (f64,f64) { (0.0,0.0) }
 struct SlideThumb { image: ui.ImageId = ui.ImageId.none(), fresh: Option<drawing.Picture> = .None, stamp: u64, number: u64 }
 
 struct Slides {
+    /// The number of the deck on the desk.
+    deck: u64 = 0,
     file: SlidesFile = SlidesFile {},
     facts: DeckFacts = DeckFacts {},
     /// The slide that is open, and those chosen in the list.
@@ -38,9 +40,8 @@ struct Slides {
     outbox: Vec<SlideAsk> = [],
     /// Edits that have no answer yet, and the actions that wait for them.
     waiting: u64 = 0,
-    /// Answers that are still to come, and how many of those are about a deck that is closed.
+    /// Answers that are still to come.
     owed: u64 = 0,
-    skip: u64 = 0,
     later: Vec<SlidesAction> = [],
 
     typing: Option<SlideTyping> = .None,
@@ -60,6 +61,8 @@ struct Slides {
     /// Size of the canvas and of the list, in points, and the pixels of a point.
     stage: (f32,f32) = first_stage(),
     list_h: f32 = 560.0,
+    /// The editor is in the column at the right.
+    in_rail: bool = false,
     scale: f64 = 1.0,
     /// Magnification over the size that fits, and how far the slide is moved then.
     zoom: f64 = 1.0,
@@ -574,7 +577,6 @@ priv fn Slides.drag_slides(mut d: Slides, from: u64, to: Option<u64>, done: bool
 
 fn Slides.accept(mut d: Slides, move answer: SlideAnswer) {
     if d.owed > 0 { d.owed -= 1 }
-    if d.skip > 0 { d.skip -= 1; return }
     match move answer {
         .Drawn(view) => { d.drawing = false; d.take_view(move view); return }
         .Scene { scene, parts } => { d.take_scene(move scene,move parts); return }

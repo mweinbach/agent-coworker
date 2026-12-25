@@ -9,7 +9,8 @@ const SLIDES_RAW: str = "fs/slides"
 const MAX_SLIDES_FILE: u64 = 28 * 1024 * 1024
 
 /// What to do once the changes are saved or discarded.
-enum SlidesLeave { Close, Chat, Reload, Open(str) }
+@derive(Copy,Eq)
+enum SlidesLeave { Close, Reload }
 
 struct SlidesSave { path: str, copy: bool, attempt: u64 = 0, mark: u64 = 0, sent: bool = false }
 
@@ -49,7 +50,7 @@ struct SlidesFile {
 }
 
 enum SlidesFileAction {
-    Save, SaveAs, SaveTo(str), Done, KeepEditing, Discard, SaveFirst, Reload, Explained, Macros(bool), NoMacros, Unlock, EditAnyway, OpenOutside, ShowInFolder, Dismiss, Close,
+    Save, SaveAs, SaveTo(str), KeepEditing, Discard, SaveFirst, Reload, Explained, Macros(bool), NoMacros, Unlock, EditAnyway, Dismiss, Escape,
     Password(str), PasswordBack(bool),
 }
 
@@ -73,34 +74,88 @@ fn slides_beside(path: str, attempt: u64, macros: bool) -> str {
 
 // Opening
 
-fn State.showing_slides(s: State) -> bool { s.screen is .Preview && s.slides.is_open() }
-
-fn State.open_slides(mut s: State, move path: str) {
-    s.screen = .Preview
-    if s.slides.file.path == path { return }
-    if s.slides.is_dirty() { s.slides.file.leave = .Some(.Open(path)); return }
-    s.slides.reset(path)
-    s.request_slides()
+/// The decks of the tabs that don't show. The desk keeps them open.
+struct Decks {
+    parked: std.BTreeMap<str,Slides> = std.BTreeMap.new(),
+    /// How many were opened so far, which gives each its number.
+    made: u64 = 0,
+    /// Numbers of those that the desk can close.
+    gone: Vec<u64> = [],
 }
 
-/// Empties the editor. Answers about the deck before don't count anymore.
-fn Slides.reset(mut d: Slides, path: str) {
+/// The file in the editor, which is a presentation or something else.
+fn State.open_path(s: State) -> str { if s.slides.is_open() { s.slides.file.path.clone() } else { s.preview.path.clone() } }
+
+fn State.showing_slides(s: State) -> bool { s.slides.is_open() && s.file_shown() }
+
+fn State.open_slides(mut s: State, move path: str) {
+    s.park()
+    s.decks.made += 1
+    s.slides.deck = s.decks.made
+    s.slides.file.path = move path
+    s.request_slides()
+    s.file_opened()
+}
+
+/// Shows another deck and returns the one before. What belongs to the window stays.
+fn Slides.swap(mut d: Slides, move next: Slides) -> Slides {
     d.end_show()
-    let old = std.mem.replace(mut d,Slides {})
-    d.skip = old.owed
-    d.owed = old.owed
-    d.outbox = old.outbox
-    d.dropped = old.dropped
+    let old = std.mem.replace(mut d,move next)
+    d.dropped.append_move(std.mem.take(mut old.dropped))
     if !old.image.is_none() { d.dropped.push(old.image) }
     for (_,t) in old.thumbs { if !t.image.is_none() { d.dropped.push(t.image) } }
+    old.image = ui.ImageId.none()
+    old.image_slide = ""
+    old.thumbs = []
+    old.asked = ""
+    old.gesture = .None
     d.stage = old.stage
-    d.list_h = old.list_h
     d.scale = old.scale
-    d.clip = old.clip
-    d.show = old.show
-    d.file.path = path.clone()
-    d.post(.Close)
-    d.skip += 1
+    d.in_rail = old.in_rail
+    d.clip = std.mem.replace(mut old.clip,SlidesClip {})
+    d.show = std.mem.replace(mut old.show,SlideShow {})
+    d.list_h = old.list_h
+    d.lay_out_list()
+    old
+}
+
+/// Puts the open deck aside. One with edits always stays. An unchanged one can be read again.
+fn State.park_slides(mut s: State) {
+    if s.slides.typing.is_some() && !s.slides.ending { s.slides.end_typing() }
+    s.slides.keep_notes()
+    let old = s.slides.swap(Slides {})
+    if old.facts.mark == 0 || (!old.is_dirty() && old.waiting == 0 && s.decks.parked.len() >= PARKED) { s.decks.gone.push(old.deck); return }
+    let path = old.file.path.clone()
+    s.decks.parked.insert(path,move old)
+}
+
+fn State.unpark_slides(mut s: State, path: str) -> bool {
+    let .Some(next) = s.decks.parked.remove(path) else { return false }
+    let _ = s.slides.swap(move next)
+    s.look_at_slides()
+    true
+}
+
+fn State.drop_slides(mut s: State, path: str) {
+    if s.slides.is_open() && s.slides.file.path == path { let old = s.slides.swap(Slides {}); s.decks.gone.push(old.deck) }
+    if s.decks.parked.remove(path) is .Some(old) { s.decks.gone.push(old.deck) }
+}
+
+fn State.drop_all_slides(mut s: State) {
+    s.drop_slides(s.slides.file.path.clone())
+    for path in s.decks.parked.keys_cloned() { s.drop_slides(path) }
+}
+
+/// Requests don't survive the connection. The decks do.
+fn State.slides_offline(mut s: State) {
+    if s.slides.file.saving is .Some(saving) && saving.sent {
+        s.slides.file.saving = .None
+        s.slides.file.failed = "The connection was lost before the file was saved. Reconnect and save again."
+    }
+    if s.slides.file.loading && s.slides.facts.mark == 0 && s.slides.waiting == 0 {
+        s.slides.file.loading = false
+        s.slides.file.problem = "The connection was lost."
+    }
 }
 
 priv fn State.request_slides(mut s: State) {
@@ -235,17 +290,17 @@ fn SlidesAction.edits(a: SlidesAction) -> bool {
 
 fn State.slides_file_action(mut s: State, move action: SlidesFileAction) {
     match move action {
-        .Save => s.save_slides(.None)
+        .Save => {
+            s.save_slides(.None)
+            // The question whether to keep macros lies below the one about closing the window.
+            if s.slides.file.old is .Some(old) && old.asking { s.verifying_exit = false }
+        }
         .SaveAs => s.slides.file.choose_target = true
         .SaveTo(path) => s.save_slides(.Some(path))
-        .Done => s.leave_slides(.Close)
         .KeepEditing => { s.slides.file.leave = .None; s.slides.file.failed = ""; s.slides.file.stale = false }
-        .Discard => {
-            let leave = std.mem.take(mut s.slides.file.leave) ?? SlidesLeave.Reload
-            s.follow_leave(move leave)
-        }
+        .Discard => s.follow_leave(std.mem.take(mut s.slides.file.leave) ?? .Reload)
         .SaveFirst => s.save_slides(.None)
-        .Reload => if s.slides.is_dirty() { s.slides.file.leave = .Some(.Reload) } else { s.follow_leave(.Reload) }
+        .Reload => s.leave_slides(.Reload)
         .Explained => if s.slides.file.old is .Some(_) { let .Some(old) = std.mem.take(mut s.slides.file.old) else { return }; old.explained = true; s.slides.file.old = .Some(old) }
         .Macros(keep) => {
             let .Some(old) = std.mem.take(mut s.slides.file.old) else { return }
@@ -267,27 +322,26 @@ fn State.slides_file_action(mut s: State, move action: SlidesFileAction) {
             s.slides.error = ""
             s.slides.ask(.Unguard)
         }
-        .OpenOutside => s.effects.push(.OpenFile(s.slides.file.path.clone()))
-        .ShowInFolder => s.effects.push(.ShowFile(s.slides.file.path.clone()))
-        .Close => s.leave_slides(.Chat)
+        .Escape => {
+            if s.slides.file.leave.is_some() { s.slides.file.leave = .None; return }
+            if s.screen == .Preview { s.rail_action(.Restore) }
+        }
         .Password(text) => { s.slides.file.password.push(typed_letters(text).replace("\n","")); s.slides.file.wrong = false }
         .PasswordBack(all) => { let word = s.slides.file.password.clone(); s.slides.file.password = if all { "" } else { word[0..char_before(word,word.len())].clone() } }
         .Dismiss => { s.slides.file.failed = ""; s.slides.file.newer = false }
     }
 }
 
-fn State.leave_slides(mut s: State, move to: SlidesLeave) {
-    if s.slides.is_dirty() { s.slides.file.leave = .Some(move to); return }
-    s.follow_leave(move to)
+fn State.leave_slides(mut s: State, to: SlidesLeave) {
+    if s.slides.is_dirty() { s.slides.file.leave = .Some(to); return }
+    s.follow_leave(to)
 }
 
-priv fn State.follow_leave(mut s: State, move to: SlidesLeave) {
-    match move to {
-        .Close => { s.slides.reset(""); s.screen = .Files; s.ensure_files() }
-        .Chat => { s.slides.reset(""); s.screen = .Chat }
-        .Reload => { let path = s.slides.file.path.clone(); s.slides.reset(path); s.request_slides() }
-        .Open(path) => { s.slides.reset(path); s.request_slides() }
-    }
+priv fn State.follow_leave(mut s: State, to: SlidesLeave) {
+    let path = s.slides.file.path.clone()
+    if to == .Close { s.remove_tab(.File(path)); return }
+    s.drop_slides(path)
+    s.open_slides(path)
 }
 
 // Saving
@@ -355,6 +409,7 @@ priv fn State.slides_saved(mut s: State, v: std.json.Value, ok: bool) {
             return
         }
         s.slides.file.stale = conflict && !saving.copy
+        s.verifying_exit = false
         s.slides.file.failed = string(error,"message")
         if s.slides.file.failed == "" { s.slides.file.failed = "The document changed on disk." }
         return
@@ -368,11 +423,11 @@ priv fn State.slides_saved(mut s: State, v: std.json.Value, ok: bool) {
     s.slides.file.newer = false
     s.slides.file.outcome = "Saved"
     if saving.copy {
+        s.move_file_tab(s.slides.file.path.clone(),saving.path)
         s.slides.file.path = saving.path.clone()
         s.slides.file.old = .None
         s.slides.file.outcome = if was_old { "Saved as ${last_name(saving.path)}. $before stays as it was." } else { "Saved as ${last_name(saving.path)}" }
-        s.browser.items = []
-        s.browser.folder = ""
+        s.browse(std.path.parent(saving.path) ?? "")
     }
     // Edits that went on meanwhile stay unsaved, and so the editor stays open.
     if s.slides.is_dirty() { s.slides.file.leave = .None; return }

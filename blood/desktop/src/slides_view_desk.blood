@@ -1,5 +1,6 @@
 /// The open presentation. It lives on a thread of its own, which edits and draws it, so that the window never waits. The view
-/// sends what it wants to know as an [[SlideAsk]], and gets exactly one [[SlideAnswer]] for each, in the same order.
+/// sends what it wants to know as an [[SlideAsk]], and gets exactly one [[SlideAnswer]] for each, in the same order. Every open
+/// file has a number, so that several can have unsaved edits.
 namespace desktop
 
 const MAX_STEPS: u64 = 100
@@ -27,6 +28,10 @@ struct DrawWant {
     /// Whose words the toolbar tells about.
     look: Option<slide_files.WordsOf> = .None,
 }
+
+struct SlideTask { deck: u64, ask: SlideAsk }
+
+struct SlideReply { deck: u64, answer: SlideAnswer }
 
 enum SlideAsk {
     Open { name: str, bytes: Vec<u8>, password: Option<str> },
@@ -124,7 +129,7 @@ struct OpenDeck {
 struct SlideDesk {
     book: drawing_fonts.FontBook,
     raster: drawing_raster.Raster,
-    open: Option<OpenDeck> = .None,
+    decks: std.BTreeMap<u64,OpenDeck> = std.BTreeMap.new(),
     /// Counts states of decks, and decks.
     count: u64 = 1,
     clip: Option<slide_edit.Clip> = .None,
@@ -254,18 +259,18 @@ fn OpenDeck.write(mut d: OpenDeck, slide: str, typed: SlideTyped) needs { drawin
     d.ed.retype(slide,typed.of,typed.text,typed.sources)?
 }
 
-fn SlideDesk.answer(mut d: SlideDesk, move ask: SlideAsk) -> SlideAnswer needs { drawing_fonts.FontFiles, std.sys.Fs } {
+fn SlideDesk.answer(mut d: SlideDesk, deck: u64, move ask: SlideAsk) -> SlideAnswer needs { drawing_fonts.FontFiles, std.sys.Fs } {
     match move ask {
-        .Open { name, bytes, password } => return d.open_file(name,bytes,password)
+        .Open { name, bytes, password } => return d.open_file(deck,name,bytes,password)
         .Load { path } => {
             let bytes = read_slide_file(path) catch { FileError { message } => return .Loaded { path, bytes: [], error: message } }
             return .Loaded { path, bytes, error: "" }
         }
-        .Close => { d.open = .None; return .Closed }
+        .Close => { let _ = d.decks.remove(deck); return .Closed }
         other => {
-            let .Some(o) = std.mem.take(mut d.open) else { return .Failed { message: "No presentation is open." } }
+            let .Some(o) = d.decks.remove(deck) else { return .Failed { message: "No presentation is open." } }
             let answer = d.answer_open(mut o,move other) catch { office_files.Error { message } => SlideAnswer.Failed { message: slide_message(message) } }
-            d.open = .Some(o)
+            d.decks.insert(deck,move o)
             answer
         }
     }
@@ -277,8 +282,8 @@ fn read_slide_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { FileError 
     std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileError { message: "The file can't be read." } }
 }
 
-fn SlideDesk.open_file(mut d: SlideDesk, name: str, bytes: [u8], password: Option<str>) -> SlideAnswer needs { drawing_fonts.FontFiles } {
-    d.open = .None
+fn SlideDesk.open_file(mut d: SlideDesk, number: u64, name: str, bytes: [u8], password: Option<str>) -> SlideAnswer needs { drawing_fonts.FontFiles } {
+    let _ = d.decks.remove(number)
     let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(d.book.clone()))
     let opened = if password is .Some(word) {
         let plain = try presentations.unlock(mut drawer.fonts,bytes,word,d.today,office_files.Progress.new())
@@ -295,13 +300,13 @@ fn SlideDesk.open_file(mut d: SlideDesk, name: str, bytes: [u8], password: Optio
     }
     let presentations.Opened { deck, notes, is_old, .. } = opened
     let _ = name
-    d.take(slide_edit.Editor.new(deck,drawer),notes,is_old)
+    d.take(number,slide_edit.Editor.new(deck,drawer),notes,is_old)
 }
 
 fn refused(e: presentations.Error) -> SlideAnswer { .Refused { message: e.message.clone(), needs: e.needs_password(), wrong: e.has_wrong_password() } }
 
 /// Starts with a deck.
-fn SlideDesk.take(mut d: SlideDesk, move ed: slide_edit.Editor, move notes: Vec<str>, is_old: bool) -> SlideAnswer {
+fn SlideDesk.take(mut d: SlideDesk, number: u64, move ed: slide_edit.Editor, move notes: Vec<str>, is_old: bool) -> SlideAnswer {
     d.count += 1
     ed.deck.package.origin = d.count
     let version = ed.version()
@@ -310,7 +315,7 @@ fn SlideDesk.take(mut d: SlideDesk, move ed: slide_edit.Editor, move notes: Vec<
     let answer = SlideAnswer.Opened {
         facts: o.facts(), notes, is_old, has_macros: o.ed.deck.has_macros(), guard: o.ed.deck.guard(), signed: o.ed.deck.package.is_signed(),
     }
-    d.open = .Some(o)
+    d.decks.insert(number,move o)
     answer
 }
 
@@ -584,18 +589,19 @@ fn font_places() -> system_fonts.Places needs { std.sys.Env } {
 }
 
 /// Answers what the editor asks until its window closes.
-fn slides_worker(places: system_fonts.Places, asks: std.sync.Channel<SlideAsk>, answers: std.sync.Channel<SlideAnswer>) needs { std.sys.Fs, std.sys.Clock } {
+fn slides_worker(places: system_fonts.Places, asks: std.sync.Channel<SlideTask>, answers: std.sync.Channel<SlideReply>) needs { std.sys.Fs, std.sys.Clock } {
     provide { system_fonts.Files } {
         let desk: Option<SlideDesk> = .None
         while true {
-            let .Ok(ask) = try asks.recv() else { return }
+            let .Ok(task) = try asks.recv() else { return }
             // Looking for the fonts takes a moment, so it waits for the first deck.
             let own = std.mem.take(mut desk) ?? SlideDesk.new(drawing_fonts.FontBook.new(system_fonts.list(places)))
             let now = std.time.format_rfc3339(std.sys.Clock.wall())
             if now.len() >= 10 { own.today = "${now[5..7]}/${now[8..10]}/${now[0..4]}"; own.now = now }
-            let answer = own.answer(move ask)
+            let SlideTask { deck, ask } = move task
+            let answer = own.answer(deck,move ask)
             desk = .Some(own)
-            if answers.send(move answer).is_err() { return }
+            if answers.send(SlideReply { deck, answer }).is_err() { return }
         }
     }
 }

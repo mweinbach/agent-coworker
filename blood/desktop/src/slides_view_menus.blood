@@ -192,7 +192,7 @@ fn swatches(d: Slides, card: SlidesCard, mut v: ui.View<Msg>, p: Paint) {
 priv fn swatch(mut v: ui.View<Msg>, p: Paint, key: str, c: ui.Color, label: str, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(c), hover_bg: .Some(ui.Color.over_srgb(c,p.text,0.12)), pressed_bg: .Some(c), radius: 4.0, border: .Some(p.edge_strong), border_w: 1.0,
-        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.button_box(key,label,.Fixed { pt: 18.0 },.Fixed { pt: 18.0 },style,move msg)
 }

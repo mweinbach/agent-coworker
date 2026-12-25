@@ -123,25 +123,52 @@ fn State.slides_window(mut s: State, mut win: ui.Window) -> bool needs { ui.Wind
 }
 
 /// Hands over what the desk is asked and takes its answers. Returns whether something changed.
-fn State.slides_turn(mut s: State, asks: std.sync.Channel<SlideAsk>, answers: std.sync.Channel<SlideAnswer>) -> bool {
+fn State.slides_turn(mut s: State, asks: std.sync.Channel<SlideTask>, answers: std.sync.Channel<SlideReply>) -> bool {
     let changed = false
     for _ in 0..64 {
-        let .Ok(answer) = answers.try_recv() else { break }
-        s.slides.accept(move answer)
-        changed = true
+        let .Ok(reply) = answers.try_recv() else { break }
+        let SlideReply { deck, answer } = move reply
+        if deck == s.slides.deck { s.slides.accept(move answer); changed = true; continue }
+        let .Some(path) = s.decks.path_of(deck) else { continue }
+        let .Some(d) = s.decks.parked.remove(path) else { continue }
+        d.accept(move answer)
+        s.decks.parked.insert(move path,move d)
     }
     s.slides.refresh()
     s.send_slides()
+    s.slides.hand_over(asks)
+    for path in s.decks.parked.keys_cloned() {
+        if s.decks.parked.get_view(path) is .Some(d) && d.outbox.is_empty() { continue }
+        let .Some(d) = s.decks.parked.remove(path) else { continue }
+        d.hand_over(asks)
+        s.decks.parked.insert(path.clone(),move d)
+    }
+    s.decks.gone = [deck for deck in s.decks.gone if asks.try_send(SlideTask { deck, ask: .Close }).is_err()]
+    changed
+}
+
+priv fn Slides.hand_over(mut d: Slides, asks: std.sync.Channel<SlideTask>) {
     let left: Vec<SlideAsk> = []
-    let queued = std.mem.take(mut s.slides.outbox)
+    let queued = std.mem.take(mut d.outbox)
     for ask in move queued {
         // The order matters, so one that has to wait makes the rest wait too.
         if !left.is_empty() { left.push(move ask); continue }
-        let .Err(e) = asks.try_send(move ask) else { continue }
-        match move e { .Full { item } | .Closed { item } => left.push(move item) }
+        let .Err(e) = asks.try_send(SlideTask { deck: d.deck, ask: move ask }) else { continue }
+        match move e { .Full { item } | .Closed { item } => { let SlideTask { ask, .. } = move item; left.push(move ask) } }
     }
-    s.slides.outbox = left
-    changed
+    d.outbox = left
+}
+
+priv fn Decks.path_of(own: Decks, deck: u64) -> Option<str> {
+    for path in own.parked.keys_cloned() { if own.parked.get_view(path) is .Some(d) && d.deck == deck { return .Some(path.clone()) } }
+    .None
+}
+
+/// Whether answers of the desk are still to come.
+fn State.slides_owed(s: State) -> bool {
+    if s.slides.owed > 0 || !s.decks.gone.is_empty() { return true }
+    for path in s.decks.parked.keys_cloned() { if s.decks.parked.get_view(path) is .Some(d) && d.owed > 0 { return true } }
+    false
 }
 
 /// Whether the window has the whole screen, which the user may have chosen.

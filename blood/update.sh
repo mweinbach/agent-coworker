@@ -49,5 +49,6 @@ done
 
 config_core/embed.sh
 drawing_fonts/embed.sh
+desktop/embed.sh
 
 echo "Blood $version, psychoscript $(git -C "$psychoscript" rev-parse --short HEAD)"

@@ -1,0 +1,74 @@
+/// Scenes of the frame: menus, sheets, sections, the right column and the small windows.
+namespace desktop
+
+const SHELL_SCENES: str = """
+sidebar-sections
+sidebar-asks
+rename-chat
+chat-menu
+chat-menu-sections
+project-menu
+link-question
+delete-chat
+new-section
+trash-file
+rail-context
+rail-sources
+helper-details
+notices
+server-failed
+chat-gone
+overview-chats
+"""
+
+/// Sets up a scene of the frame. The fixture has a few chats, and the first of them is open.
+fn State.shell_scene(mut s: State, name: str) -> bool {
+    if !SHELL_SCENES.lines().contains(name) { return false }
+    let now: u64 = 1_790_000_000
+    s.chrome.now = now
+    for i in 0..s.chats.len() { s.chats[i].updated = now-(i*i*7+3)*1800 }
+    if name.starts_with("sidebar") || name is "chat-menu-sections" | "rename-chat" {
+        s.chrome.space = "space"
+        s.chrome.sections = [ChatSection { id: "plan", name: "Planning" },ChatSection { id: "talks", name: "Interviews", position: 1 }]
+        s.chats[2].section = "plan"
+        s.chats[3].section = "plan"
+        s.chats[2].busy = true
+        s.chats[3].attention = true
+    }
+    let at = ui.Rect.new(150.0,330.0,0.0,0.0)
+    match name {
+        "sidebar-asks" => s.chrome.asks_only = true
+        "rename-chat" => s.act(.Chrome(.Rename("brief")))
+        "chat-menu" | "chat-menu-sections" => {
+            s.popup = Popup { key: "context chat brief", at, items: chat_menu(s,s.chats[1]) }
+            if name == "chat-menu-sections" { s.popup.chosen = 4; s.act(.Popup(.Branch)) }
+        }
+        "project-menu" => s.popup = Popup { key: "context project ${s.root}", at, items: project_menu(s,s.root,true) }
+        "link-question" => s.open_sheet(.Link("https://example.com/guides/launch-checklist?from=plan"))
+        "delete-chat" => s.act(.Chrome(.AskDelete("brief")))
+        "new-section" => s.act(.Chrome(.AskSection("brief")))
+        "trash-file" => s.act(.Chrome(.AskTrash("/Example/Launch notes/Budget.xlsx")))
+        "rail-context" | "helper-details" => {
+            s.act(.Rail(.Show(.Context)))
+            s.chrome.facts = Facts {
+                chat: s.active.clone(),
+                todos: [Todo { status: "completed", words: "Read the launch plan" },Todo { status: "in_progress", words: "Compare the milestones" },Todo { status: "pending", words: "List open decisions" }],
+                agents: [Helper { id: "helper", name: "Timeline check", role: "explorer", model: "gpt-5.4-mini", state: "running", last: "Comparing the dates in Roadmap.csv with the plan." }],
+            }
+            s.chrome.rail_over = true
+            if name == "helper-details" { s.act(.Rail(.Agent("helper"))) }
+        }
+        "rail-sources" => { s.act(.Rail(.Show(.Sources))); s.chrome.rail_over = true }
+        "notices" => {
+            s.toast(Toast { key: "archived brief", title: "Archived “Quarterly project brief”", undo: "brief" })
+            s.toast(Toast { key: "change slides", title: "Couldn’t rename “Slides for design review”", about: "The workspace server isn’t running. Restart it and try again.", tone: .Bad })
+        }
+        "server-failed" => { s.link = .Offline; s.ready_once = false; s.active = ""; s.feed = Feed {}; s.error = "The server closed before it was ready." }
+        "chat-gone" => { s.side = false; s.mode = .Thread; s.active = ""; s.feed = Feed {} }
+        "overview-chats" => { s.side = false; s.mode = .Utility; s.screen = .Activity }
+        _ => {}
+    }
+    s.effects.clear()
+    s.pending.clear()
+    true
+}

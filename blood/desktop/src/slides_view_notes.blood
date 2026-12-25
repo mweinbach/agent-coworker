@@ -188,8 +188,8 @@ priv fn note_at(lines: Vec<NoteLine>, first: u64, x: f32, y: f32) -> u64 {
 
 fn notes_view(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let n: view SlideNotes = s.slides.notes
-    let font = ui.Font.sized(14.0,0)
-    let lines = note_lines(mut v,n.text,font,std.num.max(width-2.0*NOTE_PAD,40.0))
+    let face = font(14.0,0)
+    let lines = note_lines(mut v,n.text,face,std.num.max(width-2.0*NOTE_PAD,40.0))
     let caret = row_with(lines,n.focus)
     let last = std.num.max(lines.len(),NOTE_ROWS_SHOWN)-NOTE_ROWS_SHOWN
     let first = std.num.min(n.first,last)
@@ -200,7 +200,7 @@ fn notes_view(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let (from,to) = n.span()
     let marked = fill(mut v,p.marked)
     let ink = fill(mut v,p.accent)
-    let words = v.style(ui.Style { color: .Some(p.text), font })
+    let words = v.style(ui.Style { color: .Some(p.text), font: face })
     v.stack("notes",ui.Box { h: .Fixed { pt: NOTES_HEIGHT }, style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
         if n.text == "" {
             v.col("hint",ui.Box { h: .Fill, pad: ui.Insets.xy(NOTE_PAD,8.0) }) { mut v => line(mut v,"Add speaker notes…",p.faint,14.0) }

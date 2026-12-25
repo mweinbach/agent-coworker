@@ -6,20 +6,21 @@ const SLIDE_LIST: f32 = 142.0
 const THUMB_WIDTH: f32 = 104.0
 const TOOL: f32 = 26.0
 
-fn slides_key() -> ui.Id { in_window("shell").child("main").child("slides") }
-fn stage_key() -> ui.Id { slides_key().child("body").child("middle").child("stage") }
+fn Slides.key(d: Slides) -> ui.Id {
+    let shell = in_window("shell")
+    (if d.in_rail { shell.child("rail").child("body") } else { shell.child("main") }).child("file").child("slides")
+}
+fn Slides.stage_key(d: Slides) -> ui.Id { d.key().child("body").child("middle").child("stage") }
 
+/// The editor, below the bar with the name of the file.
 fn slides_view(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let vp = v.vp()
-    let width = if s.mode == .Main && s.side && vp.w >= 840.0 { vp.w-269.0 } else { vp.w }
+    let width = s.file_width(v.vp().w)
     let d: view Slides = s.slides
     v.col("slides",ui.Box { h: .Fill, style: fill(mut v,p.bg) }) { mut v =>
-        slides_header(d,mut v,p,width)
-        hairline(mut v,"below-header",p)
         if d.facts.mark == 0 { slides_waiting(d,mut v,p); return }
         slides_toolbar(s,mut v,p,width)
         hairline(mut v,"below-toolbar",p)
-        slides_notices(d,mut v,p)
+        slides_notices(d,mut v,p,width < 700.0)
         v.row("body",ui.Box { h: .Fill }) { mut v =>
             slide_list(s,mut v,p)
             v.rect("list-edge",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,p.hairline) })
@@ -38,11 +39,11 @@ fn slides_view(s: State, mut v: ui.View<Msg>, p: Paint) {
         hairline(mut v,"above-footer",p)
         slides_footer(d,mut v,p,width)
     }
-    slides_keys(d,mut v)
+    slides_keys(d,s.screen == .Preview,mut v)
 }
 
 /// Keys that work wherever the focus is.
-priv fn slides_keys(d: Slides, mut v: ui.View<Msg>) {
+priv fn slides_keys(d: Slides, full: bool, mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     let shifted = ui.Mods { cmd: true, shift: true }
     v.key(.Char { ch: 's' },cmd,.Slides(.File(.Save)))
@@ -51,26 +52,11 @@ priv fn slides_keys(d: Slides, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'z' },cmd,.Slides(.Undo))
     v.key(.Char { ch: 'z' },shifted,.Slides(.Redo))
     v.key(.Char { ch: 'y' },cmd,.Slides(.Redo))
+    // Beside the chat, these size the whole window.
+    if !full { return }
     v.key(.Char { ch: '=' },cmd,.Slides(.Zoom(1)))
     v.key(.Char { ch: '-' },cmd,.Slides(.Zoom(-1)))
     v.key(.Char { ch: '0' },cmd,.Slides(.Zoom(0)))
-    v.key(.Escape,ui.Mods {},if d.file.leave.is_some() { .Slides(.File(.KeepEditing)) } else { .Slides(.File(.Done)) })
-}
-
-priv fn slides_header(d: Slides, mut v: ui.View<Msg>, p: Paint, width: f32) {
-    v.row("header",ui.Box { h: .Fixed { pt: 39.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 16.0, right: 8.0 } }) { mut v =>
-        symbol(mut v,"icon","slides-file",16.0,p.warning)
-        v.spacer("gap",.Fixed { pt: 6.0 },.Fixed { pt: 1.0 })
-        caption(mut v,"name",last_name(d.file.path),p.text,14.0,1,true)
-        let style = v.style(ui.Style {
-            bg: .Some(p.soft), hover_bg: .Some(p.edge_strong), pressed_bg: .Some(p.pressed), color: .Some(p.text),
-            font: ui.Font.sized(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
-        })
-        v.button_box("done","Done",.Hug,.Fixed { pt: TOOL },style,.Slides(.File(.Done)))
-        glyph(mut v,p,"outside","external-link","Open in another app",false,.Slides(.File(.OpenOutside)))
-        if width > 420.0 { glyph(mut v,p,"folder","folder","Show in folder",false,.Slides(.File(.ShowInFolder))) }
-        glyph(mut v,p,"close","x","Close",false,.Slides(.File(.Close)))
-    }
 }
 
 /// What stands in place of the editor until there is a deck.
@@ -89,10 +75,10 @@ priv fn slides_waiting(d: Slides, mut v: ui.View<Msg>, p: Paint) {
             return
         }
         if d.file.problem != "" && !d.file.loading {
-            empty_state(mut v,p,"problem","slides-file",("This presentation can't be opened",d.file.problem.clone())) { mut v =>
+            empty_state(mut v,p,"problem","type-slides",("This presentation can't be opened",d.file.problem.clone())) { mut v =>
                 v.row("choices",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                     action(mut v,p,"again","Try again",.Soft,.Slides(.File(.Reload)))
-                    action(mut v,p,"outside","Open in another app",.Soft,.Slides(.File(.OpenOutside)))
+                    action(mut v,p,"outside","Open in another app",.Soft,.Chrome(.OpenOutside(d.file.path.clone())))
                 }
             }
             return
@@ -147,7 +133,7 @@ fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, word
     }
     let style = v.style(ui.Style {
         bg: .Some(if s.popup.key == key { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(p.text),
-        font: ui.Font.sized(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
+        font: font(13.0,1), text_trim: .Cap, radius: 7.0, pad: ui.Insets.xy(10.0,0.0),
     })
     v.button_box(key,words,.Hug,.Fixed { pt: TOOL },style,.Popup(.Close))
     v.describe(if s.popup.key == key { ui.EXPANDED } else { 0u8 },label)
@@ -158,7 +144,7 @@ fn tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, label: str, word
 fn tool_glyph(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, on: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(if on { p.select } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0,
-        font: ui.Font.sized(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
     })
     v.stack(key,ui.Box.fixed(28.0,TOOL)) { mut v =>
         v.button_box("action",label,.Fill,.Fill,style,move msg)
@@ -192,10 +178,10 @@ priv fn swatch_popup(key: str, at: ui.Rect, card: SlidesCard) -> Popup { Popup {
 priv fn slides_toolbar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let d: view Slides = s.slides
     let look = d.look()
-    let font = if look is .Some((own,_)) && own.font != "" { shorten(own.font,18) } else { "Font" }
+    let family = if look is .Some((own,_)) && own.font != "" { shorten(own.font,18) } else { "Font" }
     let size = if look is .Some((own,_)) && own.size > 0.0 { size_words(own.size) } else { "Size" }
     // What does not fit goes to a second row.
-    let need = 486.0+v.measure_text(font,ui.Font.sized(13.0,1))+v.measure_text(size,ui.Font.sized(13.0,1))
+    let need = 486.0+v.measure_text(family,font(13.0,1))+v.measure_text(size,font(13.0,1))
     let short: u64 = if width >= need { 0 } else if width >= need-90.0 { 1 } else { 3 }
     v.col("toolbar",ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0,6.0) }) { mut v =>
         v.row("tools",ui.Box { h: .Fixed { pt: TOOL }, align: .Center, gap: 2.0 }) { mut v =>
@@ -207,7 +193,7 @@ priv fn slides_toolbar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
             tool_menu(mut v,p,s,"slide","Slides and layouts","Slide",true) { d.layout_menu() }
             tool_menu(mut v,p,s,"insert","Insert","Insert",slide) { d.insert_menu() }
             tool_rule(mut v,p,"rule-2")
-            tool_menu(mut v,p,s,"font","Font",font,words) { d.font_menu() }
+            tool_menu(mut v,p,s,"font","Font",family,words) { d.font_menu() }
             tool_menu(mut v,p,s,"size","Text size",size,words) { d.size_menu() }
             tool(mut v,p,"bold","bold","Bold",words && d.is_on("bold"),words,.Slides(.Toggle("bold")))
             tool(mut v,p,"italic","italic","Italic",words && d.is_on("italic"),words,.Slides(.Toggle("italic")))
@@ -252,45 +238,45 @@ fn size_words(pt: f64) -> str {
 
 // What the user has to know or decide
 
-priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint) {
+priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint, narrow: bool) {
     let f: view SlidesFile = d.file
     if f.old is .Some(old) && old.asking {
-        slides_question(mut v,p,"macros","This file has macros. Should the new file keep them? Cowork does not run macros in documents and presentations, but Office can.") { mut v =>
+        slides_question(mut v,p,narrow,"macros","This file has macros. Should the new file keep them? Cowork does not run macros in documents and presentations, but Office can.") { mut v =>
             action(mut v,p,"cancel","Cancel",.Quiet,.Slides(.File(.NoMacros)))
             action(mut v,p,"without","Leave out macros (.pptx)",.Soft,.Slides(.File(.Macros(false))))
             action(mut v,p,"with","Keep macros (.pptm)",.Soft,.Slides(.File(.Macros(true))))
         }
     } else if f.leave is .Some(leave) {
         let reload = leave is .Reload
-        slides_question(mut v,p,"leave",if reload { "Discard edits and reload from disk?" } else { "Save your changes before leaving?" }) { mut v =>
+        slides_question(mut v,p,narrow,"leave",if reload { "Discard edits and reload from disk?" } else { "Save your changes before leaving?" }) { mut v =>
             action(mut v,p,"keep","Keep editing",.Quiet,.Slides(.File(.KeepEditing)))
             action(mut v,p,"discard",if reload { "Discard and reload" } else { "Discard" },.Danger,.Slides(.File(.Discard)))
             if !reload { action(mut v,p,"save",if f.saving.is_some() { "Saving…" } else { "Save changes" },.Primary,.Slides(.File(.SaveFirst))) }
         }
     }
     if f.failed != "" {
-        slides_question(mut v,p,"failed",f.failed) { mut v =>
+        slides_question(mut v,p,narrow,"failed",f.failed) { mut v =>
             action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.File(.Dismiss)))
             if f.stale { action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload))); action(mut v,p,"copy","Save a copy",.Primary,.Slides(.File(.SaveAs))) }
             else { action(mut v,p,"again","Retry",.Soft,.Slides(.File(.Save))) }
         }
     }
     if f.newer {
-        slides_question(mut v,p,"newer","Another program changed this file. Your unsaved changes are still here.") { mut v =>
+        slides_question(mut v,p,narrow,"newer","Another program changed this file. Your unsaved changes are still here.") { mut v =>
             action(mut v,p,"dismiss","Dismiss",.Quiet,.Slides(.File(.Dismiss)))
             action(mut v,p,"reload","Reload",.Soft,.Slides(.File(.Reload)))
         }
     }
     if d.is_guarded() {
         let why = if f.guard.is_empty() { "This presentation is signed. A change breaks its signature." } else { std.text.join(f.guard," ") }
-        slides_question(mut v,p,"guard",why) { mut v => action(mut v,p,"anyway","Edit anyway",.Soft,.Slides(.File(.EditAnyway))) }
+        slides_question(mut v,p,narrow,"guard",why) { mut v => action(mut v,p,"anyway","Edit anyway",.Soft,.Slides(.File(.EditAnyway))) }
     }
     if f.old is .Some(old) && !old.explained {
         let new = last_name(slides_beside(f.path,1,false))
         let words = "This file has an older format. Save puts your changes into a new file next to it, such as $new. The old file stays as it is."
         if old.has_macros { words.push(" When you save, you can choose to leave out its macros.") }
         for note in old.notes { words.push(" $note") }
-        slides_question(mut v,p,"old",words) { mut v => action(mut v,p,"ok","Got it",.Soft,.Slides(.File(.Explained))) }
+        slides_question(mut v,p,narrow,"old",words) { mut v => action(mut v,p,"ok","Got it",.Soft,.Slides(.File(.Explained))) }
     }
     if d.error != "" {
         v.row("error",ui.Box { style: fill(mut v,p.soft), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0,4.0) }) { mut v =>
@@ -301,8 +287,7 @@ priv fn slides_notices(d: Slides, mut v: ui.View<Msg>, p: Paint) {
 }
 
 @inline
-priv fn slides_question(mut v: ui.View<Msg>, p: Paint, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
-    let narrow = v.vp().w < 700.0
+priv fn slides_question(mut v: ui.View<Msg>, p: Paint, narrow: bool, key: str, words: str, controls: |mut ui.View<Msg>| -> ()) {
     v.col(key,ui.Box { style: fill(mut v,p.soft) }) { mut v =>
         let on = p.on(p.soft)
         if narrow { v.col("words",ui.Box { pad: ui.Insets { left: 14.0, top: 9.0, right: 14.0 } }) { mut v => paragraph(mut v,"text",words,on.text,13.0) } }
@@ -332,7 +317,7 @@ priv fn slide_list(s: State, mut v: ui.View<Msg>, p: Paint) {
                         let back = if picked && d.picked.len() > 1 { p.soft } else { p.bg }
                         v.row("row",ui.Box { h: .Fill, style: fill(mut v,back), gap: 5.0, pad: ui.Insets { left: 6.0, top: 5.0, right: 4.0 } }) { mut v =>
                             let ink = if open { p.accent } else { p.dim }
-                            let number = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(12.0,0), text_align: .Some(.Right) })
+                            let number = v.style(ui.Style { color: .Some(ink), font: font(12.0,0), text_align: .Some(.Right) })
                             v.text_box("number","${d.facts.first+i}",.Fixed { pt: 16.0 },.Fixed { pt: 17.0 },number)
                             thumb_frame(mut v,p,d.thumb(slide.id),high,open || picked,slide.hidden)
                         }
@@ -450,10 +435,10 @@ priv fn StagePlace.at(c: StagePlace, x: f64, y: f64) -> ui.canvas.Pt { ui.canvas
 priv fn corners(f: SlideFrame) -> [(f64,f64); 4] {
     let (cx,cy) = center_of(f.rect)
     let (w,h) = (f.rect.w/2.0,f.rect.h/2.0)
-    let a = turn(-w,-h,f.rotation)
-    let b = turn(w,-h,f.rotation)
-    let c = turn(w,h,f.rotation)
-    let e = turn(-w,h,f.rotation)
+    let a = turned_about(-w,-h,f.rotation)
+    let b = turned_about(w,-h,f.rotation)
+    let c = turned_about(w,h,f.rotation)
+    let e = turned_about(-w,h,f.rotation)
     [(cx+a.0,cy+a.1),(cx+b.0,cy+b.1),(cx+c.0,cy+c.1),(cx+e.0,cy+e.1)]
 }
 
@@ -472,7 +457,7 @@ priv fn handle_at(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, degrees: f64, round: b
             c.line(ui.canvas.Pt.new(at.x-0.05,at.y),ui.canvas.Pt.new(at.x+0.05,at.y),ui.canvas.StrokeStyle { ink: own, width: side, caps: ui.CAP_ROUND })
             continue
         }
-        let (dx,dy) = turn(side.to_f64()/2.0,0.0,degrees)
+        let (dx,dy) = turned_about(side.to_f64()/2.0,0.0,degrees)
         c.line(ui.canvas.Pt.new(at.x-dx.to_f32(),at.y-dy.to_f32()),ui.canvas.Pt.new(at.x+dx.to_f32(),at.y+dy.to_f32()),ui.canvas.StrokeStyle { ink: own, width: side })
     }
 }
@@ -503,10 +488,10 @@ priv fn selection_marks(d: Slides, mut v: ui.View<Msg>, p: Paint, place: StagePl
             let spots: [(f64,f64); 8] = [(-1.0,-1.0),(0.0,-1.0),(1.0,-1.0),(1.0,0.0),(1.0,1.0),(0.0,1.0),(-1.0,1.0),(-1.0,0.0)]
             for (h,s) in spots {
                 if h == 0.0 && hw*place.z <= HANDLE*1.5 || s == 0.0 && hh*place.z <= HANDLE*1.5 { continue }
-                let (x,y) = turn(h*hw,s*hh,f.rotation)
+                let (x,y) = turned_about(h*hw,s*hh,f.rotation)
                 handle_at(mut c,place.at(cx+x,cy+y),f.rotation,false,p.accent)
             }
-            let (x,y) = turn(0.0,-hh-TURN_REACH/place.z,f.rotation)
+            let (x,y) = turned_about(0.0,-hh-TURN_REACH/place.z,f.rotation)
             handle_at(mut c,place.at(cx+x,cy+y),0.0,true,p.accent)
         }
         v.decorative()
@@ -566,7 +551,7 @@ priv fn cell_frame(f: SlideFrame, columns: Vec<f64>, rows: Vec<f64>, cell: slide
     let (left,width) = part_of(columns,cell.column,span.0)
     let (top,height) = part_of(rows,cell.row,span.1)
     let (cx,cy) = center_of(f.rect)
-    let (dx,dy) = turn((left+width/2.0-0.5)*f.rect.w,(top+height/2.0-0.5)*f.rect.h,f.rotation)
+    let (dx,dy) = turned_about((left+width/2.0-0.5)*f.rect.w,(top+height/2.0-0.5)*f.rect.h,f.rotation)
     let (w,h) = (width*f.rect.w,height*f.rect.h)
     SlideFrame { rect: drawing.Rect { x: cx+dx-w/2.0, y: cy+dy-h/2.0, w, h }, ..f.clone() }
 }
@@ -614,7 +599,7 @@ priv fn slides_footer(d: Slides, mut v: ui.View<Msg>, p: Paint, width: f32) {
         } else {
             let style = v.style(ui.Style {
                 bg: .Some(p.strong), hover_bg: .Some(p.strong_hover), pressed_bg: .Some(p.strong), color: .Some(p.on_strong),
-                font: ui.Font.sized(13.0,1), text_trim: .Cap, radius: 8.0, pad: ui.Insets.xy(10.0,0.0),
+                font: font(13.0,1), text_trim: .Cap, radius: 8.0, pad: ui.Insets.xy(10.0,0.0),
             })
             v.button_box("save",label,.Hug,.Fixed { pt: TOOL },style,.Slides(.File(.Save)))
         }
@@ -642,10 +627,11 @@ fn Slides.measured(mut d: Slides, scene: ui.Scene<Msg>) -> bool {
         if std.f64.abs(wide-d.show.width) >= 0.5 { d.show.width = wide; changed = true }
         return changed
     }
-    if scene.rect_of(stage_key()) is .Some(r) && r.w >= 1.0 && r.h >= 1.0 && r.w < 16384.0 && r.h < 16384.0 {
+    if scene.rect_of(d.stage_key()).is_none() { d.in_rail = !d.in_rail }
+    if scene.rect_of(d.stage_key()) is .Some(r) && r.w >= 1.0 && r.h >= 1.0 && r.w < 16384.0 && r.h < 16384.0 {
         if std.f32.abs(r.w-d.stage.0) >= 0.5 || std.f32.abs(r.h-d.stage.1) >= 0.5 { d.stage = (r.w,r.h); d.keep_in_sight(); changed = true }
     }
-    if scene.rect_of(slides_key().child("body").child("list").child("thumbs")) is .Some(r) && r.h >= 1.0 && r.h < 16384.0 && std.f32.abs(r.h-d.list_h) >= 0.5 {
+    if scene.rect_of(d.key().child("body").child("list").child("thumbs")) is .Some(r) && r.h >= 1.0 && r.h < 16384.0 && std.f32.abs(r.h-d.list_h) >= 0.5 {
         d.list_h = r.h
         d.lay_out_list()
         changed = true

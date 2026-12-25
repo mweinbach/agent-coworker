@@ -45,7 +45,7 @@ fn frame_of(s: slide_layout.ShapeBox) -> SlideFrame { SlideFrame { id: s.id.clon
 
 fn center_of(r: drawing.Rect) -> (f64,f64) { (r.x+r.w/2.0,r.y+r.h/2.0) }
 
-fn turn(x: f64, y: f64, degrees: f64) -> (f64,f64) {
+fn turned_about(x: f64, y: f64, degrees: f64) -> (f64,f64) {
     let (s,c) = std.f64.sin_cos(degrees*std.f64.PI/180.0)
     (x*c-y*s,x*s+y*c)
 }
@@ -53,7 +53,7 @@ fn turn(x: f64, y: f64, degrees: f64) -> (f64,f64) {
 /// Where a point of the slide is, from the center of the upright shape.
 fn SlideFrame.local(f: SlideFrame, at: (f64,f64)) -> (f64,f64) {
     let (cx,cy) = center_of(f.rect)
-    turn(at.0-cx,at.1-cy,-f.rotation)
+    turned_about(at.0-cx,at.1-cy,-f.rotation)
 }
 
 /// The upright rectangle around a turned frame.
@@ -105,7 +105,7 @@ fn SlideFrame.grip_at(f: SlideFrame, at: (f64,f64), zoom: f64) -> Option<Grip> {
 }
 
 fn SlideFrame.resized(f: SlideFrame, h: f64, v: f64, by: (f64,f64), keeps_shape: bool) -> drawing.Rect {
-    let (dx,dy) = turn(by.0,by.1,-f.rotation)
+    let (dx,dy) = turned_about(by.0,by.1,-f.rotation)
     let least = if f.kind == "line" { 0.0 } else { MIN_SIDE }
     let width = std.f64.max(f.rect.w+h*dx,least)
     let height = std.f64.max(f.rect.h+v*dy,least)
@@ -115,7 +115,7 @@ fn SlideFrame.resized(f: SlideFrame, h: f64, v: f64, by: (f64,f64), keeps_shape:
         height = f.rect.h*scale
     }
     // The opposite corner stays where it is, also when the shape is turned.
-    let (sx,sy) = turn(h*(width-f.rect.w)/2.0,v*(height-f.rect.h)/2.0,f.rotation)
+    let (sx,sy) = turned_about(h*(width-f.rect.w)/2.0,v*(height-f.rect.h)/2.0,f.rotation)
     let (cx,cy) = center_of(f.rect)
     drawing.Rect { x: cx+sx-width/2.0, y: cy+sy-height/2.0, w: width, h: height }
 }

@@ -38,14 +38,24 @@ fn tools_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
 }
 
-priv const FIRST_ROWS: u64 = 60
+priv const PAGE_ROWS: u64 = 50
 
-/// How many of `total` rows show until someone asks for all of them.
-fn Pages.rows_of(o: Pages, name: str, total: u64) -> u64 { if o.text("all $name") != "" { total } else { std.num.min(total,FIRST_ROWS) } }
+/// The part of a long list that shows. A list that got shorter shows its last part.
+fn Pages.rows_from(o: Pages, name: str, total: u64) -> u64 {
+    let page = std.num.parse_u64(o.text("page $name")) catch { _ => 0 }
+    std.num.min(page,total.saturating_sub(1)/PAGE_ROWS)*PAGE_ROWS
+}
+fn Pages.rows_to(o: Pages, name: str, total: u64) -> u64 { std.num.min(o.rows_from(name,total)+PAGE_ROWS,total) }
 
 fn more_rows(s: State, mut v: ui.View<Msg>, p: Paint, name: str, total: u64) {
-    if total <= s.pages.rows_of(name,total) { return }
-    v.row("more $name",ui.Box { justify: .Center, pad: ui.Insets.xy(0.0,12.0) }) { mut v => press(mut v,p,"all","","Show all $total",.Soft,true,.Set(.Type { name: "all $name", value: "yes" })) }
+    if total <= PAGE_ROWS { return }
+    let from = s.pages.rows_from(name,total)
+    let to = s.pages.rows_to(name,total)
+    v.row("more $name",ui.Box { gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
+        press(mut v,p,"back","chevron-left","Previous",.Soft,from > 0,.Set(.Type { name: "page $name", value: "${from/PAGE_ROWS-if from > 0 { 1 } else { 0 }}" }))
+        caption(mut v,"range","${from+1}–$to of $total",p.dim,13.0,0,false)
+        press(mut v,p,"next","chevron-right","Next",.Soft,to < total,.Set(.Type { name: "page $name", value: "${from/PAGE_ROWS+1}" }))
+    }
 }
 
 /// The width of buttons with these names beside each other.
@@ -72,7 +82,7 @@ priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         for i in 0..x.plugins.len() { let e = x.plugins[i]; if found_in(q,e.label,e.title,e.description) { found.push(i) } }
         list_search(s,mut v,p,"plugin search","Search installed plugins...",300.0,"${found.len()} of ${x.plugins.len()}")
         if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching plugins","No plugins matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
-        for k in 0..s.pages.rows_of("plugins",found.len()) {
+        for k in s.pages.rows_from("plugins",found.len())..s.pages.rows_to("plugins",found.len()) {
             if k > 0 { hairline(mut v,"line-$k",p) }
             plugin_row(s,mut v,p,found[k])
         }
@@ -109,7 +119,7 @@ priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<
     let key = if plugin { "plugin offers" } else { "skill offers" }
     section_header(mut v,p,key,if plugin { "Available plugins" } else { "Available skills" },
         if plugin { "Marketplace plugins ready to install into your library or active workspace." } else { "Marketplace skills ready to install globally or per project." },28.0) { mut v => nothing(mut v) }
-    for k in 0..s.pages.rows_of(key,found.len()) {
+    for k in s.pages.rows_from(key,found.len())..s.pages.rows_to(key,found.len()) {
         let o = list[found[k]]
         if k > 0 { hairline(mut v,"$key-line-$k",p) }
         let marks: Vec<(str,Hue)> = if o.market == "" { [] } else { [(o.market.clone(),.Plain)] }
@@ -152,7 +162,7 @@ priv fn skills_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     } else {
         list_search(s,mut v,p,"skill search","Search skills...",300.0,"${found.len()} of $total")
         if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching skills","No skills matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
-        for k in 0..s.pages.rows_of("skills",found.len()) {
+        for k in s.pages.rows_from("skills",found.len())..s.pages.rows_to("skills",found.len()) {
             if k > 0 { hairline(mut v,"line-$k",p) }
             skill_row(s,mut v,p,found[k])
         }
@@ -364,7 +374,7 @@ fn market_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             if m.loaded && m.groups.is_empty() { prose(mut v,"none","This marketplace has no available items.",p.dim) }
             for (group,rows) in m.groups {
                 prose(mut v,group,group,p.dim)
-                for k in 0..s.pages.rows_of("market $group",rows.len()) {
+                for k in s.pages.rows_from("market $group",rows.len())..s.pages.rows_to("market $group",rows.len()) {
                     let x = rows[k]
                     v.row("$group-$k",ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         v.col("text",ui.Box { gap: 3.0 }) { mut v =>
@@ -393,7 +403,7 @@ fn bring_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
             if b.problem != "" { notice(mut v,p,"problem",.Bad,b.problem) { mut v => nothing(mut v) } }
             if !b.loaded { prose(mut v,"reading","Looking for items…",p.dim) }
             else if b.items.is_empty() && b.problem == "" { prose(mut v,"none",if b.home { "No matching items were found." } else { "No local installation was found." },p.dim) }
-            for k in 0..s.pages.rows_of("import",b.items.len()) {
+            for k in s.pages.rows_from("import",b.items.len())..s.pages.rows_to("import",b.items.len()) {
                 let x = b.items[k]
                 v.col_ix(k,ui.Box { gap: 5.0 }) { mut v =>
                     prose(mut v,"name",x.name,p.text)

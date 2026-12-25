@@ -205,7 +205,7 @@ priv fn files_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     for i in 0..m.files.len() { let f = m.files[i]; if found_in(q,f.name,f.about,f.text) { found.push(i) } }
     // Rust shows all files without a way to find one.
     if m.files.len() > 8 { list_search(s,mut v,p,"memory search","Filter memories…",280.0,"${found.len()} of ${m.files.len()}") }
-    for k in 0..s.pages.rows_of("files",found.len()) {
+    for k in s.pages.rows_from("files",found.len())..s.pages.rows_to("files",found.len()) {
         let f = m.files[found[k]]
         memory_row(s,mut v,p,"file:${f.slug}",f.name,f.kind.upper(),f.about,f.text,.Set(.Memory(.Edit { file: true, at: found[k] })),
             ask_first("Delete memory","Delete \"${f.name}\"? This memory file will be permanently removed.","Delete",true,.Set(.Memory(.Forget { file: true, id: f.slug.clone(), everywhere: false }))))
@@ -230,7 +230,7 @@ priv fn facts_part(s: State, mut v: ui.View<Msg>, p: Paint) {
         return
     }
     spacer(mut v,"above-facts",8.0)
-    for k in 0..s.pages.rows_of("facts",found.len()) {
+    for k in s.pages.rows_from("facts",found.len())..s.pages.rows_to("facts",found.len()) {
         let f = m.facts[found[k]]
         let name = if f.id == HOT { "Always include" } else { f.id.clone() }
         memory_row(s,mut v,p,"fact:${scope_word(f.everywhere)}:${f.id}",name,if f.everywhere { "Everywhere" } else { "Workspace" },if f.updated == "" { "" } else { "Updated ${s.pages.local_time(f.updated)}" },f.text,.Set(.Memory(.Edit { file: false, at: found[k] })),

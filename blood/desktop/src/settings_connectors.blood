@@ -34,7 +34,7 @@ fn connectors_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     for i in 0..o.list.len() { let c = o.list[i]; if found_in(q,c.name,"${source_name(c.source)}\n${c.kind}",c.line) { found.push(i) } }
     list_search(s,mut v,p,"connector search","Search connectors...",280.0,"${found.len()} of ${o.list.len()}")
     if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching connectors","No connectors matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
-    for k in 0..s.pages.rows_of("connectors",found.len()) { connector_row(s,mut v,p,found[k]) }
+    for k in s.pages.rows_from("connectors",found.len())..s.pages.rows_to("connectors",found.len()) { connector_row(s,mut v,p,found[k]) }
     more_rows(s,mut v,p,"connectors",found.len())
 }
 
@@ -209,7 +209,7 @@ fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         prose(mut v,"name","Enabled only",p.dim)
     }
     if found.is_empty() { empty_state(mut v,p,"no-match","search",("No connectors match the current filters","Adjust the search query or turn off \"Enabled only\".")) { mut v => nothing(mut v) } }
-    for k in 0..s.pages.rows_of("apps",found.len()) {
+    for k in s.pages.rows_from("apps",found.len())..s.pages.rows_to("apps",found.len()) {
         let x = a.list[found[k]]
         if k > 0 { hairline(mut v,"line-$k",p) }
         let marks: Vec<(str,Hue)> = if x.folder { [("Workspace",.Plain)] } else { [] }

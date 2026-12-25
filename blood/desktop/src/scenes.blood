@@ -83,6 +83,8 @@ conversation-import
 conversation-import-review
 conversation-import-complete
 settings-backups
+settings-backups-empty
+settings-backups-many
 backup-restore
 settings-usage
 usage-models
@@ -313,7 +315,7 @@ fn fixture(name: str) -> State {
             s.extensions.skills.push(Extension { id: "summary", title: "summarize", description: "Summarize an attached report.", enabled: true, scope: "workspace" })
             s.extensions.plugins.push(Extension { id: "writer", title: "editorial", description: "Review a draft.", enabled: true, scope: "user" })
         }
-        "settings-backups" | "backup-restore" => s.backup_fixture(name)
+        "settings-backups" | "settings-backups-empty" | "settings-backups-many" | "backup-restore" => s.backup_fixture(name)
         "settings-usage" | "usage-models" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }

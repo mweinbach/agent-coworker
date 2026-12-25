@@ -98,6 +98,7 @@ fn button_flow(mut v: ui.View<Msg>, p: Paint, key: str, move buttons: Vec<(str,s
 /// The dialogs that a settings page can open. A question goes over the dialog that asked it.
 fn settings_dialogs(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.pages.question is .Some(q) { question_dialog(mut v,p,q); return }
+    if s.backup_page() { backup_question(s,mut v,p); return }
     match s.pages.ask {
         .Nothing => {}
         .NewProvider => new_provider_dialog(s,mut v,p)

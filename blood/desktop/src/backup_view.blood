@@ -1,61 +1,239 @@
+/// The Backups page: the default of the folder, and a card with the snapshots at the left and the chosen one at the right.
 namespace desktop
+
+fn backups_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let b = s.backups
+    let open = s.link == .Open && !s.reconnect && !b.writing()
+    let busy = b.request is .Some(q) && q.op == .List
+    press(mut v,p,"refresh","refresh-ccw",if busy { "Refreshing…" } else { "Refresh backups" },.Soft,open && !busy,.Backup(.Refresh))
+    let target = s.checkpoint_target()
+    if target != "" { press(mut v,p,"create","save","Create checkpoint",.Primary,open && b.request.is_none(),.Backup(.Save(b.revision,target.clone()))) }
+}
+
+/// The chat that a new checkpoint is for: the one on display, or else a chat that has no backup yet.
+priv fn State.checkpoint_target(s: State) -> str {
+    let b = s.backups
+    if !b.loaded || b.root != s.root { return "" }
+    if b.current() is .Some(row) { return if row.status == .Ready { row.key.session.clone() } else { "" } }
+    if b.history.rows.is_empty() { s.first_backup_target() } else { "" }
+}
 
 fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let b = s.backups
-    let slim = v.vp().w < 560.0
-    v.row("backup-header",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        v.space()
-        if s.link == .Open && !b.writing() {
-            action(mut v,p,"reload","Refresh",.Soft,.Backup(.Refresh))
+    if s.link != .Open || s.reconnect { connection_notice(s,mut v,p); return }
+    if b.problem != "" { notice(mut v,p,"problem",.Bad,b.problem) { mut v => nothing(mut v) }; spacer(mut v,"below-problem",16.0) }
+    if b.notice != "" { notice(mut v,p,"done",.Good,b.notice) { mut v => nothing(mut v) }; spacer(mut v,"below-done",16.0) }
+    if b.root != s.root { return }
+    section_header(mut v,p,"defaults","Workspace backup defaults","Save recovery points before edits and enable manual checkpoints, inspection, and restore.",0.0) { mut v => nothing(mut v) }
+    let on = b.applying ?? b.enabled ?? false
+    let effect = if b.config_error { "Couldn’t read this setting. Refresh to check it again." }
+        else if b.enabled.is_none() && b.applying.is_none() { "" }
+        else if on { "Cowork saves local copies before the first turn and after successful turns that change files. A chat can override this default." }
+        else { "Turning this on can copy project files into local history. Saved copies stay available when it is off." }
+    setting(mut v,p,"automatic",Setting { title: "Automatic backups for ${folder_name(s.root)}", about: s.root.clone(), meta: effect, first: true }) { mut v =>
+        switch(mut v,p,"switch","Enable automatic backups",on,.Backup(.Default(b.revision,!on)),b.loaded && b.enabled.is_some() && b.applying.is_none() && b.request.is_none())
+    }
+    spacer(mut v,"above-card",28.0)
+    let frame = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.edge), border_w: 1.0, radius: 12.0 })
+    let inner = p.on(p.panel)
+    if v.vp().w < COMPACT {
+        v.col("card",ui.Box { style: frame }) { mut v =>
+            snapshots(s,mut v,inner,0.0)
+            hairline(mut v,"between",inner)
+            snapshot_pane(s,mut v,inner,page_width(v)-40.0)
+        }
+        return
+    }
+    v.row("card",ui.Box { style: frame }) { mut v =>
+        snapshots(s,mut v,inner,290.0)
+        v.rect("between",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v,inner.hairline) })
+        snapshot_pane(s,mut v,inner,page_width(v)-331.0)
+    }
+}
+
+/// The search field and a page of the snapshots. The arrow keys move the choice, over the pages too.
+priv fn snapshots(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let b = s.backups
+    let count = b.visible.len()
+    v.col("snapshots",ui.Box { w: if width > 0.0 { .Fixed { pt: width } } else { .Fill }, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("head",ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            caption(mut v,"title","Snapshots",p.dim,13.0,0,true)
+            badge(mut v,p,"count","$count")
+        }
+        search_field(mut v,p,"filter","Search snapshots...",b.filter,.BackupFilter)
+        if count == 0 { prose(mut v,"none",if b.loaded || b.request.is_none() { "No snapshots loaded." } else { "Loading snapshots…" },p.dim); return }
+        let chosen: u64 = 0
+        for i in 0..count { if b.selected == .Some(b.visible[i]) { chosen = i; break } }
+        let start = chosen/BACKUP_PAGE_SIZE*BACKUP_PAGE_SIZE
+        let end = std.num.min(start+BACKUP_PAGE_SIZE,count)
+        v.col("rows",ui.Box { gap: 6.0 }) { mut v =>
+            for i in start..end { snapshot_row(s,mut v,p,i,chosen) }
+        }
+        if count <= BACKUP_PAGE_SIZE { return }
+        v.row("pages",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            press(mut v,p,"newer","chevron-left","Newer",.Quiet,start > 0,.Backup(.Select(b.revision,b.visible[start.saturating_sub(BACKUP_PAGE_SIZE)])))
+            v.row("range",ui.Box { justify: .Center }) { mut v => caption(mut v,"text","${start+1}–$end",p.dim,12.0,0,false) }
+            press(mut v,p,"older","chevron-right","Older",.Quiet,end < count,.Backup(.Select(b.revision,b.visible[std.num.min(end,count-1)])))
         }
     }
-    if s.link != .Open || s.reconnect {
-        paragraph(mut v,"offline","Connect to a project to manage its backups.",p.dim)
+}
+
+priv fn snapshot_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, chosen: u64) {
+    let b = s.backups
+    let at = b.visible[i]
+    let row = b.history.rows[at]
+    let on = i == chosen
+    let last = b.visible.len()-1
+    let style = v.style(ui.Style { bg: .Some(if on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.col("snapshot-$at",ui.Box { style, gap: 6.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        v.row("name",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            symbol(mut v,"icon","archive-restore",14.0,p.text)
+            v.row("title",ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => caption(mut v,"text",row.name(),p.text,14.0,0,true) }
+            caption(mut v,"size",row.weight(),p.dim,13.0,0,false)
+        }
+        v.row("when",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            caption(mut v,"date",s.pages.local_time(row.date),p.dim,13.0,0,true)
+            badge(mut v,p,"why",row.reason(),if row.key.checkpoint.is_some() { .Good } else { .Plain })
+        }
+    }
+    v.on_click(.Backup(.Select(b.revision,at)))
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+    for (key,to) in [(ui.KeyIn.Up,chosen.saturating_sub(1)),(ui.KeyIn.Down,std.num.min(chosen+1,last)),(ui.KeyIn.Home,0),(ui.KeyIn.End,last)] {
+        v.on_key(key,ui.Mods {},.Backup(.Select(b.revision,b.visible[to])))
+    }
+}
+
+/// The chosen snapshot, or why there is none.
+priv fn snapshot_pane(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let b = s.backups
+    let .Some(row) = b.current() else {
+        v.col("pane",ui.Box { pad: ui.Insets.all(20.0) }) { mut v =>
+            if !b.loaded && b.request.is_some() { prose(mut v,"loading",b.progress(),p.dim,true); return }
+            let why = if b.filter.value.trim() != "" { "No snapshots match this search." }
+                else if !b.loaded { "Refresh to load the saved snapshots." }
+                else if b.enabled == .Some(false) { "Enable workspace backups to start saving recovery points." }
+                else if s.checkpoint_target() == "" { "Open a saved chat in this project to create a checkpoint." }
+                else { "Your first checkpoint will appear here." }
+            empty_state(mut v,p,"none","archive-restore",("No backups available",why)) { mut v => nothing(mut v) }
+        }
         return
     }
-    if b.problem != "" { paragraph(mut v,"backup-error",b.problem,p.danger) }
-    if b.notice != "" { paragraph(mut v,"saved",b.notice,p.green) }
-    if b.root != s.root { return }
-    if b.review is .Some(r) {
-        if b.review_matches(r) { backup_confirmation(b,r,mut v,p) }
-        return
+    let point = row.key.checkpoint.is_some()
+    let stamp = b.revision
+    let free = b.request.is_none() && b.applying.is_none()
+    v.col("pane",ui.Box { gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("head",ui.Box { gap: 4.0 }) { mut v =>
+            v.row("kind",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                caption(mut v,"text",if point { "Selected checkpoint" } else { "Selected backup" },p.dim,13.0,0,false)
+                if row.lifecycle == .Deleted { badge(mut v,p,"chat","Deleted chat") }
+                if row.lifecycle == .Closed { badge(mut v,p,"chat","Closed chat") }
+            }
+            paragraph(mut v,"name",row.name(),p.text,17.0,1)
+            v.describe_heading()
+            paragraph(mut v,"id","Snapshot ID: ${row.id()}",p.dim,12.0,ui.FACE_MONO)
+        }
+        // Side by side, each needs room for a date.
+        let facts = if width < 470.0 { v.open_col("facts",ui.Box { gap: 12.0 }) } else { v.open_row("facts",ui.Box { gap: 12.0 }) }
+        stat_tile(mut v,p,"Created",s.pages.local_time(row.date),"")
+        stat_tile(mut v,p,"Storage",row.weight(),if row.changed { "" } else { "No changes" })
+        v.end(move facts)
+        if row.status != .Ready {
+            notice(mut v,p,"status",.Warning,match row.status {
+                .Failed => "This archive is missing or unavailable. Check the backup store and refresh."
+                .Initializing => "This snapshot is still being prepared."
+                _ => "Backups are disabled for this chat."
+            }) { mut v => nothing(mut v) }
+        }
+        let buttons: Vec<(str,str,Tone,bool,Msg)> = []
+        if point && row.status == .Ready { buttons.push(("","Inspect delta",.Soft,free,.Backup(.Inspect(stamp)))) }
+        if row.can_review(.Restore) { buttons.push(("refresh-ccw",if point { "Restore checkpoint" } else { "Restore backup" },.Soft,free,.Backup(.Review(stamp,.Restore)))) }
+        if row.can_review(.DeleteCheckpoint) { buttons.push(("trash-2","Delete snapshot",.Soft,free,.Backup(.Review(stamp,.DeleteCheckpoint)))) }
+        if row.can_review(.DeleteEntry) { buttons.push(("trash-2","Delete backup",.Soft,free,.Backup(.Review(stamp,.DeleteEntry)))) }
+        if !buttons.is_empty() { button_flow(mut v,p,"actions",move buttons,width) }
+        if b.request.is_some() { prose(mut v,"busy",b.progress(),p.dim) }
+        if b.delta is .Some(d) { snapshot_changes(d,mut v,p) }
+        prose(mut v,"effect","Restoring overwrites modified workspace files with this snapshot while recording a safety checkpoint.",p.dim)
     }
-    paragraph(mut v,"folder",s.root,p.dim,14.0)
-    if b.config_error {
-        paragraph(mut v,"config-error","Couldn’t verify the workspace backup default. Refresh to check it again.",p.danger)
-    } else if b.applying.is_some() {
-        line(mut v,"Saving workspace default…",p.dim)
-    } else if b.enabled is .Some(on) {
-        v.row("default",ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            line(mut v,"Workspace default",p.text,15.0,1)
-            v.space()
-            if b.request.is_none() {
-                action(mut v,p,"toggle",if on { "Turn off" } else { "Turn on" },.Soft,.Backup(.Default(b.revision,!on)))
+}
+
+priv fn snapshot_changes(d: protocol.WorkspaceBackupDeltaEvent, mut v: ui.View<Msg>, p: Paint) {
+    v.col("delta",ui.Box { style: surface(mut v,p,p.soft,8.0), gap: 6.0, pad: ui.Insets.xy(12.0,10.0) }) { mut v =>
+        paragraph(mut v,"counts","Delta: +${d.counts.added} added · ~${d.counts.modified} modified · -${d.counts.deleted} deleted",p.text,13.0)
+        paragraph(mut v,"between","${d.baseline_label} to ${d.current_label}",p.dim,13.0)
+        if !d.files.is_empty() {
+            v.scroll("files",ui.Box { max_h: 240.0, gap: 6.0 }) { mut v =>
+                for i in 0..d.files.len() {
+                    let f = d.files[i]
+                    let change = match f.change { .Added => "added", .Modified => "modified", .Deleted => "deleted" }
+                    let kind = match f.kind { .File => "", .Directory => "/", .Symlink => " (link)" }
+                    paragraph(mut v,"file-$i","$change  ${f.path}$kind",p.dim,12.0,ui.FACE_MONO)
+                }
             }
         }
-        paragraph(mut v,"default-status",
-            if on { "Cowork saves local copies before the first turn and after successful turns that change files. A chat can override this default." }
-            else { "Automatic backups are off by default. Turning them on can copy project files into local history. Saved copies stay available." },p.dim,13.0)
+        if d.truncated { paragraph(mut v,"partial","Showing the first changes returned by the workspace. The counts include all of them.",p.dim,13.0) }
     }
-    if b.request is .Some(req) {
-        line(mut v,match req.op {
-            .List => "Loading snapshots…"
-            .Delta => "Comparing saved snapshots…"
-            .Save => "Saving checkpoint…"
-            .DeleteEntry | .DeleteCheckpoint => "Deleting backup data…"
-            .Restore => "Restoring the project…"
-        },p.accent)
+}
+
+/// The question before a restore or a delete. It is about exactly the snapshot that was on display.
+fn backup_question(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(r) = s.backups.review else { return }
+    if !s.backups.review_matches(r) { return }
+    let .Some(row) = s.backups.current() else { return }
+    let ticket = r.ticket
+    let (title,about,verb) = match r.op {
+        .Restore => ("Restore workspace from backup?",
+            "Overwrites modified files in ${folder_name(r.workspace)} using snapshot ${row.id()}. A safety checkpoint is created first. Newer files can be removed, and unsaved changes in other apps are not protected.",
+            "Restore backup")
+        .DeleteCheckpoint => ("Delete backup checkpoint?",
+            "Permanently removes checkpoint ${row.id()} from backup storage. Your project files do not change.",
+            "Delete checkpoint")
+        _ => ("Delete backup entry?",
+            "Permanently removes backup ${row.id()} and its ${counted(row.checkpoints,"checkpoint")} from backup storage, and turns off backups for this chat. Your project files do not change.",
+            "Delete backup")
     }
-    if !b.loaded || b.writing() { return }
-    if b.history.rows.is_empty() {
-        line(mut v,"No saved snapshots",p.text,18.0,1)
-        let target = s.first_backup_target()
-        if target == "" { paragraph(mut v,"hint","Open a saved chat in this project to create a checkpoint.",p.dim); return }
-        paragraph(mut v,"first","A manual checkpoint saves the current project files. Target session: $target",p.dim)
-        action(mut v,p,"first-checkpoint","Create checkpoint",.Primary,.Backup(.Save(b.revision,target.clone())))
-        return
+    dialog(mut v,p,"backup-review",title,440.0,|| -> Msg { .Backup(.Cancel(ticket)) }) { mut v,p =>
+        prose(mut v,"about",about,p.dim)
+        paragraph(mut v,"target","${row.title}\n${s.pages.local_time(row.date)}\n${r.workspace}",p.dim,13.0)
+        dialog_answer(mut v,p,verb,.Danger,true,.Backup(.Confirm(ticket,r.op)),.Backup(.Cancel(ticket)))
     }
-    backup_history_controls(b,mut v,p)
-    if b.current() is .Some(row) { backup_details(b,row,slim,mut v,p) }
-    if b.delta is .Some(delta) { backup_delta_view(b,delta,mut v,p) }
+}
+
+priv fn BackupPanel.progress(b: BackupPanel) -> str {
+    let .Some(q) = b.request else { return "" }
+    match q.op {
+        .List => "Loading snapshots…"
+        .Delta => "Comparing saved snapshots…"
+        .Save => "Saving checkpoint…"
+        .DeleteEntry | .DeleteCheckpoint => "Deleting backup data…"
+        .Restore => "Restoring the project…"
+    }
+}
+
+/// The chat and which of its snapshots this is.
+fn Snapshot.name(row: Snapshot) -> str {
+    if row.key.checkpoint.is_some() { "${row.title} · Checkpoint #${row.index}" }
+    else if row.checkpoints > 0 { "${row.title} · Original snapshot" }
+    else { row.title.clone() }
+}
+
+priv fn Snapshot.id(row: Snapshot) -> str { if row.key.checkpoint is .Some(id) { "${row.key.session}::$id" } else { row.key.session.clone() } }
+
+priv fn Snapshot.weight(row: Snapshot) -> str { if row.size is .Some(n) { byte_size(n) } else { "Size unknown" } }
+
+/// Bytes as `1.5 KB`, with one decimal.
+fn byte_size(n: u64) -> str {
+    let unit: u64 = 1073741824
+    for name in ["GB","MB","KB"] {
+        if n >= unit {
+            let tenths = n/unit*10+(n%unit*10+unit/2)/unit
+            return "${tenths/10}.${tenths%10} $name"
+        }
+        unit /= 1024
+    }
+    "$n B"
+}
+
+test "a size has one decimal" {
+    assert byte_size(80) == "80 B" && byte_size(1536) == "1.5 KB" && byte_size(1048575) == "1024.0 KB"
+    assert byte_size(5*1048576) == "5.0 MB" && byte_size(std.u64.MAX).ends_with(" GB")
 }

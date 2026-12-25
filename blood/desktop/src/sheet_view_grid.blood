@@ -327,8 +327,10 @@ fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
                 place_at(mut v,"pane-$i",ui.Rect.new(pane.x,pane.y,pane.w,pane.h)) { mut v =>
                     let clip = v.style(ui.Style { bg: .Some(color(PAPER)), clip_children: true })
                     v.stack("clip",ui.Box { w: .Fixed { pt: pane.w }, h: .Fixed { pt: pane.h }, style: clip }) { mut v =>
-                        pane_cells(g,mut v,pane)
-                        filter_buttons(g,mut v,p,pane)
+                        pane_cells(g,mut v,pane,0.0,0.0)
+                        selection_marks(g,mut v,p,pane)
+                        cover_marks(g,mut v,pane)
+                        v.stack("filters",ui.Box { h: .Fill }) { mut v => filter_buttons(g,mut v,p,pane) }
                         slicer_faces(g,mut v,pane)
                         pane_marks(s,mut v,p,pane)
                     }
@@ -344,14 +346,15 @@ fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.describe(0u8,"${g.page().name}, ${g.area()}")
 }
 
-priv fn pane_cells(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
+/// Puts the images of the cells into a pane, or into a part of it that begins at `left` and `top`.
+priv fn pane_cells(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane, left: f32, top: f32) {
     let (tw,th) = g.tile_size()
     let u = g.unit()
     let w = (tw*u).to_f32()
     let h = (th*u).to_f32()
     for (x,y) in g.pieces(pane) {
         let .Some(i) = g.tile(x,y) else { continue }
-        let at = ui.Rect.new(((x.to_f64()*tw-pane.left)*u).to_f32(),((y.to_f64()*th-pane.top)*u).to_f32(),w,h)
+        let at = ui.Rect.new(((x.to_f64()*tw-pane.left)*u).to_f32()-left,((y.to_f64()*th-pane.top)*u).to_f32()-top,w,h)
         place_at(mut v,"tile-$x-$y",at) { mut v => v.image("image",ui.Size { w, h },g.tiles[i].image) }
         v.decorative()
     }
@@ -386,17 +389,13 @@ priv fn dashed(mut v: ui.View<Msg>, r: ui.Rect, width: f32, ink: ui.Color) {
 /// The colours of the ranges in a formula, by their turn.
 const REFERENCE_INKS: [u32; 6] = [0x17703a,0x005cc0,0x8a3ab9,0xb03434,0x0e7a80,0x8a5a00]
 
-/// What lies over the cells: the selection, copied cells, the ranges of a formula, the cell editor and the frame of a drawing.
-priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
-    let g = s.sheet
-    // The accent for a light page, as the cells are white in the dark theme too.
+/// The wash and the frames of the selected cells.
+priv fn selection_marks(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
     let ink = p.accent
-    v.stack("marks",ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        let area = g.area()
-        let whole = g.in_pane(pane,g.paper(area))
+    v.stack("selection",ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let whole = g.in_pane(pane,g.paper(g.area()))
         let active = g.in_pane(pane,g.paper(g.active_area()))
-        let picked = g.drawing.is_none()
-        if !(area == g.active_area()) {
+        if !(g.area() == g.active_area()) {
             // Blood blends in linear light, where the same wash needs a larger share.
             let wash = ink.with_alpha(0.19)
             let parts = [
@@ -406,9 +405,35 @@ priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
                 ui.Rect.new(active.x+active.w,active.y,whole.x+whole.w-active.x-active.w,active.h),
             ]
             for r in parts { if r.w > 0.0 && r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: r, fill: wash }) } }
-            frame_mark(mut v,ui.Rect.new(whole.x-1.0,whole.y-1.0,whole.w+1.0,whole.h+1.0),1.0,ink)
+            frame_mark(mut v,whole,1.0,ink)
         }
         frame_mark(mut v,ui.Rect.new(active.x-1.0,active.y-1.0,active.w+2.0,active.h+2.0),2.0,ink)
+    }
+    v.decorative()
+}
+
+/// Shows the drawings again over the marks of the selection, as they lie above the cells.
+priv fn cover_marks(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
+    let marks = g.in_pane(pane,g.paper(g.area()))
+    for i in 0..g.page().drawings.len() {
+        let r = g.in_pane(pane,g.drawing_frame_at(i))
+        if r.w <= 0.0 || r.h <= 0.0 || r.x > marks.x+marks.w+1.0 || r.x+r.w < marks.x-1.0 || r.y > marks.y+marks.h+1.0 || r.y+r.h < marks.y-1.0 { continue }
+        place_at(mut v,"cover-$i",r) { mut v =>
+            v.stack("cells",ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v => pane_cells(g,mut v,pane,r.x,r.y) }
+        }
+        v.decorative()
+    }
+}
+
+/// What lies over the cells and drawings: copied cells, the ranges of a formula, the cell editor and the frame of a drawing.
+priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
+    let g = s.sheet
+    // The accent for a light page, as the cells are white in the dark theme too.
+    let ink = p.accent
+    v.stack("marks",ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let area = g.area()
+        let whole = g.in_pane(pane,g.paper(area))
+        let active = g.in_pane(pane,g.paper(g.active_area()))
         if g.drag is .Fill { to, .. } { dashed(mut v,g.in_pane(pane,g.paper(to)),1.5,ink) }
         if g.copied is .Some(c) && c.path == g.path && c.sheet == g.page().name && c.picture == "" { dashed(mut v,g.in_pane(pane,g.paper(c.area)),1.5,ink) }
         if !(g.entry is .None) {
@@ -422,7 +447,7 @@ priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
             }
         }
         for hit in g.found_in(pane) { frame_mark(mut v,hit,1.0,color(0xc79100),color(0xffd54a).with_alpha(0.28)) }
-        if picked && g.entry is .None && !g.read_only && !area.is_all_rows() && !area.is_all_cols() {
+        if g.drawing.is_none() && g.entry is .None && !g.read_only && !area.is_all_rows() && !area.is_all_cols() {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(whole.x+whole.w-4.5,whole.y+whole.h-4.5,8.0,8.0), fill: color(PAPER) })
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(whole.x+whole.w-3.5,whole.y+whole.h-3.5,7.0,7.0), fill: ink })
         }
@@ -432,14 +457,17 @@ priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
 }
 
 /// The text that is being typed, over its cell. It grows to the right with the text.
-priv fn cell_editor(g: SheetView, mut v: ui.View<Msg>, cell: ui.Rect, ink: ui.Color) {
-    let font = ui.Font.sized((11.0*g.unit()).to_f32(),0)
+priv fn cell_editor(g: SheetView, mut v: ui.View<Msg>, move cell: ui.Rect, ink: ui.Color) {
+    let look = g.style_at(g.picked.at).font
+    let font = ui.Font.sized((look.size*g.unit()).to_f32(),if look.bold { 3 } else { 0 })
     let text = g.field.value
-    let wide = std.num.max(cell.w,v.measure_text(text,font)+10.0)
+    let pad = (2.0*g.unit()).to_f32()
+    let wide = std.num.max(cell.w,v.measure_text(text,font)+2.0*pad+2.0)
+    cell.h = std.num.max(cell.h,font.size_pt*1.3)
     frame_mark(mut v,ui.Rect.new(cell.x-1.0,cell.y-1.0,wide+2.0,cell.h+2.0),2.0,ink,color(PAPER))
-    let _ = v.paint_text(text,ui.PaintText { at: ui.Rect.new(cell.x+3.0,cell.y+(cell.h-font.size_pt*1.2)/2.0,wide,font.size_pt*1.2), color: color(0), font })
+    let _ = v.paint_text(text,ui.PaintText { at: ui.Rect.new(cell.x+pad,cell.y+(cell.h-font.size_pt*1.2)/2.0,wide,font.size_pt*1.2), color: color(0), font })
     let caret = v.measure_text(text[0..g.field.selection.caret],font)
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cell.x+3.0+caret,cell.y+2.0,1.0,cell.h-4.0), fill: color(0) })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cell.x+pad+caret,cell.y+2.0,1.0,cell.h-4.0), fill: color(0) })
 }
 
 /// The letters of the columns and the numbers of the rows, with the scroll bars.
@@ -464,7 +492,7 @@ priv fn headings(g: SheetView, mut v: ui.View<Msg>, p: Paint, panes: Vec<SheetPa
                     if at >= w { break }
                     let wide = ((m.x(col+1)-m.x(col))*u).to_f32()
                     if wide > 0.0 {
-                        let chosen = col >= area.left && col <= area.right && g.drawing.is_none()
+                        let chosen = col >= area.left && col <= area.right
                         let full = chosen && area.is_all_rows()
                         if chosen { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at,0.0,wide,HEADING), fill: if full { p.strong } else { p.accent_soft } }) }
                         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at+wide-1.0,0.0,1.0,HEADING), fill: edge })
@@ -490,7 +518,7 @@ priv fn headings(g: SheetView, mut v: ui.View<Msg>, p: Paint, panes: Vec<SheetPa
                     if at >= h { break }
                     let high = ((m.y(row+1)-m.y(row))*u).to_f32()
                     if high <= 0.0 { row = next_shown_row(m,row); continue }
-                    let chosen = row >= area.top && row <= area.bottom && g.drawing.is_none()
+                    let chosen = row >= area.top && row <= area.bottom
                     let full = chosen && area.is_all_cols()
                     if chosen { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,at,side,high), fill: if full { p.strong } else { p.accent_soft } }) }
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,at+high-1.0,side,1.0), fill: edge })

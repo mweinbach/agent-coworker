@@ -22,7 +22,7 @@ enum Completion {
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
-fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, places: system_fonts.Places) needs { std.sys.Clock, std.sys.Fs } {
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, places: system_fonts.Places, progress: std.sync.Shared<office_files.Progress>) needs { std.sys.Clock, std.sys.Fs } {
     let fonts: Option<Vec<drawing_fonts.Installed>> = .None
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
@@ -39,7 +39,15 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                         let now = std.sys.Clock.wall().ns
                         let clock = workbooks.Clock { seconds: now.div_floor(1_000_000_000), seed: std.num.max(now,0).to_u64() }
                         if fonts.is_none() { fonts = .Some(system_fonts.list(places)) }
-                        Completion.Sheet { stamp, result: provide { system_fonts.Files } { try open_sheet(move file,clock,fonts ?? []) } }
+                        let list = fonts ?? []
+                        let one: Vec<SheetBytes> = [move file]
+                        Completion.Sheet { stamp, result: provide { system_fonts.Files } { progress.with() { p =>
+                            p.restart()
+                            try {
+                                let next = one.pop() catch { NotFound => fail FileError { message: "The file is gone." } }
+                                open_sheet(move next,clock,list,p)?
+                            }
+                        } } }
                     }
                     .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                     .Inspect { stamp, path, bytes } => {

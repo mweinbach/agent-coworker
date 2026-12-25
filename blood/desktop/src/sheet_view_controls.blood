@@ -54,13 +54,13 @@ fn small_opener(mut v: ui.View<Msg>, p: Paint, key: str, word: str, open: bool, 
 }
 
 /// A small button with a word.
-fn small_button(mut v: ui.View<Msg>, p: Paint, key: str, word: str, usable: bool, move msg: Msg) {
+fn small_button(mut v: ui.View<Msg>, p: Paint, key: str, word: str, usable: bool, move msg: Msg, danger: bool = false) {
     if !usable {
         let style = v.style(ui.Style { bg: .Some(p.tint(p.text,0.03)), radius: 8.0 })
         v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: SMALL_BUTTON }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => caption(mut v,"word",word,off_ink(p,p.text),12.0,1,false) }
         return
     }
-    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.select), radius: 8.0, color: .Some(p.text), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
+    let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.select), radius: 8.0, color: .Some(if danger { p.danger } else { p.text }), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
     v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
 }
 
@@ -81,7 +81,7 @@ fn small_primary(mut v: ui.View<Msg>, p: Paint, key: str, word: str, usable: boo
 }
 
 fn small_quiet(mut v: ui.View<Msg>, p: Paint, key: str, word: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.dim), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, color: .Some(p.text), font: ui.Font.sized(12.0,1), text_trim: .Cap, pad: ui.Insets.xy(10.0,0.0) })
     v.button_box(key,word,.Hug,.Fixed { pt: SMALL_BUTTON },style,move msg)
 }
 

@@ -69,7 +69,8 @@ priv fn color_tool(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str,
     }
 }
 
-priv fn font_ink(c: Option<drawing.Color>) -> Option<ui.Color> { if c is .Some(own) { .Some(paper_ink(own)) } else { .None } }
+/// A cell without a color of its own has black text.
+priv fn font_ink(c: Option<drawing.Color>) -> Option<ui.Color> { .Some(if c is .Some(own) { paper_ink(own) } else { color(0) }) }
 
 priv fn fill_ink(f: Option<sheet_model.CellFill>) -> Option<ui.Color> { if f is .Some(own) && own.color() is .Some(c) { .Some(paper_ink(c)) } else { .None } }
 
@@ -274,6 +275,7 @@ priv fn sheet_notices(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         return
     }
+    if g.save.old { older_notice(g,mut v,p); return }
     if g.left_out.is_empty() || g.hide_banner { return }
     sheet_note(mut v,p,"notes",p.warning,std.text.join(g.left_out," ")) { mut v => small_button(mut v,p,"close","Close",true,.Sheet(.Do(.HideBanner))) }
 }
@@ -285,12 +287,12 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let full = if g.wide > 0.0 { g.wide } else { v.vp().w }
     let small = ui.Font.sized(12.0,0)
     let totals = if g.totals != "" && full > 560.0 { v.measure_text(g.totals,small)+12.0 } else { 0.0 }
-    let room = full-34.0-60.0-totals-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
-    v.row("tabs",ui.Box { h: .Fixed { pt: SHEET_FOOTER }, style: bg, align: .Center, gap: 2.0, pad: ui.Insets { left: 8.0, right: 14.0 } }) { mut v =>
+    let room = full-34.0-60.0-totals-(if g.save.old { 130.0 } else { 0.0 })-(if status == "" { 0.0 } else { v.measure_text(status,small)+12.0 })
+    v.row("tabs",ui.Box { h: .Fixed { pt: SHEET_FOOTER }, style: bg, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         if !g.text_file {
             let sheets = g.book().sheets
             let all: f32 = 0.0
-            for sheet in sheets { if sheet.visibility is .Visible { all += tab_wide(sheet.name)+2.0 } }
+            for sheet in sheets { if sheet.visibility is .Visible { all += tab_wide(sheet.name)+4.0 } }
             let long = all > room
             let left = if long { g.first_tab } else { 0u64 }
             let used: f32 = if long { 64.0 } else { 0.0 }
@@ -298,7 +300,7 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
             if long { tool(mut v,p,"back","chevron-left","Sheets before",false,left > 0,.Sheet(.MoreTabs(false))) }
             for i in left..sheets.len() {
                 if !(sheets[i].visibility is .Visible) { continue }
-                used += tab_wide(sheets[i].name)+2.0
+                used += tab_wide(sheets[i].name)+4.0
                 if long && used > room && i > left { more = true; break }
                 if g.renaming is .Some(at) && at == i { tab_field(g,mut v,p); continue }
                 sheet_tab(g,mut v,p,i)
@@ -307,17 +309,20 @@ priv fn sheet_footer(s: State, mut v: ui.View<Msg>, p: Paint) {
             if !g.read_only { glyph(mut v,p,"add","plus","Add sheet",false,.Sheet(.Do(.AddSheet))) }
         }
         v.space()
-        if totals > 0.0 { caption(mut v,"totals",g.totals,p.dim,12.0,0,false); v.spacer("gap",.Fixed { pt: 10.0 },.Fixed { pt: 1.0 }) }
-        if status != "" { caption(mut v,"status",status,p.dim,12.0,0,false) }
+        v.row("state",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if totals > 0.0 { caption(mut v,"totals",g.totals,p.dim,12.0,0,false) }
+            if status != "" { caption(mut v,"status",status,p.dim,12.0,0,false) }
+            if g.save.old { small_primary(mut v,p,"save",if g.save.busy { "Saving…" } else { "Save as new file" },!g.save.busy,.Sheet(.Do(.Save))) }
+        }
     }
 }
 
 priv fn sheet_tab(g: SheetView, mut v: ui.View<Msg>, p: Paint, i: u64) {
     let sheet = g.book().sheets[i]
     let on = i == g.sheet
-    let style = v.style(ui.Style { bg: .Some(if on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    let style = v.style(ui.Style { bg: .Some(if on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if on { p.select } else { p.hover }), pressed_bg: .Some(p.pressed), radius: 6.0 })
     v.stack("tab-$i",ui.Box { w: .Hug, max_w: 190.0, h: .Fixed { pt: 26.0 }, style }) { mut v =>
-        v.row("label",ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"text",sheet.name,if on { p.text } else { p.dim },13.0,if on { 1 } else { 0 },false) }
+        v.row("label",ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v => caption(mut v,"text",sheet.name,if on { p.text } else { p.dim },13.0,0,false) }
         if sheet.tab_color is .Some(c) {
             let line = v.style(ui.Style { bg: .Some(paper_ink(c)), radius: 1.0 })
             v.col("color",ui.Box { h: .Fill, pad: ui.Insets { left: 10.0, right: 10.0, top: 22.0 } }) { mut v => v.rect("line",ui.Box { h: .Fixed { pt: 2.0 }, style: line }) }

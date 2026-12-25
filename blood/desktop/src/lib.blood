@@ -172,16 +172,19 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let results = std.sync.Channel.new<Completion>(2)
         defer inputs.release()
         defer results.release()
+        let progress = std.sync.Shared.new(office_files.Progress.new())
+        defer progress.release()
         let places = font_places()
         scope {
-            let processor = fork { background(inputs,results,places) }
+            let processor = fork { background(inputs,results,places,progress) }
             let io = fork { worker.run(options) }
             while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if !(s.sheet.drag is .None) { 16 } else if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                r.set_idle_wait_ms(if !(s.sheet.drag is .None) { 16 } else if s.browser.busy || s.sheet.opening.is_some() || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
                 if !provide { system_fonts.Files } { r.next(mut s, shell, window, update) } { s.quit = true; break }
                 let dirty = s.pump(worker)
                 if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
+                if progress.with({ p => s.follow_opening(p) }) { dirty = true }
                 if complete && s.sheet.focus_on.is_some() { let _ = provide { system_fonts.Files } { r.send(mut s,0,.Sheet(.FocusSoon),update) } }
                 let reflow = false
                 s.feed.settle()

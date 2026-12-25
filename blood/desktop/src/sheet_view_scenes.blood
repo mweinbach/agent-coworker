@@ -29,6 +29,10 @@ sheet-view-note
 sheet-view-link
 sheet-view-protect
 sheet-view-restricted
+sheet-view-old
+sheet-view-old-macros
+sheet-view-old-leave
+sheet-view-opening
 sheet-view-csv
 sheet-view-raw
 """
@@ -126,6 +130,13 @@ fn State.sheet_scene(mut s: State, name: str, installed: [drawing_fonts.Installe
     s.sheet.redo.clear()
     s.effects.clear()
     s.sheet.save = SheetSave {}
+    if pose.starts_with("old") {
+        s.sheet.path = "/Example/Launch notes/Budget.xls"
+        s.sheet.save.old = true
+        s.sheet.left_out = ["Pictures in the header or footer are left out.","2 formulas could not be read, so the new file keeps only their values."]
+        s.sheet.ask = match pose { "old-macros" => .KeepMacros, "old-leave" => .Leave, _ => .None }
+    }
+    if pose == "opening" { s.sheet.opening = .Some(SheetOpening { stamp: 0, name: "All regions 2026.xlsx", words: "42% read" }) }
     true
 }
 

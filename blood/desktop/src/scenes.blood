@@ -598,7 +598,7 @@ priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
         let guard = visualization.RunawayGuard.new()
         for job in jobs {
             let value = match job {
-                .Sheet { stamp, file } => Completion.Sheet { stamp, result: provide { drawing_fonts.FontFiles.Nothing } { try open_sheet(file.clone(),workbooks.Clock {},[]) } }
+                .Sheet { stamp, file } => Completion.Sheet { stamp, result: provide { drawing_fonts.FontFiles.Nothing } { try open_sheet(file.clone(),workbooks.Clock {},[],office_files.Progress.new()) } }
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
                     let result = try inspect_asset(path,bytes.clone())

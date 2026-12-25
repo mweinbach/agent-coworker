@@ -144,6 +144,8 @@ struct SheetView {
 
     save: SheetSave = SheetSave {},
     left_out: Vec<str> = [],
+    /// A large file that is being read.
+    opening: Option<SheetOpening> = .None,
     hide_banner: bool = false,
 }
 
@@ -164,12 +166,12 @@ fn sheet_fonts(installed: [drawing_fonts.Installed]) -> drawing_text.TextFonts {
 }
 
 /// Opens the bytes of a file. The worker does it, as it takes long for a large one.
-fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock, mut fonts: drawing_text.TextFonts) -> workbooks.OpenFile needs { drawing_fonts.FontFiles } fails { FileError } {
+fn open_sheet_file(path: str, move bytes: Vec<u8>, clock: workbooks.Clock, mut fonts: drawing_text.TextFonts, progress: office_files.Progress = office_files.Progress.new()) -> workbooks.OpenFile needs { drawing_fonts.FontFiles } fails { FileError } {
     if bytes.len() > MAX_SHEET_FILE {
         fail FileError { message: TOO_LARGE_SHEET }
     }
     let name = std.path.file_name(path) ?? path.clone()
-    workbooks.open_file(move bytes,name,clock,office_files.Progress.new(),mut fonts) catch {
+    workbooks.open_file(move bytes,name,clock,progress,mut fonts) catch {
         workbooks.Error { message } => fail FileError { message: message.clone() }
     }
 }

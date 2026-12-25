@@ -96,19 +96,17 @@ fn note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
 /// Where the cells begin in a place such as Notes!A1.
 fn after_mark(place: str) -> u64 { if (try place.rfind("!")) is .Ok(i) { i+1 } else { 0 } }
 
-/// The question that waits for an answer.
+/// The question that waits for an answer. Those about an older format stand above the cells instead.
 fn sheet_question(s: State, mut v: ui.View<Msg>, p: Paint) {
     let g = s.sheet
-    if g.ask == .None || s.screen != .Preview { return }
+    if g.ask is .None | .KeepMacros | .Leave || s.screen != .Preview { return }
     let (title,words,hint,yes) = match g.ask {
         .Note => ("Note for ${sheet_model.Area.cell(g.picked.at.row,g.picked.at.col)}","","What should people know about this cell?","Save note")
         .Link => ("Link","A web address, or a place in this workbook such as Notes!A1. Leave it empty to remove the link.","https://example.com","Save link")
         .Protect => ("Protect ${g.page().name}","Its cells can't be changed until someone unprotects the sheet. A password is optional.","Password","Protect sheet")
         .Unprotect => ("Unprotect ${g.page().name}","Leave the password empty if there is none or you don't know it.","Password","Unprotect sheet")
         .Restricted => ("This sheet is protected","${g.notice} Do you want to change it anyway? The protection itself stays in the file.","","Change anyway")
-        .KeepMacros => ("Keep the macros?","This file has macros. Should the new file keep them? They run only when you start one or turn them on.","","Keep macros (.xlsm)")
-        .Leave => ("Save your changes before leaving?","","","Save changes")
-        .None => ("","","","")
+        _ => ("","","","")
     }
     dialog(mut v,p,"sheet-question",title,420.0,|| Msg.Sheet(.Answer(false))) { mut v, p =>
         if words != "" { paragraph(mut v,"words",words,p.dim,13.0) }
@@ -119,9 +117,7 @@ fn sheet_question(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         v.row("buttons",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             v.space()
-            action(mut v,p,"no",if g.ask == .Leave { "Keep editing" } else { "Cancel" },.Quiet,.Sheet(.Answer(false)))
-            if g.ask == .KeepMacros { action(mut v,p,"other","Leave out macros (.xlsx)",.Soft,.Sheet(.Do(.LeaveMacros))) }
-            if g.ask == .Leave { action(mut v,p,"other","Discard",.Danger,.Sheet(.Do(.Discard))) }
+            action(mut v,p,"no","Cancel",.Quiet,.Sheet(.Answer(false)))
             action(mut v,p,"yes",yes,.Primary,.Sheet(.Answer(true)))
         }
     }

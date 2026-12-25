@@ -57,7 +57,9 @@ fn pick(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, options: 
 }
 
 /// A box to tick, with its name.
-fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, enabled: bool, move msg: Msg) {
+fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+    let on = state.on
+    let enabled = state.can
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0, hover_bg: if enabled { .Some(p.hover) } else { .None }, opacity: if enabled { 1.0 } else { 0.4 } })
     v.row(key,ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: hover, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
         if enabled { v.on_click(move msg); v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"") }
@@ -106,9 +108,9 @@ fn list_search(s: State, mut v: ui.View<Msg>, p: Paint, name: str, hint: str, wi
 }
 
 /// Whether one of the texts has all of what was typed.
-fn found_in(words: str, a: str, b: str = "", c: str = "") -> bool {
+fn found_in(words: str, texts: [str]) -> bool {
     let q = words.trim().lower()
-    q == "" || a.lower().contains(q) || b.lower().contains(q) || c.lower().contains(q)
+    q == "" || texts.any(|t| t.lower().contains(q))
 }
 
 /// What the form holds unless someone typed something else since it was filled.

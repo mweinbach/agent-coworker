@@ -18,6 +18,7 @@ struct Recorder {
     refused: str = "",
 }
 
+@derive(Copy)
 enum ShortcutAction { Toggle, Record(bool), Take(Chord), Usual, Clear }
 
 /// The code of a key on a Mac keyboard, which is also what the window library expects elsewhere.
@@ -135,7 +136,8 @@ fn State.register_shortcut(mut s: State, mut win: ui.Window) needs { ui.WindowHo
     s.pages.shortcut.active = ""
     s.pages.shortcut.refused = ""
     let .Some(c) = Chord.read(wanted) else { s.pages.shortcut.refused = wanted; return }
-    if key_code(c.key) is .Some(code) && win.register_hotkey(CHORD_ID,code,c.mods) { s.pages.shortcut.active = wanted; return }
+    let .Some(code) = key_code(c.key) else { s.pages.shortcut.refused = wanted; s.pages.shortcut.problem = "This key cannot be a shortcut."; return }
+    if win.register_hotkey(CHORD_ID,code,c.mods) { s.pages.shortcut.active = wanted; return }
     s.pages.shortcut.refused = wanted
     s.pages.shortcut.problem = "Another app may already use this shortcut."
 }

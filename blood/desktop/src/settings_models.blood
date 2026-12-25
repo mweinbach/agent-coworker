@@ -21,7 +21,7 @@ priv fn provider_order(s: State) -> Vec<u64> {
 }
 
 priv fn provider_matches(x: Provider, q: str) -> bool {
-    found_in(q,x.id,x.name) || x.offers.any(|m| found_in(q,m.id,m.name))
+    found_in(q,[x.id.clone(),x.name.clone()]) || x.offers.any(|m| found_in(q,[m.id.clone(),m.name.clone()]))
 }
 
 fn models_page(s: State, mut v: ui.View<Msg>, p: Paint) {
@@ -447,7 +447,7 @@ priv fn model_defaults(s: State, mut v: ui.View<Msg>, p: Paint) {
             for m in x.offers {
                 if !m.on { continue }
                 let id = "${x.id}:${m.id}"
-                check_box(mut v,p,id,"${x.title()}: ${m.name}",allowed.contains(id),s.link == .Open,.Set(.Models(.Allow(id.clone()))))
+                check_box(mut v,p,id,"${x.title()}: ${m.name}",Flip { on: allowed.contains(id), can: s.link == .Open },.Set(.Models(.Allow(id.clone()))))
             }
         }
     }
@@ -486,8 +486,8 @@ fn model_list_dialog(s: State, mut v: ui.View<Msg>, p: Paint, id: str) {
     dialog(mut v,p,"model-list","Manage ${x.title()} models",640.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
         prose(mut v,"about","${x.offers.count(|m| m.on)} of ${x.offers.len()} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.${if google { " Right-click a model to set context compaction." } else { "" }}",p.dim)
         let q = s.pages.text("model search")
-        let on = x.offers.any(|m| m.on && found_in(q,m.id,m.name))
-        let off = x.offers.any(|m| !m.on && found_in(q,m.id,m.name))
+        let on = x.offers.any(|m| m.on && found_in(q,[m.id.clone(),m.name.clone()]))
+        let off = x.offers.any(|m| !m.on && found_in(q,[m.id.clone(),m.name.clone()]))
         search_text(mut v,p,"search","Search models…",q) { move value => .Set(.Type { name: "model search", value: move value }) }
         let busy = s.asking("cowork/provider/catalog/read")
         button_flow(mut v,p,"all",[
@@ -502,7 +502,7 @@ fn model_list_dialog(s: State, mut v: ui.View<Msg>, p: Paint, id: str) {
             let shown: u64 = 0
             for i in 0..x.offers.len() {
                 let m = x.offers[i]
-                if !found_in(q,m.id,m.name) { continue }
+                if !found_in(q,[m.id.clone(),m.name.clone()]) { continue }
                 shown += 1
                 offer_row(mut v,inner,x,m,i,can)
             }

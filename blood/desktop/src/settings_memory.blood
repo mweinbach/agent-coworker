@@ -37,10 +37,10 @@ priv fn profile_part(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// A select of the connected models, by provider. Without a value the server chooses.
-priv fn model_choice(s: State, mut v: ui.View<Msg>, p: Paint, key: str, label: str, usual: str, value: str, choose: |str| -> Msg) {
+priv fn model_choice(s: State, mut v: ui.View<Msg>, p: Paint, name: (str,str), usual: str, value: str, choose: |str| -> Msg) {
     let shown = if value == "" { usual.clone() } else { value.clone() }
     for m in s.choices { if "${m.provider}:${m.id}" == value { shown = m.label.clone() } }
-    choice_box(mut v,p,s,key,label,shown,240.0) {
+    choice_box(mut v,p,s,name.0,name.1,shown,240.0) {
         let items: Vec<MenuItem> = [MenuItem { label: usual.clone(), msg: choose(""), checked: value == "", group: .Some("Automatic") }]
         let last = ""
         for m in s.choices {
@@ -63,11 +63,11 @@ priv fn memory_part(s: State, mut v: ui.View<Msg>, p: Paint, files: bool) {
         else { pick(s,mut v,p,"memory-use","Memory in chats",ways,use,210.0) { id => .Set(.Memory(.Use(id.clone()))) } }
     }
     setting(mut v,p,"files",Setting { title: "Enable advanced memory", about: "Replaces the manual remembered-facts list with agent-maintained memory files." }) { mut v =>
-        switch(mut v,p,"switch","Advanced memory",files,.Set(.Memory(.Files)),open)
+        limited_switch(mut v,p,"switch","Advanced memory",Flip { on: files, can: open },.Set(.Memory(.Files)))
     }
     if !files { return }
     setting(mut v,p,"model",Setting { title: "Memory generation model", about: "Model used to summarize turns into memory files.", wide: 240.0 }) { mut v =>
-        model_choice(s,mut v,p,"memory-model","Memory generation model","Default (economical)",s.defaults.text("memoryGenerationModel")) { id => .Set(.Memory(.Model(id.clone()))) }
+        model_choice(s,mut v,p,("memory-model","Memory generation model"),"Default (economical)",s.defaults.text("memoryGenerationModel")) { id => .Set(.Memory(.Model(id.clone()))) }
     }
 }
 
@@ -84,11 +84,11 @@ priv fn skills_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     if c.problem != "" { notice(mut v,p,"skills-problem",.Bad,c.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,open,.Set(.Memory(.ReadSkills))) } }
     else if c.blocked != "" { notice(mut v,p,"skills-blocked",.Warning,c.blocked) { mut v => nothing(mut v) } }
     setting(mut v,p,"improve",Setting { title: "Enable skill improvement", about: "Queues improvement runs after skill usage and keeps a restore backup for each changed skill." }) { mut v =>
-        switch(mut v,p,"switch","Skill improvement",on,.Set(.Memory(.Improve)),open)
+        limited_switch(mut v,p,"switch","Skill improvement",Flip { on, can: open },.Set(.Memory(.Improve)))
     }
     if on {
         setting(mut v,p,"improve-model",Setting { title: "Improvement model", about: "Model used by the headless skill improver.", wide: 240.0 }) { mut v =>
-            model_choice(s,mut v,p,"improvement-model","Skill improvement model","Default (session model)",s.defaults.text("skillImprovementModel")) { id => .Set(.Memory(.ImproveModel(id.clone()))) }
+            model_choice(s,mut v,p,("improvement-model","Skill improvement model"),"Default (session model)",s.defaults.text("skillImprovementModel")) { id => .Set(.Memory(.ImproveModel(id.clone()))) }
         }
         setting(mut v,p,"improve-scope",Setting { title: "Improvement scope", about: "Choose whether only user-authored skills or all eligible local skills can be updated.", wide: 190.0 }) { mut v =>
             pick(s,mut v,p,"improvement-scope","Skill improvement scope",[("user","User skills"),("all","All eligible skills")],if s.defaults.text("skillImprovementScope") == "all" { "all" } else { "user" },190.0) { id => .Set(.Memory(.ImproveScope(id.clone()))) }
@@ -149,7 +149,7 @@ priv fn skill_boxes(s: State, mut v: ui.View<Msg>, p: Paint, c: SkillCare) {
                 for i in rows[r] {
                     let name = c.names[i]
                     v.col(name,ui.Box { w: .Fixed { pt: std.num.min(width,v.measure_text(name,font(13.0,0))+38.0) } }) { mut v =>
-                        check_box(mut v,inner,"box",name,!skipped.contains(name),s.link == .Open,.Set(.Memory(.Skill(name.clone()))))
+                        check_box(mut v,inner,"box",name,Flip { on: !skipped.contains(name), can: s.link == .Open },.Set(.Memory(.Skill(name.clone()))))
                     }
                 }
             }
@@ -157,8 +157,13 @@ priv fn skill_boxes(s: State, mut v: ui.View<Msg>, p: Paint, c: SkillCare) {
     }
 }
 
+priv struct MemoryRow { name: str, mark: str, about: str, body: str }
+
 /// A row that opens: its name and mark, and more about it at the right or, in a narrow window, below.
-priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str, mark: str, about: str, body: str, edit: Msg, move forget: Msg) {
+priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: MemoryRow, edit: Msg, move forget: Msg) {
+    let name = row.name
+    let about = row.about
+    let body = row.body
     let open = s.pages.memory.open.contains(key)
     let width = page_width(v)
     v.col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
@@ -174,7 +179,7 @@ priv fn memory_row(s: State, mut v: ui.View<Msg>, p: Paint, key: str, name: str,
                 symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
                 caption(mut v,"words",name,p.text,13.0,1,true)
             }
-            badge(mut v,p,"mark",mark)
+            badge(mut v,p,"mark",row.mark)
         }
         if about != "" {
             if narrow { v.row("about",ui.Box { pad: ui.Insets { left: 10.0 } }) { mut v => prose(mut v,"words",about,p.dim) } }
@@ -202,12 +207,12 @@ priv fn files_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     let found: Vec<u64> = []
     let q = s.pages.text("memory search")
-    for i in 0..m.files.len() { let f = m.files[i]; if found_in(q,f.name,f.about,f.text) { found.push(i) } }
+    for i in 0..m.files.len() { let f = m.files[i]; if found_in(q,[f.name.clone(),f.about.clone(),f.text.clone()]) { found.push(i) } }
     // Rust shows all files without a way to find one.
     if m.files.len() > 8 { list_search(s,mut v,p,"memory search","Filter memories…",280.0,"${found.len()} of ${m.files.len()}") }
     for k in s.pages.rows_from("files",found.len())..s.pages.rows_to("files",found.len()) {
         let f = m.files[found[k]]
-        memory_row(s,mut v,p,"file:${f.slug}",f.name,f.kind.upper(),f.about,f.text,.Set(.Memory(.Edit { file: true, at: found[k] })),
+        memory_row(s,mut v,p,"file:${f.slug}",MemoryRow { name: f.name.clone(), mark: f.kind.upper(), about: f.about.clone(), body: f.text.clone() },.Set(.Memory(.Edit { file: true, at: found[k] })),
             ask_first("Delete memory","Delete \"${f.name}\"? This memory file will be permanently removed.","Delete",true,.Set(.Memory(.Forget { file: true, id: f.slug.clone(), everywhere: false }))))
     }
     more_rows(s,mut v,p,"files",found.len())
@@ -224,7 +229,7 @@ priv fn facts_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !beside { spacer(mut v,"above-tools",8.0); fact_tools(s,mut v,p,scope,width >= 660.0,add.clone()) }
     let q = s.pages.text("fact search")
     let found: Vec<u64> = []
-    for i in 0..m.facts.len() { let f = m.facts[i]; if (scope == "" || f.everywhere == (scope == "everywhere")) && found_in(q,f.id,f.text) { found.push(i) } }
+    for i in 0..m.facts.len() { let f = m.facts[i]; if (scope == "" || f.everywhere == (scope == "everywhere")) && found_in(q,[f.id.clone(),f.text.clone()]) { found.push(i) } }
     if found.is_empty() {
         if m.facts_read { empty_state(mut v,p,"none","bot",(if q.trim() == "" { "No remembered facts yet" } else { "No matching remembered facts" },"")) { mut v => press(mut v,p,"first","plus","Add your first memory",.Soft,open,add.clone()) } }
         return
@@ -233,7 +238,7 @@ priv fn facts_part(s: State, mut v: ui.View<Msg>, p: Paint) {
     for k in s.pages.rows_from("facts",found.len())..s.pages.rows_to("facts",found.len()) {
         let f = m.facts[found[k]]
         let name = if f.id == HOT { "Always include" } else { f.id.clone() }
-        memory_row(s,mut v,p,"fact:${scope_word(f.everywhere)}:${f.id}",name,if f.everywhere { "Everywhere" } else { "Workspace" },if f.updated == "" { "" } else { "Updated ${s.pages.local_time(f.updated)}" },f.text,.Set(.Memory(.Edit { file: false, at: found[k] })),
+        memory_row(s,mut v,p,"fact:${scope_word(f.everywhere)}:${f.id}",MemoryRow { name: name.clone(), mark: if f.everywhere { "Everywhere" } else { "Workspace" }, about: if f.updated == "" { "" } else { "Updated ${s.pages.local_time(f.updated)}" }, body: f.text.clone() },.Set(.Memory(.Edit { file: false, at: found[k] })),
             ask_first("Delete memory","Delete \"$name\" (${if f.everywhere { "Everywhere" } else { "Workspace" }})? This memory will be permanently removed.","Delete",true,.Set(.Memory(.Forget { file: false, id: f.id.clone(), everywhere: f.everywhere }))))
     }
     more_rows(s,mut v,p,"facts",found.len())

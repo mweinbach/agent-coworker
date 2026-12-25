@@ -31,7 +31,7 @@ fn backups_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         else if on { "Cowork saves local copies before the first turn and after successful turns that change files. A chat can override this default." }
         else { "Turning this on can copy project files into local history. Saved copies stay available when it is off." }
     setting(mut v,p,"automatic",Setting { title: "Automatic backups for ${folder_name(s.root)}", about: s.root.clone(), meta: effect, first: true }) { mut v =>
-        switch(mut v,p,"switch","Enable automatic backups",on,.Backup(.Default(b.revision,!on)),b.loaded && b.enabled.is_some() && b.applying.is_none() && b.request.is_none())
+        limited_switch(mut v,p,"switch","Enable automatic backups",Flip { on, can: b.loaded && b.enabled.is_some() && b.applying.is_none() && b.request.is_none() },.Backup(.Default(b.revision,!on)))
     }
     spacer(mut v,"above-card",28.0)
     let frame = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.edge), border_w: 1.0, radius: 12.0 })

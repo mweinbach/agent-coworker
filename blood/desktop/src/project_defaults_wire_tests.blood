@@ -36,7 +36,9 @@ priv fn controls_round_trip(w: client.Worker, dir: str) -> bool {
 
 test "workspace defaults survive a native server readback and isolated tool reset" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let .Some(binary) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let server = std.sys.Env.var("COWORK_TEST_SERVER_BINARY")
+        assert server.is_none() || (server is .Some(path) && std.path.is_abs(path))
+        let .Some(binary) = server else { return }
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let dir = temp.join("project")?

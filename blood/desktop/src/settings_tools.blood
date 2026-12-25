@@ -42,7 +42,7 @@ priv const PAGE_ROWS: u64 = 50
 
 /// The part of a long list that shows. A list that got shorter shows its last part.
 fn Pages.rows_from(o: Pages, name: str, total: u64) -> u64 {
-    let page = std.num.parse_u64(o.text("page $name")) catch { _ => 0 }
+    let page = std.num.parse_u64(o.text("page $name")) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
     std.num.min(page,total.saturating_sub(1)/PAGE_ROWS)*PAGE_ROWS
 }
 fn Pages.rows_to(o: Pages, name: str, total: u64) -> u64 { std.num.min(o.rows_from(name,total)+PAGE_ROWS,total) }
@@ -79,7 +79,7 @@ priv fn plugins_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         else if x.loading { prose(mut v,"reading","Loading plugins…",p.dim) }
     } else {
         let found: Vec<u64> = []
-        for i in 0..x.plugins.len() { let e = x.plugins[i]; if found_in(q,e.label,e.title,e.description) { found.push(i) } }
+        for i in 0..x.plugins.len() { let e = x.plugins[i]; if found_in(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) } }
         list_search(s,mut v,p,"plugin search","Search installed plugins...",300.0,"${found.len()} of ${x.plugins.len()}")
         if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching plugins","No plugins matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
         for k in s.pages.rows_from("plugins",found.len())..s.pages.rows_to("plugins",found.len()) {
@@ -103,7 +103,7 @@ priv fn plugin_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
     let needs = buttons_width(mut v,["Details"])+44.0+if e.update { buttons_width(mut v,["Update"]) } else { 0.0 }
     item_row(mut v,p,"plugin ${e.scope} ${e.id}",(e.label.clone(),if e.description == "" { facts } else { "${e.description}\n$facts" }),marks,needs,.Some(show.clone())) { mut v =>
         if e.update { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: true, at: i }))) }
-        switch(mut v,p,"on","Enable ${e.label}",e.enabled,.Set(.Tool(.Switch { plugin: true, at: i })),can)
+        limited_switch(mut v,p,"on","Enable ${e.label}",Flip { on: e.enabled, can },.Set(.Tool(.Switch { plugin: true, at: i })))
         press(mut v,p,"details","","Details",.Quiet,true,show.clone())
     }
 }
@@ -114,7 +114,7 @@ priv fn Extension.built_in(e: Extension) -> bool { e.skills > 0 && e.replaced ==
 /// What marketplaces have to install.
 priv fn offers(s: State, mut v: ui.View<Msg>, p: Paint, plugin: bool, list: Vec<Listing>, q: str) {
     let found: Vec<u64> = []
-    for i in 0..list.len() { if found_in(q,list[i].name,list[i].description,list[i].market) { found.push(i) } }
+    for i in 0..list.len() { if found_in(q,[list[i].name.clone(),list[i].description.clone(),list[i].market.clone()]) { found.push(i) } }
     if found.is_empty() { return }
     let key = if plugin { "plugin offers" } else { "skill offers" }
     section_header(mut v,p,key,if plugin { "Available plugins" } else { "Available skills" },
@@ -150,7 +150,7 @@ priv fn skills_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         let e = x.skills[i]
         if e.owner != "" { continue }
         total += 1
-        if found_in(q,e.label,e.title,e.description) { found.push(i) }
+        if found_in(q,[e.label.clone(),e.title.clone(),e.description.clone()]) { found.push(i) }
     }
     section_header(mut v,p,"installed","Installed skills","Enable, disable, inspect, or remove installed agent skills.",0.0) { mut v =>
         if total > 0 { press(mut v,p,"add","plus","Install skill",.Primary,open,add.clone()) }
@@ -192,7 +192,7 @@ priv fn skill_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
     if e.update && e.removable() { needs += buttons_width(mut v,["Update"]) }
     item_row(mut v,p,"skill ${e.id}",(e.label.clone(),e.description.clone()),marks,needs,.Some(show.clone())) { mut v =>
         if e.update && e.removable() { press(mut v,p,"update","","Update",.Soft,can,.Set(.Tool(.Update { plugin: false, at: i }))) }
-        switch(mut v,p,"on","Enable ${e.label}",e.enabled,.Set(.Tool(.Switch { plugin: false, at: i })),can && e.writable)
+        limited_switch(mut v,p,"on","Enable ${e.label}",Flip { on: e.enabled, can: can && e.writable },.Set(.Tool(.Switch { plugin: false, at: i })))
         press(mut v,p,"details","","Details",.Quiet,true,show.clone())
         if e.removable() { press(mut v,p,"delete","","Delete",.Danger,can,delete_question(false,e)) }
     }
@@ -342,7 +342,7 @@ priv fn found_items(mut v: ui.View<Msg>, p: Paint, i: Install) {
         for k in 0..i.items.len() {
             let c = i.items[k]
             v.col_ix(k,ui.Box { gap: 4.0 }) { mut v =>
-                if i.plugin { prose(mut v,"name",c.name,p.text) } else { check_box(mut v,p,"pick",c.name,i.chosen.contains(c.id),c.good(),.Set(.Tool(.Choose(c.id.clone())))) }
+                if i.plugin { prose(mut v,"name",c.name,p.text) } else { check_box(mut v,p,"pick",c.name,Flip { on: i.chosen.contains(c.id), can: c.good() },.Set(.Tool(.Choose(c.id.clone())))) }
                 if c.clash != "" { notice(mut v,p,"clash",.Warning,"Replaces an existing installation in ${c.clash}.") { mut v => nothing(mut v) } }
                 if c.hidden { prose(mut v,"hidden","A higher-priority installation will remain active.",p.dim) }
                 if c.about != "" { prose(mut v,"about",c.about,p.dim) }

@@ -49,7 +49,7 @@ fn privacy_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 
 priv fn channel(s: State, mut v: ui.View<Msg>, p: Paint, c: Channel, move row: Setting, enabled: bool) {
     if row.badge == "" { row.badge = if s.allows(c) { "Enabled" } else { "Disabled" }; row.hue = if s.allows(c) { .Good } else { .Plain } }
-    setting(mut v,p,c.id(),row) { mut v => switch(mut v,p,"switch",row.title,s.allows(c),if c == .Payloads && !s.allows(c) { ask_for_payloads() } else { .Set(.Telemetry(c)) },enabled) }
+    setting(mut v,p,c.id(),row) { mut v => limited_switch(mut v,p,"switch",row.title,Flip { on: s.allows(c), can: enabled },if c == .Payloads && !s.allows(c) { ask_for_payloads() } else { .Set(.Telemetry(c)) }) }
 }
 
 fn ask_for_payloads() -> Msg {

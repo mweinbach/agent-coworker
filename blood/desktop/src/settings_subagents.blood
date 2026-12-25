@@ -65,8 +65,9 @@ fn slug(name: str) -> str {
 
 /// Puts `x` in the list, or takes it out.
 fn toggle_text(mut list: Vec<str>, x: str) {
-    for i in 0..list.len() { if list[i] == x { let _ = try list.remove(i); return } }
-    list.push(x.clone())
+    let n = list.len()
+    list = list.filter { y => y != x }
+    if list.len() == n { list.push(x.clone()) }
 }
 
 fn State.helper_action(mut s: State, move a: HelperAction) {
@@ -119,8 +120,8 @@ fn State.read_helpers(mut s: State) {
 priv fn State.agent_request(mut s: State, what: str, a: (str,std.json.Value), b: (str,std.json.Value)) -> bool {
     let body = std.json.object()
     body.push("cwd",loose.text(s.root))
-    body.push(a.0,a.1.clone())
-    if b.0 != "" { body.push(b.0,b.1.clone()) }
+    body.push(a.0,a.1)
+    if b.0 != "" { body.push(b.0,b.1) }
     s.pages.agents.problem = ""
     s.issue("cowork/agentProfiles/$what",body.finish(),"","")
 }
@@ -241,7 +242,7 @@ fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let shown: u64 = 0
     for i in 0..a.profiles.len() {
         let h = a.profiles[i]
-        if h.folder != a.folder || !found_in(q,h.name,h.id,h.about) { continue }
+        if h.folder != a.folder || !found_in(q,[h.name.clone(),h.id.clone(),h.about.clone()]) { continue }
         if shown > 0 { hairline(mut v,"line-$i",p) }
         shown += 1
         helper_row(s,mut v,p,h,i)
@@ -267,7 +268,7 @@ priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: SavedHelper, i: u
     let about = if h.about.trim() == "" { "${role_name(h.role)} template · ${counted(h.tools.len(),"tool")} allowed" } else { h.about.clone() }
     let open = s.link == .Open
     item_row(mut v,p,h.key(),(h.name.clone(),about),marks,if h.fixed() { 200.0 } else { 330.0 }) { mut v =>
-        if !h.folder && !h.fixed() { switch(mut v,p,"here","Enable ${h.name} in workspace",!h.off_here,.Set(.Agents(.Here(h.id.clone(),h.off_here))),open) }
+        if !h.folder && !h.fixed() { limited_switch(mut v,p,"here","Enable ${h.name} in workspace",Flip { on: !h.off_here, can: open },.Set(.Agents(.Here(h.id.clone(),h.off_here)))) }
         if !h.fixed() { press(mut v,p,"edit","","Edit",.Soft,open,.Set(.Agents(.Edit(i)))) }
         press(mut v,p,"copy","copy",if h.folder { "Copy global" } else { "Copy local" },.Quiet,open,.Set(.Agents(.Copy(i))))
         press(mut v,p,"delete","trash-2","Delete",.Quiet,open && !h.fixed() && !h.built_in,
@@ -361,7 +362,7 @@ priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on:
             while at < all.len() {
                 v.row_ix(at,ui.Box {}) { mut v =>
                     for i in at..at+columns {
-                        if i < all.len() { check_box(mut v,inner,"tick-$i",all[i],on.contains(all[i]),true,make(all[i])) }
+                        if i < all.len() { check_box(mut v,inner,"tick-$i",all[i],Flip { on: on.contains(all[i]) },make(all[i])) }
                         else { v.col_ix(i,ui.Box { w: .Fill }) { mut v => nothing(mut v) } }
                     }
                 }

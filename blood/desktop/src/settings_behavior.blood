@@ -142,7 +142,7 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
         switch(mut v,p,"switch","Tools",s.tools && s.has_tools(),.Set(.Behavior(.Tools)))
     }
     setting(mut v,p,"mcp",Setting { title: "MCP tools", about: "Allow configured MCP servers. In ChatGPT Subscription/Codex hybrid mode, Cowork exposes these as dynamic tools while Codex keeps local shell, files, and web native." }) { mut v =>
-        switch(mut v,p,"switch","Enable MCP tools",s.defaults.mcp && s.has_mcp(),.Set(.Behavior(.Mcp)),open)
+        limited_switch(mut v,p,"switch","Enable MCP tools",Flip { on: s.defaults.mcp && s.has_mcp(), can: open },.Set(.Behavior(.Mcp)))
     }
     let yolo = s.pages.options.yolo
     setting(mut v,p,"yolo",Setting { title: "YOLO mode", about: "Never ask for approval and run shell commands outside the OS sandbox with full file and network access.", danger: yolo }) { mut v =>
@@ -152,10 +152,10 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
 
     section_header(mut v,p,"calls","Tool calling","Control deferred tool discovery, programmatic multi-tool execution, and native provider wire envelopes.",28.0) { mut v => nothing(mut v) }
     setting(mut v,p,"search",Setting { title: "Deferred tool search", about: "Keep non-core and MCP tool schemas out of the initial prompt and load them on demand when needed.", first: true }) { mut v =>
-        switch(mut v,p,"switch","Enable deferred tool search",s.defaults.tool_calls("deferredToolSearch"),.Set(.Behavior(.Search)),open)
+        limited_switch(mut v,p,"switch","Enable deferred tool search",Flip { on: s.defaults.tool_calls("deferredToolSearch"), can: open },.Set(.Behavior(.Search)))
     }
     setting(mut v,p,"code",Setting { title: "Programmatic tool calling (Code Mode)", about: "Allow the model to orchestrate multi-step tool pipelines in code instead of sequential round-trips." }) { mut v =>
-        switch(mut v,p,"switch","Enable programmatic tool calling",s.defaults.tool_calls("codeMode"),.Set(.Behavior(.Code)),open)
+        limited_switch(mut v,p,"switch","Enable programmatic tool calling",Flip { on: s.defaults.tool_calls("codeMode"), can: open },.Set(.Behavior(.Code)))
     }
     let strategy = string(get(s.defaults.config,"toolCalling"),"strategy")
     setting(mut v,p,"strategy",Setting { title: "Execution strategy", about: "Auto probes the active provider endpoint and uses native OpenAI, Anthropic, or Codex envelopes when supported, falling back cleanly to the Cowork harness.", wide: 230.0 }) { mut v =>
@@ -186,9 +186,9 @@ fn behavior_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     if !more { return }
     let name = if s.one_off { "Quick chat" } else { folder_name(s.root) }
     setting(mut v,p,"apart",Setting { title: "Configure settings per folder or chat", about: "When enabled, each folder or one-off chat can keep different provider, model, and behavior settings." }) { mut v =>
-        switch(mut v,p,"switch","Configure settings per folder or chat",apart,if apart {
+        limited_switch(mut v,p,"switch","Configure settings per folder or chat",Flip { on: apart, can: !apart || s.defaults.loaded },if apart {
             ask_first("Share settings everywhere","All folders and chats will be synced to the settings from \"$name\". This will overwrite provider, model, and behavior settings on other folders and chats.","Share settings",true,.Set(.Behavior(.ShareAll)))
-        } else { .Set(.Behavior(.PerFolder)) },!apart || s.defaults.loaded)
+        } else { .Set(.Behavior(.PerFolder)) })
     }
     if s.flag("workspaceLifecycle") {
         let starting = s.link == .Starting

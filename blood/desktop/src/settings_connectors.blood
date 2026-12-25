@@ -31,7 +31,7 @@ fn connectors_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     let q = s.pages.text("connector search")
     let found: Vec<u64> = []
-    for i in 0..o.list.len() { let c = o.list[i]; if found_in(q,c.name,"${source_name(c.source)}\n${c.kind}",c.line) { found.push(i) } }
+    for i in 0..o.list.len() { let c = o.list[i]; if found_in(q,[c.name.clone(),"${source_name(c.source)}\n${c.kind}",c.line.clone()]) { found.push(i) } }
     list_search(s,mut v,p,"connector search","Search connectors...",280.0,"${found.len()} of ${o.list.len()}")
     if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching connectors","No connectors matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
     for k in s.pages.rows_from("connectors",found.len())..s.pages.rows_to("connectors",found.len()) { connector_row(s,mut v,p,found[k]) }
@@ -64,7 +64,7 @@ priv fn connector_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
         }
         v.row("controls",ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: if below { 70.0 } else { 0.0 } } }) { mut v =>
             if c.wants_sign_in() { press(mut v,p,"sign-in","","Authenticate",.Soft,can,.Set(.Server(.SignIn(i)))) }
-            switch(mut v,p,"on","Enable ${c.name}",c.enabled,.Set(.Server(.Switch(i))),can)
+            limited_switch(mut v,p,"on","Enable ${c.name}",Flip { on: c.enabled, can },.Set(.Server(.Switch(i))))
             if c.editable() { press(mut v,p,"edit","","Edit",.Quiet,can,.Set(.Server(.Edit(i)))) }
         }
         v.end(move row)
@@ -202,7 +202,7 @@ fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
     let q = s.pages.text("app search")
     let only = s.pages.text("apps on") != ""
     let found: Vec<u64> = []
-    for i in 0..a.list.len() { let x = a.list[i]; if (x.enabled || !only) && found_in(q,x.name,x.id,x.about) { found.push(i) } }
+    for i in 0..a.list.len() { let x = a.list[i]; if (x.enabled || !only) && found_in(q,[x.name.clone(),x.id.clone(),x.about.clone()]) { found.push(i) } }
     list_search(s,mut v,p,"app search","Search connectors by name, id, or description",340.0,"")
     v.row("only",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
         switch(mut v,p,"switch","Enabled only",only,.Set(.Server(.OnlyOn)))
@@ -217,7 +217,7 @@ fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
         let link = safe_link(x.url)
         item_row(mut v,p,"app ${x.id}",(x.name.clone(),if x.about == "" { x.id.clone() } else { "${x.id}\n${x.about}" }),marks,44.0+if link { buttons_width(mut v,["Manage in ChatGPT"]) } else { 0.0 }) { mut v =>
             if link { press(mut v,p,"manage","","Manage in ChatGPT",.Quiet,true,.OpenUrl(x.url.clone())) }
-            switch(mut v,p,"on","Enable ${x.name}",x.enabled,.Set(.Server(.App(x.id.clone(),!x.enabled))),s.link == .Open && x.reachable && !s.busy_with(x.id))
+            limited_switch(mut v,p,"on","Enable ${x.name}",Flip { on: x.enabled, can: s.link == .Open && x.reachable && !s.busy_with(x.id) },.Set(.Server(.App(x.id.clone(),!x.enabled))))
         }
     }
     more_rows(s,mut v,p,"apps",found.len())

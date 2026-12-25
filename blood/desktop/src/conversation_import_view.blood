@@ -42,7 +42,7 @@ fn import_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn import_sources(i: ConversationImport, mut v: ui.View<Msg>, p: Paint, width: f32) {
     let can = !(i.stage is .Validating | .Applying)
     let boxes = if width < 380.0 { v.open_col("sources",ui.Box {}) } else { v.open_row("sources",ui.Box { gap: 14.0 }) }
-    for k in 0..i.sources.len() { check_box(mut v,p,"source-$k",i.sources[k].name,i.sources[k].enabled,can,.ConversationImport(.Source(k))) }
+    for k in 0..i.sources.len() { check_box(mut v,p,"source-$k",i.sources[k].name,Flip { on: i.sources[k].enabled, can },.ConversationImport(.Source(k))) }
     v.end(move boxes)
     if !i.sources.any(|src| src.enabled) { return }
     prose(mut v,"where","Cowork reads only exports inside this project. Copy them here first, then enter their paths.",p.dim)

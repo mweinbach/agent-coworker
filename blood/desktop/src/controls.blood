@@ -39,24 +39,32 @@ fn tile(mut v: ui.View<Msg>, p: Paint, key: str, name: str) {
 const LIVELY: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.12 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.12 } }
 const CALM: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.16, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.16, bounce: 0.0 } }
 
-/// An on and off switch. One that cannot change now is pale and takes no clicks.
-fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg, enabled: bool = true) {
+/// Whether a control is on, and whether it can change now.
+@derive(Copy)
+struct Flip { on: bool, can: bool = true }
+
+/// An on and off switch.
+fn switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) { limited_switch(mut v,p,key,label,Flip { on },move msg) }
+
+/// A switch that can be out of reach. Then it is pale and takes no clicks.
+fn limited_switch(mut v: ui.View<Msg>, p: Paint, key: str, label: str, state: Flip, move msg: Msg) {
+    let on = state.on
     let size = ui.Box.fixed(36.0,20.0)
-    size.style = faded(mut v,enabled)
-    let group = v.open_stack(key,size)
-    let at = v.spring("at",if on { 1.0 } else { 0.0 },if p.lively { LIVELY } else { CALM })
-    let track = v.style(ui.Style {
-        bg: .Some(ui.Color.over_srgb(p.edge_strong,p.strong,std.num.clamp(at,0.0,1.0))), hover_bg: if !enabled { .None } else { .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }) },
-        corners: .Capsule, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
-    })
-    if enabled { v.button_box("action",label,.Fill,.Fill,track,move msg); v.describe_switch(on) }
-    else { v.rect("action",ui.Box { h: .Fill, style: track }) }
-    v.row("overlay",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 2.0+16.0*at } }) { mut v =>
-        v.decorative()
-        let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), corners: .Circle })
-        v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+    size.style = faded(mut v,state.can)
+    v.stack(key,size) { mut v =>
+        let at = v.spring("at",if on { 1.0 } else { 0.0 },if p.lively { LIVELY } else { CALM })
+        let track = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.edge_strong,p.strong,std.num.clamp(at,0.0,1.0))), hover_bg: if !state.can { .None } else { .Some(if on { p.strong_hover } else { p.tint(p.faint,0.5) }) },
+            corners: .Capsule, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero(),
+        })
+        if state.can { v.button_box("action",label,.Fill,.Fill,track,move msg); v.describe_switch(on) }
+        else { v.rect("action",ui.Box { h: .Fill, style: track }) }
+        v.row("overlay",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 2.0+16.0*at } }) { mut v =>
+            v.decorative()
+            let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), corners: .Circle })
+            v.rect("knob",ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+        }
     }
-    v.end(move group)
 }
 
 priv fn faded(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId { v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.4 } }) }
@@ -82,30 +90,30 @@ fn segments(mut v: ui.View<Msg>, p: Paint, key: str, labels: [str], at: u64, pic
     let wide: f32 = 0.0
     for l in labels { wide = std.num.max(wide,v.measure_text(l,font(13.0,1))+28.0) }
     let even = wide*labels.len().to_f32() < std.num.min(560.0,page_width(v))
-    let group = v.open_stack(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, pad: ui.Insets.all(3.0) })
-    let chosen = ui.Style { bg: .Some(p.input), border: .Some(p.edge), border_w: 1.0, radius: 6.0 }
-    // Parts of one width let the mark slide between them.
-    if even {
-        let slide = v.spring("at",at.to_f32(),if p.lively { LIVELY } else { CALM })
-        v.row("mark",ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(0.0,slide*(wide+2.0)) } }) { mut v =>
-            v.decorative()
-            v.rect("chosen",ui.Box { w: .Fixed { pt: wide }, h: .Fill, style: v.style(chosen) })
+    v.stack(key,ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, style: frame, pad: ui.Insets.all(3.0) }) { mut v =>
+        let chosen = ui.Style { bg: .Some(p.input), border: .Some(p.edge), border_w: 1.0, radius: 6.0 }
+        // Parts of one width let the mark slide between them.
+        if even {
+            let slide = v.spring("at",at.to_f32(),if p.lively { LIVELY } else { CALM })
+            v.row("mark",ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max(0.0,slide*(wide+2.0)) } }) { mut v =>
+                v.decorative()
+                v.rect("chosen",ui.Box { w: .Fixed { pt: wide }, h: .Fill, style: v.style(chosen) })
+            }
+        }
+        v.row("parts",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+            for i in 0..labels.len() {
+                let on = i == at
+                let style = if on && !even { chosen } else { ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if on { .None } else { .Some(ui.Color.over_srgb(if p.dark { p.well } else { p.soft },p.text,0.06)) }, radius: 6.0 } }
+                style.color = .Some(if on { p.text } else { p.dim })
+                style.font = font(13.0,1)
+                style.text_trim = .Cap
+                style.text_align = .Some(.Center)
+                style.pad = ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0)
+                v.button_box("part-$i",labels[i],if even { .Fixed { pt: wide } } else { .Hug },.Fill,v.style(style),pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+            }
         }
     }
-    v.row("parts",ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { mut v =>
-        for i in 0..labels.len() {
-            let on = i == at
-            let style = if on && !even { chosen.clone() } else { ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if on { .None } else { .Some(ui.Color.over_srgb(if p.dark { p.well } else { p.soft },p.text,0.06)) }, radius: 6.0 } }
-            style.color = .Some(if on { p.text } else { p.dim })
-            style.font = font(13.0,1)
-            style.text_trim = .Cap
-            style.text_align = .Some(.Center)
-            style.pad = ui.Insets.xy(if even { 2.0 } else { 14.0 },0.0)
-            v.button_box("part-$i",labels[i],if even { .Fixed { pt: wide } } else { .Hug },.Fill,v.style(style),pick(i))
-            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
-        }
-    }
-    v.end(move group)
 }
 
 /// Running text of 14 points. One line is 20 high. The lines of a longer text are closer, because text on macOS is drawn

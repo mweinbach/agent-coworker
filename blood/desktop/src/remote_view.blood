@@ -137,7 +137,7 @@ priv fn phone_card(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, free: bool) 
             let j = (k+names.len()-1)%names.len()
             v.row("right-$j",ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 caption(mut v,"name",names[j],p.dim,14.0,0,true)
-                switch(mut v,p,"switch",names[j],d.permissions[j],.Remote(.Toggle(i,j)),free)
+                limited_switch(mut v,p,"switch",names[j],Flip { on: d.permissions[j], can: free },.Remote(.Toggle(i,j)))
             }
         }
     }

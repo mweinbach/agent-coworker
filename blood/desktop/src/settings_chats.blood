@@ -194,7 +194,7 @@ priv fn archived_list(s: State, mut v: ui.View<Msg>, p: Paint) {
     section_header(mut v,p,"header","Archived chats","Restore conversations back to the sidebar or permanently remove them.",0.0) { mut v => nothing(mut v) }
     let q = s.pages.text("archived search")
     let found: Vec<u64> = []
-    for i in 0..a.chats.len() { if found_in(q,a.chats[i].title,a.chats[i].id) { found.push(i) } }
+    for i in 0..a.chats.len() { if found_in(q,[a.chats[i].title.clone(),a.chats[i].id.clone()]) { found.push(i) } }
     v.row("find",ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(0.0,12.0) }) { mut v =>
         v.col("box",ui.Box { w: .Fill, max_w: 320.0 }) { mut v =>
             search_text(mut v,p,"search","Search archived titles...",q) { move value => .Set(.Type { name: "archived search", value: move value }) }

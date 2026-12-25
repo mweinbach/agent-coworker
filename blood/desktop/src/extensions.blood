@@ -106,7 +106,7 @@ fn State.read_markets(mut s: State) { if s.link == .Open && !s.asking("cowork/ma
 fn State.here(s: State, more: [(str,std.json.Value)]) -> std.json.Value {
     let o = std.json.object()
     if s.root != "" { o.push("cwd",loose.text(s.root)) }
-    for (key,value) in more { o.push(key,value.clone()) }
+    for (key,value) in more { o.push(key,value) }
     o.finish()
 }
 
@@ -119,7 +119,7 @@ fn Registry.detailed(x: Registry) -> Option<(Extension,u64)> {
     .None
 }
 
-fn place_name(folder: bool, plugin: bool) -> str { if folder { if plugin { "workspace" } else { "project" } } else if plugin { "user" } else { "global" } }
+fn Install.place(i: Install) -> str { if i.folder { if i.plugin { "workspace" } else { "project" } } else if i.plugin { "user" } else { "global" } }
 
 /// Asks the server to do `verb` to a plugin or skill.
 priv fn State.change_extension(mut s: State, plugin: bool, id: str, scope: str, verb: str) -> bool {
@@ -225,7 +225,7 @@ priv fn State.preview_install(mut s: State) {
     s.serial += 1
     let stamp = "${s.serial}"
     let sent = s.issue(if i.plugin { "cowork/plugins/install/preview" } else { "cowork/skills/install/preview" },
-        s.here([("sourceInput",loose.text(source)),("targetScope",loose.text(place_name(i.folder,i.plugin)))]),"",stamp)
+        s.here([("sourceInput",loose.text(source)),("targetScope",loose.text(i.place()))]),"",stamp)
     s.extensions.install = Install { plugin: i.plugin, folder: i.folder, asked: source, asked_folder: i.folder, stamp, busy: sent }
 }
 
@@ -246,7 +246,7 @@ fn State.install_ready(s: State) -> bool {
 priv fn State.confirm_install(mut s: State) {
     if !s.install_ready() || s.extensions.changing { return }
     let i = s.extensions.install
-    let fields: Vec<(str,std.json.Value)> = [("sourceInput",loose.text(i.asked)),("targetScope",loose.text(place_name(i.folder,i.plugin)))]
+    let fields: Vec<(str,std.json.Value)> = [("sourceInput",loose.text(i.asked)),("targetScope",loose.text(i.place()))]
     if !i.plugin { fields.push(("selectedSkillNames",loose.list(texts(i.chosen)))) }
     let method = if i.plugin { "cowork/plugins/install" } else { "cowork/skills/install" }
     s.extensions.install.problem = ""

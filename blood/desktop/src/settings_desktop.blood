@@ -8,7 +8,7 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     }
     setting(mut v,p,"icon",Setting { title: "Show quick chat icon", first: true,
         about: "Keep the compact popup available from the macOS menu bar or Windows/Linux system tray.",
-        meta: "Quick chat icon support is unavailable in this build." }) { mut v => switch(mut v,p,"icon","Show quick chat icon",false,.Dismiss,false) }
+        meta: "Quick chat icon support is unavailable in this build." }) { mut v => limited_switch(mut v,p,"icon","Show quick chat icon",Flip { on: false, can: false },.Dismiss) }
     setting(mut v,p,"shortcut-on",Setting { title: "Enable global shortcut", about: "Shortcut: ${chord_label(o.shortcut)}" }) { mut v =>
         switch(mut v,p,"shortcut","Enable quick chat shortcut",o.shortcut_on,.Set(.Shortcut(.Toggle)))
     }
@@ -44,12 +44,12 @@ fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
     let busy = s.preview.dirty
     setting(mut v,p,"canvas",Setting { title: "Canvas", about: "Edit documents alongside your conversation.", first: true,
         meta: if busy { "Save or discard your Canvas changes before turning it off." } else { "" } }) { mut v =>
-        switch(mut v,p,"canvas","Canvas",s.flag("canvas"),.Set(.Flag("canvas")),!busy)
+        limited_switch(mut v,p,"canvas","Canvas",Flip { on: s.flag("canvas"), can: !busy },.Set(.Flag("canvas")))
     }
     let shared = s.remote.host != ""
     setting(mut v,p,"remote",Setting { title: "Remote access", about: "Show the Remote access page in Settings. Start pairing there when you want to connect a phone.",
         meta: if shared { "Stop the current session in Remote access before hiding this page." } else { "" } }) { mut v =>
-        switch(mut v,p,"remote","Remote access",s.flag("remoteAccess") || shared,.Set(.Flag("remoteAccess")),!shared)
+        limited_switch(mut v,p,"remote","Remote access",Flip { on: s.flag("remoteAccess") || shared, can: !shared },.Set(.Flag("remoteAccess")))
     }
 
     section_header(mut v,p,"start","Projects","Cowork keeps the folder paths on this computer only. Drafts stay in memory.",28.0) { mut v => nothing(mut v) }

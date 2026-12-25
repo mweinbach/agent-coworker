@@ -221,7 +221,7 @@ priv fn server_config(o: Pages, d: ServerDraft) -> Result<std.json.Value,str> {
     let icon = o.text("server icon").trim()
     if icon != "" { out.push("icon",loose.text(icon)) }
     let before = get(d.base,"auth")
-    if d.kind == "stdio" { if same && !(before is .Null) { out.push("auth",before.clone()) } }
+    if d.kind == "stdio" { if same && !(before is .Null) { out.push("auth",before) } }
     else if d.auth == "none" { if !(before is .Null) { out.push("auth",loose.object([("type",loose.text("none"))])) } }
     else {
         let kept = if string(before,"type") == d.auth { before.clone() } else { std.json.Value.Null }

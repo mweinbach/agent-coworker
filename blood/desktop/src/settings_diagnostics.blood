@@ -96,10 +96,10 @@ priv fn large_output(s: State, mut v: ui.View<Msg>, p: Paint) {
     let name = "Save oversized tool output to scratch files"
     let flip = if on { loose.object([("toolOutputOverflowChars",.Null)]) } else { loose.object([("clearToolOutputOverflowChars",loose.flag(true))]) }
     setting(mut v,p,"save-output",Setting { title: name.clone(), about: "When enabled, oversized tool results are saved to disk instead of filling chat history." }) { mut v =>
-        switch(mut v,p,"save-output",name,on,.Set(.Overflow(flip.clone())),can)
+        limited_switch(mut v,p,"save-output",name,Flip { on, can },.Set(.Overflow(flip.clone())))
     }
     let active = loose.count_at(d.config,"toolOutputOverflowChars") ?? USUAL_OVERFLOW
-    let typed = std.num.parse_u64(s.pages.text("threshold").trim()) catch { _ => std.u64.MAX }
+    let typed = std.num.parse_u64(s.pages.text("threshold").trim()) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX }
     let fits = typed <= 4_294_967_295
     hairline(mut v,"threshold-line",p)
     v.col("spill",ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>

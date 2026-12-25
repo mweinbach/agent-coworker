@@ -116,7 +116,7 @@ fn transcript(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
                     if day != "" { day_mark(mut v,p,day) }
                     if row.is_step() { turn_activity(s,mut v,p,i,width); return }
                     let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
-                    message(s,row,i,mut v,p,Prose { width, key: move key })
+                    message(s,row,i,mut v,p,Prose { width, key: move key, far: s.feed.far_blocks(i) })
                 }
                 // The whole message is what the pointer is over, so that its buttons show. The wheel stops at the first handler.
                 v.on_input() { move e => transcript_event(move e,helper) }

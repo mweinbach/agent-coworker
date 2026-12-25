@@ -196,7 +196,7 @@ priv fn piece(mut v: ui.View<Msg>, p: Paint, key: str, s: Span, run: Piece, t: T
 }
 
 /// The room above a block.
-priv fn gap_before(b: Block, last: Block) -> f32 {
+fn gap_before(b: Block, last: Block) -> f32 {
     match b.kind {
         .Heading => match b.level { 1 => 28.0, 2 => 24.0, _ => 20.0 }
         .Item | .Check => if last.kind is .Item | .Check { 4.0 } else { 8.0 }
@@ -205,12 +205,14 @@ priv fn gap_before(b: Block, last: Block) -> f32 {
 }
 
 /// Where blocks stand. `live` is the end of a reply that is still being written.
-struct Prose { width: f32, key: RowKey, first: u64 = 0, live: bool = false }
+/// `far` has the heights of blocks that are out of sight and only take their room.
+struct Prose { width: f32, key: RowKey, first: u64 = 0, live: bool = false, far: Vec<f32> = [] }
 
 /// The blocks from `from` to `to`, below each other. Each has the key of its place in the message.
 fn prose(s: State, mut v: ui.View<Msg>, p: Paint, blocks: Vec<Block>, from: u64, to: u64, how: Prose, t: Type) {
     for i in from..to {
         if i > from { spacer(mut v,"gap-${how.first+i}",gap_before(blocks[i],blocks[i-1])) }
+        if i < how.far.len() && how.far[i] > 0.0 { v.col_ix(how.first+i,ui.Box { h: .Fixed { pt: how.far[i] } }) { mut v => nothing(mut v) }; continue }
         v.col_ix(how.first+i,ui.Box {}) { mut v => prose_block(s,mut v,p,blocks[i],how.first+i,how,t) }
     }
 }

@@ -89,3 +89,23 @@ test "code has a colour for each word, and comments go on in the next line" {
     for i in 0..rows.len() { assert std.text.join([one.text.clone() for one in rows[i]],"") == "let a = \"b\" /* one\n\ntwo */ f(a)".lines()[i] }
     assert tinted("plain words","text").is_empty()
 }
+
+test "a reply much taller than the page draws only what is near it, and scrolling brings the rest" {
+    provide { std.sys.Clock.Live } {
+        let s = State { active: "a", screen: .Chat }
+        s.feed = s.new_feed()
+        let text = std.text.join(["Part $i of the reply.\n\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n```" for i in 0..60],"\n\n")
+        s.feed.record("a","m",.Agent,"Cowork",text,"",true)
+        s.feed.settle()
+        let d = ChatWindow.new(mut s)
+        d.show(mut s)
+        let whole = s.feed.rows[0].drawn_h
+        assert whole > 4000.0 && s.feed.rows[0].heights.len() == 120
+        assert d.says("Part 59 of the reply.") && !d.says("Part 3 of the reply.")
+        assert d.w.node_count() < 1200
+        s.act(.Scroll(-100000.0))
+        d.show(mut s)
+        assert d.says("Part 3 of the reply.") && !d.says("Part 59 of the reply.")
+        assert std.f32.abs(s.feed.rows[0].drawn_h-whole) < 1.0
+    }
+}

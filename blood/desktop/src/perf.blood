@@ -226,7 +226,8 @@ priv fn Rig.time(mut r: Rig, mut t: Samples, step: |mut Rig| -> ()) -> bool need
     t.paints += r.paints-paints
     if r.gpu {
         let began = std.sys.Clock.now()
-        let _ = r.sh.present_offscreen(mut r.w,if drew { .Paint } else { .Idle },true)
+        // The window's loop draws nothing for a turn without changes.
+        if drew { let _ = r.sh.present_offscreen(mut r.w,.Paint,true) }
         t.gpu.push(std.sys.Clock.now()-began)
     }
     r.others()

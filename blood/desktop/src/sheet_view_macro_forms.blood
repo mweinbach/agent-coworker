@@ -1,0 +1,558 @@
+/// The open forms of a macro: what a person typed and moved that the macro doesn't know yet, and how each click and key gets to it.
+///
+/// `sheet_view_macro_form_view.blood` draws them.
+namespace desktop
+
+/// How many points of the window a point of a form takes. Text in forms is small, so this is more than in Excel.
+const FORM_SCALE: f32 = 1.5
+/// Milliseconds that a button is held before it steps again, and how often it does then.
+const FORM_HOLD: u64 = 400
+const FORM_AGAIN: u64 = 50
+/// Stands for the form where a control could be, as a control can have the number 0.
+const FORM_ITSELF: u32 = std.u32.MAX
+
+/// The text of a control while a person types in it. One with several lines is typed in `pane`.
+struct FormField {
+    line: ui.TextField = ui.TextField {},
+    pane: EditPane = EditPane { away: true },
+    /// Typed in `pane`: the fields of the library have one line, hide nothing, and don't tell where the caret is, which a key for
+    /// the code needs.
+    many: bool = false,
+    /// The last action about it.
+    sent: u64 = 0,
+    /// The selection that the macro knows, in its characters.
+    start: u64 = 0,
+    length: u64 = 0,
+}
+
+struct OpenForm {
+    view: macro_forms.FormView,
+    /// How far it is from the middle of the spreadsheet.
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    /// The place that the macro knows, in points of the form.
+    left: f32 = 0.0,
+    top: f32 = 0.0,
+    /// Where it was when the person took its title, and where the pointer was.
+    grab: Option<(f32,f32,f32,f32)> = .None,
+    fields: std.BTreeMap<u32,FormField> = std.BTreeMap.new(),
+    /// The combo box whose list is open, and where it is in the window.
+    list: Option<(u32,ui.Rect)> = .None,
+    /// How far lists are scrolled, in rows.
+    tops: std.BTreeMap<u32,f32> = std.BTreeMap.new(),
+    /// How far areas are scrolled, in points of the window.
+    areas: std.BTreeMap<u32,(f32,f32)> = std.BTreeMap.new(),
+}
+
+/// A button of a spin button or a scroll bar that is held down.
+@derive(Copy)
+struct FormHeld { form: u32, control: u32, up: bool, next: u64 }
+
+/// The thumb of a scroll bar that is dragged: the value and the place it started from, and what a point is worth.
+@derive(Copy)
+struct FormThumb { form: u32, control: u32, from: f64, at: f32, each: f64, last: i32 }
+
+/// What is pressed until the button of the mouse is let go.
+@derive(Copy)
+struct FormPress { form: u32, control: Option<u32>, button: i16, clicks: u32 }
+
+struct MacroForms {
+    screen: macro_forms.Screen = macro_forms.Screen.new(),
+    /// From back to front.
+    open: Vec<OpenForm> = [],
+    /// The number of the last action.
+    number: u64 = 0,
+    /// The last move of the pointer or of a thumb. The next one waits until this was answered.
+    moving: u64 = 0,
+    held: Option<FormHeld> = .None,
+    thumb: Option<FormThumb> = .None,
+    pressed: Option<FormPress> = .None,
+    /// Whether the last thing in a form was done with the keyboard, which shows where that is.
+    by_key: bool = false,
+    /// Actions that the macro may not have seen yet.
+    sent: Vec<macro_forms.Action> = [],
+}
+
+enum MacroFormDo {
+    Act { form: u32, control: Option<u32>, act: macro_forms.Act },
+    /// The mouse on a control or on the form itself. Its release is a click when it is still over that.
+    Press { form: u32, control: Option<u32>, button: i16, clicks: u32, x: f32, y: f32, mods: ui.Mods },
+    Release { form: u32, inside: bool, x: f32, y: f32, mods: ui.Mods },
+    Typed { form: u32, control: u32, change: ui.FieldChange },
+    Pane { form: u32, control: u32, what: PaneDo },
+    Focused { form: u32, control: u32 },
+    Key { form: u32, key: ui.KeyIn, mods: ui.Mods, text: str },
+    Mouse { form: u32, control: Option<u32>, what: macro_forms.Mouse, button: i16, x: f32, y: f32, mods: ui.Mods },
+    Grab { form: u32, x: f32, y: f32 }, Drag { form: u32, x: f32, y: f32 }, Drop(u32),
+    Hold { form: u32, control: u32, up: bool }, LetGo,
+    Thumb(FormThumb), Slide(f32), SlideEnd,
+    Open { form: u32, control: u32, at: ui.Rect }, CloseList(u32),
+    Row { form: u32, control: u32, row: u64, mods: ui.Mods, clicks: u32 },
+    /// Puts a row of a list on top.
+    Scroll { form: u32, control: u32, rows: f32, most: f32 },
+    /// Scrolls an area to a place.
+    Pan { form: u32, area: u32, x: f32, y: f32 },
+}
+
+/// Whether a person types into a control.
+fn is_typed(kind: vba_projects.ControlKind) -> bool {
+    match kind { .TextBox(_) => true, .ComboBox(list) => !list.is_drop_down_list, _ => false }
+}
+
+/// A line ends with two characters in a form, and with one in a field of this app.
+fn to_field(text: str) -> str { text.replace("\r\n","\n").replace("\r","\n") }
+fn from_field(text: str) -> str { text.replace("\n","\r\n") }
+
+/// The place in the text of a field for one that is counted in the characters of the form.
+fn field_place(text: str, count: u64) -> u64 {
+    let place: u64 = 0
+    let left = count
+    let was_return = false
+    for c in text.chars() {
+        // Return and line feed are one character in the field.
+        if was_return && c != '\n' { place += 1 }
+        if left == 0 { return place }
+        was_return = c == '\r'
+        if !was_return { place += utf8_len(c) }
+        left -= 1
+    }
+    if was_return { place+1 } else { place }
+}
+
+/// The other way around, for a place in `to_field(text)`.
+fn form_place(text: str, place: u64) -> u64 {
+    let count: u64 = 0
+    let passed: u64 = 0
+    let was_return = false
+    for c in text.chars() {
+        if was_return && c != '\n' { passed += 1 }
+        if passed >= place && !(was_return && c == '\n' && passed < place) { return count }
+        was_return = c == '\r'
+        if !was_return { passed += utf8_len(c) }
+        count += 1
+    }
+    count
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// Shows the text and the selection that the macro has.
+priv fn FormField.take(mut f: FormField, part: macro_forms.PartView) {
+    let text = part.control.value
+    let from = field_place(text,part.selection.start)
+    let to = field_place(text,part.selection.start+part.selection.length)
+    f.start = part.selection.start
+    f.length = part.selection.length
+    if f.many { f.pane.set(to_field(text)); f.pane.select(from,to); return }
+    f.line.set(to_field(text))
+    f.line.select(from,to)
+}
+
+priv fn FormField.text(f: FormField) -> str { if f.many { f.pane.text.clone() } else { f.line.value.clone() } }
+
+/// The selection as the macro counts it in `text`, which is what the field shows.
+priv fn FormField.chosen(f: FormField, text: str) -> (u64,u64) {
+    let (from,to) = if f.many { (f.pane.from(),f.pane.to()) } else { (f.line.selection.start(),f.line.selection.end()) }
+    let start = form_place(text,from)
+    (start,form_place(text,to)-start)
+}
+
+/// Takes over what the macro changed, and keeps what was typed since then.
+priv fn OpenForm.update(mut f: OpenForm, move view: macro_forms.FormView, seen: u64, chosen: Option<u32>) {
+    if (f.left != view.form.left || f.top != view.form.top) && f.grab.is_none() {
+        f.x += (view.form.left-f.left)*FORM_SCALE
+        f.y += (view.form.top-f.top)*FORM_SCALE
+        f.left = view.form.left
+        f.top = view.form.top
+    }
+    for part in view.parts {
+        if !is_typed(part.control.kind) { continue }
+        let many = part.wants.keys || (part.control.kind is .TextBox(box) && (box.is_multi_line || box.password_char.is_some()))
+        let field = f.fields.remove(part.id) ?? FormField { many, start: std.u64.MAX }
+        if field.many != many { field = FormField { many, start: std.u64.MAX } }
+        let same = field.text() == to_field(part.control.value)
+        if field.sent <= seen && (!same || field.start != part.selection.start || field.length != part.selection.length) { field.take(part) }
+        f.fields.insert(part.id,move field)
+    }
+    for id in f.fields.keys_cloned() { if view.part(id).is_none() { let _ = f.fields.remove(id) } }
+    if f.list is .Some(own) && view.part(own.0).is_none() { f.list = .None }
+    f.view = move view
+    // The person went on to another control since then.
+    if chosen.is_some() { f.view.focus = chosen }
+}
+
+fn form_key(form: u32) -> str { "macro-form-$form" }
+
+/// The keys of what has the keyboard in a form.
+priv fn OpenForm.focus(f: OpenForm) -> Vec<str> {
+    if f.view.focus is .Some(id) && f.fields.contains(id) { f.field_path(id) } else { ["window","macro-forms",form_key(f.view.id),"panel"] }
+}
+
+/// Whether Alt and a letter go to a control.
+fn OpenForm.has_letter(f: OpenForm, letter: u32) -> bool { f.view.parts.any({ part => part.control.accelerator is .Some(own) && lower_letter(own) == lower_letter(letter) }) }
+
+fn MacroForms.is_empty(f: MacroForms) -> bool { f.open.is_empty() }
+
+fn MacroForms.is_held(f: MacroForms) -> bool { f.held.is_some() }
+
+fn MacroForms.at(f: MacroForms, form: u32) -> Option<u64> {
+    for i in 0..f.open.len() { if f.open[i].view.id == form { return .Some(i) } }
+    .None
+}
+
+/// The keys of what gets the keyboard back after something else had it.
+fn MacroForms.focus(f: MacroForms) -> Option<Vec<str>> { if f.open.is_empty() { .None } else { .Some(f.open[f.open.len()-1].focus()) } }
+
+/// The first field in sight, when the form in front was given the keyboard as a whole: a person wants to type at once.
+fn MacroForms.first_field(f: MacroForms) -> Option<(u32,u32)> {
+    if f.open.is_empty() { return .None }
+    let view = f.open[f.open.len()-1].view
+    let at = view.part(view.focus ?? return .None) ?? return .None
+    if !view.is_modal || !(at.control.kind is .MultiPage(_)) { return .None }
+    let field = view.field_in(.None,0) ?? return .None
+    .Some((view.id,field))
+}
+
+priv fn macro_forms.FormView.field_in(f: macro_forms.FormView, parent: Option<u32>, depth: u32) -> Option<u32> {
+    if depth > FORM_DEPTH { return .None }
+    let ids = f.children(parent)
+    let open: Option<u64> = if f.part(parent ?? std.u32.MAX) is .Some(own) && own.control.kind is .MultiPage(book) { book.tabs.selected } else { .None }
+    for i in 0..ids.len() {
+        let .Some(part) = f.part(ids[i]) else { continue }
+        if !part.control.is_visible || !part.control.is_enabled || (part.control.kind is .Page(_) && open != .Some(i)) { continue }
+        if is_typed(part.control.kind) { return .Some(part.id) }
+        if f.field_in(.Some(part.id),depth+1) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// Shows the forms as they are now. Gives the keys of what gets the keyboard.
+fn MacroForms.take(mut f: MacroForms, content: str) -> Option<Vec<str>> {
+    let had = !f.open.is_empty()
+    let before = f.focus()
+    if !f.screen.take(content) { return .None }
+    let seen = f.screen.seen
+    let kept: Vec<macro_forms.Action> = []
+    for a in f.sent { if a.number > seen { kept.push(a.clone()) } }
+    f.sent = kept
+    let stay: Vec<OpenForm> = []
+    let old = std.mem.take(mut f.open)
+    for own in move old { if f.screen.form(own.view.id).is_some() { stay.push(move own) } }
+    f.open = stay
+    for view in f.screen.forms {
+        let at = f.at(view.id) ?? f.open.len()
+        let fresh = at == f.open.len()
+        if fresh { f.open.push(OpenForm { view: view.clone(), left: view.form.left, top: view.form.top }) }
+        for part in view.parts {
+            if !(part.control.kind is .ListBox(_)) || part.row.is_none() { continue }
+            let old: Option<u64> = if fresh { .None } else if f.open[at].view.part(part.id) is .Some(o) { o.row } else { .None }
+            if old != part.row { f.open[at].reveal(part,part.row ?? 0) }
+        }
+        let chosen: Option<u32> = .None
+        for a in f.sent { if a.form == view.id && a.act is .Focus { chosen = a.control } }
+        f.open[at].update(view.clone(),seen,chosen)
+    }
+    if f.open.is_empty() { return if had { .Some(["formula","text"]) } else { .None } }
+    let now = f.focus()
+    if now == before { .None } else { now }
+}
+
+/// How many whole rows a list box shows.
+fn list_rows(part: macro_forms.PartView) -> f32 {
+    let room = part.control.height*FORM_SCALE-4.0-(if part.heads.is_empty() { 0.0 } else { form_line(part.control.look) })
+    std.num.max(room/form_line(part.control.look),1.0)
+}
+
+/// Scrolls a list so that a row is in sight.
+priv fn OpenForm.reveal(mut f: OpenForm, part: macro_forms.PartView, row: u64) {
+    let shown = list_rows(part)
+    let top = f.tops.get_cloned(part.id) ?? 0.0
+    let at = row.to_f32()
+    f.tops.insert(part.id,if at < top { at } else if at+1.0 > top+shown { at+1.0-shown } else { top })
+}
+
+/// The actions after the last one that the code took.
+fn MacroForms.left_after(mut f: MacroForms, taken: u64) -> Vec<MacroDue> {
+    let out: Vec<MacroDue> = []
+    for a in std.mem.take(mut f.sent) { if a.number > taken { out.push(MacroDue { what: .Form(a.clone()), kind: .Other("a form") }) } }
+    out
+}
+
+/// Tells the macro what a person did. Gives the number of the action.
+fn State.act_on_form(mut s: State, form: u32, control: Option<u32>, move act: macro_forms.Act) -> u64 {
+    s.sheet.macros.forms.number += 1
+    let number = s.sheet.macros.forms.number
+    let action = macro_forms.Action { number, form, control, act }
+    if s.sheet.macros.run is .Some(run) && run.what.is_none() {
+        let at = run.number
+        let now = s.macros.now
+        // The person is busy with the form, so nothing covers it at once.
+        s.sheet.macros.with_run { mut own => if own.waits { own.waits = false; own.since = now; own.quiet = MACRO_QUIET } }
+        s.sheet.macros.forms.sent.push(action.clone())
+        s.tell_run(.Act { run: at, action })
+    } else { s.sheet.macros.next.push(MacroDue { what: .Form(action), kind: .Other("a form") }) }
+    number
+}
+
+/// The person typed into a control.
+priv fn State.form_typed(mut s: State, at: u64, control: u32) {
+    let form = s.sheet.macros.forms.open[at].view.id
+    let .Some(field) = s.sheet.macros.forms.open[at].fields.get_view(control) else { return }
+    let text = from_field(field.text())
+    let (start,length) = field.chosen(text)
+    let number = s.act_on_form(form,.Some(control),.Text { text, start, length })
+    s.note_sent(at,control,number,start,length)
+}
+
+priv fn State.note_sent(mut s: State, at: u64, control: u32, number: u64, start: u64, length: u64) {
+    let .Some(field) = s.sheet.macros.forms.open[at].fields.remove(control) else { return }
+    field.sent = number
+    field.start = start
+    field.length = length
+    s.sheet.macros.forms.open[at].fields.insert(control,move field)
+}
+
+/// Tells the macro what is selected in a text before it gets a key for it.
+priv fn State.form_select(mut s: State, at: u64, control: u32) {
+    let open = s.sheet.macros.forms.open[at]
+    let .Some(part) = open.view.part(control) else { return }
+    let .Some(field) = open.fields.get_view(control) else { return }
+    let shown = field.text()
+    let (start,length) = field.chosen(if shown == to_field(part.control.value) { part.control.value.clone() } else { from_field(shown) })
+    if start == field.start && length == field.length { return }
+    let form = open.view.id
+    let number = s.act_on_form(form,.Some(control),.Select { start, length })
+    s.note_sent(at,control,number,start,length)
+}
+
+/// Brings a form to the front, but never over one that has to be answered first.
+priv fn MacroForms.raise(mut f: MacroForms, at: u64) -> u64 {
+    let own = f.open.remove(at) ?? return at
+    let front = f.open.len()
+    if !own.view.is_modal { while front > 0 && f.open[front-1].view.is_modal { front -= 1 } }
+    f.open.insert(front,move own) ?? return at
+    front
+}
+
+fn shift_of(mods: ui.Mods) -> i16 { (if mods.shift { 1 } else { 0 })+(if mods.ctrl || mods.cmd { 2 } else { 0 })+(if mods.opt { 4 } else { 0 }) }
+
+/// The number that Windows has for the key that types a letter on a usual keyboard.
+fn letter_code(c: u32) -> i32 {
+    if c >= 'a' && c <= 'z' { return (c-32).to_i32() }
+    if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' { return c.to_i32() }
+    match c {
+        ')' => 48, '!' => 49, '@' => 50, '#' => 51, '$' => 52, '%' => 53, '^' => 54, '&' => 55, '*' => 56, '(' => 57
+        ';' | ':' => 186, '=' | '+' => 187, ',' | '<' => 188, '-' | '_' => 189, '.' | '>' => 190, '/' | '?' => 191, '`' | '~' => 192
+        '[' | '{' => 219, '\\' | '|' => 220, ']' | '}' => 221, '\'' | '"' => 222
+        // Windows says this for letters that no key types alone.
+        _ => 231
+    }
+}
+
+fn first_char(text: str) -> Option<u32> {
+    for c in text.chars() { return .Some(c) }
+    .None
+}
+
+fn form_press(key: ui.KeyIn, mods: ui.Mods, text: str) -> Option<macro_forms.Press> {
+    let letter: Option<u32> = .None
+    let code: i32 = match key {
+        .Backspace => 8, .Tab => 9, .Enter => 13, .Escape => 27, .PageUp => 33, .PageDown => 34, .End => 35, .Home => 36
+        .Left => 37, .Up => 38, .Right => 39, .Down => 40, .Insert => 45, .Delete => 46
+        .F { n } => 111+n.to_i32()
+        .Space => { letter = .Some(' '); 32 }
+        .Char { ch } => {
+            let typed = first_char(text) ?? ch
+            if text != "" { letter = .Some(typed) }
+            letter_code(typed)
+        }
+        _ => return .None
+    }
+    .Some(macro_forms.Press { code, shift: shift_of(mods), letter })
+}
+
+/// Whether a key that is pressed in a field also goes to the macro, and doesn't stay with the field.
+fn form_takes_key(part: macro_forms.PartView, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Tab | .Enter | .Escape { return true }
+    if part.control.kind is .ComboBox(_) && key is .Up | .Down { return true }
+    part.wants.keys && !mods.cmd && !mods.ctrl && key is .Backspace | .Delete
+}
+
+priv fn State.form_key(mut s: State, form: u32, key: ui.KeyIn, mods: ui.Mods, text: str) {
+    let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+    if s.sheet.macros.forms.open[at].list.is_some() && key is .Escape | .Enter { s.sheet.macros.forms.open[at].list = .None; return }
+    let open = s.sheet.macros.forms.open[at]
+    if mods.opt && key is .Char { ch } {
+        for part in open.view.parts {
+            if part.control.accelerator is .Some(own) && lower_letter(own) == lower_letter(ch) { let _ = s.act_on_form(form,.None,.Letter(own)); return }
+        }
+    }
+    let .Some(press) = form_press(key,mods,text) else { return }
+    let control = open.view.focus
+    if control is .Some(id) && open.fields.contains(id) { s.form_select(at,id) }
+    let _ = s.act_on_form(form,control,.Key(press))
+}
+
+priv fn lower_letter(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c+32 } else { c } }
+
+priv fn mouse_act(what: macro_forms.Mouse, button: i16, x: f32, y: f32, mods: ui.Mods) -> macro_forms.MouseAct { macro_forms.MouseAct { what, button, shift: shift_of(mods), x: x/FORM_SCALE, y: y/FORM_SCALE } }
+
+priv fn OpenForm.wants_mouse(f: OpenForm, control: Option<u32>) -> bool { control is .Some(id) && f.view.part(id) is .Some(part) && part.wants.mouse }
+
+priv fn OpenForm.is_locked(f: OpenForm, control: u32) -> bool { f.view.part(control) is .Some(part) && part.control.is_locked }
+
+fn to_i32_near(n: i64) -> i32 { std.num.clamp(n,std.i32.MIN.to_i64(),std.i32.MAX.to_i64()).to_i32() }
+
+fn State.form_do(mut s: State, move what: MacroFormDo) {
+    let limit = (s.sheet.size.w/2.0,s.sheet.size.h/2.0)
+    match move what {
+        .Act { form, control, act } => { let _ = s.act_on_form(form,control,move act) }
+        .Press { form, control, button, clicks, x, y, mods } => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let now = s.sheet.macros.forms.raise(at)
+            s.sheet.macros.forms.by_key = false
+            s.sheet.macros.forms.pressed = .Some(FormPress { form, control, button, clicks })
+            if s.sheet.macros.forms.open[now].wants_mouse(control) { let _ = s.act_on_form(form,control,.Mouse(mouse_act(.Down,button,x,y,mods))) }
+        }
+        .Release { form, inside, x, y, mods } => {
+            let .Some(own) = std.mem.replace(mut s.sheet.macros.forms.pressed,.None) else { return }
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            if own.form != form { return }
+            // The code hears of the press and the release besides the click.
+            if s.sheet.macros.forms.open[at].wants_mouse(own.control) { let _ = s.act_on_form(form,own.control,.Mouse(mouse_act(.Up,own.button,x,y,mods))) }
+            if inside && own.button == 1 {
+                let _ = s.act_on_form(form,own.control,.Click)
+                if own.clicks == 2 { let _ = s.act_on_form(form,own.control,.DoubleClick) }
+            }
+            s.sheet.focus_on = s.sheet.macros.forms.focus() ?? []
+        }
+        .Typed { form, control, change } => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let .Some(field) = s.sheet.macros.forms.open[at].fields.remove(control) else { return }
+            let before = field.line.value.clone()
+            let _ = field.line.apply_change(change)
+            let changed = field.line.value != before
+            if changed && s.sheet.macros.forms.open[at].is_locked(control) { field.line.set(before); changed = false }
+            s.sheet.macros.forms.open[at].fields.insert(control,move field)
+            if changed { s.form_typed(at,control) }
+        }
+        .Pane { form, control, what: own } => {
+            if own is .Paste { .. } { s.sheet.macros.paste = .Some(.Form { form, control }) }
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let .Some(field) = s.sheet.macros.forms.open[at].fields.remove(control) else { return }
+            let before = field.pane.text.clone()
+            let copied = field.pane.act(move own)
+            let changed = field.pane.text != before
+            if changed && s.sheet.macros.forms.open[at].is_locked(control) { field.pane.set(before); changed = false }
+            s.sheet.macros.forms.open[at].fields.insert(control,move field)
+            if copied != "" { s.copy_request = .Some(copied) }
+            if changed { s.form_typed(at,control) }
+        }
+        .Focused { form, control } => {
+            s.sheet.macros.forms.by_key = false
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let now = s.sheet.macros.forms.raise(at)
+            if s.sheet.macros.forms.open[now].view.focus == .Some(control) { return }
+            s.sheet.macros.forms.open[now].view.focus = .Some(control)
+            let _ = s.act_on_form(form,.Some(control),.Focus)
+            s.sheet.focus_on = s.sheet.macros.forms.focus() ?? []
+        }
+        .Key { form, key, mods, text } => { s.sheet.macros.forms.by_key = true; s.form_key(form,key,mods,text) }
+        .Mouse { form, control, what: act, button, x, y, mods } => {
+            let moves = act is .Move
+            if moves && s.sheet.macros.forms.moving > s.sheet.macros.forms.screen.seen { return }
+            let number = s.act_on_form(form,control,.Mouse(mouse_act(act,button,x,y,mods)))
+            if moves { s.sheet.macros.forms.moving = number }
+        }
+        .Grab { form, x, y } => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let now = s.sheet.macros.forms.raise(at)
+            let open = s.sheet.macros.forms.open[now]
+            let grab = (open.x,open.y,x,y)
+            s.sheet.macros.forms.open[now].grab = .Some(grab)
+        }
+        .Drag { form, x, y } => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let .Some(grab) = s.sheet.macros.forms.open[at].grab else { return }
+            // The title stays in reach.
+            s.sheet.macros.forms.open[at].x = std.num.clamp(grab.0+x-grab.2,-limit.0,limit.0)
+            s.sheet.macros.forms.open[at].y = std.num.clamp(grab.1+y-grab.3,-limit.1,limit.1)
+        }
+        .Drop(form) => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            let .Some(grab) = std.mem.replace(mut s.sheet.macros.forms.open[at].grab,.None) else { return }
+            let open = s.sheet.macros.forms.open[at]
+            let (dx,dy) = (open.x-grab.0,open.y-grab.1)
+            if dx == 0.0 && dy == 0.0 { return }
+            let (left,top) = (open.left+dx/FORM_SCALE,open.top+dy/FORM_SCALE)
+            s.sheet.macros.forms.open[at].left = left
+            s.sheet.macros.forms.open[at].top = top
+            let _ = s.act_on_form(form,.None,.Move { left, top })
+        }
+        .Hold { form, control, up } => {
+            let _ = s.act_on_form(form,.Some(control),.Step { is_up: up })
+            s.sheet.macros.forms.held = .Some(FormHeld { form, control, up, next: s.macros.now+FORM_HOLD })
+        }
+        .LetGo => s.sheet.macros.forms.held = .None
+        .Thumb(thumb) => s.sheet.macros.forms.thumb = .Some(thumb)
+        .Slide(to) => {
+            let .Some(old) = s.sheet.macros.forms.thumb else { return }
+            let t = FormThumb { last: to_i32_near(std.num.clamp(std.f64.round(old.from+(to-old.at).to_f64()*old.each),-4e9,4e9).to_i64()), ..old }
+            s.sheet.macros.forms.thumb = .Some(t)
+            if s.sheet.macros.forms.moving > s.sheet.macros.forms.screen.seen { return }
+            s.sheet.macros.forms.moving = s.act_on_form(t.form,.Some(t.control),.Slide { value: t.last, is_moving: true })
+        }
+        .SlideEnd => {
+            let .Some(t) = std.mem.replace(mut s.sheet.macros.forms.thumb,.None) else { return }
+            s.sheet.macros.forms.moving = s.act_on_form(t.form,.Some(t.control),.Slide { value: t.last, is_moving: false })
+        }
+        .Open { form, control, at: place } => {
+            let _ = s.act_on_form(form,.Some(control),.Open)
+            if s.sheet.macros.forms.at(form) is .Some(at) { s.sheet.macros.forms.open[at].list = .Some((control,place)) }
+        }
+        .CloseList(form) => {
+            if s.sheet.macros.forms.at(form) is .Some(at) { s.sheet.macros.forms.open[at].list = .None }
+            s.sheet.focus_on = s.sheet.macros.forms.focus() ?? []
+        }
+        .Row { form, control, row, mods, clicks } => {
+            s.sheet.macros.forms.by_key = false
+            s.choose_row(form,control,row,mods)
+            if clicks == 2 { let _ = s.act_on_form(form,.Some(control),.DoubleClick) }
+        }
+        .Scroll { form, control, rows, most } => {
+            let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+            s.sheet.macros.forms.open[at].tops.insert(control,std.num.clamp(rows,0.0,std.num.max(most,0.0)))
+        }
+        .Pan { form, area, x, y } => if s.sheet.macros.forms.at(form) is .Some(at) { s.sheet.macros.forms.open[at].areas.insert(area,(x,y)) }
+    }
+}
+
+/// Chooses a row of a list with a click.
+priv fn State.choose_row(mut s: State, form: u32, control: u32, row: u64, mods: ui.Mods) {
+    let .Some(at) = s.sheet.macros.forms.at(form) else { return }
+    let .Some(part) = s.sheet.macros.forms.open[at].view.part(control) else { return }
+    let .ListBox(list) = part.control.kind else {
+        let _ = s.act_on_form(form,.Some(control),.Choose(.Some(row)))
+        s.sheet.macros.forms.open[at].list = .None
+        s.sheet.focus_on = s.sheet.macros.forms.focus() ?? []
+        return
+    }
+    if list.multi_select is .Single { let _ = s.act_on_form(form,.Some(control),.Choose(.Some(row))); return }
+    let rows: Vec<u64> = []
+    if list.multi_select is .Extended && mods.shift {
+        let from = part.row ?? row
+        for r in std.num.min(from,row)..=std.num.max(from,row) { rows.push(r) }
+    } else if list.multi_select is .Extended && !mods.cmd && !mods.ctrl { rows.push(row) }
+    else {
+        for r in 0..part.rows.len() { if (part.chosen.get(r) ?? false) != (r == row) { rows.push(r) } }
+    }
+    let _ = s.act_on_form(form,.Some(control),.ChooseMany { rows, row })
+}
+
+/// Goes on with a button that is held.
+fn State.hold_spinner(mut s: State) {
+    let .Some(held) = s.sheet.macros.forms.held else { return }
+    if s.macros.now < held.next || s.sheet.macros.forms.screen.seen < s.sheet.macros.forms.number { return }
+    let _ = s.act_on_form(held.form,.Some(held.control),.Step { is_up: held.up })
+    s.sheet.macros.forms.held = .Some(FormHeld { next: s.macros.now+FORM_AGAIN, ..held })
+}

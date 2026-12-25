@@ -527,7 +527,12 @@ priv fn Rig.play_previews(mut r: Rig, mut t: Samples) needs { PerfHost } {
     let _ = r.rest()
     if r.d.main.open_path() != table { r.problem = "The table did not open. ${r.d.main.error}"; return }
     let (x,y) = r.file_place()
-    for i in 0..16 { let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: if i < 8 { 180.0 } else { -180.0 } }) } }
+    let far = 0.0
+    for i in 0..16 {
+        let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: if i < 8 { 180.0 } else { -180.0 } }) }
+        far = std.f64.max(far,r.d.main.sheet.scroll_y)
+    }
+    if far < 1000.0 { r.problem = "The table did not scroll."; return }
     for i in 0..8 { let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: 0.0, dx: if i < 4 { 240.0 } else { -240.0 } }) } }
     let deck = std.path.join(PERF_ROOT,"perf_deck.pptx")
     let _ = r.time(mut t) { mut r => r.act(.ViewFile(deck.clone())) }
@@ -549,7 +554,8 @@ priv fn Rig.play_previews(mut r: Rig, mut t: Samples) needs { PerfHost } {
 priv fn Rig.file_place(mut r: Rig) -> (f32,f32) { (r.size.w-300.0,r.size.h*0.55) }
 
 priv fn read_perf_table(path: str, stamp: u64) -> Completion {
-    .Document { stamp, result: try document(path,std.bytes.of_str(perf_table())) }
+    let file = SheetBytes { path: path.clone(), bytes: std.bytes.of_str(perf_table()), version: protocol.FileVersion { modified_at_ms: 0.0, change_time_ms: 0.0, size: 0, fingerprint: "table" }, can_write: true }
+    .Sheet { stamp, result: provide { drawing_fonts.FontFiles.Nothing } { try open_sheet(move file,workbooks.Clock {},[],office_files.Progress.new()) } }
 }
 
 priv fn perf_chat(i: u64) -> str { "th-perf-$i" }

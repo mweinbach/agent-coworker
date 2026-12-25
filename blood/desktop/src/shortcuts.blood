@@ -62,7 +62,7 @@ fn shell_keys(s: State, mut v: ui.View<Msg>, f: Frame) {
     else if s.error != "" || s.info != "" { v.key(.Escape,ui.Mods {},.Dismiss) }
     else if s.showing_slides() { v.key(.Escape,ui.Mods {},.Slides(.File(.Escape))) }
     else if s.file_shown() && ((s.pdf_open() && s.pdf.doc[0].has_open()) || (s.text_open() && s.preview.text.has_open())) {}
-    else if s.screen == .Preview { v.key(.Escape,ui.Mods {},if s.preview.layout.is_some() { .ReturnToEditor } else { .Rail(.Restore) }) }
+    else if s.screen == .Preview { v.key(.Escape,ui.Mods {},.Rail(.Restore)) }
     else if s.screen != .Chat { v.key(.Escape,ui.Mods {},.Navigate(.Chat)) }
 }
 

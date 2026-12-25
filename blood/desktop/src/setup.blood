@@ -50,7 +50,7 @@ fn Setup.saved(setup: Setup) -> std.json.Value {
 fn State.start_setup(mut s: State, providers_only: bool = false) {
     if s.mode != .Main { s.error = "Open the main window to restart setup."; return }
     if s.running != "" || s.waiting || s.starting || s.prompt.is_some() || s.pending_auth
-        || s.backups.writing() || s.saving.is_some() || s.pending_file_changes() {
+        || s.backups.writing() || s.pending_file_changes() {
         s.error = "Finish the current action or save your changes before restarting setup."
         return
     }

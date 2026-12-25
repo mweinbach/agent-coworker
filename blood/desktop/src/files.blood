@@ -1,5 +1,6 @@
 /// Workspace paths returned by the server are labels, not local filesystem
-/// capabilities. List, read and preview only through the authenticated sidecar.
+/// capabilities. List, read and preview only through the authenticated sidecar. Workbooks are read here, as they can be
+/// larger than what the sidecar sends, after the same check of the resolved path.
 /// Save a copy uses a destination selected separately in an OS panel.
 namespace desktop
 
@@ -86,6 +87,13 @@ priv fn most_bytes(path: str) -> u64 { if format(path) == .Pdf || is_word_file(p
 
 fn State.fetch_file(mut s: State, full: str) {
     if s.pending.len() >= 64 || !s.can_read_files(true) || !allowed(s.root,full) { return }
+    if is_sheet_path(full) {
+        s.serial += 1
+        s.browser.stamp = s.serial
+        s.browser.busy = true
+        s.effects.push(.ReadSheet { path: full.clone(), stamp: s.serial })
+        return
+    }
     let encoded = ""
     std.url.encode_component(mut encoded,full)
     s.serial += 1

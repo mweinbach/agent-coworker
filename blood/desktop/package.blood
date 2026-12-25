@@ -9,10 +9,12 @@ Package {
         Dep { name: "pdf_tools", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "tool_core", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sheet_model" }
-        Dep { name: "sheet_parts" }
+        Dep { name: "sheet_files" }
+        Dep { name: "sheet_layout" }
+        Dep { name: "sheet_older" }
+        Dep { name: "spreadsheet_files", caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
         Dep { name: "updater", caps: [.Fs] }
         Dep { name: "svg" }
-        Dep { name: "office_previews" }
         Dep { name: "doc_edit" }
         Dep { name: "doc_files" }
         Dep { name: "doc_layout" }
@@ -34,6 +36,10 @@ Package {
         Dep { name: "drawing_text" }
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_macros" }
+        Dep { name: "macro_forms" }
+        Dep { name: "vba" }
+        Dep { name: "vba_projects" }
         Dep { name: "office_files" }
         Dep { name: "office_html" }
         Dep { name: "image" }

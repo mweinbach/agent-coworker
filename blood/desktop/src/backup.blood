@@ -149,7 +149,7 @@ priv fn State.choose_backup(mut s: State, at: Option<u64>) {
 }
 
 fn State.backup_action(mut s: State, move action: BackupAction) {
-    if !s.backup_page() || s.link != .Open || s.reconnect || s.verifying_exit || s.discard_requested || s.backups.writing() { return }
+    if !s.backup_page() || s.link != .Open || s.reconnect || s.verifying_exit || s.backups.writing() { return }
     if action is .Refresh { s.read_backups(); return }
     if s.backups.root != s.root { s.backups.review = .None; return }
     let revision = s.backups.revision
@@ -238,10 +238,10 @@ priv fn State.issue_backup(mut s: State, op: BackupOp, key: BackupKey) {
             // if the server disconnects after committing the restore.
             s.browser = Browser {}
             s.close_all_pages()
-            s.chrome.parked.clear()
-            s.preview = Document {}
             s.drop_all_slides()
-            s.edit.set("")
+            // The editor of workbooks sees by itself that its file changed.
+            for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.sheet.is_none() { let _ = s.chrome.parked.remove(path) } }
+            if !s.sheet.is_open() { s.preview = Document {}; }
         }
     }
 }

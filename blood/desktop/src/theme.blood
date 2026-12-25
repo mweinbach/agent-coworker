@@ -80,6 +80,9 @@ fn Paint.on(p: Paint, surface: ui.Color) -> Paint {
     }
 }
 
+/// The light colours, for what somebody made for a light page.
+fn Paint.light(p: Paint) -> Paint { let raw = washes(false,p.shade,p.contrast); raw.on(raw.popup) }
+
 priv fn mixed(surface: ui.Color, c: ui.Color) -> ui.Color { ui.Color.over_srgb(surface,c.with_alpha(1.0),c.a) }
 
 /// `ink` thinned over the surface, for the fill below a word of that colour.
@@ -133,6 +136,13 @@ fn line(mut v: ui.View<Msg>, label: str, ink: ui.Color, size: f32 = 14.0, face: 
 fn paragraph(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32 = 14.0, face: u8 = 0) {
     let style = label_style(mut v,ink,size,face)
     v.text_box(key,body,.Fill,.Hug,style)
+}
+
+/// A paragraph whose lines are `pitch` apart, cut at `wide` here: the library paints lines closer than it lays them out.
+fn lines_of(mut v: ui.View<Msg>, key: str, body: str, ink: ui.Color, size: f32, pitch: f32, wide: f32) {
+    if body.len() > 4000 { paragraph(mut v,key,body,ink,size); return }
+    let lines = wrapped_lines(mut v,body,font(size,0),wide,200)
+    v.col(key,ui.Box {}) { mut v => for i in 0..lines.len() { v.row_at("line",i,ui.Box { h: .Fixed { pt: pitch }, align: .Center }) { mut v => caption(mut v,"words",if lines[i] == "" { " " } else { lines[i].clone() },ink,size,0,true) } } }
 }
 
 fn fill(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg) }) }

@@ -1,0 +1,90 @@
+/// The small controls of the spreadsheet editor, with the sizes of `ToolbarButton`, `FilledInput` and the small buttons in Rust.
+namespace desktop
+
+const SHEET_TOOL: f32 = 28.0
+const FILLED_FIELD: f32 = 32.0
+
+/// Ink for what can't be used right now.
+fn sheet_off_ink(p: Paint, ink: ui.Color) -> ui.Color { p.tint(ink,0.5) }
+
+/// Whether a control is on or open, and whether it can be used now.
+@derive(Copy)
+struct ToolLook { on: bool = false, usable: bool = true }
+
+/// A square button with an icon. One that is `on` keeps the wash of a pressed one.
+fn sheet_tool(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, press: ToolLook, move msg: Msg) {
+    if !press.usable {
+        v.row(key,ui.Box { w: .Fixed { pt: SHEET_TOOL }, h: .Fixed { pt: SHEET_TOOL }, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,18.0,sheet_off_ink(p,p.text))
+        }
+        return
+    }
+    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    v.stack(key,ui.Box.fixed(SHEET_TOOL,SHEET_TOOL)) { mut v =>
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        v.col("overlay",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            symbol(mut v,"icon",name,18.0,p.text)
+        }
+    }
+}
+
+/// A square button that opens a menu below it.
+@inline
+fn sheet_tool_menu(mut v: ui.View<Msg>, p: Paint, s: State, key: str, name: str, label: str, usable: bool, items: || -> Vec<MenuItem>) {
+    sheet_tool(mut v,p,key,name,label,ToolLook { on: s.popup.key == key, usable },.Popup(.Close))
+    if usable { opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } } }
+}
+
+/// A quiet button with a word and an arrow, which opens a menu below it.
+@inline
+fn small_choice(mut v: ui.View<Msg>, p: Paint, s: State, key: str, word: str, usable: bool, items: || -> Vec<MenuItem>) {
+    small_opener(mut v,p,key,word,ToolLook { on: s.popup.key == key, usable })
+    if usable { opens_popup(mut v) { at => Popup { key: key.clone(), at, items: items() } } }
+}
+
+/// The button of `small_choice`, for what opens something else than a menu.
+fn small_opener(mut v: ui.View<Msg>, p: Paint, key: str, word: str, press: ToolLook) {
+    let ink = if press.usable { p.dim } else { sheet_off_ink(p,p.dim) }
+    let style = v.style(ui.Style { bg: .Some(if press.on { p.select } else { ui.Color.clear() }), hover_bg: .Some(if press.usable { p.hover } else { ui.Color.clear() }), pressed_bg: .Some(p.pressed), radius: 7.0 })
+    v.row(key,ui.Box { w: .Hug, h: .Fixed { pt: Size.Small.height() }, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        if press.usable { v.on_click(.Popup(.Close)) }
+        caption(mut v,"word",word,ink,12.0,0,false)
+        symbol(mut v,"arrow","chevron-down",14.0,ink)
+    }
+    v.describe(if press.on { ui.EXPANDED } else { 0u8 },"")
+}
+
+/// A field that is only a soft fill until it is typed in.
+fn filled_field(mut v: ui.View<Msg>, p: Paint, label: str, hint: str, field: ui.TextField, focused: bool, send: |move ui.FieldChange| -> SheetAction) {
+    let empty = field.value == ""
+    let style = v.style(ui.Style {
+        bg: .Some(if focused { p.input } else { p.soft }), color: .Some(if empty { p.dim } else { p.text }), caret_ink: .Some(p.accent), radius: 8.0,
+        border: .Some(if focused { p.accent } else { ui.Color.clear() }), border_w: 1.5, font: font(14.0,0), pad: ui.Insets.xy(10.0,4.0),
+    })
+    v.text_field("text",if empty { hint } else { label },field,ui.FieldSpec { h: .Fixed { pt: FILLED_FIELD }, style, font: .Some(font(14.0,0)) }) { move change => .Sheet(send(move change)) }
+}
+
+/// A wide field that shows an answer and opens a menu with others.
+fn filled_choice(mut v: ui.View<Msg>, p: Paint, key: str, value: str, press: ToolLook) {
+    let style = v.style(ui.Style { bg: .Some(if press.on { p.pressed } else { p.soft }), hover_bg: if press.usable { .Some(p.pressed) } else { .None }, radius: 8.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: FILLED_FIELD }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        if press.usable { v.on_click(.Popup(.Close)) }
+        caption(mut v,"value",value,p.text,14.0,0,true)
+        if press.usable { symbol(mut v,"arrow","chevron-down",14.0,p.dim) }
+    }
+    // The words in it are its name, unless it has a value.
+    v.describe(if press.on { ui.EXPANDED } else { 0u8 },"")
+}
+
+/// A box to tick, with its words.
+fn check_line(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0 })
+    v.row(key,ui.Box { h: .Fixed { pt: 26.0 }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+        v.on_click(move msg)
+        symbol(mut v,"box",if on { "square-check" } else { "square" },16.0,if on { p.accent } else { p.dim })
+        caption(mut v,"text",label,p.dim,14.0,0,true)
+    }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+}

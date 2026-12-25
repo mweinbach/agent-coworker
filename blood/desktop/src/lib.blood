@@ -3,6 +3,8 @@
 /// workspace connection. Changing folders starts another server.
 /// Scenes share the live draw and event handlers and never start or attach to a server.
 /// Word files, workbooks and decks are edited in the window, each with its own selection, undo and unsaved changes.
+/// A restriction that the author of a document set can be passed by the user after a question, never by an agent.
+/// The sheet editor also edits notes, tab colors, conditional formats, tables and filters, and completes formulas.
 /// The slide editor keeps its slides in a list and has no grid of them.
 /// Unlike the Rust desktop, retry actions identify one failed call at a time.
 /// Retrying preserves the draft and attachments and never reuses a tool decision.
@@ -143,7 +145,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     // Folder selection or starting an isolated chat grants a working directory.
     while !d.main.quit && d.main.choosing_first_project {
         r.set_idle_wait_ms(750)
-        if !turn(mut r,mut d) { return 0 }
+        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { return 0 }
         let actions = std.mem.take(mut d.main.effects)
         for e in move actions {
             if d.main.quit && !(e is .Remember) { continue }
@@ -163,7 +165,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             }
             r.invalidate(0)
         }
-        if d.look_after(mut r) { r.invalidate_all() }
+        if provide { drawing_fonts.FontFiles.Nothing } { d.look_after(mut r) } { r.invalidate_all() }
     }
     if d.main.root.is_empty() { return 0 }
     d.main.reconnect = true
@@ -199,33 +201,57 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             let results = std.sync.Channel.new<Completion>(2)
             defer inputs.release()
             defer results.release()
+            let progress = std.sync.Shared.new(office_files.Progress.new())
+            defer progress.release()
+            let starts = std.sync.Channel.unbounded<MacroStart>()
+            let news = std.sync.Channel.unbounded<MacroNews>()
             scope {
-                let processor = fork { background(inputs,results,author,places,desks,letters.clone()) }
+                let lines = Vec.new_linear<MacroLine>()
+                let processor = fork { background(inputs,results,author,places,desks,letters.clone(),progress) }
                 let io = fork { worker.run(options) }
                 while !d.main.quit && !d.main.reconnect {
                     r.set_idle_wait_ms(d.pause())
-                    if !turn(mut r,mut d) { d.main.quit = true; break }
+                    if !provide { system_fonts.Files } { turn(mut r,mut d) } { d.main.quit = true; break }
                     let dirty = d.pump(worker)
+                    if d.main.watch_sheet() { dirty = true }
                     d.start_jobs(inputs)
                     d.main.ask_pdf(inputs)
-                    if d.finish_jobs(results) { dirty = true }
+                    let done = d.finish_jobs(results)
+                    if provide { system_fonts.Files } { d.main.hear_macros(news) } { done = true }
+                    for order in std.mem.take(mut d.main.macros.orders) {
+                        match move order {
+                            .Begin { from, has_events } => {
+                                let inbox = std.sync.Shared.new(std.sync.Channel.unbounded<MacroInput>())
+                                begin_macros(starts,MacroStart { from, has_events, seed: macro_seed(), inbox: inbox.share() })
+                                let task = fork { serve_macros(starts,news) }
+                                lines.push_linear(MacroLine { from, inbox, task })
+                            }
+                            .Give { from, input } => {
+                                let given: Vec<MacroInput> = [move input]
+                                for l in lines { if l.from == from { l.inbox.with({ c => if (try given.pop()) is .Ok(own) { let _ = c.send(move own) } }) } }
+                            }
+                        }
+                    }
+                    // The workbook is gone, or its macros are off.
+                    for l in lines { if !d.main.has_macros(l.from) { l.inbox.with({ c => c.close() }) } }
+                    if done { dirty = true }
+                    if progress.with({ p => d.main.follow_opening(p) }) { dirty = true }
                     if d.main.slides_turn(slide_asks,slide_answers) { dirty = true }
                     if d.main.show_turn(show_asks,show_frames) { dirty = true }
-                    if d.look_after(mut r) { dirty = true }
+                    if provide { system_fonts.Files } { d.look_after(mut r) } { dirty = true }
                     if dirty { r.invalidate_all() }
                 }
+                lines.drain_with({ move l => end_macros(move l) })
                 worker.stop()
                 inputs.close()
                 results.close()
                 io.join_ok()
                 processor.join_ok()
             }
-            if d.main.reconnect {
-                d.main.closed("")
-                d.main.error = ""
-                for s in mut d.small { s.closed(""); s.error = "" }
-                r.invalidate_all()
-            }
+            starts.close_drain({ move start => drop_macro_start(move start) })
+            news.release()
+            d.main.lose_macros()
+            if d.main.reconnect { d.disconnect(); r.invalidate_all() }
         }
         slide_asks.close()
         slide_answers.close()
@@ -237,8 +263,15 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     if r.open_error_count() == 0 { 0 } else { 2 }
 }
 
+/// Tells all windows that the connection is gone, before a new one.
+priv fn AllWindows.disconnect(mut d: AllWindows) {
+    d.main.closed("")
+    d.main.error = ""
+    for s in mut d.small { s.closed(""); s.error = "" }
+}
+
 /// What every window needs between two turns. Says whether something on the screen changed.
-priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = d.settle()
     let now = unix_now()
     if d.main.look_after(0,now,mut r) { dirty = true }
@@ -246,15 +279,17 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
     dirty
 }
 
-priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, drawing_fonts.FontFiles } {
     let dirty = s.look_around(now)
-    let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || s.chrome.still != s.pages.options.still || s.window_stale() || s.slides.wants_window() || s.sheet.needs_window() || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
     if s.clipboard(mut slot.sh) { dirty = true }
     if s.tend_window(mut slot.sh) { dirty = true }
     if s.keep_window(mut slot.sh,slot.session.scene) { dirty = true }
+    if s.sheet_frame(slot.session.scene,mut slot.sh) { dirty = true }
+    if s.sheet.next_focus(slot.session.scene) is .Some(key) { slot.session.scene.input_with(mut s,.Focus { id: key },draw,on_scene); dirty = true }
     if s.chrome.scale != s.chrome.scale_now {
         s.chrome.scale_now = s.chrome.scale
         let _ = slot.sh.set_ui_scale(s.chrome.scale.to_u64())
@@ -343,11 +378,12 @@ fn State.run_effects(mut s: State, worker: client.Worker) -> bool needs { ui.des
             .QuickHome => { s.open_quick_home(); dirty = true }
             .Attach => { s.choose(.Files); dirty = true }
             .StarterFiles => { s.choose(.Starters); dirty = true }
-            .SaveCopy => { s.save_as(); dirty = true }
+            .ReadSheet { path, stamp } => { s.read_sheet(path,stamp); dirty = true }
+            .WriteSheet(id) => { s.write_sheet(id); dirty = true }
+            .PivotFile { path, source } => { provide { system_fonts.Files } { s.refresh_from_file(path,source) }; dirty = true }
             .WordSaveAs => { s.word_save_as(); dirty = true }
             .WordPicture => { s.word_choose_picture(); dirty = true }
             .WritePdf(file) => { s.write_pdf(file); dirty = true }
-            .WriteCopy { stamp, prepared } => { s.write_copy(stamp,move prepared); dirty = true }
             .ProviderProgram(provider) => { s.choose_provider_program(provider); dirty = true }
             .Credential { provider, method, callback } => { s.pick_credential(provider,method,callback); dirty = true }
             .Notify => {

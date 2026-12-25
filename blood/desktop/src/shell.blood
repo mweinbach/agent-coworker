@@ -10,12 +10,15 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         draw_page(s,mut v)
         if s.screen == .Onboarding { setup_dialog(s,mut v,p) }
         picture_layer(s,mut v,p)
-        let asks = s.verifying_exit || s.discard_requested
+        let asks = s.verifying_exit
         let card = Paint { shown: openness(mut v,p,"card-open",asks || !(s.chrome.sheet is .None),.Dialog), ..p }
         if asks { closing_question(s,mut v,card) } else { sheet_layer(s,mut v,card) }
         toast_layer(s,mut v,p)
         let menu = Paint { shown: openness(mut v,p,"menu-open",s.popup.is_open(),.Menu), ..p }
         popup_layer(s,mut v,menu)
+        sheet_question(s,mut v,p)
+        sheet_macro_layer(s,mut v,p)
+        opening_notice(s,mut v,p)
     }
 }
 
@@ -168,7 +171,7 @@ fn projects(s: State, mut v: ui.View<Msg>, p: Paint) {
 }
 
 fn on_scene(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    update(mut s, move msg, mut cmds)
+    provide { drawing_fonts.FontFiles.Nothing } { update(mut s, move msg, mut cmds) }
     move cmds
 }
 

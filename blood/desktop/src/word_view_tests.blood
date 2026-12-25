@@ -215,6 +215,18 @@ test "a file that changed on disk is read again without edits, and only marked w
     }
 }
 
+test "closing the tab of an edited document asks, and leaving without saving drops the edits" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        s.act(.Rail(.Close(.File(s.open_path()))))
+        assert s.word_open() && s.pending_file_changes()
+        s.word_does(.File(.Leave { saves: false }))
+        assert !s.word_open() && !s.pending_file_changes() && s.screen == .Chat
+        s.act(.Quit)
+        assert s.quit
+    }
+}
+
 test "typing into a long document lays out little and stays quick" {
     provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
         let text = "# Long\n\n"

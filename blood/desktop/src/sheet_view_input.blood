@@ -1,0 +1,835 @@
+/// The mouse and the keys in the grid of the spreadsheet editor.
+///
+/// The formula bar has the focus all the time, so its text field gets what is typed, also from an input method. Keys that move
+/// or change cells are taken before the field sees them.
+namespace desktop
+
+enum SheetAction {
+    Down { x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods },
+    Move { x: f32, y: f32 },
+    Up, Cancel,
+    Wheel { dx: f32, dy: f32, mods: ui.Mods },
+    Key { key: ui.KeyIn, mods: ui.Mods },
+    Type(str),
+    Field(ui.FieldChange),
+    Do(SheetDo),
+    /// Members of a format operation.
+    Format(str),
+    /// Whole operations.
+    Edit(Vec<str>),
+    Focused(bool),
+    Tab(u64), RenameTab(u64), TabName(ui.FieldChange), NameDone(bool),
+    FindText(ui.FieldChange), ReplaceText(ui.FieldChange),
+    Complete(u64),
+    Answer(bool),
+    TabMenu { at: u64, x: f32, y: f32 },
+    /// Opens the file outside, or shows it in its folder.
+    InsertChart(str),
+    /// One member of an operation on the chosen chart.
+    SetChart(str,str),
+    SeriesColor { at: u64, rgb: Option<u32> },
+    ChartText { which: ChartField, change: ui.FieldChange },
+    AnswerText(ui.FieldChange),
+    TabColors(u64),
+    MoveTab { from: u64, right: bool },
+    /// Shows the tabs before or after those in sight.
+    MoreTabs(bool),
+    AddSlicer(str),
+    Colors(Inked),
+    Pivot(PivotDo),
+    /// Gives the focus to what waits for it, which is drawn by now.
+    FocusNow,
+    StopOpening,
+    /// Percent more, less, or 0 for the usual size.
+    Zoom(i32),
+    Filter(FilterDo), FilterText(ui.FieldChange),
+    DeleteTab(u64),
+    Macro(MacroDo),
+}
+
+/// Buttons and rows of menus.
+@derive(Copy,Eq)
+enum SheetDo {
+    Undo, Redo, Copy, Cut, Paste, PasteValues, Clear, ClearLook, Save,
+    Bold, Italic, Underline, Wrap, Merge, Unmerge, MoreDecimals, FewerDecimals, Sum,
+    InsertAbove, InsertBelow, InsertLeft, InsertRight, DeleteRows, DeleteCols, Fit, Hide, Show,
+    SortUp, SortDown, Freeze, Unfreeze, Ask, OpenLink,
+    Find, FindNext, FindBack, FindClose, Replace, ReplaceAll,
+    Raw, Table, AddSheet, Retry, Reload, CloseNotice,
+    InsertTable, RemoveTable, Filter, Chart, HideBanner,
+    Note, DeleteNote, Link, Protect, Unprotect, Duplicate, DeleteDrawing, ChartLook, ChartDone, ChartReset, LeaveMacros, Discard,
+}
+
+/// What an event on the grid means. The keys only arrive here until the formula bar has the focus back.
+fn sheet_input(move e: ui.InputEvent, busy: bool) -> ui.Reply<Msg> {
+    match move e.kind {
+        .Down { button, clicks } => .Send(.Sheet(.Down { x: e.x, y: e.y, right: button == .Right, clicks, mods: e.mods }))
+        // Without a drag the pointer only matters for its own look, near the edges of the headings.
+        .Move => if busy || e.y < HEADING+8.0 || e.x < 100.0 { .Send(.Sheet(.Move { x: e.x, y: e.y })) } else { .Pass }
+        .Leave => .Send(.Sheet(.Move { x: -1.0, y: -1.0 }))
+        .Up { .. } => .Send(.Sheet(.Up))
+        .Cancel => .Send(.Sheet(.Cancel))
+        .Wheel { dx, dy, .. } => .Send(.Sheet(.Wheel { dx, dy, mods: e.mods }))
+        .Text { text } => .Send(.Sheet(.Type(move text)))
+        .Key { key, .. } => sheet_key(key,e.mods,.None)
+        _ => .Pass
+    }
+}
+
+/// Which keys the grid takes from the text field that has the focus.
+fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: CellTyping) -> ui.Reply<Msg> {
+    if mods.opt { return .Pass }
+    let command = mods.cmd || mods.ctrl
+    let used = if command {
+        match key {
+            .Enter => true
+            .Char { ch } => if ch == 's' { true } else { entry == .None && ch is 'a' | 'c' | 'x' | 'v' | 'f' | 'z' | 'y' | 'd' | 'r' | 'b' | 'i' | 'u' | 'A' | 'C' | 'V' | 'Z' | 'k' | 'g' | ';' }
+            .Up | .Down | .Left | .Right | .Home | .End | .Space => entry == .None
+            _ => false
+        }
+    } else {
+        match key {
+            .Enter | .Tab | .Escape => true
+            .F { n } => n is 2 | 3 | 4
+            .Backspace | .Delete | .Home => entry == .None
+            .Space => entry == .None && mods.shift
+            .Up | .Down | .PageUp | .PageDown => true
+            .Left | .Right => entry != .Editing
+            _ => false
+        }
+    }
+    if used { .Send(.Sheet(.Key { key, mods })) } else { .Pass }
+}
+
+/// Does something in the editor from its window, and gives the focus to where typing goes on.
+fn State.sheet_update(mut s: State, move action: SheetAction, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
+    let now = action is .FocusNow
+    if !(action is .Focused(_) | .FocusNow) { s.popup = Popup {} }
+    s.sheet_action(move action)
+    if !s.sheet.focus_on.is_empty() {
+        // A field that only now appears can't take the focus before it is drawn.
+        if now { let key = s.sheet.focus_key(); s.sheet.focus_on.clear(); cmds.focus(key) } else { cmds.after(std.time.millis(30),.Sheet(.FocusNow)) }
+        return
+    }
+    if s.sheet.refocus && s.sheet.is_open() && s.file_shown() && !s.popup.is_open() { cmds.focus(s.sheet.key_of("formula").child("text")) }
+}
+
+/// The keys of the window mean the open workbook.
+fn sheet_message(move msg: Msg) -> Msg {
+    match move msg {
+        .UndoFile => .Sheet(.Do(.Undo))
+        .RedoFile => .Sheet(.Do(.Redo))
+        .SaveCopy => .Sheet(.Do(.Save))
+        .Zoom(by) => .Sheet(.Zoom(by))
+        other => move other
+    }
+}
+
+fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fonts.FontFiles } {
+    if action is .StopOpening { s.cancel_opening(); return }
+    if !s.sheet.is_open() { return }
+    // The grid gives the focus back to the formula bar, but not to a field that isn't its own.
+    s.sheet.refocus = !(action is .Focused(_) | .FindText(_) | .ReplaceText(_) | .TabName(_) | .RenameTab(_) | .Move { .. } | .Wheel { .. } | .ChartText { .. } | .AnswerText(_) | .FilterText(_) | .Filter(_) | .MoreTabs(_) | .FocusNow | .Pivot(.Text { .. }) | .Pivot(.Query(_)) | .Pivot(.Answer { .. }) | .Pivot(.Check(_)) | .Pivot(.Place(_)) | .Pivot(.Mark(_)) | .Pivot(.MarkAll(_)) | .Pivot(.Menu { .. }) | .Pivot(.Submit) | .Macro(_) | .Do(.Find) | .Do(.FindNext) | .Do(.FindBack) | .Do(.Replace) | .Do(.ReplaceAll))
+    match move action {
+        .Down { x, y, right, clicks, mods } => s.sheet_down(x,y,right,clicks,mods)
+        .Move { x, y } => { s.sheet.pointer = (x,y); s.sheet.drag_to(x,y) }
+        .Up => s.sheet_up()
+        .Focused(on) => s.sheet.focused = on
+        .Cancel => { s.sheet.drag = .None; s.sheet.pivots.waits = false }
+        .Wheel { dx, dy, mods } => s.sheet.wheel(dx,dy,mods)
+        .Key { key, mods } => s.sheet_key(key,mods)
+        .Type(text) => {
+            if s.sheet.drawing.is_some() || s.sheet.read_only { return }
+            s.sheet.field.commit(text,0)
+            s.sheet.typed()
+        }
+        .Field(change) => {
+            if s.sheet.drawing.is_some() { return }
+            let before = s.sheet.field.value.clone()
+            let _ = s.sheet.field.apply_change(change)
+            if s.sheet.read_only && s.sheet.field.value != before { s.sheet.read_field(); return }
+            if s.sheet.entry is .None && s.sheet.field.value == before && change.operation is .Select { s.sheet.entry = .Editing; return }
+            s.sheet.typed()
+        }
+        .Do(what) => s.sheet_do(what)
+        .Format(look) => s.sheet_format(look)
+        .Macro(what) => s.macro_do(move what)
+        .DeleteTab(at) => s.delete_tab(at)
+        .Edit(ops) => if s.sheet_commit() { let _ = s.sheet_changes(ops) }
+        .Tab(at) => s.turn_to_sheet(at)
+        .RenameTab(at) => if !s.sheet.read_only && !s.sheet.text_file {
+            s.sheet.renaming = .Some(at)
+            let name = s.sheet.book().sheets[at].name.clone()
+            s.sheet.name.set(name)
+            s.sheet.name.select_all()
+            s.sheet.focus_on = ["tabs","rename","text"]
+        }
+        .TabName(change) => { let _ = s.sheet.name.apply_change(change) }
+        .NameDone(keep) => s.end_rename(keep)
+        .FindText(change) => { let _ = s.sheet.find.text.apply_change(change); s.sheet.search(true) }
+        .ReplaceText(change) => { let _ = s.sheet.find.with.apply_change(change) }
+        .Complete(at) => s.sheet.complete(at)
+        .Answer(yes) => s.answer_sheet(yes)
+        .TabMenu { at, x, y } => {
+            s.turn_to_sheet(at)
+            if s.sheet.sheet == at { s.popup = Popup { key: "sheet-tab-menu", at: ui.Rect.new(x,y,0.0,0.0), items: s.sheet.tab_items(at) } }
+        }
+        .InsertChart(kind) => s.add_chart(kind)
+        .SetChart(name,json) => s.set_chart(name,json)
+        .SeriesColor { at, rgb } => s.series_color(at,rgb)
+        .ChartText { which, change } => {
+            let _ = match which {
+                .Title => s.sheet.chart.title.apply_change(change)
+                .Range => s.sheet.chart.range.apply_change(change)
+                .Across => s.sheet.chart.across.apply_change(change)
+                .Down => s.sheet.chart.down.apply_change(change)
+            }
+        }
+        .AnswerText(change) => { let _ = s.sheet.answer.apply_change(change) }
+        .TabColors(at) => s.popup = Popup { key: "sheet-tab-color", at: ui.Rect.new(s.sheet.corner.0+40.0,s.sheet.corner.1+s.sheet.size.h,0.0,0.0), card: .SheetTab(at), width: SWATCHES_WIDE }
+        .MoveTab { from, right } => s.move_tab(from,right)
+        .MoreTabs(on) => s.sheet.first_tab = if on { s.sheet.first_tab+1 } else { s.sheet.first_tab.saturating_sub(1) }
+        .AddSlicer(op) => s.add_slicer(op)
+        .Filter(what) => s.filter_do(what)
+        .Pivot(what) => s.pivot_do(move what)
+        .Zoom(by) => s.sheet.set_zoom(if by == 100-s.preview.zoom { 1.0 } else { s.sheet.zoom+by.to_f64()/100.0 })
+        .FocusNow | .StopOpening => {}
+        .FilterText(change) => { let _ = s.sheet.filter.text.apply_change(change) }
+        .Colors(what) => s.popup = Popup { key: "sheet-colors", at: ui.Rect.new(s.sheet.corner.0+s.sheet.size.w-SWATCHES_WIDE-60.0,s.sheet.corner.1-50.0,0.0,0.0), card: if what is .Fill { .SheetFill } else { .SheetInk }, width: SWATCHES_WIDE }
+    }
+}
+
+/// After text was typed or deleted.
+fn SheetView.typed(mut v: SheetView) {
+    if v.entry is .None && v.field.value != v.input_at(v.picked.at) { v.entry = .Typed }
+    if v.pointed is .Some(p) && p.2 != v.field.selection.caret { v.pointed = .None }
+    v.completing = 0
+}
+
+fn SheetView.choose(mut v: SheetView, start: CellSpot, end: CellSpot) {
+    v.picked = Picked { start, end, at: if v.page().merge_at(start.row,start.col) is .Some(m) { CellSpot { row: m.top, col: m.left } } else { start } }
+    v.row_start = .None
+    v.drawing = .None
+    v.look_open = false
+    v.facts = 0
+    v.read_field()
+}
+
+fn SheetView.go(mut v: SheetView, to: CellSpot, extend: bool) {
+    let at = v.picked.at
+    v.choose(if extend { v.picked.start } else { to },to)
+    if extend { v.picked.at = at; v.read_field() }
+    v.reveal_spot(to)
+}
+
+@derive(Copy)
+priv enum Way { Up, Down, Left, Right }
+
+priv fn CellSpot.next(p: CellSpot, way: Way) -> Option<CellSpot> {
+    match way {
+        .Up => if p.row > 0 { .Some(CellSpot { row: p.row-1, col: p.col }) } else { .None }
+        .Down => if p.row+1 < sheet_model.MAX_ROWS { .Some(CellSpot { row: p.row+1, col: p.col }) } else { .None }
+        .Left => if p.col > 0 { .Some(CellSpot { row: p.row, col: p.col-1 }) } else { .None }
+        .Right => if p.col+1 < sheet_model.MAX_COLS { .Some(CellSpot { row: p.row, col: p.col+1 }) } else { .None }
+    }
+}
+
+fn SheetView.hides_row(v: SheetView, row: u32) -> bool { v.metrics().y(row+1) <= v.metrics().y(row) }
+fn SheetView.hides_col(v: SheetView, col: u32) -> bool { v.metrics().x(col+1) <= v.metrics().x(col) }
+
+/// The nearest cell in sight in one direction, beyond the merged cell that `from` lies in.
+fn SheetView.step(v: SheetView, from: CellSpot, way: Way) -> CellSpot {
+    let own = v.page().merge_at(from.row,from.col)
+    let at = from
+    while at.next(way) is .Some(to) {
+        at = to
+        if own is .Some(m) && m.contains(at.row,at.col) { continue }
+        let hidden = if way is .Up | .Down { v.hides_row(at.row) } else { v.hides_col(at.col) }
+        if !hidden { return at }
+    }
+    from
+}
+
+/// The end of the filled cells in one direction, or the next filled one after a gap.
+fn SheetView.jump(v: SheetView, from: CellSpot, way: Way) -> CellSpot {
+    let first = v.step(from,way)
+    if first == from { return from }
+    let used = v.page().used_area() ?? sheet_model.Area.cell(0,0)
+    let runs = v.filled(from) && v.filled(first)
+    let at = first
+    while runs || !v.filled(at) {
+        let to = v.step(at,way)
+        if to == at || (runs && !v.filled(to)) { return at }
+        if to.beyond(used,way) { return if at.beyond(used,way) { first } else { at } }
+        at = to
+    }
+    at
+}
+
+fn SheetView.filled(v: SheetView, at: CellSpot) -> bool { if v.page().cell(at.row,at.col) is .Some(c) { c.has_content() } else { false } }
+priv fn CellSpot.beyond(p: CellSpot, used: sheet_model.Area, way: Way) -> bool { match way { .Down => p.row > used.bottom, .Right => p.col > used.right, _ => false } }
+
+/// Cells that Enter or Tab may pass by at once. Only an area with next to nothing in sight has more.
+const MAX_PASSED: u64 = 3_000_000
+
+/// Moves on after a value: inside the selection when there are several cells, or else to the next one.
+fn SheetView.advance(mut v: SheetView, key: ui.KeyIn, back: bool) {
+    let down = key is .Enter
+    let a = v.area()
+    let from = v.picked.at
+    if a.cells() > 1 && v.active_area() != a {
+        let rows = a.rows().to_u64()
+        let cols = a.cols().to_u64()
+        let all = rows*cols
+        let line = if down { rows } else { cols }
+        let at = if down { (from.col-a.left).to_u64()*rows+(from.row-a.top).to_u64() } else { (from.row-a.top).to_u64()*cols+(from.col-a.left).to_u64() }
+        for _ in 1..std.num.min(all,MAX_PASSED) {
+            at = (if back { at+all-1 } else { at+1 })%all
+            let major = (at/line).to_u32()
+            let minor = (at%line).to_u32()
+            let to = if down { CellSpot { row: a.top+minor, col: a.left+major } } else { CellSpot { row: a.top+major, col: a.left+minor } }
+            if v.hides_row(to.row) || v.hides_col(to.col) { continue }
+            if v.page().merge_at(to.row,to.col) is .Some(m) && (m.top != to.row || m.left != to.col) { continue }
+            v.picked.at = to
+            v.read_field()
+            v.reveal_spot(to)
+            return
+        }
+        return
+    }
+    // Enter after some cells with Tab goes back below the first one.
+    let start = v.row_start
+    let way: Way = if down { if back { .Up } else { .Down } } else if back { .Left } else { .Right }
+    let base = if start is .Some(col) && down && !back { CellSpot { row: from.row, col } } else { from }
+    v.go(v.step(base,way),false)
+    if !down { v.row_start = if start.is_some() { start } else { .Some(from.col) } }
+}
+
+/// Rows that fit in sight.
+priv fn SheetView.rows_shown(v: SheetView) -> u32 {
+    let m = v.metrics()
+    let top = (v.scroll_y+v.frozen().1)/v.unit()
+    let bottom = (v.scroll_y+(v.size.h-HEADING).to_f64())/v.unit()
+    std.num.max(m.row_at(bottom).saturating_sub(m.row_at(top)).saturating_sub(1),1u32)
+}
+
+fn State.sheet_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { drawing_fonts.FontFiles } {
+    if s.sheet.entry is .None && s.sheet.take_macro_key(key,mods) { return }
+    if s.sheet.drawing.is_some() && s.drawing_key(key,mods) { return }
+    let shift = mods.shift
+    if mods.cmd || mods.ctrl { s.sheet_command(key,shift); return }
+    let way: Option<Way> = match key { .Up => .Some(.Up), .Down => .Some(.Down), .Left => .Some(.Left), .Right => .Some(.Right), _ => .None }
+    let names = s.sheet.completions()
+    if !names.is_empty() {
+        match key {
+            .Tab => { s.sheet.complete(s.sheet.completing); return }
+            .Down => { s.sheet.completing = (s.sheet.completing+1)%names.len(); return }
+            .Up => { s.sheet.completing = (s.sheet.completing+names.len()-1)%names.len(); return }
+            _ => {}
+        }
+    }
+    match key {
+        .Escape => {
+            if !(s.sheet.entry is .None) { s.sheet.notice = ""; s.sheet.read_field(); return }
+            if s.sheet.copied.is_some() { s.sheet.copied = .None; return }
+            if s.sheet.find.open { s.sheet.find.open = false }
+        }
+        .Enter | .Tab => if s.sheet_commit() { s.sheet.advance(key,shift) }
+        .F { n } => {
+            if n == 2 { s.sheet.start_editing() }
+            else if n == 3 { s.sheet_do(if shift { .FindBack } else { .FindNext }) }
+            else if n == 4 { s.sheet.turn_reference() }
+        }
+        .Backspace | .Delete => s.sheet_do(.Clear)
+        .Space => if s.sheet.entry is .None {
+            let a = s.sheet.area()
+            s.sheet.choose(CellSpot { row: a.top, col: 0 },CellSpot { row: a.bottom, col: sheet_model.MAX_COLS-1 })
+        }
+        .PageUp | .PageDown => if s.sheet_commit() {
+            let at = if shift { s.sheet.picked.end } else { s.sheet.picked.at }
+            let by = s.sheet.rows_shown()
+            at.row = if key is .PageUp { at.row.saturating_sub(by) } else { std.num.min(at.row+by,sheet_model.MAX_ROWS-1) }
+            s.sheet.go(at,shift)
+        }
+        .Home => {
+            let at = if shift { s.sheet.picked.end } else { s.sheet.picked.at }
+            s.sheet.go(CellSpot { row: at.row, col: 0 },shift)
+        }
+        _ => if way is .Some(w) {
+            if s.sheet.entry is .Typed && s.sheet.can_point() {
+                // While a formula waits for cells, the arrows choose which.
+                let (from,to) = if s.sheet.pointed is .Some(p) { (CellSpot { row: p.0.top, col: p.0.left },CellSpot { row: p.0.bottom, col: p.0.right }) } else { (s.sheet.picked.at,s.sheet.picked.at) }
+                let next = s.sheet.step(to,w)
+                s.sheet.point(if shift { from } else { next },next)
+                s.sheet.reveal_spot(next)
+                return
+            }
+            if s.sheet_commit() { s.sheet.go(s.sheet.step(if shift { s.sheet.picked.end } else { s.sheet.picked.at },w),shift) }
+        }
+    }
+}
+
+priv fn State.sheet_command(mut s: State, key: ui.KeyIn, shift: bool) needs { drawing_fonts.FontFiles } {
+    match key {
+        .Enter => s.fill_typed()
+        .Up => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Up),shift)
+        .Down => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Down),shift)
+        .Left => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Left),shift)
+        .Right => s.sheet.go(s.sheet.jump(s.sheet.head(shift),.Right),shift)
+        .Home => s.sheet.go(CellSpot {},shift)
+        .End => {
+            let used = s.sheet.page().used_area() ?? sheet_model.Area.cell(0,0)
+            s.sheet.go(CellSpot { row: used.bottom, col: used.right },shift)
+        }
+        .Space => {
+            let a = s.sheet.area()
+            s.sheet.choose(CellSpot { row: 0, col: a.left },CellSpot { row: sheet_model.MAX_ROWS-1, col: a.right })
+        }
+        .Char { ch } => {
+            let letter = if ch >= 'A' && ch <= 'Z' { ch+32 } else { ch }
+            match letter {
+                's' => s.sheet_do(.Save)
+                'a' => s.sheet.choose_all()
+                'c' => s.sheet_do(.Copy)
+                'x' => s.sheet_do(.Cut)
+                'v' => s.sheet_do(if shift { .PasteValues } else { .Paste })
+                'f' => s.sheet_do(.Find)
+                'g' => s.sheet_do(if shift { .FindBack } else { .FindNext })
+                'z' => s.sheet_do(if shift { .Redo } else { .Undo })
+                'y' => s.sheet_do(.Redo)
+                'd' => s.fill_cells(true)
+                'r' => s.fill_cells(false)
+                'b' => s.sheet_do(.Bold)
+                'i' => s.sheet_do(.Italic)
+                'u' => s.sheet_do(.Underline)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn SheetView.head(v: SheetView, extend: bool) -> CellSpot { if extend { v.picked.end } else { v.picked.at } }
+
+fn SheetView.choose_all(mut v: SheetView) { v.choose(CellSpot {},CellSpot { row: sheet_model.MAX_ROWS-1, col: sheet_model.MAX_COLS-1 }) }
+
+fn SheetView.start_editing(mut v: SheetView) {
+    if v.read_only || v.drawing.is_some() { return }
+    v.entry = .Editing
+    let end = v.field.value.len()
+    v.field.select(end,end)
+}
+
+/// A range in a formula: its cells, its sheet, and where it stands in the text.
+struct Reference { area: sheet_model.Area, sheet: str, from: u64, to: u64 }
+
+priv fn is_name_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b is '_' | '.' | '$' || b >= 128 }
+
+/// The ranges in the text of a formula, also in one that isn't finished.
+fn references(text: str) -> Vec<Reference> {
+    let list: Vec<Reference> = []
+    if !text.starts_with("=") || text.len() > 8192 { return list }
+    let at: u64 = 1
+    let sheet = ""
+    let sheet_at: Option<u64> = .None
+    while at < text.len() && list.len() < 100 {
+        let b = text.byte(at)
+        if b == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != '"' { at += 1 }
+            at += 1
+            continue
+        }
+        if b == '\'' {
+            let from = at
+            at += 1
+            while at < text.len() && text.byte(at) != '\'' { at += 1 }
+            if at+1 < text.len() && text.byte(at+1) == '!' { sheet = text[from+1..at].clone(); sheet_at = .Some(from); at += 2 } else { at += 1 }
+            continue
+        }
+        if !is_name_byte(b) { sheet = ""; sheet_at = .None; at += 1; continue }
+        let from = at
+        while at < text.len() && is_name_byte(text.byte(at)) { at += 1 }
+        if at < text.len() && text.byte(at) == '!' { sheet = text[from..at].clone(); sheet_at = .Some(from); at += 1; continue }
+        let end = at
+        if at+1 < text.len() && text.byte(at) == ':' && is_name_byte(text.byte(at+1)) {
+            at += 1
+            while at < text.len() && is_name_byte(text.byte(at)) { at += 1 }
+        }
+        let area = sheet_model.Area.parse(text[from..at])
+        if area.is_none() && at != end { at = end; area = sheet_model.Area.parse(text[from..at]) }
+        // A name before a bracket is a function, such as LOG10.
+        if area is .Some(a) && !(at < text.len() && text.byte(at) == '(') { list.push(Reference { area: a, sheet: sheet.clone(), from: sheet_at ?? from, to: at }) }
+        sheet = ""
+        sheet_at = .None
+    }
+    list
+}
+
+/// Whether a click on a cell puts its name into the formula.
+fn SheetView.can_point(v: SheetView) -> bool {
+    if v.entry is .None || !v.field.value.starts_with("=") { return false }
+    if v.pointed is .Some(p) && p.2 == v.field.selection.caret { return true }
+    let before = v.field.value[..std.num.min(v.field.selection.caret,v.field.selection.anchor)].trim_end()
+    if before == "" { return false }
+    before.byte(before.len()-1) is '=' | '(' | ',' | ';' | '+' | '-' | '*' | '/' | '^' | '&' | '<' | '>' | ':'
+}
+
+/// Puts the name of cells into the formula, in place of the last ones that were pointed at.
+fn SheetView.point(mut v: SheetView, from: CellSpot, to: CellSpot) {
+    let area = v.whole_merges(sheet_model.Area.new(from.row,from.col,to.row,to.col))
+    let start = v.field.selection.anchor
+    let end = v.field.selection.caret
+    if v.pointed is .Some(p) && p.2 == end { start = p.1 }
+    if start > end { let other = start; start = end; end = other }
+    v.field.select(start,end)
+    let name = "$area"
+    v.field.commit(name,0)
+    v.pointed = .Some((area,start,start+name.len()))
+}
+
+/// Goes through A1, $A$1, A$1 and $A1 for the reference at the caret.
+priv fn SheetView.turn_reference(mut v: SheetView) {
+    if v.entry is .None { return }
+    let caret = v.field.selection.caret
+    for r in references(v.field.value) {
+        if caret < r.from || caret > r.to { continue }
+        let text = v.field.value[r.from..r.to].clone()
+        let split = after_sheet_name(text)
+        let cells = text[split..].clone()
+        let first = cells.split(":")[0].clone()
+        let col_fixed = first.starts_with("$")
+        let row_fixed = first.len() > 1 && first[1..].contains("$")
+        let (col,row) = if col_fixed && row_fixed { (false,true) } else if row_fixed { (true,false) } else if col_fixed { (false,false) } else { (true,true) }
+        let parts: Vec<str> = []
+        for part in cells.split(":") {
+            let plain = part.replace("$","")
+            let letters: u64 = 0
+            while letters < plain.len() && !(plain.byte(letters) >= '0' && plain.byte(letters) <= '9') { letters += 1 }
+            let out = ""
+            if letters > 0 { if col { out.push("$") }; out.push(plain[..letters]) }
+            if letters < plain.len() { if row { out.push("$") }; out.push(plain[letters..]) }
+            parts.push(out)
+        }
+        let new = std.text.join(parts,":")
+        v.field.select(r.from+split,r.to)
+        v.field.commit(new,0)
+        v.field.select(r.from+split,r.from+split+new.len())
+        v.entry = .Editing
+        return
+    }
+}
+
+/// The word before the caret that a function or a name could begin with.
+priv fn SheetView.word(v: SheetView) -> (u64,u64) {
+    let caret = v.field.selection.caret
+    if v.entry is .None || !v.field.value.starts_with("=") || v.field.selection.anchor != caret { return (caret,caret) }
+    let text = v.field.value
+    let from = caret
+    while from > 1 && is_name_byte(text.byte(from-1)) { from -= 1 }
+    // Inside a text between quotes nothing is completed.
+    let quotes: u64 = 0
+    for i in 0..from { if text.byte(i) == '"' { quotes += 1 } }
+    if quotes%2 == 1 || from == caret || (text.byte(from) >= '0' && text.byte(from) <= '9') || (caret < text.len() && is_name_byte(text.byte(caret))) { return (caret,caret) }
+    (from,caret)
+}
+
+const MAX_COMPLETIONS: u64 = 8
+
+/// Functions, defined names and tables that begin with the word at the caret.
+fn SheetView.completions(v: SheetView) -> Vec<str> {
+    let (from,to) = v.word()
+    if from == to { return [] }
+    let start = v.field.value[from..to].lower()
+    let list = sheet_formulas.functions_like(start,MAX_COMPLETIONS)
+    for name in v.book().names { if list.len() < MAX_COMPLETIONS && !name.hidden && name.name.lower().starts_with(start) { list.push(name.name.clone()) } }
+    for sheet in v.book().sheets { for table in sheet.tables { if list.len() < MAX_COMPLETIONS && table.name.lower().starts_with(start) { list.push(table.name.clone()) } } }
+    // Cells such as A1 aren't half a function, and a whole word needs no help.
+    if list.len() == 1 && list[0].lower() == start { return [] }
+    list
+}
+
+fn SheetView.complete(mut v: SheetView, at: u64) {
+    let names = v.completions()
+    let .Some(name) = names.get_cloned(at) else { return }
+    let (from,to) = v.word()
+    v.field.select(from,to)
+    v.field.commit(if sheet_formulas.is_supported(name) { "$name(" } else { name },0)
+    v.pointed = .None
+    v.completing = 0
+}
+
+fn SheetView.wheel(mut v: SheetView, dx: f32, dy: f32, mods: ui.Mods) {
+    if v.text_file && v.raw {
+        v.raw_y = std.num.clamp(v.raw_y+dy,0.0,std.num.max(v.raw_lines.len().to_f32()*RAW_LINE+16.0-v.size.h,0.0))
+        v.raw_x = std.num.max(v.raw_x+dx,0.0)
+        return
+    }
+    if mods.cmd || mods.ctrl { v.set_zoom(v.zoom*(1.0-dy.to_f64()*0.005)); return }
+    if v.wheel_slicer(dx,dy) { return }
+    if mods.shift && dx == 0.0 { v.scroll_by(dy.to_f64(),0.0) } else { v.scroll_by(dx.to_f64(),dy.to_f64()) }
+}
+
+/// Zooms around the corner of the cells.
+fn SheetView.set_zoom(mut v: SheetView, zoom: f64) {
+    let new = std.num.clamp(std.f64.round(zoom*100.0)/100.0,0.5,3.0)
+    if new == v.zoom { return }
+    let by = new/v.zoom
+    v.zoom = new
+    v.scroll_x *= by
+    v.scroll_y *= by
+    v.stamp += 1
+    v.forget_tiles = true
+    v.scroll_by(0.0,0.0)
+}
+
+/// The edge between two columns or rows near the pointer, for changing a width or a height.
+fn SheetView.edge_at(v: SheetView, x: f32, y: f32) -> SheetDrag {
+    let (px,py) = v.paper_at(x,y)
+    let u = v.unit()
+    if y < HEADING && x >= v.side() {
+        let col = v.metrics().col_at(px)
+        let left = v.metrics().x(col)
+        let right = v.metrics().x(col+1)
+        if (right-px)*u <= EDGE_GRAB { return .Width { col, points: right-left } }
+        if (px-left)*u <= EDGE_GRAB && col > 0 {
+            // The edge after hidden columns belongs to the last one of them, so it brings that one back.
+            return .Width { col: col-1, points: left-v.metrics().x(col-1) }
+        }
+    }
+    if x < v.side() && y >= HEADING {
+        let row = v.metrics().row_at(py)
+        let top = v.metrics().y(row)
+        let bottom = v.metrics().y(row+1)
+        if (bottom-py)*u <= EDGE_GRAB/2.0 { return .Height { row, points: bottom-top } }
+        if (py-top)*u <= EDGE_GRAB/2.0 && row > 0 { return .Height { row: row-1, points: top-v.metrics().y(row-1) } }
+    }
+    .None
+}
+
+/// The pointer that fits what is below it.
+fn SheetView.cursor(v: SheetView) -> ui.PointerCursor {
+    let drag = if v.drag is .None { v.edge_at(v.pointer.0,v.pointer.1) } else { v.drag }
+    match drag { .Width { .. } => .ResizeEW, .Height { .. } => .ResizeNS, _ => .Default }
+}
+
+priv fn near_point(x: f32, y: f32, px: f32, py: f32, by: f32) -> bool { std.f32.abs(x-px) <= by && std.f32.abs(y-py) <= by }
+
+/// Where the small square for filling is, when it is in sight.
+fn SheetView.handle_at(v: SheetView) -> Option<(f32,f32)> {
+    let a = v.area()
+    if v.read_only || !(v.entry is .None) || v.drawing.is_some() || a.is_all_rows() || a.is_all_cols() { return .None }
+    let m = v.metrics()
+    let (fw,fh) = v.frozen()
+    let u = v.unit()
+    let x = m.x(a.right+1)*u
+    let y = m.y(a.bottom+1)*u
+    if x > fw { x -= v.scroll_x; if x < fw { return .None } }
+    if y > fh { y -= v.scroll_y; if y < fh { return .None } }
+    .Some((v.side()+x.to_f32(),HEADING+y.to_f32()))
+}
+
+fn State.sheet_down(mut s: State, x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods) needs { drawing_fonts.FontFiles } {
+    s.sheet.pointer = (x,y)
+    // A panel that comes up now would push the cells away under the pointer.
+    s.sheet.pivots.waits = !s.sheet.shows_pivots()
+    let side = s.sheet.side()
+    let heading_x = y < HEADING
+    let heading_y = x < side
+    if !right {
+        let (across,down) = s.sheet.thumbs()
+        if x >= s.sheet.size.w-SHEET_BAR && down is .Some(r) {
+            s.sheet.drag = .BarY { grab: if y >= r.y && y <= r.y+r.h { y-r.y } else { r.h/2.0 } }
+            s.sheet.drag_to(x,y)
+            return
+        }
+        if y >= s.sheet.size.h-SHEET_BAR && across is .Some(r) {
+            s.sheet.drag = .BarX { grab: if x >= r.x && x <= r.x+r.w { x-r.x } else { r.w/2.0 } }
+            s.sheet.drag_to(x,y)
+            return
+        }
+        if s.sheet.handle_at() is .Some(h) && near_point(x,y,h.0,h.1,6.0) && !heading_x && !heading_y {
+            s.sheet.drag = .Fill { to: s.sheet.area() }
+            return
+        }
+        if !s.sheet.read_only && !s.sheet.text_file {
+            let edge = s.sheet.edge_at(x,y)
+            if !(edge is .None) {
+                s.sheet.drag = edge
+                s.sheet.pressed = (x,y)
+                if clicks == 2 { s.sheet.drag = .None; s.fit_edge(edge) }
+                return
+            }
+        }
+    }
+    let spot = s.sheet.spot_at(x,y)
+    if !heading_x && !heading_y && !right && s.sheet.can_point() {
+        s.sheet.drag = .Reference { from: spot }
+        s.sheet.point(spot,spot)
+        return
+    }
+    if !heading_x && !heading_y && s.drawing_down(x,y,right,mods) {
+        if clicks == 2 && !right && s.sheet.drawing.is_some() { let _ = s.sheet.tell_chart_use(.BeforeDoubleClick) }
+        return
+    }
+    if !s.sheet_commit() { return }
+    if heading_x && heading_y { s.sheet.choose_all(); return }
+    let last_row = sheet_model.MAX_ROWS-1
+    let last_col = sheet_model.MAX_COLS-1
+    if right {
+        let a = s.sheet.area()
+        let inside = if heading_x { a.is_all_rows() && spot.col >= a.left && spot.col <= a.right } else if heading_y { a.is_all_cols() && spot.row >= a.top && spot.row <= a.bottom } else { a.contains(spot.row,spot.col) }
+        if !inside {
+            if heading_x { s.sheet.choose(CellSpot { row: 0, col: spot.col },CellSpot { row: last_row, col: spot.col }) }
+            else if heading_y { s.sheet.choose(CellSpot { row: spot.row, col: 0 },CellSpot { row: spot.row, col: last_col }) }
+            else { s.sheet.choose(spot,spot) }
+        }
+        let menu = Popup { key: "sheet-cell-menu", at: ui.Rect.new(s.sheet.corner.0+x,s.sheet.corner.1+y,0.0,0.0), items: s.sheet.cell_items(), width: 250.0 }
+        if !s.sheet.asks_before_menu(menu) { s.popup = move menu }
+        return
+    }
+    let extend = mods.shift
+    let from = s.sheet.picked.start
+    if heading_y {
+        s.sheet.drag = .Rows
+        s.sheet.choose(CellSpot { row: if extend { from.row } else { spot.row }, col: 0 },CellSpot { row: spot.row, col: last_col })
+        return
+    }
+    if heading_x {
+        s.sheet.drag = .Columns
+        s.sheet.choose(CellSpot { row: 0, col: if extend { from.col } else { spot.col } },CellSpot { row: last_row, col: spot.col })
+        return
+    }
+    s.sheet.drag = .Cells
+    if extend { s.sheet.extend(spot) } else {
+        if mods.cmd && s.open_link(spot) { s.sheet.drag = .None; s.sheet.tell_link(spot); return }
+        s.sheet.choose(spot,spot)
+        if clicks == 2 { if !s.sheet.asks_before_typing() { s.sheet.start_editing() } }
+        else if s.press_filter(x,y,spot) { s.sheet.drag = .None }
+    }
+}
+
+fn SheetView.extend(mut v: SheetView, to: CellSpot) {
+    if to == v.picked.end { return }
+    let at = v.picked.at
+    v.picked.end = to
+    v.picked.at = at
+    v.facts = 0
+}
+
+fn SheetView.drag_to(mut v: SheetView, x: f32, y: f32) {
+    let u = v.unit()
+    let last_row = sheet_model.MAX_ROWS-1
+    let last_col = sheet_model.MAX_COLS-1
+    // Over the headings the first cell in sight counts.
+    let inside_x = std.num.clamp(x,v.side(),std.num.max(v.size.w-1.0,v.side()))
+    let inside_y = std.num.clamp(y,HEADING,std.num.max(v.size.h-1.0,HEADING))
+    let spot = v.spot_at(inside_x,inside_y)
+    match v.drag {
+        .None => {}
+        .Cells => v.extend(spot)
+        .Rows => v.extend(CellSpot { row: spot.row, col: last_col })
+        .Columns => v.extend(CellSpot { row: last_row, col: spot.col })
+        .Reference { from } => v.point(from,spot)
+        .Fill { .. } => {
+            let a = v.area()
+            let below = spot.row.to_i64()-a.bottom.to_i64()
+            let above = a.top.to_i64()-spot.row.to_i64()
+            let after = spot.col.to_i64()-a.right.to_i64()
+            let before = a.left.to_i64()-spot.col.to_i64()
+            let far = std.num.max(std.num.max(below,above),std.num.max(after,before))
+            let to = a
+            if far > 0 {
+                if far == below { to.bottom = spot.row } else if far == above { to.top = spot.row }
+                else if far == after { to.right = spot.col } else { to.left = spot.col }
+            }
+            v.drag = .Fill { to }
+        }
+        .Width { col, .. } => {
+            let own = v.metrics().x(col+1)-v.metrics().x(col)
+            v.drag = .Width { col, points: std.num.clamp(own+(x-v.pressed.0).to_f64()/u,0.0,1227.0) }
+        }
+        .Height { row, .. } => {
+            let own = v.metrics().y(row+1)-v.metrics().y(row)
+            v.drag = .Height { row, points: std.num.clamp(own+(y-v.pressed.1).to_f64()/u,0.0,409.0) }
+        }
+        .BarX { grab } => if v.thumbs().0 is .Some(r) {
+            let pane = v.panes()[0]
+            let room = pane.w-SHEET_BAR-(r.w+4.0)
+            let (mx,_) = v.reach()
+            if room > 0.0 { v.scroll_x = std.num.clamp(((x-grab-pane.x-2.0)/room).to_f64(),0.0,1.0)*std.num.max(mx,v.scroll_x) }
+        }
+        .BarY { grab } => if v.thumbs().1 is .Some(r) {
+            let pane = v.panes()[0]
+            let room = pane.h-SHEET_BAR-(r.h+4.0)
+            let (_,my) = v.reach()
+            if room > 0.0 { v.scroll_y = std.num.clamp(((y-grab-pane.y-2.0)/room).to_f64(),0.0,1.0)*std.num.max(my,v.scroll_y) }
+        }
+        .Drawing { .. } => v.drag_drawing(x,y)
+        .Days { .. } | .SlicerBar { .. } => { let (px,py) = v.paper_at(x,y); v.drag_slicer(px,py) }
+    }
+}
+
+priv fn beyond(at: f32, low: f32, high: f32) -> f64 { std.num.clamp(if at < low { at-low } else if at > high { at-high } else { 0.0 },-60.0,60.0).to_f64()*0.4 }
+
+/// Scrolls on while a drag is held beyond the edge of the cells. Gives whether anything moved.
+fn SheetView.scroll_with_drag(mut v: SheetView) -> bool {
+    if !(v.drag is .Cells | .Rows | .Columns | .Reference { .. } | .Fill { .. } | .Drawing { .. }) { return false }
+    let (x,y) = v.pointer
+    let dx = if v.drag is .Rows { 0.0 } else { beyond(x,v.side(),v.size.w-SHEET_BAR) }
+    let dy = if v.drag is .Columns { 0.0 } else { beyond(y,HEADING,v.size.h-SHEET_BAR) }
+    if dx == 0.0 && dy == 0.0 { return false }
+    let before = (v.scroll_x,v.scroll_y)
+    v.scroll_x = std.num.max(v.scroll_x+dx,0.0)
+    v.scroll_y = std.num.max(v.scroll_y+dy,0.0)
+    let (mx,my) = v.reach()
+    v.scroll_x = std.num.min(v.scroll_x,mx)
+    v.scroll_y = std.num.min(v.scroll_y,my)
+    v.drag_to(x,y)
+    before.0 != v.scroll_x || before.1 != v.scroll_y
+}
+
+fn State.sheet_up(mut s: State) needs { drawing_fonts.FontFiles } {
+    let drag = s.sheet.drag
+    s.sheet.drag = .None
+    s.sheet.pivots.waits = false
+    let u = s.sheet.unit()
+    match drag {
+        .Fill { to } => s.fill_to(to)
+        .Width { col, points } => if std.f32.abs(s.sheet.pointer.0-s.sheet.pressed.0) > 1.0 {
+            let pixels = std.num.max(points/0.75,0.0)
+            // Dragged shut, a column is hidden.
+            let op = sheet_op("columns").text("columns",s.sheet.edge_place(col,true))
+            let done = if points*u < 2.0 { op.flag("hidden",true) } else { op.number("width",std.f64.round(std.num.max(pixels-5.0,0.0)/7.0*100.0)/100.0) }
+            if s.sheet_commit() { let _ = s.sheet_change(done.done()) }
+        }
+        .Height { row, points } => if std.f32.abs(s.sheet.pointer.1-s.sheet.pressed.1) > 1.0 {
+            let op = sheet_op("rows").text("rows",s.sheet.edge_place(row,false))
+            let done = if points*u < 2.0 { op.flag("hidden",true) } else { op.number("height",std.f64.round(points*4.0)/4.0) }
+            if s.sheet_commit() { let _ = s.sheet_change(done.done()) }
+        }
+        .Drawing { .. } => s.drop_drawing(drag)
+        .Days { index, first, last } => s.choose_days(index,first,last)
+        _ => {}
+    }
+}
+
+/// The rows or columns that an edge resizes: all that are selected, or its own.
+priv fn SheetView.edge_place(v: SheetView, at: u32, column: bool) -> str {
+    let a = v.area()
+    if column {
+        let (first,last) = if a.is_all_rows() && at >= a.left && at <= a.right { (a.left,a.right) } else { (at,at) }
+        return v.place(sheet_model.Area.new(0,first,sheet_model.MAX_ROWS-1,last))
+    }
+    let (first,last) = if a.is_all_cols() && at >= a.top && at <= a.bottom { (a.top,a.bottom) } else { (at,at) }
+    v.place(sheet_model.Area.new(first,0,last,sheet_model.MAX_COLS-1))
+}
+
+priv fn State.fit_edge(mut s: State, edge: SheetDrag) needs { drawing_fonts.FontFiles } {
+    if !s.sheet_commit() { return }
+    match edge {
+        .Width { col, .. } => { let _ = s.sheet_change(sheet_op("columns").text("columns",s.sheet.edge_place(col,true)).text("width","auto").done()) }
+        .Height { row, .. } => { let _ = s.sheet_change(sheet_op("rows").text("rows",s.sheet.edge_place(row,false)).text("height","auto").done()) }
+        _ => {}
+    }
+}

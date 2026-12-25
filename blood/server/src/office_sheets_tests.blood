@@ -111,7 +111,15 @@ test "office workbook authored protections remain in force for patches and resto
         assert workbook_rpc(home,mut peer,"patch",raw)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
         let whole = "{\"path\":\"grid.xlsx\",\"operations\":[{\"type\":\"restore\",\"content\":\"${std.enc.base64_str(initial,.Standard)}\"}]}"
         assert workbook_rpc(home,mut peer,"patch",whole)? is .WorkspaceSpreadsheetPatch(.Failed { .. })
+        let unlock = r#"{"path":"grid.xlsx","operations":[{"type":"edit","operation":{"op":"unprotect_sheet","sheet":"Costs"}}]}"#
+        assert (try workbook_rpc(home,mut peer,"patch",unlock)).is_err()
+        assert workbook_rpc(home,mut peer,"patch",raw.replace("\"operations\"","\"userOverride\":false,\"operations\""))? is .WorkspaceSpreadsheetPatch(.Failed { .. })
         assert peer.changed.is_none() && std.sys.Fs.read(path)? == saved
+        for request in [raw,unlock,locked,whole] {
+            let decided = request.replace("\"operations\"","\"userOverride\":true,\"operations\"")
+            assert workbook_rpc(home,mut peer,"patch",decided)? is .WorkspaceSpreadsheetPatch(.Ok { .. })
+        }
+        assert std.sys.Fs.read(path)? == initial
     }
 }
 
@@ -128,7 +136,7 @@ test "office replacement consumes only the application's staged workbook under i
         let pending = spreadsheet_files.stage(home.root,bytes)?
         let prepared = protocol.SpreadsheetPatchParams {
             cwd: .Some(home.cwd.clone()), path: path.clone(), operations: [.Replace { path: pending.clone(), size: bytes.len() }],
-            expected_file_version: .None, save_as: .None,
+            expected_file_version: .None, save_as: .None, user_override: .None,
         }
         let reply = office_route(home,.WorkspaceSpreadsheetPatch(prepared.clone()),mut peer)?
         let .Some(.WorkspaceSpreadsheetPatch(.Ok { version: .Some(version) })) = reply else { assert false; return }

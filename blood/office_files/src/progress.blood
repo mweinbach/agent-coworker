@@ -24,6 +24,13 @@ pub fn Progress.add(p: Progress, amount: u64) fails { Error } {
     if p.is_stopped() { fail error(STOPPED) }
 }
 
+/// Forgets the work so far, for the next file.
+pub fn Progress.restart(p: Progress) {
+    p.expected.store(0, .Relaxed)
+    p.done.store(0, .Relaxed)
+    p.is_stopped.store(false, .Relaxed)
+}
+
 pub fn Progress.stop(p: Progress) { p.is_stopped.store(true, .Relaxed) }
 
 pub fn Progress.is_stopped(p: Progress) -> bool { p.is_stopped.load(.Relaxed) }

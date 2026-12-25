@@ -112,7 +112,7 @@ fn State.remote_action(mut s: State, move action: RemoteAction) {
         match move review.action {
             .Restart(host) => {
                 if host != "" && ((!client.mobile_address(host) && !client.Relay.matches(s.phone_relay,host)) || s.running != "" || s.waiting || s.starting
-                    || s.prompt.is_some() || s.pending_auth || s.saving.is_some() || s.pending_file_changes()) {
+                    || s.prompt.is_some() || s.pending_auth || s.pending_file_changes()) {
                     s.error = "Finish the current turn, account action or file edit before enabling access."
                     return
                 }

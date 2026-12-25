@@ -28,6 +28,27 @@ upload user user-round user-round-cog users-round wand-sparkles wifi workflow wr
     /\s+/,
   );
 
+/** Icons of the spreadsheet editor that Lucide doesn't have, as Rust draws them. */
+const FRAME = "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z";
+const SHEET = {
+  "sheet-labels": ["M6 21v-9", "M12 21v-6", "M18 21V11", "M4 7h4", "M10 10h4", "M16 6h4"],
+  "sheet-look": [
+    "M4 21v-7",
+    "M4 10V3",
+    "M12 21v-9",
+    "M12 8V3",
+    "M20 21v-5",
+    "M20 12V3",
+    "M1 14h6",
+    "M9 8h6",
+    "M17 16h6",
+  ],
+  "sheet-macro": [FRAME, "m9 8 6 4-6 4Z"],
+  "sheet-merge": [FRAME, "M3 9h18", "M3 15h18", "M12 3v6", "M12 15v6"],
+  "sheet-pivot": [FRAME, "M3 9h18", "M9 3v18", "m14 15 3-3v6"],
+  "sheet-several": ["m3 17 2 2 4-4", "m3 7 2 2 4-4", "M13 6h8", "M13 12h8", "M13 18h8"],
+};
+
 /** Outlines that the presentation editor draws itself. */
 const SLIDES = {
   "slides-align-center": "M4 6h16M7 12h10M6 18h12",
@@ -291,9 +312,16 @@ for (const [name, body] of Object.entries(OWN))
       .flatMap(shape)
       .map((part) => part.map((v) => v * 1.5)),
   );
+for (const [name, lines] of Object.entries(SHEET)) add(name, lines.flatMap(outline));
 for (const [name, path] of Object.entries(SLIDES)) add(name, outline(path));
 for (const [name, lines] of Object.entries(WORD)) add(name, lines.flatMap(outline));
-const ALL = [...NAMES, ...Object.keys(OWN), ...Object.keys(SLIDES), ...Object.keys(WORD)];
+const ALL = [
+  ...NAMES,
+  ...Object.keys(OWN),
+  ...Object.keys(SHEET),
+  ...Object.keys(SLIDES),
+  ...Object.keys(WORD),
+];
 source += `
 /// The strokes of \`name\` in a square. A name outside the list has none.
 fn trace_icon(name: str, mut d: ui.engine.Decl, size: f32, ink: ui.Color) {

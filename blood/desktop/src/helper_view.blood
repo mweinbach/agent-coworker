@@ -42,7 +42,7 @@ fn State.leave_helper(mut s: State) {
 
 /// Reads the transcript, unless it is there.
 fn State.need_helper(mut s: State, id: str) {
-    if s.helper.any({ h => h.active == id }) { return }
+    if !s.helper.is_empty() && s.helper[0].active == id { return }
     let text = s.spawn_prompt(id)
     let now = s.feed.now
     s.leave_helper()

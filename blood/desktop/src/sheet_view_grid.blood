@@ -1,0 +1,594 @@
+/// The cells of the open sheet: where they are in the window, and how they are drawn.
+///
+/// The cells come as images of 1024 by 512 pixels, drawn by the same code as printed pages. Only those in sight are made, a
+/// few in each frame, and an old one stays until the new one is ready. The headings, the selection and the frames are painted above.
+namespace desktop
+
+/// Points of the screen for one point on paper: a pixel is 1/96 inch there and a point 1/72.
+const SHEET_UNIT: f64 = 1.3333333333333333
+const HEADING: f32 = 22.0
+const TILE_W: f64 = 1024.0
+const TILE_H: f64 = 512.0
+/// Time for drawing cells in one frame.
+const TILE_NS: u64 = 8_000_000
+const MAX_TILES: u64 = 72
+/// Rows and columns after the last ones with content.
+const SPARE_ROWS: u32 = 100
+const SPARE_COLS: u32 = 12
+const SHEET_BAR: f32 = 10.0
+const EDGE_GRAB: f64 = 6.0
+
+/// A part of the grid that scrolls by itself, because rows or columns are frozen. `left` and `top` say which point of the sheet is at its corner.
+@derive(Copy,Eq,Show)
+struct SheetPane { x: f32, y: f32, w: f32, h: f32, left: f64, top: f64 }
+
+fn SheetView.unit(v: SheetView) -> f64 { SHEET_UNIT*v.zoom }
+
+/// Points on paper that begin at a whole pixel of the screen.
+priv fn SheetView.snapped(v: SheetView, at: f64) -> f64 {
+    let k = v.unit()*v.pixels
+    std.f64.round(at*k)/k
+}
+
+fn SheetView.last_row(v: SheetView) -> u32 {
+    let last: u32 = if v.page().used_area() is .Some(a) { a.bottom } else { 0 }
+    for d in v.page().drawings { if d.anchor.end is .Some(end) { last = std.num.max(last,end.row) } else { last = std.num.max(last,d.anchor.start.row) } }
+    let seen = v.metrics().row_at((v.frozen().1+v.scroll_y+v.size.h.to_f64())/v.unit())
+    let picked = if v.picked.end.row == sheet_model.MAX_ROWS-1 { 0u32 } else { v.picked.end.row }
+    std.num.min(std.num.max(last+SPARE_ROWS,std.num.max(picked+2,if v.scroll_y > 0.0 { seen } else { 0u32 })),sheet_model.MAX_ROWS-1)
+}
+
+fn SheetView.last_col(v: SheetView) -> u32 {
+    let last: u32 = if v.page().used_area() is .Some(a) { a.right } else { 0 }
+    for d in v.page().drawings { if d.anchor.end is .Some(end) { last = std.num.max(last,end.col) } else { last = std.num.max(last,d.anchor.start.col) } }
+    let seen = v.metrics().col_at((v.frozen().0+v.scroll_x+v.size.w.to_f64())/v.unit())
+    let picked = if v.picked.end.col == sheet_model.MAX_COLS-1 { 0u32 } else { v.picked.end.col }
+    std.num.min(std.num.max(last+SPARE_COLS,std.num.max(picked+2,if v.scroll_x > 0.0 { seen } else { 0u32 })),sheet_model.MAX_COLS-1)
+}
+
+/// How wide the numbers of the rows are.
+fn SheetView.side(v: SheetView) -> f32 {
+    let used: u32 = if v.page().used_area() is .Some(a) { a.bottom } else { 0 }
+    let row = std.num.max(std.num.max(used+1,100u32),v.metrics().row_at((v.scroll_y+v.size.h.to_f64())/v.unit())+1)
+    std.f32.ceil("$row".len().to_f32()*7.0+16.0)
+}
+
+/// The size of the frozen part in points of the screen. One that leaves no room for the rest scrolls with it.
+fn SheetView.frozen(v: SheetView) -> (f64,f64) {
+    let sheet = v.page()
+    let w = v.metrics().x(sheet.frozen_cols)*v.unit()
+    let h = v.metrics().y(sheet.frozen_rows)*v.unit()
+    let wide = std.num.max(v.size.w.to_f64()-40.0,1.0)
+    let high = std.num.max(v.size.h.to_f64()-HEADING.to_f64(),1.0)
+    (if v.size.w > 0.0 && w > 0.75*wide { 0.0 } else { w },if v.size.h > 0.0 && h > 0.75*high { 0.0 } else { h })
+}
+
+/// The panes, the one that scrolls both ways first.
+fn SheetView.panes(v: SheetView) -> Vec<SheetPane> {
+    let side = v.side()
+    let (fw,fh) = v.frozen()
+    let (fx,fy) = (fw.to_f32(),fh.to_f32())
+    let w = std.num.max(v.size.w-side-fx,0.0)
+    let h = std.num.max(v.size.h-HEADING-fy,0.0)
+    let left = v.snapped((fw+v.scroll_x)/v.unit())
+    let top = v.snapped((fh+v.scroll_y)/v.unit())
+    let panes = [SheetPane { x: side+fx, y: HEADING+fy, w, h, left, top }]
+    if fy > 0.0 { panes.push(SheetPane { x: side+fx, y: HEADING, w, h: fy, left, top: 0.0 }) }
+    if fx > 0.0 { panes.push(SheetPane { x: side, y: HEADING+fy, w: fx, h, left: 0.0, top }) }
+    if fx > 0.0 && fy > 0.0 { panes.push(SheetPane { x: side, y: HEADING, w: fx, h: fy, left: 0.0, top: 0.0 }) }
+    panes
+}
+
+priv fn near(at: f64, side: f32, beyond: f64) -> f32 { std.num.clamp(at,-beyond,side.to_f64()+beyond).to_f32() }
+
+/// Where a rectangle on paper lies in a pane, cut off `beyond` its edges.
+fn SheetView.in_pane(v: SheetView, pane: SheetPane, r: drawing.Rect, beyond: f64 = 40.0) -> ui.Rect {
+    let u = v.unit()
+    let x0 = near((r.x-pane.left)*u,pane.w,beyond)
+    let y0 = near((r.y-pane.top)*u,pane.h,beyond)
+    let x1 = near((r.x+r.w-pane.left)*u,pane.w,beyond)
+    let y1 = near((r.y+r.h-pane.top)*u,pane.h,beyond)
+    ui.Rect.new(x0,y0,x1-x0,y1-y0)
+}
+
+fn SheetView.paper(v: SheetView, a: sheet_model.Area) -> drawing.Rect {
+    let m = v.metrics()
+    let x = m.x(a.left)
+    let y = m.y(a.top)
+    drawing.Rect { x, y, w: m.x(a.right+1)-x, h: m.y(a.bottom+1)-y }
+}
+
+/// Where a rectangle on paper lies in the grid, for what stands above it such as a card.
+fn SheetView.in_grid(v: SheetView, r: drawing.Rect) -> ui.Rect {
+    let pane = v.panes()[0]
+    let u = v.unit()
+    ui.Rect.new(pane.x+((r.x-pane.left)*u).to_f32(),pane.y+((r.y-pane.top)*u).to_f32(),(r.w*u).to_f32(),(r.h*u).to_f32())
+}
+
+/// The pane and the point on paper below a place in the grid. Outside of the cells it is the closest one.
+fn SheetView.paper_at(v: SheetView, x: f32, y: f32) -> (f64,f64) {
+    let side = v.side()
+    let (fw,fh) = v.frozen()
+    let u = v.unit()
+    let px = std.num.max((x-side).to_f64(),0.0)
+    let py = std.num.max((y-HEADING).to_f64(),0.0)
+    (if px < fw { px/u } else { (px+v.scroll_x)/u },if py < fh { py/u } else { (py+v.scroll_y)/u })
+}
+
+fn SheetView.spot_at(v: SheetView, x: f32, y: f32) -> CellSpot {
+    let (px,py) = v.paper_at(x,y)
+    CellSpot { row: std.num.min(v.metrics().row_at(py),sheet_model.MAX_ROWS-1), col: std.num.min(v.metrics().col_at(px),sheet_model.MAX_COLS-1) }
+}
+
+/// The furthest that the sheet scrolls.
+fn SheetView.reach(v: SheetView) -> (f64,f64) {
+    let (fw,fh) = v.frozen()
+    let u = v.unit()
+    let w = (v.size.w-v.side()).to_f64()-fw
+    let h = (v.size.h-HEADING).to_f64()-fh
+    (std.num.max(v.metrics().x(v.last_col()+1)*u-fw-w,0.0),std.num.max(v.metrics().y(v.last_row()+1)*u-fh-h,0.0))
+}
+
+fn SheetView.scroll_by(mut v: SheetView, dx: f64, dy: f64) {
+    let (mx,my) = v.reach()
+    v.scroll_x = std.num.clamp(v.scroll_x+dx,0.0,std.num.max(mx,v.scroll_x))
+    v.scroll_y = std.num.clamp(v.scroll_y+dy,0.0,std.num.max(my,v.scroll_y))
+    // Whole rows and columns more come into reach at the end of the sheet only by moving the selection there.
+    if dx <= 0.0 { v.scroll_x = std.num.min(v.scroll_x,std.num.max(mx,0.0)) }
+    if dy <= 0.0 { v.scroll_y = std.num.min(v.scroll_y,std.num.max(my,0.0)) }
+}
+
+/// Scrolls just so far that a cell is in sight.
+fn SheetView.reveal_spot(mut v: SheetView, at: CellSpot) {
+    if v.size.w <= 0.0 || v.canvas.is_empty() { return }
+    let (fw,fh) = v.frozen()
+    let u = v.unit()
+    let w = (v.size.w-v.side()).to_f64()-fw-SHEET_BAR.to_f64()
+    let h = (v.size.h-HEADING).to_f64()-fh-SHEET_BAR.to_f64()
+    let m = v.metrics()
+    let (x0,x1) = (m.x(at.col)*u-fw,m.x(at.col+1)*u-fw)
+    let (y0,y1) = (m.y(at.row)*u-fh,m.y(at.row+1)*u-fh)
+    if at.col >= v.page().frozen_cols || fw == 0.0 {
+        if x1 > v.scroll_x+w { v.scroll_x = std.num.max(x1-w,0.0) }
+        if x0 < v.scroll_x { v.scroll_x = std.num.max(x0,0.0) }
+    }
+    if at.row >= v.page().frozen_rows || fh == 0.0 {
+        if y1 > v.scroll_y+h { v.scroll_y = std.num.max(y1-h,0.0) }
+        if y0 < v.scroll_y { v.scroll_y = std.num.max(y0,0.0) }
+    }
+}
+
+fn SheetView.reveal(mut v: SheetView) {
+    let at = v.picked.end
+    // The end of a whole row or column is far away.
+    if at.row == sheet_model.MAX_ROWS-1 { at.row = v.metrics().row_at((v.scroll_y+v.frozen().1)/v.unit()) }
+    if at.col == sheet_model.MAX_COLS-1 { at.col = v.metrics().col_at((v.scroll_x+v.frozen().0)/v.unit()) }
+    v.reveal_spot(at)
+}
+
+/// Where a thumb starts and how long it is.
+priv fn thumb(at: f64, most: f64, room: f32) -> (f32,f32) {
+    let long = std.num.max((room.to_f64()*room.to_f64()/(room.to_f64()+most)).to_f32(),24.0)
+    ((at/most).to_f32()*(room-long),long)
+}
+
+/// The thumbs of the scroll bars, across and down.
+fn SheetView.thumbs(v: SheetView) -> (Option<ui.Rect>,Option<ui.Rect>) {
+    let pane = v.panes()[0]
+    let (mx,my) = v.reach()
+    let across: Option<ui.Rect> = .None
+    let down: Option<ui.Rect> = .None
+    if mx > 0.5 && pane.w > 40.0 {
+        let (x,w) = thumb(v.scroll_x,std.num.max(mx,v.scroll_x),pane.w-SHEET_BAR)
+        across = .Some(ui.Rect.new(pane.x+x+2.0,v.size.h-SHEET_BAR+2.0,w-4.0,SHEET_BAR-4.0))
+    }
+    if my > 0.5 && pane.h > 40.0 {
+        let (y,h) = thumb(v.scroll_y,std.num.max(my,v.scroll_y),pane.h-SHEET_BAR)
+        down = .Some(ui.Rect.new(v.size.w-SHEET_BAR+2.0,pane.y+y+2.0,SHEET_BAR-4.0,h-4.0))
+    }
+    (across,down)
+}
+
+/// The key of a part of the editor, which fills the page or stands beside the chat.
+fn SheetView.key_of(v: SheetView, part: str) -> ui.Id { editor_key(v.in_rail).child(part) }
+priv fn editor_key(in_rail: bool) -> ui.Id {
+    let shell = in_window("shell")
+    (if in_rail { shell.child("rail").child("body") } else { shell.child("main") }).child("file").child("sheet")
+}
+priv fn grid_key(in_rail: bool) -> ui.Id { editor_key(in_rail).child("middle").child("cells").child("grid") }
+
+/// The key of the field in `focus_on`.
+fn SheetView.focus_key(v: SheetView) -> ui.Id {
+    let key = if v.focus_on[0] == "window" { ui.key("window") } else { v.key_of(v.focus_on[0]) }
+    for i in 1..v.focus_on.len() { key = key.child(v.focus_on[i]) }
+    key
+}
+
+/// The field that waits for the focus, once it is drawn. One that doesn't come is forgotten, so that it can't take the focus much later.
+fn SheetView.next_focus(mut v: SheetView, scene: ui.Scene<Msg>) -> Option<ui.Id> {
+    if v.focus_on.is_empty() { return .None }
+    let key = v.focus_key()
+    let shows = scene.rect_of(key).is_some()
+    v.focus_missed += 1
+    if !shows && v.focus_missed < 6 { return .None }
+    v.focus_missed = 0
+    v.focus_on.clear()
+    if shows { .Some(key) } else { .None }
+}
+
+/// Takes the size of the grid from the last frame. Gives whether it changed.
+fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    if !s.file_shown() || !s.sheet.is_open() { return false }
+    let beside = scene.rect_of(grid_key(false)).is_none()
+    let .Some(r) = scene.rect_of(grid_key(beside)) else { return false }
+    s.sheet.in_rail = beside
+    s.sheet.corner = (r.x,r.y)
+    s.sheet.field_at = scene.rect_of(s.sheet.key_of("formula").child("text"))
+    let changed = false
+    if scene.rect_of(s.sheet.key_of("middle")) is .Some(m) {
+        changed = m.w != s.sheet.wide
+        s.sheet.wide = m.w
+        s.sheet.narrow = m.w < PIVOT_BESIDE
+    }
+    if !(r.w > 1.0 && r.h > 1.0 && r.w < 16384.0 && r.h < 16384.0) || (r.w == s.sheet.size.w && r.h == s.sheet.size.h) { return changed }
+    let first = s.sheet.size.w <= 0.0
+    s.sheet.size = ui.Size { w: r.w, h: r.h }
+    s.sheet.scroll_by(0.0,0.0)
+    if first { s.sheet.reveal() }
+    true
+}
+
+/// Whether something of the workbook waits for the window.
+fn SheetView.needs_window(v: SheetView) -> bool { v.is_open() || !v.tiles.is_empty() || !v.form_images.is_empty() }
+
+/// Measures the grid and draws the cells that came into sight. Gives whether the window has to be drawn again.
+fn State.sheet_frame(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock, drawing_fonts.FontFiles } {
+    s.sheet.load_form_images(mut win)
+    if !s.sheet.is_open() { return s.sheet.drop_tiles(mut win,0) }
+    if !s.file_shown() { return false }
+    let changed = s.sheet_measured(scene)
+    let vp = scene.slab.v.vp()
+    let pixels = win.pixel_size()
+    if vp.w > 0.0 && pixels.w > 0 {
+        let ratio = std.num.clamp(pixels.w.to_f64()/vp.w.to_f64(),0.5,4.0)
+        if ratio != s.sheet.pixels { s.sheet.pixels = ratio; s.sheet.stamp += 1; let _ = s.sheet.drop_tiles(mut win,0) }
+    }
+    if std.mem.take(mut s.sheet.clipboard) is .Some(text) && !win.clipboard_write(text) { s.error = "The system clipboard is unavailable." }
+    if std.mem.replace(mut s.sheet.paste_wanted,.None) is .Some(plain) { s.paste_cells(win.clipboard_read() ?? "",plain); changed = true }
+    if std.mem.replace(mut s.sheet.macros.paste,.None) is .Some(place) { s.paste_text(place,win.clipboard_read() ?? ""); changed = true }
+    if s.sheet.size.w <= 0.0 || (s.sheet.text_file && s.sheet.raw) { return changed }
+    if s.sheet.forget_tiles { s.sheet.forget_tiles = false; let _ = s.sheet.drop_tiles(mut win,0) }
+    let cursor = s.sheet.cursor()
+    if cursor != s.sheet.shown_cursor { s.sheet.shown_cursor = cursor; win.set_cursor(cursor) }
+    if s.sheet.scroll_with_drag() { changed = true }
+    if s.sheet.facts != s.sheet.stamp { s.sheet.sum_up(); changed = true }
+    s.sheet.draw_tiles(mut win) || changed
+}
+
+/// Frees the images that weren't seen for the longest time, until `keep` are left.
+priv fn SheetView.drop_tiles(mut v: SheetView, mut win: ui.Window, keep: u64) -> bool needs { ui.WindowHost } {
+    let any = false
+    while v.tiles.len() > keep {
+        let oldest: u64 = 0
+        for i in 0..v.tiles.len() { if v.tiles[i].used < v.tiles[oldest].used { oldest = i } }
+        let tile = v.tiles.remove(oldest) ?? break
+        win.release_image(tile.image)
+        any = true
+    }
+    any
+}
+
+priv fn SheetView.tile_size(v: SheetView) -> (f64,f64) {
+    let k = v.unit()*v.pixels
+    (TILE_W/k,TILE_H/k)
+}
+
+/// The pieces that a pane shows.
+priv fn SheetView.pieces(v: SheetView, pane: SheetPane) -> Vec<(i64,i64)> {
+    let (tw,th) = v.tile_size()
+    let u = v.unit()
+    let list: Vec<(i64,i64)> = []
+    if pane.w <= 0.0 || pane.h <= 0.0 { return list }
+    let x0 = std.f64.floor(pane.left/tw).to_i64()
+    let x1 = std.f64.floor((pane.left+pane.w.to_f64()/u-0.01)/tw).to_i64()
+    let y0 = std.f64.floor(pane.top/th).to_i64()
+    let y1 = std.f64.floor((pane.top+pane.h.to_f64()/u-0.01)/th).to_i64()
+    for y in y0..=y1 { for x in x0..=x1 { if list.len() < 64 { list.push((x,y)) } } }
+    list
+}
+
+fn SheetView.tile(v: SheetView, x: i64, y: i64) -> Option<u64> {
+    for i in 0..v.tiles.len() { if v.tiles[i].x == x && v.tiles[i].y == y { return .Some(i) } }
+    .None
+}
+
+priv fn SheetView.draw_tiles(mut v: SheetView, mut win: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock, drawing_fonts.FontFiles } {
+    v.frame += 1
+    let began = std.sys.Clock.now()
+    let any = false
+    let (tw,th) = v.tile_size()
+    let moment = v.moment()
+    for pane in v.panes() {
+        for (x,y) in v.pieces(pane) {
+            let at = v.tile(x,y)
+            if at is .Some(i) {
+                v.tiles[i].used = v.frame
+                if v.tiles[i].stamp == v.stamp { continue }
+            }
+            if any && std.sys.Clock.now()-began > TILE_NS { return true }
+            let piece = sheet_layout.Piece { x: x.to_f64()*tw, y: y.to_f64()*th, width: tw, height: th, scale: v.unit()*v.pixels }
+            let drawn = try v.canvas[0].draw(v.file[0].book(),mut v.fonts[0],v.file[0],moment,piece)
+            let .Ok(picture) = drawn else { v.notice = "Some cells could not be drawn."; continue }
+            let old = if at is .Some(i) { v.tiles[i].image } else { ui.ImageId.none() }
+            if old.is_none() { let _ = v.drop_tiles(mut win,MAX_TILES-1) }
+            let image = win.replace_image(old,picture.rgba.view_of(),picture.width,picture.height)
+            if image.is_none() { return any }
+            if v.tile(x,y) is .Some(i) { v.tiles[i].image = image; v.tiles[i].stamp = v.stamp }
+            else { v.tiles.push(SheetTile { x, y, stamp: v.stamp, image, used: v.frame }) }
+            any = true
+        }
+    }
+    any
+}
+
+/// Puts something at a place in a stack, also partly outside of it.
+@inline
+fn place_at(mut v: ui.View<Msg>, key: str, r: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    if r.x+r.w > 0.0 && r.y+r.h > 0.0 {
+        v.col(key,ui.Box { w: .Fixed { pt: r.x+r.w }, h: .Fixed { pt: r.y+r.h }, align: .End, justify: .End }) { mut v => body(mut v) }
+    }
+}
+
+const PAPER: u32 = 0xffffff
+
+fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let g = s.sheet
+    let bg = v.style(ui.Style { bg: .Some(color(PAPER)), clip_children: true })
+    v.stack("grid",ui.Box { h: .Fill, style: bg }) { mut v =>
+        if g.size.w > 0.0 && !g.canvas.is_empty() {
+            let panes = g.panes()
+            for i in 0..panes.len() {
+                let pane = panes[i]
+                if pane.w <= 0.0 || pane.h <= 0.0 { continue }
+                place_at(mut v,"pane-$i",ui.Rect.new(pane.x,pane.y,pane.w,pane.h)) { mut v =>
+                    let clip = v.style(ui.Style { bg: .Some(color(PAPER)), clip_children: true })
+                    v.stack("clip",ui.Box { w: .Fixed { pt: pane.w }, h: .Fixed { pt: pane.h }, style: clip }) { mut v =>
+                        pane_cells(g,mut v,pane,0.0,0.0)
+                        sheet_selection_marks(g,mut v,p,pane)
+                        cover_marks(g,mut v,pane)
+                        macro_buttons(g,mut v,pane)
+                        v.stack("filters",ui.Box { h: .Fill }) { mut v => filter_buttons(g,mut v,p,pane) }
+                        slicer_faces(g,mut v,pane)
+                        pane_marks(s,mut v,p,pane)
+                    }
+                }
+            }
+            headings(g,mut v,p.on(p.well),panes)
+            sheet_note_box(g,mut v,p)
+            drawing_card(s,mut v,p)
+        }
+    }
+    let busy = !(g.drag is .None)
+    v.on_input() { move e => sheet_input(move e,busy) }
+    v.describe(0u8,"${g.page().name}, ${g.area()}")
+}
+
+/// Puts the images of the cells into a pane, or into a part of it that begins at `left` and `top`.
+priv fn pane_cells(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane, left: f32, top: f32) {
+    let (tw,th) = g.tile_size()
+    let u = g.unit()
+    let w = (tw*u).to_f32()
+    let h = (th*u).to_f32()
+    for (x,y) in g.pieces(pane) {
+        let .Some(i) = g.tile(x,y) else { continue }
+        let at = ui.Rect.new(((x.to_f64()*tw-pane.left)*u).to_f32()-left,((y.to_f64()*th-pane.top)*u).to_f32()-top,w,h)
+        place_at(mut v,"tile-$x-$y",at) { mut v => v.image("image",ui.Size { w, h },g.tiles[i].image) }
+        v.decorative()
+    }
+}
+
+fn frame_mark(mut v: ui.View<Msg>, r: ui.Rect, width: f32, ink: ui.Color, fill: ui.Color = ui.Color.clear()) {
+    let _ = v.paint_rect(ui.PaintRect { at: r, fill, border_w: width, border_color: ink })
+}
+
+/// A dashed frame. One that is longer than the window has only the dashes in sight.
+priv fn dashed(mut v: ui.View<Msg>, r: ui.Rect, width: f32, ink: ui.Color) {
+    let step: f32 = 7.0
+    let long: f32 = 4.0
+    let across = std.num.min((r.w/step).to_u64()+1,400)
+    for i in 0..across {
+        let x = r.x+i.to_f32()*step
+        let w = std.num.min(long,r.x+r.w-x)
+        if w <= 0.0 { continue }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,r.y,w,width), fill: ink })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,r.y+r.h-width,w,width), fill: ink })
+    }
+    let down = std.num.min((r.h/step).to_u64()+1,400)
+    for i in 0..down {
+        let y = r.y+i.to_f32()*step
+        let h = std.num.min(long,r.y+r.h-y)
+        if h <= 0.0 { continue }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x,y,width,h), fill: ink })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x+r.w-width,y,width,h), fill: ink })
+    }
+}
+
+/// The colours of the ranges in a formula, by their turn.
+const REFERENCE_INKS: [u32; 6] = [0x17703a,0x005cc0,0x8a3ab9,0xb03434,0x0e7a80,0x8a5a00]
+
+/// The wash and the frames of the selected cells.
+priv fn sheet_selection_marks(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
+    let ink = p.accent
+    v.stack("selection",ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let whole = g.in_pane(pane,g.paper(g.area()))
+        let active = g.in_pane(pane,g.paper(g.active_area()))
+        if !(g.area() == g.active_area()) {
+            // Blood blends in linear light, where the same wash needs a larger share.
+            let wash = ink.with_alpha(0.19)
+            let parts = [
+                ui.Rect.new(whole.x,whole.y,whole.w,active.y-whole.y),
+                ui.Rect.new(whole.x,active.y+active.h,whole.w,whole.y+whole.h-active.y-active.h),
+                ui.Rect.new(whole.x,active.y,active.x-whole.x,active.h),
+                ui.Rect.new(active.x+active.w,active.y,whole.x+whole.w-active.x-active.w,active.h),
+            ]
+            for r in parts { if r.w > 0.0 && r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: r, fill: wash }) } }
+            frame_mark(mut v,whole,1.0,ink)
+        }
+        frame_mark(mut v,ui.Rect.new(active.x-1.0,active.y-1.0,active.w+2.0,active.h+2.0),2.0,ink)
+    }
+    v.decorative()
+}
+
+/// Shows the drawings again over the marks of the selection, as they lie above the cells.
+priv fn cover_marks(g: SheetView, mut v: ui.View<Msg>, pane: SheetPane) {
+    let marks = g.in_pane(pane,g.paper(g.area()))
+    for i in 0..g.page().drawings.len() {
+        let r = g.in_pane(pane,g.drawing_frame_at(i),9000.0)
+        if r.w <= 0.0 || r.h <= 0.0 || r.x > marks.x+marks.w+1.0 || r.x+r.w < marks.x-1.0 || r.y > marks.y+marks.h+1.0 || r.y+r.h < marks.y-1.0 { continue }
+        place_at(mut v,"cover-$i",r) { mut v =>
+            v.stack("cells",ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v => pane_cells(g,mut v,pane,r.x,r.y) }
+        }
+        v.decorative()
+    }
+}
+
+/// What lies over the cells and drawings: copied cells, the ranges of a formula, the cell editor and the frame of a drawing.
+priv fn pane_marks(s: State, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
+    let g = s.sheet
+    // The accent for a light page, as the cells are white in the dark theme too.
+    let ink = p.accent
+    v.stack("marks",ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let area = g.area()
+        let whole = g.in_pane(pane,g.paper(area))
+        let active = g.in_pane(pane,g.paper(g.active_area()))
+        if g.drag is .Fill { to, .. } { dashed(mut v,g.in_pane(pane,g.paper(to)),1.5,ink) }
+        if g.copied is .Some(c) && c.path == g.path && c.sheet == g.page().name && c.picture == "" { dashed(mut v,g.in_pane(pane,g.paper(c.area)),1.5,ink) }
+        if !(g.entry is .None) {
+            let refs = references(g.field.value)
+            for i in 0..refs.len() {
+                if refs[i].sheet != "" && refs[i].sheet.lower() != g.page().name.lower() { continue }
+                let c = color(REFERENCE_INKS[i%6])
+                let r = g.in_pane(pane,g.paper(refs[i].area))
+                let _ = v.paint_rect(ui.PaintRect { at: r, fill: c.with_alpha(0.16) })
+                dashed(mut v,r,1.5,c)
+            }
+        }
+        for hit in g.found_in(pane) { frame_mark(mut v,hit,1.0,color(0xc79100),color(0xffd54a).with_alpha(0.28)) }
+        if g.drawing.is_none() && g.entry is .None && !g.read_only && !area.is_all_rows() && !area.is_all_cols() {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(whole.x+whole.w-4.5,whole.y+whole.h-4.5,8.0,8.0), fill: color(PAPER) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(whole.x+whole.w-3.5,whole.y+whole.h-3.5,7.0,7.0), fill: ink })
+        }
+        if !(g.entry is .None) { cell_editor(g,mut v,active,ink) }
+        drawing_frame(g,mut v,pane,ink)
+    }
+}
+
+/// The text that is being typed, over its cell. It grows to the right with the text.
+priv fn cell_editor(g: SheetView, mut v: ui.View<Msg>, move cell: ui.Rect, ink: ui.Color) {
+    let look = g.style_at(g.picked.at).font
+    let font = ui.Font.sized((look.size*g.unit()).to_f32(),if look.bold { 3 } else { 0 })
+    let text = g.field.value
+    let pad = (2.0*g.unit()).to_f32()
+    let wide = std.num.max(cell.w,v.measure_text(text,font)+2.0*pad+2.0)
+    cell.h = std.num.max(cell.h,font.size_pt*1.3)
+    frame_mark(mut v,ui.Rect.new(cell.x-1.0,cell.y-1.0,wide+2.0,cell.h+2.0),2.0,ink,color(PAPER))
+    let _ = v.paint_text(text,ui.PaintText { at: ui.Rect.new(cell.x+pad,cell.y+(cell.h-font.size_pt*1.2)/2.0,wide,font.size_pt*1.2), color: color(0), font })
+    let caret = v.measure_text(text[0..g.field.selection.caret],font)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cell.x+pad+caret,cell.y+2.0,1.0,cell.h-4.0), fill: color(0) })
+}
+
+/// The letters of the columns and the numbers of the rows, with the scroll bars.
+priv fn headings(g: SheetView, mut v: ui.View<Msg>, p: Paint, panes: Vec<SheetPane>) {
+    let side = g.side()
+    let m = g.metrics()
+    let u = g.unit()
+    let area = g.area()
+    let main = panes[0]
+    let letters = ui.Font { align: .Center, ..font(12.0,0) }
+    let edge = ui.Color.mix_srgb(p.well,p.rim,0.8)
+    let strips: Vec<(f32,f32,f64)> = [(main.x,main.w,main.left)]
+    if main.x > side { strips.push((side,main.x-side,0.0)) }
+    for i in 0..strips.len() {
+        let (x,w,from) = strips[i]
+        if w <= 0.0 { continue }
+        place_at(mut v,"letters-$i",ui.Rect.new(x,0.0,w,HEADING)) { mut v =>
+            v.row("strip",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: HEADING }, style: v.style(ui.Style { bg: .Some(p.well), clip_children: true }) }) { mut v =>
+                let col = m.col_at(from)
+                while col < sheet_model.MAX_COLS {
+                    let at = ((m.x(col)-from)*u).to_f32()
+                    if at >= w { break }
+                    let wide = ((m.x(col+1)-m.x(col))*u).to_f32()
+                    if wide > 0.0 {
+                        let chosen = col >= area.left && col <= area.right
+                        let full = chosen && area.is_all_rows()
+                        if chosen { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at,0.0,wide,HEADING), fill: if full { p.strong } else { p.accent_soft } }) }
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at+wide-1.0,0.0,1.0,HEADING), fill: edge })
+                        if wide > 9.0 { let _ = v.paint_text(sheet_model.col_name(col),ui.PaintText { at: ui.Rect.new(at,3.5,wide,15.0), color: if full { p.on_strong } else if chosen { p.text } else { p.dim }, font: letters }) }
+                    }
+                    col += 1
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,HEADING-1.0,w,1.0), fill: edge })
+            }
+        }
+        v.decorative()
+    }
+    let sides: Vec<(f32,f32,f64)> = [(main.y,main.h,main.top)]
+    if main.y > HEADING { sides.push((HEADING,main.y-HEADING,0.0)) }
+    for i in 0..sides.len() {
+        let (y,h,from) = sides[i]
+        if h <= 0.0 { continue }
+        place_at(mut v,"numbers-$i",ui.Rect.new(0.0,y,side,h)) { mut v =>
+            v.row("strip",ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(p.well), clip_children: true }) }) { mut v =>
+                let row = m.row_at(from)
+                while row < sheet_model.MAX_ROWS {
+                    let at = ((m.y(row)-from)*u).to_f32()
+                    if at >= h { break }
+                    let high = ((m.y(row+1)-m.y(row))*u).to_f32()
+                    if high <= 0.0 { row = next_shown_row(m,row); continue }
+                    let chosen = row >= area.top && row <= area.bottom
+                    let full = chosen && area.is_all_cols()
+                    if chosen { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,at,side,high), fill: if full { p.strong } else { p.accent_soft } }) }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,at+high-1.0,side,1.0), fill: edge })
+                    if high > 9.0 { let _ = v.paint_text("${row+1}",ui.PaintText { at: ui.Rect.new(0.0,at+(high-15.0)/2.0,side,15.0), color: if full { p.on_strong } else if chosen { p.text } else { p.dim }, font: letters }) }
+                    row += 1
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(side-1.0,0.0,1.0,h), fill: edge })
+            }
+        }
+        v.decorative()
+    }
+    v.stack("over",ui.Box { h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,0.0,side,HEADING), fill: p.well })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(side-1.0,0.0,1.0,HEADING), fill: edge })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,HEADING-1.0,side,1.0), fill: edge })
+        let line = color(0x9a9a96)
+        // Where the edge that is dragged would come.
+        if g.drag is .Width { col, points } {
+            let x = main.x+((m.x(col)+points-main.left)*u).to_f32()
+            if x > side { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x-1.0,0.0,1.0,g.size.h), fill: p.accent }) }
+        }
+        if g.drag is .Height { row, points } {
+            let y = main.y+((m.y(row)+points-main.top)*u).to_f32()
+            if y > HEADING { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,y-1.0,g.size.w,1.0), fill: p.accent }) }
+        }
+        if main.x > side { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(main.x-1.0,0.0,1.0,g.size.h), fill: line }) }
+        if main.y > HEADING { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0,main.y-1.0,g.size.w,1.0), fill: line }) }
+        let (across,down) = g.thumbs()
+        let ink = color(0).with_alpha(0.35)
+        if across is .Some(r) { let _ = v.paint_rect(ui.PaintRect { at: r, fill: ink, radius: 3.0 }) }
+        if down is .Some(r) { let _ = v.paint_rect(ui.PaintRect { at: r, fill: ink, radius: 3.0 }) }
+    }
+    v.decorative()
+}
+
+/// The next row that isn't hidden, found without a step for each of a million hidden ones.
+priv fn next_shown_row(m: sheet_layout.Metrics, row: u32) -> u32 {
+    let y = m.y(row)
+    let low = row
+    let high = sheet_model.MAX_ROWS
+    while low+1 < high {
+        let middle = low+(high-low)/2
+        if m.y(middle) > y { high = middle } else { low = middle }
+    }
+    std.num.max(high-1,row+1)
+}

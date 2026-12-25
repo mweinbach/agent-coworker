@@ -1,0 +1,214 @@
+/// What people do in the spreadsheet editor, from the keys and clicks to the workbook and the request that saves it.
+namespace desktop
+
+priv fn sample() -> State {
+    let s = State { root: "/Example/Launch notes", link: .Open }
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = s.show_sample_sheet([]) }
+    s
+}
+
+priv fn State.press_on(mut s: State, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.act(.Sheet(.Key { key, mods })) }
+
+priv fn State.write(mut s: State, at: str, text: str) {
+    let area = sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)
+    let to = CellSpot { row: area.top, col: area.left }
+    s.sheet.choose(to,to)
+    s.act(.Sheet(.Type(text.clone())))
+    s.press_on(.Enter)
+}
+
+/// What a cell of the shown sheet has in it.
+priv fn State.cell_text(s: State, at: str) -> str {
+    s.sheet.cells_text(sheet_model.Area.parse(at) ?? sheet_model.Area.cell(0,0)) ?? ""
+}
+
+priv fn State.pivot(mut s: State, move what: PivotDo) { s.act(.Sheet(.Pivot(move what))) }
+
+/// The pivot table of the sample, with its sheet in view.
+priv fn in_pivot() -> State {
+    let s = sample()
+    s.act(.Sheet(.Tab(2)))
+    s.sheet.choose(CellSpot { row: 4, col: 6 },CellSpot { row: 4, col: 6 })
+    s
+}
+
+test "typing changes the cell, moves on, and can be undone" {
+    let s = sample()
+    let before = s.cell_text("B2")
+    s.write("B2","1500")
+    assert s.cell_text("B2") != before
+    assert s.sheet.picked.at == CellSpot { row: 2, col: 1 }
+    assert s.sheet.undo.len() == 1
+    s.act(.Sheet(.Do(.Undo)))
+    assert s.cell_text("B2") == before
+    s.act(.Sheet(.Do(.Redo)))
+    assert s.cell_text("B2") != before
+}
+
+test "a pivot table is made from the filled cells around the chosen one" {
+    let s = sample()
+    s.act(.Sheet(.Tab(2)))
+    s.sheet.choose(CellSpot { row: 3, col: 1 },CellSpot { row: 3, col: 1 })
+    s.pivot(.Toggle)
+    assert s.sheet.pivot_task() is .New
+    assert s.sheet.pivots.text.value == "Orders!A1:D49"
+    s.pivot(.Submit)
+    assert s.sheet.notice == ""
+    assert s.sheet.page().name == "Pivot1"
+    assert s.sheet.pivot().is_some() && s.sheet.shows_pivots()
+    assert s.sheet.pivot_task() is .None
+}
+
+test "the panel of a pivot table hides, comes back, and leaves with the cells" {
+    let s = in_pivot()
+    assert s.sheet.shows_pivots()
+    s.pivot(.Toggle)
+    assert !s.sheet.shows_pivots()
+    s.pivot(.Toggle)
+    assert s.sheet.shows_pivots()
+    s.sheet.choose(CellSpot {},CellSpot {})
+    assert !s.sheet.shows_pivots()
+}
+
+test "fields move between the lists of a pivot table" {
+    let s = in_pivot()
+    let items = chip_items(s.sheet,.Rows,1,"",ui.Rect.zero())
+    for item in items { if item.label == "Move to filters" { s.act(item.msg.clone()) } }
+    assert s.sheet.notice == ""
+    // It has moved down to make room for the filter, and stays in use.
+    assert s.sheet.pivot().is_some()
+    let i = s.sheet.pivot() ?? 0
+    let pivot = s.sheet.page().pivots[i]
+    let cache = cache_at(s.sheet.book(),pivot)
+    assert pivot_names(pivot,cache,.Rows) == ["Region"]
+    assert pivot_names(pivot,cache,.Filters) == ["Item"]
+}
+
+test "only the items that are ticked stay" {
+    let s = in_pivot()
+    s.pivot(.Items(0))
+    s.sheet.pivots.text.set("no")
+    s.sheet.pivots.search()
+    assert s.sheet.pivots.found.len() == 1
+    let north = s.sheet.pivots.found[0]
+    s.pivot(.MarkAll(false))
+    s.pivot(.Mark(north))
+    s.pivot(.Apply)
+    assert s.sheet.notice == ""
+    assert s.cell_text("F3") == "North"
+    assert s.sheet.pivot_task() is .None
+}
+
+test "a filter asks for what it needs before it changes anything" {
+    let s = in_pivot()
+    s.pivot(.Ask { kind: .Filter, field: 0 })
+    s.pivot(.Answer { name: "kind", value: "top" })
+    s.pivot(.Submit)
+    assert s.sheet.notice == "Type a number."
+    s.sheet.pivots.texts[2].set("1")
+    s.pivot(.Submit)
+    assert s.sheet.notice == ""
+    assert s.cell_text("F3") == "North"
+    s.pivot(.Ask { kind: .Filter, field: 0 })
+    assert s.sheet.pivots.picks.get_cloned("kind") == .Some("top")
+}
+
+test "a pivot table replaces cells in its way only when asked" {
+    let s = in_pivot()
+    s.write("M1","mine")
+    s.sheet.choose(CellSpot { row: 4, col: 6 },CellSpot { row: 4, col: 6 })
+    // Items in the columns too make it wider.
+    s.act(s.sheet.pivot_wish("\"columns\":[\"Quarter\",\"Item\"],\"rows\":[\"Region\"]"))
+    assert !s.sheet.pivots.blocked.is_empty()
+    assert s.cell_text("M1") == "mine"
+    s.pivot(.Replace)
+    assert s.sheet.notice == ""
+    assert s.cell_text("M1") != "mine"
+}
+
+priv const BUDGET_PATH: str = "/Example/Launch notes/Budget.xlsx"
+
+/// Answers the request of a workbook, wherever its tab is.
+priv fn State.answer_patch(mut s: State, id: u64, answer: str) {
+    s.sheet_saved(Pending { method: PATCH_METHOD, value: "$id" },std.json.Value.parse(answer) ?? .Null)
+}
+
+/// An edited workbook behind a text file that shows.
+priv fn behind_another() -> (State,u64) {
+    let s = sample()
+    s.write("B2","1500")
+    let id = s.sheet.id
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = sheet_fonts([])
+        if (try open_sheet_file("/Example/Launch notes/Planning.csv",std.bytes.of_str("Region,Sales\nNorth,120\n"),workbooks.Clock {},mut fonts)) is .Ok(file) {
+            s.show_workbook("/Example/Launch notes/Planning.csv",move file,move fonts,workbooks.Clock {})
+        }
+    }
+    (s,id)
+}
+
+test "a workbook keeps its changes behind another tab, and is saved there" {
+    let (s,id) = behind_another()
+    assert s.sheet.path == "/Example/Launch notes/Planning.csv"
+    assert s.preview.path == s.sheet.path && s.parked_edits() == BUDGET_PATH && s.pending_file_changes()
+    s.open_file(BUDGET_PATH)
+    assert s.sheet.id == id && s.cell_text("B2").contains("1,500")
+    assert s.sheet.undo.len() == 1 && s.sheet.unsaved()
+    s.open_file("Planning.csv")
+    assert s.cell_text("A2") == "North"
+    s.answer_patch(id,"{\"ok\":true}")
+    assert s.sheet.path == "/Example/Launch notes/Planning.csv" && !s.pending_file_changes()
+}
+
+test "a change that is refused behind another tab stays and says so" {
+    let (s,id) = behind_another()
+    s.answer_patch(id,"{\"ok\":false,\"error\":{\"kind\":\"io\",\"message\":\"The disk is full.\"}}")
+    assert s.chrome.toasts.any({ t => t.title == "Budget.xlsx is not saved" })
+    assert s.sheet.notice == "" && s.parked_edits() == BUDGET_PATH
+    s.act(.Rail(.Close(.File(BUDGET_PATH))))
+    assert s.sheet.id == id && s.sheet.ask is .Leave && s.sheet.save.stuck
+    s.discard_sheet()
+    assert !s.pending_file_changes() && !s.chrome.rail.contains(.File(BUDGET_PATH))
+}
+
+test "a tab closes once its change is saved" {
+    let s = sample()
+    s.write("B2","1500")
+    let id = s.sheet.id
+    s.act(.Rail(.Close(.File(BUDGET_PATH))))
+    assert s.sheet.is_open() && s.sheet.save.leaving
+    s.answer_patch(id,"{\"ok\":true}")
+    assert !s.sheet.is_open() && s.preview.path == "" && !s.chrome.rail.contains(.File(BUDGET_PATH))
+}
+
+test "the formula bar shows the formula of a cell, and undo and redo bring back what was typed" {
+    let s = sample()
+    let start = s.cell_text("B2")
+    s.write("B2","=1+2")
+    let to = CellSpot { row: 1, col: 1 }
+    s.sheet.choose(to,to)
+    s.sheet.read_field()
+    assert s.sheet.field.value == "=1+2" && s.cell_text("B2").contains("3")
+    s.act(sheet_message(.UndoFile))
+    assert s.cell_text("B2") == start && s.sheet.undo.is_empty()
+    s.act(sheet_message(.RedoFile))
+    assert s.cell_text("B2").contains("3") && s.sheet.redo.is_empty()
+    s.write("B2","4")
+    s.act(sheet_message(.UndoFile))
+    s.write("B2","5")
+    assert s.sheet.redo.is_empty()
+}
+
+test "a file that was read while someone types doesn't replace the workbook" {
+    let s = sample()
+    let id = s.sheet.id
+    let to = CellSpot { row: 1, col: 1 }
+    s.sheet.choose(to,to)
+    s.act(.Sheet(.Type("1750")))
+    s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
+    assert s.preview.path == "${s.root}/Notes.md" && !s.sheet.is_open()
+    assert s.parked_edits() == BUDGET_PATH && s.pending_file_changes()
+    let tabs = s.chrome.rail.len()
+    s.act(.Rail(.Show(.File(BUDGET_PATH))))
+    assert s.sheet.id == id && s.cell_text("B2").contains("1,750") && s.chrome.rail.len() == tabs
+}

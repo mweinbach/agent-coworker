@@ -4,6 +4,18 @@ namespace sheet_formulas
 /// Whether formulas with this function are calculated here.
 pub fn is_supported(name: str) -> bool { function_at(name).is_some() }
 
+/// The functions whose names begin like this, in the order of the alphabet.
+pub fn functions_like(start: str, most: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    for at in 0..NAME_STARTS.len()-1 {
+        let name = FUNCTION_NAMES[NAME_STARTS[at].to_u64()..NAME_STARTS[at + 1].to_u64()]
+        if name.len() < start.len() || !std.text.eq_ignore_ascii_case(name[..start.len()], start) { continue }
+        list.push(name.clone())
+        if list.len() == most { break }
+    }
+    list
+}
+
 /// What files put before the name of a function that came after Excel 2007.
 pub fn prefix_of(name: str) -> Option<str> {
     if std.text.eq_ignore_ascii_case(name, "FILTER") || std.text.eq_ignore_ascii_case(name, "SORT") { return .Some("_xlfn._xlws.") }

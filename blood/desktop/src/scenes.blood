@@ -26,12 +26,8 @@ quick-chat
 thread-window
 utility
 files
-comparison-csv
-sheet-editor
 updates
 archived
-handoff
-comparison
 file-starters
 diagnostics
 settings-general
@@ -39,7 +35,6 @@ settings-updates
 markdown
 reconnecting
 preview-error
-editor-dirty
 sign-in
 provider-status
 vector-preview
@@ -49,13 +44,10 @@ mentions
 settings-project
 unsaved-before-close
 quit-draft
-discard-edits
 thread-compact
 quick-compose
 settings-account
 credential-error
-editor-undo
-sheet-dirty
 account-switch
 composer-attachments
 smoke-compact
@@ -68,8 +60,6 @@ file-approval
 long-question
 multiline-composer
 draft-reader
-formula-bar
-formula-edit
 settings-backups
 settings-backups-empty
 settings-backups-many
@@ -103,7 +93,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SERVER_PAGE_SCENES,TOOL_SCENES,CHATS_SCENES,REMOTE_SCENES,SHELL_SCENES,SHEET_SCENES,SLIDES_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -175,6 +165,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
 
 priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, drawing_fonts.FontFiles, std.tasks.Tasks } {
     let s = fixture(sel.scene)
+    if s.sheet.is_open() { provide { system_fonts.Files } { let _ = s.sheet_scene(sel.scene,system_fonts.list(font_places())) } }
     if sel.scene != "light" { s.dark = sel.dark }
     // Documents are drawn with the fonts of this computer.
     if s.word_open() { provide { system_fonts.Files } { let _ = s.word_scene(sel.scene,installed_fonts(),ui.Size { w: sel.width.to_f32(), h: sel.height.to_f32() }) } }
@@ -208,6 +199,7 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.measured(w) { w.invalidate() }
+            if provide { system_fonts.Files } { s.sheet_frame(w,mut sh) } { w.invalidate() }
             if s.slides.measured(w) { s.answer_slides(mut desk); w.invalidate() }
             if s.slides.textures(mut sh) { w.invalidate() }
             if provide { system_fonts.Files } { s.word_scene_step(w,1.0) } { s.word_upload(mut sh); w.invalidate() }
@@ -228,7 +220,7 @@ priv fn show_scene(sel: Selection) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     } else {
         let sh = ui.FakeShell {}
         let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
-        if s.measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
+        if s.measured(w) || s.sheet_measured(w) { w.invalidate(); let _ = w.step_with(s,mut sh,ui.OutlineText {},draw) }
     }
     if sel.tree != "" {
         let text = accessibility_tree(w)
@@ -343,7 +335,7 @@ fn fixture(name: str) -> State {
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
     if s.desktop_page_scene(name) || s.server_page_scene(name) || s.tools_scene(name) || s.chats_scene(name) || s.remote_scene(name) || s.shell_scene(name) || s.slides_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
-    provide { drawing_fonts.FontFiles.Nothing } { if s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
+    provide { drawing_fonts.FontFiles.Nothing } { if s.sheet_scene(name,[]) || s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
     if s.pdf_scene(name) || s.text_scene(name) { return s }
     match name {
         "commands" => s.draft.set("/")
@@ -356,12 +348,6 @@ fn fixture(name: str) -> State {
         "settings-usage" | "usage-models" | "usage-sessions" | "usage-workspaces" | "usage-stopped" | "usage-estimates" | "usage-empty" | "usage-limit" | "usage-error" => s.usage_scene(name)
         "settings" | "settings-general" => s.screen = .Settings
         "settings-updates" => { s.screen = .Settings; s.settings = .Updates }
-        "editor-undo" | "sheet-dirty" => {
-            s.load_office_scene(if name == "sheet-dirty" { "sheet-editor" } else { "slides-editor" })
-            s.edit.set("Studio schedule")
-            s.commit_edit()
-            if name == "editor-undo" { s.act(.UndoFile) }
-        }
         "credential-error" | "account-switch" => {
             s.screen = .Settings
             s.settings = .Models
@@ -376,11 +362,6 @@ fn fixture(name: str) -> State {
             }
             if name == "awaiting-receipt" && s.prompt is .Some(q) { s.approve(q.ticket,false) }
             if name == "long-question" { s.resolve_decision("one") }
-        }
-        "formula-bar" | "formula-edit" => {
-            s.load_office_scene("sheet-editor")
-            s.select_blank(3,1)
-            if name == "formula-edit" { s.edit.set("=SUM(B2:B3)+250") }
         }
         "multiline-composer" | "draft-reader" => {
             s.set_draft("Summarize the launch notes.\n\n• What changed?\n• Who owns each item?\n\nUse one brief paragraph per team.")
@@ -401,22 +382,13 @@ fn fixture(name: str) -> State {
         "settings-account" => { s.screen = .Settings; s.settings = .Models }
         "quick-compose" => { s.active = ""; s.feed = Feed {}; s.mode = .Quick; s.draft.set("Summarize this project in one paragraph") }
         "thread-compact" => s.mode = .Thread
-        "unsaved-before-close" | "discard-edits" => {
+        "unsaved-before-close" => {
             provide { drawing_fonts.FontFiles.Nothing } { let _ = s.word_scene("word-editor",[],ui.Size { w: 1200.0, h: 800.0 }) }
-            if name == "discard-edits" { s.act(.ResetFile) } else { s.act(.Quit) }
+            s.act(.Quit)
         }
         "quit-draft" => { s.draft.set("This is still a draft"); s.act(.Quit) }
         "diagnostics" => { s.screen = .Settings; s.settings = .Diagnostics }
         "reconnecting" => { s.link = .Offline; s.error = "The workspace server disconnected." }
-        "handoff" | "comparison" => {
-            s.title = "Compare vendor offers"
-            s.feed = Feed {}
-            s.feed.record("turn","request",.User,"You","Can you compare the three proposals for the studio and put the results in a table?","",true)
-            s.feed.record("turn","compile",.Tool,"Read the three proposals · completed","Offers/Studio.md","Compared the fees, scope and target dates.",true)
-            let response = "## Studio proposals\n\nThe studio with the lowest fee would deliver a week later. The best match for Friday is Mira.\n\n[Planning.csv](Planning.csv)"
-            s.feed.record("turn","analysis",.Agent,"Cowork",response,"",true)
-            if name == "comparison" { s.load_office_scene("comparison-csv") }
-        }
         "vector-preview" => {
             let data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"540\" height=\"245\"><rect fill=\"#332e2d\" width=\"540\" height=\"245\" rx=\"18\"/><rect x=\"54\" y=\"32\" width=\"438\" height=\"40\" rx=\"12\" fill=\"#f99054\"/><rect x=\"54\" y=\"100\" width=\"189\" height=\"40\" rx=\"12\" fill=\"#9ec3e6\"/><rect x=\"54\" y=\"168\" width=\"261\" height=\"40\" rx=\"12\" fill=\"#5fbc92\"/></svg>"
             s.work.push(.Inspect { stamp: s.browser.stamp, path: std.path.join(s.root,"Graphic.svg"), bytes: std.bytes.of_str(data) })
@@ -447,7 +419,6 @@ fn fixture(name: str) -> State {
                 s.browser.items.push(Entry { path: std.path.join(s.root,path), name: path.clone(), folder: false, bytes: 1852 })
             }
         }
-        "comparison-csv" | "sheet-editor" => s.load_office_scene(name)
         "activity" => { s.running = "turn"; s.act(.Rail(.Show(.Context))); s.effects.clear(); s.pending.clear() }
         "thread-window" => { s.side = false; s.mode = .Thread }
         "approval" => {
@@ -471,11 +442,6 @@ fn fixture(name: str) -> State {
             s.open_file("../../Private.md")
             s.error = ""
             s.info = "Choose a file in this project."
-        }
-        "editor-dirty" => {
-            s.load_office_scene("slides-editor")
-            s.edit.set("The revised date is Friday.")
-            s.commit_edit()
         }
         "sign-in" | "provider-status" => {
             s.screen = .Settings
@@ -583,9 +549,9 @@ fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs
         changed = true
         for job in std.mem.take(mut s.work) {
             s.accept_job(match job {
+                .Sheet { stamp, file } => Completion.Sheet { stamp, result: provide { drawing_fonts.FontFiles.Nothing } { try open_sheet(file.clone(),workbooks.Clock {},[],office_files.Progress.new()) } }
                 .Word { stamp, read, is_new } => Completion.Word { stamp, is_new, result: open_word(read.clone(),[]) }
                 .TextPicture { place, bytes } => Completion.TextPicture { place: place.clone(), shown: read_shown_picture(bytes,TEXT_SHOT_SIDE) }
-                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
                     let result = try document(path,bytes.clone())
                     Completion.Document { stamp, result }
@@ -657,7 +623,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
                 if moved { provide { drawing_fonts.FontFiles.Nothing, std.sys.MemFs } { state.answer_slides(mut desk) } }
                 let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) } || state.text_scene_step(name,w)
                 let grew = state.resolve_fixture_jobs(mut kit)
-                if !state.measured(w) && !grew && !moved && !is_moved { break true }
+                if !state.measured(w) && !state.sheet_measured(w) && !grew && !moved && !is_moved { break true }
                 w.invalidate()
             } else { false }
             // A slide show is one picture.
@@ -676,8 +642,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.
                 return 1
             }
             if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
-            if name is "sheet-editor" | "comparison-csv" {
-                if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
+            if name.starts_with("sheet-") || name == "comparison-csv" {
+                if !state.sheet.is_open() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
             if name.starts_with("genui") {
                 if state.live.blocks.is_empty() || state.live.blocks[0].view.is_none() != (name == "genui-broken") { std.sys.Stdio.eprintln("The view of $name did not run. ${if state.live.blocks.is_empty() { "" } else { state.live.blocks[0].error }}"); return 1 }
@@ -702,7 +668,7 @@ priv fn verify_first_window() -> bool needs { MainThread } {
     let dialog = in_window("onboarding").child("guide")
     let footer = dialog.child("footer")
     for button in ["next","back","not-now","skip","choose-project"] {
-        if !turn(mut r,mut d) || !r.is_open(0) || r.open_error_count() != 0 { return false }
+        if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } || !r.is_open(0) || r.open_error_count() != 0 { return false }
         let .Some(i) = r.find_slot(0) else { return false }
         let .Some(slot) = r.take_slot(i) else { return false }
         let tree = accessibility_tree(slot.session.scene)
@@ -744,7 +710,7 @@ fn verify_window() -> u8 needs { MainThread } {
     let r = ui.app.Runner.open_headless<u64,Msg>(.Scale1x)
     defer r.close()
     r.set_idle_wait_ms(0)
-    if !turn(mut r,mut d) || !r.is_open(0) || r.open_error_count() != 0 {
+    if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } || !r.is_open(0) || r.open_error_count() != 0 {
         std.sys.Stdio.eprintln("The native runner could not open its offscreen host.")
         return 1
     }
@@ -756,7 +722,7 @@ fn verify_window() -> u8 needs { MainThread } {
     slot.session.scene.input_with(mut d.main,.Key { key: .Char { ch: 'k' }, mods: command },draw,on_scene)
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !turn(mut r,mut d) || !(d.main.chrome.sheet is .Palette) { return 1 }
+    if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } || !(d.main.chrome.sheet is .Palette) { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
     slot.session.scene.input_with(mut d.main,.Key { key: .Down, mods: ui.Mods {} },draw,on_scene)
     if d.main.highlighted != 1 { std.sys.Stdio.eprintln("Quick jump did not advance exactly once."); return 1 }
@@ -764,12 +730,12 @@ fn verify_window() -> u8 needs { MainThread } {
     if d.main.chrome.sheet.is_open() { std.sys.Stdio.eprintln("Escape did not leave chat search."); return 1 }
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !turn(mut r,mut d) { return 1 }
+    if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { return 1 }
     let .Some(slot) = r.take_slot(i) else { return 1 }
     slot.session.scene.input_with(mut d.main,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } },draw,on_scene)
     slot.session.scene.invalidate()
     r.restore_slot(i,move slot)
-    if !turn(mut r,mut d) { return 1 }
+    if !provide { drawing_fonts.FontFiles.Nothing } { turn(mut r,mut d) } { return 1 }
     if nodes <= 10 || names == "" || d.main.active != "" || r.open_count() != 1 || !d.main.feed.rows.is_empty() {
         std.sys.Stdio.eprintln("The native app did not transition from an existing chat to the composer.")
         return 1

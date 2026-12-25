@@ -24,7 +24,7 @@ priv fn State.can_grant_provider(s: State, id: protocol.ProviderId) -> bool {
     s.screen == .Onboarding && s.setup.step == 2 && (s.setup_workspace() || s.setup.return_page.is_some()) && s.link == .Open && !s.reconnect
         && !s.setup.confirm && s.setup_models.expanded == id.text() && s.needs_provider_permission(id.text())
         && !s.pending_auth && s.challenge.is_none() && !s.quit && !s.verifying_exit
-        && !s.backups.writing() && s.defaults.saving == 0 && s.saving.is_none() && !s.pending_file_changes()
+        && !s.backups.writing() && s.defaults.saving == 0 && !s.pending_file_changes()
         && !s.waiting && !s.starting && s.prompt.is_none() && s.running == ""
         && s.providers.any(|row| row.id == id.text()) && setup_visible(id.text()) && s.server == ""
 }

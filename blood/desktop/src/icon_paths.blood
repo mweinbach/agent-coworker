@@ -2825,6 +2825,54 @@ priv const ICON_TYPE_DATABASE: [f32; 154] = [
     8.41, 14.27, 9.99, 14.61, 12.0, 14.63, 3.62, 12.0, 14.63, 13.96, 14.63, 15.59, 14.27, 3.62,
     15.59, 14.27, 17.18, 13.93, 18.15, 13.33, 2.74, 18.15, 13.33, 19.08, 12.74, 19.13, 12.0, 1.71,
 ]
+priv const ICON_SHEET_LABELS: [f32; 42] = [
+    6.0, 21.0, 6.0, 21.0, 6.0, 12.0, 9.0, 12.0, 21.0, 12.0, 21.0, 12.0, 15.0, 6.0,
+    18.0, 21.0, 18.0, 21.0, 18.0, 11.0, 10.0, 4.0, 7.0, 4.0, 7.0, 8.0, 7.0, 4.0,
+    10.0, 10.0, 10.0, 10.0, 14.0, 10.0, 4.0, 16.0, 6.0, 16.0, 6.0, 20.0, 6.0, 4.0,
+]
+priv const ICON_SHEET_LOOK: [f32; 63] = [
+    4.0, 21.0, 4.0, 21.0, 4.0, 14.0, 7.0, 4.0, 10.0, 4.0, 10.0, 4.0, 3.0, 7.0,
+    12.0, 21.0, 12.0, 21.0, 12.0, 12.0, 9.0, 12.0, 8.0, 12.0, 8.0, 12.0, 3.0, 5.0,
+    20.0, 21.0, 20.0, 21.0, 20.0, 16.0, 5.0, 20.0, 12.0, 20.0, 12.0, 20.0, 3.0, 9.0,
+    1.0, 14.0, 1.0, 14.0, 7.0, 14.0, 6.0, 9.0, 8.0, 9.0, 8.0, 15.0, 8.0, 6.0,
+    17.0, 16.0, 17.0, 16.0, 23.0, 16.0, 6.0,
+]
+priv const ICON_SHEET_MACRO: [f32; 105] = [
+    5.0, 3.0, 5.0, 3.0, 19.0, 3.0, 14.0, 19.0, 3.0, 19.83, 3.0, 20.41, 3.59, 1.57,
+    20.41, 3.59, 21.0, 4.17, 21.0, 5.0, 1.57, 21.0, 5.0, 21.0, 5.0, 21.0, 19.0, 14.0,
+    21.0, 19.0, 21.0, 19.83, 20.41, 20.41, 1.57, 20.41, 20.41, 19.83, 21.0, 19.0, 21.0, 1.57,
+    19.0, 21.0, 19.0, 21.0, 5.0, 21.0, 14.0, 5.0, 21.0, 4.17, 21.0, 3.59, 20.41, 1.57,
+    3.59, 20.41, 3.0, 19.83, 3.0, 19.0, 1.57, 3.0, 19.0, 3.0, 19.0, 3.0, 5.0, 14.0,
+    3.0, 5.0, 3.0, 4.17, 3.59, 3.59, 1.57, 3.59, 3.59, 4.17, 3.0, 5.0, 3.0, 1.57,
+    9.0, 8.0, 9.0, 8.0, 15.0, 12.0, 7.21, 15.0, 12.0, 15.0, 12.0, 9.0, 16.0, 7.21,
+    9.0, 16.0, 9.0, 16.0, 9.0, 8.0, 8.0,
+]
+priv const ICON_SHEET_MERGE: [f32; 112] = [
+    5.0, 3.0, 5.0, 3.0, 19.0, 3.0, 14.0, 19.0, 3.0, 19.83, 3.0, 20.41, 3.59, 1.57,
+    20.41, 3.59, 21.0, 4.17, 21.0, 5.0, 1.57, 21.0, 5.0, 21.0, 5.0, 21.0, 19.0, 14.0,
+    21.0, 19.0, 21.0, 19.83, 20.41, 20.41, 1.57, 20.41, 20.41, 19.83, 21.0, 19.0, 21.0, 1.57,
+    19.0, 21.0, 19.0, 21.0, 5.0, 21.0, 14.0, 5.0, 21.0, 4.17, 21.0, 3.59, 20.41, 1.57,
+    3.59, 20.41, 3.0, 19.83, 3.0, 19.0, 1.57, 3.0, 19.0, 3.0, 19.0, 3.0, 5.0, 14.0,
+    3.0, 5.0, 3.0, 4.17, 3.59, 3.59, 1.57, 3.59, 3.59, 4.17, 3.0, 5.0, 3.0, 1.57,
+    3.0, 9.0, 3.0, 9.0, 21.0, 9.0, 18.0, 3.0, 15.0, 3.0, 15.0, 21.0, 15.0, 18.0,
+    12.0, 3.0, 12.0, 3.0, 12.0, 9.0, 6.0, 12.0, 15.0, 12.0, 15.0, 12.0, 21.0, 6.0,
+]
+priv const ICON_SHEET_PIVOT: [f32; 112] = [
+    5.0, 3.0, 5.0, 3.0, 19.0, 3.0, 14.0, 19.0, 3.0, 19.83, 3.0, 20.41, 3.59, 1.57,
+    20.41, 3.59, 21.0, 4.17, 21.0, 5.0, 1.57, 21.0, 5.0, 21.0, 5.0, 21.0, 19.0, 14.0,
+    21.0, 19.0, 21.0, 19.83, 20.41, 20.41, 1.57, 20.41, 20.41, 19.83, 21.0, 19.0, 21.0, 1.57,
+    19.0, 21.0, 19.0, 21.0, 5.0, 21.0, 14.0, 5.0, 21.0, 4.17, 21.0, 3.59, 20.41, 1.57,
+    3.59, 20.41, 3.0, 19.83, 3.0, 19.0, 1.57, 3.0, 19.0, 3.0, 19.0, 3.0, 5.0, 14.0,
+    3.0, 5.0, 3.0, 4.17, 3.59, 3.59, 1.57, 3.59, 3.59, 4.17, 3.0, 5.0, 3.0, 1.57,
+    3.0, 9.0, 3.0, 9.0, 21.0, 9.0, 18.0, 9.0, 3.0, 9.0, 3.0, 9.0, 21.0, 18.0,
+    14.0, 15.0, 14.0, 15.0, 17.0, 12.0, 4.24, 17.0, 12.0, 17.0, 12.0, 17.0, 18.0, 6.0,
+]
+priv const ICON_SHEET_SEVERAL: [f32; 49] = [
+    3.0, 17.0, 3.0, 17.0, 5.0, 19.0, 2.83, 5.0, 19.0, 5.0, 19.0, 9.0, 15.0, 5.66,
+    3.0, 7.0, 3.0, 7.0, 5.0, 9.0, 2.83, 5.0, 9.0, 5.0, 9.0, 9.0, 5.0, 5.66,
+    13.0, 6.0, 13.0, 6.0, 21.0, 6.0, 8.0, 13.0, 12.0, 13.0, 12.0, 21.0, 12.0, 8.0,
+    13.0, 18.0, 13.0, 18.0, 21.0, 18.0, 8.0,
+]
 priv const ICON_SLIDES_ALIGN_CENTER: [f32; 21] = [
     4.0, 6.0, 4.0, 6.0, 20.0, 6.0, 16.0, 7.0, 12.0, 7.0, 12.0, 17.0, 12.0, 10.0,
     6.0, 18.0, 6.0, 18.0, 18.0, 18.0, 12.0,
@@ -3170,6 +3218,12 @@ fn trace_icon(name: str, mut d: ui.engine.Decl, size: f32, ink: ui.Color) {
         "type-audio" => trace_outline(mut d,ICON_TYPE_AUDIO,size,ink)
         "type-video" => trace_outline(mut d,ICON_TYPE_VIDEO,size,ink)
         "type-database" => trace_outline(mut d,ICON_TYPE_DATABASE,size,ink)
+        "sheet-labels" => trace_outline(mut d,ICON_SHEET_LABELS,size,ink)
+        "sheet-look" => trace_outline(mut d,ICON_SHEET_LOOK,size,ink)
+        "sheet-macro" => trace_outline(mut d,ICON_SHEET_MACRO,size,ink)
+        "sheet-merge" => trace_outline(mut d,ICON_SHEET_MERGE,size,ink)
+        "sheet-pivot" => trace_outline(mut d,ICON_SHEET_PIVOT,size,ink)
+        "sheet-several" => trace_outline(mut d,ICON_SHEET_SEVERAL,size,ink)
         "slides-align-center" => trace_outline(mut d,ICON_SLIDES_ALIGN_CENTER,size,ink)
         "slides-align-left" => trace_outline(mut d,ICON_SLIDES_ALIGN_LEFT,size,ink)
         "slides-align-right" => trace_outline(mut d,ICON_SLIDES_ALIGN_RIGHT,size,ink)
@@ -3189,4 +3243,4 @@ fn trace_icon(name: str, mut d: ui.engine.Decl, size: f32, ink: ui.Color) {
     }
 }
 
-const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-dashed circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag flask-conical folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rotate-cw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes shield-alert share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles wifi workflow wrench x zap zoom-in zoom-out side-search side-folder side-folder-plus side-folder-open side-chat side-settings side-plugins side-back side-forward side-refresh side-alert side-sparkles side-popout side-left side-right type-file type-text type-image type-drawing type-pdf type-doc type-sheet type-slides type-code type-json type-markdown type-archive type-audio type-video type-database slides-align-center slides-align-left slides-align-right slides-down slides-fill slides-layers slides-motion slides-outline slides-play slides-stop slides-text-color slides-up word-break word-review word-table"
+const ICON_NAMES: str = "activity align-center align-justify align-left align-right archive archive-restore arrow-down arrow-left arrow-right arrow-up arrow-up-down asterisk badge-check baseline bell blocks bold book-open bot braces brain bug cable calculator calendar chart-area chart-bar chart-column chart-line chart-pie chart-scatter check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle circle-alert circle-check circle-dot circle-help circle-dashed circle-plus circle-stop circle-x clipboard-paste clock cloud code columns-2 combine command compass contrast copy corner-down-left cpu database decimals-arrow-left decimals-arrow-right diamond download ellipsis ellipsis-vertical eraser external-link eye eye-off file file-archive file-audio file-code file-image file-json file-pen file-plus file-search file-spreadsheet file-text file-video flag flask-conical folder folder-input folder-open folder-plus folder-tree funnel gauge git-fork globe grid-2x2 grid-3x3 grip-vertical hard-drive hash heading highlighter history image import inbox indent-decrease indent-increase info italic key keyboard layers layout-grid layout-template lightbulb link list list-checks list-filter list-ordered list-todo loader-circle lock log-out mail maximize-2 megaphone merge message-square message-square-plus mic minimize-2 minus monitor moon mouse-pointer-2 network notebook-pen package paint-bucket paintbrush palette panel-left panel-right paperclip pause pencil percent pilcrow pin pin-off pipette play plug plus power presentation puzzle qr-code quote redo-2 refresh-ccw rotate-ccw rotate-cw rows-2 ruler save scan-search scissors scroll-text search send server settings shapes shield-alert share-2 sheet shield shield-check sigma sliders-horizontal smartphone sparkles split square square-check square-pen square-terminal star sticky-note strikethrough subscript sun superscript table table-2 table-properties tag target terminal text-wrap timer trash-2 triangle-alert type underline undo-2 unlink unlock upload user user-round user-round-cog users-round wand-sparkles wifi workflow wrench x zap zoom-in zoom-out side-search side-folder side-folder-plus side-folder-open side-chat side-settings side-plugins side-back side-forward side-refresh side-alert side-sparkles side-popout side-left side-right type-file type-text type-image type-drawing type-pdf type-doc type-sheet type-slides type-code type-json type-markdown type-archive type-audio type-video type-database sheet-labels sheet-look sheet-macro sheet-merge sheet-pivot sheet-several slides-align-center slides-align-left slides-align-right slides-down slides-fill slides-layers slides-motion slides-outline slides-play slides-stop slides-text-color slides-up word-break word-review word-table"

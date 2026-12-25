@@ -9,7 +9,7 @@ namespace desktop
 
 /// Cards that draw more than rows. Each reads what it shows from the state.
 @derive(Copy,Eq)
-enum Card { None, Details, Models, Effort, Date, Cited, WordColor, WordHighlight, WordTable, Slides(SlidesCard) }
+enum Card { None, Details, Models, Effort, Date, Cited, WordColor, WordHighlight, WordTable, Slides(SlidesCard), SheetInk, SheetFill, SheetTab(u64), SheetSeries(u64), SheetSlicer, SheetFilter }
 
 /// A row of a menu.
 struct MenuItem {
@@ -25,6 +25,8 @@ struct MenuItem {
     disabled: bool = false,
     /// Rows that open beside this one.
     more: Vec<MenuItem> = [],
+    /// Opens another menu in the place of this one, which an arrow at its end says.
+    leads: bool = false,
     /// Begins a new group. Its name can be empty, which draws only the line.
     group: Option<str> = .None,
 }
@@ -151,6 +153,11 @@ priv fn MenuItem.height(m: MenuItem) -> f32 {
 /// Where a popup of this size goes in a window: below its control, or above when there is more room.
 fn popup_place(at: ui.Rect, size: ui.Size, window: ui.Size, right: bool) -> ui.Rect {
     let x = if right { at.x+at.w-size.w } else { at.x }
+    // The menu of a point has nothing to keep clear of, so it moves up until all of it fits.
+    if at.h == 0.0 {
+        let h = std.num.min(size.h,window.h-2.0*POPUP_EDGE)
+        return ui.Rect.new(std.num.max(POPUP_EDGE,std.num.min(x,window.w-POPUP_EDGE-size.w)),std.num.max(POPUP_EDGE,std.num.min(at.y,window.h-POPUP_EDGE-h)),size.w,h)
+    }
     let below = window.h-POPUP_EDGE-(at.y+at.h+POPUP_GAP)
     let above = at.y-POPUP_GAP-POPUP_EDGE
     let up = size.h > below && above > below
@@ -273,7 +280,7 @@ priv fn menu_row(mut v: ui.View<Msg>, p: Paint, i: u64, m: MenuItem, chosen: boo
         }
         if m.keys != "" { caption(mut v,"keys",m.keys,p.faint,12.0,0,false) }
         if m.checked { symbol(mut v,"check","check",16.0,p.text) }
-        if !m.more.is_empty() { symbol(mut v,"more","chevron-right",14.0,p.dim) }
+        if m.leads || !m.more.is_empty() { symbol(mut v,"more","chevron-right",14.0,p.dim) }
     }
 }
 
@@ -288,6 +295,9 @@ priv fn card_height(s: State, card: Card) -> f32 {
         .Cited => CITED_HEIGHT
         .WordColor | .WordHighlight | .WordTable => word_card_height(card)
         .Slides(own) => swatches_height(s.slides,own)
+        .SheetSlicer => SLICER_STYLES_HIGH
+        .SheetFilter => s.sheet.filter_height()
+        .SheetInk | .SheetFill | .SheetTab(_) | .SheetSeries(_) => SHEET_COLORS_HIGH
     }
 }
 
@@ -295,6 +305,12 @@ priv fn card_body(s: State, card: Card, mut v: ui.View<Msg>, p: Paint) {
     match card {
         .None => {}
         .Details => details_card(s,mut v,p)
+        .SheetInk => sheet_colors(s.sheet,mut v,p,.Text)
+        .SheetFill => sheet_colors(s.sheet,mut v,p,.Fill)
+        .SheetTab(at) => sheet_colors(s.sheet,mut v,p,.Tab { at })
+        .SheetSeries(at) => sheet_colors(s.sheet,mut v,p,.Series { at })
+        .SheetSlicer => slicer_styles(s.sheet,mut v,p)
+        .SheetFilter => filter_card(s.sheet,mut v,p)
         .Models => models_card(s,mut v,p)
         .Effort => effort_card(s,mut v,p,EFFORT_WIDTH)
         .Date => calendar_card(s,mut v,p)

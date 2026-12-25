@@ -1,0 +1,334 @@
+/// A workbook with macros and a form with a control of each kind, and a way to run its macros without a thread. For scenes and tests.
+///
+/// The workbook, the code and the form are those of the Rust desktop's scenes.
+namespace desktop
+
+priv const SAMPLE_MACROS: str = r##"Option Explicit
+
+' Adds sales tax to every cost, after asking.
+Public Sub AddTax()
+    Dim last As Long, at As Long
+    last = Cells(Rows.Count, 1).End(xlUp).Row
+    If MsgBox("Add 8% tax to " & (last - 2) & " months?", vbYesNo + vbQuestion, "Sales tax") = vbNo Then Exit Sub
+    For at = 2 To last - 1
+        Cells(at, 6).Value = Cells(at, 6).Value * 1.08
+    Next at
+End Sub
+
+Public Sub AskRate()
+    Dim rate As String
+    rate = InputBox("Which tax rate, in percent?", "Sales tax", "8")
+    If rate <> "" Then Range("I1").Value = Val(rate) / 100
+End Sub
+
+Public Sub PrintTotals()
+    Dim cell As Range
+    For Each cell In Range("A2:A7")
+        Debug.Print cell.Value, Format(cell.Offset(0, 5).Value, "#,##0.00")
+    Next cell
+End Sub
+
+Public Sub ShowEntry()
+    EntryForm.Show
+End Sub
+
+Public Sub Fail()
+    Dim book As Object
+    Range("A1").Value = "Changed"
+    Set book = Workbooks.Open("C:\Prices.xlsx")
+End Sub
+"##
+
+priv const SAMPLE_FORM_CODE: str = r##"Option Explicit
+
+Private Sub UserForm_Initialize()
+    Dim cell As Range
+    For Each cell In Sheets("Budget").Range("A2:A7")
+        MonthBox.AddItem cell.Value
+    Next cell
+    MonthBox.ListIndex = 0
+    ItemList.ColumnCount = 2
+    ItemList.ColumnWidths = "70;40"
+    ItemList.AddItem "Rent"
+    ItemList.List(0, 1) = "1,450"
+    ItemList.AddItem "Power"
+    ItemList.List(1, 1) = "92"
+    ItemList.AddItem "Internet"
+    ItemList.List(2, 1) = "45"
+    ItemList.ListIndex = 1
+    AmountBox.Text = "92.00"
+    NoteBox.Text = "Paid on the 3rd." & vbCrLf & "The next bill comes in May."
+    PaidCheck.Value = True
+    MonthlyOption.Value = True
+    CountBox.Text = "1"
+    CountSpin.Min = 1
+    CountSpin.Value = 1
+End Sub
+
+Private Sub CountSpin_Change()
+    CountBox.Text = CountSpin.Value
+End Sub
+
+Private Sub ShareBar_Scroll()
+    ShareLabel.Caption = "Share: " & ShareBar.Value & "%"
+End Sub
+
+Private Sub ShareBar_Change()
+    ShareLabel.Caption = "Share: " & ShareBar.Value & "%"
+End Sub
+
+Private Sub AmountBox_Change()
+    AddButton.Enabled = IsNumeric(AmountBox.Text)
+End Sub
+
+Private Sub AddButton_Click()
+    Dim row As Long
+    row = MonthBox.ListIndex + 2
+    Sheets("Budget").Cells(row, 6).Value = CDbl(AmountBox.Text) * CLng(CountBox.Text)
+    Unload Me
+End Sub
+
+Private Sub CloseButton_Click()
+    Unload Me
+End Sub
+"##
+
+fn at(move c: vba_projects.Control, left: f32, top: f32, width: f32, height: f32) -> vba_projects.Control {
+    let is_button = c.kind is .CommandButton(_) | .ToggleButton(_)
+    c.left = left
+    c.top = top
+    c.width = width
+    c.height = height
+    if is_button { c.text_align = .Center }
+    move c
+}
+
+fn sample_part(name: str, move kind: vba_projects.ControlKind, caption: str = "") -> vba_projects.Control {
+    let c = vba_projects.Control.new(name,move kind)
+    c.caption = caption.clone()
+    move c
+}
+
+priv fn sample_label(caption: str, left: f32, top: f32) -> vba_projects.Control { at(sample_part("${caption}Label",.Label,caption),left,top,56.0,14.0) }
+
+priv fn marked_choice(caption: str, name: str, move kind: vba_projects.ControlKind, left: f32, top: f32, width: f32, height: f32) -> vba_projects.Control {
+    let c = at(sample_part(name,move kind,caption),left,top,width,height)
+    c.value = "0"
+    c.look.back_color = .System(15)
+    move c
+}
+
+/// A small picture with bars, as the bytes of a .bmp file.
+priv fn three_bars() -> Vec<u8> {
+    let dots: Vec<u8> = []
+    // The lowest line comes first.
+    for y in 0..48u64 {
+        for x in 0..48u64 { if x%12 >= 3 && y < 10+(x/12)*10 { dots.push_bytes([196u8,114,68]) } else { dots.push_bytes([255u8,246,238]) } }
+    }
+    let file = std.bytes.of_str("BM")
+    for n in [54u64+dots.len(),0,54,40,48,48] { file.push_u32_le(n.to_u32()) }
+    file.push_bytes([1u8,0,24,0])
+    for n in [0u64,dots.len(),2835,2835,0,0] { file.push_u32_le(n.to_u32()) }
+    file.push_bytes(dots)
+    file
+}
+
+/// The Tab key goes through the controls in their order.
+fn number_all(mut controls: Vec<vba_projects.Control>) {
+    let n: i16 = 0
+    for c in mut controls { c.tab_index = n; n += 1; number_all(mut c.children) }
+}
+
+fn sample_form() -> vba_projects.Form {
+    let month = at(sample_part("MonthBox",.ComboBox(vba_projects.List { is_drop_down_list: true, show_drop_button: .Always })),66.0,10.0,90.0,18.0)
+    month.control_tip = "The month that the cost belongs to"
+    let amount = at(sample_part("AmountBox",.TextBox(vba_projects.TextBox {})),66.0,34.0,90.0,18.0)
+    amount.text_align = .Right
+    let how = at(sample_part("OftenFrame",.Frame(vba_projects.Surface {}),"How often"),168.0,4.0,118.0,48.0)
+    how.children = [
+        marked_choice("Every month","MonthlyOption",.OptionButton(vba_projects.Choice {}),8.0,8.0,100.0,16.0),
+        marked_choice("Once","OnceOption",.OptionButton(vba_projects.Choice {}),8.0,24.0,100.0,16.0),
+    ]
+    let first = sample_part("CostPage",.Page(vba_projects.Page {}),"Cost")
+    first.children = [
+        sample_label("Month",6.0,13.0), month,
+        sample_label("Amount",6.0,37.0), amount,
+        sample_label("Count",6.0,61.0),
+        at(sample_part("CountBox",.TextBox(vba_projects.TextBox {})),66.0,58.0,40.0,18.0),
+        at(sample_part("CountSpin",.SpinButton(vba_projects.Range.spin_button())),107.0,58.0,14.0,18.0),
+        sample_label("Note",6.0,85.0),
+        at(sample_part("NoteBox",.TextBox(vba_projects.TextBox { is_multi_line: true, enter_makes_line: true })),66.0,82.0,90.0,44.0),
+        how,
+        at(sample_part("ItemList",.ListBox(vba_projects.List {})),168.0,58.0,118.0,50.0),
+        marked_choice("Paid","PaidCheck",.CheckBox(vba_projects.Choice {}),168.0,112.0,60.0,16.0),
+    ]
+    let picture = at(sample_part("Chart",.Image(vba_projects.PictureFit { size_mode: .Zoom })),206.0,10.0,80.0,60.0)
+    picture.look.picture = .Some(vba_projects.Picture.new(three_bars()))
+    let share = at(sample_part("ShareLabel",.Label,"Share: 40%"),6.0,12.0,90.0,14.0)
+    share.look.fore_color = .System(8)
+    let second = sample_part("MorePage",.Page(vba_projects.Page {}),"More")
+    second.children = [
+        share,
+        at(sample_part("ShareBar",.ScrollBar(vba_projects.Range { max: 100, value: 40, large_change: 10 })),6.0,28.0,180.0,13.0),
+        marked_choice("Compare","CompareToggle",.ToggleButton(vba_projects.Choice {}),6.0,50.0,70.0,20.0),
+        at(sample_part("TypeBox",.ComboBox(vba_projects.List { show_drop_button: .Always })),84.0,51.0,90.0,18.0),
+        picture,
+        at(sample_part("Kinds",.TabStrip(vba_projects.TabStrip { tabs: [vba_projects.Tab { name: "Plan", caption: "Plan" },vba_projects.Tab { name: "Actual", caption: "Actual" }], look: vba_projects.TabLook { selected: .Some(0) } })),6.0,78.0,150.0,44.0),
+        at(sample_part("Calendar1",.Unknown("{8E27C92B-1264-101C-8A2F-040224009C02}")),168.0,90.0,118.0,30.0),
+    ]
+    let pages = at(sample_part("Pages",.MultiPage(vba_projects.MultiPage { tabs: vba_projects.TabLook { selected: .Some(0) } })),6.0,6.0,298.0,152.0)
+    pages.children = [first,second]
+    let controls: Vec<vba_projects.Control> = [
+        pages,
+        at(sample_part("AddButton",.CommandButton(vba_projects.CommandButton { is_default: true }),"Add"),172.0,164.0,62.0,20.0),
+        at(sample_part("CloseButton",.CommandButton(vba_projects.CommandButton { is_cancel: true }),"Close"),240.0,164.0,62.0,20.0),
+    ]
+    number_all(mut controls)
+    vba_projects.Form { name: "EntryForm", caption: "Add a cost", width: 310.0, height: 190.0, controls }
+}
+
+/// Which macros a sample has.
+@derive(Copy,Eq)
+enum SampleCode { Usual, Signed, Locked }
+
+/// A workbook with these modules in it.
+fn with_modules(move xlsx: Vec<u8>, modules: [(str,vba_projects.ModuleKind,str)], forms: Vec<vba_projects.Form>, how: SampleCode = .Usual) -> Option<Vec<u8>> {
+    try {
+        let project = if how == .Locked { vba_projects.sample_locked_project(modules,"example")? } else { vba_projects.sample_project_with_forms(modules,forms)? }
+        let package = office_files.Package.open(sheet_edit.allow_macros(xlsx)?,.Sheet)?
+        package.add_part(PROJECT_PART,"application/vnd.ms-office.vbaProject",project)?
+        let _ = package.add_relation("xl/workbook.xml","http://schemas.microsoft.com/office/2006/relationships/vbaProject",.Part(PROJECT_PART))?
+        // The scene's workbook has a drawing for its chart, which also gets a button.
+        let drawing = "xl/drawings/drawing1.xml"
+        if package.has(drawing) {
+            let button = r##"<xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="762000" cy="304800"/><xdr:sp macro="[0]!Module1.AddTax" textlink=""><xdr:nvSpPr><xdr:cNvPr id="99" name="Button 1" hidden="1"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>Add tax</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"##
+            package.set(drawing,std.bytes.of_str(package.text(drawing)?.replace("</xdr:wsDr>","$button</xdr:wsDr>")))
+        }
+        if how == .Signed {
+            package.add_part("xl/vbaProjectSignature.bin","application/vnd.ms-office.vbaProjectSignature",std.bytes.of_str("signed"))?
+            let _ = package.add_relation(PROJECT_PART,"http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature",.Part("xl/vbaProjectSignature.bin"))?
+        }
+        .Some(package.save()?)
+    } catch {
+        office_files.Error { .. } => .None
+        sheet_edit.Error { .. } => .None
+        vba_projects.Error { .. } => .None
+    }
+}
+
+/// Opens the workbook of the scenes with macros in it.
+fn State.show_macro_sample(mut s: State, installed: [drawing_fonts.Installed], how: SampleCode) -> bool needs { drawing_fonts.FontFiles } {
+    if !s.show_sample_sheet(installed) { return false }
+    let modules: [(str,vba_projects.ModuleKind,str); 4] = [("ThisWorkbook",.Document,""),("Module1",.Standard,SAMPLE_MACROS),("EntryForm",.Form,SAMPLE_FORM_CODE),("TaxRate",.Class,"Public Percent As Double\n")]
+    let .Ok(plain) = try s.sheet.file[0].save() else { return false }
+    let .Some(bytes) = with_modules(plain,modules,[sample_form()],how) else { return false }
+    s.show_macro_file(bytes,installed)
+}
+
+fn State.show_macro_file(mut s: State, move bytes: Vec<u8>, installed: [drawing_fonts.Installed]) -> bool needs { drawing_fonts.FontFiles } {
+    let path = "/Example/Launch notes/Budget.xlsm"
+    let fonts = sheet_fonts(installed)
+    let clock = workbooks.Clock {}
+    let .Ok(file) = try open_sheet_file(path,move bytes,clock,mut fonts) else { return false }
+    s.show_workbook(path,move file,move fonts,clock)
+    s.effects.clear()
+    s.sheet.macros.found.is_some()
+}
+
+/// What a person answers while macros run in [[State.play_macros]].
+struct MacroScript { buttons: Vec<vba.Button> = [], texts: Vec<Option<str>> = [], acts: Vec<macro_forms.Action> = [] }
+
+/// Runs macros at once, as the tasks of the app do it beside the window. It stops where nobody answers any more, and what was asked
+/// stays on the screen.
+fn State.play_macros(mut s: State, mut session: sheet_macros.Session, move script: MacroScript) needs { drawing_fonts.FontFiles } {
+    let now = s.macros.now
+    for _ in 0..50 {
+        let _ = s.turn_macros(now)
+        let orders = std.mem.take(mut s.macros.orders)
+        if orders.is_empty() { return }
+        for order in orders {
+            if order is .Begin { has_events, .. } { session = sheet_macros.new_session(has_events,vba.PERSON,1) }
+            let .Give { from, input } = order else { continue }
+            let .Do { run, task } = input else { continue }
+            let told: Vec<MacroTold> = []
+            let frozen = false
+            let taken: u64 = 0
+            let ask = task.clone()
+            let reply = session.perform({ (r: vba.Request) -> vba.Reply =>
+                match r {
+                    .Message(message) => {
+                        if !frozen { told.push(.Message(message.clone())) }
+                        if (try script.buttons.pop()) is .Ok(b) { .Button(.Some(b)) } else { frozen = true; .Button(.None) }
+                    }
+                    .Question(question) => {
+                        if !frozen { told.push(.Question(question.clone())) }
+                        if (try script.texts.pop()) is .Ok(t) { .Text(move t) } else { frozen = true; .Text(.None) }
+                    }
+                    .Print(line) => { if !frozen { told.push(.Line(line.clone())) }; .Done }
+                    .IsStopped => .Bool(frozen)
+                    .Now => .Date(46000.5)
+                    .Elapsed => .Count(0)
+                    .Sleep(_) => .Done
+                    .Exchange(topic,content) => {
+                        if topic == macro_forms.CAN_SHOW { return .Text(.Some("yes")) }
+                        if topic == macro_forms.SHOW { if !frozen { told.push(.Forms(content.clone())) }; return .Text(.Some("")) }
+                        if !(topic == macro_forms.NEXT || topic == macro_forms.WAIT) || frozen { return .Text(.None) }
+                        if (try script.acts.pop()) is .Ok(action) { taken = action.number; return .Text(.Some(action.encode())) }
+                        if topic == macro_forms.WAIT { told.push(.Waits); frozen = true }
+                        .Text(.None)
+                    }
+                }
+            },move ask)
+            if !frozen { told.push(.Done { reply, taken }) }
+            for what in told { s.macro_news(MacroNews { from, run, what: what.clone() }) }
+            if frozen { s.macros.orders.clear(); return }
+        }
+    }
+}
+
+/// Shows one of the scenes about macros.
+fn State.pose_macros(mut s: State, pose: str, installed: [drawing_fonts.Installed]) needs { drawing_fonts.FontFiles } {
+    if pose == "first" { if s.show_sample_sheet(installed) { s.macro_do(.Coder(.AskCopy)) }; return }
+    if !s.show_macro_sample(installed,match pose { "signed" => .Signed, "locked" => .Locked, _ => .Usual }) { return }
+    s.sheet.choose(CellSpot {},CellSpot {})
+    match pose {
+        "sheet" => {}
+        "list" => s.macro_do(.Open)
+        "on" => { s.macro_do(.Open); s.macro_do(.TurnOn); s.macros.orders.clear(); s.sheet.macros.next.clear() }
+        "code" | "problem" | "find" | "signed" | "leave" | "name" => s.pose_code(pose)
+        "locked" => s.macro_do(.Code { module: "Module1", line: 1 })
+        "confirm" => s.macro_do(.Ask("Module1.AddTax"))
+        "turn-on" => s.macro_do(.AskTurnOn)
+        _ => {
+            s.start_macro(match pose { "question" => "Module1.AskRate", "error" => "Module1.Fail", "report" => "Module1.PrintTotals", "form" | "form-more" => "Module1.ShowEntry", _ => "Module1.AddTax" })
+            let session = sheet_macros.new_session(false,vba.PERSON,1)
+            let acts: Vec<macro_forms.Action> = []
+            if pose == "form-more" {
+                // The last one comes first: the second page, and then its box for typing.
+                acts.push(macro_forms.Action { number: 2, form: 1, control: .Some(20), act: .Focus })
+                acts.push(macro_forms.Action { number: 1, form: 1, control: .Some(0), act: .Tab(1) })
+            }
+            s.play_macros(mut session,MacroScript { acts })
+        }
+    }
+}
+
+priv fn State.pose_code(mut s: State, pose: str) needs { drawing_fonts.FontFiles } {
+    s.macro_do(.Code { module: "Module1", line: 4 })
+    match pose {
+        "problem" | "leave" => {
+            let wrong = SAMPLE_MACROS.replace("Next at","Next at, then")
+            let at = s.sheet.macros.coder.text() is .Some(pane) && pane.text != ""
+            if at { s.sheet.macros.coder.texts.insert("Module1",EditPane { text: wrong, anchor: 0, caret: 0 }) }
+            s.sheet.check_code()
+            if pose == "leave" { s.macro_do(.Coder(.Leave(.Close))) }
+        }
+        "find" => {
+            s.sheet.macros.coder.query.set("cells(")
+            s.macro_do(.Coder(.Find(true)))
+            s.macro_do(.Coder(.Step(true)))
+        }
+        "name" => s.macro_do(.Coder(.Name(.Module)))
+        _ => {}
+    }
+}

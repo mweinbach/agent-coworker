@@ -10,6 +10,7 @@ pub struct Job {
     pub replay: bool,
     pub current_status: str,
     pub no_tools: bool,
+    retry_targets: Vec<RetryTarget> = [],
     pub host_prompt: str = "",
     pub user: Option<inference.Message> = .None,
     pub references: Vec<protocol.TurnReference> = [],
@@ -85,7 +86,7 @@ fn saved_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
 
 /// A job includes its revision. Neither the language model nor a client can set it.
 pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
-    if p.retry.is_some() { fail invalid("Turn retries aren't available here.") }
+    if p.retry.is_some() && p.tools is .Some(.Nothing) { fail invalid("Turn retries require tools.") }
     let input = decode_input(p.input)?.with_references(p.references)?
     let message = input.text.clone()
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
@@ -103,6 +104,11 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
             let old = receipt.turn_id.clone()
             return Job { current_status: history.status(old)?, record: row, id: old, message, replay: true, no_tools: disabled }
         }
+    }
+    // A matching receipt wins even after a replacement succeeds or the server restarts.
+    let targets = retry_targets(history,p.retry)?
+    if !targets.is_empty() && (!(row.data.session_kind is .Root) || (row.data.depth ?? 0) != 0) {
+        fail invalid("Tool retries require a root thread.")
     }
     let _ = transport(home, row.data.provider)?
     if usage(row)?.is_over() { fail invalid("Session budget reached.") }
@@ -127,7 +133,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     let id = fresh_id()?
     if key is .Some(k) { history.receipts.push(Receipt { client_id: k.clone(), hash: digest, turn_id: id.clone() }) }
     let prepared = prepare_input_at(home,row.data,input,id)?
-    let initial = user_item(p,prepared.user,id)
+    let initial = mark_retry(user_item(p,prepared.user,id),targets.view_of())
     history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [initial.clone()] })
     history.store(mut state) catch { e => { prepared.discard(); fail e } }
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",
@@ -143,7 +149,8 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk, too
     let message = input_text(user)
     let loaded = require(mut db, home, p.thread_id)?
     if loaded.revision != revision { fail busy() }
-    Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled, user: .Some(user), references: input.references.clone() }
+    Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled, user: .Some(user),
+        references: input.references.clone(), retry_targets: move targets }
 }
 
 pub fn Job.prompt_frames(j: Job) -> Vec<protocol.Notice> {
@@ -153,14 +160,22 @@ pub fn Job.prompt_frames(j: Job) -> Vec<protocol.Notice> {
     user_notices(j.record.session_id,j.id,first)
 }
 
-pub fn Job.reply(j: Job) -> protocol.Reply {
+pub fn Job.reply(j: Job, lineage: bool = true) -> protocol.Reply {
     let prior: Vec<std.json.Value> = []
     {
         for t in saved_turns(j.record.data) {
             if t.id != j.id { continue }
             for item in t.items {
                 if !j.replay && !(item is .UserMessage { .. }) { continue }
-                if (try std.json.Value.parse(wire.encode<protocol.TurnItem>(item))) is .Ok(v) { prior.push(v) }
+                // Replayed items are untyped on this one wire reply. Project before encoding.
+                let visible = if lineage { item.clone() } else {
+                    let n = protocol.Notice.ItemCompleted(protocol.ItemStartedNotice {
+                        thread_id: j.record.session_id.clone(), turn_id: .Some(j.id.clone()), item: item.clone(),
+                    })
+                    let .Some(.ItemCompleted(clean)) = protocol.Notice.into_without_retries(move n) else { continue }
+                    clean.item
+                }
+                if (try std.json.Value.parse(wire.encode<protocol.TurnItem>(visible))) is .Ok(v) { prior.push(v) }
             }
             break
         }
@@ -229,8 +244,14 @@ fn finish(
     mut db: storage.SessionDb, row: storage.SessionRecord, move data: storage.SessionData, move history: TurnHistory, status: str,
 ) needs { Disk } fails { protocol.Fault } {
     if status != "completed" { history.runtime = .None }
-    history.turns[history.turns.len()-1].status = status.clone()
-    let ended = completed(row.session_id,history.turns[history.turns.len()-1].id,status)?
+    let at = history.turns.len()-1
+    history.turns[at].status = status.clone()
+    if history.turns[at].items.len() == 1 && !unsettled_targets(history.turns[at]).is_empty() {
+        for call in published_replacements(mut db,row.session_id,history.turns[at].id) {
+            history.turns[at].items.push(call.clone())
+        }
+    }
+    let ended = completed(row.session_id,history.turns[at].id,status)?
     history.store(mut data)?
     data.has_pending_ask = false
     data.has_pending_approval = false

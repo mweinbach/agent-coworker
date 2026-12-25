@@ -105,12 +105,15 @@ struct State {
     launch: str = "",
     effects: Vec<Effect> = [],
     list_generation: u64 = 0,
+    chat_range: ChatRange = ChatRange {},
     generation: u64 = 0,
     retry_id: str = "",
     retry_payload: str = "",
     sending_text: str = "",
     sent_refs: Vec<Mention> = [],
     sending_files: Vec<str> = [],
+    sending_tools: bool = true,
+    upload: Attachments = Attachments {},
     start_token: str = "",
     loading: bool = false,
     new_thread: bool = false,
@@ -173,7 +176,7 @@ enum Effect {
 enum Msg {
     Remote(RemoteAction),
     InspectText(RowKey), CopyText(RowKey), CopyCode { key: RowKey, block: u64 }, CopyCurrent, ExitReader,
-    UndoFile, RedoFile,
+    UndoFile, RedoFile, PagePreview, ReturnToEditor, FitPage(bool),
     Topics,
     ConfirmClose, KeepOpen, DiscardPreview, KeepPreview, ResolveTurn,
     Command(str), Mention(str,str,u64), Unmention(u64),
@@ -184,7 +187,7 @@ enum Msg {
     ClearProjects, KeepProjects, Startup,
     Draft(ui.FieldChange), Text { input: Input, value: str }, Error(str), New, Sidebar, Inspector,
     Drawer, StepResult(bool), ChooseResult(u64),
-    Navigate(Page), Settings(Section), Select(str), Refresh, Compose(str), Send, Interrupt,
+    Navigate(Page), Settings(Section), Select(str), Refresh, HistoryPage(bool), Compose(str), Send, Interrupt,
     Rename, Pin(bool), Archive(bool), Fork, Retry, Trace, ToggleTools, ToggleArchived,
     UseModel(u64), SetModel, SettingsSave, Attach, Attached(str), Detach(u64),
     Workspace(str), ChooseFolder, Reconnect, Approve(u64,bool), Reply(u64,str), PickAnswer(u64,u64),
@@ -200,6 +203,11 @@ fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
 }
 
 fn State.act(mut s: State, move msg: Msg) {
+    if s.preview.layout.is_some() {
+        if msg is .UndoFile | .RedoFile { s.preview.close_layout() }
+        if msg is .ChangeBlock(_) | .GridMove(_,_) | .WalkCells(_,_) | .EditEmpty(_,_) | .Sheet(_) | .CommitEdit { return }
+        if msg is .Text { input, .. } && input is .Formula | .Preview { return }
+    }
     if s.drawer && msg is .Navigate(_) | .Select(_) | .Workspace(_) | .Settings(_) | .New | .ChooseFolder {
         s.drawer = false
     }
@@ -239,6 +247,9 @@ fn State.act(mut s: State, move msg: Msg) {
         .FileRange(n) => s.browser.first = n
         .Sheet(i) => s.show_sheet(i)
         .FilePage(delta) => s.next_page(delta)
+        .PagePreview => s.open_layout()
+        .ReturnToEditor => s.preview.close_layout()
+        .FitPage(width) => s.preview.fit_page(width)
         .Zoom(delta) => s.preview.zoom = std.num.clamp(s.preview.zoom + std.num.clamp(delta,-100,100),40,220)
         .ChangeBlock(i) => s.begin_edit(i)
         .GridMove(y,x) => s.shift_grid(y,x)
@@ -248,7 +259,7 @@ fn State.act(mut s: State, move msg: Msg) {
         .UndoFile => s.undo_edit(false)
         .RedoFile => s.undo_edit(true)
         .SaveCopy => if s.flush_editor() && s.preview.can_save() { s.effects.push(.SaveCopy) }
-        .CloseFile => if s.flush_editor() { s.screen = .Files }
+        .CloseFile => if s.preview.layout.is_some() { s.preview.close_layout() } else if s.flush_editor() { s.screen = .Files }
         .ResetFile => {
             if s.pending_file_changes() { s.discard_requested = true }
             else { s.forget_preview() }
@@ -280,6 +291,7 @@ fn State.act(mut s: State, move msg: Msg) {
         }
         .New => { s.mode = if s.mode is .Thread { .Main } else { s.mode }; s.select("") }
         .Refresh => s.refresh()
+        .HistoryPage(older) => s.browse_chats(older)
         .Select(id) => s.select(id)
         .Command(name) => s.run_command(name)
         .Mention(kind,id,rev) => s.pin_mention(kind,id,rev)
@@ -337,17 +349,21 @@ fn State.act(mut s: State, move msg: Msg) {
                 s.error = "Choose an absolute project path."
                 return
             }
-            if s.running != "" || s.waiting || s.prompt.is_some() {
+            if s.running != "" || s.waiting || s.starting || s.prompt.is_some() {
                 s.error = "Finish this turn before changing projects."
                 return
             }
             if path == s.root && s.link is .Open { s.screen = .Chat; return }
             if !s.remember_draft() { return }
+            s.reset_send()
+            s.generation += 1
             s.root = path
             s.track_project(s.root)
             s.screen = .Chat
             s.active = ""
             s.chats.clear()
+            s.chat_range = ChatRange {}
+            s.list_generation += 1
             s.browser = Browser {}
             s.extensions = Registry {}
             s.resources = Catalog {}
@@ -379,7 +395,7 @@ fn State.act(mut s: State, move msg: Msg) {
             s.set_model()
         }
         .SetModel => s.set_model()
-        .ToggleTools => { s.tools = !s.tools; s.effects.push(.Remember) }
+        .ToggleTools => { s.cancel_attachment_send(); s.tools = !s.tools; s.effects.push(.Remember) }
         .Trace => {
             s.trace = !s.trace
             for row in mut s.feed.rows { if row.role is .Tool | .Reason { row.open = false } }
@@ -412,14 +428,20 @@ fn State.act(mut s: State, move msg: Msg) {
         .CheckRelease => s.effects.push(.CheckRelease)
         .Attach => s.effects.push(.Attach)
         .Attached(path) => {
-            if !allowed(s.root,path) { s.error = "Attach a file from the current project."; return }
-            if s.attachments.len() >= 8 || path.len() > 4096 || path.is_empty() || path.contains("\u{0}") {
+            if attachment_name(s.root,path).is_none() { s.error = "Choose a file in this project with a short, single-line name."; return }
+            if s.attachments.len() >= 8 {
                 s.error = "Attach at most eight workspace files."
                 return
             }
-            if !s.attachments.contains(path) { s.attachments.push(move path) }
+            if !s.attachments.contains(path) {
+                s.attachment_selection_changed()
+                s.attachments.push(move path)
+            }
         }
-        .Detach(i) => if i < s.attachments.len() { let _ = s.attachments.remove(i) ?? "" }
+        .Detach(i) => if i < s.attachments.len() {
+            s.attachment_selection_changed()
+            let _ = s.attachments.remove(i) ?? ""
+        }
         .More => s.feed.more()
     }
 }
@@ -461,6 +483,7 @@ fn State.select(mut s: State, id: str) {
             let old = s.active.clone()
             s.ask("thread/unsubscribe",thread_params(old),old)
         }
+        s.reset_send()
         s.active = id.clone()
         s.restore_draft()
         s.feed = Feed {}

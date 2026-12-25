@@ -1,0 +1,100 @@
+namespace server
+
+priv fn lineage_client(home: harness.Home, mut registry: Clients, enabled: bool) -> Peer
+    needs { harness.Disk, tool_files.FileSys, std.os.Libc } {
+    let peer = Peer {}
+    let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"offline"},"capabilities":{"toolRetryLineage":ENABLED}}}"#
+    let result = dispatch(home,mut peer,init.replace("ENABLED",if enabled { "true" } else { "false" }),mut registry)
+    assert result.len() == 1 && result[0].contains("toolRetryLineage") == enabled
+    let _ = dispatch(home,mut peer,r#"{"method":"initialized","params":{}}"#,mut registry)
+    assert peer.ready && peer.retry_lineage == enabled
+    peer
+}
+
+test "turn retry capability governs admission, prompt visibility, replay, history and snapshot separately for each peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-rpc-tool-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = harness.Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let registry = Clients {}
+        let peer = lineage_client(home,mut registry,true)
+        let old = lineage_client(home,mut registry,false)
+        let .ThreadStart(t) = harness.route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))? else { assert false; return }
+        let thread = t.thread.id
+        let first = harness.reserve(home, protocol.TurnStartParams {
+            thread_id: thread.clone(), input: .Text("read retry-target.txt"), client_message_id: .Some("one"),
+            references: .None, tools: .None, retry: .None,
+        })?
+        let target = "toolCall:${first.id}:miss"
+        let d = protocol.InputDigest { value: "a89ca6bbe0bade1f08a5a72b9bff26ad68d309cd482b6b9d311f3e279200c2f7", canonical_bytes: 58 }
+        let failed = protocol.TurnItem.ToolCall {
+            id: target.clone(), tool_name: "read", state: .OutputError, args: .Some(loose.object([("filePath",loose.text("retry-target.txt"))])),
+            result: .Some(loose.object([("error",loose.text("missing"))])), input_digest: .Some(d.clone()), retry_of: .None, approval: .None,
+        }
+        let n = protocol.Notice.ItemCompleted(protocol.ItemStartedNotice {
+            thread_id: thread.clone(), turn_id: .Some(first.id.clone()), item: failed.clone(),
+        })
+        let raw = protocol.announce(n)
+        let _ = harness.record(home,thread,first.id,raw)?
+        harness.save(home,first,harness.Finished { messages: [], text: "", success: true, items: [failed] })?
+        let cursor = harness.tail(home,thread)?
+        let call = r#"{"id":2,"method":"turn/start","params":{"threadId":"THREAD","input":"Continue","clientMessageId":"again","retry":{"toolItemIds":["TARGET"]}}}"#
+            .replace("THREAD",thread).replace("TARGET",target)
+        assert dispatch(home,mut old,call,mut registry)[0].contains("-32600")
+        assert old.pending.is_none() && registry.live.is_empty()
+        assert dispatch(home,mut peer,call.replace(target,"missing"),mut registry)[0].contains("-32602")
+        assert dispatch(home,mut peer,call.replace(target,"  "),mut registry)[0].contains("-32602")
+        assert harness.tail(home,thread)? == cursor && peer.pending.is_none()
+        let start = dispatch(home,mut peer,call,mut registry)
+        assert start.len() == 1 && start[0].contains("cowork.toolRetryTurn")
+        let .Some(work) = std.mem.take(mut peer.pending) else { assert false; return }
+        assert registry.live.contains(thread) && !work.replay
+        let hidden = protocol.announce(work.prompt_frames()[0])
+        assert replay_frame(peer,hidden) == .Some(hidden.clone()) && replay_frame(old,hidden).is_none()
+        let legacy_phone = MobileDevice { epoch: 1, grants: MobileGrants { conversations: true }, peer: Peer { ready: true } }
+        let current_phone = MobileDevice { epoch: 2, grants: MobileGrants { conversations: true }, peer: Peer { ready: true, retry_lineage: true } }
+        assert legacy_phone.send(hidden) && current_phone.send(hidden)
+        assert legacy_phone.out.frames.is_empty() && current_phone.out.frames.len() == 1
+        let new_item = protocol.TurnItem.ToolCall {
+            id: "toolCall:${work.id}:new", tool_name: "read", state: .OutputAvailable, args: .Some(loose.object([("filePath",loose.text("retry-target.txt"))])),
+            result: .Some(loose.object([("retryOf",loose.text("data survives"))])), input_digest: .Some(d), retry_of: .Some(target.clone()), approval: .None,
+        }
+        let end = protocol.announce(.ItemCompleted(protocol.ItemStartedNotice {
+            thread_id: thread.clone(), turn_id: .Some(work.id.clone()), item: new_item.clone(),
+        }))
+        let _ = harness.record(home,thread,work.id,end)?
+        assert legacy_phone.send(end) && current_phone.send(end)
+        assert legacy_phone.out.frames.len() == 1 && !legacy_phone.out.frames[0].raw.contains("inputDigest")
+        assert current_phone.out.frames.len() == 2 && current_phone.out.frames[1].raw.contains("retryOf")
+        harness.save(home,work,harness.Finished { messages: [], text: "Saved.", success: true, items: [new_item] })?
+        let _ = registry.live.remove(thread)
+        let seen = dispatch(home,mut peer,call,mut registry)
+        assert seen[0].contains("replayed") && seen[0].contains("retryOf") && peer.pending.is_none()
+        let first_call = r#"{"id":3,"method":"turn/start","params":{"threadId":"THREAD","input":"read retry-target.txt","clientMessageId":"one"}}"#.replace("THREAD",thread)
+        let first_replay = dispatch(home,mut old,first_call,mut registry)
+        assert first_replay[0].contains("replayed") && !first_replay[0].contains("inputDigest") && old.pending.is_none()
+        let read = r#"{"id":4,"method":"thread/read","params":{"threadId":"THREAD","includeTurns":true}}"#.replace("THREAD",thread)
+        let modern = dispatch(home,mut peer,read,mut registry)[0].clone()
+        assert modern.contains("cowork.toolRetryTurn") && modern.contains("inputDigest") && modern.contains(target)
+        let legacy = dispatch(home,mut old,read,mut registry)[0].clone()
+        assert legacy.contains("data survives") && !legacy.contains("cowork.toolRetryTurn") && !legacy.contains("inputDigest")
+        assert !legacy.contains("Continue") && legacy.contains("retry-target.txt")
+        let .Some(clean) = replay_frame(old,end) else { assert false; return }
+        assert !clean.contains("inputDigest") && clean.contains("data survives") && !clean.contains(target)
+        let suffix = harness.since(home,thread,cursor)?
+        assert suffix.health.trusted && suffix.frames.len() == 5
+        let for_old = [f.clone() for frame in suffix.frames if replay_frame(old,frame) is .Some(f)]
+        assert for_old.len() == 3
+        let joined = std.text.join(for_old,"\n")
+        assert !joined.contains("inputDigest") && !joined.contains("cowork.toolRetryTurn")
+        let resume = r#"{"id":6,"method":"thread/resume","params":{"threadId":"THREAD","afterSeq":CURSOR}}"#
+            .replace("THREAD",thread).replace("CURSOR","$cursor")
+        let live = std.text.join(dispatch(home,mut peer,resume,mut registry),"\n")
+        let legacy_live = std.text.join(dispatch(home,mut old,resume,mut registry),"\n")
+        assert live.contains("cowork.toolRetryTurn") && live.contains("inputDigest")
+        assert !legacy_live.contains("Continue") && !legacy_live.contains("inputDigest") && legacy_live.contains("data survives")
+        assert old.watches[0].after == suffix.through && peer.watches[0].after == suffix.through
+    }
+}

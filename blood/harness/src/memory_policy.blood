@@ -1,0 +1,29 @@
+/// The launcher owns the grant. Session defaults can select a storage format,
+/// but the checkout, a provider reply or an RPC patch cannot enable memory.
+namespace harness
+
+@derive(Copy, Eq)
+pub enum MemoryPolicy { Off, Review, Automatic }
+
+pub fn MemoryPolicy.parse(word: str) -> Option<MemoryPolicy> {
+    match word {
+        "off" => .Some(.Off)
+        "review" => .Some(.Review)
+        "auto" => .Some(.Automatic)
+        _ => .None
+    }
+}
+
+fn MemoryPolicy.enabled(p: MemoryPolicy) -> bool { p != .Off }
+fn MemoryPolicy.approval(p: MemoryPolicy) -> bool { p != .Automatic }
+
+/// Read the workspace defaults only when memory was granted. A malformed private
+/// setting must not silently switch an advanced store back to legacy memory.
+fn with_memory(home: Home, muted: bool, mut ctx: tool_core.Context) needs { std.sys.Fs } fails { protocol.Fault } {
+    ctx.enable_memory = !muted && home.memory.enabled()
+    ctx.memory_require_approval = muted || home.memory.approval()
+    ctx.advanced_memory = false
+    if !ctx.enable_memory { return }
+    let current = workspace_home(home)?
+    if current.workspace_settings is .Some(saved) { ctx.advanced_memory = saved.advanced_memory ?? false }
+}

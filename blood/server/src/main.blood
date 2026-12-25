@@ -16,6 +16,7 @@ struct Args {
     programs: Map<protocol.ProviderId,str> = Map.new(),
     allow_provider_settings: bool = false,
     local_tools: bool = false,
+    memory: harness.MemoryPolicy = .Off,
     enable_mcp: bool = false,
     mobile: bool = false,
     mobile_host: str = "127.0.0.1",
@@ -24,7 +25,7 @@ struct Args {
     relay: Option<mobile_relay.Owner> = .None,
 }
 
-priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--enable-tools] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
+priv const USAGE: str = "usage: cowork-server --dir WORKSPACE [--host 127.0.0.1|0.0.0.0] [--port N] [--json] [--yolo] [--allow-workspace DIR] [--allow-workspace-container DIR] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_EXECUTABLE] [--allow-provider-settings] [--enable-tools] [--memory off|review|auto] [--enable-mcp] [--mobile-h3 [--mobile-h3-host ADDRESS] [--mobile-h3-port N] [--mobile-h3-rotate-tls] [--mobile-relay ORIGIN --mobile-relay-name NAME --mobile-relay-host HOST]]"
 
 /// The supervisor chooses these grants. A request cannot supply a flag or increase permissions.
 fn options(args: [str]) -> Option<Args> {
@@ -111,6 +112,7 @@ fn options(args: [str]) -> Option<Args> {
             }
             "--allow-workspace-container" => parsed.container = .Some(value.clone())
             "--provider-program" => if !select_program(mut parsed, value) { return .None }
+            "--memory" => parsed.memory = harness.MemoryPolicy.parse(value) ?? return .None
             "--enable-provider" => {
                 let .Some(provider) = protocol.ProviderId.parse(value) else { return .None }
                 if !parsed.providers.contains(provider) { parsed.providers.push(provider) }
@@ -173,6 +175,7 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let spelling = config.absolute(args.cwd)
     if spelling != workspace { home.launch_path = .Some(spelling.clone()) }
     home.local_tools = args.local_tools
+    home.memory = args.memory
     home.enable_mcp = args.enable_mcp
     if args.allow_provider_settings || !args.providers.is_empty() {
         if !configure_programs(mut home,args,roots,dirs,version) {

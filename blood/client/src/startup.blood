@@ -7,11 +7,12 @@ pub struct Startup {
     programs: Vec<(protocol.ProviderId,str)> = [],
     settings: bool = false,
     tools: bool = false,
+    memory: Option<str> = .None,
     mcp: bool = false,
 }
 
 pub fn Startup.empty(g: Startup) -> bool {
-    !g.settings && !g.tools && !g.mcp && g.providers.is_empty() && g.programs.is_empty()
+    !g.settings && !g.tools && !g.mcp && g.memory.is_none() && g.providers.is_empty() && g.programs.is_empty()
 }
 
 /// Return the first unconsumed index. Leave other options to the application.
@@ -30,12 +31,17 @@ pub fn Startup.read(mut g: Startup, args: [str], index: u64) -> u64 fails { Erro
         if flag == "--enable-mcp" { g.mcp = true }
         return index + 1
     }
-    if !(flag is "--enable-provider" | "--provider-program") { return index }
+    if !(flag is "--enable-provider" | "--provider-program" | "--memory") { return index }
     let next = index + 1
     let raw = inline ?? {
-        if next == args.len || args[next].starts_with("-") { fail problem("Missing a provider value.") }
+        if next == args.len || args[next].starts_with("-") { fail problem("Missing a startup value.") }
         next += 1
         args[next - 1].clone()
+    }
+    if flag == "--memory" {
+        if g.memory.is_some() || !(raw is "off" | "review" | "auto") { fail problem("Select one memory mode. Use off, review or auto.") }
+        g.memory = .Some(move raw)
+        return next
     }
     if flag == "--enable-provider" {
         let .Some(id) = protocol.ProviderId.parse(raw) else { fail problem("Unknown provider.") }
@@ -72,5 +78,6 @@ fn Startup.append_to(g: Startup, mut args: Vec<str>) fails { Error } {
     }
     if g.settings { args.push("--allow-provider-settings") }
     if g.tools { args.push("--enable-tools") }
+    if g.memory is .Some(policy) { args.push("--memory"); args.push(policy.clone()) }
     if g.mcp { args.push("--enable-mcp") }
 }

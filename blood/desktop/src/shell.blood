@@ -70,6 +70,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, collapsed: bool)
             v.space()
             action(mut v,p,"archive",if s.show_archived { "All chats" } else { "Archive" },.Muted,.ToggleArchived)
         }
+        history_links(s,mut v,p)
         v.scroll("chats",ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
             let n: u64 = 0
             for pin in [true,false] {
@@ -83,7 +84,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>, p: Paint, width: f32, collapsed: bool)
             }
             if n == 0 {
                 v.col("empty",ui.Box { pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
-                    line(mut v,if s.show_archived { "No archived chats" } else { "No chats yet" },p.faint)
+                    line(mut v,if s.chat_range.has_more() { "No chats here. Try another page." } else if s.show_archived { "No archived chats" } else { "No chats yet" },p.faint)
                 }
             }
         }
@@ -149,6 +150,7 @@ priv fn search(s: State, mut v: ui.View<Msg>, p: Paint) {
         }
         line(mut v,"Find a chat",p.text,18.0,1)
         field(mut v,p,"query","Search by title or message",s.query,.Search)
+        history_links(s,mut v,p)
         let matches = s.search_results()
         v.on_key(.Down,ui.Mods {},.StepResult(true))
         v.on_key(.Up,ui.Mods {},.StepResult(false))
@@ -163,7 +165,7 @@ priv fn search(s: State, mut v: ui.View<Msg>, p: Paint) {
                 rule(mut v,"line",p)
             }
         }
-        if matches.is_empty() { line(mut v,"No matching chats",p.dim) }
+        if matches.is_empty() { line(mut v,if s.chat_range.has_more() { "No matches on this page" } else { "No matching chats" },p.dim) }
     }
 }
 

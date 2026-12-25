@@ -31,11 +31,23 @@ fn detach(mut peer: Peer, id: protocol.FrameId, thread: str, clients: Clients) -
     frames
 }
 
-priv fn wanted(peer: Peer, frame: str) -> bool {
-    if peer.muted.is_empty() { return true }
-    let .Ok(value) = try std.json.Value.parse(frame) else { return false }
-    let .Some(method) = loose.string_at(value,"method") else { return false }
-    !suppressed(peer,method)
+/// The durable frame is always canonical. Filter typed notices for one reader, leaving
+/// application data such as an argument named "retryOf" alone. A hidden frame still
+/// advances the reader's cursor.
+fn visible_frame(peer: Peer, method: str, value: std.json.Value, raw: str) -> Option<str> {
+    if suppressed(peer,method) { return .None }
+    if peer.retry_lineage || !(method is "item/started" | "item/completed" | "turn/started") { return .Some(raw.clone()) }
+    let .Some(params) = value.get_view("params") else { return .None }
+    let .Ok(.Some(n)) = try protocol.Notice.decode(method,params) else { return .None }
+    let .Some(clean) = protocol.Notice.into_without_retries(move n) else { return .None }
+    .Some(protocol.announce(clean))
+}
+
+priv fn replay_frame(peer: Peer, frame: str) -> Option<str> {
+    if peer.retry_lineage && peer.muted.is_empty() { return .Some(frame.clone()) }
+    let .Ok(value) = try std.json.Value.parse(frame) else { return .None }
+    let .Some(method) = loose.string_at(value,"method") else { return .None }
+    visible_frame(peer,method,value,frame)
 }
 
 fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: protocol.ThreadResumeResult,
@@ -58,7 +70,7 @@ fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: prot
         let page = harness.since(home,p.thread_id,after) catch { fault => return [protocol.refuse(.Some(id.clone()),fault)] }
         let attached = protocol.ThreadResumeResult { thread: thread.clone(), replay_health: .Some(page.health) }
         frames[0] = protocol.answer(id,.ThreadResume(attached))
-        for data in page.frames { if wanted(peer,data) { frames.push(data.clone()) } }
+        for data in page.frames { if replay_frame(peer,data) is .Some(frame) { frames.push(frame.clone()) } }
         follow(mut peer,p.thread_id,page.through)
     } else { follow(mut peer,p.thread_id,thread.last_event_seq) }
     if !suppressed(peer,"thread/started") { frames.push(protocol.announce(.ThreadStarted(protocol.ThreadResult { thread }))) }
@@ -81,7 +93,7 @@ fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: 
         if peer.active == .Some(channel.thread.clone()) { continue }
         let .Ok(page) = try harness.since(home,channel.thread,channel.after) else { return false }
         if page.health.snapshot_required { return false }
-        for data in page.frames { if wanted(peer,data) && !send_text(c,data) { return false } }
+        for data in page.frames { if replay_frame(peer,data) is .Some(frame) && !send_text(c,frame) { return false } }
         peer.watches[i].after = page.through
         let pending = sticky.with_mutex { mut clients => pending(clients,channel.thread,channel.question) }
         if pending is .Some(prompt) {
@@ -101,8 +113,9 @@ fn forward(c: model_http.Caller, home: harness.Home, thread: str, turn: str, fra
         if (try harness.record(home,thread,turn,frame)).is_err() { return false }
         signal(sticky)
     }
-    if !peer.watches.any({ w => w.thread == thread }) || !wanted(peer,frame) { return true }
-    send_text(c,frame)
+    if !peer.watches.any({ w => w.thread == thread }) { return true }
+    let .Some(visible) = visible_frame(peer,method,envelope,frame) else { return true }
+    send_text(c,visible)
 }
 
 fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: harness.Home, mut peer: Peer,

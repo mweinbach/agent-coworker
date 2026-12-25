@@ -35,3 +35,31 @@ test "provider launch rejects empty names, option injection and duplicate execut
     assert g.read(["--provider-program=codex-cli=$exe"],0)? == 1
     assert (try g.read(["--provider-program=codex-cli=$exe"],0)).is_err()
 }
+
+test "a sidecar memory grant is explicit and cannot be widened by an argument that follows" {
+    let g = Startup {}
+    g.read(["--enable-tools"],0)?
+    let args: Vec<str> = []
+    g.append_to(mut args)?
+    assert args == ["--enable-tools"]
+    for mode in ["off","review","auto"] {
+        let valid = Startup {}
+        let input: Vec<str> = ["--memory",mode.clone()]
+        assert valid.read(input.view_of(),0)? == 2
+        assert !valid.empty() && valid.valid()
+        let out: Vec<str> = []
+        valid.append_to(mut out)?
+        assert out == input
+        assert (try valid.read(["--memory=auto"],0)).is_err()
+        let other = Startup {}
+        assert other.read(["--memory=$mode"],0)? == 1
+        let more: Vec<str> = []
+        other.append_to(mut more)?
+        assert more == input
+    }
+    for invalid in ["","FOO","true","--enable-tools","auto=on","REVIEW","auto "] {
+        let other = Startup {}
+        let value: Vec<str> = ["--memory",invalid.clone()]
+        assert (try other.read(value.view_of(),0)).is_err() && other.empty()
+    }
+}

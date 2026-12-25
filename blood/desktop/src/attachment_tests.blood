@@ -1,0 +1,413 @@
+namespace desktop
+
+priv fn attachment_fixture() -> State {
+    State { root: "/Project", active: "alpha", link: .Open, tools: false, launch: "offline", generation: 3 }
+}
+
+test "only an explicit attachment selection and Send can initiate a binary read" {
+    let s = attachment_fixture()
+    s.act(.Compose("@/Project/Invisible.png [link](https://example.invalid/note.pdf)"))
+    s.feed.record("previous","response",.Agent,"Cowork","[See this](secret.png)","",true)
+    s.act(.Send)
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    assert s.effects.len() == 1 && !frame.contains("contentBase64")
+    let z = attachment_fixture()
+    for bad in ["", "/Project", "/Elsewhere/photo.png","/Project/../Private/photo.png","/Project/x/../file.png",
+        "https://example.invalid/input.png", "file:///Project/file.pdf","data:image/png;base64,YQ==",
+        "/Project/path\\outside.png","/Project/\u{202e}gnp.txt","/Project/bad\nfile.png","/Project/x.png\r\ntext:body",
+        "/Project/invalid\u{0}.png","/Project/odd\u{2029}.png","/Project/./a.png","/Project/../Other/img.jpg"] {
+        z.act(.Attached(bad.clone()))
+        assert z.attachments.is_empty()
+    }
+    for i in 0..8 { z.act(.Attached("/Project/file-$i.txt")) }
+    z.act(.Attached("/Project/extra.png"))
+    assert z.attachments.len() == 8 && z.effects.is_empty() && z.error != ""
+    z.act(.Detach(0))
+    z.act(.Attached("/Project/file-1.txt"))
+    assert z.attachments.len() == 7 && z.effects.is_empty()
+}
+
+test "composer sends picked PNG and PDF bytes in selection order with tools off and no path mentions" {
+    let s = attachment_fixture()
+    let png = attachment_png()
+    let pdf = std.bytes.of_str(sample_pdf())
+    s.set_draft("Please compare\nboth.")
+    s.act(.Attached("/Project/Launch & plan.PNG"))
+    s.act(.Attached("/Project/Brief.pdf"))
+    assert s.effects.is_empty()
+    s.act(.Send)
+    s.act(.Send)
+    assert s.waiting && s.effects.len() == 1
+    let .File { id: first, path } = s.effects[0].clone() else { assert false; return }
+    assert path == client.attachment_path("/Project/Launch & plan.PNG") && !path.contains(" ")
+    s.got_file(first,200,png.clone())
+    assert s.waiting && s.effects.len() == 2 && s.upload.parts.len() == 1
+    let .File { id: second, .. } = s.effects[1].clone() else { assert false; return }
+    assert second != first
+    s.got_file(first,200,std.bytes.of_str("stale"))
+    assert s.effects.len() == 2 && s.waiting
+    s.got_file(second,200,pdf.clone())
+    assert s.waiting && s.effects.len() == 3 && s.attachments.len() == 2
+    let .Send(frame) = s.effects[2] else { assert false; return }
+    let rpc = std.json.Value.parse(frame)?
+    assert string(rpc,"method") == "turn/start" && !frame.contains("/Project/") && !frame.contains("data:")
+    let params = get(rpc,"params")
+    assert string(params,"threadId") == "alpha" && string(params,"tools") == "none"
+    let .List { items } = get(params,"input") else { assert false; return }
+    assert items.len() == 3 && string(items[0],"text") == "Please compare\nboth."
+    for i in 1..3 {
+        assert string(items[i],"type") == "file" && get(items[i],"path").is_null()
+        let data = string(items[i],"contentBase64")
+        let binary = std.enc.base64_decode_vec(std.bytes.of_str(data),.Standard)?
+        assert if i == 1 { binary == png } else { binary == pdf }
+        assert string(items[i],"mimeType") == (if i == 1 { "image/png" } else { "application/pdf" })
+        assert string(items[i],"filename") == (if i == 1 { "Launch & plan.PNG" } else { "Brief.pdf" })
+        assert !s.diagnostic_json().contains(data) && !s.retry_payload.contains(data)
+    }
+    let ticket = string(rpc,"id")
+    s.act(.Compose("My next message"))
+    s.receive(client.answer(.Text(ticket.clone()),loose.object([("turn",loose.object([("id",loose.text("t")),("status",loose.text("inProgress"))]))])))
+    assert s.draft_text() == "My next message" && s.attachments.len() == 2 && !s.waiting
+    assert s.feed.rows.len() == 1
+    let msg = s.feed.rows[0].text
+    assert msg.contains("[Attached: Launch & plan.PNG]") && msg.contains("[Attached: Brief.pdf]")
+    assert !msg.contains("/Project") && !msg.contains("contentBase64")
+}
+
+test "attachment-only drafts and failed admission retain the actual bytes for a retry" {
+    let s = attachment_fixture()
+    s.act(.Attached("/Project/photo.png"))
+    s.send()
+    let .File { id, .. } = s.effects[0].clone() else { assert false; return }
+    s.got_file(id,200,attachment_png())
+    let .Send(raw) = s.effects[1] else { assert false; return }
+    let turn = std.json.Value.parse(raw)?
+    let parts = get(get(turn,"params"),"input")
+    let .List { items } = parts else { assert false; return }
+    assert items.len() == 1 && !raw.contains("/Project") && raw.contains("contentBase64")
+    let orig = s.retry_id.clone()
+    s.closed("Connection dropped")
+    assert s.attachments == ["/Project/photo.png"] && s.pending.is_empty() && !s.waiting
+    s.link = .Open
+    s.act(.Retry)
+    let .Send(frame) = s.effects[0] else { assert false; return }
+    let second = std.json.Value.parse(frame)?
+    assert get(get(second,"params"),"input") == parts && s.retry_id == orig
+    let id2 = string(second,"id")
+    s.receive("{\"id\":\"$id2\",\"error\":{\"code\":-32602,\"message\":\"data:image/png;base64,hidden\"}}")
+    assert !s.waiting && !s.error.contains("hidden") && s.attachments == ["/Project/photo.png"]
+    s.act(.Retry)
+    let .Send(retry) = s.effects[1] else { assert false; return }
+    let again = std.json.Value.parse(retry)?
+    assert get(get(again,"params"),"input") == parts
+    let got = string(again,"id")
+    s.receive(client.answer(.Text(got.clone()),loose.object([("turn",loose.object([("id",loose.text("t")),("status",loose.text("inProgress"))]))])))
+    assert !s.waiting && s.attachments.is_empty() && s.feed.rows.len() == 1
+    s.receive(r#"{"method":"turn/completed","params":{"threadId":"alpha","turn":{"id":"t","status":"failed"}}}"#)
+    s.act(.Retry)
+    let .Send(last) = s.effects[s.effects.len()-1] else { assert false; return }
+    let data = get(std.json.Value.parse(last)?,"params")
+    assert get(data,"input") == parts && s.attachments.len() == 1 && s.draft_text() == ""
+}
+
+test "attachment failures, cancellation and stale completions cannot publish turns or replace a newer draft" {
+    let s = attachment_fixture()
+    s.act(.Compose("original note"))
+    s.act(.Attached("/Project/note.txt"))
+    s.send()
+    let .File { id, .. } = s.effects[0].clone() else { assert false; return }
+    s.got_file(id,404,std.bytes.of_str("private diagnostic data"))
+    assert s.draft_text() == "original note" && s.attachments.len() == 1
+    assert !s.waiting && !s.error.contains("private diagnostic data") && s.error != ""
+    s.act(.Retry)
+    let next = s.upload.request.clone()
+    assert next != id && s.waiting
+    s.act(.Interrupt)
+    assert !s.waiting && s.pending.is_empty() && s.attachments.len() == 1
+    s.got_file(next,200,std.bytes.of_str("late reply"))
+    assert !s.effects.any({ e => e is .Send(_) })
+    s.send()
+    let latest = s.upload.request.clone()
+    s.act(.Detach(0))
+    s.got_file(latest,200,std.bytes.of_str("discarded"))
+    assert s.attachments.is_empty() && !s.waiting && s.draft_text() == "original note"
+    assert !s.effects.any({ e => e is .Send(_) })
+    s.act(.Attached("/Project/note.txt"))
+    s.send()
+    let old = s.upload.request.clone()
+    s.closed("Stopped.")
+    s.act(.Workspace("/Other"))
+    s.got_file(old,200,std.bytes.of_str("wrong workspace"))
+    s.act(.Retry)
+    assert s.root == "/Other" && s.draft_text() == "" && s.attachments.is_empty()
+    assert !s.effects.any({ e => e is .Send(_) | .File { .. } })
+    s.act(.Workspace("/Project"))
+    assert s.draft_text() == "" && s.attachments.is_empty()
+    s.active = "alpha"
+    s.restore_draft()
+    assert s.draft_text() == "original note" && s.attachments == ["/Project/note.txt"]
+}
+
+test "hostile media cannot cross MIME and memory budgets or turn a label into another instruction" {
+    let png = attachment_png()
+    assert !png.is_empty() && attachment_type("safe.png",png) == .Some("image/png")
+    assert attachment_type("safe.PNG",png) == .Some("image/png")
+    assert attachment_type("wrong.jpeg",png).is_none()
+    assert attachment_type("wrong.pdf",png).is_none()
+    assert attachment_type("forged.png",b"data:image/png;base64,AAAA").is_none()
+    assert attachment_type("large.png",b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\x7f\xff\xff\xff\x7f\xff\xff\xff").is_none()
+    assert attachment_type("x.png",b"").is_none()
+    assert attachment_type("remote.svg",b"<svg><image href='https://invalid.test'/></svg>").is_none()
+    assert attachment_type("forged.docx",b"PK\x03\x04arbitrary data pretending to be an Office archive").is_none()
+    let name = "selected.docx"
+    let document = office_files.build_package([("[Content_Types].xml","<Types/>"),("word/document.xml","<p/>")])?
+    assert attachment_type(name,document).is_some() && attachment_type("not-a-sheet.xlsx",document).is_none()
+    assert attachment_type("unsafe.pdf",b"%PDF-1.4\ntruncated data").is_none()
+    assert attachment_type("unsafe.txt",b"\x80\x80").is_none()
+    assert attachment_type("too big.txt",std.bytes.of_str("x".repeat(client.ATTACHMENT_BYTES+1))) == .None
+    let s = attachment_fixture()
+    s.act(.Attached("/Project/evil.png"))
+    s.send()
+    let id = s.upload.request.clone()
+    s.got_file(id,200,std.bytes.of_str("https://example.invalid/photo.png"))
+    assert s.error != "" && !s.waiting && s.attachments.len() == 1
+    assert !s.effects.any({ e => e is .Send(_) })
+}
+
+priv fn staged_fixture() -> State {
+    let s = attachment_fixture()
+    s.act(.Compose("Use the original document."))
+    s.act(.Attached("/Project/plan.txt"))
+    s.send()
+    let id = s.upload.request.clone()
+    s.got_file(id,200,std.bytes.of_str("x".repeat(INLINE_BYTES+1)))
+    move s
+}
+
+priv fn upload_receipt(path: str, name: str) -> std.json.Value {
+    let data = loose.object([("type",loose.text("file_uploaded")),("filename",loose.text(name)),("path",loose.text(path))])
+    loose.object([("event",data)])
+}
+
+test "large files wait for scoped staging and only put the confirmed workspace upload on the turn" {
+    let s = staged_fixture()
+    assert s.waiting && s.effects.len() == 2 && s.upload.parts.is_empty()
+    let .Send(out) = s.effects[1] else { assert false; return }
+    let req = std.json.Value.parse(out)?
+    assert out.len() < 2_097_152 && string(req,"method") == "cowork/session/file/upload"
+    assert string(get(req,"params"),"cwd") == s.root && string(get(req,"params"),"filename") == "plan.txt"
+    let tag = string(req,"id")
+    assert tag == s.upload.request
+    let saved = "/Project/uploads/14d6ab46-55d0-4fcf-aa3f-a88ac8635a4f-plan.txt"
+    let result = client.answer(.Text(tag.clone()),upload_receipt(saved,"plan.txt"))
+    s.receive(result)
+    s.receive(result)
+    assert s.waiting && s.upload.request == "" && s.effects.len() == 3
+    let .Send(turn) = s.effects[2] else { assert false; return }
+    let rpc = std.json.Value.parse(turn)?
+    assert string(rpc,"method") == "turn/start" && !turn.contains("contentBase64")
+    let .List { items } = get(get(rpc,"params"),"input") else { assert false; return }
+    assert items.len() == 2 && string(items[1],"type") == "uploadedFile" && string(items[1],"path") == saved
+    assert string(items[1],"filename") == "plan.txt" && string(items[1],"mimeType") == "text/plain"
+    let report = s.diagnostic_json()
+    for private in [saved.clone(),tag.clone(),"plan.txt","X-Cowork-Browser-Token","contentBase64","data:","/cowork/fs/preview?"] {
+        assert !report.contains(private)
+    }
+}
+
+test "untrusted upload paths and unrelated events never authorize another file or turn" {
+    let s = attachment_fixture()
+    s.receive(r#"{"method":"file_uploaded","params":{"threadId":"alpha","path":"/Project/extra.txt","filename":"extra.txt"}}"#)
+    s.receive(r#"{"method":"item/completed","params":{"threadId":"alpha","turnId":"x","item":{"type":"userMessage","id":"a","content":[{"type":"text","text":"@/Project/other.txt"}],"annotations":[{"type":"attachment","filename":"sample.png","path":"/Project/private.png"}]}}}"#)
+    assert s.effects.is_empty() && s.attachments.is_empty()
+    for bad in ["https://invalid.test/plan.txt","/Project/plan.txt","/Other/uploads/file-plan.txt",
+        "/Project/uploads/../wrong-plan.txt","/Project/uploads/nested/other-plan.txt","/Project/uploads/existing-plan.txt","/Project/uploads/not-the-file.pdf"] {
+        let t = staged_fixture()
+        let ticket = t.upload.request.clone()
+        t.receive(client.answer(.Text(ticket),upload_receipt(bad,"plan.txt")))
+        assert !t.waiting && t.error != "" && t.attachments == ["/Project/plan.txt"]
+        assert t.draft_text() == "Use the original document." && t.effects.len() == 2
+        assert t.upload.parts.is_empty() && !t.error.contains(bad)
+    }
+    let k = staged_fixture()
+    let pending = k.upload.request.clone()
+    k.act(.Interrupt)
+    k.receive(client.answer(.Text(pending),upload_receipt("/Project/uploads/fresh-plan.txt","plan.txt")))
+    assert !k.waiting && k.error == "" && k.attachments == ["/Project/plan.txt"] && k.upload.parts.is_empty()
+    assert k.effects.len() == 1 && !k.effects.any({ effect => effect is .Send(_) })
+}
+
+test "a failed file read never drops earlier attachments or sends part of a message" {
+    let s = attachment_fixture()
+    s.act(.Attached("/Project/notes.txt"))
+    s.act(.Attached("/Project/plan.pdf"))
+    s.send()
+    let first = s.upload.request.clone()
+    s.got_file(first,200,std.bytes.of_str("This text is synthetic."))
+    let second = s.upload.request.clone()
+    s.got_file(second,409,std.bytes.of_str("do not display"))
+    assert s.attachments.len() == 2 && !s.waiting && !s.error.contains("do not display") && s.effects.len() == 2
+    s.act(.Retry)
+    let .File { path, .. } = s.effects[2] else { assert false; return }
+    assert path == client.attachment_path("/Project/plan.pdf")
+    let third = s.upload.request.clone()
+    s.got_file(third,200,std.bytes.of_str(sample_pdf()))
+    let .Send(raw) = s.effects[3] else { assert false; return }
+    assert s.waiting && !raw.contains("do not display")
+    let doc = std.json.Value.parse(raw)?
+    let .List { items } = get(get(doc,"params"),"input") else { assert false; return }
+    assert items.len() == 2 && string(items[0],"filename") == "notes.txt" && string(items[1],"filename") == "plan.pdf"
+}
+
+test "the picker and tools snapshot stay with their initial project and chat, even on a new thread" {
+    let s = attachment_fixture()
+    s.active = ""
+    s.act(.Compose("Read just this"))
+    s.act(.Attached("/Project/plan.txt"))
+    s.send()
+    let ticket = s.upload.request.clone()
+    assert s.starting && !s.waiting && s.effects.len() == 1
+    s.act(.Workspace("/Other"))
+    assert s.root == "/Project" && s.error != ""
+    s.act(.Interrupt)
+    s.receive(client.answer(.Text(ticket.clone()),loose.object([("thread",loose.object([("id",loose.text("ignored"))]))])))
+    assert s.active == "" && !s.starting && !s.waiting && s.effects.is_empty() && s.attachments.len() == 1
+    s.send()
+    let id = s.upload.request.clone()
+    assert id != ticket
+    s.receive(client.answer(.Text(id.clone()),loose.object([("thread",loose.object([("id",loose.text("new-chat"))]))])))
+    assert s.active == "new-chat" && s.waiting && !s.starting && s.effects.len() == 2
+    let pending = s.upload.request.clone()
+    s.act(.ToggleTools)
+    s.got_file(pending,200,std.bytes.of_str("late data"))
+    assert s.upload.parts.is_empty() && !s.waiting && s.attachments.len() == 1
+    assert s.draft_text() == "Read just this"
+    s.act(.ToggleTools)
+    s.send()
+    let fresh = s.upload.request.clone()
+    s.generation += 1
+    s.got_file(fresh,200,std.bytes.of_str("stale"))
+    assert !s.waiting && s.upload.parts.is_empty() && s.attachments.len() == 1
+}
+
+test "attachment preparation and cancellation share the headless composer keyboard router" {
+    let s = attachment_fixture()
+    let window = ui.Scene.open<Msg>(1536,1100.0,740.0)
+    let shell = ui.FakeShell {}
+    s.act(.Compose("Retain these words"))
+    s.act(.Attached("/Project/photo.png"))
+    let _ = window.step_with(s,mut shell,ui.OutlineText {},draw)
+    window.input_with(mut s,.Key { key: .Enter, mods: ui.Mods { cmd: true } },draw,on_scene)
+    assert s.waiting && s.effects.len() == 1
+    let job = s.upload.request.clone()
+    window.invalidate()
+    let _ = window.step_with(s,mut shell,ui.OutlineText {},draw)
+    window.input_with(mut s,.Key { key: .Escape, mods: ui.Mods {} },draw,on_scene)
+    assert !s.waiting && s.upload.request.is_empty() && s.pending.is_empty() && s.effects.is_empty()
+    assert s.attachments.len() == 1 && s.draft_text() == "Retain these words"
+    s.got_file(job,200,attachment_png())
+    assert s.effects.is_empty() && !s.waiting
+}
+
+test "removing a file after a rejection drops the private snapshot and does not restore it on retry" {
+    let s = attachment_fixture()
+    s.act(.Attached("/Project/one.png"))
+    s.send()
+    let id = s.upload.request.clone()
+    s.got_file(id,200,attachment_png())
+    let .Send(raw) = s.effects[1] else { assert false; return }
+    let key = string(std.json.Value.parse(raw)?,"id")
+    s.receive("{\"id\":\"$key\",\"error\":{\"code\":-32602,\"message\":\"untrusted\"}}")
+    assert s.upload.parts.len() == 1 && !s.waiting
+    s.act(.Detach(0))
+    s.act(.Retry)
+    assert s.upload.parts.is_empty() && s.effects.len() == 2 && s.attachments.is_empty()
+}
+
+test "a failed original turn reopens the picked draft without overwriting a subsequent edit" {
+    for later in ["","changed after admission"] {
+        let s = attachment_fixture()
+        s.act(.Compose("The selected file"))
+        s.act(.Attached("/Project/page.pdf"))
+        s.act(.Send)
+        let read = s.upload.request.clone()
+        s.got_file(read,200,std.bytes.of_str(sample_pdf()))
+        let .Send(raw) = s.effects[1] else { assert false; return }
+        let request = string(std.json.Value.parse(raw)?,"id")
+        s.receive(client.answer(.Text(request.clone()),loose.object([("turn",loose.object([("id",loose.text("one"))]))])))
+        assert s.draft_text() == "" && s.attachments.is_empty()
+        if later != "" { s.act(.Compose(later.clone())) }
+        s.receive(r#"{"method":"turn/completed","params":{"threadId":"alpha","turn":{"status":"failed","id":"one"}}}"#)
+        if later == "" {
+            assert s.attachments == ["/Project/page.pdf"] && s.draft_text() == "The selected file"
+            s.act(.Retry)
+            assert s.waiting && s.upload.request == ""
+            let .Send(fresh) = s.effects[s.effects.len()-1] else { assert false; return }
+            assert fresh.contains("application/pdf") && fresh.contains("contentBase64")
+        } else {
+            assert s.draft_text() == later && s.attachments.is_empty()
+        }
+    }
+}
+
+test "an apparent attachment error cannot confirm admission and a delayed replay restores exactly one draft" {
+    let s = attachment_fixture()
+    s.act(.Compose("Check my selected file"))
+    s.act(.Attached("/Project/one.png"))
+    s.send()
+    let id = s.upload.request.clone()
+    // Only the binary reply channel owns a binary read ticket.
+    s.receive(client.answer(.Text(id.clone()),loose.object([("path",loose.text("/Other/unpicked.txt"))])))
+    assert s.upload.request == id && s.waiting
+    s.got_file(id,200,attachment_png())
+    let .Send(line) = s.effects[1] else { assert false; return }
+    let tag = string(std.json.Value.parse(line)?,"id")
+    s.receive(client.answer(.Text(tag.clone()),loose.object([])))
+    assert !s.waiting && s.attachments.len() == 1 && s.error != "" && s.retry_id != ""
+    s.act(.Retry)
+    let .Send(frame) = s.effects[2] else { assert false; return }
+    let next = string(std.json.Value.parse(frame)?,"id")
+    let saved = loose.object([("id",loose.text("original")),("status",loose.text("failed"))])
+    s.receive(client.answer(.Text(next),loose.object([("turn",saved),("replayed",loose.flag(true))])))
+    assert s.loading && s.attachments.len() == 1 && s.draft_text() == "Check my selected file"
+    assert s.feed.rows.is_empty() && s.upload.parts.len() == 1
+}
+
+test "a fork cannot inherit authorization to send the parent conversation's selected file" {
+    let s = attachment_fixture()
+    s.act(.Compose("Original message"))
+    s.act(.Attached("/Project/plan.txt"))
+    s.fork_chat()
+    let .Send(out) = s.effects[0] else { assert false; return }
+    let id = string(std.json.Value.parse(out)?,"id")
+    s.receive(client.answer(.Text(id),loose.object([("thread",loose.object([("id",loose.text("forked"))]))])))
+    assert s.active == "forked" && s.attachments.is_empty() && s.draft_text() == ""
+    assert s.drafts.len() == 1 && s.upload.parts.is_empty()
+    assert !s.effects.any({ e => e is .File { .. } })
+    s.loading = false
+    s.chats.push(Chat { id: "alpha", title: "Original" })
+    s.act(.Select("alpha"))
+    assert s.active == "alpha" && s.attachments == ["/Project/plan.txt"] && s.draft_text() == "Original message"
+}
+
+test "detaching while confirmation is in flight prevents a failed turn from restoring the file" {
+    let s = attachment_fixture()
+    s.act(.Attached("/Project/photo.png"))
+    s.send()
+    let read = s.upload.request.clone()
+    s.got_file(read,200,attachment_png())
+    let .Send(frame) = s.effects[1] else { assert false; return }
+    let ticket = string(std.json.Value.parse(frame)?,"id")
+    s.act(.Detach(0))
+    assert s.waiting && s.upload.parts.is_empty()
+    s.receive(client.answer(.Text(ticket),loose.object([("turn",loose.object([("id",loose.text("first"))]))])))
+    s.receive(r#"{"method":"turn/completed","params":{"threadId":"alpha","turn":{"status":"failed","id":"first"}}}"#)
+    assert s.attachments.is_empty() && s.upload.parts.is_empty() && s.draft_text().is_empty()
+}
+
+test "the inline allowance tracks JSON escapes in the original draft" {
+    assert inline_allowance("normal message") == INLINE_BYTES
+    let limit = inline_allowance("\u{1}".repeat(MAX_DRAFT_BYTES))
+    assert limit > 0 && limit < INLINE_BYTES
+    assert ((limit+2)/3)*4 + MAX_DRAFT_BYTES*6 + 128*1024 <= 2_097_152
+}

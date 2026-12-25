@@ -214,3 +214,52 @@ test "An untrusted catalog cannot restore disabled plugins or bypass a filtered 
         assert resolved_references(["plot","PLOT"], refs, skills)?.is_empty()
     }
 }
+
+test "disabled memory has no prompt or side effect, review never auto-writes, and only a host can grant either store" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        for advanced in [false,true] {
+            let root = std.r#test.TempDir.with_prefix("launch-memory")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let home = input_home(root.path())
+            std.sys.Fs.make_dir_all(home.cwd)?
+            std.sys.Fs.make_dir_all(home.root)?
+            let current = resolved_ctx(home)
+            let saved = fixture_data(home.cwd)
+            saved.last_memory_generated_index = .Some(0)
+            saved.messages = [stored_line("user","Remember: use the synthetic release workspace"),
+                stored_line("assistant","No automation can approve this.")]
+            apply_defaults_fixture(home,advanced)?
+            with_memory(home,false,mut current)?
+            assert !current.enable_memory && current.memory_require_approval
+            assert turn_memory_prompt(current) == "" && !update_turn_memory(current,mut saved)
+            assert saved.last_memory_generated_index == .Some(0)
+            home.memory = .Review
+            with_memory(home,false,mut current)?
+            assert current.enable_memory && current.memory_require_approval && current.advanced_memory == advanced
+            assert !update_turn_memory(current,mut saved)
+            let review = settings_config(workspace_home(home)?)?
+            assert review.enable_memory == .Some(true) && review.memory_require_approval == .Some(true)
+            home.memory = .Automatic
+            with_memory(home,false,mut current)?
+            assert !current.memory_require_approval && current.enable_memory && current.advanced_memory == advanced
+            assert update_turn_memory(current,mut saved)
+            let prompt = turn_memory_prompt(current)
+            assert prompt.contains("Remember") && !prompt.contains("No automation")
+            with_memory(home,true,mut current)?
+            assert turn_memory_prompt(current) == "" && !current.enable_memory && current.memory_require_approval
+            home.memory = .Off
+            with_memory(home,false,mut current)?
+            assert turn_memory_prompt(current) == "" && !current.advanced_memory
+            home.memory = .Review
+            with_memory(home,false,mut current)?
+            assert turn_memory_prompt(current) == prompt
+        }
+    }
+}
+
+priv fn apply_defaults_fixture(home: Home, advanced: bool) needs { Disk, tool_files.FileSys } fails { protocol.Fault } {
+    let raw = if advanced { r#"{"config":{"advancedMemory":true,"enableMemory":true,"memoryRequireApproval":false}}"# }
+        else { r#"{"config":{"advancedMemory":false,"enableMemory":true,"memoryRequireApproval":false}}"# }
+    let result = apply_json(home,raw)?
+    assert result.config.enable_memory == .Some(false) && result.config.memory_require_approval == .Some(true)
+}

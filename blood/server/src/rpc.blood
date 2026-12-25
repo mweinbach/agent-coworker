@@ -12,6 +12,7 @@ struct Peer {
     initialized: bool = false,
     ready: bool = false,
     muted: Vec<str> = [],
+    retry_lineage: bool = false,
     selected: bool = false,
     office: OfficeState = OfficeState {},
     agent_owner: str = "",
@@ -29,11 +30,12 @@ fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> st
         fail harness.invalid("Too many notification preferences or method name too long.")
     }
     peer.muted = skips
+    peer.retry_lineage = caps.tool_retry_lineage == .Some(true)
     peer.initialized = true
     protocol.answer(id, .Initialize(protocol.InitializeResult {
         protocol_version: protocol.JSONRPC_PROTOCOL_VERSION,
         server_info: protocol.ServerInfo { name: "cowork", subprotocol: if peer.selected { .Some(protocol.WEBSOCKET_SUBPROTOCOL) } else { .None } },
-        capabilities: protocol.ServerCapabilities { experimental_api: true, tool_retry_lineage: if caps.tool_retry_lineage == .Some(true) { .Some(true) } else { .None } },
+        capabilities: protocol.ServerCapabilities { experimental_api: true, tool_retry_lineage: if peer.retry_lineage { .Some(true) } else { .None } },
         transport: protocol.ServerTransport { kind: if peer.http { .Http } else { .Websocket }, protocol_mode: .Jsonrpc },
     }))
 }
@@ -111,6 +113,10 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             }
             if typed is .TurnStart(p) {
                 if peer.http { return [protocol.refuse(.Some(id.clone()), harness.invalid("Use a WebSocket for turns."))] }
+                if p.retry.is_some() && !peer.retry_lineage {
+                    return [protocol.refuse(.Some(id.clone()),protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,
+                        "turn/start retry requires the toolRetryLineage client capability."))]
+                }
                 if peer.active is .Some(t) && (t != p.thread_id || p.client_message_id.is_none()) {
                     return [protocol.refuse(.Some(id.clone()),harness.invalid("This socket already has an active turn."))]
                 }
@@ -140,7 +146,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
             if offline is .Some(value) { return [protocol.answer(id,value)] }
             match (try harness.route(home,typed)) {
                 .Ok(answer) => {
-                    let out = [protocol.answer(id,answer)]
+                    let out = [if peer.retry_lineage { protocol.answer(id,answer) } else { protocol.answer(id,answer.without_retries()) }]
                     if peer.http { return out }
                     if answer is .ThreadResume(ready) && typed is .ThreadResume(args) {
                         return attach(home,mut peer,id,ready,args)
@@ -241,7 +247,7 @@ priv fn synchronous_frames(mut peer: Peer, id: protocol.FrameId, value: protocol
 
 priv fn activate(mut peer: Peer, mut clients: Clients, id: protocol.FrameId, work: harness.Job, command: bool) -> Vec<str> {
     let thread = work.record.session_id
-    let result = protocol.answer(id,if command { harness.command_reply(work) } else { work.reply() })
+    let result = protocol.answer(id,if command { harness.command_reply(work) } else { work.reply(peer.retry_lineage) })
     if !work.replay {
         // Publish the id before acknowledging it, even to a different peer.
         clients.live.insert(thread.clone(),Active { id: work.id.clone() })

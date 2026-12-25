@@ -21,8 +21,17 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
     ctx.read_roots = [home.cwd.clone()]
     ctx.strictness.yolo = home.sandboxed_writes
     ctx.can_ask = !j.no_tools
+    with_memory(home,j.no_tools,mut ctx)?
     ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.local_tools { .None } else {
-        .Some(["read","write","edit","grep","glob","AskUserQuestion"])
+        let allowed: Vec<str> = ["read","write","edit","grep","glob","AskUserQuestion"]
+        if ctx.enable_memory {
+            if ctx.advanced_memory {
+                allowed.push("recallMemory")
+                allowed.push("manageMemory")
+                allowed.push("readPastConversation")
+            } else { allowed.push("memory") }
+        }
+        .Some(move allowed)
     }
     ctx.workflows_enabled = home.local_tools && !j.no_tools
     apply_child_rules(j,mut ctx)?

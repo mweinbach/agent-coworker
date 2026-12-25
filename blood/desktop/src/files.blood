@@ -63,6 +63,10 @@ priv fn State.read_path(mut s: State, path: str, dir: bool) {
 
 fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     let .Some(q) = s.pending.remove(id) else { return }
+    if q.method == "fs/attachment" {
+        if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
+        return
+    }
     if !(q.method is "fs/list" | "fs/preview") || q.stamp != s.browser.stamp { return }
     s.browser.busy = false
     let quietly = s.browser.self_refresh

@@ -11,6 +11,16 @@ Package {
         Dep { name: "updater", caps: [.Fs] }
         Dep { name: "svg" }
         Dep { name: "office_previews" }
+        Dep { name: "doc_files" }
+        Dep { name: "doc_layout" }
+        Dep { name: "slide_files" }
+        Dep { name: "slide_layout" }
+        Dep { name: "workbooks" }
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_pictures" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "drawing_text" }
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_formulas" }
         Dep { name: "office_files" }

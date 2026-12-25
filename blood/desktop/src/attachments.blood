@@ -1,0 +1,250 @@
+/// Only an explicit composer selection followed by Send may enter this pipeline.
+/// The authenticated sidecar resolves each path under its own workspace grant.
+/// Read or stage one file at a time. Neither a transcript nor an upload receipt
+/// may add another path to the queue.
+namespace desktop
+
+const UPLOAD_METHOD: str = "cowork/session/file/upload"
+const INLINE_BYTES: u64 = 1024 * 1024
+
+// A heavily escaped 256 KiB draft can take over 1.5 MiB on the wire. Leave
+// 128 KiB for eight paths, names, references and framing, then budget base64.
+fn inline_allowance(text: str) -> u64 {
+    let room = 2 * 1024 * 1024 - 128 * 1024 - loose.text(text).encode().len()
+    std.num.min(INLINE_BYTES,room / 4 * 3)
+}
+
+struct Attachments {
+    scope: str = "",
+    turn: str = "",
+    request: str = "",
+    inline_bytes: u64 = 0,
+    inline_limit: u64 = INLINE_BYTES,
+    parts: Vec<std.json.Value> = [],
+}
+
+fn attachment_name(root: str, path: str) -> Option<str> {
+    if !allowed(root,path) || path == root || path.contains("\\") || path.contains("://") { return .None }
+    let .Ok(name) = try std.path.file_name(path) else { return .None }
+    if name.len() > 180 || name.trim() != name || name.starts_with(".") || name.ends_with(".")
+        || name.contains(":") || name.contains("[") || name.contains("]") { return .None }
+    for c in path.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c is 0x2028 | 0x2029 || (c >= 0x202a && c <= 0x202e)
+            || (c >= 0x2066 && c <= 0x2069) { return .None }
+    }
+    .Some(name)
+}
+
+/// The HTTP route always returns opaque octets. Do not accept a MIME string,
+/// URL or data URL from a workspace, Markdown, the transcript or the model.
+/// Inspect image headers under explicit budgets without decoding a raster.
+fn attachment_type(name: str, bytes: [u8]) -> Option<str> {
+    if bytes.len == 0 || bytes.len > client.ATTACHMENT_BYTES { return .None }
+    let suffix = file_extension(name)
+    match suffix {
+        "png" | "jpeg" | "jpg" | "gif" | "webp" => {
+            let header = image.inspect(bytes,image.Caps { max_pixels: 12_000_000, max_chunks: 1024 }) ?? return .None
+            if header.w == 0 || header.h == 0 || header.w > 8192 || header.h > 8192 { return .None }
+            let expected: image.Format = match suffix {
+                "png" => image.Format.Png
+                "gif" => .Gif
+                "webp" => .Webp
+                _ => .Jpeg
+            }
+            if header.format != expected { return .None }
+            .Some(expected.mime())
+        }
+        "pdf" => {
+            if bytes.len < 16 || !bytes[0..5].eq(b"%PDF-") { return .None }
+            let start = bytes.len - std.num.min(1024,bytes.len)
+            let tail = std.text.from_utf8_lossy(bytes[start..bytes.len])
+            if !tail.contains("startxref") || !tail.trim().ends_with("%%EOF") { return .None }
+            .Some("application/pdf")
+        }
+        "docx" | "xlsx" | "pptx" => {
+            // Check the archive directory only. Never inflate, follow a
+            // relationship or run a document macro to infer an attachment type.
+            let dialect: office_files.Dialect = match suffix {
+                "docx" => .Word
+                "xlsx" => .Sheet
+                _ => .Slide
+            }
+            let package = office_files.Package.open(bytes.to_vec(),dialect) ?? return .None
+            let main = match suffix {
+                "docx" => "word/document.xml"
+                "xlsx" => "xl/workbook.xml"
+                _ => "ppt/presentation.xml"
+            }
+            if !package.has(office_files.CONTENT_TYPES) || !package.has(main) { return .None }
+            .Some(match suffix {
+                "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                _ => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            })
+        }
+        "txt" | "md" | "markdown" | "mdown" | "csv" | "tsv" | "json" => {
+            let text = std.text.from_utf8_slice(bytes) ?? return .None
+            if text.contains("\u{0}") { return .None }
+            .Some(match suffix {
+                "md" | "markdown" | "mdown" => "text/markdown"
+                "csv" => "text/csv"
+                "tsv" => "text/tab-separated-values"
+                "json" => "application/json"
+                _ => "text/plain"
+            })
+        }
+        _ => .None
+    }
+}
+
+fn State.cancel_attachment_send(mut s: State) {
+    if s.upload.request == "" { return }
+    let request = s.upload.request.clone()
+    let _ = s.pending.remove(request)
+    // An Escape key can arrive before the host drains this frame's effects.
+    // An in-flight HTTP operation may finish. Its answer has no pending owner.
+    for i in 0..s.effects.len() {
+        let queued = match s.effects[i] {
+            .File { id, .. } => id == request
+            .Send(frame) => frame.starts_with("{\"id\":\"$request\",")
+            _ => false
+        }
+        if queued { let .Ok(_) = try s.effects.remove(i) else { break }; break }
+    }
+    if s.starting { s.starting = false }
+    s.upload = Attachments {}
+    s.waiting = false
+    s.info = "Attachment send cancelled. Your draft is still here."
+}
+
+fn State.attachment_selection_changed(mut s: State) {
+    s.cancel_attachment_send()
+    // The frame may already be admitted. A later failure must not restore a
+    // file the owner explicitly detached while the acknowledgement was in flight.
+    s.upload = Attachments {}
+}
+
+fn State.restore_failed_attachments(mut s: State) {
+    if s.upload.scope != s.draft_key() || s.sending_files.is_empty() || s.message_length() != 0
+        || !s.attachments.is_empty() || !s.references.is_empty() { return }
+    s.set_draft(s.sending_text)
+    s.attachments = s.sending_files.clone()
+    s.references = s.sent_refs.clone()
+}
+
+fn State.reset_send(mut s: State) {
+    s.cancel_attachment_send()
+    s.upload = Attachments {}
+    s.sending_files.clear()
+    s.sending_text = ""
+    s.sent_refs.clear()
+    s.retry_id = ""
+    s.retry_payload = ""
+    s.start_token = ""
+}
+
+fn State.read_attachment(mut s: State) {
+    let index = s.upload.parts.len()
+    if index == s.sending_files.len() { s.start_turn(); return }
+    let file = s.sending_files[index]
+    if s.link != .Open || s.reconnect || s.upload.scope != s.draft_key() || s.attachments != s.sending_files
+        || attachment_name(s.root,file).is_none() || s.pending.len() >= 64 || s.effects.len() >= 128 {
+        s.waiting = false
+        s.error = "Could not prepare these attachments. Check your project and try again."
+        return
+    }
+    s.serial += 1
+    let id = "desktop-attachment-${s.serial}"
+    let path = client.attachment_path(file)
+    s.pending.insert(id.clone(),Pending { method: "fs/attachment", thread: s.active.clone(), stamp: s.generation })
+    s.effects.push(.File { id: id.clone(), path })
+    s.upload.request = id
+    s.waiting = true
+}
+
+fn State.take_attachment_request(mut s: State, p: Pending) -> bool {
+    if s.upload.request == "" || !s.waiting { return false }
+    s.upload.request = ""
+    s.waiting = false
+    if s.link != .Open || s.reconnect || p.thread != s.active || p.stamp != s.generation
+        || s.upload.scope != s.draft_key() || s.attachments != s.sending_files || s.upload.parts.len() >= s.sending_files.len() {
+        s.upload = Attachments {}
+        return false
+    }
+    true
+}
+
+fn State.attachment_read(mut s: State, p: Pending, status: u16, body: [u8]) {
+    if !s.take_attachment_request(p) { return }
+    if status != 200 || body.len == 0 || body.len > client.ATTACHMENT_BYTES {
+        s.error = if status == 413 || body.len > client.ATTACHMENT_BYTES { "Each attachment can be up to 1.5 MB." }
+            else { "Could not read the whole attachment. Check the original workspace file and try again." }
+        return
+    }
+    let file = s.sending_files[s.upload.parts.len()]
+    let .Some(name) = attachment_name(s.root,file) else { s.error = "Choose a file from this project."; return }
+    let .Some(mime) = attachment_type(name,body) else {
+        s.error = "Check the file format and size. Use a supported image, PDF, Office document or text file."
+        return
+    }
+    let encoded = std.enc.base64_str(body,.Standard)
+    if s.upload.inline_bytes + body.len <= s.upload.inline_limit {
+        s.upload.inline_bytes += body.len
+        s.upload.parts.push(loose.object([
+            ("type",loose.text("file")),("filename",loose.text(name)),
+            ("mimeType",loose.text(mime)),("contentBase64",loose.text(encoded)),
+        ]))
+        s.read_attachment()
+        return
+    }
+    let data = loose.object([
+        ("cwd",loose.text(s.root)),("filename",loose.text(name)),("contentBase64",loose.text(encoded)),
+    ])
+    let thread = s.active.clone()
+    if !s.issue(UPLOAD_METHOD,data,thread,mime) { return }
+    s.upload.request = "desktop-${s.serial}"
+    s.waiting = true
+}
+
+/// The session publisher always creates a new UUID-prefixed basename. A
+/// pre-existing sibling under uploads/ is not an acceptable receipt.
+priv fn staged_copy(path: str, name: str) -> bool {
+    let base = std.path.file_name(path) ?? return false
+    if base.len() != 37 + name.len() || !base.ends_with("-$name") { return false }
+    for i in 0..36 {
+        let b = base.byte(i)
+        if i is 8 | 13 | 18 | 23 { if b != '-' { return false } }
+        else if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+fn State.attachment_uploaded(mut s: State, p: Pending, event: std.json.Value) {
+    if !s.take_attachment_request(p) { return }
+    let file = s.sending_files[s.upload.parts.len()]
+    let .Some(name) = attachment_name(s.root,file) else { s.error = "Choose a file from this project."; return }
+    let path = string(event,"path")
+    let dir = std.path.join(s.root,"uploads")
+    // An upload result authorizes only its freshly published workspace copy.
+    // Never fetch the path supplied in an event.
+    if string(event,"type") != "file_uploaded" || string(event,"filename") != name
+        || !allowed(s.root,path) || (std.path.parent(path) ?? "") != dir
+        || !staged_copy(path,name) {
+        s.error = "The project could not confirm the staged attachment. Try again."
+        return
+    }
+    s.upload.parts.push(loose.object([
+        ("type",loose.text("uploadedFile")),("path",loose.text(path)),("filename",loose.text(name)),("mimeType",loose.text(p.value)),
+    ]))
+    s.read_attachment()
+}
+
+fn attachment_note(text: str, files: [str]) -> str {
+    let body = text.clone()
+    for file in files {
+        if !body.is_empty() { body.push("\n") }
+        let name = std.path.file_name(file) ?? "File"
+        body.push("[Attached: $name]")
+    }
+    move body
+}

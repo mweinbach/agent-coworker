@@ -122,9 +122,66 @@ test "invalid harness contracts and foreign workspaces cannot change a session" 
     }
 }
 
-priv fn change_limit(id: str, raw: str) -> protocol.SessionConfigSetParams fails { std.json.Bad, wire.Invalid } {
+priv fn session_patch(id: str, raw: str) -> protocol.SessionConfigSetParams fails { std.json.Bad, wire.Invalid } {
     let patch = wire.parse<Map<str,std.json.Value>>(raw)?
     protocol.SessionConfigSetParams { thread_id: id.clone(), config: patch }
+}
+
+test "single tool calling changes merge over inherited and persisted thread settings and require an idle turn" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-tool-calling")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: config.join(tmp.path(),"work"), root: config.join(tmp.path(),"home"),
+            provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        std.sys.Fs.make_dir_all(home.cwd)?
+        std.sys.Fs.make_dir_all(home.root)?
+        let defaults = wire.parse<protocol.SessionDefaultsApplyParams>(r#"{"config":{"toolCalling":{"deferredToolSearch":true,"strategy":"native"}}}"#)?
+        let _ = route(home,.SessionDefaultsApply(defaults))?
+        let p = context_turn(home)?
+        let id = p.thread_id
+        // Each RPC opens the store again. Each reply includes all three resolved fields.
+        let code = session_patch(id,r#"{"toolCalling":{"codeMode":true}}"#)?
+        let .SessionConfigSet(first) = route(home,.SessionConfigSet(code))? else { assert false; return }
+        assert first.event.session_id == id
+        assert first.event.config.tool_calling is .Some(a) && a.code_mode && a.deferred_tool_search && a.strategy == .Native
+        let search = session_patch(id,r#"{"toolCalling":{"deferredToolSearch":false}}"#)?
+        let .SessionConfigSet(second) = route(home,.SessionConfigSet(search))? else { assert false; return }
+        assert second.event.config.tool_calling is .Some(b) && b.code_mode && !b.deferred_tool_search && b.strategy == .Native
+        let strategy = session_patch(id,r#"{"toolCalling":{"strategy":"harness"},"maxSteps":4}"#)?
+        let .SessionConfigSet(last) = route(home,.SessionConfigSet(strategy))? else { assert false; return }
+        assert last.event.config.max_steps == .Some(4)
+        assert last.event.config.tool_calling is .Some(c) && c.code_mode && !c.deferred_tool_search && c.strategy == .Harness
+        assert workspace_home(home)?.tool_calling is .Some(original) && !original.code_mode && original.deferred_tool_search && original.strategy == .Native
+        let work = reserve(home,p)?
+        let .Some(stored) = turn_history(work.record.data) else { assert false; return }
+        assert stored.max_steps == .Some(4)
+        assert stored.tool_calling is .Some(active) && active.code_mode && !active.deferred_tool_search && active.strategy == .Harness
+        let edit = session_patch(id,r#"{"toolCalling":{"codeMode":false}}"#)?
+        assert (try route(home,.SessionConfigSet(edit.clone()))) is .Err(protocol.Fault { code: -32602, .. })
+        save(home,work,Finished { messages: [], text: "ok", success: true })?
+        let .SessionConfigSet(after) = route(home,.SessionConfigSet(edit))? else { assert false; return }
+        assert after.event.config.tool_calling is .Some(d) && !d.code_mode && !d.deferred_tool_search && d.strategy == .Harness
+        assert reserve(home,p)?.replay
+    }
+}
+
+test "invalid tool calling patches cannot partially change a session" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-tool-args")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
+        let p = context_turn(home)?
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let original = require(mut db,home,p.thread_id)?
+        for raw in ["null", "false", "[]", "{}", r#"{"codeMode":"on"}"#, r#"{"deferredToolSearch":0}"#,
+            r#"{"strategy":"remote"}"#, r#"{"codeMode":true,"strategy":null}"#, r#"{"codeMode":true,"unknown":true}"#] {
+            let bad = session_patch(p.thread_id,"{\"maxSteps\":2,\"toolCalling\":$raw}")?
+            assert (try set_config(home,mut db,bad)) is .Err(protocol.Fault { code: -32602, .. })
+        }
+        let clean = require(mut db,home,p.thread_id)?
+        assert clean.revision == original.revision && clean.data.provider_state == original.data.provider_state
+    }
 }
 
 test "local session preferences survive model changes, turn claims, and receipt replay" {
@@ -139,7 +196,7 @@ test "local session preferences survive model changes, turn claims, and receipt 
         assert max_steps(original.data)? == 16
         for patch in ["{}",r#"{"maxSteps":null}"#,r#"{"maxSteps":false}"#,r#"{"maxSteps":"3"}"#,
             r#"{"maxSteps":2.5}"#,r#"{"maxSteps":0}"#,r#"{"maxSteps":-1}"#,r#"{"maxSteps":17}"#,r#"{"maxSteps":3,"yolo":true}"#] {
-            let bad = change_limit(p.thread_id,patch)?
+            let bad = session_patch(p.thread_id,patch)?
             assert (try set_config(home,mut db,bad)).is_err()
         }
         let model = protocol.SessionModelSetParams { thread_id: p.thread_id.clone(), provider: .Some("anthropic"), model: "local" }
@@ -151,7 +208,7 @@ test "local session preferences survive model changes, turn claims, and receipt 
         }
         let clean = require(mut db,home,p.thread_id)?
         assert clean.revision == original.revision
-        let patch = change_limit(p.thread_id,r#"{"maxSteps":3}"#)?
+        let patch = session_patch(p.thread_id,r#"{"maxSteps":3}"#)?
         let .SessionConfigSet(config) = set_config(home,mut db,patch)? else { assert false; return }
         assert config.event.config.max_steps == .Some(3)
         model.model = "  local-2  "

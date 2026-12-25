@@ -155,15 +155,52 @@ fn file_path(path: str) -> bool {
     true
 }
 
+// A 2 MiB RPC frame must also accommodate base64, the file name and the workspace.
+pub const ATTACHMENT_BYTES: u64 = 1_500_000
+
+priv fn attachment_prefix() -> str { "/cowork/fs/preview?maxBytes=${ATTACHMENT_BYTES+1}&path=" }
+
+/// Do not use the text read route for attachments. Its output can be lossy.
+pub fn attachment_path(file: str) -> str {
+    let path = attachment_prefix()
+    std.url.encode_component(mut path,file)
+    move path
+}
+
 priv fn get_workspace(peer: Endpoint, path: str) -> (u16,Vec<u8>) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, http.HostLookup } {
+    let prefix = attachment_prefix()
+    let attachment = path.starts_with(prefix)
+    if attachment && peer.token == "" { return (403,[]) }
     let request = http.ClientRequest.get("${peer.origin}$path").with_timeout(http.ClientTimeout { total_ms: 5_000 })
     if peer.token != "" {
         request = request.with_header("X-Cowork-Browser-Token",peer.token) ?? return (0,[])
     }
     provide { http.TlsNone } {
-        let response = http.HttpStream.open(request,http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(16 * 1024 * 1024) }) ?? return (0,[])
+        let cap = if attachment { ATTACHMENT_BYTES+1 } else { 16 * 1024 * 1024 }
+        let response = http.HttpStream.open(request,http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(cap) }) ?? return (0,[])
         defer response.close()
+        if attachment && response.status() != 200 { return (response.status(),[]) }
         let body = response.read_all_bytes() ?? return (0,[])
-        (response.status(),body)
+        if attachment {
+            if body.len() > ATTACHMENT_BYTES || response.header("x-cowork-truncated") == .Some("1") { return (413,[]) }
+            // A preview can be only the prefix of a regular file. Require a
+            // complete snapshot of precisely the path and length we requested.
+            if response.header("content-type") != .Some("application/octet-stream")
+                || response.header("x-cowork-file-path") != .Some(path[prefix.len()..].clone())
+                || response.header("x-cowork-truncated") != .Some("0")
+                || response.header("x-cowork-file-size") != .Some("${body.len()}")
+                || response.header("x-cowork-byte-length") != .Some("${body.len()}") { return (409,[]) }
+        }
+        (response.status(),move body)
+    }
+}
+
+test "a binary workspace selection requires a browser grant even on loopback" {
+    provide { std.sys.Host, http.LiteralLookup } {
+        let local = endpoint("ws://127.0.0.1:1/ws","")?
+        let path = attachment_path("/Example/selected file.png")
+        assert file_path(path) && !path.contains(" ") && !path.contains("Token")
+        let (code,data) = get_workspace(local,path)
+        assert code == 403 && data.is_empty()
     }
 }

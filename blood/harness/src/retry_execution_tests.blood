@@ -1,0 +1,87 @@
+/// Use the normal codec, model loop, tool catalog and guards with a disposable loopback
+/// provider. The suggested targets have no privileged execution path in the host.
+namespace harness
+
+priv layer OnlyThisFile(allowed: str): tool_core.Host {
+    fn before(_name: str) -> Result<(),str> { .Ok(()) }
+    fn cancelled() -> bool { false }
+    fn approve(_request: tool_core.Approval) -> bool { false }
+    fn approve_file(path: str, _reason: Option<str>) -> bool { path == allowed }
+    fn ask(_questions: std.json.Value) -> Result<std.json.Value,str> { .Err("Offline.") }
+    fn emit(_kind: str, _data: std.json.Value) {}
+    fn stop_after_step() {}
+}
+
+priv fn last_call(items: Vec<protocol.TurnItem>) -> protocol.TurnItem fails { protocol.Fault } {
+    for i in 0..items.len() {
+        if items[items.len()-1-i] is .ToolCall { .. } { return items[items.len()-1-i].clone() }
+    }
+    fail invalid("No projected tool call.")
+}
+
+test "a loopback model must actually call the tool and a retry consults the current host again before writing" {
+    provide { std.sys.Host,std.os.Libc,model_http.AppleTlsSys,std.tasks.PoolTasks,tool_files.FileSys,sandbox.SandboxSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-retry-execution")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let server = model_http.Loopback.open()?
+        defer model_http.Loopback.close(move server)
+        let dir = config.join(config.canonicalize(tmp.path()),"workspace")
+        let root = config.join(tmp.path(),"private")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(root)?
+        let path = config.join(dir,"sample.txt")
+        let h = Home {
+            cwd: dir.clone(), root, provider: .Anthropic, model: "claude-sonnet-4-6",
+            endpoint: .Some("http://127.0.0.1:${server.port}/v1"),
+        }
+        let p = runtime_input(h)?
+        let first = reserve(h,p)?
+        let ask = anthropic_response(true).replace(r#""name":"read""#,r#""name":"write""#)
+            .replace(r#"\"path\":\"sample.txt\""#,r#"\"filePath\":\"sample.txt\",\"content\":\"authorized once\""#)
+        let final = anthropic_response(false)
+        let (attempt,post) = provide { tool_core.NoHost } { fixture_step(h,first,[ask.clone(),final.clone()],server) }
+        let .Ok(miss) = attempt else { assert false; return }
+        assert post.contains("not approved") && !std.sys.Fs.exists(path)?
+        let old = last_call(miss.result.items)?
+        let .ToolCall { id, state, input_digest: .Some(d), retry_of: .None, .. } = old else { assert false; return }
+        assert state is .OutputError | .OutputDenied
+        save(h,first,miss.result)?
+
+        let run = retry_request(p,"denied",[id.clone()])
+        let next = reserve(h,run)?
+        assert !next.no_tools && !tool_access(h,next)?.ctx.strictness.yolo
+        let (attempt2,post2) = provide { tool_core.NoHost } {
+            fixture_step(h,next,[ask.replace("c_1","second"),final.clone()],server)
+        }
+        let .Ok(denied) = attempt2 else { assert false; return }
+        let child = last_call(denied.result.items)?
+        assert child is .ToolCall { retry_of: .Some(target), state: .OutputError, .. } && target == id
+        assert post2.contains("not approved") && !std.sys.Fs.exists(path)?
+        save(h,next,denied.result)?
+
+        let silent = reserve(h,retry_request(p,"no-model-call",[id.clone()]))?
+        let (attempt3,_posted) = provide { OnlyThisFile(path.clone()) } { fixture_step(h,silent,[final.clone()],server) }
+        let .Ok(skipped) = attempt3 else { assert false; return }
+        assert (try last_call(skipped.result.items)).is_err() && !std.sys.Fs.exists(path)?
+        save(h,silent,skipped.result)?
+
+        let allowed = retry_request(p,"allow",[child.id()])
+        let job = reserve(h,allowed)?
+        let (attempt4,_posted2) = provide { OnlyThisFile(path.clone()) } {
+            fixture_step(h,job,[ask.replace("c_1","third"),final.clone()],server)
+        }
+        let .Ok(success) = attempt4 else { assert false; return }
+        let replacement = last_call(success.result.items)?
+        assert replacement is .ToolCall { retry_of: .Some(target), state: .OutputAvailable, input_digest: .Some(next_d), .. }
+            && target == child.id() && same_input(d,next_d)
+        assert std.sys.Fs.read_text(path)? == "authorized once"
+        save(h,job,success.result)?
+        std.sys.Fs.write(path,b"edited by the owner after completion")?
+        recover(h)?
+        let receipt = reserve(h,allowed)?
+        assert receipt.replay && receipt.id == job.id
+        assert (try reserve(h,retry_request(p,"stale",[id]))).is_err()
+        assert (try reserve(h,retry_request(p,"stale-child",[child.id()]))).is_err()
+        assert std.sys.Fs.read_text(path)? == "edited by the owner after completion"
+    }
+}

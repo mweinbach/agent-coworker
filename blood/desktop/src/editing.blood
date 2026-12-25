@@ -3,6 +3,7 @@
 namespace desktop
 
 fn State.next_page(mut s: State, delta: i32) {
+    if s.preview.layout.is_some() { s.turn_preview_page(delta); return }
     if s.preview.pages == 0 { return }
     let next = s.preview.page.to_i64() + delta.to_i64()
     s.show_sheet(std.num.clamp(next,0,s.preview.pages.to_i64()-1).to_u64())
@@ -135,7 +136,7 @@ fn State.write_copy(mut s: State, stamp: u64, move ready: Document) needs { std.
         return
     }
     ready.page = std.num.min(s.preview.page,ready.pages-1)
-    ready.zoom = s.preview.zoom
+    ready.zoom = if s.preview.layout is .Some(view) { view.editor_zoom } else { s.preview.zoom }
     ready.top_row = s.preview.top_row
     ready.left_column = s.preview.left_column
     s.preview = move ready
@@ -148,17 +149,19 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     let compact = v.vp().w < 880.0
     v.col("preview",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(18.0,10.0) }) { mut v =>
         v.row("toolbar",ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            action(mut v,p,"files","‹  Files",.Muted,.CloseFile)
+            if d.layout.is_some() { action(mut v,p,"editor","‹  Editor",.Primary,.ReturnToEditor) }
+            else { action(mut v,p,"files","‹  Files",.Muted,.CloseFile) }
             let name = std.path.file_name(d.path) ?? d.path.clone()
             let style = label_style(mut v,p.text,16.0,1)
             v.text_box("name",shorten(name,120),.Fill,.Hug,style)
             if d.kind is .Word | .Deck | .Grid {
                 if s.pending_file_changes() { action(mut v,p,"discard","Discard",.Danger,.ResetFile) }
                 if s.saving.is_some() { line(mut v,"Saving…",p.dim) }
-                else if d.can_save() || d.picked.is_some() { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
+                else if d.can_save() || (d.layout.is_none() && d.picked.is_some()) { action(mut v,p,"save","Save a copy…",.Primary,.SaveCopy) }
             }
             if !compact { action(mut v,p,"attach","Attach",.Soft,.Attached(d.path.clone())) }
         }
+        if d.layout is .Some(page) { office_page_view(s,page,mut v,p); return }
         v.row("actions",ui.Box { gap: 4.0, align: .Center }) { mut v =>
             if !d.undo.is_empty() { action(mut v,p,"undo","Undo",.Soft,.UndoFile) }
             if !d.redo.is_empty() { action(mut v,p,"redo","Redo",.Soft,.RedoFile) }
@@ -168,7 +171,11 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
                 glyph(mut v,p,"next","›",false,.FilePage(1))
             }
             if d.kind is .Word | .Deck | .Grid {
-                line(mut v,if compact { "Edit text" } else { "Select a block or cell to edit" },p.dim,12.0)
+                if d.has_layout() {
+                    let label = match d.kind { .Deck => "Slide preview", .Grid => "Print preview", _ => "Page preview" }
+                    action(mut v,p,"layout",label,.Soft,.PagePreview)
+                }
+                if !compact { line(mut v,"Select a block or cell to edit",p.dim,12.0) }
             } else if d.kind is .Plain | .Markdown {
                 field(mut v,p,"filter","Find in preview",s.query,.Find)
             }

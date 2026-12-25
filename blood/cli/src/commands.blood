@@ -84,6 +84,10 @@ fn config_change(provider: str, command: str, raw: str) -> std.json.Value fails 
     single("providerOptions",single(provider,option))
 }
 
+fn capability_params(cwd: str, thread: str, refresh: bool) -> std.json.Value {
+    loose.object([("cwd",loose.text(cwd)),("threadId",loose.text(thread)),("refresh",loose.flag(refresh))])
+}
+
 priv fn Repl.calling(mut s: Repl, w: client.Worker, arg: str) needs { Rpc } fails { Error } {
     let (verb,value) = split_command(arg)
     match verb {
@@ -94,13 +98,14 @@ priv fn Repl.calling(mut s: Repl, w: client.Worker, arg: str) needs { Rpc } fail
             line("Tool calling strategy set to $value")
         }
         "check" => {
-            let params = loose.object([("cwd",loose.text(s.cwd)),("threadId",loose.text(s.thread)),("refresh",loose.flag(value == "refresh" || value == "--refresh"))])
+            let params = capability_params(s.cwd,s.thread,value == "refresh" || value == "--refresh")
             let v = s.call(w,"cowork/provider/capabilities/check",params)?
             let info = part(v,"capabilities")
+            let strategy = loose.text_at(v,"strategy") ?? "auto"
             let search = loose.text_at(info,"nativeToolSearch") ?? "harness"
             let calling = loose.text_at(info,"nativeProgrammaticToolCalling") ?? "harness"
             let source = loose.text_at(info,"source") ?? "unknown"
-            line("Endpoint capabilities (${field(as_text(v,"provider"))} / ${field(as_text(v,"model"))}): toolSearch=${field(search)}, codeExecution=${field(calling)}, source=${field(source)}")
+            line("Endpoint capabilities (${field(as_text(v,"provider"))} / ${field(as_text(v,"model"))}, strategy=${field(strategy)}): toolSearch=${field(search)}, codeExecution=${field(calling)}, source=${field(source)}")
             if loose.text_at(info,"detail") is .Some(why) { line(field(why)) }
         }
         _ => fail error("usage: /tool-calling [status | strategy <auto|native|harness> | check [refresh]]")

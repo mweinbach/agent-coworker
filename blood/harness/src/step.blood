@@ -13,6 +13,7 @@ pub struct Completion {
 
 struct Collected {
     project: inference.TurnProjector,
+    retries: Attempts = Attempts {},
     items: Vec<protocol.TurnItem> = [],
     index: std.BTreeMap<str,u64> = std.BTreeMap.new(),
     remaining: u64 = 8_388_608,
@@ -42,10 +43,18 @@ priv fn Collected.emit(mut state: Collected, notices: [protocol.Notice]) needs {
     }
 }
 
+/// Stream and host events share the same serialized projector. Text fragments never
+/// need a second copy to compute tool metadata.
+priv fn Collected.observe(mut s: Collected, event: inference.StreamEvent) needs { Delivery } {
+    let notices = if event is .ToolCallEnd { .. } | .ToolResult { .. } {
+        s.project.add(s.retries.observe(event))
+    } else { s.project.add(event) }
+    s.emit(notices)
+}
+
 priv fn report_tool(sink: std.sync.Shared<std.sync.Mutex<Collected>>, event: inference.StreamEvent) -> bool needs { Delivery } {
     sink.with_mutex { mut s =>
-        let notices = s.project.add(event)
-        s.emit(notices)
+        s.observe(event)
         s.remaining > 0
     }
 }
@@ -57,8 +66,7 @@ priv layer Events(move saved: std.sync.Shared<std.sync.Mutex<Collected>>): infer
     fn send(event: inference.StreamEvent) {
         saved.with_mutex { mut s =>
             if s.remaining == 0 { return }
-            let events = s.project.add(event)
-            s.emit(events)
+            s.observe(event)
         }
     }
 }
@@ -118,7 +126,9 @@ pub fn run_with_access(home: Home, j: Job, control: ToolAccess) -> Completion ne
         let facts = providers.check_endpoint(plan.setup.endpoint,auth.key,model_http.ProxySettings.none())
         plan.setup.known.learn_check(plan.setup.endpoint,facts)
     }
-    let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(j.record.session_id,j.id) })
+    let sink = std.sync.Shared.new_mutex<Collected>(Collected {
+        project: inference.TurnProjector.new(j.record.session_id,j.id), retries: Attempts { targets: j.retry_targets.clone() },
+    })
     defer dispose(move sink)
     let result = tools.with_turn<Result<Finished,protocol.Fault>>(plan.setup) { turn =>
         try converse(home, j, plan, auth, turn, sink)
@@ -164,7 +174,7 @@ priv fn converse(
     let at = plan.setup.endpoint
     let .Some(spec) = plan.specs.get(at.provider) else { fail busy() }
     let ctx = plan.setup.ctx.clone()
-    let has_memory = if ctx.allowed_tools is .Some(allowed) { allowed.contains("memory") || allowed.contains("writeMemory") } else { true }
+    let has_memory = if ctx.allowed_tools is .Some(allowed) { allowed.contains("memory") || allowed.contains("recallMemory") || allowed.contains("manageMemory") } else { true }
     ctx.enable_memory = ctx.enable_memory && ctx.is_root && has_memory && !j.no_tools
     let replay = prepare_history(j,j.user,ctx)?
     let prior = replay.prior

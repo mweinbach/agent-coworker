@@ -39,6 +39,22 @@ fn max_steps(data: storage.SessionData) -> u64 fails { protocol.Fault } {
     history.max_steps ?? 16
 }
 
+/// A capability read may run during a turn. Read the model and strategy from one scoped
+/// revision without projecting the transcript or exposing any provider state to the client.
+pub fn tool_calling_target(home: Home, thread: Option<str>) -> (protocol.ProviderId, str, protocol.ToolCallingStrategy)
+    needs { Disk } fails { protocol.Fault } {
+    let .Some(id) = thread else {
+        let current = workspace_home(home)?
+        return (current.provider,current.model.clone(),(current.tool_calling ?? default_calling()).strategy)
+    }
+    if id.len() > 128 || id.trim().is_empty() { fail invalid("Invalid thread id.") }
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let row = require(mut db,home,id)?
+    let .Some(history) = turn_history(row.data) else { fail invalid("Invalid turn history.") }
+    (row.data.provider,row.data.model.clone(),(history.tool_calling ?? default_calling()).strategy)
+}
+
 /// Session options are input to the payload codec, never a source of endpoints, headers,
 /// credentials, commands, profile paths or native MCP servers. Validate again on a cold read.
 /// A typed round-trip also removes open extension keys before they reach a program.
@@ -87,8 +103,20 @@ fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSe
     for key in p.config.keys_view() {
         if !(key is "maxSteps" | "providerOptions" | "toolCalling") { fail invalid("Unsupported session setting.") }
     }
-    let patch = wire.decode<protocol.SessionConfig>(config_core.object_value(p.config)) catch {
+    // The request may set one toggle. SessionConfig and the saved history require all three fields.
+    let fields = p.config.clone()
+    let calling = fields.shift_remove("toolCalling")
+    let patch = wire.decode<protocol.SessionConfig>(config_core.object_value(fields)) catch {
         _ => fail invalid("Invalid session settings.")
+    }
+    if calling is .Some(raw) {
+        let changes = wire.decode<protocol.ToolCallingDefaults>(raw) catch { _ => fail invalid("Invalid tool calling settings.") }
+        if changes.code_mode.is_none() && changes.deferred_tool_search.is_none() && changes.strategy.is_none() {
+            fail invalid("Missing tool calling settings.")
+        }
+        patch.tool_calling = .Some(apply_tool_defaults(history.tool_calling,changes))
+        history.tool_calling = patch.tool_calling
+        history.runtime = .None
     }
     if p.config.contains("maxSteps") {
         let steps = patch.max_steps ?? 0
@@ -103,11 +131,6 @@ fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSe
             let .Some(more) = config_core.object_of(raw) else { fail invalid("Invalid provider options.") }
             .Some(config_core.object_value(config.merge_objects(prior,more)))
         } else { .None }
-        history.runtime = .None
-    }
-    if p.config.contains("toolCalling") {
-        if patch.tool_calling.is_none() { fail invalid("Expected tool calling settings.") }
-        history.tool_calling = patch.tool_calling
         history.runtime = .None
     }
     history.store(mut row.data)?

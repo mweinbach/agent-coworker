@@ -117,8 +117,11 @@ fn agent_events(home: harness.Home, mut peer: Peer, _sticky: std.sync.Shared<std
     let out: Vec<str> = []
     for frame in frames {
         // Lifecycle notifications can be muted. Questions and replies cannot.
-        let parsed: Option<std.json.Value> = if peer.muted.is_empty() { .None } else { try std.json.Value.parse(frame) }
-        if parsed is .Some(v) && v.get_view("id").is_none() && loose.string_at(v,"method") is .Some(name) && suppressed(peer,name) { continue }
+        let parsed: Option<std.json.Value> = if peer.retry_lineage && peer.muted.is_empty() { .None } else { try std.json.Value.parse(frame) }
+        if parsed is .Some(v) && v.get_view("id").is_none() && loose.string_at(v,"method") is .Some(name) {
+            if visible_frame(peer,name,v,frame) is .Some(clean) { out.push(clean.clone()) }
+            continue
+        }
         out.push(frame.clone())
     }
     for result in finished_waits(home,peer.agent_owner) { out.push(result.clone()) }

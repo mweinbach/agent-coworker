@@ -5,19 +5,26 @@
 /// As in Rust, send a path in place of oversized uploaded audio. Unlike Rust,
 /// validate every payload before the first publication. Keep the wire note and
 /// MIME type canonical even when a client supplies a data URL or an extension.
+/// Rust limits PDF blocks to Google. The Responses and Messages APIs also carry
+/// PDFs natively. Let them see the attached document when supported, even on a
+/// tool-free turn. A chat-compatible endpoint or a CLI gets no new media kinds.
 namespace harness
 
 @derive(Copy)
-struct InputCaps { images: bool, google: bool }
+struct InputCaps { images: bool, google: bool, native_pdf: bool = false }
 
 priv fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { std.sys.Fs } {
     let google = data.provider is .Google
+    let accepts_pdf = false
     let images = data.provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp
     // Never consult the ambient environment, logins or the network during reservation.
     let specs: Option<config_core.ProviderSpecs> = try config_core.ProviderSpecs.bundled()
     let catalog: Option<config_core.ModelsDevSnapshot> = try config_core.ModelsDevSnapshot.bundled()
     if specs is .Some(specs) && catalog is .Some(catalog) {
-        if catalog.model(specs.of(data.provider), data.model) is .Some(known) { images = known.takes_input("image") }
+        if catalog.model(specs.of(data.provider), data.model) is .Some(known) {
+            images = known.takes_input("image")
+            accepts_pdf = known.takes_input("pdf")
+        }
     }
     // A server-selected model can be known only to its own API. Read just
     // that explicit development cache, and never resolve a local URL or a key.
@@ -26,7 +33,10 @@ priv fn input_caps(home: Home, data: storage.SessionData) -> InputCaps needs { s
             images = capable
         }
     }
-    InputCaps { images, google }
+    // A vision model on one of the two direct APIs can consume an input PDF.
+    // Explicit PDF support also covers a model whose catalog omits image input.
+    let native_pdf = (data.provider is .Openai | .Anthropic) && (accepts_pdf || images)
+    InputCaps { images, google, native_pdf }
 }
 
 priv fn by_suffix(filename: str) -> Option<(inference.MediaKind, str)> {
@@ -56,11 +66,16 @@ fn InputCaps.classify(caps: InputCaps, mime_type: str, filename: str) -> Option<
     let mime = std.text.ascii_lower_str(mime_type.trim())
     if mime.starts_with("image/") && !caps.images { return .None }
     if mime is "image/png" | "image/jpeg" | "image/gif" | "image/webp" { return .Some((.Image,mime)) }
-    if mime == "application/pdf" { return if caps.google { .Some((.Document,mime)) } else { .None } }
+    if mime == "application/pdf" { return if caps.google || caps.native_pdf { .Some((.Document,mime)) } else { .None } }
     if mime.starts_with("audio/") { return if caps.google { .Some((.Audio,mime)) } else { .None } }
     if mime.starts_with("video/") { return if caps.google { .Some((.Video,mime)) } else { .None } }
     let .Some((kind,hint)) = by_suffix(filename) else { return .None }
-    if (if kind is .Image { caps.images } else { caps.google }) { .Some((kind,hint)) } else { .None }
+    let allowed = match kind {
+        .Image => caps.images
+        .Document => caps.google || caps.native_pdf
+        .Audio | .Video => caps.google
+    }
+    if allowed { .Some((kind,hint)) } else { .None }
 }
 
 priv const LARGE_OUTPUT: str = "[System: For large audio, video, or PDF transcription/extraction tasks, do not stream the full transcript, extracted text, or detailed summary in chat. The uploaded media is already attached to this message, so do not call read on the uploaded media path just to inspect, transcribe, or summarize it. Create the requested file in the workspace with the write tool. Use mode=\"overwrite\" for the first chunk and mode=\"append\" for later chunks, keeping each chunk bounded. Return only the file path and a concise summary in chat.]"

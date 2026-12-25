@@ -4,7 +4,7 @@ priv fn offline_home() -> harness.Home {
     harness.Home { cwd: "/work", root: "/unused", provider: .Openai, model: "gpt-5.4", endpoint: .Some("http://127.0.0.1:12345/v1") }
 }
 
-priv fn provider_read(method: str, params: str) -> protocol.Reply needs { std.sys.Clock } fails { protocol.Fault } {
+priv fn provider_read(method: str, params: str) -> protocol.Reply needs { harness.Disk } fails { protocol.Fault } {
     let body = std.json.Value.parse(params) catch { _ => fail protocol.Fault.new(-32603, "Bad test JSON.") }
     let request = protocol.Request.of("cowork/provider/${method}", .Some(body))?
     offline_provider_route(offline_home(), request, "workspace-id")? ?? fail protocol.Fault.new(-32601, "Unhandled method.")
@@ -105,6 +105,59 @@ test "offline capabilities use the loopback workspace and never claim an endpoin
     }
 }
 
+test "offline capability checks use the scoped thread's model and saved strategy, even on refresh" {
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("server-offline-capabilities")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = offline_home()
+        h.cwd = config.join(tmp.path(),"workspace")
+        h.root = config.join(tmp.path(),"home")
+        std.sys.Fs.make_dir_all(h.cwd)?
+        std.sys.Fs.make_dir_all(h.root)?
+        let _ = harness.route(h,.SessionDefaultsApply(wire.parse<protocol.SessionDefaultsApplyParams>(
+            r#"{"config":{"toolCalling":{"strategy":"native"}}}"#)?))?
+        let .ThreadStart(created) = harness.route(h,.ThreadStart(wire.parse<protocol.ThreadStartParams>(
+            r#"{"model":"local-thread"}"#)?))? else { assert false; return }
+        let id = created.thread.id
+        let args = wire.parse<protocol.ProviderCapabilitiesCheckParams>("{\"threadId\":\"$id\",\"refresh\":true}")?
+        let patch = wire.parse<Map<str,std.json.Value>>(r#"{"toolCalling":{"strategy":"harness"}}"#)?
+        let _ = harness.route(h,.SessionConfigSet(protocol.SessionConfigSetParams { thread_id: id.clone(), config: patch }))?
+        let .Some(.ProviderCapabilitiesCheck(reply)) = offline_provider_route(h,.ProviderCapabilitiesCheck(args.clone()),"workspace")? else { assert false; return }
+        assert reply.provider == "openai" && reply.model == "local-thread" && reply.strategy == .Harness
+        assert reply.capabilities.endpoint_host == .Some("127.0.0.1")
+        assert reply.capabilities.source == .StaticClassifier && reply.capabilities.checked_at_ms.is_none()
+        h.profile = .Some(harness.Profile { loopback: [
+            harness.Loopback { provider: .Anthropic, endpoint: "http://127.0.0.1:1/v1" },
+        ] })
+        let _ = harness.route(h,.SessionModelSet(protocol.SessionModelSetParams {
+            thread_id: id.clone(), provider: .Some("anthropic"), model: "other-model",
+        }))?
+        let .Some(.ProviderCapabilitiesCheck(changed)) = offline_provider_route(h,.ProviderCapabilitiesCheck(args.clone()),"workspace")? else { assert false; return }
+        assert changed.provider == "anthropic" && changed.model == "other-model" && changed.strategy == .Harness
+        assert changed.capabilities.endpoint_host == .Some("127.0.0.1")
+        args.provider = .Some("openai")
+        args.strategy = .Some(.Auto)
+        args.model = .Some("gpt-5.6")
+        args.base_url = .Some("https://api.openai.com/v1")
+        let .Some(.ProviderCapabilitiesCheck(explicit)) = offline_provider_route(h,.ProviderCapabilitiesCheck(args.clone()),"workspace")? else { assert false; return }
+        assert explicit.strategy == .Auto && explicit.model == "gpt-5.6" && explicit.capabilities.native_tool_search.is_some()
+        assert explicit.capabilities.source == .StaticClassifier && explicit.capabilities.checked_at_ms.is_none()
+        let other = h.clone()
+        other.cwd = config.join(tmp.path(),"other")
+        args.cwd = .Some(other.cwd.clone())
+        assert (try offline_provider_route(h,.ProviderCapabilitiesCheck(args.clone()),"workspace")) is .Err(protocol.Fault { code: -32602, .. })
+        assert (try offline_provider_route(other,.ProviderCapabilitiesCheck(args.clone()),"workspace")) is .Err(protocol.Fault { code: -32602, .. })
+        args.cwd = .None
+        for bad in ["", " ", "missing", "x".repeat(129)] {
+            args.thread_id = .Some(bad.clone())
+            assert (try offline_provider_route(h,.ProviderCapabilitiesCheck(args.clone()),"workspace")) is .Err(protocol.Fault { code: -32602, .. })
+        }
+        args = wire.parse<protocol.ProviderCapabilitiesCheckParams>("{}")?
+        let .Some(.ProviderCapabilitiesCheck(workspace)) = offline_provider_route(h,.ProviderCapabilitiesCheck(args),"workspace")? else { assert false; return }
+        assert workspace.model == h.model && workspace.strategy == .Native
+    }
+}
+
 test "every provider read rejects another workspace and leaves mutations for dispatch" {
     provide { std.sys.Host } {
         for method in ["catalog/read", "authMethods/read", "status/refresh", "codexAppServer/status", "capabilities/check"] {
@@ -113,7 +166,6 @@ test "every provider read rejects another workspace and leaves mutations for dis
         assert (try provider_read("runtime/status", r#"{"cwd":"/other","provider":"codex-cli"}"#)) is .Err(protocol.Fault { code: -32602, .. })
         assert (try provider_read("catalog/read", r#"{"bogusKey":true}"#)) is .Err(protocol.Fault { code: -32602, .. })
         assert (try provider_read("capabilities/check", r#"{"provider":"bogus"}"#)) is .Err(protocol.Fault { code: -32602, .. })
-        assert (try provider_read("capabilities/check", r#"{"threadId":"foreign"}"#)) is .Err(protocol.Fault { code: -32602, .. })
         let logout = protocol.Request.ProviderAuthLogout(protocol.CwdProviderParams { cwd: .None, provider: .Openai })
         assert offline_provider_route(offline_home(), logout, "workspace-id")?.is_none()
     }

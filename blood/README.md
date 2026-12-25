@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh` and `drawing_fonts/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `color`, `html`, `http`, `image`, `regex`, `schedule`, `svg`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh` and `drawing_fonts/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -267,6 +267,16 @@ Offline catalog and status queries work with a new home. `--allow-provider-setti
 
 The CLI and desktop supervisor set `COWORK_DESKTOP_PARENT_MANAGED=1` and hold the stdin pipe open. EOF ends that listener scope and joins the workspace workers. A manually started server remains available until you stop the process.
 
+Model memory starts off. When launching a server, CLI or desktop with its own server, choose one of these settings.
+
+| Launch option | Behavior |
+| --- | --- |
+| `--memory off` (default) | Omit notes from prompts, tools and automatic writes. |
+| `--memory review` | Include workspace notes and require approval for model writes. Automatic extraction stays off. |
+| `--memory auto` | Allow memory writes and the bounded preference extractor for eligible turns. |
+
+The workspace selects the storage format. The launcher controls the grant and review policy. `--enable-tools` alone cannot enable memory. The session settings report the host grant even when an individual turn disables tools.
+
 ### Select a listener and provider programs
 
 The desktop listener starts on loopback. Only an explicit `--host 0.0.0.0` binds all IPv4 interfaces. Startup still reports loopback URLs to the local client. Use `hostHints` to choose an address. This requires a browser access token and an eligible Origin. Sticky HTTP RPC and phone administration remain local. A workspace sidecar always uses loopback. The listener provides plain HTTP, so use the wildcard only on a network you control.
@@ -312,6 +322,8 @@ mkdir "$scratch/home" "$scratch/work"
 "$scratch/cowork-release" --help
 "$scratch/cowork" --dir "$scratch/work" --home "$scratch/home"
 ```
+
+Use `/tool-calling check` to see the current chat's effective provider, model and strategy. `/code-mode` and `/tool-search` change only the selected setting. The separate `/tool-calling status` command reads workspace defaults because `cowork/session/state/read` accepts a directory only.
 
 Use `/exit` to stop the CLI. To exercise the actual sidecar handshake, set `COWORK_TEST_SERVER_BINARY` to the absolute path of a server build when running `blood test client/ cli/` from this directory. Server tests supply their own temporary workspace and home. Packaging and manifest checks use offline fixtures. A successful manifest check says nothing about the performance or signing status of a deployed application.
 

@@ -92,6 +92,28 @@ fn window(mut db: storage.SessionDb, id: str, after: u64, end: u64, mut log: pro
     page
 }
 
+/// A disconnected worker can lose its final transcript after publishing a tool result.
+/// Read only this claim's trusted suffix, through the normal replay decoder. An ambiguous
+/// or oversized suffix leaves the claim uncertain. Recovery never dispatches a call.
+fn published_replacements(mut db: storage.SessionDb, thread: str, turn: str) -> Vec<protocol.TurnItem> needs { std.sys.Fs } {
+    let start: Option<Option<storage.JournalEntry>> = try db.journal_find(thread,"item/started",("turnId",turn.clone()))
+    let .Some(.Some(first)) = start else { return [] }
+    let .Ok(end) = try db.journal_tail(thread) else { return [] }
+    if first.seq == 0 || end <= first.seq || end - first.seq > 4096 { return [] }
+    let log = protocol.TurnLog.new()
+    let .Ok(page) = try window(mut db,thread,first.seq-1,end,mut log,false) else { return [] }
+    if !page.health.trusted { return [] }
+    let outcomes: Vec<protocol.TurnItem> = []
+    for t in log.turns() {
+        if t.id != turn { continue }
+        for item in t.items {
+            if item is .ToolCall { state, retry_of: .Some(_), input_digest: .Some(_), .. } &&
+                state is .OutputAvailable | .OutputDenied | .OutputError { outcomes.push(item.clone()) }
+        }
+    }
+    outcomes
+}
+
 /// The first journaled turn need not be the first turn of the session. Older local
 /// claims have only committed history. Preserve that prefix on a full read, never on a delta.
 fn with_prefix(data: storage.SessionData, move suffix: Vec<protocol.Turn>) -> Vec<protocol.Turn> {

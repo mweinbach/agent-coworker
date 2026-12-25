@@ -45,6 +45,10 @@ state and models. One process opens one window. Switching projects
 restarts its worker. A quick chat, utility or thread window can be launched
 separately. Keep each profile isolated while comparing different builds.
 
+Pass `--memory review` to let a model use memory and present proposed writes
+for approval. Only `--memory auto` permits automatic writes. Memory defaults
+to off, even with tools enabled.
+
 ## Phone access
 
 Open Settings and choose Remote Access. Review the selected project, address and device permissions. Registration is off by default. The direct listener can be restricted to this computer or a private network. A phone starts without any project grants. Confirm only the permissions the device needs. Hide a QR when finished and revoke a device to end its active access.
@@ -60,7 +64,13 @@ For a separate, one-session relay choice, pass `--allow-phone-relay NAME=HOST` a
   tool and reasoning details, Markdown, copy actions, and a reader for longer
   messages. The UI indicates when the retained feed hits its display budget.
 * Drafts belong to a thread. Press Enter to send or use the send button. Use `/` to browse commands and `@` for catalog
-  references. Select attachments from the project or add them from the file browser.
+  references. Select project files from the composer or file browser. Send reads
+  the chosen files in order, up to eight files of 1.5 MiB each. Small payloads
+  travel inline. Larger payloads use workspace uploads. Cancel drops any
+  outstanding replies. Copies already saved in the workspace stay there.
+  Retrying a failed send reuses its original bytes until you change the selection.
+* Older and Newer move through project history 200 chats at a time. Search
+  filters the current page. Browsing preserves the active chat and its draft.
 * Approval and question controls bind to one thread, request and live ticket.
   Up to 16 outstanding decisions are held in arrival order. A submitted item
   waits for `serverRequest/resolved` and cannot send twice. Terminal turn events
@@ -72,7 +82,10 @@ For a separate, one-session relay choice, pass `--allow-phone-relay NAME=HOST` a
   file takes a user action. Neither action runs in a scene or projection test.
 * The file browser reads workspace entries and bytes over authenticated requests.
   The document worker handles bounded previews and packaging work. A changed
-  document stays in memory until explicitly exported. Save Copy requests a new
+  document stays in memory until explicitly exported. Page Preview lays out
+  the current Word, Excel or PowerPoint document, including unsaved edits.
+  Move between pages, zoom or fit the page, then use Back to editor.
+  Unsupported layouts keep the editable view available. Save Copy requests a new
   destination, preserving the source and refusing an existing path. Dirty edits,
   open requests and pending turns participate in the close and project guards.
 * A generated component is evaluated only after an explicit open. Its limited

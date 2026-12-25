@@ -1,0 +1,79 @@
+/// The server orders and pages project history. Keep one page of metadata in memory.
+/// Moving through the list must never hydrate a conversation or change its draft.
+/// Saved transcripts stay in the session database.
+namespace desktop
+
+const HISTORY_PAGE: u64 = 200
+@derive(Copy)
+struct ChatRange {
+    start: u64 = 0,
+    after: u64 = 0,
+    total: u64 = 0,
+    seeking: Option<u64> = .None,
+}
+
+fn ChatRange.has_more(r: ChatRange) -> bool { r.start != 0 || r.after < r.total }
+
+fn State.history_page(mut s: State, offset: u64) {
+    if s.link != .Open { return }
+    let request = loose.object([("limit",number(HISTORY_PAGE)),("offset",number(offset))])
+    let stamp = s.list_generation + 1
+    if s.issue("thread/list",request,"","$stamp") {
+        s.list_generation = stamp
+        s.chat_range.seeking = .Some(offset)
+    }
+}
+
+fn State.browse_chats(mut s: State, older: bool) {
+    if s.chat_range.seeking.is_some() { return }
+    let page = s.chat_range
+    if older && page.after < page.total { s.history_page(page.after) }
+    if !older && page.start != 0 { s.history_page(page.start.saturating_sub(HISTORY_PAGE)) }
+}
+
+fn State.listed(mut s: State, p: Pending, answer: std.json.Value) {
+    if p.value != "${s.list_generation}" { return }
+    let .Some(offset) = std.mem.take(mut s.chat_range.seeking) else { return }
+    let .List { items } = get(answer,"threads") else { s.error = "Chat list unavailable."; return }
+    if items.len() > HISTORY_PAGE || items.len() > std.u64.MAX - offset { s.error = "The server returned too many chats in one page."; return }
+    let limit = offset + items.len()
+    let total = loose.count_at(answer,"total") ?? limit
+    if items.len() == 0 && offset != 0 && offset >= total {
+        // The tail may disappear between two requests. Never loop on an empty page.
+        s.history_page(0)
+        return
+    }
+    let rows: Vec<Chat> = []
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for j in 0..items.len() {
+        let .Some(row) = parse_chat(items[j]) else { continue }
+        if !seen.contains(row.id) {
+            seen.insert(row.id.clone(),true)
+            rows.push(move row)
+        }
+    }
+    if items.len() != 0 && rows.is_empty() {
+        s.error = "The server returned a chat page without a valid identifier."
+        return
+    }
+    // Advance by the number of records read, including entries a newer server might send.
+    let shifted = s.chat_range.start != offset
+    s.chat_range = ChatRange { start: offset, after: limit, total: if items.len() == 0 { 0 } else { total } }
+    s.chats = move rows
+    if shifted || s.highlighted >= s.chats.len() { s.highlighted = 0 }
+}
+
+fn history_links(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let r = s.chat_range
+    if !r.has_more() { return }
+    v.col("chat-pages",ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0,5.0) }) { mut v =>
+        if r.seeking.is_some() { line(mut v,"Loading chats…",p.dim,12.0,1) }
+        else {
+            line(mut v,"Chats ${r.start+1}–${r.after} of ${r.total}",p.dim,12.0,1)
+            v.row("pages",ui.Box { gap: 6.0 }) { mut v =>
+                if r.start != 0 { action(mut v,p,"newer","Newer",.Soft,.HistoryPage(false)) }
+                if r.after < r.total { action(mut v,p,"older","Older",.Soft,.HistoryPage(true)) }
+            }
+        }
+    }
+}

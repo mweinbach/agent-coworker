@@ -122,6 +122,8 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool) {
             action(mut v,p,"model","$name  ⌄",.Muted,.Navigate(.Models))
             if s.running != "" {
                 action(mut v,p,"stop","Stop",.Danger,.Interrupt)
+            } else if s.upload.request != "" {
+                action(mut v,p,"cancel-upload","Cancel send",.Danger,.Interrupt)
             } else if s.waiting || s.starting || s.loading {
                 line(mut v,"Waiting…",p.faint,13.0)
             } else if s.link is .Offline {
@@ -133,7 +135,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, p: Paint, landing: bool) {
         }
     }
     v.key(.Enter,ui.Mods { cmd: true },.Send)
-    if s.running != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
+    if s.running != "" || s.upload.request != "" { v.key(.Escape,ui.Mods {},.Interrupt) }
 }
 
 priv fn answer_field(move text: str) -> Msg { .Text { input: .Answer, value: move text } }

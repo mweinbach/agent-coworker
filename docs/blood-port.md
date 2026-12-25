@@ -372,6 +372,10 @@ The 61 built-in entries include separate thread operations and both memory confi
 - Authenticated control routes cover workspace files and Office, skills, plugins, marketplaces, MCP, sign-in, provider settings and additional workspaces named by the launcher. A second workspace has its own loopback listener and browser token. Cold startup claims the development home once, recovers orphaned jobs and reopens the journal.
 - Keep the deprecated Task routes out of this milestone. Use the Rust tests and real clients for all other routes. A branch in a dispatcher is not evidence that the client can use it. Track mobile and native distribution separately until the release tests below pass.
 
+The launcher can [grant memory](../blood/README.md#process-permissions) in review or automatic mode. A session patch cannot loosen that choice. An OpenAI Responses or Anthropic Messages model with document or vision input can receive a PDF directly. Rust currently reserves PDF blocks for Google. Attachments can reach a compatible model even on a turn without tools.
+
+Tool retry is opt-in on each connection. Blood resolves the requested failed items against the saved thread. A retry starts a new turn and must pass current policy and approvals. A successful replacement or an interrupted call with an unknown outcome closes that chain. Clients without `toolRetryLineage` receive ordinary tool events and no synthetic retry prompt.
+
 **8e. Mobile and native clients.** The desktop and phone use the same initialized thread peer. The Rust desktop serializes some absent query and creation options as JSON null. The server accepts that representation on those calls. Partial settings updates, approval decisions, tool arguments and required values retain their own schema rules.
 
 - `mobile_pair` owns single-use tickets, trusted devices, revocation and the mobile grant checks. Only the local supervisor receives the administration token. Adding a grant preserves the initialized phone session. Reducing access drops unread events and cancels outstanding work for that device.
@@ -408,6 +412,8 @@ This is as big as `cowork-office`, and each is more than a quarter of the codeba
 - The offscreen runner shares the active event handlers and views. Run its window check, scene suite and performance cases inside an empty home. [Run the desktop check](../blood/interop/clients/README.md) against each sidecar. The reverse test links the Rust desktop client and loads the phone app's stores against the Blood binary.
 - Headless runs check layout and renderer budgets. Direct comparison with Rune also needs the same history, text and timing boundaries. The Rust `streaming_ui` reference stopped in its visualization assertion on this Mac. Blood keeps completed report sections and a labeled chart on screen as the same response streams. The Rust benchmark is unchanged.
 - A shipping test still has to cover window management, accessible input, actual provider sessions, a signed update and rollback, and a release with the preview available to users. Continue shipping Rust during that trial.
+
+The sidebar and search can page through saved conversations. The composer sends selected project files through the authenticated sidecar and preserves pending attachments for a retry. Word, PowerPoint and Excel have a native page view of the current edits alongside the document editors. [Desktop checks and limits](../blood/desktop/README.md#scope-of-the-preview) describe the remaining platform and format tests.
 
 The desktop work is organized in this order:
 

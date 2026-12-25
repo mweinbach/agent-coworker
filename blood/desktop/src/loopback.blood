@@ -43,6 +43,20 @@ fn verify_loopback() -> u8 needs { MainThread } {
     let sample = "# Local workspace\n\nNative preview through the same authenticated server as the chat."
     std.sys.Fs.write_atomic(file,std.bytes.of_str(sample).view_of()) catch { std.sys.IoError { .. } => return 2 }
     defer { let _ = try std.sys.Fs.remove(file) }
+    let png = std.path.join(s.root,"Fixture & sample.png")
+    let pdf = std.path.join(s.root,"Brief.pdf")
+    let pixel = attachment_png()
+    if pixel.is_empty() { return 2 }
+    std.sys.Fs.write_atomic(png,pixel.view_of()) catch { std.sys.IoError { .. } => return 2 }
+    defer { let _ = try std.sys.Fs.remove(png) }
+    std.sys.Fs.write_atomic(pdf,std.bytes.of_str(sample_pdf()).view_of()) catch { std.sys.IoError { .. } => return 2 }
+    defer { let _ = try std.sys.Fs.remove(pdf) }
+    // The current JSON-RPC socket caps messages at 2 MiB. This third,
+    // explicitly selected file also crosses the aggregate inline threshold.
+    let large = std.path.join(s.root,"Stage.txt")
+    let text = "Offline staging test.\n".repeat(50_000)
+    std.sys.Fs.write_atomic(large,std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => return 2 }
+    defer { let _ = try std.sys.Fs.remove(large) }
     let w = client.Worker.new()
     defer w.release()
     let o = client.Options { dir, name: "cowork-desktop", home, server }
@@ -54,7 +68,7 @@ fn verify_loopback() -> u8 needs { MainThread } {
         ok
     }
     if complete { std.sys.Stdio.eprintln("Desktop loopback passed."); return 0 }
-    std.sys.Stdio.eprintln("Desktop loopback failed. ${s.error}")
+    std.sys.Stdio.eprintln("Desktop loopback failed. Check the local fixture and composer.")
     1
 }
 
@@ -66,6 +80,7 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
     let sent = false
     let ended = false
     let streamed = false
+    let staged = false
     let read_back = false
     let began = std.sys.Clock.now()
     for _ in 0..384 {
@@ -108,6 +123,11 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
                 let _ = scene.step_with(s, mut host, ui.OutlineText {},draw)
                 let empty = ui.Cmds.new<Msg>()
                 update(mut s,.Compose("Say hello"),mut empty)
+                for name in ["Fixture & sample.png","Brief.pdf","Stage.txt"] {
+                    let full = std.path.join(s.root,name)
+                    s.act(.Attached(full))
+                }
+                if s.attachments.len() != 3 || s.tools { return false }
                 s.act(.InsertLine)
                 s.insert_lines("to the offline desktop")
                 if s.draft_text() != "Say hello\nto the offline desktop" { return false }
@@ -127,8 +147,15 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
                 return false
             }
             if s.feed.rows.len() != 2 || !(s.feed.rows[0].role is .User)
-                || s.feed.rows[0].text != "Say hello\nto the offline desktop" || s.message_length() != 0 {
+                || s.message_length() != 0 {
                 s.error = "Message order or composer reset is incorrect."
+                return false
+            }
+            let note = s.feed.rows[0].text
+            if !note.starts_with("Say hello\nto the offline desktop") || !note.contains("Fixture") || !note.contains("Brief.pdf")
+                || !note.contains("Stage.txt") || !staged
+                || note.contains("data:") || note.contains("contentBase64") || !s.attachments.is_empty() {
+                s.error = "Attachment labels or composer reset are incorrect."
                 return false
             }
             if read_back { return true }
@@ -140,6 +167,19 @@ priv fn verify_turn(mut s: State, w: client.Worker) -> bool needs { std.sys.Cloc
             match effect {
                 .File { id, path } => if !w.fetch(id,path) { return false }
                 .Send(line) => {
+                    // Verify both raw parts at the actual worker boundary. No
+                    // fixture, browser token or model payload is ever printed.
+                    if line.contains(UPLOAD_METHOD) {
+                        if staged || !line.contains("Stage.txt") { return false }
+                        staged = true
+                    }
+                    if line.contains(r#""method":"turn/start""#) {
+                        if !staged || !line.contains(r#""type":"uploadedFile""#) { return false }
+                        if !line.contains(r#""tools":"none""#) || !line.contains(r#""mimeType":"image/png""#)
+                            || !line.contains(r#""mimeType":"application/pdf""#)
+                            || !line.contains(std.enc.base64_str(std.bytes.of_str(sample_pdf()),.Standard))
+                            || !line.contains(std.enc.base64_str(attachment_png(),.Standard)) { return false }
+                    }
                     if !w.send(line) { return false }
                 }
                 _ => { s.error = "Unexpected desktop effect in the loopback test."; return false }
@@ -223,4 +263,8 @@ priv fn verify_profile(home: str) -> bool needs { std.sys.Fs } {
     finish_marker(move recovery)
     let .Ok(stat) = try std.sys.Fs.lstat(path) else { return false }
     reread.previous_exit_unclean && stat.len == 0
+}
+
+fn attachment_png() -> Vec<u8> {
+    image.png_encode(image.Image { w: 1, h: 1, pixels: [255,0,0,255] }) ?? []
 }

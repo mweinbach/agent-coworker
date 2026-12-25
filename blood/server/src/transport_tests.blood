@@ -130,3 +130,12 @@ test "CLI grants require values and reject public listeners or duplicate argumen
     assert !valid_token("short") && !valid_token("a".repeat(257)) && !valid_token("a bad token with spaces")
     assert valid_token(TOKEN)
 }
+
+test "only an owner startup switch can opt into memory and choose the write policy" {
+    assert options(["--dir","/project","--yolo","--enable-tools"]) is .Some(p) && p.memory == .Off
+    assert options(["--dir=/project","--memory=review"]) is .Some(q) && q.memory == .Review
+    assert options(["--dir=/project","--memory","auto"]) is .Some(r) && r.memory == .Automatic
+    assert options(["--dir=/project","--memory=off","--memory=auto"]).is_none()
+    assert options(["--dir=/project","--memory=on"]).is_none()
+    assert options(["--dir=/project","--memory"]).is_none()
+}

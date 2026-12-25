@@ -112,9 +112,8 @@ priv fn merged_options(
     .Some(wire.decode<protocol.ProviderOptions>(raw) catch { _ => fail invalid("Invalid provider options.") })
 }
 
-/// Fill the inherited toggles independently. A session can already have a strategy of
-/// its own when a single workspace toggle is changed for that session.
-priv fn apply_tool_defaults(
+/// A workspace or session patch may change a single toggle without replacing the others.
+fn apply_tool_defaults(
     base: Option<protocol.ToolCallingConfig>, patch: protocol.ToolCallingDefaults,
 ) -> protocol.ToolCallingConfig {
     let tools = base ?? default_calling()

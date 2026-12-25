@@ -339,3 +339,31 @@ test "A trusted offline model cache can opt a local model into images. Unknown l
         assert resolve_input_at(h,data,upload,"without-image")?.content.len() == 1
     }
 }
+
+test "Native PDF bytes reach the two direct transports without broadening other modalities" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let temp = std.r#test.TempDir.with_prefix("native-document")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = input_home(temp.path())
+        std.sys.Fs.make_dir_all(home.cwd)?
+        let row = fixture_data(home.cwd)
+        for id in [protocol.ProviderId.Openai, .Anthropic] {
+            row.provider = id
+            let caps = input_caps(home,row)
+            assert caps.classify("APPLICATION/PDF","doc") == .Some((.Document,"application/pdf"))
+            assert caps.classify("application/octet-stream","Deck.PdF") == .Some((.Document,"application/pdf"))
+            assert caps.classify("audio/mp4","voice.m4a").is_none()
+            assert caps.classify("video/mp4","walkthrough.mp4").is_none()
+            let doc = protocol.FileContent { filename: "report.pdf", mime_type: "application/pdf", content_base64: "JVBERi0xLjQK" }
+            let inbound = decode_input(.List([.Text(protocol.TextPart { text: "Read" }),.File(.FileContent(doc))]))?
+            let prepared = prepare_input_at(home,row,inbound,id.text())?
+            defer prepared.discard()
+            assert prepared.user.content.len() == 2
+            assert prepared.user.content[1] is .Media { kind: .Document, source: .Base64 { mime_type, data }, .. }
+                && mime_type == "application/pdf" && data == "JVBERi0xLjQK"
+        }
+        row.provider = .ClaudeSdk
+        assert input_caps(home,row).classify("application/pdf","report.pdf").is_none()
+        assert InputCaps { images: false, google: false }.classify("application/octet-stream","test.PDF").is_none()
+    }
+}

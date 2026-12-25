@@ -1,0 +1,143 @@
+/// Lineage describes a new model turn. None of the saved tool arguments, authorizations
+/// or decisions are ever copied into an executable call.
+namespace harness
+
+struct RetryTarget {
+    item_id: str,
+    digest: protocol.InputDigest,
+}
+
+priv fn same_input(a: protocol.InputDigest, b: protocol.InputDigest) -> bool {
+    a.value == b.value && a.canonical_bytes == b.canonical_bytes
+}
+
+priv fn failed_call(name: str, state: protocol.ToolCallState, result: Option<std.json.Value>) -> bool {
+    if state is .OutputError | .OutputDenied { return true }
+    let .Some(value) = result else { return false }
+    if value is .Str { value: message } {
+        return std.text.ascii_lower_str(name) == "skill" && std.text.ascii_lower_str(message).contains("not found")
+    }
+    value.get_view("denied") is .Some(.Bool { value: true }) || value.get_view("ok") is .Some(.Bool { value: false })
+        || value.get_view("error").is_some()
+}
+
+priv struct Attempt {
+    root: u64,
+    failed: bool,
+    digest: protocol.InputDigest,
+}
+
+/// The committed history belongs to the requested workspace and thread. Each retry edge
+/// must go backwards to a failure with identical inputs. One pass assigns the whole family
+/// a root, so a successful descendant closes siblings and ancestors without repeated scans.
+fn retry_targets(history: TurnHistory, spec: Option<protocol.RetryOptions>) -> Vec<RetryTarget> fails { protocol.Fault } {
+    let .Some(request) = spec else { return [] }
+    let ids = request.tool_item_ids
+    if ids.is_empty() || ids.len() > 16 { fail invalid("Retry must target between 1 and 16 failed tools.") }
+    let wanted = std.BTreeSet.new<str>()
+    for id in ids {
+        if id.len() > 4096 || id.trim().is_empty() || !wanted.insert(id.clone()) {
+            fail invalid("Retry targets must be unique, non-empty tool item ids.")
+        }
+    }
+
+    let calls = std.BTreeMap.new<str,Attempt>()
+    let closed = std.BTreeSet.new<u64>()
+    for t in history.turns {
+        let uncertain = unsettled_targets(t)
+        for item in t.items {
+            let .ToolCall { id, tool_name, state, args, result, input_digest: .Some(d), retry_of, .. } = item else { continue }
+            if calls.len() >= 65_536 || id.len() > 4096 || calls.contains(id) { fail invalid("Invalid tool history.") }
+            if !(state is .OutputAvailable | .OutputError | .OutputDenied) { continue }
+            if wanted.contains(id) {
+                let .Some(input) = args else { fail invalid("Incomplete retry input.") }
+                let .Some(actual) = tool_digest(tool_name,input) else { fail invalid("Invalid retry input.") }
+                if !same_input(d,actual) { fail invalid("Inconsistent retry input digest.") }
+            }
+            let root = calls.len()
+            if retry_of is .Some(parent) {
+                let .Some(prior) = calls.get_view(parent) else { fail invalid("Incomplete retry history.") }
+                if !prior.failed || !same_input(prior.digest,d) { fail invalid("Inconsistent tool retry history.") }
+                root = prior.root
+                let _ = uncertain.remove(parent)
+            }
+            let failed = failed_call(tool_name,state,result)
+            if !failed { let _ = closed.insert(root) }
+            calls.insert(id.clone(),Attempt { root, failed, digest: d.clone() })
+        }
+        // A crash between an external effect and the first durable result has an unknown
+        // outcome. Even a fresh message id must not silently reopen that retry family.
+        for id in uncertain.keys_cloned() {
+            if calls.get_view(id) is .Some(c) { let _ = closed.insert(c.root) }
+        }
+    }
+    let targets: Vec<RetryTarget> = []
+    for id in ids {
+        let .Some(call) = calls.get_view(id) else { fail invalid("Retry target is not an unresolved failed tool.") }
+        if !call.failed || closed.contains(call.root) { fail invalid("Retry target is not an unresolved failed tool.") }
+        targets.push(RetryTarget { item_id: id.clone(), digest: call.digest.clone() })
+    }
+    targets
+}
+
+fn unsettled_targets(t: protocol.Turn) -> std.BTreeMap<str,bool> {
+    let out = std.BTreeMap.new<str,bool>()
+    if !(t.status is "interrupted" | "failed") || t.items.is_empty() { return out }
+    let .UserMessage { annotations: .Some(notes), .. } = t.items[0] else { return out }
+    if notes.is_empty() || !(notes[0].get_view("type") is .Some(.Str { value: "cowork.toolRetryTurn" })) { return out }
+    let .Some(.List { items }) = notes[0].get_view("targetItemIds") else { return out }
+    for at in 0..std.num.min(items.len(),16) {
+        if items[at] is .Str { value: id } { out.insert(id.clone(),true) }
+    }
+    out
+}
+
+fn mark_retry(move item: protocol.TurnItem, targets: [RetryTarget]) -> protocol.TurnItem {
+    if targets.len == 0 { return move item }
+    match move item {
+        .UserMessage { id, content, client_message_id, steer_request_id, annotations } => {
+            let note = Map.new<str,std.json.Value>()
+            note.insert("type",loose.text("cowork.toolRetryTurn"))
+            note.insert("version",std.json.Value.from_u64(1))
+            note.insert("targetItemIds",loose.list([loose.text(t.item_id) for t in targets]))
+            let notes: Vec<Map<str,std.json.Value>> = [move note]
+            if annotations is .Some(others) { for a in others { notes.push(a.clone()) } }
+            .UserMessage { id, content, client_message_id, steer_request_id, annotations: .Some(move notes) }
+        }
+        other => move other
+    }
+}
+
+/// Match only the final input supplied by a provider codec. Partial previews are not
+/// executable arguments. Neither the model nor an argument named retryOf chooses a target.
+struct Attempts {
+    targets: Vec<RetryTarget> = [],
+    // At most one in-flight call per requested id, even when a provider emits a batch.
+    pending: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    claimed: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+fn Attempts.observe(mut state: Attempts, event: inference.StreamEvent) -> inference.StreamEvent {
+    if event is .ToolCallEnd { key, name, arguments, .. } {
+        let parent: Option<str> = .None
+        let fingerprint: Option<protocol.InputDigest> = .None
+        if arguments is .Some(args) && key.len() <= 512 && !key.trim().is_empty() && !state.pending.contains(key) {
+            fingerprint = tool_digest(name,config_core.object_value(args))
+            if fingerprint is .Some(d) {
+                for t in state.targets {
+                    if !same_input(t.digest,d) || !state.claimed.insert(t.item_id.clone()) { continue }
+                    parent = .Some(t.item_id.clone())
+                    state.pending.insert(key.clone(),t.item_id.clone())
+                    break
+                }
+            }
+        }
+        return .ToolCallEnd { key: key.clone(), name: name.clone(), arguments: arguments.clone(), retry_of: parent, input_digest: fingerprint }
+    }
+    if event is .ToolResult { key, name, result, is_error, denied } && state.pending.remove(key) is .Some(target) {
+        if is_error || denied || failed_call(name,.OutputAvailable,.Some(result.clone())) {
+            let _ = state.claimed.remove(target)
+        }
+    }
+    event.clone()
+}

@@ -1,0 +1,183 @@
+namespace harness
+
+test "tool input SHA-256 matches the sorted Rust envelope, including nested arrays and UTF-8 byte lengths" {
+    assert input_number("1e20") == .Some("100000000000000000000")
+    assert input_number("-2.00") == .Some("-2") && input_number("0.000") == .Some("0") && input_number("-0") == .Some("0")
+    assert input_number("18446744073709551615") == .Some("18446744073709551615")
+    assert input_number("1e21") == .Some("1e+21")
+    assert input_number("1e-8") == .Some("1e-8")
+    assert tool_digest("read",.Null).is_none()
+    assert tool_digest(" ",loose.object([])).is_none()
+    let a = std.json.Value.parse(r#"{"b":1.0,"a":"x"}"#)?
+    let b = std.json.Value.parse(r#"{"a":"x","b":1}"#)?
+    let .Some(first) = tool_digest("read",a) else { assert false; return }
+    assert first.canonical_bytes == 42 && first.value == "3eca5b1859a1931d3a4dba131a9f4ec8e98a37ef2df495a833e84957246e4c6d"
+    assert tool_digest("read",b) is .Some(other) && same_input(first,other)
+    assert tool_digest("write",a) is .Some(write) && !same_input(first,write)
+    let nested = std.json.Value.parse(r#"{"items":[{"c":true,"b":null},["é",1.25,2e0]]}"#)?
+    let .Some(n) = tool_digest("check",nested) else { assert false; return }
+    assert n.canonical_bytes == 73 && n.value == "3f07d270210f0041901ffdf57a70c3b3e72872177296436b0be1db813ab1c1eb"
+}
+
+priv fn retry_request(p: protocol.TurnStartParams, client: str, ids: Vec<str>) -> protocol.TurnStartParams {
+    let x = p.clone()
+    x.input = .Text("Continue from where the previous turn stopped.")
+    x.client_message_id = .Some(client.clone())
+    x.retry = .Some(protocol.RetryOptions { tool_item_ids: ids.clone() })
+    x
+}
+
+priv fn tool_item(job: Job, key: str, name: str, args: str, error: bool, denied: bool = false) -> protocol.TurnItem
+    fails { std.json.Bad } {
+    let arguments = config_core.object_of(std.json.Value.parse(args)?) ?? Map.new<str,std.json.Value>()
+    let projection = inference.TurnProjector.new(job.record.session_id,job.id)
+    let tracker = Attempts { targets: job.retry_targets.clone() }
+    let _ = projection.add(.ToolCallStart { key: key.clone(), name: name.clone() })
+    let input = tracker.observe(.ToolCallEnd { key: key.clone(), name: name.clone(), arguments: .Some(arguments) })
+    let _ = projection.add(input)
+    let result = tracker.observe(.ToolResult {
+        key: key.clone(), name: name.clone(), result: loose.text(if error { "missing" } else { "saved" }),
+        is_error: error, denied,
+    })
+    for n in projection.add(result) {
+        if n is .ItemCompleted(e) { return e.item.clone() }
+    }
+    assert false
+    .Log { id: "missing", line: "missing" }
+}
+
+test "only unresolved calls from this thread are eligible and receipts outlive successful replacements" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-tool-lineage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = local(tmp.path())
+        let p = request(h)?
+        let job = reserve(h,p)?
+        let args = r#"{"filePath":"retry-target.txt"}"#
+        let failed = tool_item(job,"miss","read",args,true)?
+        let ok = tool_item(job,"saved","write",args,false)?
+        let target = failed.id()
+        let .ToolCall { state, input_digest: .Some(d), retry_of, .. } = failed else { assert false; return }
+        assert state is .OutputError && retry_of.is_none()
+        assert d.value == "a89ca6bbe0bade1f08a5a72b9bff26ad68d309cd482b6b9d311f3e279200c2f7"
+        save(h,job,Finished { messages: [], text: "Missing", success: true, items: [failed.clone(),ok.clone()] })?
+        let before = tail(h,p.thread_id)?
+        let invalid_ids: Vec<Vec<str>> = [[],[" "],["unknown"],[ok.id()],[target.clone(),target.clone()],[target.clone(),ok.id()],
+            [target.clone() for _ in 0..17]]
+        for ids in invalid_ids {
+            assert (try reserve(h,retry_request(p,"same",ids))).is_err()
+        }
+        assert (try reserve(h,retry_request(request(h)?,"cross",[target.clone()]))).is_err()
+        let spec = retry_request(p,"retry",[target.clone()])
+        let off = spec.clone()
+        off.tools = .Some(.Nothing)
+        assert (try reserve(h,off)).is_err()
+        assert tail(h,p.thread_id)? == before
+        let next = reserve(h,spec)?
+        assert !next.replay && next.id != job.id
+        assert next.prompt_frames().len() == 2
+        let start = protocol.announce(next.prompt_frames()[1])
+        assert start.contains("cowork.toolRetryTurn") && start.contains("targetItemIds") && start.contains(target)
+        assert reserve(h,spec)?.replay
+        assert (try reserve(h,retry_request(p,"different",[target.clone()]))).is_err()
+        assert (try reserve(h,retry_request(p,"retry",[ok.id()]))).is_err()
+        let other = tool_item(next,"other","read","{}",false)?
+        assert other is .ToolCall { retry_of: .None, .. }
+        let replacement = tool_item(next,"new","read",args,false)?
+        assert replacement is .ToolCall { retry_of: .Some(parent), input_digest: .Some(d2), .. } && parent == target && same_input(d,d2)
+        save(h,next,Finished { messages: [], text: "Read it now", success: true, items: [other,replacement] })?
+        recover(h)?
+        let old = reserve(h,spec)?
+        assert old.replay && old.current_status == "completed" && old.id == next.id
+        assert old.prompt_frames().is_empty()
+        let .TurnStart(reply) = old.reply() else { assert false; return }
+        assert reply.turn.items.len() == 3 && reply.turn.items[0].encode().contains("cowork.toolRetryTurn")
+        assert reply.turn.items[2].encode().contains("retryOf") && reply.turn.items[2].encode().contains(target)
+        assert (try reserve(h,retry_request(p,"again",[target]))).is_err()
+    }
+}
+
+test "interrupted tool retry receipts never authorize another effect, even across the journal and claim boundary" {
+    provide { std.sys.Host,tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-retry-crash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = local(tmp.path())
+        for recorded_success in [true,false] {
+            let p = request(h)?
+            let first = reserve(h,p)?
+            let args = r#"{"filePath":"sample.txt","content":"once"}"#
+            let failure = tool_item(first,"target","write",args,true)?
+            let id = failure.id()
+            save(h,first,Finished { messages: [], text: "", success: true, items: [failure] })?
+            let req = retry_request(p,"reserved",[id.clone()])
+            let running = reserve(h,req)?
+            if recorded_success {
+                let replacement = tool_item(running,"approved","write",args,false)?
+                let n = protocol.Notice.ItemCompleted(protocol.ItemStartedNotice {
+                    thread_id: p.thread_id.clone(), turn_id: .Some(running.id.clone()), item: replacement,
+                })
+                let _ = record(h,p.thread_id,running.id,protocol.announce(n))?
+            }
+            // Simulate the owner dying before the final store revision.
+            recover(h)?
+            let through = tail(h,p.thread_id)?
+            recover(h)?
+            let offline = h.clone()
+            offline.endpoint = .None
+            let prior = reserve(offline,req)?
+            assert prior.replay && prior.id == running.id && prior.current_status == "interrupted"
+            let .TurnStart(answer) = prior.reply() else { assert false; return }
+            assert answer.turn.items[0].encode().contains("cowork.toolRetryTurn")
+            if recorded_success {
+                assert answer.turn.items.len() == 2 && answer.turn.items[1].encode().contains("retryOf")
+            } else { assert answer.turn.items.len() == 1 }
+            assert (try reserve(h,retry_request(p,"fresh-key",[id]))).is_err()
+            assert (try save(h,running,Finished { messages: [], text: "late", success: true })).is_err()
+            assert tail(h,p.thread_id)? == through
+        }
+    }
+}
+
+test "denial and structured failures remain unresolved and a positive result ends matching within a turn" {
+    assert failed_call("Skill",.OutputAvailable,.Some(loose.text("Not found")))
+    assert !failed_call("read",.OutputAvailable,.Some(loose.text("Not found")))
+    assert failed_call("write",.OutputDenied,.None)
+    assert failed_call("write",.OutputAvailable,.Some(loose.object([("ok",loose.flag(false))])))
+    assert failed_call("write",.OutputAvailable,.Some(loose.object([("denied",loose.flag(true))])))
+    assert failed_call("read",.OutputAvailable,.Some(loose.object([("error",.Null)])))
+    assert !failed_call("write",.OutputAvailable,.Some(loose.object([("ok",loose.flag(true))])))
+    let d = tool_digest("read",loose.object([])) ?? { assert false; return }
+    let tracker = Attempts { targets: [RetryTarget { item_id: "old", digest: d.clone() }] }
+    let plain: Map<str,std.json.Value> = Map.new()
+    let model = inference.StreamEvent.ToolCallEnd { key: "x", name: "read", arguments: .Some(plain.clone()),
+        input_digest: .Some(protocol.InputDigest { value: "bad", canonical_bytes: 1 }), retry_of: .Some("invented") }
+    assert tracker.observe(model) is .ToolCallEnd { retry_of: .Some(id), input_digest: .Some(actual), .. } &&
+        id == "old" && same_input(actual,d)
+    assert tracker.observe(.ToolCallEnd { key: "parallel", name: "read", arguments: .Some(plain.clone()) }) is
+        .ToolCallEnd { retry_of: .None, .. }
+    let _ = tracker.observe(.ToolResult { key: "x", name: "read", result: loose.object([("ok",loose.flag(false))]) })
+    assert tracker.observe(.ToolCallEnd { key: "y", name: "read", arguments: .Some(plain.clone()) }) is .ToolCallEnd { retry_of: .Some(_), .. }
+    let _ = tracker.observe(.ToolResult { key: "y", name: "read", result: loose.text("success") })
+    assert tracker.observe(.ToolCallEnd { key: "z", name: "read", arguments: .Some(plain.clone()) }) is .ToolCallEnd { retry_of: .None, .. }
+    let _ = tracker.observe(.ToolCallDelta { key: "raw", name: "read", delta: "{" })
+    assert tracker.observe(.ToolCallEnd { key: "raw", name: "read", input_digest: .Some(d), retry_of: .Some("invented") }) is
+        .ToolCallEnd { input_digest: .None, retry_of: .None, .. }
+}
+
+test "digestless, inconsistent and unfinished items cannot be retry targets" {
+    let args = loose.object([])
+    let .Some(d) = tool_digest("read",args) else { assert false; return }
+    let .Some(mismatch) = tool_digest("write",args) else { assert false; return }
+    for (state,maybe) in [
+        (protocol.ToolCallState.OutputError,Option<protocol.InputDigest>.None),
+        (.OutputDenied,.Some(mismatch.clone())),(.ApprovalRequested,.Some(d.clone())),(.InputAvailable,.Some(d.clone())),
+    ] {
+        let item = protocol.TurnItem.ToolCall {
+            id: "tool", tool_name: "read", state, args: .Some(args.clone()), result: .None, approval: .None,
+            input_digest: maybe.clone(), retry_of: .None,
+        }
+        let h = TurnHistory { turns: [protocol.Turn { id: "finished", status: "completed", items: [item] }], receipts: [] }
+        let request = protocol.RetryOptions { tool_item_ids: ["tool"] }
+        assert (try retry_targets(h,.Some(request))).is_err()
+    }
+}

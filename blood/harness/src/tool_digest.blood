@@ -1,0 +1,75 @@
+/// The client fingerprints the complete input, before policy checks or schema defaults.
+/// Sort every object by UTF-8 key, preserving list order and the bytes of strings.
+namespace harness
+
+priv fn input_number(text: str) -> Option<str> {
+    // Keep 64-bit integers exact. The Rust projector writes integral floats as integers.
+    let integer: Option<u64> = try std.num.parse_u64(text)
+    if integer.is_some() { return .Some(text.clone()) }
+    let negative: Option<i64> = try std.num.parse_i64(text)
+    if negative.is_some() {
+        return .Some(if text == "-0" { "0" } else { text.clone() })
+    }
+    let .Ok(n) = try std.num.parse_f64(text) else { return .None }
+    if !std.f64.is_finite(n) { return .None }
+    if n == 0.0 { return .Some("0") }
+    if n.fract() == 0.0 && n.abs() < 1e21 {
+        let decimal = ""
+        std.text.push_f64_ties_even(mut decimal,n,0)
+        return .Some(decimal)
+    }
+    let raw = std.text.show(n)
+    if raw.ends_with(".0") { return .Some(raw[0..raw.len()-2].clone()) }
+    if (try raw.find("e")) is .Ok(at) && at+1 < raw.len() && raw.byte(at+1) != '-' && raw.byte(at+1) != '+' {
+        return .Some(raw.replace("e","e+"))
+    }
+    .Some(raw)
+}
+
+priv fn canonical_input(v: std.json.Value, mut out: std.bytes.Bytes) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let order = std.BTreeMap.new<str,u64>()
+            for i in 0..keys.len() { order.insert(keys[i].clone(),i) }
+            out.push_byte('{')
+            let first = true
+            for key in order.keys_cloned() {
+                let .Some(i) = order.get_cloned(key) else { return false }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out,key)
+                out.push_byte(':')
+                if !canonical_input(values[i],mut out) { return false }
+            }
+            out.push_byte('}')
+        }
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                if !canonical_input(items[i],mut out) { return false }
+            }
+            out.push_byte(']')
+        }
+        .Number { value } => {
+            let .Some(number) = input_number(value.text) else { return false }
+            out.push_str(number)
+        }
+        .Str { value } => std.json.push_str(mut out,value)
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Null => out.push_str("null")
+    }
+    out.len() <= 8_388_608
+}
+
+fn tool_digest(name: str, args: std.json.Value) -> Option<protocol.InputDigest> {
+    if name.len() > 512 || name.trim() == "" || !args.is_object() || (try tool_core.check_shape(args)).is_err() { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"args":"#)
+    if !canonical_input(args,mut out) { return .None }
+    out.push_str(r#","toolName":"#)
+    std.json.push_str(mut out,name)
+    out.push_byte('}')
+    let value = std.enc.hex_32(std.crypto.sha256(out.view_of()))
+    .Some(protocol.InputDigest { value, canonical_bytes: out.len() })
+}

@@ -139,6 +139,7 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
     // Reservation already committed these notices. Publishing them again through the
     // journal writer would duplicate the user item on every reconnect.
     for n in work.prompt_frames() {
+        if !peer.retry_lineage && n.without_retries().is_none() { continue }
         if !suppressed(peer,n.method()) && !send_text(c,protocol.announce(n)) {
             abandon(home,work,sticky)
             return false

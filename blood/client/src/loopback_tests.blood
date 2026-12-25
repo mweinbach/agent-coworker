@@ -9,6 +9,23 @@ priv fn sideload(mut c: model_http.Caller) -> bool needs { Network } {
         c.answer(200, [], b"file")
         return true
     }
+    if req.path == "/cowork/fs/preview" {
+        let encoded = ""
+        for name in ["chosen & crop.png","truncated","wrong file","wrong size","false type"] {
+            let route = attachment_path("/Example/$name")
+            let .Ok(parts) = try route.split_once("?") else { return false }
+            if req.query != .Some(parts.after.clone()) { continue }
+            std.url.encode_component(mut encoded,if name == "wrong file" { "/Example/injected" } else { "/Example/$name" })
+            let clipped = if name == "truncated" { "1" } else { "0" }
+            let n = if name == "wrong size" { "5" } else { "4" }
+            let mime = if name == "false type" { "text/plain" } else { "application/octet-stream" }
+            c.answer(200,[("Content-Type",mime),("X-Cowork-File-Path",encoded),("X-Cowork-Truncated",clipped),
+                ("X-Cowork-File-Size",n),("X-Cowork-Byte-Length","4")],b"\xff\0\x84\x01")
+            return true
+        }
+        c.answer(404,[],b"untrusted content")
+        return true
+    }
     let .Some(key) = req.header("sec-websocket-key") else { return false }
     if req.header("sec-websocket-protocol") != .Some(protocol.WEBSOCKET_SUBPROTOCOL) { return false }
     if !c.upgrade(http.websocket_accept_key(key),true) { return false }
@@ -52,7 +69,16 @@ priv fn mock_live(w: Worker) -> bool needs { std.sys.Clock } {
     if !done.contains("turn/completed") { return false }
     if !w.fetch("f1","/cowork/fs/read?path=foo") { return false }
     let .Some(.File { id, status, body }) = w.wait(6_000) else { return false }
-    id == "f1" && status == 200 && std.text.from_utf8_lossy(body) == "file"
+    if id != "f1" || status != 200 || std.text.from_utf8_lossy(body) != "file" { return false }
+    for (name,want) in [("chosen & crop.png",200u16),("truncated",413),("wrong file",409),("wrong size",409),("false type",409),("missing",404)] {
+        if !w.fetch("attachment",attachment_path("/Example/$name")) { return false }
+        let .Some(.File { id, status, body }) = w.wait(6_000) else { return false }
+        if id != "attachment" || status != want { return false }
+        if want == 200 {
+            if body != [255,0,132,1] { return false }
+        } else if !body.is_empty() { return false }
+    }
+    true
 }
 
 test "live websocket authentication, handshake, crossed questions, read timeout and HTTP workspace" {

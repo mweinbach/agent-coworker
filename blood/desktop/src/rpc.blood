@@ -41,7 +41,9 @@ fn State.closed(mut s: State, reason: str) {
     s.providers.clear()
     s.provider_state.clear()
     s.choices.clear()
+    s.cancel_attachment_send()
     s.pending.clear()
+    s.chat_range.seeking = .None
     s.effects.clear()
     s.starting = false
     s.clear_decisions()
@@ -54,9 +56,7 @@ fn State.closed(mut s: State, reason: str) {
 }
 
 fn State.refresh(mut s: State) {
-    if s.link != .Open { return }
-    s.list_generation += 1
-    let _ = s.issue("thread/list",loose.object([("limit",number(200))]),"","${s.list_generation}")
+    s.history_page(s.chat_range.start)
 }
 
 fn State.study_models(mut s: State) {
@@ -75,12 +75,22 @@ fn State.load(mut s: State, id: str) {
 fn State.send(mut s: State) {
     if !s.has_draft_content() && s.attachments.is_empty() { return }
     if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
-    if s.link != .Open || s.waiting || s.starting || s.loading || s.prompt.is_some() || s.running != "" { return }
+    if s.link != .Open || s.waiting || s.starting || s.loading || s.prompt.is_some() || s.running != "" || s.reconnect { return }
     if s.message_length() > MAX_DRAFT_BYTES { s.error = "Keep your message under 256 KiB."; return }
+    if s.attachments.len() > 8 || s.attachments.any({ file => attachment_name(s.root,file).is_none() }) {
+        s.error = "Choose up to eight files from this workspace."
+        return
+    }
     s.error = ""
     s.info = ""
     s.screen = .Chat
+    // A transport retry must reuse the prepared parts and any upload receipts.
+    if s.upload.scope != s.draft_key() || s.sending_files != s.attachments {
+        s.upload = Attachments { scope: s.draft_key() }
+    }
+    s.sending_tools = s.tools
     s.sending_text = s.draft_text()
+    if !s.attachments.is_empty() { s.upload.inline_limit = inline_allowance(s.sending_text) }
     s.sending_files = s.attachments.clone()
     s.sent_refs = if s.tools { s.references.clone() } else { [] }
     if s.active == "" {
@@ -91,19 +101,20 @@ fn State.send(mut s: State) {
         if s.start_token == "" && s.launch != "" { s.start_token = "desktop-${s.launch}-${s.serial + 1}" }
         if s.start_token != "" { o.push("creationKey",loose.text(s.start_token)) }
         s.starting = s.issue("thread/start",o.finish(),"","")
+        if s.starting && !s.sending_files.is_empty() { s.upload.request = "desktop-${s.serial}" }
     } else { s.start_turn() }
 }
 
 fn State.start_turn(mut s: State) {
-    if s.active == "" || s.waiting || s.running != "" { return }
+    if s.active == "" || s.waiting || s.running != "" || s.reconnect { return }
+    if s.upload.parts.len() < s.sending_files.len() { s.read_attachment(); return }
     let o = std.json.object()
     o.push("threadId",loose.text(s.active))
-    // Retry the same logical message after a transport error without repeating
-    // a tool call. A changed draft or set of files is a different message.
-    let parts: Vec<std.json.Value> = [loose.object([("type",loose.text("text")),("text",loose.text(s.sending_text))])]
-    for file in s.sending_files {
-        parts.push(loose.object([("type",loose.text("file")),("path",loose.text(file))]))
+    let parts: Vec<std.json.Value> = []
+    if s.sending_text != "" || s.sending_files.is_empty() {
+        parts.push(loose.object([("type",loose.text("text")),("text",loose.text(s.sending_text))]))
     }
+    for file in s.upload.parts { parts.push(file.clone()) }
     o.push("input",loose.list(parts))
     if !s.sent_refs.is_empty() {
         let refs: Vec<std.json.Value> = []
@@ -112,9 +123,10 @@ fn State.start_turn(mut s: State) {
         }
         o.push("references",loose.list(refs))
     }
-    if !s.tools { o.push("tools",loose.text("none")) }
+    if !s.sending_tools { o.push("tools",loose.text("none")) }
     let args = o.finish()
-    let fingerprint = args.encode()
+    // Keep media out of retry metadata. Include every byte in the identity.
+    let fingerprint = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(args.encode())))
     if s.retry_payload != fingerprint {
         s.retry_id = "desktop-${s.launch}-${s.serial + 1}"
         s.retry_payload = fingerprint
@@ -124,14 +136,17 @@ fn State.start_turn(mut s: State) {
     body.push("clientMessageId",loose.text(s.retry_id))
     body.push("input",get(args,"input"))
     if !s.sent_refs.is_empty() { body.push("references",get(args,"references")) }
-    if !s.tools { body.push("tools",loose.text("none")) }
+    if !s.sending_tools { body.push("tools",loose.text("none")) }
     let thread = s.active.clone()
     s.waiting = s.issue("turn/start",body.finish(),thread,"")
 }
 
 fn State.retry(mut s: State) {
-    if !s.has_draft_content() {
-        if s.sending_text != "" { s.set_draft(s.sending_text) } else {
+    if s.waiting || s.starting || s.running != "" || s.loading { return }
+    if !s.has_draft_content() && s.attachments.is_empty() {
+        if s.upload.scope == s.draft_key() && !s.sending_files.is_empty() {
+            s.restore_failed_attachments()
+        } else if s.sending_text != "" { s.set_draft(s.sending_text) } else {
             let n = s.feed.rows.len()
             for i in 0..n {
                 let row = s.feed.rows[n-i-1]
@@ -143,6 +158,7 @@ fn State.retry(mut s: State) {
 }
 
 fn State.interrupt(mut s: State) {
+    if s.upload.request != "" { s.cancel_attachment_send(); return }
     if s.running == "" || s.active == "" { return }
     let p = loose.object([("threadId",loose.text(s.active)),("turnId",loose.text(s.running))])
     let id = s.active.clone()
@@ -191,6 +207,7 @@ fn State.receive(mut s: State, raw: str) {
     let frame = client.decode(raw) catch { client.Error { .. } => { s.error = "Could not read a server message."; return } }
     match move frame {
         .Answer { id: .Text(id), answer } => {
+            if id.starts_with("desktop-attachment-") { return }
             let .Some(request) = s.pending.remove(id) else {
                 if answer is .Err(e) { s.decision_error(.Text(id.clone()),e) }
                 return
@@ -207,15 +224,31 @@ fn State.receive(mut s: State, raw: str) {
 }
 
 fn State.failed(mut s: State, p: Pending, message: str) {
+    if p.method == UPLOAD_METHOD {
+        if s.take_attachment_request(p) { s.error = "The workspace could not stage the attachment. Retry or remove the file." }
+        return
+    }
+    if p.method == "thread/list" {
+        if p.value != "${s.list_generation}" { return }
+        s.chat_range.seeking = .None
+    }
     if p.method == "thread/unsubscribe" { return }
     if p.thread != "" && p.thread != s.active { return }
     if p.method == "thread/read" && p.stamp == s.generation { s.loading = false }
-    if p.method == "thread/start" { s.starting = false }
+    if p.method == "thread/start" {
+        s.starting = false
+        s.upload.request = ""
+        if !s.sending_files.is_empty() { s.error = "Could not create the chat. Your draft is still here."; return }
+    }
     if p.method == "turn/start" {
         s.waiting = false
         s.running = ""
         s.retry_id = ""
         s.retry_payload = ""
+        if !s.sending_files.is_empty() {
+            s.error = "Could not send the attachments. Your draft is still here. Check the files and retry."
+            return
+        }
     }
     if resource_method(p.method) { s.resource_failed(p); return }
     if extension_method(p.method) {
@@ -232,23 +265,19 @@ fn State.failed(mut s: State, p: Pending, message: str) {
 }
 
 fn State.result(mut s: State, p: Pending, v: std.json.Value) {
+    if p.method == UPLOAD_METHOD { s.attachment_uploaded(p,get(v,"event")); return }
     if resource_method(p.method) { s.resource_result(p,v); return }
     if extension_method(p.method) { s.extension_result(p,v); return }
     if p.thread != "" && p.thread != s.active { return }
     if p.thread != "" && p.stamp != s.generation { return }
     match p.method {
-        "thread/list" => {
-            if p.value != "${s.list_generation}" { return }
-            let .List { items } = get(v,"threads") else { s.error = "Chat list unavailable."; return }
-            let rows: Vec<Chat> = []
-            for i in 0..std.num.min(200,items.len()) {
-                if parse_chat(items[i]) is .Some(row) { rows.push(row) }
-            }
-            s.chats = move rows
-        }
+        "thread/list" => s.listed(p,v)
         "thread/start" | "thread/fork" => {
+            if p.stamp != s.generation || s.reconnect || (p.method == "thread/fork" && (s.waiting || s.running != "")) { return }
             s.starting = false
+            s.upload.request = ""
             let .Some(row) = parse_chat(get(v,"thread")) else { s.error = "Missing chat identifier."; return }
+            if p.method == "thread/fork" && !s.remember_draft() { return }
             s.store_chat(row)
             s.active = row.id.clone()
             s.title = row.title.clone()
@@ -258,7 +287,14 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
             s.feed = Feed {}
             s.start_token = ""
             s.screen = .Chat
-            if p.method == "thread/start" { s.start_turn() } else { s.load(row.id) }
+            if p.method == "thread/start" {
+                s.upload.scope = s.draft_key()
+                s.start_turn()
+            } else {
+                s.reset_send()
+                s.restore_draft()
+                s.load(row.id)
+            }
         }
         "thread/read" => {
             s.loading = false
@@ -284,23 +320,29 @@ fn State.result(mut s: State, p: Pending, v: std.json.Value) {
         }
         "turn/start" => {
             s.waiting = false
+            let turn = get(v,"turn")
+            let id = string(turn,"id")
+            if id.trim().is_empty() || id.len() > 1024 {
+                s.error = "Could not confirm delivery. Check your chat before retrying."
+                return
+            }
+            s.upload.turn = id.clone()
             if s.draft_text() == s.sending_text && s.attachments == s.sending_files && s.references == s.sent_refs {
                 s.set_draft("")
                 s.attachments.clear()
                 s.references.clear()
             }
-            let turn = get(v,"turn")
             let token = s.retry_id.clone()
             s.retry_id = ""
             s.retry_payload = ""
-            let id = string(turn,"id")
             if get(v,"replayed").as_bool() == .Some(true) && string(turn,"status") != "inProgress" {
                 s.running = ""
+                if string(turn,"status") == "failed" { s.restore_failed_attachments() }
+                else { s.upload = Attachments {} }
                 s.load(p.thread)
             } else {
                 s.running = id.clone()
-                let links = std.text.join(s.sending_files,"\n")
-                let body = if links == "" { s.sending_text.clone() } else { "${s.sending_text}\n$links" }
+                let body = attachment_note(s.sending_text,s.sending_files.view_of())
                 s.feed.record(id,token,.User,"You",body,"",true)
                 s.feed.follow = true
                 s.feed.settle()
@@ -336,7 +378,7 @@ fn State.store_chat(mut s: State, chat: Chat) {
     for i in 0..s.chats.len() {
         if s.chats[i].id == chat.id { s.chats[i] = chat.clone(); return }
     }
-    if s.chats.len() < 200 { s.chats.push(chat.clone()) }
+    if s.chat_range.start == 0 && s.chats.len() < HISTORY_PAGE { s.chats.push(chat.clone()) }
 }
 
 fn State.event(mut s: State, method: str, p: std.json.Value) {
@@ -352,7 +394,7 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
         "turn/completed" => {
             let result = get(p,"turn")
             let id = string(result,"id")
-            if id == "" || (s.running != "" && id != s.running) { return }
+            if id == "" || (s.running != "" && id != s.running) || s.upload.request != "" { return }
             s.running = ""
             if s.notify && s.screen != .Chat { s.effects.push(.Notify) }
             s.waiting = false
@@ -360,6 +402,10 @@ fn State.event(mut s: State, method: str, p: std.json.Value) {
             let status = string(result,"status")
             if status == "failed" { s.error = "Turn failed. You can edit and try again." }
             if status == "interrupted" { s.info = "Stopped." }
+            if s.upload.turn == id {
+                if status == "failed" { s.restore_failed_attachments() }
+                else { s.upload = Attachments {} }
+            }
             s.refresh()
         }
         "item/started" | "item/completed" => {

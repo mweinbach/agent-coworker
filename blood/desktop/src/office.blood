@@ -25,6 +25,7 @@ struct Document {
     fields: Vec<Part> = [],
     edits: std.BTreeMap<u64,str> = std.BTreeMap.new(),
     page: u64 = 0, pages: u64 = 1, zoom: i32 = 100,
+    layout: Option<OfficeView> = .None,
     picked: Option<u64> = .None,
     dirty: bool = false,
     body: str = "",

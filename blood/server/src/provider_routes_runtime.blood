@@ -129,19 +129,7 @@ fn studio_status(home: harness.Home, profile: harness.Profile) -> sign_in.LocalS
 fn profile_capabilities(
     home: harness.Home, profile: harness.Profile, paths: config.CoworkPaths, p: protocol.ProviderCapabilitiesCheckParams,
 ) -> protocol.ProviderCapabilitiesCheckResult needs { ProviderEffects } fails { protocol.Fault } {
-    let args = p.clone()
-    let base = home.clone()
-    if p.thread_id is .Some(thread_id) {
-        if thread_id.len() > 128 || thread_id.trim() == "" { fail harness.invalid("Invalid thread id.") }
-        let read = protocol.ThreadReadParams { thread_id: thread_id.clone(), include_turns: .Some(false) }
-        let .ThreadRead(snapshot) = harness.route(home, .ThreadRead(read))? else { fail provider_failed() }
-        let chosen = protocol.ProviderId.parse(snapshot.thread.model_provider) ?? fail provider_failed()
-        if chosen != home.provider { base.endpoint = .None }
-        base.provider = chosen
-        base.model = snapshot.thread.model.clone()
-        args.thread_id = .None
-    }
-    let result = offline_capabilities(base, args)?
+    let result = offline_capabilities(home, p)?
     // Do not even look up a key when the RPC supplied a URL. Report static facts for that URL.
     if p.base_url.is_some() || p.refresh != .Some(true) { return result }
     let provider = protocol.ProviderId.parse(result.provider) ?? fail harness.invalid("Unknown provider.")

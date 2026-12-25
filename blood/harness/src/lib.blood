@@ -1,5 +1,8 @@
 /// The owner of session state. Wire framing and listening sockets belong to server.
 /// Different from Rust on purpose:
+/// - A launch-time grant enables model memory. Without one, even a full local tool
+///   catalog cannot read, inject or automatically save private notes. A granted
+///   workspace may select its memory format but cannot relax the host's review policy.
 /// - A development profile has one workspace. The process explicitly enables each provider.
 ///   No shell, project, RPC option or inherited login decides where a saved key goes. Only
 ///   the bundled public address can receive one. Local test servers get a synthetic key.
@@ -7,6 +10,13 @@
 ///   a side effect of a turn. Claude Code uses only the user's own sign-in inside that app.
 /// - Model changes retain the transcript, usage and turn receipts. Provider continuations
 ///   belong to one model at one address and expire on a change of model or settings.
+/// - Tool retries use committed, typed turn items in this thread. A missing digest or
+///   incomplete claim cannot supply arguments or an approval. The model must make a new
+///   call under current host policy. Matching an input only labels its relationship.
+///   An interrupted replacement with an unknown outcome closes its lineage, since its
+///   effect may have succeeded before the process could record the result. Only finalized
+///   provider calls with complete inputs get a digest. Streaming previews and nested host
+///   activity without a final argument object cannot become targets.
 /// Only the initiating socket may answer a tool request. Reattachment projects at most
 /// 16 MiB in a single suffix and keeps committed turns that predate the journal.
 /// Clients cannot supply the root of the store.
@@ -28,6 +38,7 @@ pub struct Home {
     pub enable_mcp: bool = false,
     /// A process grant. Workspace files and model requests cannot opt themselves in.
     pub local_tools: bool = false,
+    pub memory: MemoryPolicy = .Off,
     /// The exact spelling supplied at startup, for a supervisor using /tmp on macOS.
     pub launch_path: Option<str> = .None,
 }

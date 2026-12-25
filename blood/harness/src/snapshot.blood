@@ -44,8 +44,8 @@ fn settings_config(home: Home) -> protocol.SessionConfig fails { protocol.Fault 
     config.observability_enabled = .Some(false)
     config.backups_enabled = .Some(config.backups_enabled ?? false)
     config.default_backups_enabled = config.backups_enabled
-    config.enable_memory = .Some(false)
-    config.memory_require_approval = .Some(true)
+    config.enable_memory = .Some(home.memory.enabled())
+    config.memory_require_approval = .Some(home.memory.approval())
     config.advanced_memory = .Some(config.advanced_memory ?? false)
     config.skill_improvement_enabled = .Some(config.skill_improvement_enabled ?? false)
     config.max_steps = .Some(home.max_steps)
@@ -62,7 +62,7 @@ fn workspace_state(home: Home) -> protocol.SessionStateReadResult fails { protoc
         output_directory: .None, uploads_directory: .None,
     }
     let settings = protocol.SessionSettingsNotice {
-        session_id: id.clone(), enable_mcp: home.enable_mcp, enable_memory: false, memory_require_approval: true,
+        session_id: id.clone(), enable_mcp: home.enable_mcp, enable_memory: home.memory.enabled(), memory_require_approval: home.memory.approval(),
     }
     let config = settings_config(home)?
     protocol.SessionStateReadResult { events: [

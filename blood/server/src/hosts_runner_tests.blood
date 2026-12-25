@@ -122,3 +122,36 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         }
     }
 }
+
+test "the host tool grant and the displayed memory policy agree even when the full catalog is present" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("history-grant")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = config.canonicalize(tmp.path())
+        let home = harness.Home {
+            cwd: config.join(path,"work"), root: config.join(path,".cowork"),
+            provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:9/v1"),
+        }
+        std.sys.Fs.make_dir_all(home.cwd)?
+        std.sys.Fs.make_dir_all(home.root)?
+        let job = hosted_job(home)?
+        job.no_tools = false
+        let base = runtimes.Setup.of_host(home.root,runtime_env(std.sys.EnvMap.empty()))
+        for all in [true,false] {
+            home.local_tools = all
+            for grant in [harness.MemoryPolicy.Off,.Review,.Automatic] {
+                home.memory = grant
+                let allow = access_for_turn(home,job,base)?
+                assert allow.ctx.enable_memory == (grant != .Off)
+                assert allow.ctx.memory_require_approval == (grant != .Automatic)
+                if !all {
+                    let .Some(list) = allow.ctx.allowed_tools else { assert false; return }
+                    assert list.contains("memory") == (grant != .Off)
+                    assert !list.contains("shell")
+                }
+            }
+        }
+        job.no_tools = true
+        assert !access_for_turn(home,job,base)?.ctx.enable_memory
+    }
+}

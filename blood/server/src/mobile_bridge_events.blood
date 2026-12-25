@@ -108,10 +108,11 @@ fn MobileDevice.send(mut d: MobileDevice, frame: str) -> bool {
     }
     if request {
         if !d.grants.server_requests || !d.grants.conversations { return true }
-    } else if suppressed(d.peer,method) { return true }
+    }
     // SSE frames contain exactly one data line, even for externally formatted JSON.
     let raw = if frame.contains("\n") || frame.contains("\r") { v.encode() } else { frame.clone() }
-    d.out.put(raw,method == "item/agentMessage/delta" || method == "item/reasoning/delta")
+    let shown = if request { raw } else { visible_frame(d.peer,method,v,raw) ?? return true }
+    d.out.put(shown,method == "item/agentMessage/delta" || method == "item/reasoning/delta")
 }
 
 fn MobileDevice.next(mut d: MobileDevice, now: u64) -> Option<str> {
@@ -164,7 +165,7 @@ priv fn MobileBridge.reader(b: MobileBridge, stream: MobileStream) -> Option<Mob
     // open office editors, response bodies or turn state.
     let view = Peer {
         seen: d.peer.seen, watches: d.peer.watches.clone(), active: d.peer.active.clone(), ready: true,
-        muted: d.peer.muted.clone(), agent_owner: d.peer.agent_owner.clone(),
+        muted: d.peer.muted.clone(), agent_owner: d.peer.agent_owner.clone(), retry_lineage: d.peer.retry_lineage,
     }
     .Some(MobileRead { peer: view, revision: d.revision })
 }

@@ -35,6 +35,33 @@ priv fn isolated_env(dir: str, server: str, port: u16) -> std.sys.EnvMap fails {
         ("COWORK_DISABLE_RUNTIME","1"),("COWORK_RUNTIME_ALLOW_NETWORK","0"),("COWORK_MODELS_DEV_REFRESH","0"),("OPENAI_BASE_URL","http://127.0.0.1:$port/v1")])?
 }
 
+test "tool calling commands patch a saved thread and check its capabilities offline after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let params = capability_params("/work","active",true)
+        let .ProviderCapabilitiesCheck(check) = protocol.Request.of("cowork/provider/capabilities/check",.Some(params))? else { assert false; return }
+        assert check.cwd == .Some("/work") && check.thread_id == .Some("active") && check.refresh == .Some(true)
+        assert check.strategy.is_none() && check.provider.is_none() && check.model.is_none()
+        let .Some(server) = std.sys.Env.var("COWORK_TEST_SERVER_BINARY") else { return }
+        let scratch = std.test.TempDir.new()?
+        defer scratch.close_quiet()
+        let home = scratch.join("private home")?
+        let cwd = scratch.join("workspace")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cwd)?
+        // This script never starts a turn. No model needs to listen, even for a refresh.
+        provide { std.sys.Env.Fixed(isolated_env(home,server,1)?), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("/model local-fixture\n/code-mode on\n/tool-search off\n/tool-calling strategy harness\n/restart\n/tool-calling check refresh\n/exit\n")
+            assert run_cli(["--dir",cwd.clone()]) == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("code-mode set to on") && out.contains("tool-search set to off")
+            assert out.contains("Tool calling strategy set to harness") && out.contains("Restarting server")
+            assert out.contains("Endpoint capabilities (openai / local-fixture, strategy=harness)")
+            assert out.contains("toolSearch=harness, codeExecution=harness, source=staticClassifier")
+        }
+    }
+}
+
 test "an isolated server streams a one-shot turn through the CLI and loads persisted history" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let empty = isolated_env("/tmp/test","/test",1234)?

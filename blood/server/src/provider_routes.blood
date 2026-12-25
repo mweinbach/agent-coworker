@@ -23,8 +23,9 @@ fn provider_route(home: harness.Home, request: protocol.Request, id: str) -> Opt
     offline_provider_route(home, request, id)?
 }
 
-/// These reads have no filesystem, environment, process or network effects, including refresh.
-fn offline_provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { std.sys.Clock } fails { protocol.Fault } {
+/// Capability checks can read local settings. No offline request starts a program, reads
+/// credentials, or contacts a provider, even with refresh.
+fn offline_provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { harness.Disk } fails { protocol.Fault } {
     match request {
         .ProviderCatalogRead(p) => {
             harness.check_scope(home, p.cwd)?
@@ -110,24 +111,29 @@ priv fn offline_runtime() -> protocol.CodexStatus {
 }
 
 /// Only static information. A client-supplied URL is classified as text and never contacted.
-priv fn offline_capabilities(home: harness.Home, p: protocol.ProviderCapabilitiesCheckParams) -> protocol.ProviderCapabilitiesCheckResult fails { protocol.Fault } {
+fn offline_capabilities(home: harness.Home, p: protocol.ProviderCapabilitiesCheckParams) -> protocol.ProviderCapabilitiesCheckResult needs { harness.Disk } fails { protocol.Fault } {
     harness.check_scope(home, p.cwd)?
-    if p.thread_id.is_some() { fail harness.invalid("Thread-specific capability checks are unavailable.") }
     if p.provider is .Some(name) && name.len() > 64 { fail harness.invalid("Provider name too long.") }
     if p.model is .Some(name) && name.len() > 512 { fail harness.invalid("Model name too long.") }
     if p.base_url is .Some(url) && url.len() > 2048 { fail harness.invalid("Endpoint URL too long.") }
     let specs = provider_specs()?
-    let provider = home.provider
+    let (selected,selected_model,inherited) = harness.tool_calling_target(home,p.thread_id)?
+    let provider = selected
     if p.provider is .Some(name) && name.trim() != "" {
         provider = protocol.ProviderId.parse(name) ?? fail harness.invalid("Unknown provider")
     }
     let spec = specs.of(provider)
     let model = if p.model is .Some(m) && m.trim() != "" { m.trim() }
-        else if provider == home.provider { home.model.clone() }
+        else if provider == selected { selected_model }
         else { spec.default_model.clone() }
-    let strategy = p.strategy ?? .Auto
+    let strategy = p.strategy ?? inherited
     let url = config_core.non_empty(p.base_url ?? "")
     if url.is_none() && provider == home.provider { url = home.endpoint.clone() }
+    if url.is_none() && home.profile is .Some(profile) {
+        for entry in profile.loopback {
+            if entry.provider == provider { url = .Some(entry.endpoint.clone()); break }
+        }
+    }
     let endpoint = inference.Endpoint.of(spec, url, model)
     let capabilities = inference.KnownEndpoints.new().report(endpoint, strategy, 0)
     protocol.ProviderCapabilitiesCheckResult { provider: provider.text(), model, strategy, capabilities }

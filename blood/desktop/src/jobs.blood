@@ -1,6 +1,6 @@
 /// A bounded second worker owns Office parsing, image decoding and GenUI evaluation.
 /// Neither the sidecar socket nor the native run loop waits on these operations.
-/// The worker has the monotonic clock service only. Its inputs are untrusted bytes.
+/// The worker has the clock service only. Its inputs are untrusted bytes.
 namespace desktop
 
 enum Work {
@@ -9,26 +9,38 @@ enum Work {
     Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
 }
 
+/// A page request is a snapshot of the latest view selection. Ordinary jobs
+/// like export still run even if the user switches views before the next pump.
+enum WorkerInput { Job(Work), Page(OfficeRequest) }
+
 enum Completion {
+    Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
     Generated { stamp: u64, result: Result<Widget,FileError> },
 }
 
-fn background(work: std.sync.Channel<Work>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
+fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>) needs { std.sys.Clock } {
     provide { SafeSvg } {
         let guard = visualization.RunawayGuard.new()
         while true {
             let .Ok(w) = try work.recv() else { return }
             let task = match move w {
-                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
-                .Inspect { stamp, path, bytes } => {
-                    let result = try inspect_asset(path,move bytes)
-                    Completion.Document { stamp, result }
+                .Page(request) => {
+                    // Supply the print header's date and time outside the pure renderer.
+                    let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
+                    finish_page(move request,workbooks.Clock { seconds })
                 }
-                .Generate { stamp, source, dark, state, event } => {
-                    let result = try evaluate_ui(source,dark,state,event,mut guard)
-                    Completion.Generated { stamp, result }
+                .Job(job) => match move job {
+                    .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
+                    .Inspect { stamp, path, bytes } => {
+                        let result = try inspect_asset(path,move bytes)
+                        Completion.Document { stamp, result }
+                    }
+                    .Generate { stamp, source, dark, state, event } => {
+                        let result = try evaluate_ui(source,dark,state,event,mut guard)
+                        Completion.Generated { stamp, result }
+                    }
                 }
             }
             if results.send(move task).is_err() { return }
@@ -38,6 +50,7 @@ fn background(work: std.sync.Channel<Work>, results: std.sync.Channel<Completion
 
 fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
+        .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }
             s.browser.busy = false
@@ -72,17 +85,23 @@ fn State.accept_job(mut s: State, move job: Completion) {
     }
 }
 
-fn State.start_jobs(mut s: State, requests: std.sync.Channel<Work>) {
+fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
     let queued = std.mem.take(mut s.work)
     // Work entries can own MiB of untrusted document bytes. Move the bounded
     // queue to the worker instead of cloning each file on the event thread.
     for task in move queued {
-        let .Err(e) = requests.try_send(move task) else { continue }
-        let task = match move e { .Full { item } | .Closed { item } => move item }
+        let .Err(e) = requests.try_send(.Job(move task)) else { continue }
+        let .Job(task) = match move e { .Full { item } | .Closed { item } => move item } else { continue }
         match move task {
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
             .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
+        }
+    }
+    if s.preview.take_page_request() is .Some(request) {
+        let stamp = request.stamp
+        if requests.try_send(.Page(move request)).is_err() {
+            s.preview.receive_page(stamp,.Err(FileError { message: "The document worker is busy. Try again in a moment." }))
         }
     }
 }
@@ -108,7 +127,8 @@ fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
     }
     if s.preview.image is .Some(pic) {
         let image = win.replace_image(s.texture,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
-        if image.is_none() { s.error = "Could not upload the image." }
+        if image.is_none() && s.preview.layout.is_some() { s.preview.page_error("The window couldn't display this page.") }
+        else if image.is_none() { s.error = "Could not upload the image." }
         else { s.preview.image_id = image; s.texture = image }
         s.preview.image = .None
     }

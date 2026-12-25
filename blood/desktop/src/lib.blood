@@ -1,6 +1,8 @@
 /// Native Cowork using Blood's ui and the same WebSocket protocol as Rune.
 /// This window has one workspace connection. Changing folders starts another server.
 /// Scenes share the live draw and event handlers and never start or attach to a server.
+/// Office page preview is a read-only snapshot. The block and cell editors
+/// keep their own selection, navigation, formulas and unsaved changes.
 /// Durable Task mode is intentionally absent.
 namespace desktop
 
@@ -36,7 +38,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
         let key = args[i]
         i += 1
         if key is "--help" | "-h" {
-            std.sys.Stdio.eprintln("Usage  cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH] [--allow-phone-relay NAME=HOST]\n       [--allow-provider-settings] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_PATH] [--enable-tools] [--enable-mcp]\n       cowork-desktop --scene NAME [--theme light|dark] [--size WxH] [--snap out.png] [--tree out.json]")
+            std.sys.Stdio.eprintln("Usage  cowork-desktop [--dir ABSOLUTE_PATH] [--quick-chat | --utility | --thread ID] [--home DEV_HOME] [--server ABSOLUTE_PATH] [--allow-phone-relay NAME=HOST]\n       [--allow-provider-settings] [--enable-provider NAME] [--provider-program NAME=ABSOLUTE_PATH] [--enable-tools] [--memory off|review|auto] [--enable-mcp]\n       cowork-desktop --scene NAME [--theme light|dark] [--size WxH] [--snap out.png] [--tree out.json]")
             return 0
         }
         let next = startup.read(args,i-1) catch { client.Error { message } => { std.sys.Stdio.eprintln(message); return 2 } }
@@ -115,7 +117,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             server: s.server.clone(), mobile_host: phone.clone(), startup: startup.clone(),
             relay: if client.Relay.matches(s.phone_relay,phone) { s.phone_relay.clone() } else { .None },
         }
-        let inputs = std.sync.Channel.new<Work>(2)
+        let inputs = std.sync.Channel.new<WorkerInput>(2)
         let results = std.sync.Channel.new<Completion>(2)
         defer inputs.release()
         defer results.release()
@@ -123,10 +125,10 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
             let processor = fork { background(inputs,results) }
             let io = fork { worker.run(options) }
             while !s.quit && !s.reconnect {
-                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
+                r.set_idle_wait_ms(if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 } else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 })
                 if !r.next(mut s, shell, window, update) { s.quit = true; break }
                 let dirty = s.pump(worker)
-                if !s.work.is_empty() { s.start_jobs(inputs) }
+                if !s.work.is_empty() || s.preview.page_requested() { s.start_jobs(inputs) }
                 let complete = s.finish_jobs(results)
                 let reflow = false
                 s.feed.settle()

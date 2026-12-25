@@ -20,7 +20,15 @@ install_ref="${BLOOD_VERSION:+v$BLOOD_VERSION}"
 install_ref="${install_ref:-HEAD}"
 curl -fsSL --retry 3 -o "$tmp/install.sh" \
   "https://raw.githubusercontent.com/anomalyco/blood/$install_ref/tools/install/install.sh"
-sh "$tmp/install.sh" --root "$root"
+if ! sh "$tmp/install.sh" --root "$root"; then
+  [ -z "${BLOOD_VERSION:-}" ] || exit 1
+  # Cloud sandboxes refuse the releases API that the installer asks for the latest version. Git tags still work.
+  latest="$(git ls-remote --tags --refs https://github.com/anomalyco/blood.git |
+    sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
+  [ -n "$latest" ] || { echo "Could not find the latest Blood version" >&2; exit 1; }
+  echo "Trying Blood $latest, the newest git tag" >&2
+  sh "$tmp/install.sh" --version "$latest" --root "$root"
+fi
 version="$("$root/default/blood" --version | awk 'NR == 1 { print $2 }')"
 if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
   echo "Unexpected blood version string: $version" >&2

@@ -20,6 +20,8 @@ struct Chrome {
     /// The chats of folders that were open before. The server only knows those of the open one.
     elsewhere: std.BTreeMap<str,Vec<Chat>> = std.BTreeMap.new(),
     toasts: Vec<Toast> = [],
+    /// How much of the bottom of the window the composer and an open question take. Notices lie above it.
+    foot: f32 = 0.0,
     sheet: Sheet = .None,
     /// The folder that the search looks in, where "" is the chats without one.
     scope: Option<str> = .None,
@@ -233,11 +235,27 @@ fn seconds_of(stamp: str) -> u64 {
     (t.ns/1_000_000_000).to_u64()
 }
 
+/// Keeps where the composer begins. Says whether notices that show have to move.
+fn State.foot_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let shell = in_window("shell")
+    let chat = shell.child("main").child("chat")
+    let foot: f32 = 0.0
+    if scene.rect_of(shell) is .Some(all) {
+        // The question goes last: in a low window it may leave too little room above itself.
+        for name in ["composer","decision"] {
+            if scene.rect_of(chat.child(name)) is .Some(r) && all.y+all.h-r.y <= 0.7*all.h { foot = std.num.max(foot,all.y+all.h-r.y) }
+        }
+    }
+    if std.f32.abs(foot-s.chrome.foot) < 0.5 { return false }
+    s.chrome.foot = foot
+    s.shows_toasts() && (s.error != "" || s.info != "") || !s.chrome.toasts.is_empty() || s.opening.is_shown
+}
+
 /// The notices, newest at the bottom.
 fn toast_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
     let plain = s.shows_toasts() && (s.error != "" || s.info != "")
     if s.chrome.toasts.is_empty() && !plain && !s.opening.is_shown { return }
-    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+    v.col("toasts",ui.Box { h: .Fill, style: layer(mut v,false), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: if s.chrome.foot > 0.0 { s.chrome.foot+8.0 } else { 16.0 }, ..ui.Insets.all(16.0) } }) { mut v =>
         for i in 0..s.chrome.toasts.len() { toast_card(s.chrome.toasts[i],mut v,p) }
         if s.opening.is_shown { opening_card(s.opening,mut v,p) }
         if plain { message_card(s,mut v,p) }

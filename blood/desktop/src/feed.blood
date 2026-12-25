@@ -411,6 +411,7 @@ fn State.measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let docked = in_window("shell").child("rail")
     let rail = if scene.rect_of(docked).is_some() { docked } else { in_window("drawers").child("over").child("place").child("rail") }
     if s.browser.measured(scene,rail) { changed = true }
+    if s.foot_measured(scene) { changed = true }
     for h in mut s.helper {
         if h.feed.measured(scene,rail.child("body").child("helper")) { changed = true }
     }

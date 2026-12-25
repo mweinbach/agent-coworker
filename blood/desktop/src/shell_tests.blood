@@ -167,3 +167,22 @@ test "a long folder draws the rows near its visible part, and those of its end a
         assert s.browser.end-s.browser.first < 80
     }
 }
+
+test "a notice lies above the composer, and at the bottom where there is none below" {
+    provide { ui.WindowHost } {
+        for name in ["reconnecting","default"] {
+            let s = fixture(name)
+            if name == "default" { s.act(.New) }
+            s.error = "The workspace server disconnected."
+            let a = Pane.new(s)
+            if s.measured(a.w) { a.show(s) }
+            let .Some(note) = a.w.rect_of(in_window("toasts").child("message")) else { assert false; return }
+            let .Some(all) = a.w.rect_of(in_window("shell")) else { assert false; return }
+            if name == "default" { assert note.y+note.h == all.y+all.h-16.0 }
+            else {
+                let .Some(card) = a.w.rect_of(in_window("shell").child("main").child("chat").child("composer")) else { assert false; return }
+                assert note.y+note.h <= card.y && note.y+note.h > card.y-20.0
+            }
+        }
+    }
+}

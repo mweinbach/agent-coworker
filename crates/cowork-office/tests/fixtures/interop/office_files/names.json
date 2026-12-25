@@ -1,25 +1,79 @@
 {
-  "entities": [
-    [
-      "a &amp;&lt;&gt;&quot;&apos;",
-      "a &<>\"'"
-    ],
-    [
-      "&#65;&#x42;&#x1F600;",
-      "AB😀"
-    ],
-    [
-      "plain",
-      "plain"
-    ],
-    [
-      "",
-      ""
-    ],
-    [
-      "a&#10;b",
-      "a\nb"
-    ]
+  "targets": [
+    "media/a.png",
+    "../media/a.png",
+    "/xl/a.xml",
+    "../../../x",
+    "./b//c",
+    "a\\b",
+    ""
+  ],
+  "paths": [
+    {
+      "owner": "",
+      "list": "_rels/.rels",
+      "to": [
+        "media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "b/c",
+        "a/b",
+        ""
+      ]
+    },
+    {
+      "owner": "word/document.xml",
+      "list": "word/_rels/document.xml.rels",
+      "to": [
+        "word/media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "word/b/c",
+        "word/a/b",
+        "word"
+      ]
+    },
+    {
+      "owner": "/word/document.xml",
+      "list": "word/_rels/document.xml.rels",
+      "to": [
+        "word/media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "word/b/c",
+        "word/a/b",
+        "word"
+      ]
+    },
+    {
+      "owner": "ppt/slides/slide1.xml",
+      "list": "ppt/slides/_rels/slide1.xml.rels",
+      "to": [
+        "ppt/slides/media/a.png",
+        "ppt/media/a.png",
+        "xl/a.xml",
+        "x",
+        "ppt/slides/b/c",
+        "ppt/slides/a/b",
+        "ppt/slides"
+      ]
+    },
+    {
+      "owner": "a/../b/c.xml",
+      "list": "b/_rels/c.xml.rels",
+      "to": [
+        "b/media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "b/b/c",
+        "b/a/b",
+        "b"
+      ]
+    }
   ],
   "entries": [
     [
@@ -81,73 +135,6 @@
       true
     ]
   ],
-  "paths": [
-    {
-      "list": "_rels/.rels",
-      "owner": "",
-      "to": [
-        "media/a.png",
-        "media/a.png",
-        "xl/a.xml",
-        "x",
-        "b/c",
-        "a/b",
-        ""
-      ]
-    },
-    {
-      "list": "word/_rels/document.xml.rels",
-      "owner": "word/document.xml",
-      "to": [
-        "word/media/a.png",
-        "media/a.png",
-        "xl/a.xml",
-        "x",
-        "word/b/c",
-        "word/a/b",
-        "word"
-      ]
-    },
-    {
-      "list": "word/_rels/document.xml.rels",
-      "owner": "/word/document.xml",
-      "to": [
-        "word/media/a.png",
-        "media/a.png",
-        "xl/a.xml",
-        "x",
-        "word/b/c",
-        "word/a/b",
-        "word"
-      ]
-    },
-    {
-      "list": "ppt/slides/_rels/slide1.xml.rels",
-      "owner": "ppt/slides/slide1.xml",
-      "to": [
-        "ppt/slides/media/a.png",
-        "ppt/media/a.png",
-        "xl/a.xml",
-        "x",
-        "ppt/slides/b/c",
-        "ppt/slides/a/b",
-        "ppt/slides"
-      ]
-    },
-    {
-      "list": "b/_rels/c.xml.rels",
-      "owner": "a/../b/c.xml",
-      "to": [
-        "b/media/a.png",
-        "media/a.png",
-        "xl/a.xml",
-        "x",
-        "b/b/c",
-        "b/a/b",
-        "b"
-      ]
-    }
-  ],
   "spaces": [
     [
       "",
@@ -174,13 +161,26 @@
       "a\u001fb"
     ]
   ],
-  "targets": [
-    "media/a.png",
-    "../media/a.png",
-    "/xl/a.xml",
-    "../../../x",
-    "./b//c",
-    "a\\b",
-    ""
+  "entities": [
+    [
+      "a &amp;&lt;&gt;&quot;&apos;",
+      "a &<>\"'"
+    ],
+    [
+      "&#65;&#x42;&#x1F600;",
+      "AB😀"
+    ],
+    [
+      "plain",
+      "plain"
+    ],
+    [
+      "",
+      ""
+    ],
+    [
+      "a&#10;b",
+      "a\nb"
+    ]
   ]
 }

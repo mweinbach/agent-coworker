@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::expect;
+use super::{expect, expect_like};
 use crate::sheets::vba::sample::with_macros;
 use crate::sheets::vba::{Button, Host, Limits, Message, ModuleKind, Question, run_macro};
 use crate::sheets::write::blank_xlsx;
@@ -70,7 +70,31 @@ fn expressions() {
             .fold(result, |text, (sign, new)| text.replace(sign, new));
         made.push_str(&format!("{expression}\t{result}\n"));
     }
-    expect("vba", "expressions.txt", made);
+    expect_like("vba", "expressions.txt", made.as_bytes(), lines_differ);
+}
+
+/// The first line that differs. The last digits of a sine or a power depend on the system.
+fn lines_differ(kept: &[u8], made: &[u8]) -> Option<String> {
+    let (kept, made) = (std::str::from_utf8(kept), std::str::from_utf8(made));
+    let (Ok(kept), Ok(made)) = (kept, made) else {
+        return Some("It is no text".to_owned());
+    };
+    if kept.lines().count() != made.lines().count() {
+        return Some("It has more or fewer lines".to_owned());
+    }
+    let is_near = |kept: &str, made: &str| {
+        let number = |line: &str| {
+            let (start, value) = line.rsplit_once("\tDouble ")?;
+            Some((start.to_owned(), value.parse::<f64>().ok()?))
+        };
+        match (number(kept), number(made)) {
+            (Some((a, x)), Some((b, y))) => a == b && (x - y).abs() <= x.abs() * 1e-13,
+            _ => false,
+        }
+    };
+    let mut lines = kept.lines().zip(made.lines());
+    let (kept, made) = lines.find(|(a, b)| a != b && !is_near(a, b))?;
+    Some(format!("  kept {kept}\n  made {made}"))
 }
 
 /// Programs with their modules, what they print and show, and the error that ends them.

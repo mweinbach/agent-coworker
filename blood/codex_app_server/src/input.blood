@@ -31,7 +31,9 @@ pub fn steer_input(text: str, content: Vec<inference.ContentBlock>) -> Option<Ve
     .Some(if input.is_empty() { [text_part(text)] } else { input })
 }
 
-fn text_part(text: str) -> std.json.Value { loose.object([("text", loose.text(text)), ("text_elements", loose.list([])), ("type", loose.text("text"))]) }
+/// Every order of keys here is Rust's. The fingerprint of a thread has these parts as text, so a thread that Rust
+/// began goes on only if they are the same.
+fn text_part(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text)), ("text_elements", loose.list([]))]) }
 
 /// One text with everything in `m` that is text or can be told in words, and then its pictures.
 fn input_of(m: inference.Message, with_names: bool) -> Vec<std.json.Value> {
@@ -63,13 +65,13 @@ priv fn name_of(role: inference.Role) -> str {
 priv fn history_note(b: inference.ContentBlock) -> Option<str> {
     match b {
         .ToolCall { id, name, arguments, .. } => {
-            let call = loose.object([("input", config_core.object_value(arguments)), ("toolCallId", loose.text(id)), ("toolName", loose.text(name))])
+            let call = loose.object([("toolCallId", loose.text(id)), ("toolName", loose.text(name)), ("input", config_core.object_value(arguments))])
             .Some("[Historical tool call] ${call.encode()}")
         }
         .ProviderNativeTool { id, name, arguments, result, is_error, .. } => {
             let call = loose.object([
-                ("input", config_core.object_value(arguments)), ("isError", loose.flag(is_error)), ("output", result.clone() ?? .Null), ("toolCallId", loose.text(id)),
-                ("toolName", loose.text(name)),
+                ("toolCallId", loose.text(id)), ("toolName", loose.text(name)), ("input", config_core.object_value(arguments)), ("output", result.clone() ?? .Null),
+                ("isError", loose.flag(is_error)),
             ])
             .Some("[Historical tool call] ${call.encode()}")
         }
@@ -82,7 +84,7 @@ priv fn history_note(b: inference.ContentBlock) -> Option<str> {
                 })
             }
             let name: std.json.Value = if tool_name is .Some(n) { loose.text(n) } else { .Null }
-            let result = loose.object([("isError", loose.flag(is_error)), ("output", loose.list(output)), ("toolCallId", loose.text(tool_call_id)), ("toolName", name)])
+            let result = loose.object([("toolCallId", loose.text(tool_call_id)), ("toolName", name), ("output", loose.list(output)), ("isError", loose.flag(is_error))])
             .Some("[Historical tool result] ${result.encode()}")
         }
         _ => .None
@@ -94,7 +96,7 @@ priv fn is_picture_type(mime: str) -> bool { std.text.ascii_lower_str(mime).star
 priv fn picture(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
     if !(kind is .Image) && !is_picture_type(source.mime_type() ?? "") { return .None }
     .Some(match source {
-        .FileRef { path, .. } => loose.object([("path", loose.text(path)), ("type", loose.text("localImage"))])
+        .FileRef { path, .. } => loose.object([("type", loose.text("localImage")), ("path", loose.text(path))])
         .Url { url, .. } => loose.object([("type", loose.text("image")), ("url", loose.text(url))])
         .Base64 { mime_type, data } => {
             let mime = if is_picture_type(mime_type) { mime_type.clone() } else { "image/png" }

@@ -37,7 +37,7 @@ pub fn stored_message(raw: std.json.Value, index: u64, fallback_date: Option<str
     let meta = ProviderMeta {}
     if unknown.len() > 0 { meta.extra.insert(UNMIGRATED_PARTS.clone(), list_value(unknown)) }
     .Some(Message {
-        id: if own_id.trim() != "" { own_id } else { "legacy-${index}-${sha256_hex(sorted(raw).encode())[0..16]}" },
+        id: if own_id.trim() != "" { own_id } else { "legacy-${index}-${sha256_hex(raw.encode())[0..16]}" },
         role,
         content: blocks,
         provider: trimmed_text_of(raw, ["provider"]),
@@ -298,7 +298,7 @@ priv fn output_parts(output: std.json.Value, kind: str) -> Vec<ToolResultPart> {
         if parts.len() > 0 && parts.len() == items.len() { return parts }
     }
     let value = first_of(output, ["value"]) ?? output.clone()
-    let text = if value.as_str() is .Some(s) { s.clone() } else if output.is_null() { "" } else { sorted(value).encode() }
+    let text = if value.as_str() is .Some(s) { s.clone() } else if output.is_null() { "" } else { value.encode() }
     [ToolResultPart.Text { text }]
 }
 

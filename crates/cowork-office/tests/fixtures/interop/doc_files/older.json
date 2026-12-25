@@ -1,12 +1,87 @@
 {
-  "across": [
-    "",
-    "left",
-    "center",
-    "right",
-    "inside",
-    "outside",
-    ""
+  "ids": [
+    [
+      "heading 1",
+      "Heading1"
+    ],
+    [
+      "Heading 1",
+      "Heading12"
+    ],
+    [
+      "heading-1",
+      "Heading13"
+    ],
+    [
+      "",
+      "Style"
+    ],
+    [
+      "漢字 über",
+      "漢字Über"
+    ],
+    [
+      "éa",
+      "Éa"
+    ],
+    [
+      "a.b c",
+      "ABC"
+    ],
+    [
+      "  ",
+      "Style2"
+    ],
+    [
+      "Style",
+      "Style3"
+    ],
+    [
+      "x2",
+      "X2"
+    ],
+    [
+      "x",
+      "X"
+    ],
+    [
+      "x",
+      "X3"
+    ],
+    [
+      "Heading 12",
+      "Heading122"
+    ]
+  ],
+  "dates": [
+    [
+      0,
+      null
+    ],
+    [
+      4294967295,
+      null
+    ],
+    [
+      130091597,
+      "2024-01-01T09:13:00Z"
+    ],
+    [
+      305419896,
+      null
+    ],
+    [
+      1116224,
+      "1901-01-01T01:00:00Z"
+    ],
+    [
+      146931711,
+      null
+    ],
+    [
+      2144409665,
+      "2409-01-03T01:01:00Z"
+    ]
   ],
   "bitmaps": [
     [
@@ -50,44 +125,104 @@
       "424d3a00000000000000360400002800000000000000000000000000200000000000000000000000000000000000701101000000000000000000"
     ]
   ],
-  "dates": [
-    [
-      0,
-      null
-    ],
-    [
-      4294967295,
-      null
-    ],
-    [
-      130091597,
-      "2024-01-01T09:13:00Z"
-    ],
-    [
-      305419896,
-      null
-    ],
-    [
-      1116224,
-      "1901-01-01T01:00:00Z"
-    ],
-    [
-      146931711,
-      null
-    ],
-    [
-      2144409665,
-      "2409-01-03T01:01:00Z"
-    ]
+  "placeable": [
+    "d7cdc69a0000000000006400c800a005000000001d52616263",
+    "d7cdc69a00000080ff7f0080ff7f0100000000001057",
+    "d7cdc69a0000fffffeff03000400ffff00000000e8a878"
   ],
-  "down": [
-    "",
-    "top",
-    "center",
-    "bottom",
-    "inside",
-    "outside",
-    ""
+  "shades": [
+    "clear",
+    "solid",
+    "pct5",
+    "pct10",
+    "pct20",
+    "pct25",
+    "pct30",
+    "pct40",
+    "pct50",
+    "pct60",
+    "pct70",
+    "pct75",
+    "pct80",
+    "pct90",
+    "horzStripe",
+    "vertStripe",
+    "reverseDiagStripe",
+    "diagStripe",
+    "horzCross",
+    "diagCross",
+    "thinHorzStripe",
+    "thinVertStripe",
+    "thinReverseDiagStripe",
+    "thinDiagStripe",
+    "thinHorzCross",
+    "thinDiagCross",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "pct5",
+    "pct10",
+    "pct12",
+    "pct15",
+    "pct15",
+    "pct20",
+    "pct25",
+    "pct30",
+    "pct35",
+    "pct37",
+    "pct40",
+    "pct45",
+    "pct45",
+    "pct50",
+    "pct55",
+    "pct55",
+    "pct62",
+    "pct65",
+    "pct65",
+    "pct70",
+    "pct75",
+    "pct80",
+    "pct85",
+    "pct87",
+    "pct90",
+    "pct95",
+    "pct95",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear",
+    "clear"
+  ],
+  "highlights": [
+    "none",
+    "black",
+    "blue",
+    "cyan",
+    "green",
+    "magenta",
+    "red",
+    "yellow",
+    "white",
+    "darkBlue",
+    "darkCyan",
+    "darkGreen",
+    "darkMagenta",
+    "darkRed",
+    "darkYellow",
+    "darkGray",
+    "lightGray",
+    "none",
+    "none",
+    "none"
   ],
   "formats": [
     "decimal",
@@ -347,93 +482,6 @@
     "decimal",
     "none"
   ],
-  "highlights": [
-    "none",
-    "black",
-    "blue",
-    "cyan",
-    "green",
-    "magenta",
-    "red",
-    "yellow",
-    "white",
-    "darkBlue",
-    "darkCyan",
-    "darkGreen",
-    "darkMagenta",
-    "darkRed",
-    "darkYellow",
-    "darkGray",
-    "lightGray",
-    "none",
-    "none",
-    "none"
-  ],
-  "ids": [
-    [
-      "heading 1",
-      "Heading1"
-    ],
-    [
-      "Heading 1",
-      "Heading12"
-    ],
-    [
-      "heading-1",
-      "Heading13"
-    ],
-    [
-      "",
-      "Style"
-    ],
-    [
-      "漢字 über",
-      "漢字Über"
-    ],
-    [
-      "éa",
-      "Éa"
-    ],
-    [
-      "a.b c",
-      "ABC"
-    ],
-    [
-      "  ",
-      "Style2"
-    ],
-    [
-      "Style",
-      "Style3"
-    ],
-    [
-      "x2",
-      "X2"
-    ],
-    [
-      "x",
-      "X"
-    ],
-    [
-      "x",
-      "X3"
-    ],
-    [
-      "Heading 12",
-      "Heading122"
-    ]
-  ],
-  "placeable": [
-    "d7cdc69a0000000000006400c800a005000000001d52616263",
-    "d7cdc69a00000080ff7f0080ff7f0100000000001057",
-    "d7cdc69a0000fffffeff03000400ffff00000000e8a878"
-  ],
-  "plain": [
-    true,
-    true,
-    false,
-    false
-  ],
   "presets": [
     "rect",
     "rect",
@@ -646,76 +694,28 @@
     "rect",
     "rect"
   ],
-  "shades": [
-    "clear",
-    "solid",
-    "pct5",
-    "pct10",
-    "pct20",
-    "pct25",
-    "pct30",
-    "pct40",
-    "pct50",
-    "pct60",
-    "pct70",
-    "pct75",
-    "pct80",
-    "pct90",
-    "horzStripe",
-    "vertStripe",
-    "reverseDiagStripe",
-    "diagStripe",
-    "horzCross",
-    "diagCross",
-    "thinHorzStripe",
-    "thinVertStripe",
-    "thinReverseDiagStripe",
-    "thinDiagStripe",
-    "thinHorzCross",
-    "thinDiagCross",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "pct5",
-    "pct10",
-    "pct12",
-    "pct15",
-    "pct15",
-    "pct20",
-    "pct25",
-    "pct30",
-    "pct35",
-    "pct37",
-    "pct40",
-    "pct45",
-    "pct45",
-    "pct50",
-    "pct55",
-    "pct55",
-    "pct62",
-    "pct65",
-    "pct65",
-    "pct70",
-    "pct75",
-    "pct80",
-    "pct85",
-    "pct87",
-    "pct90",
-    "pct95",
-    "pct95",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear",
-    "clear"
+  "across": [
+    "",
+    "left",
+    "center",
+    "right",
+    "inside",
+    "outside",
+    ""
+  ],
+  "down": [
+    "",
+    "top",
+    "center",
+    "bottom",
+    "inside",
+    "outside",
+    ""
+  ],
+  "plain": [
+    true,
+    true,
+    false,
+    false
   ]
 }

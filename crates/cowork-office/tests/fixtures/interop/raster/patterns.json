@@ -1,447 +1,447 @@
 [
   {
+    "name": "pct5",
     "bits": "#...#...........................#...#...........................",
-    "closest": "pct5",
-    "name": "pct5"
+    "closest": "pct5"
   },
   {
+    "name": "pct10",
     "bits": "#...#.............#...#.........#...#.................#.........",
-    "closest": "pct10",
-    "name": "pct10"
+    "closest": "pct10"
   },
   {
+    "name": "pct20",
     "bits": "#.#.#.#.........#.#...#.........#.#.#.#...........#...#.........",
-    "closest": "pct20",
-    "name": "pct20"
+    "closest": "pct20"
   },
   {
+    "name": "pct25",
     "bits": "#.#.#.#.........#.#.#.#.........#.#.#.#.........#.#.#.#.........",
-    "closest": "pct25",
-    "name": "pct25"
+    "closest": "pct25"
   },
   {
+    "name": "pct30",
     "bits": "#.#.#.#..#...#..#.#.#.#.........#.#.#.#..#...#..#.#.#.#.........",
-    "closest": "pct30",
-    "name": "pct30"
+    "closest": "pct30"
   },
   {
+    "name": "pct40",
     "bits": "#.#.#.#..#.#.#..#.#.#.#....#...##.#.#.#..#...#.##.#.#.#....#...#",
-    "closest": "pct40",
-    "name": "pct40"
+    "closest": "pct40"
   },
   {
+    "name": "pct50",
     "bits": "#.#.#.#..#.#.#.##.#.#.#..#.#.#.##.#.#.#..#.#.#.##.#.#.#..#.#.#.#",
-    "closest": "pct50",
-    "name": "pct50"
+    "closest": "pct50"
   },
   {
+    "name": "pct60",
     "bits": "###.###..#.#.#.##.###.##.#.#.#.####.###..#.#.#.##.#.#.##.#.#.#.#",
-    "closest": "pct60",
-    "name": "pct60"
+    "closest": "pct60"
   },
   {
+    "name": "pct70",
     "bits": "########.#.#.#.######.##.#.#.#.#########.#.#.#.##.###.##.#.#.#.#",
-    "closest": "pct70",
-    "name": "pct70"
+    "closest": "pct70"
   },
   {
+    "name": "pct75",
     "bits": "########.#.#.#.#########.#.#.#.#########.#.#.#.#########.#.#.#.#",
-    "closest": "pct75",
-    "name": "pct75"
+    "closest": "pct75"
   },
   {
+    "name": "pct80",
     "bits": "##########.###.#########.#.#.#.###########.###.#########.#.#.#.#",
-    "closest": "pct80",
-    "name": "pct80"
+    "closest": "pct80"
   },
   {
+    "name": "pct90",
     "bits": "##############.#########.###.#############.#############.###.###",
-    "closest": "pct90",
-    "name": "pct90"
+    "closest": "pct90"
   },
   {
+    "name": "pct0",
     "bits": "................................................................",
-    "closest": "pct5",
-    "name": "pct0"
+    "closest": "pct5"
   },
   {
+    "name": "pct100",
     "bits": "################################################################",
-    "closest": "pct90",
-    "name": "pct100"
+    "closest": "pct90"
   },
   {
+    "name": "pct250",
     "bits": "################################################################",
-    "closest": "pct90",
-    "name": "pct250"
+    "closest": "pct90"
   },
   {
+    "name": "pctx",
     "bits": null,
-    "closest": null,
-    "name": "pctx"
+    "closest": null
   },
   {
+    "name": "pct",
     "bits": null,
-    "closest": null,
-    "name": "pct"
+    "closest": null
   },
   {
+    "name": "ltHorz",
     "bits": "########........................########........................",
-    "closest": "ltHorz",
-    "name": "ltHorz"
+    "closest": "ltHorz"
   },
   {
+    "name": "ltVert",
     "bits": "#...#...#...#...#...#...#...#...#...#...#...#...#...#...#...#...",
-    "closest": "ltVert",
-    "name": "ltVert"
+    "closest": "ltVert"
   },
   {
+    "name": "ltDnDiag",
     "bits": "#...#....#...#....#...#....#...##...#....#...#....#...#....#...#",
-    "closest": "ltDnDiag",
-    "name": "ltDnDiag"
+    "closest": "ltDnDiag"
   },
   {
+    "name": "ltUpDiag",
     "bits": "...#...#..#...#..#...#..#...#......#...#..#...#..#...#..#...#...",
-    "closest": "ltUpDiag",
-    "name": "ltUpDiag"
+    "closest": "ltUpDiag"
   },
   {
+    "name": "dkHorz",
     "bits": "################................################................",
-    "closest": "dkHorz",
-    "name": "dkHorz"
+    "closest": "dkHorz"
   },
   {
+    "name": "dkVert",
     "bits": "##..##..##..##..##..##..##..##..##..##..##..##..##..##..##..##..",
-    "closest": "dkVert",
-    "name": "dkVert"
+    "closest": "dkVert"
   },
   {
+    "name": "dkDnDiag",
     "bits": "##..##...##..##...##..###..##..###..##...##..##...##..###..##..#",
-    "closest": "dkDnDiag",
-    "name": "dkDnDiag"
+    "closest": "dkDnDiag"
   },
   {
+    "name": "dkUpDiag",
     "bits": "..##..##.##..##.##..##..#..##..#..##..##.##..##.##..##..#..##..#",
-    "closest": "dkUpDiag",
-    "name": "dkUpDiag"
+    "closest": "dkUpDiag"
   },
   {
+    "name": "narHorz",
     "bits": "########........########........########........########........",
-    "closest": "narHorz",
-    "name": "narHorz"
+    "closest": "narHorz"
   },
   {
+    "name": "narVert",
     "bits": "#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.#.",
-    "closest": "narVert",
-    "name": "narVert"
+    "closest": "narVert"
   },
   {
+    "name": "wdDnDiag",
     "bits": "###......###......###......###......###......####.....####.....#",
-    "closest": "wdDnDiag",
-    "name": "wdDnDiag"
+    "closest": "wdDnDiag"
   },
   {
+    "name": "wdUpDiag",
     "bits": ".....###....###....###....###....###....###.....##.....##.....##",
-    "closest": "wdUpDiag",
-    "name": "wdUpDiag"
+    "closest": "wdUpDiag"
   },
   {
+    "name": "dashHorz",
     "bits": "####................................####........................",
-    "closest": "dashHorz",
-    "name": "dashHorz"
+    "closest": "dashHorz"
   },
   {
+    "name": "dashVert",
     "bits": "#.......#.......#.......#...........#.......#.......#.......#...",
-    "closest": "dashVert",
-    "name": "dashVert"
+    "closest": "dashVert"
   },
   {
+    "name": "dashDnDiag",
     "bits": "#...#....#...#....#...#....#...#................................",
-    "closest": "dashDnDiag",
-    "name": "dashDnDiag"
+    "closest": "dashDnDiag"
   },
   {
+    "name": "dashUpDiag",
     "bits": "...#...#..#...#..#...#..#...#...................................",
-    "closest": "dashUpDiag",
-    "name": "dashUpDiag"
+    "closest": "dashUpDiag"
   },
   {
+    "name": "smGrid",
     "bits": "#########...#...#...#...#...#...#########...#...#...#...#...#...",
-    "closest": "smGrid",
-    "name": "smGrid"
+    "closest": "smGrid"
   },
   {
+    "name": "lgGrid",
     "bits": "#########.......#.......#.......#.......#.......#.......#.......",
-    "closest": "lgGrid",
-    "name": "lgGrid"
+    "closest": "lgGrid"
   },
   {
+    "name": "dotGrid",
     "bits": "#.#.#.#.........#...............#...............#...............",
-    "closest": "dotGrid",
-    "name": "dotGrid"
+    "closest": "dotGrid"
   },
   {
+    "name": "smCheck",
     "bits": "##..##..##..##....##..##..##..####..##..##..##....##..##..##..##",
-    "closest": "smCheck",
-    "name": "smCheck"
+    "closest": "smCheck"
   },
   {
+    "name": "lgCheck",
     "bits": "####....####....####....####........####....####....####....####",
-    "closest": "lgCheck",
-    "name": "lgCheck"
+    "closest": "lgCheck"
   },
   {
+    "name": "openDmnd",
     "bits": "#......#.#....#...#..#.....##......##.....#..#...#....#.#......#",
-    "closest": "openDmnd",
-    "name": "openDmnd"
+    "closest": "openDmnd"
   },
   {
+    "name": "dotDmnd",
     "bits": "#.................#...#.............#.............#...#.........",
-    "closest": "dotDmnd",
-    "name": "dotDmnd"
+    "closest": "dotDmnd"
   },
   {
+    "name": "solidDmnd",
     "bits": "............#......###....#####..#######..#####....###......#...",
-    "closest": "solidDmnd",
-    "name": "solidDmnd"
+    "closest": "solidDmnd"
   },
   {
+    "name": "smConfetti",
     "bits": "#........#........#........#........#........#........#........#",
-    "closest": "smConfetti",
-    "name": "smConfetti"
+    "closest": "smConfetti"
   },
   {
+    "name": "lgConfetti",
     "bits": "........##................##................##................##",
-    "closest": "lgConfetti",
-    "name": "lgConfetti"
+    "closest": "lgConfetti"
   },
   {
+    "name": "horzBrick",
     "bits": "#########.......#.......#.......########....#.......#.......#...",
-    "closest": "horzBrick",
-    "name": "horzBrick"
+    "closest": "horzBrick"
   },
   {
+    "name": "diagBrick",
     "bits": "#......#.#....#...#..#.....##......#......#......#......#.......",
-    "closest": "diagBrick",
-    "name": "diagBrick"
+    "closest": "diagBrick"
   },
   {
+    "name": "plaid",
     "bits": "#.#.#.#..#.#.#.##.#.#.#..#.#.#.#####....####....####....####....",
-    "closest": "plaid",
-    "name": "plaid"
+    "closest": "plaid"
   },
   {
+    "name": "sphere",
     "bits": "#..#......#.#....#.#.#..#.##..#..#.....#..#...#....#.#......#...",
-    "closest": "sphere",
-    "name": "sphere"
+    "closest": "sphere"
   },
   {
+    "name": "weave",
     "bits": "#........#........#..#.....##.......#........#...#....#.#......#",
-    "closest": "weave",
-    "name": "weave"
+    "closest": "weave"
   },
   {
+    "name": "divot",
     "bits": ".........#........#...........................#......#..........",
-    "closest": "divot",
-    "name": "divot"
+    "closest": "divot"
   },
   {
+    "name": "shingle",
     "bits": ".......#......#......#......#...#..#.....##......##.....####....",
-    "closest": "shingle",
-    "name": "shingle"
+    "closest": "shingle"
   },
   {
+    "name": "wave",
     "bits": ".........##.....#..##..#.....##..........##.....#..##..#.....##.",
-    "closest": "wave",
-    "name": "wave"
+    "closest": "wave"
   },
   {
+    "name": "trellis",
     "bits": "########.##..##.#########..##..#########.##..##.#########..##..#",
-    "closest": "trellis",
-    "name": "trellis"
+    "closest": "trellis"
   },
   {
+    "name": "zigZag",
     "bits": "#......#.#....#...#..#.....##...#......#.#....#...#..#.....##...",
-    "closest": "zigZag",
-    "name": "zigZag"
+    "closest": "zigZag"
   },
   {
+    "name": "gray0625",
     "bits": "#...#...........................#...#...........................",
-    "closest": "pct5",
-    "name": "gray0625"
+    "closest": "pct5"
   },
   {
+    "name": "gray125",
     "bits": "#.#.#.............#...#.........#...#.............#...#.........",
-    "closest": "pct10",
-    "name": "gray125"
+    "closest": "pct10"
   },
   {
+    "name": "lightGray",
     "bits": "#.#.#.#.........#.#.#.#.........#.#.#.#.........#.#.#.#.........",
-    "closest": "pct25",
-    "name": "lightGray"
+    "closest": "pct25"
   },
   {
+    "name": "mediumGray",
     "bits": "#.#.#.#..#.#.#.##.#.#.#..#.#.#.##.#.#.#..#.#.#.##.#.#.#..#.#.#.#",
-    "closest": "pct50",
-    "name": "mediumGray"
+    "closest": "pct50"
   },
   {
+    "name": "darkGray",
     "bits": "########.#.#.#.#########.#.#.#.#########.#.#.#.#########.#.#.#.#",
-    "closest": "pct75",
-    "name": "darkGray"
+    "closest": "pct75"
   },
   {
+    "name": "horz",
     "bits": "########........................................................",
-    "closest": null,
-    "name": "horz"
+    "closest": null
   },
   {
+    "name": "horzStripe",
     "bits": "########........................................................",
-    "closest": null,
-    "name": "horzStripe"
+    "closest": null
   },
   {
+    "name": "vert",
     "bits": "#.......#.......#.......#.......#.......#.......#.......#.......",
-    "closest": null,
-    "name": "vert"
+    "closest": null
   },
   {
+    "name": "vertStripe",
     "bits": "#.......#.......#.......#.......#.......#.......#.......#.......",
-    "closest": null,
-    "name": "vertStripe"
+    "closest": null
   },
   {
+    "name": "lightHorizontal",
     "bits": "########........................########........................",
-    "closest": "ltHorz",
-    "name": "lightHorizontal"
+    "closest": "ltHorz"
   },
   {
+    "name": "thinHorzStripe",
     "bits": "########........................########........................",
-    "closest": "ltHorz",
-    "name": "thinHorzStripe"
+    "closest": "ltHorz"
   },
   {
+    "name": "lightVertical",
     "bits": "#...#...#...#...#...#...#...#...#...#...#...#...#...#...#...#...",
-    "closest": "ltVert",
-    "name": "lightVertical"
+    "closest": "ltVert"
   },
   {
+    "name": "thinVertStripe",
     "bits": "#...#...#...#...#...#...#...#...#...#...#...#...#...#...#...#...",
-    "closest": "ltVert",
-    "name": "thinVertStripe"
+    "closest": "ltVert"
   },
   {
+    "name": "darkHorizontal",
     "bits": "################................################................",
-    "closest": "dkHorz",
-    "name": "darkHorizontal"
+    "closest": "dkHorz"
   },
   {
+    "name": "darkVertical",
     "bits": "##..##..##..##..##..##..##..##..##..##..##..##..##..##..##..##..",
-    "closest": "dkVert",
-    "name": "darkVertical"
+    "closest": "dkVert"
   },
   {
+    "name": "cross",
     "bits": "#########.......#.......#.......#.......#.......#.......#.......",
-    "closest": "lgGrid",
-    "name": "cross"
+    "closest": "lgGrid"
   },
   {
+    "name": "horzCross",
     "bits": "#########.......#.......#.......#.......#.......#.......#.......",
-    "closest": "lgGrid",
-    "name": "horzCross"
+    "closest": "lgGrid"
   },
   {
+    "name": "lightGrid",
     "bits": "#########...#...#...#...#...#...#########...#...#...#...#...#...",
-    "closest": "smGrid",
-    "name": "lightGrid"
+    "closest": "smGrid"
   },
   {
+    "name": "thinHorzCross",
     "bits": "#########...#...#...#...#...#...#########...#...#...#...#...#...",
-    "closest": "smGrid",
-    "name": "thinHorzCross"
+    "closest": "smGrid"
   },
   {
+    "name": "darkGrid",
     "bits": "##################..##..##..##..##################..##..##..##..",
-    "closest": null,
-    "name": "darkGrid"
+    "closest": null
   },
   {
+    "name": "dnDiag",
     "bits": "#........#........#........#........#........#........#........#",
-    "closest": "smConfetti",
-    "name": "dnDiag"
+    "closest": "smConfetti"
   },
   {
+    "name": "reverseDiagStripe",
     "bits": "#........#........#........#........#........#........#........#",
-    "closest": "smConfetti",
-    "name": "reverseDiagStripe"
+    "closest": "smConfetti"
   },
   {
+    "name": "upDiag",
     "bits": ".......#......#......#......#......#......#......#......#.......",
-    "closest": "diagBrick",
-    "name": "upDiag"
+    "closest": "diagBrick"
   },
   {
+    "name": "diagStripe",
     "bits": ".......#......#......#......#......#......#......#......#.......",
-    "closest": "diagBrick",
-    "name": "diagStripe"
+    "closest": "diagBrick"
   },
   {
+    "name": "lightDown",
     "bits": "#...#....#...#....#...#....#...##...#....#...#....#...#....#...#",
-    "closest": "ltDnDiag",
-    "name": "lightDown"
+    "closest": "ltDnDiag"
   },
   {
+    "name": "thinReverseDiagStripe",
     "bits": "#...#....#...#....#...#....#...##...#....#...#....#...#....#...#",
-    "closest": "ltDnDiag",
-    "name": "thinReverseDiagStripe"
+    "closest": "ltDnDiag"
   },
   {
+    "name": "lightUp",
     "bits": "...#...#..#...#..#...#..#...#......#...#..#...#..#...#..#...#...",
-    "closest": "ltUpDiag",
-    "name": "lightUp"
+    "closest": "ltUpDiag"
   },
   {
+    "name": "thinDiagStripe",
     "bits": "...#...#..#...#..#...#..#...#......#...#..#...#..#...#..#...#...",
-    "closest": "ltUpDiag",
-    "name": "thinDiagStripe"
+    "closest": "ltUpDiag"
   },
   {
+    "name": "darkDown",
     "bits": "##..##...##..##...##..###..##..###..##...##..##...##..###..##..#",
-    "closest": "dkDnDiag",
-    "name": "darkDown"
+    "closest": "dkDnDiag"
   },
   {
+    "name": "darkUp",
     "bits": "..##..##.##..##.##..##..#..##..#..##..##.##..##.##..##..#..##..#",
-    "closest": "dkUpDiag",
-    "name": "darkUp"
+    "closest": "dkUpDiag"
   },
   {
+    "name": "diagCross",
     "bits": "#......#.#....#...#..#.....##......##.....#..#...#....#.#......#",
-    "closest": "openDmnd",
-    "name": "diagCross"
+    "closest": "openDmnd"
   },
   {
+    "name": "lightTrellis",
     "bits": "#..##..#.##..##..##..##.#..##..##..##..#.##..##..##..##.#..##..#",
-    "closest": "smCheck",
-    "name": "lightTrellis"
+    "closest": "smCheck"
   },
   {
+    "name": "thinDiagCross",
     "bits": "#..##..#.##..##..##..##.#..##..##..##..#.##..##..##..##.#..##..#",
-    "closest": "smCheck",
-    "name": "thinDiagCross"
+    "closest": "smCheck"
   },
   {
+    "name": "darkTrellis",
     "bits": "########.##..##.#########..##..#########.##..##.#########..##..#",
-    "closest": "trellis",
-    "name": "darkTrellis"
+    "closest": "trellis"
   },
   {
+    "name": "nope",
     "bits": null,
-    "closest": null,
-    "name": "nope"
+    "closest": null
   },
   {
+    "name": "",
     "bits": null,
-    "closest": null,
-    "name": ""
+    "closest": null
   }
 ]

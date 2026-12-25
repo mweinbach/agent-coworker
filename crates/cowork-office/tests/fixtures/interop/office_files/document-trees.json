@@ -1,4 +1,5 @@
 {
+  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n",
   "edits": [
     [
       "nothing",
@@ -95,6 +96,7 @@
   ],
   "nodes": [
     {
+      "tag": "document",
       "attrs": [
         [
           "w",
@@ -109,23 +111,23 @@
           "urn:unknown"
         ]
       ],
-      "outer": "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>",
-      "tag": "document",
-      "text": ""
+      "text": "",
+      "outer": "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>"
     },
     {
-      "attrs": [],
-      "outer": "<w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body>",
       "tag": "body",
-      "text": "\n  "
-    },
-    {
       "attrs": [],
-      "outer": "\n  ",
-      "tag": "",
-      "text": ""
+      "text": "\n  ",
+      "outer": "<w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body>"
     },
     {
+      "tag": "",
+      "attrs": [],
+      "text": "",
+      "outer": "\n  "
+    },
+    {
+      "tag": "p",
       "attrs": [
         [
           "rsid",
@@ -136,121 +138,119 @@
           "a & b"
         ]
       ],
-      "outer": "<w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p>",
-      "tag": "p",
-      "text": ""
+      "text": "",
+      "outer": "<w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p>"
     },
     {
-      "attrs": [],
-      "outer": "<w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr>",
       "tag": "pPr",
-      "text": ""
-    },
-    {
       "attrs": [],
-      "outer": "<w:keepNext/>",
-      "tag": "keepNext",
-      "text": ""
+      "text": "",
+      "outer": "<w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr>"
     },
     {
+      "tag": "keepNext",
+      "attrs": [],
+      "text": "",
+      "outer": "<w:keepNext/>"
+    },
+    {
+      "tag": "jc",
       "attrs": [
         [
           "val",
           "left"
         ]
       ],
-      "outer": "<w:jc w:val=\"left\"></w:jc>",
-      "tag": "jc",
-      "text": ""
+      "text": "",
+      "outer": "<w:jc w:val=\"left\"></w:jc>"
     },
     {
-      "attrs": [],
-      "outer": "<w:r><w:t>One &lt;two&gt;</w:t></w:r>",
       "tag": "r",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<w:r><w:t>One &lt;two&gt;</w:t></w:r>"
     },
     {
-      "attrs": [],
-      "outer": "<w:t>One &lt;two&gt;</w:t>",
       "tag": "t",
-      "text": "One <two>"
+      "attrs": [],
+      "text": "One <two>",
+      "outer": "<w:t>One &lt;two&gt;</w:t>"
     },
     {
-      "attrs": [],
-      "outer": "One &lt;two&gt;",
       "tag": "",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "One &lt;two&gt;"
     },
     {
-      "attrs": [],
-      "outer": "<x:odd><![CDATA[<raw>]]></x:odd>",
       "tag": "?:x:odd",
-      "text": "<raw>"
+      "attrs": [],
+      "text": "<raw>",
+      "outer": "<x:odd><![CDATA[<raw>]]></x:odd>"
     },
     {
-      "attrs": [],
-      "outer": "<![CDATA[<raw>]]>",
       "tag": "",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<![CDATA[<raw>]]>"
     },
     {
-      "attrs": [],
-      "outer": "<!-- between -->",
       "tag": "",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<!-- between -->"
     },
     {
-      "attrs": [],
-      "outer": "<?note this?>",
       "tag": "",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<?note this?>"
     },
     {
-      "attrs": [],
-      "outer": "<w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p>",
       "tag": "p",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p>"
     },
     {
+      "tag": "hyperlink",
       "attrs": [
         [
           "id",
           "rId4"
         ]
       ],
-      "outer": "<w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink>",
-      "tag": "hyperlink",
-      "text": ""
+      "text": "",
+      "outer": "<w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink>"
     },
     {
-      "attrs": [],
-      "outer": "<w:r><w:t xml:space=\"preserve\"> three </w:t></w:r>",
       "tag": "r",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<w:r><w:t xml:space=\"preserve\"> three </w:t></w:r>"
     },
     {
+      "tag": "t",
       "attrs": [
         [
           "space",
           "preserve"
         ]
       ],
-      "outer": "<w:t xml:space=\"preserve\"> three </w:t>",
-      "tag": "t",
-      "text": " three "
+      "text": " three ",
+      "outer": "<w:t xml:space=\"preserve\"> three </w:t>"
     },
     {
-      "attrs": [],
-      "outer": " three ",
       "tag": "",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": " three "
     },
     {
-      "attrs": [],
-      "outer": "<w:sectPr/>",
       "tag": "sectPr",
-      "text": ""
+      "attrs": [],
+      "text": "",
+      "outer": "<w:sectPr/>"
     }
-  ],
-  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+  ]
 }

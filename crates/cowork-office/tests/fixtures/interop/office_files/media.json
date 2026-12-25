@@ -27,11 +27,11 @@
         0,
         3
       ],
+      "type": "image/png",
       "size": [
         258,
         3
-      ],
-      "type": "image/png"
+      ]
     },
     {
       "bytes": [
@@ -60,11 +60,11 @@
         32,
         3
       ],
+      "type": "image/jpeg",
       "size": [
         32,
         16
-      ],
-      "type": "image/jpeg"
+      ]
     },
     {
       "bytes": [
@@ -79,11 +79,11 @@
         7,
         1
       ],
+      "type": "image/gif",
       "size": [
         5,
         263
-      ],
-      "type": "image/gif"
+      ]
     },
     {
       "bytes": [
@@ -98,8 +98,8 @@
         0,
         0
       ],
-      "size": null,
-      "type": "image/gif"
+      "type": "image/gif",
+      "size": null
     },
     {
       "bytes": [
@@ -114,11 +114,11 @@
         7,
         1
       ],
+      "type": "application/octet-stream",
       "size": [
         5,
         263
-      ],
-      "type": "application/octet-stream"
+      ]
     },
     {
       "bytes": [
@@ -135,8 +135,8 @@
         66,
         80
       ],
-      "size": null,
-      "type": "image/webp"
+      "type": "image/webp",
+      "size": null
     },
     {
       "bytes": [
@@ -153,21 +153,21 @@
         86,
         69
       ],
-      "size": null,
-      "type": "application/octet-stream"
+      "type": "application/octet-stream",
+      "size": null
     },
     {
       "bytes": [
         66,
         77
       ],
-      "size": null,
-      "type": "image/bmp"
+      "type": "image/bmp",
+      "size": null
     },
     {
       "bytes": [],
-      "size": null,
-      "type": "application/octet-stream"
+      "type": "application/octet-stream",
+      "size": null
     },
     {
       "bytes": [
@@ -178,8 +178,8 @@
         0,
         0
       ],
-      "size": null,
-      "type": "image/jpeg"
+      "type": "image/jpeg",
+      "size": null
     },
     {
       "bytes": [
@@ -196,8 +196,8 @@
         0,
         0
       ],
-      "size": null,
-      "type": "image/jpeg"
+      "type": "image/jpeg",
+      "size": null
     },
     {
       "bytes": [
@@ -211,8 +211,8 @@
         10,
         0
       ],
-      "size": null,
-      "type": "image/png"
+      "type": "image/png",
+      "size": null
     }
   ],
   "names": [

@@ -24,7 +24,9 @@ Run these from `blood/`:
 ./check.sh
 ```
 
-That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped to every first-party package returned by `./packages.sh` (derived directly from `workspace.blood`), so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. Pass `check`, `lint`, or `test` plus extra flags (e.g. `./check.sh test --all-reaching`) to run one phase. CI uses the same `./check.sh` helper on macOS and Linux.
+That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped to every first-party package returned by `./packages.sh` (derived directly from `workspace.blood`), so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. Pass `check`, `lint`, or `test` plus extra flags (e.g. `./check.sh test --slowest 5`) to run one phase. CI uses the same `./check.sh` helper on macOS and Linux.
+
+Tests run one package at a time, because a single `blood test` over all of them needs more than 40 GB of memory. `./check.sh test --shard 2/5` runs the second of five parts. CI runs the parts side by side.
 
 `.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config_core/src/bundled.blood` come from `update.sh`. Git ignores all four. The compiler also creates `package.lock` for the PDF dependency. Run `blood pkg lock` after a change of compiler or PDF package.
 

@@ -61,7 +61,16 @@ use std::path::PathBuf;
 
 /// Compares `made` with the fixture `area/name`, or writes the fixture when that was asked for.
 pub(crate) fn expect(area: &str, name: &str, made: impl AsRef<[u8]>) {
-    let made = made.as_ref();
+    expect_like(area, name, made.as_ref(), first_difference);
+}
+
+/// As [`expect`], where `difference` says how the kept file differs from the new one, if it does.
+pub(crate) fn expect_like(
+    area: &str,
+    name: &str,
+    made: &[u8],
+    difference: impl Fn(&[u8], &[u8]) -> Option<String>,
+) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/interop")
         .join(area)
@@ -72,11 +81,29 @@ pub(crate) fn expect(area: &str, name: &str, made: impl AsRef<[u8]>) {
         return;
     }
     let kept = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert!(
-        kept == made,
-        "{} is out of date. Run with COWORK_WRITE_INTEROP_FIXTURE=1, and then the Blood tests.",
-        path.display()
-    );
+    if let Some(difference) = difference(&kept, made) {
+        panic!(
+            "{} is out of date. Run with COWORK_WRITE_INTEROP_FIXTURE=1, and then the Blood tests.\n{difference}",
+            path.display()
+        );
+    }
+}
+
+/// Where two files first differ, with some of what is there.
+fn first_difference(kept: &[u8], made: &[u8]) -> Option<String> {
+    if kept == made {
+        return None;
+    }
+    let at = kept.iter().zip(made).take_while(|(a, b)| a == b).count();
+    let around = |bytes: &[u8]| {
+        let part = &bytes[at.saturating_sub(40)..bytes.len().min(at + 80)];
+        String::from_utf8_lossy(part).into_owned()
+    };
+    Some(format!(
+        "At byte {at}:\n  kept {:?}\n  made {:?}",
+        around(kept),
+        around(made)
+    ))
 }
 
 /// `expect` with a value as readable JSON.

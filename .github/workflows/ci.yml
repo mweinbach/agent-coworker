@@ -196,8 +196,12 @@ jobs:
         with:
           cache-scope: linux-dev
 
+      # The desktop's UI runs on a main thread, with 8 MiB of stack. Debug builds of its larger tests need more
+      # than the 2 MiB that Rust gives a test's thread.
       - name: Rust workspace tests
         run: cargo test --workspace --no-fail-fast
+        env:
+          RUST_MIN_STACK: "8388608"
 
       - name: Desktop server e2e roundtrip
         run: cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored
@@ -626,20 +630,11 @@ jobs:
           ./update.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Set up the Linux sandbox
-        if: runner.os == 'Linux'
-        uses: ./.github/actions/setup-linux-sandbox
-
       - name: Check
         run: ./check.sh check
 
       - name: Lint
         run: ./check.sh lint
-
-      - name: Test
-        run: ./check.sh test --all-reaching
-        env:
-          COWORK_TEST_NEEDS_SANDBOX: "1"
 
       - name: Protocol schema is up to date
         run: |
@@ -650,3 +645,43 @@ jobs:
       - name: Compiles for Windows
         if: matrix.host == 'linux-x86_64'
         run: blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-ir"
+
+  # One `blood test` over every package needs more memory than a runner has, so `check.sh` runs a package at a
+  # time and the parts run side by side.
+  blood-test:
+    name: Blood tests (${{ matrix.host }}, ${{ matrix.part }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [linux-x86_64, linux-arm64, macos-arm64]
+        part: [1/5, 2/5, 3/5, 4/5, 5/5]
+        include:
+          - host: linux-x86_64
+            runner: ubuntu-24.04
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+          - host: macos-arm64
+            runner: macos-15
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install the latest Blood and psychoscript
+        run: |
+          ./update.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Set up the Linux sandbox
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-linux-sandbox
+
+      - name: Test
+        run: ./check.sh test --shard ${{ matrix.part }} --slowest 5
+        env:
+          COWORK_TEST_NEEDS_SANDBOX: "1"

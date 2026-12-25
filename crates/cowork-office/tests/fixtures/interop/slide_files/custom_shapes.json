@@ -1,5 +1,6 @@
 [
   {
+    "source": "<a:custGeom><a:pathLst><a:path w=\"100\" h=\"50\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"100\" y=\"0\"/></a:lnTo><a:lnTo><a:pt x=\"50\" y=\"50\"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>",
     "shape": {
       "outlines": [
         [
@@ -9,10 +10,10 @@
         ]
       ],
       "text": null
-    },
-    "source": "<a:custGeom><a:pathLst><a:path w=\"100\" h=\"50\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"100\" y=\"0\"/></a:lnTo><a:lnTo><a:pt x=\"50\" y=\"50\"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"
+    }
   },
   {
+    "source": "<a:custGeom><a:pathLst><a:path w=\"0\" h=\"0\" fill=\"none\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"w\" y=\"h\"/></a:lnTo></a:path><a:path stroke=\"0\" fill=\"darkenLess\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"hc\" y=\"vc\"/></a:lnTo></a:path></a:pathLst></a:custGeom>",
     "shape": {
       "outlines": [
         [
@@ -27,10 +28,10 @@
         ]
       ],
       "text": null
-    },
-    "source": "<a:custGeom><a:pathLst><a:path w=\"0\" h=\"0\" fill=\"none\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"w\" y=\"h\"/></a:lnTo></a:path><a:path stroke=\"0\" fill=\"darkenLess\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"hc\" y=\"vc\"/></a:lnTo></a:path></a:pathLst></a:custGeom>"
+    }
   },
   {
+    "source": "<a:custGeom><a:pathLst><a:path w=\"10\" h=\"10\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:quadBezTo><a:pt x=\"5\" y=\"0\"/><a:pt x=\"5\" y=\"5\"/></a:quadBezTo><a:cubicBezTo><a:pt x=\"6\" y=\"6\"/><a:pt x=\"7\" y=\"2\"/><a:pt x=\"8\" y=\"9\"/></a:cubicBezTo><a:arcTo wR=\"3\" hR=\"2\" stAng=\"0\" swAng=\"10800000\"/><a:arcTo wR=\"1\" hR=\"2\" stAng=\"cd4\" swAng=\"-99999999\"/></a:path></a:pathLst></a:custGeom>",
     "shape": {
       "outlines": [
         [
@@ -40,10 +41,10 @@
         ]
       ],
       "text": null
-    },
-    "source": "<a:custGeom><a:pathLst><a:path w=\"10\" h=\"10\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:quadBezTo><a:pt x=\"5\" y=\"0\"/><a:pt x=\"5\" y=\"5\"/></a:quadBezTo><a:cubicBezTo><a:pt x=\"6\" y=\"6\"/><a:pt x=\"7\" y=\"2\"/><a:pt x=\"8\" y=\"9\"/></a:cubicBezTo><a:arcTo wR=\"3\" hR=\"2\" stAng=\"0\" swAng=\"10800000\"/><a:arcTo wR=\"1\" hR=\"2\" stAng=\"cd4\" swAng=\"-99999999\"/></a:path></a:pathLst></a:custGeom>"
+    }
   },
   {
+    "source": "<a:custGeom><a:avLst><a:gd name=\"a\" fmla=\"val 25\"/></a:avLst><a:gdLst><a:gd name=\"b\" fmla=\"*/ w a 100\"/><a:gd name=\"c\" fmla=\"+- b 5 1\"/><a:gd name=\"d\" fmla=\"+/ b c 2\"/><a:gd name=\"e\" fmla=\"?: a b c\"/><a:gd name=\"f\" fmla=\"at2 3 4\"/><a:gd name=\"g\" fmla=\"cat2 10 3 4\"/><a:gd name=\"h1\" fmla=\"mod 3 4 12\"/><a:gd name=\"i\" fmla=\"pin 1 99 7\"/><a:gd name=\"j\" fmla=\"sat2 10 3 4\"/><a:gd name=\"k\" fmla=\"sin 10 cd8\"/><a:gd name=\"l1\" fmla=\"sqrt 49\"/><a:gd name=\"m\" fmla=\"tan 10 cd8\"/><a:gd name=\"n\" fmla=\"cos 10 3cd4\"/><a:gd name=\"o\" fmla=\"*/ 1 2 0\"/><a:gd name=\"p\" fmla=\"p\"/><a:gd name=\"q\" fmla=\"min 3 2\"/><a:gd name=\"r1\" fmla=\"max 3 2\"/><a:gd name=\"s\" fmla=\"abs -4\"/></a:gdLst><a:rect l=\"b\" t=\"c\" r=\"r\" b=\"b\"/><a:pathLst><a:path><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"b\" y=\"c\"/></a:lnTo><a:lnTo><a:pt x=\"d\" y=\"e\"/></a:lnTo><a:lnTo><a:pt x=\"g\" y=\"h1\"/></a:lnTo><a:lnTo><a:pt x=\"i\" y=\"j\"/></a:lnTo><a:lnTo><a:pt x=\"k\" y=\"l1\"/></a:lnTo><a:lnTo><a:pt x=\"m\" y=\"n\"/></a:lnTo><a:lnTo><a:pt x=\"o\" y=\"p\"/></a:lnTo><a:lnTo><a:pt x=\"q\" y=\"r1\"/></a:lnTo><a:lnTo><a:pt x=\"s\" y=\"nope\"/></a:lnTo></a:path></a:pathLst></a:custGeom>",
     "shape": {
       "outlines": [
         [
@@ -53,14 +54,13 @@
         ]
       ],
       "text": null
-    },
-    "source": "<a:custGeom><a:avLst><a:gd name=\"a\" fmla=\"val 25\"/></a:avLst><a:gdLst><a:gd name=\"b\" fmla=\"*/ w a 100\"/><a:gd name=\"c\" fmla=\"+- b 5 1\"/><a:gd name=\"d\" fmla=\"+/ b c 2\"/><a:gd name=\"e\" fmla=\"?: a b c\"/><a:gd name=\"f\" fmla=\"at2 3 4\"/><a:gd name=\"g\" fmla=\"cat2 10 3 4\"/><a:gd name=\"h1\" fmla=\"mod 3 4 12\"/><a:gd name=\"i\" fmla=\"pin 1 99 7\"/><a:gd name=\"j\" fmla=\"sat2 10 3 4\"/><a:gd name=\"k\" fmla=\"sin 10 cd8\"/><a:gd name=\"l1\" fmla=\"sqrt 49\"/><a:gd name=\"m\" fmla=\"tan 10 cd8\"/><a:gd name=\"n\" fmla=\"cos 10 3cd4\"/><a:gd name=\"o\" fmla=\"*/ 1 2 0\"/><a:gd name=\"p\" fmla=\"p\"/><a:gd name=\"q\" fmla=\"min 3 2\"/><a:gd name=\"r1\" fmla=\"max 3 2\"/><a:gd name=\"s\" fmla=\"abs -4\"/></a:gdLst><a:rect l=\"b\" t=\"c\" r=\"r\" b=\"b\"/><a:pathLst><a:path><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"b\" y=\"c\"/></a:lnTo><a:lnTo><a:pt x=\"d\" y=\"e\"/></a:lnTo><a:lnTo><a:pt x=\"g\" y=\"h1\"/></a:lnTo><a:lnTo><a:pt x=\"i\" y=\"j\"/></a:lnTo><a:lnTo><a:pt x=\"k\" y=\"l1\"/></a:lnTo><a:lnTo><a:pt x=\"m\" y=\"n\"/></a:lnTo><a:lnTo><a:pt x=\"o\" y=\"p\"/></a:lnTo><a:lnTo><a:pt x=\"q\" y=\"r1\"/></a:lnTo><a:lnTo><a:pt x=\"s\" y=\"nope\"/></a:lnTo></a:path></a:pathLst></a:custGeom>"
+    }
   },
   {
+    "source": "<a:custGeom/>",
     "shape": {
       "outlines": [],
       "text": null
-    },
-    "source": "<a:custGeom/>"
+    }
   }
 ]

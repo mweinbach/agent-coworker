@@ -3,64 +3,64 @@
     "name": "paragraphs and line ends",
     "texts": [
       {
-        "events": "",
-        "markdown": ""
+        "markdown": "",
+        "events": ""
       },
       {
-        "events": "",
-        "markdown": "\n\n"
+        "markdown": "\n\n",
+        "events": ""
       },
       {
-        "events": "+p\n\"one\n-p\n",
-        "markdown": "one"
+        "markdown": "one",
+        "events": "+p\n\"one\n-p\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"two\n-p\n+p\n\"three\n-p\n",
-        "markdown": "one\ntwo\n\nthree\n"
+        "markdown": "one\ntwo\n\nthree\n",
+        "events": "+p\n\"one\nsoft\n\"two\n-p\n+p\n\"three\n-p\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"two\n-p\n",
-        "markdown": "  one\n     two\n"
+        "markdown": "  one\n     two\n",
+        "events": "+p\n\"one\nsoft\n\"two\n-p\n"
       },
       {
-        "events": "+p\n\"one\nhard\n\"two\nhard\n\"three\\\\\n-p\n",
-        "markdown": "one  \ntwo\\\nthree\\"
+        "markdown": "one  \ntwo\\\nthree\\",
+        "events": "+p\n\"one\nhard\n\"two\nhard\n\"three\\\\\n-p\n"
       },
       {
-        "events": "+p\n\"one\n-p\n",
-        "markdown": "one   "
+        "markdown": "one   ",
+        "events": "+p\n\"one\n-p\n"
       },
       {
-        "events": "+p\n\"one\\\\\n-p\n",
-        "markdown": "one\\\n"
+        "markdown": "one\\\n",
+        "events": "+p\n\"one\\\\\n-p\n"
       },
       {
-        "events": "+p\n\"one\\\\\nsoft\n\"two\n-p\n",
-        "markdown": "one\\\\\ntwo"
+        "markdown": "one\\\\\ntwo",
+        "events": "+p\n\"one\\\\\nsoft\n\"two\n-p\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"two\nsoft\n\"three\n-p\n+p\n\"four\nhard\n\"five\nhard\n\"six\n-p\n",
-        "markdown": "one\r\ntwo\rthree\r\n\r\nfour  \r\nfive\\\r\nsix"
+        "markdown": "one\r\ntwo\rthree\r\n\r\nfour  \r\nfive\\\r\nsix",
+        "events": "+p\n\"one\nsoft\n\"two\nsoft\n\"three\n-p\n+p\n\"four\nhard\n\"five\nhard\n\"six\n-p\n"
       },
       {
-        "events": "+code\n\"code\\ncode\\n  more\\n\n-code\n",
-        "markdown": "\tcode\n  \tcode\n   \t  more\n"
+        "markdown": "\tcode\n  \tcode\n   \t  more\n",
+        "events": "+code\n\"code\\ncode\\n  more\\n\n-code\n"
       },
       {
-        "events": "+p\n\" one \nsoft\n\"　two\n-p\n",
-        "markdown": " one \n　two"
+        "markdown": " one \n　two",
+        "events": "+p\n\" one \nsoft\n\"　two\n-p\n"
       },
       {
-        "events": "+p\n\"a\nsoft\nsoft\n\"b\n-p\n",
-        "markdown": "a\u000b\n\u000b\nb"
+        "markdown": "a\u000b\n\u000b\nb",
+        "events": "+p\n\"a\nsoft\nsoft\n\"b\n-p\n"
       },
       {
-        "events": "+h1\n\"a\nsoft\n-h1\n",
-        "markdown": "a\n \f\f\n==="
+        "markdown": "a\n \f\f\n===",
+        "events": "+h1\n\"a\nsoft\n-h1\n"
       },
       {
-        "events": "+p\n\"one\u0000two\n-p\n",
-        "markdown": "one\u0000two"
+        "markdown": "one\u0000two",
+        "events": "+p\n\"one\u0000two\n-p\n"
       }
     ]
   },
@@ -68,44 +68,44 @@
     "name": "headings",
     "texts": [
       {
-        "events": "+h1\n\"one\n-h1\n+h2\n\"two\n-h2\n+h3\n\"three\n-h3\n+h4\n\"four\n-h4\n+h5\n\"five\n-h5\n+h6\n\"six\n-h6\n+p\n\"####### seven\n-p\n",
-        "markdown": "# one\n## two\n### three\n#### four\n##### five\n###### six\n####### seven\n"
+        "markdown": "# one\n## two\n### three\n#### four\n##### five\n###### six\n####### seven\n",
+        "events": "+h1\n\"one\n-h1\n+h2\n\"two\n-h2\n+h3\n\"three\n-h3\n+h4\n\"four\n-h4\n+h5\n\"five\n-h5\n+h6\n\"six\n-h6\n+p\n\"####### seven\n-p\n"
       },
       {
-        "events": "+p\n\"#one\n-p\n+h1\n-h1\n+h1\n-h1\n+h1\n\"one\n-h1\n+h1\n\"one\n-h1\n+code\n\"# code\n-code\n",
-        "markdown": "#one\n#\n# \n#\tone\n   # one\n    # code"
+        "markdown": "#one\n#\n# \n#\tone\n   # one\n    # code",
+        "events": "+p\n\"#one\n-p\n+h1\n-h1\n+h1\n-h1\n+h1\n\"one\n-h1\n+h1\n\"one\n-h1\n+code\n\"# code\n-code\n"
       },
       {
-        "events": "+h1\n\"one\n-h1\n+h2\n\"two\n-h2\n+h1\n\"three#\n-h1\n+h1\n\"four #\n-h1\n+h1\n\"five ###\n-h1\n+h1\n-h1\n+h3\n-h3\n+h1\n\"#\n-h1\n",
-        "markdown": "# one #\n## two ##   \n# three#\n# four \\#\n# five #\\##\n# ##\n### ###\n#  #  #\n"
+        "markdown": "# one #\n## two ##   \n# three#\n# four \\#\n# five #\\##\n# ##\n### ###\n#  #  #\n",
+        "events": "+h1\n\"one\n-h1\n+h2\n\"two\n-h2\n+h1\n\"three#\n-h1\n+h1\n\"four #\n-h1\n+h1\n\"five ###\n-h1\n+h1\n-h1\n+h3\n-h3\n+h1\n\"#\n-h1\n"
       },
       {
-        "events": "+h1\n+em\n\"one\n-em\n-h1\n+h1\n`one\n-h1\n+h1\n\"one\t#\n-h1\n+h1\n\"one\\\\\n-h1\n+h1\n\"one \\\\\n-h1\n+h1\n\"one\n-h1\n+h1\n=<b>\n-h1\n+h1\n+link Inline b | \n\"a\n-link\n-h1\n",
-        "markdown": "# *one* #\n# `one` ##\n# one\t#\n# one\\\n# one \\\\\n# one  \n# <b>\n# [a](b) ##"
+        "markdown": "# *one* #\n# `one` ##\n# one\t#\n# one\\\n# one \\\\\n# one  \n# <b>\n# [a](b) ##",
+        "events": "+h1\n+em\n\"one\n-em\n-h1\n+h1\n`one\n-h1\n+h1\n\"one\t#\n-h1\n+h1\n\"one\\\\\n-h1\n+h1\n\"one \\\\\n-h1\n+h1\n\"one\n-h1\n+h1\n=<b>\n-h1\n+h1\n+link Inline b | \n\"a\n-link\n-h1\n"
       },
       {
-        "events": "+h1\n\"one\n-h1\n+h2\n\"two\n-h2\n+h2\n\"three\nsoft\n\"four\n-h2\n+p\n\"===\n-p\n",
-        "markdown": "one\n===\ntwo\n-\nthree\nfour\n  ----  \n\n===\n"
+        "markdown": "one\n===\ntwo\n-\nthree\nfour\n  ----  \n\n===\n",
+        "events": "+h1\n\"one\n-h1\n+h2\n\"two\n-h2\n+h2\n\"three\nsoft\n\"four\n-h2\n+p\n\"===\n-p\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"===\nsoft\n\"one\nsoft\n\"= =\nsoft\n\"one\n-p\nrule\n",
-        "markdown": "one\n    ===\none\n= =\none\n--- -\n"
+        "markdown": "one\n    ===\none\n= =\none\n--- -\n",
+        "events": "+p\n\"one\nsoft\n\"===\nsoft\n\"one\nsoft\n\"= =\nsoft\n\"one\n-p\nrule\n"
       },
       {
-        "events": "+quote\n+p\n\"one\n-p\n-quote\nrule\n+quote\n+p\n\"one\nsoft\n\"===\n-p\n-quote\n+list\n+item\n\"one\nsoft\n\"===\n-item\n+item\n+h1\n\"one\n-h1\n-item\n-list false\n",
-        "markdown": "> one\n---\n> one\n===\n- one\n===\n- one\n  ===\n"
+        "markdown": "> one\n---\n> one\n===\n- one\n===\n- one\n  ===\n",
+        "events": "+quote\n+p\n\"one\n-p\n-quote\nrule\n+quote\n+p\n\"one\nsoft\n\"===\n-p\n-quote\n+list\n+item\n\"one\nsoft\n\"===\n-item\n+item\n+h1\n\"one\n-h1\n-item\n-list false\n"
       },
       {
-        "events": "+h1\n\"one\\\\\n-h1\n+h1\n\"one\n-h1\n+h2\n`one\n-h2\n+h2\n+em\n\"one\n-em\n-h2\n",
-        "markdown": "one\\\n===\none  \n===\n`one` \n---\n*one*\n---"
+        "markdown": "one\\\n===\none  \n===\n`one` \n---\n*one*\n---",
+        "events": "+h1\n\"one\\\\\n-h1\n+h1\n\"one\n-h1\n+h2\n`one\n-h2\n+h2\n+em\n\"one\n-em\n-h2\n"
       },
       {
-        "events": "+p\n\"a\n-p\n+h1\n\"b\n-h1\n+p\n\"c\n-p\n+h1\n\"d\n-h1\n+p\n\"===\n-p\n",
-        "markdown": "a\n\n# b\nc\n# d\n==="
+        "markdown": "a\n\n# b\nc\n# d\n===",
+        "events": "+p\n\"a\n-p\n+h1\n\"b\n-h1\n+p\n\"c\n-p\n+h1\n\"d\n-h1\n+p\n\"===\n-p\n"
       },
       {
-        "events": "+h1\n\"a\n-h1\n+h1\n\"b\n-h1\n+h1\n\"c\n-h1\n",
-        "markdown": "# a\r\nb\r\n===\r\n# c"
+        "markdown": "# a\r\nb\r\n===\r\n# c",
+        "events": "+h1\n\"a\n-h1\n+h1\n\"b\n-h1\n+h1\n\"c\n-h1\n"
       }
     ]
   },
@@ -113,40 +113,40 @@
     "name": "thematic breaks",
     "texts": [
       {
-        "events": "rule\nrule\nrule\n",
-        "markdown": "***\n---\n___\n"
+        "markdown": "***\n---\n___\n",
+        "events": "rule\nrule\nrule\n"
       },
       {
-        "events": "+h1\n\"+++\n-h1\n+p\n\"--\nsoft\n\"**\nsoft\n\"__\n-p\n",
-        "markdown": "+++\n===\n--\n**\n__\n"
+        "markdown": "+++\n===\n--\n**\n__\n",
+        "events": "+h1\n\"+++\n-h1\n+p\n\"--\nsoft\n\"**\nsoft\n\"__\n-p\n"
       },
       {
-        "events": "rule\nrule\nrule\n+code\n\"***\\n\n-code\n",
-        "markdown": " ***\n  * * *\n   _  _  _  _ \n    ***\n"
+        "markdown": " ***\n  * * *\n   _  _  _  _ \n    ***\n",
+        "events": "rule\nrule\nrule\n+code\n\"***\\n\n-code\n"
       },
       {
-        "events": "+p\n\"one\n-p\nrule\n+p\n\"two\n-p\nrule\n",
-        "markdown": "one\n***\ntwo\n- - -\n"
+        "markdown": "one\n***\ntwo\n- - -\n",
+        "events": "+p\n\"one\n-p\nrule\n+p\n\"two\n-p\nrule\n"
       },
       {
-        "events": "+list\n+item\n\"one\n-item\n+item\nrule\n-item\n-list false\nrule\n+list\n+item\n+list\n+item\n+list\n+item\n-item\n-list false\n-item\n-list false\n-item\n-list false\n+list\n+item\n+list\n+item\n+list\n+item\n\"x\n-item\n-list false\n-item\n-list false\n-item\n-list false\n",
-        "markdown": "- one\n- * * *\n- - -\n* * -\n- - - x\n"
+        "markdown": "- one\n- * * *\n- - -\n* * -\n- - - x\n",
+        "events": "+list\n+item\n\"one\n-item\n+item\nrule\n-item\n-list false\nrule\n+list\n+item\n+list\n+item\n+list\n+item\n-item\n-list false\n-item\n-list false\n-item\n-list false\n+list\n+item\n+list\n+item\n+list\n+item\n\"x\n-item\n-list false\n-item\n-list false\n-item\n-list false\n"
       },
       {
-        "events": "rule\n+p\n\"_ _ _ a\nsoft\n+em\n\"-\n-em\nsoft\n\"---a\n-p\n",
-        "markdown": "*\t*\t*\t\n_ _ _ a\n*-*\n---a"
+        "markdown": "*\t*\t*\t\n_ _ _ a\n*-*\n---a",
+        "events": "rule\n+p\n\"_ _ _ a\nsoft\n+em\n\"-\n-em\nsoft\n\"---a\n-p\n"
       },
       {
-        "events": "rule\n",
-        "markdown": "***"
+        "markdown": "***",
+        "events": "rule\n"
       },
       {
-        "events": "+p\n\"--\n-p\n",
-        "markdown": "--"
+        "markdown": "--",
+        "events": "+p\n\"--\n-p\n"
       },
       {
-        "events": "rule\nrule\n",
-        "markdown": "- - -\r\n* * *\r"
+        "markdown": "- - -\r\n* * *\r",
+        "events": "rule\nrule\n"
       }
     ]
   },
@@ -154,52 +154,52 @@
     "name": "indented code",
     "texts": [
       {
-        "events": "+code\n\"one\\n  two\\n\\n\\nthree\\n\n-code\n+p\n\"end\n-p\n",
-        "markdown": "    one\n      two\n\n\n    three\n\n\nend"
+        "markdown": "    one\n      two\n\n\n    three\n\n\nend",
+        "events": "+code\n\"one\\n  two\\n\\n\\nthree\\n\n-code\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+code\n\"one\\n\\n  \\ntwo\\n\n-code\n",
-        "markdown": "    one\n  \n      \n    two\n    \n"
+        "markdown": "    one\n  \n      \n    two\n    \n",
+        "events": "+code\n\"one\\n\\n  \\ntwo\\n\n-code\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"two\n-p\n+code\n\"code\\n\n-code\n+p\n\"three\n-p\n",
-        "markdown": "one\n    two\n\n    code\nthree"
+        "markdown": "one\n    two\n\n    code\nthree",
+        "events": "+p\n\"one\nsoft\n\"two\n-p\n+code\n\"code\\n\n-code\n+p\n\"three\n-p\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"one\n-p\n+code\n\"code\\n\n-code\n+p\n\"no code\n-p\n-item\n-list false\n",
-        "markdown": "- one\n\n      code\n\n     no code\n"
+        "markdown": "- one\n\n      code\n\n     no code\n",
+        "events": "+list\n+item\n+p\n\"one\n-p\n+code\n\"code\\n\n-code\n+p\n\"no code\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+code\n\"one\\ntwo\\n\tthree\\n\\nfour\n-code\n",
-        "markdown": "\tone\n \ttwo\n  \t\tthree\n\t\n\tfour"
+        "markdown": "\tone\n \ttwo\n  \t\tthree\n\t\n\tfour",
+        "events": "+code\n\"one\\ntwo\\n\tthree\\n\\nfour\n-code\n"
       },
       {
-        "events": "+code\n\"<a>\\n*b*\\n- c\\n&amp;\\\\*\n-code\n",
-        "markdown": "    <a>\n    *b*\n    - c\n    &amp;\\*"
+        "markdown": "    <a>\n    *b*\n    - c\n    &amp;\\*",
+        "events": "+code\n\"<a>\\n*b*\\n- c\\n&amp;\\\\*\n-code\n"
       },
       {
-        "events": "+quote\n+code\n\"  one\\n\n-code\n+p\n\"two\nsoft\n\"three\n-p\n-quote\n",
-        "markdown": ">\t\tone\n>  \ttwo\n>\tthree\n"
+        "markdown": ">\t\tone\n>  \ttwo\n>\tthree\n",
+        "events": "+quote\n+code\n\"  one\\n\n-code\n+p\n\"two\nsoft\n\"three\n-p\n-quote\n"
       },
       {
-        "events": "+list\n+item\n+code\n\"  one\\n\\n  two\\n\n-code\n-item\n-list false\n",
-        "markdown": "-\t\tone\n\n\t\ttwo\n"
+        "markdown": "-\t\tone\n\n\t\ttwo\n",
+        "events": "+list\n+item\n+code\n\"  one\\n\\n  two\\n\n-code\n-item\n-list false\n"
       },
       {
-        "events": "+code\n\"one\\ntwo\\n\\nthree\\n\n-code\n",
-        "markdown": "    one\r\n    two\r\n\r\n    three\r\n"
+        "markdown": "    one\r\n    two\r\n\r\n    three\r\n",
+        "events": "+code\n\"one\\ntwo\\n\\nthree\\n\n-code\n"
       },
       {
-        "events": "+code\n\"ab\n-code\n",
-        "markdown": "    a\rb"
+        "markdown": "    a\rb",
+        "events": "+code\n\"ab\n-code\n"
       },
       {
-        "events": "+code\n\"a\\rbc\\n\n-code\n",
-        "markdown": "    a\rbc\r\n"
+        "markdown": "    a\rbc\r\n",
+        "events": "+code\n\"a\\rbc\\n\n-code\n"
       },
       {
-        "events": "+code\n\"one\\n\n-code\n+quote\n+p\n\"two\nsoft\n\"three\n-p\n-quote\n",
-        "markdown": "    one\n> two\n    three"
+        "markdown": "    one\n> two\n    three",
+        "events": "+code\n\"one\\n\n-code\n+quote\n+p\n\"two\nsoft\n\"three\n-p\n-quote\n"
       }
     ]
   },
@@ -207,76 +207,76 @@
     "name": "fenced code",
     "texts": [
       {
-        "events": "+fence \n\"one\\n  two\\n\\n\n-code\n+p\n\"end\n-p\n",
-        "markdown": "```\none\n  two\n\n```\nend"
+        "markdown": "```\none\n  two\n\n```\nend",
+        "events": "+fence \n\"one\\n  two\\n\\n\n-code\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+fence rust  extra\n\"one\\n\n-code\n",
-        "markdown": "~~~ rust  extra \none\n~~~~\n"
+        "markdown": "~~~ rust  extra \none\n~~~~\n",
+        "events": "+fence rust  extra\n\"one\\n\n-code\n"
       },
       {
-        "events": "+fence \n\"```\\n~~~\\n\n-code\n+p\n\"end\n-p\n",
-        "markdown": "````\n```\n~~~\n`````  \nend"
+        "markdown": "````\n```\n~~~\n`````  \nend",
+        "events": "+fence \n\"```\\n~~~\\n\n-code\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+fence \n\"one\\n two\\n  three\\n\n-code\n+code\n\"```\\n\n-code\n",
-        "markdown": "   ```\n  one\n    two\n     three\n   ```\n    ```\n"
+        "markdown": "   ```\n  one\n    two\n     three\n   ```\n    ```\n",
+        "events": "+fence \n\"one\\n two\\n  three\\n\n-code\n+code\n\"```\\n\n-code\n"
       },
       {
-        "events": "+fence \n\"one\n-code\n",
-        "markdown": "```\none"
+        "markdown": "```\none",
+        "events": "+fence \n\"one\n-code\n"
       },
       {
-        "events": "+fence \n-code\n",
-        "markdown": "```"
+        "markdown": "```",
+        "events": "+fence \n-code\n"
       },
       {
-        "events": "+fence \n-code\n",
-        "markdown": "```\n"
+        "markdown": "```\n",
+        "events": "+fence \n-code\n"
       },
       {
-        "events": "+p\n`one\n-p\n",
-        "markdown": "``\none\n``\n"
+        "markdown": "``\none\n``\n",
+        "events": "+p\n`one\n-p\n"
       },
       {
-        "events": "+p\n\"``` a`b\nsoft\n\"one\n-p\n+fence \n-code\n",
-        "markdown": "``` a`b\none\n```\n"
+        "markdown": "``` a`b\none\n```\n",
+        "events": "+p\n\"``` a`b\nsoft\n\"one\n-p\n+fence \n-code\n"
       },
       {
-        "events": "+fence a`b ~~~\n\"one\\n~~~ c\\n\n-code\n",
-        "markdown": "~~~ a`b ~~~\none\n~~~ c\n~~~\n"
+        "markdown": "~~~ a`b ~~~\none\n~~~ c\n~~~\n",
+        "events": "+fence a`b ~~~\n\"one\\n~~~ c\\n\n-code\n"
       },
       {
-        "events": "+fence a&b*c \\\\d\n\"one\\n\n-code\n",
-        "markdown": "``` a&amp;b\\*c&#32;\\d\none\n```"
+        "markdown": "``` a&amp;b\\*c&#32;\\d\none\n```",
+        "events": "+fence a&b*c \\\\d\n\"one\\n\n-code\n"
       },
       {
-        "events": "+p\n\"one\n-p\n+fence \n\"two\\n\n-code\n+p\n\"three\n-p\n",
-        "markdown": "one\n```\ntwo\n```\nthree"
+        "markdown": "one\n```\ntwo\n```\nthree",
+        "events": "+p\n\"one\n-p\n+fence \n\"two\\n\n-code\n+p\n\"three\n-p\n"
       },
       {
-        "events": "+quote\n+fence \n\"one\\n\n-code\n-quote\n+p\n\"two\n-p\n+quote\n+fence \n-code\n-quote\n+p\n\"three\n-p\n+fence \n-code\n",
-        "markdown": "> ```\n> one\n\ntwo\n> ```\nthree\n```\n"
+        "markdown": "> ```\n> one\n\ntwo\n> ```\nthree\n```\n",
+        "events": "+quote\n+fence \n\"one\\n\n-code\n-quote\n+p\n\"two\n-p\n+quote\n+fence \n-code\n-quote\n+p\n\"three\n-p\n+fence \n-code\n"
       },
       {
-        "events": "+list\n+item\n+fence \n\"one\\n\\ntwo\\n\n-code\n-item\n-list false\n+fence \n-code\n",
-        "markdown": "- ```\n  one\n\n  two\n ```\n"
+        "markdown": "- ```\n  one\n\n  two\n ```\n",
+        "events": "+list\n+item\n+fence \n\"one\\n\\ntwo\\n\n-code\n-item\n-list false\n+fence \n-code\n"
       },
       {
-        "events": "+list\n+item\n+fence \n\"  one\\n\ttwo\\n\n-code\n-item\n-list false\n",
-        "markdown": "- ~~~\n\tone\n  \ttwo\n  ~~~"
+        "markdown": "- ~~~\n\tone\n  \ttwo\n  ~~~",
+        "events": "+list\n+item\n+fence \n\"  one\\n\ttwo\\n\n-code\n-item\n-list false\n"
       },
       {
-        "events": "+fence \n\"one\\n\\n\n-code\n+p\n\"two\n-p\n",
-        "markdown": "```\r\none\r\n\r\n```\r\ntwo"
+        "markdown": "```\r\none\r\n\r\n```\r\ntwo",
+        "events": "+fence \n\"one\\n\\n\n-code\n+p\n\"two\n-p\n"
       },
       {
-        "events": "+fence xy\n\"a\\rb\\n```\t\\nc\\n\n-code\n",
-        "markdown": "```x\ry\r\na\rb\r\n```\t\nc\n```"
+        "markdown": "```x\ry\r\na\rb\r\n```\t\nc\n```",
+        "events": "+fence xy\n\"a\\rb\\n```\t\\nc\\n\n-code\n"
       },
       {
-        "events": "+fence \n\"  one\\n  two\\n\n-code\n+p\n\"end\n-p\n",
-        "markdown": "  ```\n\tone\n \ttwo\n```\nend"
+        "markdown": "  ```\n\tone\n \ttwo\n```\nend",
+        "events": "+fence \n\"  one\\n  two\\n\n-code\n+p\n\"end\n-p\n"
       }
     ]
   },
@@ -284,92 +284,92 @@
     "name": "HTML blocks",
     "texts": [
       {
-        "events": "+html\n<<div>\\n\n<*one*\\n\n<</div>\\n\n-html\n+p\n+em\n\"two\n-em\n-p\n",
-        "markdown": "<div>\n*one*\n</div>\n\n*two*\n"
+        "markdown": "<div>\n*one*\n</div>\n\n*two*\n",
+        "events": "+html\n<<div>\\n\n<*one*\\n\n<</div>\\n\n-html\n+p\n+em\n\"two\n-em\n-p\n"
       },
       {
-        "events": "+p\n\"one\n-p\n+html\n<<div>\\n\n<two\\n\n-html\n+html\n<<b>\\n\n<three\\n\n<</b>\\n\n-html\n+p\n\"four\nsoft\n=<b>\nsoft\n\"five\n-p\n",
-        "markdown": "one\n<div>\ntwo\n\n<b>\nthree\n</b>\n\nfour\n<b>\nfive"
+        "markdown": "one\n<div>\ntwo\n\n<b>\nthree\n</b>\n\nfour\n<b>\nfive",
+        "events": "+p\n\"one\n-p\n+html\n<<div>\\n\n<two\\n\n-html\n+html\n<<b>\\n\n<three\\n\n<</b>\\n\n-html\n+p\n\"four\nsoft\n=<b>\nsoft\n\"five\n-p\n"
       },
       {
-        "events": "+html\n<<pre a>\\n\n<\\n\n<one\\n\n<</pre> two\\n\n-html\n+p\n\"three\n-p\n",
-        "markdown": "<pre a>\n\none\n</pre> two\nthree"
+        "markdown": "<pre a>\n\none\n</pre> two\nthree",
+        "events": "+html\n<<pre a>\\n\n<\\n\n<one\\n\n<</pre> two\\n\n-html\n+p\n\"three\n-p\n"
       },
       {
-        "events": "+html\n<<script>\\n\n<\\n\n<let a = '</style>';\\n\n<\\n\n<</script>\\n\n-html\n+p\n\"end\n-p\n",
-        "markdown": "<script>\n\nlet a = '</style>';\n\n</script>\nend"
+        "markdown": "<script>\n\nlet a = '</style>';\n\n</script>\nend",
+        "events": "+html\n<<script>\\n\n<\\n\n<let a = '</style>';\\n\n<\\n\n<</script>\\n\n-html\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+html\n<<style\\n\n<>\\n\n<\\n\n<p {}\\n\n<</STYLE>\\n\n<\\n\n<</style>end\\n\n-html\n+p\n\"end\n-p\n",
-        "markdown": "<style\n>\n\np {}\n</STYLE>\n\n</style>end\nend"
+        "markdown": "<style\n>\n\np {}\n</STYLE>\n\n</style>end\nend",
+        "events": "+html\n<<style\\n\n<>\\n\n<\\n\n<p {}\\n\n<</STYLE>\\n\n<\\n\n<</style>end\\n\n-html\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+html\n<<textarea>\\n\n<\\n\n<*a*\\n\n<\\n\n<</textarea>\n-html\n",
-        "markdown": "<textarea>\n\n*a*\n\n</textarea>"
+        "markdown": "<textarea>\n\n*a*\n\n</textarea>",
+        "events": "+html\n<<textarea>\\n\n<\\n\n<*a*\\n\n<\\n\n<</textarea>\n-html\n"
       },
       {
-        "events": "+html\n<<!-- one\\n\n<\\n\n<two --> three\\n\n-html\n+p\n\"four\n-p\n",
-        "markdown": "<!-- one\n\ntwo --> three\nfour"
+        "markdown": "<!-- one\n\ntwo --> three\nfour",
+        "events": "+html\n<<!-- one\\n\n<\\n\n<two --> three\\n\n-html\n+p\n\"four\n-p\n"
       },
       {
-        "events": "+html\n<<!-->\\n\n-html\n+p\n\"four\n-p\n+html\n<<!-- a -->\\n\n-html\n+p\n\"five\n-p\n",
-        "markdown": "<!-->\nfour\n<!-- a -->\nfive"
+        "markdown": "<!-->\nfour\n<!-- a -->\nfive",
+        "events": "+html\n<<!-->\\n\n-html\n+p\n\"four\n-p\n+html\n<<!-- a -->\\n\n-html\n+p\n\"five\n-p\n"
       },
       {
-        "events": "+html\n<<?php\\n\n<\\n\n<echo '>';\\n\n<\\n\n<?>\\n\n-html\n+p\n\"end\n-p\n",
-        "markdown": "<?php\n\necho '>';\n\n?>\nend"
+        "markdown": "<?php\n\necho '>';\n\n?>\nend",
+        "events": "+html\n<<?php\\n\n<\\n\n<echo '>';\\n\n<\\n\n<?>\\n\n-html\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+html\n<<!DOCTYPE html>\\n\n-html\n+p\n\"end\n-p\n+html\n<<!a\\n\n<\\n\n<b>\\n\n-html\n+p\n\"end\n-p\n",
-        "markdown": "<!DOCTYPE html>\nend\n<!a\n\nb>\nend"
+        "markdown": "<!DOCTYPE html>\nend\n<!a\n\nb>\nend",
+        "events": "+html\n<<!DOCTYPE html>\\n\n-html\n+p\n\"end\n-p\n+html\n<<!a\\n\n<\\n\n<b>\\n\n-html\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+html\n<<![CDATA[\\n\n<\\n\n<*a*\\n\n<]]>\\n\n-html\n+p\n\"end\n-p\n",
-        "markdown": "<![CDATA[\n\n*a*\n]]>\nend"
+        "markdown": "<![CDATA[\n\n*a*\n]]>\nend",
+        "events": "+html\n<<![CDATA[\\n\n<\\n\n<*a*\\n\n<]]>\\n\n-html\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+p\n=<del>\n+em\n\"one\n-em\n=</del>\nsoft\n=<del>\nsoft\n+em\n\"one\n-em\nsoft\n=</del>\n-p\n+html\n<<a b='c' d=\"e\" f=g h>  \\n\n<x\\n\n-html\n+html\n<</a >\\n\n<y\n-html\n",
-        "markdown": "<del>*one*</del>\n<del>\n*one*\n</del>\n\n<a b='c' d=\"e\" f=g h>  \nx\n\n</a >\ny"
+        "markdown": "<del>*one*</del>\n<del>\n*one*\n</del>\n\n<a b='c' d=\"e\" f=g h>  \nx\n\n</a >\ny",
+        "events": "+p\n=<del>\n+em\n\"one\n-em\n=</del>\nsoft\n=<del>\nsoft\n+em\n\"one\n-em\nsoft\n=</del>\n-p\n+html\n<<a b='c' d=\"e\" f=g h>  \\n\n<x\\n\n-html\n+html\n<</a >\\n\n<y\n-html\n"
       },
       {
-        "events": "+p\n=<a b=c\\nd>\n-p\n+p\n\"<a+b>\n-p\n+p\n\"<a b='c'd>\n-p\n+p\n\"< a>\n-p\n+p\n\"<1>\n-p\n+p\n\"</a b>\n-p\n+html\n<<b/>\\n\n<x\n-html\n",
-        "markdown": "<a b=c\nd>\n\n<a+b>\n\n<a b='c'd>\n\n< a>\n\n<1>\n\n</a b>\n\n<b/>\nx"
+        "markdown": "<a b=c\nd>\n\n<a+b>\n\n<a b='c'd>\n\n< a>\n\n<1>\n\n</a b>\n\n<b/>\nx",
+        "events": "+p\n=<a b=c\\nd>\n-p\n+p\n\"<a+b>\n-p\n+p\n\"<a b='c'd>\n-p\n+p\n\"< a>\n-p\n+p\n\"<1>\n-p\n+p\n\"</a b>\n-p\n+html\n<<b/>\\n\n<x\n-html\n"
       },
       {
-        "events": "+html\n<  <div>\\n\n<    one\\n\n<      two\\n\n-html\n+code\n\"<div>\n-code\n",
-        "markdown": "  <div>\n    one\n      two\n\n    <div>"
+        "markdown": "  <div>\n    one\n      two\n\n    <div>",
+        "events": "+html\n<  <div>\\n\n<    one\\n\n<      two\\n\n-html\n+code\n\"<div>\n-code\n"
       },
       {
-        "events": "+quote\n+html\n<<div>\\n\n<one\\n\n-html\n-quote\n+p\n\"two\n-p\n+quote\n+html\n<<pre>\\n\n-html\n-quote\n+p\n\"one\n-p\n",
-        "markdown": "> <div>\n> one\n\ntwo\n> <pre>\none"
+        "markdown": "> <div>\n> one\n\ntwo\n> <pre>\none",
+        "events": "+quote\n+html\n<<div>\\n\n<one\\n\n-html\n-quote\n+p\n\"two\n-p\n+quote\n+html\n<<pre>\\n\n-html\n-quote\n+p\n\"one\n-p\n"
       },
       {
-        "events": "+list\n+item\n+html\n<<div>\\n\n-html\n-item\n+item\n\"one\n-item\n+item\n+html\n<<div>\\n\n<one\\n\n<two\\n\n-html\n-item\n-list false\n",
-        "markdown": "- <div>\n- one\n-\t<div>\n\tone\n  \ttwo\n"
+        "markdown": "- <div>\n- one\n-\t<div>\n\tone\n  \ttwo\n",
+        "events": "+list\n+item\n+html\n<<div>\\n\n-html\n-item\n+item\n\"one\n-item\n+item\n+html\n<<div>\\n\n<one\\n\n<two\\n\n-html\n-item\n-list false\n"
       },
       {
-        "events": "+html\n<<table><tr>\\n\n-html\n+html\n<<h1/>\\n\n-html\n+html\n<<H6>\\n\n-html\n+html\n<<p1>\\n\n-html\n+html\n<</li\\n\n-html\n+html\n<<search \\n\n-html\n+p\n\"<div/ >\n-p\n",
-        "markdown": "<table><tr>\n\n<h1/>\n\n<H6>\n\n<p1>\n\n</li\n\n<search \n\n<div/ >\n"
+        "markdown": "<table><tr>\n\n<h1/>\n\n<H6>\n\n<p1>\n\n</li\n\n<search \n\n<div/ >\n",
+        "events": "+html\n<<table><tr>\\n\n-html\n+html\n<<h1/>\\n\n-html\n+html\n<<H6>\\n\n-html\n+html\n<<p1>\\n\n-html\n+html\n<</li\\n\n-html\n+html\n<<search \\n\n-html\n+p\n\"<div/ >\n-p\n"
       },
       {
-        "events": "+html\n<<div>\\n\n<one\\n\n-html\n+p\n\"two\n-p\n+html\n<<!-- a\\n\n<b -->\\n\n-html\n",
-        "markdown": "<div>\r\none\r\n\r\ntwo\r\n<!-- a\r\nb -->\r\n"
+        "markdown": "<div>\r\none\r\n\r\ntwo\r\n<!-- a\r\nb -->\r\n",
+        "events": "+html\n<<div>\\n\n<one\\n\n-html\n+p\n\"two\n-p\n+html\n<<!-- a\\n\n<b -->\\n\n-html\n"
       },
       {
-        "events": "+html\n<<div>\\n\n<ab\n-html\n",
-        "markdown": "<div>\na\rb"
+        "markdown": "<div>\na\rb",
+        "events": "+html\n<<div>\\n\n<ab\n-html\n"
       },
       {
-        "events": "+html\n<<div>\\n\n<a\\rbcd\n-html\n",
-        "markdown": "<div>\na\rbc\rd"
+        "markdown": "<div>\na\rbc\rd",
+        "events": "+html\n<<div>\\n\n<a\\rbcd\n-html\n"
       },
       {
-        "events": "+html\n<<prefix>\\n\n-html\n+html\n<<pre\\n\n<\\n\n<<pre/>\\n\n<\\n\n<<!1>\\n\n<\\n\n<<!\\n\n<\\n\n<<?\n-html\n",
-        "markdown": "<prefix>\n\n<pre\n\n<pre/>\n\n<!1>\n\n<!\n\n<?"
+        "markdown": "<prefix>\n\n<pre\n\n<pre/>\n\n<!1>\n\n<!\n\n<?",
+        "events": "+html\n<<prefix>\\n\n-html\n+html\n<<pre\\n\n<\\n\n<<pre/>\\n\n<\\n\n<<!1>\\n\n<\\n\n<<!\\n\n<\\n\n<<?\n-html\n"
       },
       {
-        "events": "+quote\n+html\n< <pre>\\n\n<  \tone\\n\n<  two\\n\n-html\n-quote\n",
-        "markdown": ">  <pre>\n>\t\tone\n>   two\n"
+        "markdown": ">  <pre>\n>\t\tone\n>   two\n",
+        "events": "+quote\n+html\n< <pre>\\n\n<  \tone\\n\n<  two\\n\n-html\n-quote\n"
       }
     ]
   },
@@ -377,44 +377,44 @@
     "name": "quotes",
     "texts": [
       {
-        "events": "+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"three\nsoft\n\"four\nsoft\n\"> five\n-p\n-quote\n",
-        "markdown": "> one\n> two\n>three\n   > four\n    > five\n"
+        "markdown": "> one\n> two\n>three\n   > four\n    > five\n",
+        "events": "+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"three\nsoft\n\"four\nsoft\n\"> five\n-p\n-quote\n"
       },
       {
-        "events": "+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"===\nsoft\n\"three\n-p\n-quote\nrule\n",
-        "markdown": "> one\ntwo\n===\n> three\n---\n"
+        "markdown": "> one\ntwo\n===\n> three\n---\n",
+        "events": "+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"===\nsoft\n\"three\n-p\n-quote\nrule\n"
       },
       {
-        "events": "+quote\n+list\n+item\n\"one\nsoft\n\"two\n-item\n+item\n\"three\n-item\n-list false\n-quote\n+list\n+item\n\"four\n-item\n-list false\n",
-        "markdown": "> - one\ntwo\n> - three\n- four\n"
+        "markdown": "> - one\ntwo\n> - three\n- four\n",
+        "events": "+quote\n+list\n+item\n\"one\nsoft\n\"two\n-item\n+item\n\"three\n-item\n-list false\n-quote\n+list\n+item\n\"four\n-item\n-list false\n"
       },
       {
-        "events": "+quote\n+code\n\"code\\n\n-code\n-quote\n+code\n\"code\\n\n-code\n+quote\n+fence \n-code\n-quote\n+p\n\"one\n-p\n+fence \n-code\n",
-        "markdown": ">     code\n    code\n> ```\none\n```\n"
+        "markdown": ">     code\n    code\n> ```\none\n```\n",
+        "events": "+quote\n+code\n\"code\\n\n-code\n-quote\n+code\n\"code\\n\n-code\n+quote\n+fence \n-code\n-quote\n+p\n\"one\n-p\n+fence \n-code\n"
       },
       {
-        "events": "+quote\n-quote\n+quote\n+p\n\"one\n-p\n+p\n\"two\n-p\n-quote\n+quote\n+p\n\"three\n-p\n-quote\n",
-        "markdown": ">\n> \n>\t\n\n>\n> one\n>  \n> two\n\n> three"
+        "markdown": ">\n> \n>\t\n\n>\n> one\n>  \n> two\n\n> three",
+        "events": "+quote\n-quote\n+quote\n+p\n\"one\n-p\n+p\n\"two\n-p\n-quote\n+quote\n+p\n\"three\n-p\n-quote\n"
       },
       {
-        "events": "+quote\n+quote\n+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"three\nsoft\n\"four\n-p\n-quote\n-quote\n-quote\n+quote\n+quote\n+p\n\"five\n-p\n-quote\n+p\n\"six\n-p\n-quote\n",
-        "markdown": "> > > one\n> two\nthree\n> > four\n\n> > five\n>\n> six"
+        "markdown": "> > > one\n> two\nthree\n> > four\n\n> > five\n>\n> six",
+        "events": "+quote\n+quote\n+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"three\nsoft\n\"four\n-p\n-quote\n-quote\n-quote\n+quote\n+quote\n+p\n\"five\n-p\n-quote\n+p\n\"six\n-p\n-quote\n"
       },
       {
-        "events": "+p\n\"one\n-p\n+quote\n+p\n\"two\n-p\n+h1\n\"three\n-h1\n-quote\n+p\n\"four\n-p\n",
-        "markdown": "one\n> two\n> # three\nfour"
+        "markdown": "one\n> two\n> # three\nfour",
+        "events": "+p\n\"one\n-p\n+quote\n+p\n\"two\n-p\n+h1\n\"three\n-h1\n-quote\n+p\n\"four\n-p\n"
       },
       {
-        "events": "+quote\n+quote\n+p\n\"one\n-p\n+quote\n+p\n\"two\n-p\n-quote\n-quote\n+p\n\"three\n-p\n-quote\n",
-        "markdown": ">>one\n> > > two\n>>\n> three"
+        "markdown": ">>one\n> > > two\n>>\n> three",
+        "events": "+quote\n+quote\n+p\n\"one\n-p\n+quote\n+p\n\"two\n-p\n-quote\n-quote\n+p\n\"three\n-p\n-quote\n"
       },
       {
-        "events": "+quote\n+p\n\"one\n-p\n-quote\n+quote\n+p\n\"two\n-p\n-quote\n+quote\n-quote\n",
-        "markdown": "> one\n\n> two\n\n\n>"
+        "markdown": "> one\n\n> two\n\n\n>",
+        "events": "+quote\n+p\n\"one\n-p\n-quote\n+quote\n+p\n\"two\n-p\n-quote\n+quote\n-quote\n"
       },
       {
-        "events": "+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"three\n-p\n-quote\n",
-        "markdown": ">\tone\n>\t\ttwo\n> \tthree"
+        "markdown": ">\tone\n>\t\ttwo\n> \tthree",
+        "events": "+quote\n+p\n\"one\nsoft\n\"two\nsoft\n\"three\n-p\n-quote\n"
       }
     ]
   },
@@ -422,116 +422,116 @@
     "name": "lists",
     "texts": [
       {
-        "events": "+list\n+item\n+p\n\"one\n-p\n-item\n+item\n+p\n\"two\n-p\n+p\n\"more\n-p\n-item\n+item\n+p\n\"three\n-p\n-item\n-list false\n",
-        "markdown": "- one\n- two\n\n  more\n- three\n"
+        "markdown": "- one\n- two\n\n  more\n- three\n",
+        "events": "+list\n+item\n+p\n\"one\n-p\n-item\n+item\n+p\n\"two\n-p\n+p\n\"more\n-p\n-item\n+item\n+p\n\"three\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n\"one\n-item\n+item\n\"two\n-item\n+item\n\"three\n-item\n-list false\n+p\n\"end\n-p\n",
-        "markdown": "- one\n- two\n- three\n\nend"
+        "markdown": "- one\n- two\n- three\n\nend",
+        "events": "+list\n+item\n\"one\n-item\n+item\n\"two\n-item\n+item\n\"three\n-item\n-list false\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"one\n-p\n-item\n+item\n+p\n\"two\n-p\n-item\n-list false\n",
-        "markdown": "- one\n\n- two\n"
+        "markdown": "- one\n\n- two\n",
+        "events": "+list\n+item\n+p\n\"one\n-p\n-item\n+item\n+p\n\"two\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n\"one\n-item\n-list false\n+list\n+item\n\"two\n-item\n-list false\n+list\n+item\n\"three\n-item\n-list false\n+list 1\n+item\n\"four\n-item\n+item\n\"five\n-item\n-list true\n+list 3\n+item\n\"six\n-item\n-list true\n",
-        "markdown": "- one\n+ two\n* three\n1. four\n2. five\n3) six\n"
+        "markdown": "- one\n+ two\n* three\n1. four\n2. five\n3) six\n",
+        "events": "+list\n+item\n\"one\n-item\n-list false\n+list\n+item\n\"two\n-item\n-list false\n+list\n+item\n\"three\n-item\n-list false\n+list 1\n+item\n\"four\n-item\n+item\n\"five\n-item\n-list true\n+list 3\n+item\n\"six\n-item\n-list true\n"
       },
       {
-        "events": "+list 7\n+item\n\"one\n-item\n+item\n\"two\n-item\n+item\n\"three\n-item\n-list true\n",
-        "markdown": "7. one\n8. two\n1. three\n"
+        "markdown": "7. one\n8. two\n1. three\n",
+        "events": "+list 7\n+item\n\"one\n-item\n+item\n\"two\n-item\n+item\n\"three\n-item\n-list true\n"
       },
       {
-        "events": "+list 0\n+item\n\"zero\n-item\n+item\n\"three\n-item\n+item\n\"nine\nsoft\n\"1234567890. ten\nsoft\n\"-1. minus\n-item\n-list true\n",
-        "markdown": "0. zero\n003. three\n123456789. nine\n1234567890. ten\n-1. minus"
+        "markdown": "0. zero\n003. three\n123456789. nine\n1234567890. ten\n-1. minus",
+        "events": "+list 0\n+item\n\"zero\n-item\n+item\n\"three\n-item\n+item\n\"nine\nsoft\n\"1234567890. ten\nsoft\n\"-1. minus\n-item\n-list true\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"2. two\n-p\n+list 1\n+item\n\"three\n-item\n-list true\n+list\n+item\n\"four\nsoft\n\"one\n-item\n+item\n-item\n-list false\n+p\n\"two\nsoft\n\"1.\nsoft\n\"three\n-p\n",
-        "markdown": "one\n2. two\n1. three\n- four\none\n-\ntwo\n1.\nthree\n"
+        "markdown": "one\n2. two\n1. three\n- four\none\n-\ntwo\n1.\nthree\n",
+        "events": "+p\n\"one\nsoft\n\"2. two\n-p\n+list 1\n+item\n\"three\n-item\n-list true\n+list\n+item\n\"four\nsoft\n\"one\n-item\n+item\n-item\n-list false\n+p\n\"two\nsoft\n\"1.\nsoft\n\"three\n-p\n"
       },
       {
-        "events": "+list\n+item\n\"one\n-item\n+item\n\"two\n-item\n+item\n\"three\n-item\n+item\n\"four\nsoft\n\"- five\n-item\n-list false\n",
-        "markdown": "- one\n - two\n  - three\n   - four\n    - five\n"
+        "markdown": "- one\n - two\n  - three\n   - four\n    - five\n",
+        "events": "+list\n+item\n\"one\n-item\n+item\n\"two\n-item\n+item\n\"three\n-item\n+item\n\"four\nsoft\n\"- five\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n\"a\n+list\n+item\n\"b\n+list\n+item\n+p\n\"c\n-p\n+p\n\"d\n-p\n-item\n-list false\n-item\n+item\n\"e\n-item\n-list false\n-item\n+item\n\"f\n-item\n-list false\n",
-        "markdown": "- a\n  - b\n    - c\n\n      d\n  - e\n- f\n"
+        "markdown": "- a\n  - b\n    - c\n\n      d\n  - e\n- f\n",
+        "events": "+list\n+item\n\"a\n+list\n+item\n\"b\n+list\n+item\n+p\n\"c\n-p\n+p\n\"d\n-p\n-item\n-list false\n-item\n+item\n\"e\n-item\n-list false\n-item\n+item\n\"f\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"a\n-p\n+list\n+item\n\"b\n-item\n+item\n\"c\n-item\n-list false\n-item\n-list false\n",
-        "markdown": "- a\n\n  - b\n  - c\n"
+        "markdown": "- a\n\n  - b\n  - c\n",
+        "events": "+list\n+item\n+p\n\"a\n-p\n+list\n+item\n\"b\n-item\n+item\n\"c\n-item\n-list false\n-item\n-list false\n"
       },
       {
-        "events": "+list 1\n+item\n+p\n\"one\n-p\n+p\n\"two\n-p\n+code\n\"code\\n\n-code\n+quote\n+p\n\"quote\n-p\n-quote\n-item\n-list true\n",
-        "markdown": "1.  one\n\n    two\n\n        code\n\n    > quote\n"
+        "markdown": "1.  one\n\n    two\n\n        code\n\n    > quote\n",
+        "events": "+list 1\n+item\n+p\n\"one\n-p\n+p\n\"two\n-p\n+code\n\"code\\n\n-code\n+quote\n+p\n\"quote\n-p\n-quote\n-item\n-list true\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"one\n-p\n+p\n\"two\n-p\n-item\n+item\n+code\n\"code\\n\\ntwo\\n\n-code\n-item\n-list false\n",
-        "markdown": "-    one\n\n     two\n-     code\n\n      two\n"
+        "markdown": "-    one\n\n     two\n-     code\n\n      two\n",
+        "events": "+list\n+item\n+p\n\"one\n-p\n+p\n\"two\n-p\n-item\n+item\n+code\n\"code\\n\\ntwo\\n\n-code\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n\"one\n-item\n+item\n-item\n-list false\n+h2\n\"two\n-h2\n+list\n+item\n\"three\n-item\n-list false\n+list\n+item\n-item\n-list false\n+p\n\"four\n-p\n",
-        "markdown": "-\n  one\n-\n\n  two\n-\n- three\n*\n\n  four\n"
+        "markdown": "-\n  one\n-\n\n  two\n-\n- three\n*\n\n  four\n",
+        "events": "+list\n+item\n\"one\n-item\n+item\n-item\n-list false\n+h2\n\"two\n-h2\n+list\n+item\n\"three\n-item\n-list false\n+list\n+item\n-item\n-list false\n+p\n\"four\n-p\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"one\n-p\n+p\n\"two\n-p\n-item\n+item\n+p\n\"three\n-p\n+p\n\"code\n-p\n-item\n-list false\n",
-        "markdown": "- one\n\n\n  two\n\n\n- three\n\n\n\n    code\n"
+        "markdown": "- one\n\n\n  two\n\n\n- three\n\n\n\n    code\n",
+        "events": "+list\n+item\n+p\n\"one\n-p\n+p\n\"two\n-p\n-item\n+item\n+p\n\"three\n-p\n+p\n\"code\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n\"one\nsoft\n\"two\nsoft\n\"three\nsoft\n\"four\n-item\n-list false\n+p\n\"five\n-p\n",
-        "markdown": "- one\ntwo\n  three\n    four\n\nfive\n"
+        "markdown": "- one\ntwo\n  three\n    four\n\nfive\n",
+        "events": "+list\n+item\n\"one\nsoft\n\"two\nsoft\n\"three\nsoft\n\"four\n-item\n-list false\n+p\n\"five\n-p\n"
       },
       {
-        "events": "+list\n+item\n+list\n+item\n+list\n+item\n\"one\n-item\n-list false\n-item\n-list false\n-item\n-list false\n+list 1\n+item\n+list\n+item\n+list 2\n+item\n\"two\n-item\n-list true\n-item\n-list false\n-item\n-list true\n",
-        "markdown": "- - - one\n1. - 2. two\n"
+        "markdown": "- - - one\n1. - 2. two\n",
+        "events": "+list\n+item\n+list\n+item\n+list\n+item\n\"one\n-item\n-list false\n-item\n-list false\n-item\n-list false\n+list 1\n+item\n+list\n+item\n+list 2\n+item\n\"two\n-item\n-list true\n-item\n-list false\n-item\n-list true\n"
       },
       {
-        "events": "+list\n+item\n+h1\n\"one\n-h1\n-item\n+item\n+h2\n\"two\n-h2\n\"three\n-item\n+item\n+quote\n+p\n\"four\nsoft\n\"five\n-p\n-quote\n-item\n+item\n+fence \n\"six\\n\n-code\n-item\n-list false\n",
-        "markdown": "- # one\n- two\n  ---\n  three\n- > four\n  five\n- ```\n  six\n  ```\n"
+        "markdown": "- # one\n- two\n  ---\n  three\n- > four\n  five\n- ```\n  six\n  ```\n",
+        "events": "+list\n+item\n+h1\n\"one\n-h1\n-item\n+item\n+h2\n\"two\n-h2\n\"three\n-item\n+item\n+quote\n+p\n\"four\nsoft\n\"five\n-p\n-quote\n-item\n+item\n+fence \n\"six\\n\n-code\n-item\n-list false\n"
       },
       {
-        "events": "+p\n\"-one\nsoft\n\"1.one\nsoft\n\"1 one\n-p\n+list\n+item\n\"one\n-item\n+item\n+code\n\"  one\\n\n-code\n-item\n-list false\n+list 1\n+item\n\"one\n-item\n-list true\n",
-        "markdown": "-one\n1.one\n1 one\n-\tone\n-\t\tone\n1.\tone\n"
+        "markdown": "-one\n1.one\n1 one\n-\tone\n-\t\tone\n1.\tone\n",
+        "events": "+p\n\"-one\nsoft\n\"1.one\nsoft\n\"1 one\n-p\n+list\n+item\n\"one\n-item\n+item\n+code\n\"  one\\n\n-code\n-item\n-list false\n+list 1\n+item\n\"one\n-item\n-list true\n"
       },
       {
-        "events": "+list\n+item\n-item\n+item\n+p\n\"one\n-p\n-item\n+item\n+p\n\"two\n-p\n-item\n-list false\n",
-        "markdown": "- [a]: /b\n- one\n\n  [c]: /d\n- two\n"
+        "markdown": "- [a]: /b\n- one\n\n  [c]: /d\n- two\n",
+        "events": "+list\n+item\n-item\n+item\n+p\n\"one\n-p\n-item\n+item\n+p\n\"two\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n\"a\n+quote\n+p\n\"b\n-p\n-quote\n-item\n+item\n\"c\n-item\n-list false\n",
-        "markdown": "* a\n  > b\n  >\n* c\n"
+        "markdown": "* a\n  > b\n  >\n* c\n",
+        "events": "+list\n+item\n\"a\n+quote\n+p\n\"b\n-p\n-quote\n-item\n+item\n\"c\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"a\n-p\n+quote\n+p\n\"b\n-p\n-quote\n+p\n\"c\n-p\n-item\n+item\n+p\n\"d\n-p\n-item\n-list false\n",
-        "markdown": "- a\n  > b\n\n  c\n- d\n"
+        "markdown": "- a\n  > b\n\n  c\n- d\n",
+        "events": "+list\n+item\n+p\n\"a\n-p\n+quote\n+p\n\"b\n-p\n-quote\n+p\n\"c\n-p\n-item\n+item\n+p\n\"d\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n-item\n+item\n+p\n\"c\n-p\n-item\n-list false\n+html\n<<!-- -->\\n\n-html\n+list\n+item\n\"d\n-item\n-list false\n",
-        "markdown": "- a\n- b\n\n\n- c\n<!-- -->\n- d"
+        "markdown": "- a\n- b\n\n\n- c\n<!-- -->\n- d",
+        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n-item\n+item\n+p\n\"c\n-p\n-item\n-list false\n+html\n<<!-- -->\\n\n-html\n+list\n+item\n\"d\n-item\n-list false\n"
       },
       {
-        "events": "+list 1\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\nsoft\n\"3. c\n-p\n-item\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n-item\n-list true\n+code\n\"3. c\\n\n-code\n",
-        "markdown": "1. a\n  2. b\n    3. c\n\n1. a\n\n  2. b\n\n    3. c\n"
+        "markdown": "1. a\n  2. b\n    3. c\n\n1. a\n\n  2. b\n\n    3. c\n",
+        "events": "+list 1\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\nsoft\n\"3. c\n-p\n-item\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n-item\n-list true\n+code\n\"3. c\\n\n-code\n"
       },
       {
-        "events": "+list\n+item\n-item\n+item\n-item\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n-item\n-list false\n",
-        "markdown": "-\n\n-\n\n- a\n\n-   \n   b\n"
+        "markdown": "-\n\n-\n\n- a\n\n-   \n   b\n",
+        "events": "+list\n+item\n-item\n+item\n-item\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n+p\n\"c\n-p\n-item\n-list false\n",
-        "markdown": "- a\n -\t b\n\n\t  c\n"
+        "markdown": "- a\n -\t b\n\n\t  c\n",
+        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n+p\n\"c\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n+p\n\"c\n-p\n-item\n-list false\n",
-        "markdown": "- a\r\n- b\r\n\r\n  c\r\n"
+        "markdown": "- a\r\n- b\r\n\r\n  c\r\n",
+        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n+p\n\"c\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+list 10\n+item\n\"a\nsoft\n\"b\nsoft\n\"c\n-item\n-list true\n+p\n\"d\n-p\n+code\n\"e\\n\n-code\n",
-        "markdown": "10) a\n    b\n   c\n\n   d\n\n    e\n"
+        "markdown": "10) a\n    b\n   c\n\n   d\n\n    e\n",
+        "events": "+list 10\n+item\n\"a\nsoft\n\"b\nsoft\n\"c\n-item\n-list true\n+p\n\"d\n-p\n+code\n\"e\\n\n-code\n"
       },
       {
-        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n+list\n+item\n+p\n\"c\n-p\n-item\n+item\n+p\n\"d\n-p\n-item\n-list false\n-item\n-list false\n+p\n\"e\n-p\n",
-        "markdown": "- a\n\n\n\n- b\n  - c\n\n\n  - d\n\ne"
+        "markdown": "- a\n\n\n\n- b\n  - c\n\n\n  - d\n\ne",
+        "events": "+list\n+item\n+p\n\"a\n-p\n-item\n+item\n+p\n\"b\n-p\n+list\n+item\n+p\n\"c\n-p\n-item\n+item\n+p\n\"d\n-p\n-item\n-list false\n-item\n-list false\n+p\n\"e\n-p\n"
       }
     ]
   },
@@ -539,36 +539,36 @@
     "name": "tasks",
     "texts": [
       {
-        "events": "+list\n+item\ntask false\n\"one\n-item\n+item\ntask true\n\"two\n-item\n+item\ntask true\n\"three\n-item\n+item\n\"[y] four\n-item\n+item\n\"[] five\n-item\n+item\n\"[ ]six\n-item\n-list false\n",
-        "markdown": "- [ ] one\n- [x] two\n- [X] three\n- [y] four\n- [] five\n- [ ]six\n"
+        "markdown": "- [ ] one\n- [x] two\n- [X] three\n- [y] four\n- [] five\n- [ ]six\n",
+        "events": "+list\n+item\ntask false\n\"one\n-item\n+item\ntask true\n\"two\n-item\n+item\ntask true\n\"three\n-item\n+item\n\"[y] four\n-item\n+item\n\"[] five\n-item\n+item\n\"[ ]six\n-item\n-list false\n"
       },
       {
-        "events": "+list 1\n+item\n+p\ntask true\n\"one\n-p\n-item\n+item\n+p\ntask false\n\"two\n-p\n+p\n\"more\n-p\n-item\n-list true\n",
-        "markdown": "1. [x] one\n\n2. [ ] two\n\n   more\n"
+        "markdown": "1. [x] one\n\n2. [ ] two\n\n   more\n",
+        "events": "+list 1\n+item\n+p\ntask true\n\"one\n-p\n-item\n+item\n+p\ntask false\n\"two\n-p\n+p\n\"more\n-p\n-item\n-list true\n"
       },
       {
-        "events": "+list\n+item\ntask false\n-item\n+item\ntask true\n-item\n+item\ntask false\n\"one\n-item\n-list false\n",
-        "markdown": "- [ ]\n- [x]  \n- [ ] \n  one\n"
+        "markdown": "- [ ]\n- [x]  \n- [ ] \n  one\n",
+        "events": "+list\n+item\ntask false\n-item\n+item\ntask true\n-item\n+item\ntask false\n\"one\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\ntask false\n\"one\n-item\n+item\n+code\n\"[ ] code\\n\n-code\n-item\n-list false\n+p\n\"[ ] two\n-p\n",
-        "markdown": "-   [ ]   one\n-     [ ] code\n[ ] two\n"
+        "markdown": "-   [ ]   one\n-     [ ] code\n[ ] two\n",
+        "events": "+list\n+item\ntask false\n\"one\n-item\n+item\n+code\n\"[ ] code\\n\n-code\n-item\n-list false\n+p\n\"[ ] two\n-p\n"
       },
       {
-        "events": "+list\n+item\ntask false\n\"one\n-item\n+item\ntask false\n\"one\n-item\n+item\ntask false\n\"[x] one\n-item\n+item\ntask false\n\"- one\n-item\n+item\ntask false\n\"# one\n-item\n-list false\n",
-        "markdown": "- [\t] one\n- [ ]\tone\n- [ ] [x] one\n- [ ] - one\n- [ ] # one\n"
+        "markdown": "- [\t] one\n- [ ]\tone\n- [ ] [x] one\n- [ ] - one\n- [ ] # one\n",
+        "events": "+list\n+item\ntask false\n\"one\n-item\n+item\ntask false\n\"one\n-item\n+item\ntask false\n\"[x] one\n-item\n+item\ntask false\n\"- one\n-item\n+item\ntask false\n\"# one\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\ntask true\n+em\n\"one\n-em\nsoft\n\"two\n+list\n+item\ntask false\n\"three\n-item\n-list false\n-item\n-list false\n+quote\n+p\n\"[x] four\n-p\n-quote\n+list\n+item\n\"one [x]\n-item\n-list false\n",
-        "markdown": "- [x] *one*\n  two\n  - [ ] three\n> [x] four\n- one [x]\n"
+        "markdown": "- [x] *one*\n  two\n  - [ ] three\n> [x] four\n- one [x]\n",
+        "events": "+list\n+item\ntask true\n+em\n\"one\n-em\nsoft\n\"two\n+list\n+item\ntask false\n\"three\n-item\n-list false\n-item\n-list false\n+quote\n+p\n\"[x] four\n-p\n-quote\n+list\n+item\n\"one [x]\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\n+table --\n+head\n+cell\n\"one\n-cell\n+cell\n\"two\n-cell\n-head\n-table\n-item\n+item\n+link Inline a | \n\" \n-link\n-item\n+item\n-item\n-list false\n",
-        "markdown": "- [x] one | two\n  --- | ---\n- [ ](a)\n- [x]: b\n"
+        "markdown": "- [x] one | two\n  --- | ---\n- [ ](a)\n- [x]: b\n",
+        "events": "+list\n+item\n+table --\n+head\n+cell\n\"one\n-cell\n+cell\n\"two\n-cell\n-head\n-table\n-item\n+item\n+link Inline a | \n\" \n-link\n-item\n+item\n-item\n-list false\n"
       },
       {
-        "events": "+list\n+item\ntask false\n\"===\n-item\n+item\n+h1\ntask false\n\"a\n-h1\n-item\n-list false\n",
-        "markdown": "- [ ]\n  ===\n- [ ] a\n  ==="
+        "markdown": "- [ ]\n  ===\n- [ ] a\n  ===",
+        "events": "+list\n+item\ntask false\n\"===\n-item\n+item\n+h1\ntask false\n\"a\n-h1\n-item\n-list false\n"
       }
     ]
   },
@@ -576,112 +576,112 @@
     "name": "definitions of links",
     "texts": [
       {
-        "events": "+p\n+link Shortcut /b | \n\"a\n-link\n\" \n+link Shortcut /b | \n\"A\n-link\n\" \n+link Shortcut /b | \n\" a \n-link\n\" [b]\n-p\n",
-        "markdown": "[a]: /b\n\n[a] [A] [ a ] [b]"
+        "markdown": "[a]: /b\n\n[a] [A] [ a ] [b]",
+        "events": "+p\n+link Shortcut /b | \n\"a\n-link\n\" \n+link Shortcut /b | \n\"A\n-link\n\" \n+link Shortcut /b | \n\" a \n-link\n\" [b]\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /b | c\\nd\n\"a\n-link\n-p\n",
-        "markdown": "[a]:\n/b\n'c\nd' \n[a]"
+        "markdown": "[a]:\n/b\n'c\nd' \n[a]",
+        "events": "+p\n+link Shortcut /b | c\\nd\n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /b c | d\"e\n\"a\n-link\n-p\n",
-        "markdown": "[a]: </b c> \"d\\\"e\"\n[a]"
+        "markdown": "[a]: </b c> \"d\\\"e\"\n[a]",
+        "events": "+p\n+link Shortcut /b c | d\"e\n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut  | \n\"a\n-link\n-p\n+p\n\"[b]:\n-p\n+p\n\"[b]\n-p\n+p\n\"[c]: <d\nsoft\n\"[c]\n-p\n",
-        "markdown": "[a]: <>\n[a]\n\n[b]:\n\n[b]\n\n[c]: <d\n[c]"
+        "markdown": "[a]: <>\n[a]\n\n[b]:\n\n[b]\n\n[c]: <d\n[c]",
+        "events": "+p\n+link Shortcut  | \n\"a\n-link\n-p\n+p\n\"[b]:\n-p\n+p\n\"[b]\n-p\n+p\n\"[c]: <d\nsoft\n\"[c]\n-p\n"
       },
       {
-        "events": "+p\n\"[a]: /b 'c' d\nsoft\n\"[a]\n-p\n+p\n\"'c' d\nsoft\n+link Shortcut /b | \n\"b\n-link\n-p\n",
-        "markdown": "[a]: /b 'c' d\n[a]\n\n[b]: /b\n'c' d\n[b]"
+        "markdown": "[a]: /b 'c' d\n[a]\n\n[b]: /b\n'c' d\n[b]",
+        "events": "+p\n\"[a]: /b 'c' d\nsoft\n\"[a]\n-p\n+p\n\"'c' d\nsoft\n+link Shortcut /b | \n\"b\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /first | \n\"a\n-link\n-p\n",
-        "markdown": "[a]: /first\n[a]: /second\n[a]"
+        "markdown": "[a]: /first\n[a]: /second\n[a]",
+        "events": "+p\n+link Shortcut /first | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"[a]: /b\n-p\n+p\n\"[a]\n-p\n",
-        "markdown": "one\n[a]: /b\n\n[a]"
+        "markdown": "one\n[a]: /b\n\n[a]",
+        "events": "+p\n\"one\nsoft\n\"[a]: /b\n-p\n+p\n\"[a]\n-p\n"
       },
       {
-        "events": "+h1\n\"one\nsoft\n+link Shortcut /b | \n\"a\n-link\n-h1\n+p\n\"===\nsoft\n+link Shortcut /c | \n\"b\n-link\n-p\n",
-        "markdown": "[a]: /b\none\n[a]\n===\n[b]: /c\n===\n[b]"
+        "markdown": "[a]: /b\none\n[a]\n===\n[b]: /c\n===\n[b]",
+        "events": "+h1\n\"one\nsoft\n+link Shortcut /b | \n\"a\n-link\n-h1\n+p\n\"===\nsoft\n+link Shortcut /c | \n\"b\n-link\n-p\n"
       },
       {
-        "events": "+h1\n+link Shortcut /b | \n\"a\n-link\n-h1\n+quote\n-quote\n+p\n+link Shortcut /d | \n\"c\n-link\n-p\n",
-        "markdown": "# [a]\n[a]: /b\n> [c]: /d\n\n[c]\n"
+        "markdown": "# [a]\n[a]: /b\n> [c]: /d\n\n[c]\n",
+        "events": "+h1\n+link Shortcut /b | \n\"a\n-link\n-h1\n+quote\n-quote\n+p\n+link Shortcut /d | \n\"c\n-link\n-p\n"
       },
       {
-        "events": "+p\n\"[a]: /b \"c\n-p\n+p\n\"d\"\n-p\n+p\n\"[a]\n-p\n",
-        "markdown": "[a]: /b \"c\n\nd\"\n\n[a]"
+        "markdown": "[a]: /b \"c\n\nd\"\n\n[a]",
+        "events": "+p\n\"[a]: /b \"c\n-p\n+p\n\"d\"\n-p\n+p\n\"[a]\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /c | \n\" a\nsoft\n\"b \n-link\nsoft\n+link Reference /c | \n\"a\tb\n-link\n-p\n",
-        "markdown": "[a b]: /c\n[ a\n  b ]\n[a\tb][A  B]"
+        "markdown": "[a b]: /c\n[ a\n  b ]\n[a\tb][A  B]",
+        "events": "+p\n+link Shortcut /c | \n\" a\nsoft\n\"b \n-link\nsoft\n+link Reference /c | \n\"a\tb\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /c | \n\"a\n-link\n-p\n",
-        "markdown": "[\n a\n]: /c\n\n[a]"
+        "markdown": "[\n a\n]: /c\n\n[a]",
+        "events": "+p\n+link Shortcut /c | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /c | \n\"a]\n-link\n\" [a]] [\\\\a]: x\n-p\n",
-        "markdown": "[a\\]]: /c\n[a\\]] [a]] [\\a]: x"
+        "markdown": "[a\\]]: /c\n[a\\]] [a]] [\\a]: x",
+        "events": "+p\n+link Shortcut /c | \n\"a]\n-link\n\" [a]] [\\\\a]: x\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /b(c(d)) | e\n\"a\n-link\n-p\n+p\n\"[f]: /b(c\nsoft\n\"[f]\n-p\n+p\n\"[g]: /h (i(j)\nsoft\n\"[g]\n-p\n",
-        "markdown": "[a]: /b(c(d)) (e)\n[a]\n\n[f]: /b(c\n[f]\n\n[g]: /h (i(j)\n[g]"
+        "markdown": "[a]: /b(c(d)) (e)\n[a]\n\n[f]: /b(c\n[f]\n\n[g]: /h (i(j)\n[g]",
+        "events": "+p\n+link Shortcut /b(c(d)) | e\n\"a\n-link\n-p\n+p\n\"[f]: /b(c\nsoft\n\"[f]\n-p\n+p\n\"[g]: /h (i(j)\nsoft\n\"[g]\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /a | \n\"STRASSE\n-link\n\" \n+link Shortcut /a | \n\"Straẞe\n-link\n\" \n+link Shortcut /b | \n\"ﬁ\n-link\n-p\n+p\n+link Shortcut /φου | \n\"αγω\n-link\n\" \n+link Shortcut /c | \n\"İ\n-link\n\" \n+link Shortcut /c | \n\"i̇\n-link\n-p\n",
-        "markdown": "[straße]: /a\n[STRASSE] [Straẞe] [ﬁ]\n\n[FI]: /b\n[ΑΓΩ]: /φου\n\n[αγω] [İ] [i̇]\n\n[i̇]: /c"
+        "markdown": "[straße]: /a\n[STRASSE] [Straẞe] [ﬁ]\n\n[FI]: /b\n[ΑΓΩ]: /φου\n\n[αγω] [İ] [i̇]\n\n[i̇]: /c",
+        "events": "+p\n+link Shortcut /a | \n\"STRASSE\n-link\n\" \n+link Shortcut /a | \n\"Straẞe\n-link\n\" \n+link Shortcut /b | \n\"ﬁ\n-link\n-p\n+p\n+link Shortcut /φου | \n\"αγω\n-link\n\" \n+link Shortcut /c | \n\"İ\n-link\n\" \n+link Shortcut /c | \n\"i̇\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /b&c*d\\\\e | ©\"\n\"a\n-link\n-p\n",
-        "markdown": "[a]: /b&amp;c\\*d\\e \"&copy;\\\"\"\n[a]"
+        "markdown": "[a]: /b&amp;c\\*d\\e \"&copy;\\\"\"\n[a]",
+        "events": "+p\n+link Shortcut /b&c*d\\\\e | ©\"\n\"a\n-link\n-p\n"
       },
       {
-        "events": "+quote\n+p\n\"c \n+link Shortcut /b | \n\"a\n-link\n-p\n-quote\n+quote\n-quote\n+p\n+link Shortcut /e | \n\"d\n-link\n-p\n+quote\n-quote\n+p\n+link Shortcut /g | h\\ni\n\"f\n-link\n-p\n",
-        "markdown": "> [a]: /b\nc [a]\n\n> [d]:\n/e\n\n[d]\n\n> [f]: /g\n> \"h\ni\"\n\n[f]"
+        "markdown": "> [a]: /b\nc [a]\n\n> [d]:\n/e\n\n[d]\n\n> [f]: /g\n> \"h\ni\"\n\n[f]",
+        "events": "+quote\n+p\n\"c \n+link Shortcut /b | \n\"a\n-link\n-p\n-quote\n+quote\n-quote\n+p\n+link Shortcut /e | \n\"d\n-link\n-p\n+quote\n-quote\n+p\n+link Shortcut /g | h\\ni\n\"f\n-link\n-p\n"
       },
       {
-        "events": "+list\n+item\n-item\n+item\n+link Shortcut /b | c\\nd\n\"a\n-link\n-item\n-list false\n",
-        "markdown": "- [a]:\n  /b\n  \"c\n  d\"\n- [a]\n"
+        "markdown": "- [a]:\n  /b\n  \"c\n  d\"\n- [a]\n",
+        "events": "+list\n+item\n-item\n+item\n+link Shortcut /b | c\\nd\n\"a\n-link\n-item\n-list false\n"
       },
       {
-        "events": "+p\n+link Shortcut /b | c\n\"a\n-link\n-p\n+p\n+link Shortcut /e | \n\"d\n-link\nsoft\n\"[f]: /g\n-p\n",
-        "markdown": "[a]: /b\n    \"c\"\n[a]\n\n   [d]:   /e   \n[d]\n    [f]: /g"
+        "markdown": "[a]: /b\n    \"c\"\n[a]\n\n   [d]:   /e   \n[d]\n    [f]: /g",
+        "events": "+p\n+link Shortcut /b | c\n\"a\n-link\n-p\n+p\n+link Shortcut /e | \n\"d\n-link\nsoft\n\"[f]: /g\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut /b\"c\" | \n\"a\n-link\n-p\n+p\n+link Shortcut /e\"f\" | \n\"d\n-link\n-p\n+p\n\"[g]: \n=<h>\n\"\"i\"\nsoft\n\"[g] [g]:\n-p\n",
-        "markdown": "[a]:/b\"c\"\n[a]\n\n[d]: /e\"f\"\n[d]\n\n[g]: <h>\"i\"\n[g] [g]:"
+        "markdown": "[a]:/b\"c\"\n[a]\n\n[d]: /e\"f\"\n[d]\n\n[g]: <h>\"i\"\n[g] [g]:",
+        "events": "+p\n+link Shortcut /b\"c\" | \n\"a\n-link\n-p\n+p\n+link Shortcut /e\"f\" | \n\"d\n-link\n-p\n+p\n\"[g]: \n=<h>\n\"\"i\"\nsoft\n\"[g] [g]:\n-p\n"
       },
       {
-        "events": "+p\n\"[]: /a\nsoft\n\"[ ]: /a\nsoft\n\"[a]:: b\nsoft\n\"[a] : b\nsoft\n\"[a]\n-p\n",
-        "markdown": "[]: /a\n[ ]: /a\n[a]:: b\n[a] : b\n[a]"
+        "markdown": "[]: /a\n[ ]: /a\n[a]:: b\n[a] : b\n[a]",
+        "events": "+p\n\"[]: /a\nsoft\n\"[ ]: /a\nsoft\n\"[a]:: b\nsoft\n\"[a] : b\nsoft\n\"[a]\n-p\n"
       },
       {
-        "events": "+list\n+item\n\"c\n-item\n-list false\n+p\n+link Shortcut b | \n\"a\n-link\n\": b 'c\n-p\n+list\n+item\n\"d'\n-item\n-list false\n+p\n\"[e]:\n-p\n+list\n+item\n\"f\n-item\n-list false\n+p\n+link Shortcut b | \n\"a\n-link\n\" [e]\n-p\n",
-        "markdown": "[a]: b\n- c\n\n[a]: b 'c\n- d'\n\n[e]:\n- f\n\n[a] [e]"
+        "markdown": "[a]: b\n- c\n\n[a]: b 'c\n- d'\n\n[e]:\n- f\n\n[a] [e]",
+        "events": "+list\n+item\n\"c\n-item\n-list false\n+p\n+link Shortcut b | \n\"a\n-link\n\": b 'c\n-p\n+list\n+item\n\"d'\n-item\n-list false\n+p\n\"[e]:\n-p\n+list\n+item\n\"f\n-item\n-list false\n+p\n+link Shortcut b | \n\"a\n-link\n\" [e]\n-p\n"
       },
       {
-        "events": "+h1\n\"\"c\n-h1\n+p\n\"d\"\n-p\n+p\n+link Shortcut b | \n\"a\n-link\n-p\n+p\n\"===\n-p\n",
-        "markdown": "[a]: b\n\"c\n===\nd\"\n\n[a]\n\n[e]: f\n===\n"
+        "markdown": "[a]: b\n\"c\n===\nd\"\n\n[a]\n\n[e]: f\n===\n",
+        "events": "+h1\n\"\"c\n-h1\n+p\n\"d\"\n-p\n+p\n+link Shortcut b | \n\"a\n-link\n-p\n+p\n\"===\n-p\n"
       },
       {
-        "events": "+p\n+link Shortcut b | c\n\"a\n-link\n\" \n+link Shortcut e | f\\ng\n\"d\n-link\n-p\n",
-        "markdown": "[a]: b \"c\"\r\n[d]:\r\n  e\r\n'f\r\ng'\r\n\r\n[a] [d]"
+        "markdown": "[a]: b \"c\"\r\n[d]:\r\n  e\r\n'f\r\ng'\r\n\r\n[a] [d]",
+        "events": "+p\n+link Shortcut b | c\n\"a\n-link\n\" \n+link Shortcut e | f\\ng\n\"d\n-link\n-p\n"
       },
       {
-        "events": "+p\n\"[c]: d \"e\nsoft\n\"[f]: g\n-p\n+p\n+link Shortcut b | \n\"a\n-link\n\" [c] [f]\n-p\n",
-        "markdown": "[a]: b\n[c]: d \"e\n[f]: g\n\n[a] [c] [f]"
+        "markdown": "[a]: b\n[c]: d \"e\n[f]: g\n\n[a] [c] [f]",
+        "events": "+p\n\"[c]: d \"e\nsoft\n\"[f]: g\n-p\n+p\n+link Shortcut b | \n\"a\n-link\n\" [c] [f]\n-p\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"c\n-cell\n-head\n+row\n+cell\n+link Shortcut b | \n\"a\n-link\n-cell\n-row\n-table\n",
-        "markdown": "[a]: b\n| c |\n|---|\n| [a] |\n"
+        "markdown": "[a]: b\n| c |\n|---|\n| [a] |\n",
+        "events": "+table -\n+head\n+cell\n\"c\n-cell\n-head\n+row\n+cell\n+link Shortcut b | \n\"a\n-link\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+p\n+link Shortcut b | \n\"a\n-link\n\" \n+link Shortcut e | \\\\\\nf\n\"d\n-link\n-p\n",
-        "markdown": "[a]: b \"\"\n[a]: c\n[d]: e '\\\nf'\n[a] [d]"
+        "markdown": "[a]: b \"\"\n[a]: c\n[d]: e '\\\nf'\n[a] [d]",
+        "events": "+p\n+link Shortcut b | \n\"a\n-link\n\" \n+link Shortcut e | \\\\\\nf\n\"d\n-link\n-p\n"
       }
     ]
   },
@@ -689,96 +689,96 @@
     "name": "links and pictures",
     "texts": [
       {
-        "events": "+p\n+link Inline b | \n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b c | \n\"a\n-link\n\" \n+link Inline  | \n\"a\n-link\n\" \n+link Inline  | \n\"a\n-link\n\" \n+link Inline b | \n-link\n-p\n",
-        "markdown": "[a](b) [a](b \"c\") [a](b 'c') [a](b (c)) [a](<b c>) [a]() [a](<>) [](b)"
+        "markdown": "[a](b) [a](b \"c\") [a](b 'c') [a](b (c)) [a](<b c>) [a]() [a](<>) [](b)",
+        "events": "+p\n+link Inline b | \n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b c | \n\"a\n-link\n\" \n+link Inline  | \n\"a\n-link\n\" \n+link Inline  | \n\"a\n-link\n\" \n+link Inline b | \n-link\n-p\n"
       },
       {
-        "events": "+p\n\"[a] (b) [a](b c) [a](b \"c\" d) [a](b \"c\"d) [a](\n=<b>\n\"c) [a](\n=<b\\nc>\n\") [a](b\nsoft\n\"c)\n-p\n",
-        "markdown": "[a] (b) [a](b c) [a](b \"c\" d) [a](b \"c\"d) [a](<b>c) [a](<b\nc>) [a](b\nc)"
+        "markdown": "[a] (b) [a](b c) [a](b \"c\" d) [a](b \"c\"d) [a](<b>c) [a](<b\nc>) [a](b\nc)",
+        "events": "+p\n\"[a] (b) [a](b c) [a](b \"c\" d) [a](b \"c\"d) [a](\n=<b>\n\"c) [a](\n=<b\\nc>\n\") [a](b\nsoft\n\"c)\n-p\n"
       },
       {
-        "events": "+p\n+link Inline b | c\\nd\n\"a\n-link\n\" \n+link Inline b | \n\"a\n-link\n-p\n",
-        "markdown": "[a](\n  b\n  \"c\nd\"\n) [a]( b )"
+        "markdown": "[a](\n  b\n  \"c\nd\"\n) [a]( b )",
+        "events": "+p\n+link Inline b | c\\nd\n\"a\n-link\n\" \n+link Inline b | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Inline b(c)d | \n\"a\n-link\n\" [a](b(c) \n+link Inline b | \n\"a\n-link\n\"c) \n+link Inline (b) | \n\"a\n-link\n\" \n+link Inline b)c | \n\"a\n-link\n\" \n+link Inline b\\\\c&d%20 | \n\"a\n-link\n-p\n",
-        "markdown": "[a](b(c)d) [a](b(c) [a](b)c) [a](\\(b\\)) [a](b\\)c) [a](b\\c&amp;d%20)"
+        "markdown": "[a](b(c)d) [a](b(c) [a](b)c) [a](\\(b\\)) [a](b\\)c) [a](b\\c&amp;d%20)",
+        "events": "+p\n+link Inline b(c)d | \n\"a\n-link\n\" [a](b(c) \n+link Inline b | \n\"a\n-link\n\"c) \n+link Inline (b) | \n\"a\n-link\n\" \n+link Inline b)c | \n\"a\n-link\n\" \n+link Inline b\\\\c&d%20 | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Inline b | c\"d\"e\n\"a\n-link\n\" \n+link Inline b | c\\\\\\nd\n\"a\n-link\n\" [a](b (c(d)) \n+link Inline b | c\"d\n\"a\n-link\n-p\n",
-        "markdown": "[a](b \"c\\\"d&quot;e\") [a](b \"c\\\nd\") [a](b (c(d)) [a](b 'c\"d')"
+        "markdown": "[a](b \"c\\\"d&quot;e\") [a](b \"c\\\nd\") [a](b (c(d)) [a](b 'c\"d')",
+        "events": "+p\n+link Inline b | c\"d\"e\n\"a\n-link\n\" \n+link Inline b | c\\\\\\nd\n\"a\n-link\n\" [a](b (c(d)) \n+link Inline b | c\"d\n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n\"[a \n+link Inline c | \n\"b\n-link\n\" d](e) \n+link Inline e | \n\"a \n+image Inline c | \n\"b\n-image\n\" d\n-link\n\" \n+image Inline e | \n\"a \n+link Inline c | \n\"b\n-link\n\" d\n-image\n\" [a \n+em\n\"b \n+link Inline d | \n\"c\n-link\n-em\n\" e](f)\n-p\n",
-        "markdown": "[a [b](c) d](e) [a ![b](c) d](e) ![a [b](c) d](e) [a *b [c](d)* e](f)"
+        "markdown": "[a [b](c) d](e) [a ![b](c) d](e) ![a [b](c) d](e) [a *b [c](d)* e](f)",
+        "events": "+p\n\"[a \n+link Inline c | \n\"b\n-link\n\" d](e) \n+link Inline e | \n\"a \n+image Inline c | \n\"b\n-image\n\" d\n-link\n\" \n+image Inline e | \n\"a \n+link Inline c | \n\"b\n-link\n\" d\n-image\n\" [a \n+em\n\"b \n+link Inline d | \n\"c\n-link\n-em\n\" e](f)\n-p\n"
       },
       {
-        "events": "+p\n+link Inline b | \n+em\n\"a\n-em\n-link\n\" *\n+link Inline b | \n\"a*\n-link\n\" [a \n`b](c)\n\" [a \n=<b c=\"](d)\">\n\" [a\n+link Autolink http://b?](c) | \n\"http://b?](c)\n-link\n-p\n",
-        "markdown": "[*a*](b) *[a*](b) [a `b](c)` [a <b c=\"](d)\"> [a<http://b?](c)>"
+        "markdown": "[*a*](b) *[a*](b) [a `b](c)` [a <b c=\"](d)\"> [a<http://b?](c)>",
+        "events": "+p\n+link Inline b | \n+em\n\"a\n-em\n-link\n\" *\n+link Inline b | \n\"a*\n-link\n\" [a \n`b](c)\n\" [a \n=<b c=\"](d)\">\n\" [a\n+link Autolink http://b?](c) | \n\"http://b?](c)\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Reference /x | y\n\"a\n-link\n\" \n+link Reference /x | y\n\"a\n-link\n\" \n+link Collapsed /x | y\n\"b\n-link\n\" \n+link Shortcut /x | y\n\"b\n-link\n\" \n+link Shortcut /x | y\n\"b\n-link\n\" [] [a][] [a] [a][c] \n+link Reference /x | y\n\"c\n-link\n\" \n+link Shortcut /x | y\n\"b\n-link\n\"(d \n+link Shortcut /x | y\n\"b\n-link\n\"(\n-p\n",
-        "markdown": "[a][b] [a][B] [b][] [b] [b] [] [a][] [a] [a][c] [c][b] [b](d [b](\n\n[b]: /x 'y'"
+        "markdown": "[a][b] [a][B] [b][] [b] [b] [] [a][] [a] [a][c] [c][b] [b](d [b](\n\n[b]: /x 'y'",
+        "events": "+p\n+link Reference /x | y\n\"a\n-link\n\" \n+link Reference /x | y\n\"a\n-link\n\" \n+link Collapsed /x | y\n\"b\n-link\n\" \n+link Shortcut /x | y\n\"b\n-link\n\" \n+link Shortcut /x | y\n\"b\n-link\n\" [] [a][] [a] [a][c] \n+link Reference /x | y\n\"c\n-link\n\" \n+link Shortcut /x | y\n\"b\n-link\n\"(d \n+link Shortcut /x | y\n\"b\n-link\n\"(\n-p\n"
       },
       {
-        "events": "+p\n+link Reference /b | \n\"a\n-link\n+link Shortcut /c | \n\"c\n-link\n\" \n+link Reference /c | \n\"b\n-link\n\"[a] \n+link Reference /b | \n\"a\n-link\n\"[c][d]\n-p\n",
-        "markdown": "[a][b][c] [b][c][a] [a][b][c][d]\n\n[c]: /c\n\n[b]: /b\n"
+        "markdown": "[a][b][c] [b][c][a] [a][b][c][d]\n\n[c]: /c\n\n[b]: /b\n",
+        "events": "+p\n+link Reference /b | \n\"a\n-link\n+link Shortcut /c | \n\"c\n-link\n\" \n+link Reference /c | \n\"b\n-link\n\"[a] \n+link Reference /b | \n\"a\n-link\n\"[c][d]\n-p\n"
       },
       {
-        "events": "+p\n\"[a \n+link Shortcut /b | \n\"b\n-link\n\" c]\n+link Shortcut /d | \n\"d\n-link\n\" [b \n+link Shortcut /d | \n\"d\n-link\n\"] \n+image Shortcut /b | \n\"b\n-image\n\" \n+image Reference /b | \n\"a\n-image\n\" \n+image Collapsed /b | \n\"b\n-image\n\" !\n+link Shortcut /b | \n\"b\n-link\n\" ![b] ![b]\n-p\n",
-        "markdown": "[a [b] c][d] [b [d]] ![b] ![a][b] ![b][] \\![b] !\\[b] ![b\\]\n\n[b]: /b\n[d]: /d"
+        "markdown": "[a [b] c][d] [b [d]] ![b] ![a][b] ![b][] \\![b] !\\[b] ![b\\]\n\n[b]: /b\n[d]: /d",
+        "events": "+p\n\"[a \n+link Shortcut /b | \n\"b\n-link\n\" c]\n+link Shortcut /d | \n\"d\n-link\n\" [b \n+link Shortcut /d | \n\"d\n-link\n\"] \n+image Shortcut /b | \n\"b\n-image\n\" \n+image Reference /b | \n\"a\n-image\n\" \n+image Collapsed /b | \n\"b\n-image\n\" !\n+link Shortcut /b | \n\"b\n-link\n\" ![b] ![b]\n-p\n"
       },
       {
-        "events": "+p\n+link Reference /b | \n\"a\n-link\n\" \n+link Shortcut /b | \n\"b\nsoft\n\"c\n-link\n\" \n+link Shortcut /b | \n\" b   c \n-link\n\" \n+link Inline  | \n\"b c\n-link\n-p\n",
-        "markdown": "[a][b\nc] [b\n  c] [ b   c ] [b c]()\n\n[b c]: /b"
+        "markdown": "[a][b\nc] [b\n  c] [ b   c ] [b c]()\n\n[b c]: /b",
+        "events": "+p\n+link Reference /b | \n\"a\n-link\n\" \n+link Shortcut /b | \n\"b\nsoft\n\"c\n-link\n\" \n+link Shortcut /b | \n\" b   c \n-link\n\" \n+link Inline  | \n\"b c\n-link\n-p\n"
       },
       {
-        "events": "+p\n\"[\n+link Shortcut /a | \n\"a\n-link\n\"] [\n+link Shortcut /a | \n\"a\n-link\n\"](b) [[\n+link Shortcut /a | \n\"a\n-link\n\"](b)](c) \n+link Reference /a | \n+image Inline b | \n\"a\n-image\n-link\n\" \n+link Inline b | \n\"a\n-link\n+link Inline d | \n\"c\n-link\n+link Shortcut /a | \n\"a\n-link\n-p\n",
-        "markdown": "[[a]] [[a]](b) [[[a]](b)](c) [![a](b)][a] [a](b)[c](d)[a]\n\n[a]: /a"
+        "markdown": "[[a]] [[a]](b) [[[a]](b)](c) [![a](b)][a] [a](b)[c](d)[a]\n\n[a]: /a",
+        "events": "+p\n\"[\n+link Shortcut /a | \n\"a\n-link\n\"] [\n+link Shortcut /a | \n\"a\n-link\n\"](b) [[\n+link Shortcut /a | \n\"a\n-link\n\"](b)](c) \n+link Reference /a | \n+image Inline b | \n\"a\n-image\n-link\n\" \n+link Inline b | \n\"a\n-link\n+link Inline d | \n\"c\n-link\n+link Shortcut /a | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+image Inline b | \n\"a\n-image\n\" \n+image Inline d | e\n+em\n\"a\n-em\n\" \n`b\nsoft\n\"c\n-image\n\" \n+image Inline a | \n-image\n\" ! \n+link Inline b | \n\"a\n-link\n\" !\n+image Inline b | \n\"a\n-image\n-p\n",
-        "markdown": "![a](b) ![*a* `b`\nc](d 'e') ![](a) ! [a](b) !![a](b)"
+        "markdown": "![a](b) ![*a* `b`\nc](d 'e') ![](a) ! [a](b) !![a](b)",
+        "events": "+p\n+image Inline b | \n\"a\n-image\n\" \n+image Inline d | e\n+em\n\"a\n-em\n\" \n`b\nsoft\n\"c\n-image\n\" \n+image Inline a | \n-image\n\" ! \n+link Inline b | \n\"a\n-link\n\" !\n+image Inline b | \n\"a\n-image\n-p\n"
       },
       {
-        "events": "+p\n\"[a][b] [a](b) [a](b) [a](b)\n-p\n",
-        "markdown": "[a]\\[b] \\[a](b) [a\\](b) [a]\\(b)"
+        "markdown": "[a]\\[b] \\[a](b) [a\\](b) [a]\\(b)",
+        "events": "+p\n\"[a][b] [a](b) [a](b) [a](b)\n-p\n"
       },
       {
-        "events": "+quote\n+p\n+link Inline b | c\\nd\n\"a\n-link\n\" \n+link Inline g | \n\"e\nsoft\n\"f\n-link\n\" \n+link Inline j | \n\"h\nsoft\n\"i\n-link\n-p\n-quote\n",
-        "markdown": "> [a](b\n> \"c\n> d\") [e\n> f](g) [h\ni](\nj)"
+        "markdown": "> [a](b\n> \"c\n> d\") [e\n> f](g) [h\ni](\nj)",
+        "events": "+quote\n+p\n+link Inline b | c\\nd\n\"a\n-link\n\" \n+link Inline g | \n\"e\nsoft\n\"f\n-link\n\" \n+link Inline j | \n\"h\nsoft\n\"i\n-link\n-p\n-quote\n"
       },
       {
-        "events": "+list\n+item\n+link Inline b | c\\nd\n\"a\n-link\n-item\n+item\n+link Reference i | \n\"e\nsoft\n\"f\n-link\n-item\n-list false\n",
-        "markdown": "- [a](\n  b\n  'c\n    d')\n- [e\n  f][g\n  h]\n\n[g h]: i"
+        "markdown": "- [a](\n  b\n  'c\n    d')\n- [e\n  f][g\n  h]\n\n[g h]: i",
+        "events": "+list\n+item\n+link Inline b | c\\nd\n\"a\n-link\n-item\n+item\n+link Reference i | \n\"e\nsoft\n\"f\n-link\n-item\n-list false\n"
       },
       {
-        "events": "+p\n+link Inline b | c\\r\\nd\n\"a\n-link\n\" \n+link Inline f | \n\"e\n-link\n-p\n",
-        "markdown": "[a](b\r\n\"c\r\nd\") [e](\rf)"
+        "markdown": "[a](b\r\n\"c\r\nd\") [e](\rf)",
+        "events": "+p\n+link Inline b | c\\r\\nd\n\"a\n-link\n\" \n+link Inline f | \n\"e\n-link\n-p\n"
       },
       {
-        "events": "+p\n\"[a](b\nhard\n\"c) \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | c  \\nd\n\"a\n-link\n-p\n",
-        "markdown": "[a](b\\\nc) [a](b  \n\"c\") [a](b \"c  \nd\")"
+        "markdown": "[a](b\\\nc) [a](b  \n\"c\") [a](b \"c  \nd\")",
+        "events": "+p\n\"[a](b\nhard\n\"c) \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | c  \\nd\n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Inline ((((b)))) | \n\"a\n-link\n\" \n+link Inline javascript:b | \n\"a\n-link\n\" \n+link Inline #b | \n\"a\n-link\n\" \n+link Inline ?b=c&d=e#f | \n\"a\n-link\n-p\n",
-        "markdown": "[a](((((b))))) [a](javascript:b) [a](#b) [a](?b=c&d=e#f)"
+        "markdown": "[a](((((b))))) [a](javascript:b) [a](#b) [a](?b=c&d=e#f)",
+        "events": "+p\n+link Inline ((((b)))) | \n\"a\n-link\n\" \n+link Inline javascript:b | \n\"a\n-link\n\" \n+link Inline #b | \n\"a\n-link\n\" \n+link Inline ?b=c&d=e#f | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Inline b | \n\"a\n-link\n\"(c) \n+link Reference e | \n\"a\n-link\n\"(c) \n+link Shortcut e | \n\"b\n-link\n\": d\n-p\n",
-        "markdown": "[a](b)(c) [a][b](c) [b]: d\n\n[b]: e"
+        "markdown": "[a](b)(c) [a][b](c) [b]: d\n\n[b]: e",
+        "events": "+p\n+link Inline b | \n\"a\n-link\n\"(c) \n+link Reference e | \n\"a\n-link\n\"(c) \n+link Shortcut e | \n\"b\n-link\n\": d\n-p\n"
       },
       {
-        "events": "+p\n+link Inline [b](c) | \n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | \n\"a\n-link\n\" \n+link Inline b \"c\" | \n\"a\n-link\n-p\n",
-        "markdown": "[a]([b](c)) [a](b\t\"c\"\t) [a](\tb) [a](b \"c\")"
+        "markdown": "[a]([b](c)) [a](b\t\"c\"\t) [a](\tb) [a](b \"c\")",
+        "events": "+p\n+link Inline [b](c) | \n\"a\n-link\n\" \n+link Inline b | c\n\"a\n-link\n\" \n+link Inline b | \n\"a\n-link\n\" \n+link Inline b \"c\" | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Reference b | \n-link\n\" \n+link Collapsed b | \n\"a\n-link\n\"[] \n+link Inline  | \n-link\n+link Shortcut b | \n\"a\n-link\n-p\n",
-        "markdown": "[][a] [a][][] []()[a]\n\n[a]: b"
+        "markdown": "[][a] [a][][] []()[a]\n\n[a]: b",
+        "events": "+p\n+link Reference b | \n-link\n\" \n+link Collapsed b | \n\"a\n-link\n\"[] \n+link Inline  | \n-link\n+link Shortcut b | \n\"a\n-link\n-p\n"
       },
       {
-        "events": "+p\n+link Inline c | \n\"a*b\n-link\n+em\n\"d\n-em\n\" \n+strong\n+link Inline c | \n\"a**b\n-link\n-strong\n\" \n+strike\n+link Inline b | \n\"a~~\n-link\n-strike\n-p\n",
-        "markdown": "[a*b](c)*d* **[a**b](c)** ~~[a~~](b)~~"
+        "markdown": "[a*b](c)*d* **[a**b](c)** ~~[a~~](b)~~",
+        "events": "+p\n+link Inline c | \n\"a*b\n-link\n+em\n\"d\n-em\n\" \n+strong\n+link Inline c | \n\"a**b\n-link\n-strong\n\" \n+strike\n+link Inline b | \n\"a~~\n-link\n-strike\n-p\n"
       }
     ]
   },
@@ -786,68 +786,68 @@
     "name": "autolinks and HTML in text",
     "texts": [
       {
-        "events": "+p\n+link Autolink http://a.b?c=d&e=f*g* | \n\"http://a.b?c=d&e=f*g*\n-link\n\" \n+link Autolink a+b-c.d: | \n\"a+b-c.d:\n-link\n\" \n+link Autolink MAILTO:A@B.C | \n\"MAILTO:A@B.C\n-link\n\" <a:b c> \n+link Autolink http://a\\\\[ | \n\"http://a\\\\[\n-link\n\" <m:abc>\n-p\n",
-        "markdown": "<http://a.b?c=d&e=f*g*> <a+b-c.d:> <MAILTO:A@B.C> <a:b c> <http://a\\[> <m:abc>"
+        "markdown": "<http://a.b?c=d&e=f*g*> <a+b-c.d:> <MAILTO:A@B.C> <a:b c> <http://a\\[> <m:abc>",
+        "events": "+p\n+link Autolink http://a.b?c=d&e=f*g* | \n\"http://a.b?c=d&e=f*g*\n-link\n\" \n+link Autolink a+b-c.d: | \n\"a+b-c.d:\n-link\n\" \n+link Autolink MAILTO:A@B.C | \n\"MAILTO:A@B.C\n-link\n\" <a:b c> \n+link Autolink http://a\\\\[ | \n\"http://a\\\\[\n-link\n\" <m:abc>\n-p\n"
       },
       {
-        "events": "+p\n+link Email a@b.c | \n\"a@b.c\n-link\n\" \n+link Email a.b+c@d-e.f.g | \n\"a.b+c@d-e.f.g\n-link\n\" <a+@b.c> <a@-b.c> <a@b-.c> \n+link Email a@b | \n\"a@b\n-link\n\" <a@b..c> <@b> <a@b_c>\n-p\n",
-        "markdown": "<a@b.c> <a.b+c@d-e.f.g> <a\\+@b.c> <a@-b.c> <a@b-.c> <a@b> <a@b..c> <@b> <a@b_c>"
+        "markdown": "<a@b.c> <a.b+c@d-e.f.g> <a\\+@b.c> <a@-b.c> <a@b-.c> <a@b> <a@b..c> <@b> <a@b_c>",
+        "events": "+p\n+link Email a@b.c | \n\"a@b.c\n-link\n\" \n+link Email a.b+c@d-e.f.g | \n\"a.b+c@d-e.f.g\n-link\n\" <a+@b.c> <a@-b.c> <a@b-.c> \n+link Email a@b | \n\"a@b\n-link\n\" <a@b..c> <@b> <a@b_c>\n-p\n"
       },
       {
-        "events": "+p\n\"<> < http://a.b> <a.b.c> <http://a.b \n=<b>\n\" <ab:c\n=<d>\n-p\n",
-        "markdown": "<> < http://a.b> <a.b.c> <http://a.b <b> <ab:c<d>"
+        "markdown": "<> < http://a.b> <a.b.c> <http://a.b <b> <ab:c<d>",
+        "events": "+p\n\"<> < http://a.b> <a.b.c> <http://a.b \n=<b>\n\" <ab:c\n=<d>\n-p\n"
       },
       {
-        "events": "+p\n\"a \n=<b>\n\" \n=</b>\n\" \n=<b/>\n\" \n=<b c=\"d\" e='f'\\n  g=h i = j k:l.m-n_o />\n\" x\n-p\n",
-        "markdown": "a <b> </b> <b/> <b c=\"d\" e='f'\n  g=h i = j k:l.m-n_o /> x"
+        "markdown": "a <b> </b> <b/> <b c=\"d\" e='f'\n  g=h i = j k:l.m-n_o /> x",
+        "events": "+p\n\"a \n=<b>\n\" \n=</b>\n\" \n=<b/>\n\" \n=<b c=\"d\" e='f'\\n  g=h i = j k:l.m-n_o />\n\" x\n-p\n"
       },
       {
-        "events": "+p\n\"a <33> <__> <b \n+em\n\"c\n-em\n\"> \n=<b c=\"d'> <b c='d\">\n\" <b c='d'e='f'> < b> </b c> <b/ > <b c =>\n-p\n",
-        "markdown": "a <33> <__> <b *c*> <b c=\"d'> <b c='d\"> <b c='d'e='f'> < b> </b c> <b/ > <b c =>"
+        "markdown": "a <33> <__> <b *c*> <b c=\"d'> <b c='d\"> <b c='d'e='f'> < b> </b c> <b/ > <b c =>",
+        "events": "+p\n\"a <33> <__> <b \n+em\n\"c\n-em\n\"> \n=<b c=\"d'> <b c='d\">\n\" <b c='d'e='f'> < b> </b c> <b/ > <b c =>\n-p\n"
       },
       {
-        "events": "+p\n\"a \n=<!-- *b* -->\n\" \n=<!-->\n\" c --> \n=<!--->\n\" c --> \n=<!-- b -- c -->\n\" \n=<!-- b\\nc -->\n\" <!-b->\n-p\n",
-        "markdown": "a <!-- *b* --> <!--> c --> <!---> c --> <!-- b -- c --> <!-- b\nc --> <!-b->"
+        "markdown": "a <!-- *b* --> <!--> c --> <!---> c --> <!-- b -- c --> <!-- b\nc --> <!-b->",
+        "events": "+p\n\"a \n=<!-- *b* -->\n\" \n=<!-->\n\" c --> \n=<!--->\n\" c --> \n=<!-- b -- c -->\n\" \n=<!-- b\\nc -->\n\" <!-b->\n-p\n"
       },
       {
-        "events": "+p\n\"a \n=<?b *c* ?>\n\" \n=<?> ?>\n\" <? b\n-p\n",
-        "markdown": "a <?b *c* ?> <?> ?> <? b"
+        "markdown": "a <?b *c* ?> <?> ?> <? b",
+        "events": "+p\n\"a \n=<?b *c* ?>\n\" \n=<?> ?>\n\" <? b\n-p\n"
       },
       {
-        "events": "+p\n\"a \n=<!B *c*>\n\" \n=<!b\\n*c*>\n\" <!\n+em\n\"b\n-em\n\"> <!b\n-p\n",
-        "markdown": "a <!B *c*> <!b\n*c*> <!*b*> <!b"
+        "markdown": "a <!B *c*> <!b\n*c*> <!*b*> <!b",
+        "events": "+p\n\"a \n=<!B *c*>\n\" \n=<!b\\n*c*>\n\" <!\n+em\n\"b\n-em\n\"> <!b\n-p\n"
       },
       {
-        "events": "+p\n\"a \n=<![CDATA[>&<]]>\n\" \n=<![CDATA[*b*]>\n\" <![CDATA[a]b]]> <![CDATA[ x\n-p\n",
-        "markdown": "a <![CDATA[>&<]]> <![CDATA[*b*]> <![CDATA[a]b]]> <![CDATA[ x"
+        "markdown": "a <![CDATA[>&<]]> <![CDATA[*b*]> <![CDATA[a]b]]> <![CDATA[ x",
+        "events": "+p\n\"a \n=<![CDATA[>&<]]>\n\" \n=<![CDATA[*b*]>\n\" <![CDATA[a]b]]> <![CDATA[ x\n-p\n"
       },
       {
-        "events": "+quote\n+p\n\"a \n=<b\\nc='d\\ne'>\n\" f \n=<!-- g\\n> h -->\n-p\n-quote\n",
-        "markdown": "> a <b\n> c='d\n> e'> f <!-- g\n> h -->\n"
+        "markdown": "> a <b\n> c='d\n> e'> f <!-- g\n> h -->\n",
+        "events": "+quote\n+p\n\"a \n=<b\\nc='d\\ne'>\n\" f \n=<!-- g\\n> h -->\n-p\n-quote\n"
       },
       {
-        "events": "+list\n+item\n\"a \n=<b\\nc=\"d\\n  e\"\\nf>\n\" \n=<g\\nh>\n-item\n-list false\n",
-        "markdown": "- a <b\n  c=\"d\n    e\"\n  f> <g\nh>\n"
+        "markdown": "- a <b\n  c=\"d\n    e\"\n  f> <g\nh>\n",
+        "events": "+list\n+item\n\"a \n=<b\\nc=\"d\\n  e\"\\nf>\n\" \n=<g\\nh>\n-item\n-list false\n"
       },
       {
-        "events": "+p\n\"a \n=<b c=d*e*>\n\" <b c=d\n`e> \n=<b c=\"`\">\n\" \n=<b c=\"`\">\n\"`\n-p\n",
-        "markdown": "a <b c=d*e*> <b c=d`e> `<b c=\"`\"> <b c=\"`\">`"
+        "markdown": "a <b c=d*e*> <b c=d`e> `<b c=\"`\"> <b c=\"`\">`",
+        "events": "+p\n\"a \n=<b c=d*e*>\n\" <b c=d\n`e> \n=<b c=\"`\">\n\" \n=<b c=\"`\">\n\"`\n-p\n"
       },
       {
-        "events": "+p\n\"a \n=<b\\r\\nc='d\\r\\ne'>\n\" f<b> <\\\\b> \n=<b c=\"\\\\\">\n-p\n",
-        "markdown": "a <b\r\nc='d\r\ne'> f\\<b> <\\b> <b c=\"\\\">"
+        "markdown": "a <b\r\nc='d\r\ne'> f\\<b> <\\b> <b c=\"\\\">",
+        "events": "+p\n\"a \n=<b\\r\\nc='d\\r\\ne'>\n\" f<b> <\\\\b> \n=<b c=\"\\\\\">\n-p\n"
       },
       {
-        "events": "+p\n\"a </b\n-p\n+quote\n+p\n\"<b\n-p\n-quote\n+quote\n+p\n\"<b\n-p\n-quote\n",
-        "markdown": "a </b\n> <b\n\n> <b"
+        "markdown": "a </b\n> <b\n\n> <b",
+        "events": "+p\n\"a </b\n-p\n+quote\n+p\n\"<b\n-p\n-quote\n+quote\n+p\n\"<b\n-p\n-quote\n"
       },
       {
-        "events": "+p\n+link Autolink aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b | \n\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b\n-link\n\" <aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b> <a:b>\n-p\n",
-        "markdown": "<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b> <aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b> <a:b>"
+        "markdown": "<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b> <aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b> <a:b>",
+        "events": "+p\n+link Autolink aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b | \n\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b\n-link\n\" <aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b> <a:b>\n-p\n"
       },
       {
-        "events": "+p\n\"<a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa> \n+link Email a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | \n\"a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n-link\n-p\n",
-        "markdown": "<a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa> <a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>"
+        "markdown": "<a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa> <a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>",
+        "events": "+p\n\"<a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa> \n+link Email a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | \n\"a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n-link\n-p\n"
       }
     ]
   },
@@ -855,48 +855,48 @@
     "name": "code spans",
     "texts": [
       {
-        "events": "+p\n`a\n\" \n`b ` c\n\" \n```\n\" \n` d \n\" \n` \n\" \n`  \n\" \n` e\n\" \n` f \n-p\n",
-        "markdown": "`a` `` b ` c `` ` `` ` `  d  ` ` ` `  ` ` e` ` f `"
+        "markdown": "`a` `` b ` c `` ` `` ` `  d  ` ` ` `  ` ` e` ` f `",
+        "events": "+p\n`a\n\" \n`b ` c\n\" \n```\n\" \n` d \n\" \n` \n\" \n`  \n\" \n` e\n\" \n` f \n-p\n"
       },
       {
-        "events": "+p\n`a b\n\" \n`a     b\n\" \n`a\n\" \n`a\\\\\n\"b\n` \n\"&\n=<b>\n+em\n\"c\n-em\n\"`\n-p\n",
-        "markdown": "`a\nb` `a  \n  b` ``\na\n`` `a\\`b` `&amp;<b>*c*`"
+        "markdown": "`a\nb` `a  \n  b` ``\na\n`` `a\\`b` `&amp;<b>*c*`",
+        "events": "+p\n`a b\n\" \n`a     b\n\" \n`a\n\" \n`a\\\\\n\"b\n` \n\"&\n=<b>\n+em\n\"c\n-em\n\"`\n-p\n"
       },
       {
-        "events": "+p\n\"``` a \n`b`\n\" c ` d ``\n-p\n",
-        "markdown": "``` a `` b` `` c ` d ``"
+        "markdown": "``` a `` b` `` c ` d ``",
+        "events": "+p\n\"``` a \n`b`\n\" c ` d ``\n-p\n"
       },
       {
-        "events": "+p\n\"`a\n` \\\\``a\n\" `\n`a`` \n\"a`\n` ``a\\\\\n\"b\n` \\\\\\\\\n\"a`\n-p\n",
-        "markdown": "\\`a` \\``a` \\``a`` `a\\`` ``a\\`b` \\\\`a`"
+        "markdown": "\\`a` \\``a` \\``a`` `a\\`` ``a\\`b` \\\\`a`",
+        "events": "+p\n\"`a\n` \\\\``a\n\" `\n`a`` \n\"a`\n` ``a\\\\\n\"b\n` \\\\\\\\\n\"a`\n-p\n"
       },
       {
-        "events": "+p\n\"*a \n`b* c\n\" [a\n`](b)\n\" \n`[c](d)\n\" \n`<e\n\">`\n-p\n",
-        "markdown": "*a `b* c` [a`](b)` `[c](d)` `<e`>`"
+        "markdown": "*a `b* c` [a`](b)` `[c](d)` `<e`>`",
+        "events": "+p\n\"*a \n`b* c\n\" [a\n`](b)\n\" \n`[c](d)\n\" \n`<e\n\">`\n-p\n"
       },
       {
-        "events": "+p\n`a ``b`` c\n\" \n```d``\n-p\n",
-        "markdown": "`a ``b`` c` ` ``d`` `"
+        "markdown": "`a ``b`` c` ` ``d`` `",
+        "events": "+p\n`a ``b`` c\n\" \n```d``\n-p\n"
       },
       {
-        "events": "+quote\n+p\n`a b\n\" \n`c d\n-p\n-quote\n",
-        "markdown": "> `a\n> b` `c\nd`\n"
+        "markdown": "> `a\n> b` `c\nd`\n",
+        "events": "+quote\n+p\n`a b\n\" \n`c d\n-p\n-quote\n"
       },
       {
-        "events": "+list\n+item\n`a b   c\n-item\n-list false\n",
-        "markdown": "- `a\n  b\n    c`\n"
+        "markdown": "- `a\n  b\n    c`\n",
+        "events": "+list\n+item\n`a b   c\n-item\n-list false\n"
       },
       {
-        "events": "+p\n`a  b\n-p\n",
-        "markdown": "`a\r\nb`"
+        "markdown": "`a\r\nb`",
+        "events": "+p\n`a  b\n-p\n"
       },
       {
-        "events": "+p\n\"`a\n-p\n+p\n\"b`\n-p\n",
-        "markdown": "`a\n\nb`"
+        "markdown": "`a\n\nb`",
+        "events": "+p\n\"`a\n-p\n+p\n\"b`\n-p\n"
       },
       {
-        "events": "+p\n` a\n\" \n`a \n\" \n`a\n\" \n`\ta \n\" \n` a\n-p\n",
-        "markdown": "` a` `a ` ` a ` `\ta ` `  a `"
+        "markdown": "` a` `a ` ` a ` `\ta ` `  a `",
+        "events": "+p\n` a\n\" \n`a \n\" \n`a\n\" \n`\ta \n\" \n` a\n-p\n"
       }
     ]
   },
@@ -904,72 +904,72 @@
     "name": "emphasis",
     "texts": [
       {
-        "events": "+p\n+em\n\"a\n-em\n\" \n+em\n\"a\n-em\n\" \n+strong\n\"a\n-strong\n\" \n+strong\n\"a\n-strong\n\" \n+em\n+strong\n\"a\n-strong\n-em\n\" \n+em\n+strong\n\"a\n-strong\n-em\n\" \n+strong\n+strong\n\"a\n-strong\n-strong\n\" \n+em\n+strong\n+strong\n\"a\n-strong\n-strong\n-em\n-p\n",
-        "markdown": "*a* _a_ **a** __a__ ***a*** ___a___ ****a**** *****a*****"
+        "markdown": "*a* _a_ **a** __a__ ***a*** ___a___ ****a**** *****a*****",
+        "events": "+p\n+em\n\"a\n-em\n\" \n+em\n\"a\n-em\n\" \n+strong\n\"a\n-strong\n\" \n+strong\n\"a\n-strong\n\" \n+em\n+strong\n\"a\n-strong\n-em\n\" \n+em\n+strong\n\"a\n-strong\n-em\n\" \n+strong\n+strong\n\"a\n-strong\n-strong\n\" \n+em\n+strong\n+strong\n\"a\n-strong\n-strong\n-em\n-p\n"
       },
       {
-        "events": "+list\n+item\n\"a* \n+em\n\"a * a\n-em\n\"b*c a_b_c a__b__c a\n+strong\n\"b\n-strong\n\"c _a_b _(a)_b *(\n+em\n\"a\n-em\n\") *(*a)\n-item\n-list false\n",
-        "markdown": "* a* *a * a*b*c a_b_c a__b__c a**b**c _a_b _(a)_b *(*a*) *(*a)"
+        "markdown": "* a* *a * a*b*c a_b_c a__b__c a**b**c _a_b _(a)_b *(*a*) *(*a)",
+        "events": "+list\n+item\n\"a* \n+em\n\"a * a\n-em\n\"b*c a_b_c a__b__c a\n+strong\n\"b\n-strong\n\"c _a_b _(a)_b *(\n+em\n\"a\n-em\n\") *(*a)\n-item\n-list false\n"
       },
       {
-        "events": "+p\n+em\n\"a \n+strong\n\"b\n-strong\n\" c\n-em\n\" \n+strong\n\"a \n+em\n\"b\n-em\n\" c\n-strong\n\" *a *\n+em\n\"b c\n-em\n\" *\n+em\n\"a \n+em\n\"b c\n-em\n-em\n\" \n+em\n+strong\n\"a\n-strong\n\" b\n-em\n\" \n+strong\n+em\n\"a\n-em\n\" b\n-strong\n-p\n",
-        "markdown": "*a **b** c* **a *b* c** *a **b c* **a *b c** ***a** b* ***a* b**"
+        "markdown": "*a **b** c* **a *b* c** *a **b c* **a *b c** ***a** b* ***a* b**",
+        "events": "+p\n+em\n\"a \n+strong\n\"b\n-strong\n\" c\n-em\n\" \n+strong\n\"a \n+em\n\"b\n-em\n\" c\n-strong\n\" *a *\n+em\n\"b c\n-em\n\" *\n+em\n\"a \n+em\n\"b c\n-em\n-em\n\" \n+em\n+strong\n\"a\n-strong\n\" b\n-em\n\" \n+strong\n+em\n\"a\n-em\n\" b\n-strong\n-p\n"
       },
       {
-        "events": "+p\n+em\n\"a\n-em\n\"b\n+em\n\"c\n-em\n\" \n+strong\n\"a*b\n-strong\n\"c* \n+em\n\"a**b\n-em\n\"c** \n+em\n\"a__b_c\n-em\n\"_ \n+em\n\"a_b\n-em\n\"c_ \n+strong\n\"a__b\n-strong\n\"c__\n-p\n",
-        "markdown": "*a*b*c* **a*b**c* *a**b*c** _a__b_c__ *a_b*c_ **a__b**c__"
+        "markdown": "*a*b*c* **a*b**c* *a**b*c** _a__b_c__ *a_b*c_ **a__b**c__",
+        "events": "+p\n+em\n\"a\n-em\n\"b\n+em\n\"c\n-em\n\" \n+strong\n\"a*b\n-strong\n\"c* \n+em\n\"a**b\n-em\n\"c** \n+em\n\"a__b_c\n-em\n\"_ \n+em\n\"a_b\n-em\n\"c_ \n+strong\n\"a__b\n-strong\n\"c__\n-p\n"
       },
       {
-        "events": "+p\n+em\n\"a * b*\n-em\n\" \n+strong\n\"_a\n-strong\n\" \n+em\n\"*\n-em\n\" \n+strong\n\"*\n-strong\n-p\n",
-        "markdown": "*a \\* b\\** __\\_a__ *\\** **\\***"
+        "markdown": "*a \\* b\\** __\\_a__ *\\** **\\***",
+        "events": "+p\n+em\n\"a * b*\n-em\n\" \n+strong\n\"_a\n-strong\n\" \n+em\n\"*\n-em\n\" \n+strong\n\"*\n-strong\n-p\n"
       },
       {
-        "events": "+p\n+em\n\"a\n+strong\n\"b\n-strong\n\"c\n-em\n\" \n+em\n\"a\n-em\n+strong\n\"b\n-strong\n+em\n\"c\n-em\n\" a\n+em\n+strong\n\"b\n-strong\n-em\n\"c a\n+strong\n+strong\n+strong\n\"b\n-strong\n-strong\n-strong\n\"***c\n-p\n",
-        "markdown": "*a**b**c* *a***b***c* a***b***c a******b*********c"
+        "markdown": "*a**b**c* *a***b***c* a***b***c a******b*********c",
+        "events": "+p\n+em\n\"a\n+strong\n\"b\n-strong\n\"c\n-em\n\" \n+em\n\"a\n-em\n+strong\n\"b\n-strong\n+em\n\"c\n-em\n\" a\n+em\n+strong\n\"b\n-strong\n-em\n\"c a\n+strong\n+strong\n+strong\n\"b\n-strong\n-strong\n-strong\n\"***c\n-p\n"
       },
       {
-        "events": "+p\n+em\n+em\n\"a\n-em\n\" b \n+em\n\"c\n-em\n-em\n\" \n+em\n\"a\n+strong\n\"b\n-strong\n\" \n+em\n+strong\n\"a\n-strong\n-em\n-em\n\"b* \n+strong\n\"a\n-strong\n+em\n\"b\n-em\n+strong\n\"c\n-strong\n-p\n",
-        "markdown": "**a* b *c** *a**b** ***a****b* **a***b***c**"
+        "markdown": "**a* b *c** *a**b** ***a****b* **a***b***c**",
+        "events": "+p\n+em\n+em\n\"a\n-em\n\" b \n+em\n\"c\n-em\n-em\n\" \n+em\n\"a\n+strong\n\"b\n-strong\n\" \n+em\n+strong\n\"a\n-strong\n-em\n-em\n\"b* \n+strong\n\"a\n-strong\n+em\n\"b\n-em\n+strong\n\"c\n-strong\n-p\n"
       },
       {
-        "events": "+p\n+em\n\"a\nsoft\n\"b\n-em\n\" *a\n-p\n+p\n\"b* \n+strong\n\"a\nsoft\n+em\n\"b\n-em\nsoft\n\"c\n-strong\n-p\n",
-        "markdown": "*a\nb* *a\n\nb* **a\n*b*\nc**"
+        "markdown": "*a\nb* *a\n\nb* **a\n*b*\nc**",
+        "events": "+p\n+em\n\"a\nsoft\n\"b\n-em\n\" *a\n-p\n+p\n\"b* \n+strong\n\"a\nsoft\n+em\n\"b\n-em\nsoft\n\"c\n-strong\n-p\n"
       },
       {
-        "events": "+p\n\"\"\n+em\n\"a\n-em\n\"\" \n+em\n\"\"a\"\n-em\n\" a*\"b\"* a_\"b\"_ -\n+em\n\"(a)\n-em\n\"- \n+em\n\"a\n-em\n\", \n+em\n\"a\n-em\n\". «\n+em\n\"a\n-em\n\"» \n+em\n\"«a»\n-em\n-p\n",
-        "markdown": "\"*a*\" *\"a\"* a*\"b\"* a_\"b\"_ -_(a)_- *a*, _a_. «*a*» *«a»*"
+        "markdown": "\"*a*\" *\"a\"* a*\"b\"* a_\"b\"_ -_(a)_- *a*, _a_. «*a*» *«a»*",
+        "events": "+p\n\"\"\n+em\n\"a\n-em\n\"\" \n+em\n\"\"a\"\n-em\n\" a*\"b\"* a_\"b\"_ -\n+em\n\"(a)\n-em\n\"- \n+em\n\"a\n-em\n\", \n+em\n\"a\n-em\n\". «\n+em\n\"a\n-em\n\"» \n+em\n\"«a»\n-em\n-p\n"
       },
       {
-        "events": "+p\n+em\n\"a * * a\n-em\n\" €\n+em\n\"a\n-em\n\"€ \n+em\n\"€a€\n-em\n\" é\n+em\n\"a\n-em\n\"é \n+em\n\"é_é 𐄀\n+em\n\"a\n-em\n\" ️_a\n-em\n-p\n",
-        "markdown": "*a * * a* €*a*€ *€a€* é*a*é _é_é 𐄀_a_ ️_a_"
+        "markdown": "*a * * a* €*a*€ *€a€* é*a*é _é_é 𐄀_a_ ️_a_",
+        "events": "+p\n+em\n\"a * * a\n-em\n\" €\n+em\n\"a\n-em\n\"€ \n+em\n\"€a€\n-em\n\" é\n+em\n\"a\n-em\n\"é \n+em\n\"é_é 𐄀\n+em\n\"a\n-em\n\" ️_a\n-em\n-p\n"
       },
       {
-        "events": "+p\n\"** a** **a ** __ a__ ** ** * * *** ***\n-p\n",
-        "markdown": "** a** **a ** __ a__ ** ** * * *** ***"
+        "markdown": "** a** **a ** __ a__ ** ** * * *** ***",
+        "events": "+p\n\"** a** **a ** __ a__ ** ** * * *** ***\n-p\n"
       },
       {
-        "events": "+p\n\"foo-\n+em\n\"(bar)\n-em\n\" \n+em\n\"foo_bar_baz\n-em\n\" \n+em\n+em\n\"foo\n-em\n\" \n+em\n\"foo\n-em\n-em\n\" \n+em\n\"foo\n-em\n\"* *\n+em\n\"foo\n-em\n-p\n",
-        "markdown": "foo-_(bar)_ _foo_bar_baz_ __foo_ _foo__ *foo** **foo*"
+        "markdown": "foo-_(bar)_ _foo_bar_baz_ __foo_ _foo__ *foo** **foo*",
+        "events": "+p\n\"foo-\n+em\n\"(bar)\n-em\n\" \n+em\n\"foo_bar_baz\n-em\n\" \n+em\n+em\n\"foo\n-em\n\" \n+em\n\"foo\n-em\n-em\n\" \n+em\n\"foo\n-em\n\"* *\n+em\n\"foo\n-em\n-p\n"
       },
       {
-        "events": "+p\n\"*\n+link Inline b | \n\"a*\n-link\n\" \n+strong\n=<b>\n-strong\n\" \n+em\n\"a \n`*\n\" b\n-em\n\" \n+em\n+link Autolink http://a_b | \n\"http://a_b\n-link\n-em\n\" *\n=<b c=\"*\">\n-p\n",
-        "markdown": "*[a*](b) **<b>** *a `*` b* _<http://a_b>_ *<b c=\"*\">"
+        "markdown": "*[a*](b) **<b>** *a `*` b* _<http://a_b>_ *<b c=\"*\">",
+        "events": "+p\n\"*\n+link Inline b | \n\"a*\n-link\n\" \n+strong\n=<b>\n-strong\n\" \n+em\n\"a \n`*\n\" b\n-em\n\" \n+em\n+link Autolink http://a_b | \n\"http://a_b\n-link\n-em\n\" *\n=<b c=\"*\">\n-p\n"
       },
       {
-        "events": "+p\n+strong\n\"a \n+strong\n\"b\n-strong\n\" c\n-strong\n\" \n+em\n\"a \n+em\n\"b\n-em\n\" c\n-em\n\" \n+em\n\"a \n+em\n\"b\n-em\n\" c\n-em\n\" \n+strong\n\"a, \n+strong\n\"b\n-strong\n\", c\n-strong\n-p\n",
-        "markdown": "**a **b** c** *a *b* c* _a _b_ c_ __a, __b__, c__"
+        "markdown": "**a **b** c** *a *b* c* _a _b_ c_ __a, __b__, c__",
+        "events": "+p\n+strong\n\"a \n+strong\n\"b\n-strong\n\" c\n-strong\n\" \n+em\n\"a \n+em\n\"b\n-em\n\" c\n-em\n\" \n+em\n\"a \n+em\n\"b\n-em\n\" c\n-em\n\" \n+strong\n\"a, \n+strong\n\"b\n-strong\n\", c\n-strong\n-p\n"
       },
       {
-        "events": "+p\n+em\n+strong\n\"a \n+strong\n\"b\n-strong\n\" c\n-strong\n-em\n\" \n+strong\n+em\n+em\n\"a\n-em\n\"b\n-em\n\"c\n+strong\n\"d \n+em\n\"a\n-em\n\"b\n-strong\n\"c\n-strong\n+em\n\"d\n-em\n\"***e\n-p\n",
-        "markdown": "***a **b** c*** ****a*b*c**d *a*b**c***d****e"
+        "markdown": "***a **b** c*** ****a*b*c**d *a*b**c***d****e",
+        "events": "+p\n+em\n+strong\n\"a \n+strong\n\"b\n-strong\n\" c\n-strong\n-em\n\" \n+strong\n+em\n+em\n\"a\n-em\n\"b\n-em\n\"c\n+strong\n\"d \n+em\n\"a\n-em\n\"b\n-strong\n\"c\n-strong\n+em\n\"d\n-em\n\"***e\n-p\n"
       },
       {
-        "events": "+p\n+em\n\"a _b\n-em\n\" c_ \n+strong\n\"a _b\n-strong\n\" c_ \n+em\n\"a~~b\n-em\n\"c~~\n-p\n",
-        "markdown": "*a _b* c_ **a _b** c_ *a~~b*c~~"
+        "markdown": "*a _b* c_ **a _b** c_ *a~~b*c~~",
+        "events": "+p\n+em\n\"a _b\n-em\n\" c_ \n+strong\n\"a _b\n-strong\n\" c_ \n+em\n\"a~~b\n-em\n\"c~~\n-p\n"
       },
       {
-        "events": "+p\n\"a**?** b**!**c **\"a\"**b \n+em\n\"a\n-em\n\"́b\n+em\n\"c\n-em\n-p\n",
-        "markdown": "a**?** b**!**c **\"a\"**b *a*́b*c*"
+        "markdown": "a**?** b**!**c **\"a\"**b *a*́b*c*",
+        "events": "+p\n\"a**?** b**!**c **\"a\"**b \n+em\n\"a\n-em\n\"́b\n+em\n\"c\n-em\n-p\n"
       }
     ]
   },
@@ -977,24 +977,24 @@
     "name": "strikethrough",
     "texts": [
       {
-        "events": "+p\n+strike\n\"a\n-strike\n\" \n+strike\n\"a\n-strike\n\" ~~~a~~~ a ~~~a~~~ ~~a~ ~a~~ a\n+strike\n\"b\n-strike\n\"c a~b~c\n-p\n",
-        "markdown": "~~a~~ ~a~ ~~~a~~~ a ~~~a~~~ ~~a~ ~a~~ a~~b~~c a~b~c"
+        "markdown": "~~a~~ ~a~ ~~~a~~~ a ~~~a~~~ ~~a~ ~a~~ a~~b~~c a~b~c",
+        "events": "+p\n+strike\n\"a\n-strike\n\" \n+strike\n\"a\n-strike\n\" ~~~a~~~ a ~~~a~~~ ~~a~ ~a~~ a\n+strike\n\"b\n-strike\n\"c a~b~c\n-p\n"
       },
       {
-        "events": "+p\n\"~~ a~~ ~~a ~~ \n+strike\n\"a\nsoft\n\"b\n-strike\n\" ~~a\n-p\n+p\n\"b~~ ~~a~~ ~~a~~\n-p\n",
-        "markdown": "~~ a~~ ~~a ~~ ~~a\nb~~ ~~a\n\nb~~ \\~~a~~ ~~a\\~~"
+        "markdown": "~~ a~~ ~~a ~~ ~~a\nb~~ ~~a\n\nb~~ \\~~a~~ ~~a\\~~",
+        "events": "+p\n\"~~ a~~ ~~a ~~ \n+strike\n\"a\nsoft\n\"b\n-strike\n\" ~~a\n-p\n+p\n\"b~~ ~~a~~ ~~a~~\n-p\n"
       },
       {
-        "events": "+p\n+strike\n+em\n\"a\n-em\n-strike\n\" \n+em\n+strike\n\"a\n-strike\n-em\n\" \n+strike\n\"*a\n-strike\n\"* \n+strong\n+strike\n\"a\n-strike\n-strong\n\" \n+strike\n+em\n\"a\n-em\n-strike\n\" ~~~~a~~~~\n-p\n",
-        "markdown": "~~*a*~~ *~~a~~* ~~*a~~* **~~a~~** ~*a*~ ~~~~a~~~~"
+        "markdown": "~~*a*~~ *~~a~~* ~~*a~~* **~~a~~** ~*a*~ ~~~~a~~~~",
+        "events": "+p\n+strike\n+em\n\"a\n-em\n-strike\n\" \n+em\n+strike\n\"a\n-strike\n-em\n\" \n+strike\n\"*a\n-strike\n\"* \n+strong\n+strike\n\"a\n-strike\n-strong\n\" \n+strike\n+em\n\"a\n-em\n-strike\n\" ~~~~a~~~~\n-p\n"
       },
       {
-        "events": "+p\n+strike\n\"a \n+strike\n\"b\n-strike\n\" c\n-strike\n\" \n+strike\n\"a \n+strike\n\"b\n-strike\n\" c\n-strike\n\" \n+strike\n\"a \n+strike\n\"b\n-strike\n\" c\n-strike\n\" ~a\n+strike\n\"b\n-strike\n\"c~\n-p\n",
-        "markdown": "~~a ~b~ c~~ ~a ~~b~~ c~ ~~a ~~b~~ c~~ ~a~~b~~c~"
+        "markdown": "~~a ~b~ c~~ ~a ~~b~~ c~ ~~a ~~b~~ c~~ ~a~~b~~c~",
+        "events": "+p\n+strike\n\"a \n+strike\n\"b\n-strike\n\" c\n-strike\n\" \n+strike\n\"a \n+strike\n\"b\n-strike\n\" c\n-strike\n\" \n+strike\n\"a \n+strike\n\"b\n-strike\n\" c\n-strike\n\" ~a\n+strike\n\"b\n-strike\n\"c~\n-p\n"
       },
       {
-        "events": "+p\n+strike\n\"a~b\n-strike\n\" ~a~~b~ ~\n+strike\n\"a\n-strike\n\" \n+strike\n\"~a\n-strike\n\" ~~a~~~\n-p\n",
-        "markdown": "~~a~b~~ ~a~~b~ \\~~a~ ~~\\~a~~ ~~a~~~"
+        "markdown": "~~a~b~~ ~a~~b~ \\~~a~ ~~\\~a~~ ~~a~~~",
+        "events": "+p\n+strike\n\"a~b\n-strike\n\" ~a~~b~ ~\n+strike\n\"a\n-strike\n\" \n+strike\n\"~a\n-strike\n\" ~~a~~~\n-p\n"
       }
     ]
   },
@@ -1002,36 +1002,36 @@
     "name": "escapes and entities",
     "texts": [
       {
-        "events": "+p\n\"!\"#$%&'()*+,-./:;<=>?@[\\\\]^_`{|}~\n-p\n",
-        "markdown": "\\!\\\"\\#\\$\\%\\&\\'\\(\\)\\*\\+\\,\\-\\.\\/\\:\\;\\<\\=\\>\\?\\@\\[\\\\\\]\\^\\_\\`\\{\\|\\}\\~"
+        "markdown": "\\!\\\"\\#\\$\\%\\&\\'\\(\\)\\*\\+\\,\\-\\.\\/\\:\\;\\<\\=\\>\\?\\@\\[\\\\\\]\\^\\_\\`\\{\\|\\}\\~",
+        "events": "+p\n\"!\"#$%&'()*+,-./:;<=>?@[\\\\]^_`{|}~\n-p\n"
       },
       {
-        "events": "+p\n\"\\\\a\\\\ \\\\1\\\\é\\\\\t\\\\→ *a* # b\nsoft\n\"- c\nsoft\n\"\\\\1. d\nsoft\n\"1. e\nsoft\n\"> f\nsoft\n\"```\n-p\n",
-        "markdown": "\\a\\ \\1\\é\\\t\\→ \\*a* \\# b\n\\- c\n\\1. d\n1\\. e\n\\> f\n\\```"
+        "markdown": "\\a\\ \\1\\é\\\t\\→ \\*a* \\# b\n\\- c\n\\1. d\n1\\. e\n\\> f\n\\```",
+        "events": "+p\n\"\\\\a\\\\ \\\\1\\\\é\\\\\t\\\\→ *a* # b\nsoft\n\"- c\nsoft\n\"\\\\1. d\nsoft\n\"1. e\nsoft\n\"> f\nsoft\n\"```\n-p\n"
       },
       {
-        "events": "+p\n\" &©ÆĎℋ∲≧̸‌‍\n-p\n",
-        "markdown": "&nbsp;&amp;&copy;&AElig;&Dcaron;&HilbertSpace;&ClockwiseContourIntegral;&ngE;&zwnj;&zwj;"
+        "markdown": "&nbsp;&amp;&copy;&AElig;&Dcaron;&HilbertSpace;&ClockwiseContourIntegral;&ngE;&zwnj;&zwj;",
+        "events": "+p\n\" &©ÆĎℋ∲≧̸‌‍\n-p\n"
       },
       {
-        "events": "+p\n\"#ӒϠ�\"ആಫ����\n-p\n",
-        "markdown": "&#35;&#1234;&#992;&#0;&#x22;&#XD06;&#xcab;&#xD800;&#x110000;&#1114112;&#9999999;"
+        "markdown": "&#35;&#1234;&#992;&#0;&#x22;&#XD06;&#xcab;&#xD800;&#x110000;&#1114112;&#9999999;",
+        "events": "+p\n\"#ӒϠ�\"ആಫ����\n-p\n"
       },
       {
-        "events": "+p\n\"&nbsp &x; &#; &#x; &#12345678; &#abc; &#xabcdef0; &hi?; & &amp &Amp;\n-p\n",
-        "markdown": "&nbsp &x; &#; &#x; &#12345678; &#abc; &#xabcdef0; &hi?; &AMP; &amp &Amp;"
+        "markdown": "&nbsp &x; &#; &#x; &#12345678; &#abc; &#xabcdef0; &hi?; &AMP; &amp &Amp;",
+        "events": "+p\n\"&nbsp &x; &#; &#x; &#12345678; &#abc; &#xabcdef0; &hi?; & &amp &Amp;\n-p\n"
       },
       {
-        "events": "+p\n\"*a* [a](b) a\\nb <b> \tc \n-p\n",
-        "markdown": "&#42;a&#42; &#91;a](b) a&#10;b &lt;b&gt; &#9;c&#32;"
+        "markdown": "&#42;a&#42; &#91;a](b) a&#10;b &lt;b&gt; &#9;c&#32;",
+        "events": "+p\n\"*a* [a](b) a\\nb <b> \tc \n-p\n"
       },
       {
-        "events": "+p\n\"&; & &\nsoft\n\"&amp; \"\n+em\n\"a\n-em\n\"\" \n+em\n\" a\n-em\n-p\n",
-        "markdown": "&; & &\n&amp;amp; &quot;*a*&quot; *&nbsp;a*"
+        "markdown": "&; & &\n&amp;amp; &quot;*a*&quot; *&nbsp;a*",
+        "events": "+p\n\"&; & &\nsoft\n\"&amp; \"\n+em\n\"a\n-em\n\"\" \n+em\n\" a\n-em\n-p\n"
       },
       {
-        "events": "+p\n\"fj∾̳=⃥≂̸⇝¹¾∴&b.eta;\n-p\n",
-        "markdown": "&fjlig;&acE;&bne;&NotEqualTilde;&zigrarr;&sup1;&frac34;&there4;&b.eta;"
+        "markdown": "&fjlig;&acE;&bne;&NotEqualTilde;&zigrarr;&sup1;&frac34;&there4;&b.eta;",
+        "events": "+p\n\"fj∾̳=⃥≂̸⇝¹¾∴&b.eta;\n-p\n"
       }
     ]
   },
@@ -1039,140 +1039,140 @@
     "name": "tables",
     "texts": [
       {
-        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n-table\n",
-        "markdown": "| a | b |\n|---|---|\n| c | d |\n"
+        "markdown": "| a | b |\n|---|---|\n| c | d |\n",
+        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n+row\n+cell\n\"e\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n\"f\n-cell\n+cell\n\"g\n-cell\n-row\n-table\n+p\n\"end\n-p\n",
-        "markdown": "a | b\n--|--\nc | d\ne\nf | g | h\n\nend"
+        "markdown": "a | b\n--|--\nc | d\ne\nf | g | h\n\nend",
+        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n+row\n+cell\n\"e\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n\"f\n-cell\n+cell\n\"g\n-cell\n-row\n-table\n+p\n\"end\n-p\n"
       },
       {
-        "events": "+table <^>-\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-head\n+row\n+cell\n\"1\n-cell\n+cell\n\"2\n-cell\n+cell\n\"3\n-cell\n+cell\n\"4\n-cell\n-row\n-table\n",
-        "markdown": "| a | b | c | d |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |\n"
+        "markdown": "| a | b | c | d |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |\n",
+        "events": "+table <^>-\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-head\n+row\n+cell\n\"1\n-cell\n+cell\n\"2\n-cell\n+cell\n\"3\n-cell\n+cell\n\"4\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n+row\n+cell\n\"c\n-cell\n-row\n-table\n+p\n\"|\nsoft\n\"| d |\n-p\n",
-        "markdown": "| a |\n|---|\n| b\nc |\n|\n| d |"
+        "markdown": "| a |\n|---|\n| b\nc |\n|\n| d |",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n+row\n+cell\n\"c\n-cell\n-row\n-table\n+p\n\"|\nsoft\n\"| d |\n-p\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n",
-        "markdown": "| a\n|---\n| b\n"
+        "markdown": "| a\n|---\n| b\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n",
-        "markdown": "a |\n---|\nb |\n"
+        "markdown": "a |\n---|\nb |\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+p\n\"| a | b |\nsoft\n\"|---|\nsoft\n\"| c | d |\n-p\n",
-        "markdown": "| a | b |\n|---|\n| c | d |\n"
+        "markdown": "| a | b |\n|---|\n| c | d |\n",
+        "events": "+p\n\"| a | b |\nsoft\n\"|---|\nsoft\n\"| c | d |\n-p\n"
       },
       {
-        "events": "+p\n\"| a | b |\nsoft\n\"|---|---|---|\n-p\n",
-        "markdown": "| a | b |\n|---|---|---|\n"
+        "markdown": "| a | b |\n|---|---|---|\n",
+        "events": "+p\n\"| a | b |\nsoft\n\"|---|---|---|\n-p\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n-table\n",
-        "markdown": "a | b\n- | -\nc | d\n"
+        "markdown": "a | b\n- | -\nc | d\n",
+        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+p\n\"| a |\nsoft\n\"| : |\n-p\n+p\n\"| a |\nsoft\n\"|| - |\n-p\n+p\n\"| a |\nsoft\n\"| = |\n-p\n",
-        "markdown": "| a |\n| - - |\n\n| a |\n| : |\n\n| a |\n|| - |\n\n| a |\n| = |\n"
+        "markdown": "| a |\n| - - |\n\n| a |\n| : |\n\n| a |\n|| - |\n\n| a |\n| = |\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+p\n\"| a |\nsoft\n\"| : |\n-p\n+p\n\"| a |\nsoft\n\"|| - |\n-p\n+p\n\"| a |\nsoft\n\"| = |\n-p\n"
       },
       {
-        "events": "+table ---\n+head\n+cell\n\"a | b\n-cell\n+cell\n`c | d\n-cell\n+cell\n+em\n\"e | f\n-em\n-cell\n-head\n+row\n+cell\n\"|\n-cell\n+cell\n\"\\\\|\n-cell\n+cell\n+link Inline z|w | u|v\n\"x|y\n-link\n-cell\n-row\n-table\n",
-        "markdown": "| a \\| b | `c \\| d` | *e \\| f* |\n|---|---|---|\n| \\\\| | \\\\\\| | [x\\|y](z\\|w \"u\\|v\") |\n"
+        "markdown": "| a \\| b | `c \\| d` | *e \\| f* |\n|---|---|---|\n| \\\\| | \\\\\\| | [x\\|y](z\\|w \"u\\|v\") |\n",
+        "events": "+table ---\n+head\n+cell\n\"a | b\n-cell\n+cell\n`c | d\n-cell\n+cell\n+em\n\"e | f\n-em\n-cell\n-head\n+row\n+cell\n\"|\n-cell\n+cell\n\"\\\\|\n-cell\n+cell\n+link Inline z|w | u|v\n\"x|y\n-link\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"`a\n-cell\n+cell\n\"b`\n-cell\n-head\n+row\n+cell\n\"[c\n-cell\n+cell\n\"d](e)\n-cell\n-row\n+row\n+cell\n\"<h\n-cell\n+cell\n\"i>\n-cell\n-row\n-table\n",
-        "markdown": "| `a | b` |\n|---|---|\n| [c | d](e) | **f | g** |\n| <h | i> |\n"
+        "markdown": "| `a | b` |\n|---|---|\n| [c | d](e) | **f | g** |\n| <h | i> |\n",
+        "events": "+table --\n+head\n+cell\n\"`a\n-cell\n+cell\n\"b`\n-cell\n-head\n+row\n+cell\n\"[c\n-cell\n+cell\n\"d](e)\n-cell\n-row\n+row\n+cell\n\"<h\n-cell\n+cell\n\"i>\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n\"c\n-cell\n+cell\n-cell\n-row\n-table\n",
-        "markdown": "| a | b |\n|---|---|\n| | |\n|  |\n|||\n| c || d\n"
+        "markdown": "| a | b |\n|---|---|\n| | |\n|  |\n|||\n| c || d\n",
+        "events": "+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n\"c\n-cell\n+cell\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+p\n\"one\n-p\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n",
-        "markdown": "one\n| a |\n|---|\n| b |\n"
+        "markdown": "one\n| a |\n|---|\n| b |\n",
+        "events": "+p\n\"one\n-p\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"a | b\nsoft\n\"--|--\nsoft\n\"c | d\n-p\n",
-        "markdown": "one\na | b\n--|--\nc | d\n"
+        "markdown": "one\na | b\n--|--\nc | d\n",
+        "events": "+p\n\"one\nsoft\n\"a | b\nsoft\n\"--|--\nsoft\n\"c | d\n-p\n"
       },
       {
-        "events": "+p\n\"one\nsoft\n\"two | three\n-p\n+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n+row\n+cell\n\"four\n-cell\n+cell\n-cell\n-row\n-table\n+quote\n+p\n\"five\n-p\n-quote\n",
-        "markdown": "one\ntwo | three\n| a | b |\n|---|---|\n| c | d |\nfour\n> five\n"
+        "markdown": "one\ntwo | three\n| a | b |\n|---|---|\n| c | d |\nfour\n> five\n",
+        "events": "+p\n\"one\nsoft\n\"two | three\n-p\n+table --\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n\"d\n-cell\n-row\n+row\n+cell\n\"four\n-cell\n+cell\n-cell\n-row\n-table\n+quote\n+p\n\"five\n-p\n-quote\n"
       },
       {
-        "events": "+quote\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n-quote\n+p\n\"c\n-p\n+quote\n+p\n\"a | b\nsoft\n\"--|--\n-p\n-quote\n",
-        "markdown": "> | a |\n> |---|\n> | b |\nc\n\n> a | b\n--|--\n"
+        "markdown": "> | a |\n> |---|\n> | b |\nc\n\n> a | b\n--|--\n",
+        "events": "+quote\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n-quote\n+p\n\"c\n-p\n+quote\n+p\n\"a | b\nsoft\n\"--|--\n-p\n-quote\n"
       },
       {
-        "events": "+list\n+item\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n-item\n+item\n+table -\n+head\n+cell\n\"c\n-cell\n-head\n-table\n+p\n\"| d |\n-p\n-item\n-list false\n",
-        "markdown": "- | a |\n  |---|\n  | b |\n- | c |\n  |---|\n\n  | d |\n"
+        "markdown": "- | a |\n  |---|\n  | b |\n- | c |\n  |---|\n\n  | d |\n",
+        "events": "+list\n+item\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n-item\n+item\n+table -\n+head\n+cell\n\"c\n-cell\n-head\n-table\n+p\n\"| d |\n-p\n-item\n-list false\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+h1\n\"c\n-h1\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+list\n+item\n\"d\nsoft\n\"| a |\nsoft\n\"|---|\n-item\n-list false\n+list 2\n+item\n\"e\n-item\n-list true\n",
-        "markdown": "| a |\n|---|\n| b |\n# c\n| a |\n|---|\n- d\n| a |\n|---|\n2. e\n"
+        "markdown": "| a |\n|---|\n| b |\n# c\n| a |\n|---|\n- d\n| a |\n|---|\n2. e\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+h1\n\"c\n-h1\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+list\n+item\n\"d\nsoft\n\"| a |\nsoft\n\"|---|\n-item\n-list false\n+list 2\n+item\n\"e\n-item\n-list true\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n+row\n+cell\n\"c\n-cell\n-row\n-table\n+code\n\"| d |\\n\n-code\n",
-        "markdown": "| a |\n|---|\n| b |\n    | c |\n\n    | d |\n"
+        "markdown": "| a |\n|---|\n| b |\n    | c |\n\n    | d |\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n+row\n+cell\n\"c\n-cell\n-row\n-table\n+code\n\"| d |\\n\n-code\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+fence \n\"| b |\\n\n-code\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+html\n<<div>\\n\n-html\n",
-        "markdown": "| a |\n|---|\n```\n| b |\n```\n| a |\n|---|\n<div>\n"
+        "markdown": "| a |\n|---|\n```\n| b |\n```\n| a |\n|---|\n<div>\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+fence \n\"| b |\\n\n-code\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+html\n<<div>\\n\n-html\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"*a\n-cell\n+cell\n\"b*\n-cell\n-head\n+row\n+cell\n+strike\n\"c\n-strike\n-cell\n+cell\n\"*d*\n-cell\n-row\n+row\n+cell\n\"e&f\n-cell\n+cell\n=<b>\n\"g\n=</b>\n-cell\n-row\n+row\n+cell\n\"http://h\n-cell\n+cell\n+link Autolink http://i | \n\"http://i\n-link\n-cell\n-row\n-table\n",
-        "markdown": "| *a | b* |\n|---|---|\n| ~~c~~ | \\*d* |\n| e&amp;f | <b>g</b> |\n| http://h | <http://i> |\n"
+        "markdown": "| *a | b* |\n|---|---|\n| ~~c~~ | \\*d* |\n| e&amp;f | <b>g</b> |\n| http://h | <http://i> |\n",
+        "events": "+table --\n+head\n+cell\n\"*a\n-cell\n+cell\n\"b*\n-cell\n-head\n+row\n+cell\n+strike\n\"c\n-strike\n-cell\n+cell\n\"*d*\n-cell\n-row\n+row\n+cell\n\"e&f\n-cell\n+cell\n=<b>\n\"g\n=</b>\n-cell\n-row\n+row\n+cell\n\"http://h\n-cell\n+cell\n+link Autolink http://i | \n\"http://i\n-link\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+p\n\"| a |\nsoft\n\"| - |\n-p\n",
-        "markdown": "  | a |\n   | - |\n  | b |\n\n | a |\n    | - |\n"
+        "markdown": "  | a |\n   | - |\n  | b |\n\n | a |\n    | - |\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+p\n\"| a |\nsoft\n\"| - |\n-p\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+p\n\"| a |\nsoft\n\"|\t-\t|\n-p\n",
-        "markdown": "| a |\t\n|---|\n|\tb\t|\n\n| a |\n|\t-\t|\n"
+        "markdown": "| a |\t\n|---|\n|\tb\t|\n\n| a |\n|\t-\t|\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+p\n\"| a |\nsoft\n\"|\t-\t|\n-p\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+p\n\"c\n-p\n",
-        "markdown": "| a |\r\n|---|\r\n| b |\r\n\r\nc\r\n"
+        "markdown": "| a |\r\n|---|\r\n| b |\r\n\r\nc\r\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n\"b\n-cell\n-row\n-table\n+p\n\"c\n-p\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n+link Shortcut /1 | \n\"a\n-link\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n+link Shortcut /1 | \n\"a\n-link\n-cell\n+cell\n+link Shortcut /2 | \n\"c|d\n-link\n-cell\n-row\n+row\n+cell\n+link Reference /2 | \n\"x\n-link\n-cell\n+cell\n+image Collapsed /2 | \n\"c|d\n-image\n-cell\n-row\n-table\n",
-        "markdown": "[a] | b\n--|--\n[a] | [c\\|d]\n[x][c\\|d] | ![c\\|d][]\n\n[a]: /1\n[c|d]: /2\n"
+        "markdown": "[a] | b\n--|--\n[a] | [c\\|d]\n[x][c\\|d] | ![c\\|d][]\n\n[a]: /1\n[c|d]: /2\n",
+        "events": "+table --\n+head\n+cell\n+link Shortcut /1 | \n\"a\n-link\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n+link Shortcut /1 | \n\"a\n-link\n-cell\n+cell\n+link Shortcut /2 | \n\"c|d\n-link\n-cell\n-row\n+row\n+cell\n+link Reference /2 | \n\"x\n-link\n-cell\n+cell\n+image Collapsed /2 | \n\"c|d\n-image\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+p\n\"a | b\nhard\n\"--|--\nsoft\n\"a | b\nhard\n\"--|--\nsoft\n\"c | d\\\\\n-p\n",
-        "markdown": "a | b\\\n--|--\na | b  \n--|--\nc | d\\\n"
+        "markdown": "a | b\\\n--|--\na | b  \n--|--\nc | d\\\n",
+        "events": "+p\n\"a | b\nhard\n\"--|--\nsoft\n\"a | b\nhard\n\"--|--\nsoft\n\"c | d\\\\\n-p\n"
       },
       {
-        "events": "+p\n\"|\nsoft\n\"|-|\n-p\n+table -\n+head\n+cell\n-cell\n-head\n+row\n+cell\n-cell\n-row\n-table\n+table -\n+head\n+cell\n-cell\n-head\n-table\n",
-        "markdown": "|\n|-|\n\n| |\n|-|\n| |\n\n||\n|-|\n"
+        "markdown": "|\n|-|\n\n| |\n|-|\n| |\n\n||\n|-|\n",
+        "events": "+p\n\"|\nsoft\n\"|-|\n-p\n+table -\n+head\n+cell\n-cell\n-head\n+row\n+cell\n-cell\n-row\n-table\n+table -\n+head\n+cell\n-cell\n-head\n-table\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n`b\n-cell\n-row\n+row\n+cell\n\"`\n-cell\n-row\n+row\n+cell\n\"\\\\`\n-cell\n-row\n-table\n",
-        "markdown": "| a |\n|---|\n| `b` | c |\n| \\` | d ` |\n| \\\\` | e |\n"
+        "markdown": "| a |\n|---|\n| `b` | c |\n| \\` | d ` |\n| \\\\` | e |\n",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n+row\n+cell\n`b\n-cell\n-row\n+row\n+cell\n\"`\n-cell\n-row\n+row\n+cell\n\"\\\\`\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table ^>\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n-cell\n-row\n-table\n+table -<\n+head\n+cell\n\"a\n-cell\n+cell\n\":\n-cell\n-head\n-table\n",
-        "markdown": "|a|b|\n|:-:-:|-:-|\n|c|\n\na|:\n-|:\n"
+        "markdown": "|a|b|\n|:-:-:|-:-|\n|c|\n\na|:\n-|:\n",
+        "events": "+table ^>\n+head\n+cell\n\"a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"c\n-cell\n+cell\n-cell\n-row\n-table\n+table -<\n+head\n+cell\n\"a\n-cell\n+cell\n\":\n-cell\n-head\n-table\n"
       },
       {
-        "events": "+table ---\n+head\n+cell\n\"a\n-cell\n+cell\n\"[b](c \"d\n-cell\n+cell\n\"e\")\n-cell\n-head\n+row\n+cell\n\"* f\n-cell\n+cell\n+em\n\"g\n-em\n\" h_\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n+strong\n\"i\n-strong\n-cell\n+cell\n\"** j\n-cell\n+cell\n-cell\n-row\n-table\n",
-        "markdown": "| a | [b](c \"d | e\") |\n|---|---|---|\n| * f | _g_ h_ |\n| **i** |** j|\n"
+        "markdown": "| a | [b](c \"d | e\") |\n|---|---|---|\n| * f | _g_ h_ |\n| **i** |** j|\n",
+        "events": "+table ---\n+head\n+cell\n\"a\n-cell\n+cell\n\"[b](c \"d\n-cell\n+cell\n\"e\")\n-cell\n-head\n+row\n+cell\n\"* f\n-cell\n+cell\n+em\n\"g\n-em\n\" h_\n-cell\n+cell\n-cell\n-row\n+row\n+cell\n+strong\n\"i\n-strong\n-cell\n+cell\n\"** j\n-cell\n+cell\n-cell\n-row\n-table\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"| a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"| c\n-cell\n+cell\n\"d\n-cell\n-row\n-table\n+p\n\"\\\\| a | b\nsoft\n\"--|--|--\n-p\n",
-        "markdown": "\\| a | b\n--|--|\n\\| c | d\n\n\\\\| a | b\n--|--|--\n"
+        "markdown": "\\| a | b\n--|--|\n\\| c | d\n\n\\\\| a | b\n--|--|--\n",
+        "events": "+table --\n+head\n+cell\n\"| a\n-cell\n+cell\n\"b\n-cell\n-head\n+row\n+cell\n\"| c\n-cell\n+cell\n\"d\n-cell\n-row\n-table\n+p\n\"\\\\| a | b\nsoft\n\"--|--|--\n-p\n"
       },
       {
-        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n",
-        "markdown": "| a |\n|---|\n\n| a |\n|---|"
+        "markdown": "| a |\n|---|\n\n| a |\n|---|",
+        "events": "+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n+table -\n+head\n+cell\n\"a\n-cell\n-head\n-table\n"
       },
       {
-        "events": "+table --\n+head\n+cell\n\"é\n+em\n\"b\n-em\n-cell\n+cell\n\"«\n+em\n\"c\n-em\n\"»\n-cell\n-head\n+row\n+cell\n+em\n\"d\n-em\n-cell\n+cell\n+em\n\"e\n-em\n-cell\n-row\n-table\n",
-        "markdown": "| é*b* | «*c*» |\n|---|---|\n|*d*|_e_|\n"
+        "markdown": "| é*b* | «*c*» |\n|---|---|\n|*d*|_e_|\n",
+        "events": "+table --\n+head\n+cell\n\"é\n+em\n\"b\n-em\n-cell\n+cell\n\"«\n+em\n\"c\n-em\n\"»\n-cell\n-head\n+row\n+cell\n+em\n\"d\n-em\n-cell\n+cell\n+em\n\"e\n-em\n-cell\n-row\n-table\n"
       }
     ]
   },
@@ -1180,12 +1180,12 @@
     "name": "all together",
     "texts": [
       {
-        "events": "+h1\n\"Plan\n-h1\n+p\n\"A \n+em\n\"short\n-em\n\" text with \n`code\n\", a \n+link Inline https://example.com | Site\n\"link\n-link\n\" and\nsoft\n\"a line.\n-p\n+list 1\n+item\n+p\n\"First\n-p\n+list\n+item\ntask true\n\"done\n-item\n+item\ntask false\n\"open\n-item\n-list false\n-item\n+item\n+p\n\"Second\n-p\n+fence rust\n\"fn main() {}\\n\n-code\n-item\n-list true\n+table <>\n+head\n+cell\n\"Name\n-cell\n+cell\n\"Count\n-cell\n-head\n+row\n+cell\n\"One\n-cell\n+cell\n\"1\n-cell\n-row\n+row\n+cell\n\"Two\n-cell\n+cell\n+strong\n\"2\n-strong\n-cell\n-row\n-table\n+quote\n+p\n\"A quote\nsoft\n\"with \n+strike\n\"old\n-strike\n\" new text.\n-p\n-quote\nrule\n+p\n+image Inline a.png | \n\"Picture\n-image\n-p\n",
-        "markdown": "# Plan\n\nA *short* text with `code`, a [link](https://example.com \"Site\") and\na line.\n\n1. First\n   - [x] done\n   - [ ] open\n2. Second\n\n   ```rust\n   fn main() {}\n   ```\n\n| Name | Count |\n|:-----|------:|\n| One  | 1     |\n| Two  | **2** |\n\n> A quote\n> with ~~old~~ new text.\n\n---\n\n![Picture](a.png)\n"
+        "markdown": "# Plan\n\nA *short* text with `code`, a [link](https://example.com \"Site\") and\na line.\n\n1. First\n   - [x] done\n   - [ ] open\n2. Second\n\n   ```rust\n   fn main() {}\n   ```\n\n| Name | Count |\n|:-----|------:|\n| One  | 1     |\n| Two  | **2** |\n\n> A quote\n> with ~~old~~ new text.\n\n---\n\n![Picture](a.png)\n",
+        "events": "+h1\n\"Plan\n-h1\n+p\n\"A \n+em\n\"short\n-em\n\" text with \n`code\n\", a \n+link Inline https://example.com | Site\n\"link\n-link\n\" and\nsoft\n\"a line.\n-p\n+list 1\n+item\n+p\n\"First\n-p\n+list\n+item\ntask true\n\"done\n-item\n+item\ntask false\n\"open\n-item\n-list false\n-item\n+item\n+p\n\"Second\n-p\n+fence rust\n\"fn main() {}\\n\n-code\n-item\n-list true\n+table <>\n+head\n+cell\n\"Name\n-cell\n+cell\n\"Count\n-cell\n-head\n+row\n+cell\n\"One\n-cell\n+cell\n\"1\n-cell\n-row\n+row\n+cell\n\"Two\n-cell\n+cell\n+strong\n\"2\n-strong\n-cell\n-row\n-table\n+quote\n+p\n\"A quote\nsoft\n\"with \n+strike\n\"old\n-strike\n\" new text.\n-p\n-quote\nrule\n+p\n+image Inline a.png | \n\"Picture\n-image\n-p\n"
       },
       {
-        "events": "+quote\n+list 1\n+item\n+quote\n+list\n+item\n\"a\nsoft\n\"b\n-item\n+item\n\"c\n-item\n-list false\n-quote\n-item\n+item\n\"d\n-item\n-list true\n-quote\n+list\n+item\n+quote\n+fence \n\"e\\n\n-code\n+p\n\"f\n-p\n-quote\n-item\n-list false\n",
-        "markdown": "> 1. > - a\n>    >   b\n>    > - c\n> 2. d\n\n- > ```\n  > e\n  > ```\n  > f\n"
+        "markdown": "> 1. > - a\n>    >   b\n>    > - c\n> 2. d\n\n- > ```\n  > e\n  > ```\n  > f\n",
+        "events": "+quote\n+list 1\n+item\n+quote\n+list\n+item\n\"a\nsoft\n\"b\n-item\n+item\n\"c\n-item\n-list false\n-quote\n-item\n+item\n\"d\n-item\n-list true\n-quote\n+list\n+item\n+quote\n+fence \n\"e\\n\n-code\n+p\n\"f\n-p\n-quote\n-item\n-list false\n"
       }
     ]
   }

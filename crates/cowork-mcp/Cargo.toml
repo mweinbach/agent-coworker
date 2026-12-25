@@ -30,6 +30,8 @@ url.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# As in the server that ships, so that the files in `tests/fixtures/interop` have one order of keys.
+serde_json = { workspace = true, features = ["preserve_order"] }
 axum = { workspace = true, features = ["form", "json"] }
 tempfile.workspace = true
 uuid.workspace = true

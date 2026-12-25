@@ -224,7 +224,12 @@ describe("main CI workflow", () => {
     expect(steps.join("\n")).toContain("./update.sh");
     expect(steps).toContain("./check.sh check");
     expect(steps).toContain("./check.sh lint");
-    expect(steps).toContain("./check.sh test --all-reaching");
+    // Every part of the tests runs on every host.
+    const tests = jobs["blood-test"];
+    expect(tests?.steps.map((step) => step.run ?? "")).toContain(
+      "./check.sh test --shard ${{ matrix.part }} --slowest 5",
+    );
+    expect(workflow).toContain("part: [1/5, 2/5, 3/5, 4/5, 5/5]");
     expect(steps.join("\n")).toContain(
       "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",
     );

@@ -5,7 +5,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const NAMES = `activity archive archive-restore arrow-down arrow-left arrow-right arrow-up blocks book-open bot
+const NAMES =
+  `activity archive archive-restore arrow-down arrow-left arrow-right arrow-up blocks book-open bot
 cable chart-column check chevron-down chevron-left chevron-right chevron-up circle-alert circle-check circle-x
 clipboard-paste compass copy ellipsis file-text folder folder-plus grid-2x2 history lightbulb list-todo
 message-square minus monitor panel-left panel-right paperclip pencil plug plus refresh-ccw scan-search search
@@ -31,7 +32,8 @@ function outline(d) {
   const cubic = (ax, ay, bx, by, ex, ey) => {
     const at = (t) => {
       const u = 1 - t;
-      const mix = (a, b, c, e) => u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * e;
+      const mix = (a, b, c, e) =>
+        u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * e;
       const slope = (a, b, c, e) => 3 * u * u * (b - a) + 6 * u * t * (c - b) + 3 * t * t * (e - c);
       return [mix(x, ax, bx, ex), mix(y, ay, by, ey), slope(x, ax, bx, ex), slope(y, ay, by, ey)];
     };
@@ -56,7 +58,9 @@ function outline(d) {
     const grow = (ux * ux) / (rx * rx) + (uy * uy) / (ry * ry);
     if (grow > 1) [rx, ry] = [rx * Math.sqrt(grow), ry * Math.sqrt(grow)];
     const over = rx * rx * ry * ry - rx * rx * uy * uy - ry * ry * ux * ux;
-    const k = (large === sweep ? -1 : 1) * Math.sqrt(Math.max(0, over / (rx * rx * uy * uy + ry * ry * ux * ux)));
+    const k =
+      (large === sweep ? -1 : 1) *
+      Math.sqrt(Math.max(0, over / (rx * rx * uy * uy + ry * ry * ux * ux)));
     const [ox, oy] = [(k * rx * uy) / ry, (-k * ry * ux) / rx];
     const [mx, my] = [c * ox - s * oy + (x + ex) / 2, s * ox + c * oy + (y + ey) / 2];
     const a0 = Math.atan2((uy - oy) / ry, (ux - ox) / rx);
@@ -115,7 +119,8 @@ function outline(d) {
   return out;
 }
 
-const circle = (cx, cy, rx, ry) => `M${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}`;
+const circle = (cx, cy, rx, ry) =>
+  `M${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}`;
 
 function shape([tag, a]) {
   const n = (k, other = 0) => Number(a[k] ?? other);
@@ -123,7 +128,8 @@ function shape([tag, a]) {
   if (tag === "line") return [[n("x1"), n("y1"), n("x1"), n("y1"), n("x2"), n("y2")]];
   if (tag === "circle") return outline(circle(n("cx"), n("cy"), n("r"), n("r")));
   if (tag === "ellipse") return outline(circle(n("cx"), n("cy"), n("rx"), n("ry")));
-  if (tag === "polyline" || tag === "polygon") return outline(`M${a.points}${tag === "polygon" ? "z" : ""}`);
+  if (tag === "polyline" || tag === "polygon")
+    return outline(`M${a.points}${tag === "polygon" ? "z" : ""}`);
   if (tag === "rect") {
     const [x, y, w, h] = [n("x"), n("y"), n("width"), n("height")];
     const r = n("rx", n("ry"));
@@ -159,7 +165,8 @@ for (const name of NAMES) {
   const id = name.replaceAll("-", "_").toUpperCase();
   const values = parts.flat().map(fixed);
   source += `priv const ICON_${id}: [f32; ${values.length}] = [\n`;
-  for (let i = 0; i < values.length; i += 18) source += `    ${values.slice(i, i + 18).join(", ")},\n`;
+  for (let i = 0; i < values.length; i += 18)
+    source += `    ${values.slice(i, i + 18).join(", ")},\n`;
   source += "]\n";
   cases.push(`        "${name}" => trace_outline(mut c,ICON_${id},size,ink)`);
 }

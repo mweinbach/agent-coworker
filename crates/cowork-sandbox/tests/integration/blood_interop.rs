@@ -420,12 +420,23 @@ fn blood_sandbox_cases_are_up_to_date() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &text).unwrap();
     }
-    assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("\r\n", "\n")
-            == text,
-        "Rust no longer does what {} says. If that is right, write it again and run the Blood tests.",
-        path.display()
-    );
+    let kept = std::fs::read_to_string(&path).unwrap();
+    if let Some(difference) = first_difference(&kept, &text) {
+        panic!(
+            "Rust no longer does what {} says. If that is right, write it again and run the Blood tests.\n{difference}",
+            path.display()
+        );
+    }
+}
+
+/// The first line that differs, which names the case.
+fn first_difference(kept: &str, made: &str) -> Option<String> {
+    let (mut kept, mut made) = (kept.lines(), made.lines());
+    loop {
+        match (kept.next(), made.next()) {
+            (None, None) => return None,
+            (a, b) if a == b => {}
+            (a, b) => return Some(format!("  kept {a:?}\n  made {b:?}")),
+        }
+    }
 }

@@ -1,4 +1,5 @@
 {
+  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><x:sheetPr codeName=\"A\"/><x:sheetData><x:row r=\"1\"><x:c r=\"A1\" t=\"str\" on=\"1\" off=\"false\"><x:v>a &amp; b</x:v></x:c><x:c r=\"B1\"><x:v>1.5</x:v></x:c></x:row></x:sheetData><x:pageMargins left=\"0.7\"/><x:drawing r:id=\"rId1\"/></x:worksheet>",
   "edits": [
     [
       "nothing",
@@ -23,135 +24,134 @@
   ],
   "nodes": [
     {
-      "flags": [
-        false,
-        true,
-        true
-      ],
-      "id": null,
-      "left": null,
       "local": "worksheet",
+      "text": "a & b1.5",
       "r": null,
+      "id": null,
+      "left": null,
       "row": null,
-      "text": "a & b1.5"
-    },
-    {
       "flags": [
         false,
         true,
         true
-      ],
-      "id": null,
-      "left": null,
+      ]
+    },
+    {
       "local": "sheetPr",
+      "text": "",
       "r": null,
+      "id": null,
+      "left": null,
       "row": null,
-      "text": ""
-    },
-    {
       "flags": [
         false,
         true,
         true
-      ],
-      "id": null,
-      "left": null,
+      ]
+    },
+    {
       "local": "sheetData",
+      "text": "a & b1.5",
       "r": null,
+      "id": null,
+      "left": null,
       "row": null,
-      "text": "a & b1.5"
-    },
-    {
       "flags": [
         false,
         true,
         true
-      ],
-      "id": null,
-      "left": null,
+      ]
+    },
+    {
       "local": "row",
+      "text": "a & b1.5",
       "r": "1",
+      "id": null,
+      "left": null,
       "row": 1,
-      "text": "a & b1.5"
+      "flags": [
+        false,
+        true,
+        true
+      ]
     },
     {
-      "flags": [
-        true,
-        false,
-        true
-      ],
-      "id": null,
-      "left": null,
       "local": "c",
+      "text": "a & b",
       "r": "A1",
-      "row": null,
-      "text": "a & b"
-    },
-    {
-      "flags": [
-        false,
-        true,
-        true
-      ],
       "id": null,
       "left": null,
+      "row": null,
+      "flags": [
+        true,
+        false,
+        true
+      ]
+    },
+    {
       "local": "v",
+      "text": "a & b",
       "r": null,
+      "id": null,
+      "left": null,
       "row": null,
-      "text": "a & b"
-    },
-    {
       "flags": [
         false,
         true,
         true
-      ],
-      "id": null,
-      "left": null,
+      ]
+    },
+    {
       "local": "c",
+      "text": "1.5",
       "r": "B1",
-      "row": null,
-      "text": "1.5"
-    },
-    {
-      "flags": [
-        false,
-        true,
-        true
-      ],
       "id": null,
       "left": null,
-      "local": "v",
-      "r": null,
       "row": null,
-      "text": "1.5"
-    },
-    {
       "flags": [
         false,
         true,
         true
-      ],
+      ]
+    },
+    {
+      "local": "v",
+      "text": "1.5",
+      "r": null,
+      "id": null,
+      "left": null,
+      "row": null,
+      "flags": [
+        false,
+        true,
+        true
+      ]
+    },
+    {
+      "local": "pageMargins",
+      "text": "",
+      "r": null,
       "id": null,
       "left": 0.7,
-      "local": "pageMargins",
-      "r": null,
       "row": null,
-      "text": ""
-    },
-    {
       "flags": [
         false,
         true,
         true
-      ],
+      ]
+    },
+    {
+      "local": "drawing",
+      "text": "",
+      "r": null,
       "id": "rId1",
       "left": null,
-      "local": "drawing",
-      "r": null,
       "row": null,
-      "text": ""
+      "flags": [
+        false,
+        true,
+        true
+      ]
     }
-  ],
-  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><x:sheetPr codeName=\"A\"/><x:sheetData><x:row r=\"1\"><x:c r=\"A1\" t=\"str\" on=\"1\" off=\"false\"><x:v>a &amp; b</x:v></x:c><x:c r=\"B1\"><x:v>1.5</x:v></x:c></x:row></x:sheetData><x:pageMargins left=\"0.7\"/><x:drawing r:id=\"rId1\"/></x:worksheet>"
+  ]
 }

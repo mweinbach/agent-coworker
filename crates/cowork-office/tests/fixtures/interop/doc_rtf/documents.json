@@ -1,829 +1,4 @@
 {
-  "files": [
-    {
-      "file": "borders",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 5,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 0
-    },
-    {
-      "file": "characters",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 9,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 8
-    },
-    {
-      "file": "charsets",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 11,
-        "word/settings.xml": 6,
-        "word/styles.xml": 12
-      },
-      "text": 10
-    },
-    {
-      "file": "comments_and_changes",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 14,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 15,
-        "word/comments.xml": 16,
-        "word/document.xml": 17,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 13
-    },
-    {
-      "file": "deep",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 19,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 18
-    },
-    {
-      "file": "empty_groups",
-      "notes": [
-        "1 picture is left out because it can't be read.",
-        "Embedded objects show as pictures."
-      ],
-      "parts": {
-        "[Content_Types].xml": 22,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 23,
-        "word/comments.xml": 24,
-        "word/document.xml": 25,
-        "word/footnotes.xml": 26,
-        "word/header1.xml": 27,
-        "word/settings.xml": 28,
-        "word/styles.xml": 20
-      },
-      "text": 21
-    },
-    {
-      "file": "ends_early",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 30,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 31,
-        "word/document.xml": 32,
-        "word/footnotes.xml": 33,
-        "word/settings.xml": 28,
-        "word/styles.xml": 20
-      },
-      "text": 29
-    },
-    {
-      "file": "equations",
-      "notes": [
-        "Equations show as plain text."
-      ],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 35,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 34
-    },
-    {
-      "file": "fields",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 37,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 36
-    },
-    {
-      "file": "headers",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 39,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 40,
-        "word/document.xml": 41,
-        "word/footer12.xml": 42,
-        "word/footer5.xml": 43,
-        "word/footer6.xml": 44,
-        "word/footer7.xml": 45,
-        "word/footer8.xml": 46,
-        "word/header1.xml": 47,
-        "word/header10.xml": 48,
-        "word/header11.xml": 49,
-        "word/header13.xml": 50,
-        "word/header2.xml": 51,
-        "word/header3.xml": 52,
-        "word/header4.xml": 53,
-        "word/header9.xml": 54,
-        "word/settings.xml": 55,
-        "word/styles.xml": 7
-      },
-      "text": 38
-    },
-    {
-      "file": "lists",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 57,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 58,
-        "word/document.xml": 59,
-        "word/numbering.xml": 60,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 56
-    },
-    {
-      "file": "many_fields",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 62,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 61
-    },
-    {
-      "file": "no_groups",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 64,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 63
-    },
-    {
-      "file": "notes",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 66,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 67,
-        "word/document.xml": 68,
-        "word/endnotes.xml": 69,
-        "word/footnotes.xml": 70,
-        "word/settings.xml": 71,
-        "word/styles.xml": 7
-      },
-      "text": 65
-    },
-    {
-      "file": "older_lists",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 57,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 58,
-        "word/document.xml": 73,
-        "word/numbering.xml": 74,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 72
-    },
-    {
-      "file": "page_ansicpg1250",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 76,
-        "word/settings.xml": 6,
-        "word/styles.xml": 77
-      },
-      "text": 75
-    },
-    {
-      "file": "page_ansicpg65001",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 79,
-        "word/settings.xml": 6,
-        "word/styles.xml": 80
-      },
-      "text": 78
-    },
-    {
-      "file": "page_ansicpg932",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 82,
-        "word/settings.xml": 6,
-        "word/styles.xml": 80
-      },
-      "text": 81
-    },
-    {
-      "file": "page_ansicpg950",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 84,
-        "word/settings.xml": 6,
-        "word/styles.xml": 80
-      },
-      "text": 83
-    },
-    {
-      "file": "page_ansicpg99999",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 86,
-        "word/settings.xml": 6,
-        "word/styles.xml": 77
-      },
-      "text": 85
-    },
-    {
-      "file": "page_mac",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 87,
-        "word/settings.xml": 6,
-        "word/styles.xml": 88
-      },
-      "text": 85
-    },
-    {
-      "file": "page_pc",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 89,
-        "word/settings.xml": 6,
-        "word/styles.xml": 90
-      },
-      "text": 85
-    },
-    {
-      "file": "page_pca",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 91,
-        "word/settings.xml": 6,
-        "word/styles.xml": 92
-      },
-      "text": 85
-    },
-    {
-      "file": "paragraphs",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 94,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 93
-    },
-    {
-      "file": "pictures",
-      "notes": [
-        "8 pictures are left out because they can't be read.",
-        "Embedded objects show as pictures."
-      ],
-      "parts": {
-        "[Content_Types].xml": 96,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 97,
-        "word/document.xml": 98,
-        "word/media/image0.png": 99,
-        "word/media/image1.jpeg": 100,
-        "word/media/image10.png": 101,
-        "word/media/image11.png": 102,
-        "word/media/image12.png": 103,
-        "word/media/image13.png": 104,
-        "word/media/image14.png": 105,
-        "word/media/image2.gif": 106,
-        "word/media/image3.bmp": 107,
-        "word/media/image4.bmp": 108,
-        "word/media/image5.wmf": 109,
-        "word/media/image6.wmf": 110,
-        "word/media/image7.wmf": 111,
-        "word/media/image8.emf": 112,
-        "word/media/image9.tiff": 113,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 95
-    },
-    {
-      "file": "rust_apple",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 57,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 58,
-        "word/document.xml": 115,
-        "word/numbering.xml": 116,
-        "word/settings.xml": 6,
-        "word/styles.xml": 117
-      },
-      "text": 114
-    },
-    {
-      "file": "rust_code_pages",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 119,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 118
-    },
-    {
-      "file": "rust_cyrillic",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 122,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 121
-    },
-    {
-      "file": "rust_empty",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 64,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 123
-    },
-    {
-      "file": "rust_equation",
-      "notes": [
-        "Equations show as plain text."
-      ],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 125,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 124
-    },
-    {
-      "file": "rust_fields",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 127,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 126
-    },
-    {
-      "file": "rust_group_of_shapes",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 129,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 130,
-        "word/document.xml": 131,
-        "word/media/image0.png": 132,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 128
-    },
-    {
-      "file": "rust_groups",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 134,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 133
-    },
-    {
-      "file": "rust_half_code",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 64,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 63
-    },
-    {
-      "file": "rust_mac",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 136,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 135
-    },
-    {
-      "file": "rust_open",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 64,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 137
-    },
-    {
-      "file": "rust_pictures",
-      "notes": [
-        "1 picture is left out because it can't be read."
-      ],
-      "parts": {
-        "[Content_Types].xml": 129,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 130,
-        "word/document.xml": 139,
-        "word/media/image0.png": 132,
-        "word/settings.xml": 6,
-        "word/styles.xml": 20
-      },
-      "text": 138
-    },
-    {
-      "file": "rust_plain",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 141,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 142,
-        "word/document.xml": 143,
-        "word/header1.xml": 144,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 140
-    },
-    {
-      "file": "rust_styles",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 146,
-        "word/settings.xml": 6,
-        "word/styles.xml": 147
-      },
-      "text": 145
-    },
-    {
-      "file": "rust_unknown_list",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 149,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 148
-    },
-    {
-      "file": "rust_word",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 151,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 152,
-        "word/_rels/document.xml.rels": 153,
-        "word/comments.xml": 154,
-        "word/document.xml": 155,
-        "word/endnotes.xml": 156,
-        "word/footer4.xml": 157,
-        "word/footnotes.xml": 158,
-        "word/header1.xml": 159,
-        "word/header2.xml": 160,
-        "word/header3.xml": 161,
-        "word/header5.xml": 162,
-        "word/numbering.xml": 163,
-        "word/settings.xml": 164,
-        "word/styles.xml": 165
-      },
-      "text": 150
-    },
-    {
-      "file": "sections",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 30,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 31,
-        "word/document.xml": 167,
-        "word/footnotes.xml": 168,
-        "word/settings.xml": 169,
-        "word/styles.xml": 7
-      },
-      "text": 166
-    },
-    {
-      "file": "shape_kinds",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 171,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 170
-    },
-    {
-      "file": "shapes",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 173,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 174,
-        "word/document.xml": 175,
-        "word/footnotes.xml": 176,
-        "word/media/image0.png": 132,
-        "word/settings.xml": 28,
-        "word/styles.xml": 7
-      },
-      "text": 172
-    },
-    {
-      "file": "skipped",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 178,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 179,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 177
-    },
-    {
-      "file": "styles",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 57,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 58,
-        "word/document.xml": 181,
-        "word/numbering.xml": 182,
-        "word/settings.xml": 6,
-        "word/styles.xml": 183
-      },
-      "text": 180
-    },
-    {
-      "file": "table_borders",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 185,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 184
-    },
-    {
-      "file": "table_cut",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 187,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 186
-    },
-    {
-      "file": "tables",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 189,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 188
-    },
-    {
-      "file": "tabs_and_frames",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 191,
-        "word/settings.xml": 6,
-        "word/styles.xml": 7
-      },
-      "text": 190
-    },
-    {
-      "file": "textutil_html",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 57,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 58,
-        "word/document.xml": 193,
-        "word/numbering.xml": 194,
-        "word/settings.xml": 6,
-        "word/styles.xml": 195
-      },
-      "text": 192
-    },
-    {
-      "file": "textutil_text",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 197,
-        "word/settings.xml": 6,
-        "word/styles.xml": 198
-      },
-      "text": 196
-    },
-    {
-      "file": "unicode",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 200,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 199
-    },
-    {
-      "file": "unicode_words",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 1,
-        "_rels/.rels": 2,
-        "docProps/core.xml": 3,
-        "word/_rels/document.xml.rels": 4,
-        "word/document.xml": 202,
-        "word/settings.xml": 6,
-        "word/styles.xml": 120
-      },
-      "text": 201
-    }
-  ],
   "texts": [
     "B\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nB\nx\nall\nbox\ninner\nafter\nmixed\n  ",
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>",
@@ -1028,5 +203,830 @@
     "1514 bytes, 524fe9780d13933e7f38604157e37bdcf8d0d0ab93232523113217a0cb77be13",
     "““““\t\t“““ \n  ",
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wpg=\"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"><w:body><w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:t xml:space=\"preserve\">“““</w:t><w:tab/><w:t xml:space=\"preserve\">c“</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">x“ </w:t></w:r></w:p><w:sectPr><w:type w:val=\"nextPage\"/><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1800\" w:bottom=\"1440\" w:left=\"1800\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
+  ],
+  "files": [
+    {
+      "file": "borders",
+      "text": 0,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 5,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "characters",
+      "text": 8,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 9,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "charsets",
+      "text": 10,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 11,
+        "word/settings.xml": 6,
+        "word/styles.xml": 12
+      }
+    },
+    {
+      "file": "comments_and_changes",
+      "text": 13,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 14,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 15,
+        "word/comments.xml": 16,
+        "word/document.xml": 17,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "deep",
+      "text": 18,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 19,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "empty_groups",
+      "text": 21,
+      "notes": [
+        "1 picture is left out because it can't be read.",
+        "Embedded objects show as pictures."
+      ],
+      "parts": {
+        "[Content_Types].xml": 22,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 23,
+        "word/comments.xml": 24,
+        "word/document.xml": 25,
+        "word/footnotes.xml": 26,
+        "word/header1.xml": 27,
+        "word/settings.xml": 28,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "ends_early",
+      "text": 29,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 30,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 31,
+        "word/document.xml": 32,
+        "word/footnotes.xml": 33,
+        "word/settings.xml": 28,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "equations",
+      "text": 34,
+      "notes": [
+        "Equations show as plain text."
+      ],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 35,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "fields",
+      "text": 36,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 37,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "headers",
+      "text": 38,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 39,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 40,
+        "word/document.xml": 41,
+        "word/footer12.xml": 42,
+        "word/footer5.xml": 43,
+        "word/footer6.xml": 44,
+        "word/footer7.xml": 45,
+        "word/footer8.xml": 46,
+        "word/header1.xml": 47,
+        "word/header10.xml": 48,
+        "word/header11.xml": 49,
+        "word/header13.xml": 50,
+        "word/header2.xml": 51,
+        "word/header3.xml": 52,
+        "word/header4.xml": 53,
+        "word/header9.xml": 54,
+        "word/settings.xml": 55,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "lists",
+      "text": 56,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 57,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 58,
+        "word/document.xml": 59,
+        "word/numbering.xml": 60,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "many_fields",
+      "text": 61,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 62,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "no_groups",
+      "text": 63,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 64,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "notes",
+      "text": 65,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 66,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 67,
+        "word/document.xml": 68,
+        "word/endnotes.xml": 69,
+        "word/footnotes.xml": 70,
+        "word/settings.xml": 71,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "older_lists",
+      "text": 72,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 57,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 58,
+        "word/document.xml": 73,
+        "word/numbering.xml": 74,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "page_ansicpg1250",
+      "text": 75,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 76,
+        "word/settings.xml": 6,
+        "word/styles.xml": 77
+      }
+    },
+    {
+      "file": "page_ansicpg65001",
+      "text": 78,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 79,
+        "word/settings.xml": 6,
+        "word/styles.xml": 80
+      }
+    },
+    {
+      "file": "page_ansicpg932",
+      "text": 81,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 82,
+        "word/settings.xml": 6,
+        "word/styles.xml": 80
+      }
+    },
+    {
+      "file": "page_ansicpg950",
+      "text": 83,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 84,
+        "word/settings.xml": 6,
+        "word/styles.xml": 80
+      }
+    },
+    {
+      "file": "page_ansicpg99999",
+      "text": 85,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 86,
+        "word/settings.xml": 6,
+        "word/styles.xml": 77
+      }
+    },
+    {
+      "file": "page_mac",
+      "text": 85,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 87,
+        "word/settings.xml": 6,
+        "word/styles.xml": 88
+      }
+    },
+    {
+      "file": "page_pc",
+      "text": 85,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 89,
+        "word/settings.xml": 6,
+        "word/styles.xml": 90
+      }
+    },
+    {
+      "file": "page_pca",
+      "text": 85,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 91,
+        "word/settings.xml": 6,
+        "word/styles.xml": 92
+      }
+    },
+    {
+      "file": "paragraphs",
+      "text": 93,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 94,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "pictures",
+      "text": 95,
+      "notes": [
+        "8 pictures are left out because they can't be read.",
+        "Embedded objects show as pictures."
+      ],
+      "parts": {
+        "[Content_Types].xml": 96,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 97,
+        "word/document.xml": 98,
+        "word/media/image0.png": 99,
+        "word/media/image1.jpeg": 100,
+        "word/media/image10.png": 101,
+        "word/media/image11.png": 102,
+        "word/media/image12.png": 103,
+        "word/media/image13.png": 104,
+        "word/media/image14.png": 105,
+        "word/media/image2.gif": 106,
+        "word/media/image3.bmp": 107,
+        "word/media/image4.bmp": 108,
+        "word/media/image5.wmf": 109,
+        "word/media/image6.wmf": 110,
+        "word/media/image7.wmf": 111,
+        "word/media/image8.emf": 112,
+        "word/media/image9.tiff": 113,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "rust_apple",
+      "text": 114,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 57,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 58,
+        "word/document.xml": 115,
+        "word/numbering.xml": 116,
+        "word/settings.xml": 6,
+        "word/styles.xml": 117
+      }
+    },
+    {
+      "file": "rust_code_pages",
+      "text": 118,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 119,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    },
+    {
+      "file": "rust_cyrillic",
+      "text": 121,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 122,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_empty",
+      "text": 123,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 64,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_equation",
+      "text": 124,
+      "notes": [
+        "Equations show as plain text."
+      ],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 125,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_fields",
+      "text": 126,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 127,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    },
+    {
+      "file": "rust_group_of_shapes",
+      "text": 128,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 129,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 130,
+        "word/document.xml": 131,
+        "word/media/image0.png": 132,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_groups",
+      "text": 133,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 134,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    },
+    {
+      "file": "rust_half_code",
+      "text": 63,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 64,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_mac",
+      "text": 135,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 136,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_open",
+      "text": 137,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 64,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_pictures",
+      "text": 138,
+      "notes": [
+        "1 picture is left out because it can't be read."
+      ],
+      "parts": {
+        "[Content_Types].xml": 129,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 130,
+        "word/document.xml": 139,
+        "word/media/image0.png": 132,
+        "word/settings.xml": 6,
+        "word/styles.xml": 20
+      }
+    },
+    {
+      "file": "rust_plain",
+      "text": 140,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 141,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 142,
+        "word/document.xml": 143,
+        "word/header1.xml": 144,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    },
+    {
+      "file": "rust_styles",
+      "text": 145,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 146,
+        "word/settings.xml": 6,
+        "word/styles.xml": 147
+      }
+    },
+    {
+      "file": "rust_unknown_list",
+      "text": 148,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 149,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    },
+    {
+      "file": "rust_word",
+      "text": 150,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 151,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 152,
+        "word/_rels/document.xml.rels": 153,
+        "word/comments.xml": 154,
+        "word/document.xml": 155,
+        "word/endnotes.xml": 156,
+        "word/footer4.xml": 157,
+        "word/footnotes.xml": 158,
+        "word/header1.xml": 159,
+        "word/header2.xml": 160,
+        "word/header3.xml": 161,
+        "word/header5.xml": 162,
+        "word/numbering.xml": 163,
+        "word/settings.xml": 164,
+        "word/styles.xml": 165
+      }
+    },
+    {
+      "file": "sections",
+      "text": 166,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 30,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 31,
+        "word/document.xml": 167,
+        "word/footnotes.xml": 168,
+        "word/settings.xml": 169,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "shape_kinds",
+      "text": 170,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 171,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "shapes",
+      "text": 172,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 173,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 174,
+        "word/document.xml": 175,
+        "word/footnotes.xml": 176,
+        "word/media/image0.png": 132,
+        "word/settings.xml": 28,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "skipped",
+      "text": 177,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 178,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 179,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "styles",
+      "text": 180,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 57,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 58,
+        "word/document.xml": 181,
+        "word/numbering.xml": 182,
+        "word/settings.xml": 6,
+        "word/styles.xml": 183
+      }
+    },
+    {
+      "file": "table_borders",
+      "text": 184,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 185,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "table_cut",
+      "text": 186,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 187,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "tables",
+      "text": 188,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 189,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "tabs_and_frames",
+      "text": 190,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 191,
+        "word/settings.xml": 6,
+        "word/styles.xml": 7
+      }
+    },
+    {
+      "file": "textutil_html",
+      "text": 192,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 57,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 58,
+        "word/document.xml": 193,
+        "word/numbering.xml": 194,
+        "word/settings.xml": 6,
+        "word/styles.xml": 195
+      }
+    },
+    {
+      "file": "textutil_text",
+      "text": 196,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 197,
+        "word/settings.xml": 6,
+        "word/styles.xml": 198
+      }
+    },
+    {
+      "file": "unicode",
+      "text": 199,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 200,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    },
+    {
+      "file": "unicode_words",
+      "text": 201,
+      "notes": [],
+      "parts": {
+        "[Content_Types].xml": 1,
+        "_rels/.rels": 2,
+        "docProps/core.xml": 3,
+        "word/_rels/document.xml.rels": 4,
+        "word/document.xml": 202,
+        "word/settings.xml": 6,
+        "word/styles.xml": 120
+      }
+    }
   ]
 }

@@ -26,4 +26,6 @@ mxc-sdk = { version = "1.1.0", default-features = false }
 windows-sys.workspace = true
 
 [dev-dependencies]
+# As in the server that ships, so that the files in `tests/fixtures/interop` have one order of keys.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true

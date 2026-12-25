@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::expect;
+use super::{expect, expect_like};
 use crate::render::{
     Color, Fill, GradientStop, LineCap, LineJoin, Op, Page, Path, PathBuilder, RasterPage, Rect,
     Stroke, Transform, encode_png, fonts, image, pattern, text,
@@ -162,8 +162,25 @@ fn png(image: &ImageData) -> Vec<u8> {
 fn expect_picture(name: &str, bytes: &[u8]) -> ImageData {
     let drawn = ImageData::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
     expect(AREA, name, bytes);
-    expect(AREA, &format!("{name}.png"), png(&drawn));
+    expect_like(AREA, &format!("{name}.png"), &png(&drawn), pixels_differ);
     drawn
+}
+
+/// How two PNGs differ. Processors round the powers and curves of filters differently, so a color may be
+/// off by [`ROUNDING`].
+fn pixels_differ(kept: &[u8], made: &[u8]) -> Option<String> {
+    const ROUNDING: u8 = 2;
+    let (Ok(kept), Ok(made)) = (ImageData::decode(kept), ImageData::decode(made)) else {
+        return Some("One of them is no picture".to_owned());
+    };
+    if (kept.width, kept.height) != (made.width, made.height) {
+        return Some(format!("{kept:?} is now {made:?}"));
+    }
+    let off = |(a, b): (&u8, &u8)| a.abs_diff(*b);
+    let offs = || kept.rgba.iter().zip(&made.rgba).map(off);
+    let most = offs().max().unwrap_or(0);
+    let count = offs().filter(|off| *off > ROUNDING).count();
+    (count > 0).then(|| format!("{count} colors differ, by up to {most}"))
 }
 
 /// Writes a picture, its steps, and its pixels.

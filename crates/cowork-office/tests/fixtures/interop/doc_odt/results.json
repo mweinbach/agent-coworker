@@ -1,344 +1,4 @@
 {
-  "files": [
-    {
-      "name": "whole",
-      "notes": [
-        "1 picture is left out because it can't be read."
-      ],
-      "parts": {
-        "[Content_Types].xml": 0,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 2,
-        "word/_rels/document.xml.rels": 3,
-        "word/comments.xml": 4,
-        "word/document.xml": 5,
-        "word/endnotes.xml": 6,
-        "word/footnotes.xml": 7,
-        "word/header1.xml": 8,
-        "word/header2.xml": 9,
-        "word/header3.xml": 10,
-        "word/media/image0.png": 11,
-        "word/numbering.xml": 12,
-        "word/settings.xml": 13,
-        "word/styles.xml": 14
-      },
-      "plain": "# The plan\nSome  bold small, styled, marked  linksecret.1A first note.\n MoreiAn end note.\n\nA quoted paragraph with a border at the left, shading, wide line spacing, and enough words in it to need a second line on the page.\nChecked words. Added. See The plan.\nContents\t5\n- First\n- More of the first\n  - Inner\n- Second\n- A dot\n- Third\n- Ninth\n- First again\nCity | Rooms |\nTall | One | in1 | in2 |\n|\nTwo | Three |\nText in a box\nBeside the box there is text that goes around it, because the frame says so, Logo with a picture.\nLeft column text that is long enough to go on.\nRight column text.\nOne column again.\nOn the second page.\nA wide page.\n"
-    },
-    {
-      "name": "spaces",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 18,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "  One   two\n    three\nfour\n  x  y & € <b>\n    e n­d‑x\n# No level\n###### Deep\n# Zero\n"
-    },
-    {
-      "name": "deleted",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 21,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "Kept rest\nNext\nAll new bold\nOld xy\n- In a list\n"
-    },
-    {
-      "name": "outline",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 22,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 23,
-        "word/document.xml": 24,
-        "word/numbering.xml": 25,
-        "word/settings.xml": 19,
-        "word/styles.xml": 26
-      },
-      "plain": "# Plain\n## Counted\n## Without\n### Third\n## In a list\n"
-    },
-    {
-      "name": "uncovered",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 27,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "Big | a |\nb |\nc |\nd e |\n"
-    },
-    {
-      "name": "pictures",
-      "notes": [
-        "5 pictures are left out because they can't be read.",
-        "Embedded objects show as pictures."
-      ],
-      "parts": {
-        "[Content_Types].xml": 28,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 29,
-        "word/document.xml": 30,
-        "word/media/image0.png": 11,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "In a group\n\nA titleA titleWords & moreAAAA\n"
-    },
-    {
-      "name": "apple",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 22,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 31,
-        "word/_rels/document.xml.rels": 23,
-        "word/document.xml": 32,
-        "word/numbering.xml": 33,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "- Dot\n- More\n- Bare\n"
-    },
-    {
-      "name": "password",
-      "plain": "! The document has a password. Save it without one first.",
-      "problem": "The document has a password. Save it without one first."
-    },
-    {
-      "name": "damaged",
-      "plain": "\n",
-      "problem": "The .odt file is damaged."
-    },
-    {
-      "name": "nothing",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 34,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "\n"
-    },
-    {
-      "name": "other body",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 35,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "x\n"
-    },
-    {
-      "name": "characters",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 36,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "xabcdefghijkmn\nbbbbbibbik\nMissing\n"
-    },
-    {
-      "name": "paragraphs",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 37,
-        "word/settings.xml": 19,
-        "word/styles.xml": 38
-      },
-      "plain": "a\nb\nc\nd\ne\nf\nbase\n"
-    },
-    {
-      "name": "based on",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 39,
-        "word/settings.xml": 19,
-        "word/styles.xml": 40
-      },
-      "plain": "Onetsrrr\nTwo two\nThree\nStandard\n## Heading\nNone\n"
-    },
-    {
-      "name": "lists",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 22,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 23,
-        "word/document.xml": 41,
-        "word/numbering.xml": 42,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "- Head\n- 1\n- in\n- first\n  - 2\n    - 3\n      - 4\n        - 5\n          - 6\n            - 7\n              - 8\n                - 9\n                - 10\n- seven\n- more\n- goes on\n- B in\n- B in 2\n- B\n- B 2\n  - other inside\n  - same inside\n### goes on with one\n- new\n- y\n- unknown\ncell |\n- no style\n"
-    },
-    {
-      "name": "tables",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 43,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "before\nh1 | h3 |\ntwice | down |\nbetween\nlist in |\n| box |\nend |\nafter\nw |\n"
-    },
-    {
-      "name": "pages",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 44,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 45,
-        "word/document.xml": 46,
-        "word/footer5.xml": 47,
-        "word/footer6.xml": 48,
-        "word/footer7.xml": 49,
-        "word/footer8.xml": 50,
-        "word/footer9.xml": 47,
-        "word/footnotes.xml": 51,
-        "word/header1.xml": 52,
-        "word/header2.xml": 53,
-        "word/header3.xml": 54,
-        "word/header4.xml": 10,
-        "word/settings.xml": 55,
-        "word/styles.xml": 20
-      },
-      "plain": "one\ntwo\ne\nthree\ncolumns\nstill\ntwo\nthree again\nmany\nfive\ncell |\nnext\n"
-    },
-    {
-      "name": "notes",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 56,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 57,
-        "word/comments.xml": 58,
-        "word/document.xml": 59,
-        "word/endnotes.xml": 60,
-        "word/footnotes.xml": 61,
-        "word/settings.xml": 62,
-        "word/styles.xml": 20
-      },
-      "plain": "a*starred iinner\n\nsecond\n b ct |\n- l\n\none two\nxr\n"
-    },
-    {
-      "name": "fields",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 63,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "129todaythennow12xxyAda\ninnoneemptynopath s4m\nno\nno\n"
-    },
-    {
-      "name": "shapes",
-      "notes": [
-        "2 pictures are left out because they can't be read."
-      ],
-      "parts": {
-        "[Content_Types].xml": 28,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 29,
-        "word/document.xml": 64,
-        "word/media/image0.png": 11,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "on the page\n- l\n\na\nb\nc\n\ng\n"
-    },
-    {
-      "name": "only a drawing",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 65,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "\n"
-    },
-    {
-      "name": "lengths",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 15,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 16,
-        "word/_rels/document.xml.rels": 17,
-        "word/document.xml": 66,
-        "word/settings.xml": 19,
-        "word/styles.xml": 20
-      },
-      "plain": "a\nb\nc\nd\ne\nf\n"
-    },
-    {
-      "name": "textutil",
-      "notes": [],
-      "parts": {
-        "[Content_Types].xml": 22,
-        "_rels/.rels": 1,
-        "docProps/core.xml": 67,
-        "word/_rels/document.xml.rels": 23,
-        "word/document.xml": 68,
-        "word/numbering.xml": 69,
-        "word/settings.xml": 19,
-        "word/styles.xml": 70
-      },
-      "plain": "Notes on tea\nWater, leaves, time and patience. Hot!\n- Green\n- Black\n  - Assam\n  - Darjeeling\n- Boil\n- Pour\n- Wait\nKind | Minutes |\nGreen | 2 |\n3 |\nBlack takes 4 |\nSee this page — H2O at 100o. Cold\nTwo\nlines <here> and a tab\n"
-    }
-  ],
   "texts": [
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/><Override PartName=\"/word/header2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/><Override PartName=\"/word/header3.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/><Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/><Override PartName=\"/word/endnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml\"/><Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/></Types>",
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>",
@@ -411,5 +71,345 @@
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wpg=\"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"><w:body><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:spacing w:after=\"322\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:sz w:val=\"48\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:b/><w:bCs/><w:sz w:val=\"48\"/></w:rPr><w:t xml:space=\"preserve\">Notes on tea</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:spacing w:after=\"240\"/><w:ind w:left=\"800\" w:hanging=\"800\"/><w:jc w:val=\"center\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Water, </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:b/><w:bCs/></w:rPr><w:t xml:space=\"preserve\">leaves</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">, </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:i/><w:iCs/></w:rPr><w:t xml:space=\"preserve\">time</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\"> and </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:u w:val=\"single\"/></w:rPr><w:t xml:space=\"preserve\">patience</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">. </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:color w:val=\"BE1F04\"/><w:sz w:val=\"36\"/><w:szCs w:val=\"36\"/></w:rPr><w:t xml:space=\"preserve\">Hot!</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs><w:ind w:left=\"720\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Green</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs><w:ind w:left=\"720\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Black</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"1440\"/></w:tabs><w:ind w:left=\"1440\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Assam</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"1440\"/></w:tabs><w:ind w:left=\"1440\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Darjeeling</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs><w:ind w:left=\"720\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Boil</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs><w:ind w:left=\"720\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Pour</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs><w:ind w:left=\"720\" w:hanging=\"500\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Wait</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblInd w:w=\"0\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"5040\"/><w:gridCol w:w=\"5040\"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w=\"5040\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"55\" w:type=\"dxa\"/><w:left w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar></w:tcPr><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:jc w:val=\"center\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:b/><w:bCs/></w:rPr><w:t xml:space=\"preserve\">Kind</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w=\"5040\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"55\" w:type=\"dxa\"/><w:left w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar></w:tcPr><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:jc w:val=\"center\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:b/><w:bCs/></w:rPr><w:t xml:space=\"preserve\">Minutes</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:tcW w:w=\"5040\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"55\" w:type=\"dxa\"/><w:left w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar></w:tcPr><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Green</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w=\"5040\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"55\" w:type=\"dxa\"/><w:left w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar></w:tcPr><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">2</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:trPr><w:gridAfter w:val=\"1\"/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"5040\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"55\" w:type=\"dxa\"/><w:left w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar></w:tcPr><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">3</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:trPr><w:gridAfter w:val=\"1\"/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"5040\" w:type=\"dxa\"/><w:tcMar><w:top w:w=\"55\" w:type=\"dxa\"/><w:left w:w=\"55\" w:type=\"dxa\"/><w:bottom w:w=\"55\" w:type=\"dxa\"/><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar></w:tcPr><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:jc w:val=\"right\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Black takes 4</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:spacing w:after=\"240\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">See </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:instrText xml:space=\"preserve\"> HYPERLINK \"https://example.com/tea?a=1&amp;b=2\" </w:instrText></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:color w:val=\"0000E9\"/><w:u w:val=\"single\"/></w:rPr><w:t xml:space=\"preserve\">this page</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:fldChar w:fldCharType=\"end\"/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\"> — H</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:vertAlign w:val=\"subscript\"/></w:rPr><w:t xml:space=\"preserve\">2</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">O at 100</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:vertAlign w:val=\"superscript\"/></w:rPr><w:t xml:space=\"preserve\">o</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">. </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/><w:strike/></w:rPr><w:t xml:space=\"preserve\">Cold</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val=\"Normal\"/><w:spacing w:after=\"240\"/><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Helvetica\" w:hAnsi=\"Helvetica\"/></w:rPr><w:t xml:space=\"preserve\">Two</w:t><w:br/><w:t xml:space=\"preserve\">lines &lt;here&gt; and a tab</w:t></w:r></w:p><w:sectPr><w:type w:val=\"nextPage\"/><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"720\" w:right=\"1440\" w:bottom=\"720\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>",
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wpg=\"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"><w:abstractNum w:abstractNumId=\"0\"><w:multiLevelType w:val=\"multilevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"•\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"◦\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"1080\" w:hanging=\"360\"/></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"2\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"3\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"4\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"5\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"6\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"7\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"8\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId=\"1\"><w:multiLevelType w:val=\"multilevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"%1\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"2\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"3\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"4\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"5\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"6\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"7\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl><w:lvl w:ilvl=\"8\"><w:start w:val=\"1\"/><w:numFmt w:val=\"none\"/><w:suff w:val=\"tab\"/><w:lvlText w:val=\"\"/><w:lvlJc w:val=\"left\"/><w:pPr></w:pPr><w:rPr></w:rPr></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num></w:numbering>",
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wpg=\"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Times\" w:hAnsi=\"Times\"/><w:sz w:val=\"24\"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/><w:pPr></w:pPr><w:rPr></w:rPr></w:style><w:style w:type=\"table\" w:default=\"1\" w:styleId=\"TableNormal\"><w:name w:val=\"Normal Table\"/><w:tblPr><w:tblInd w:w=\"0\" w:type=\"dxa\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"108\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"108\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr></w:style></w:styles>"
+  ],
+  "files": [
+    {
+      "name": "whole",
+      "parts": {
+        "[Content_Types].xml": 0,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 2,
+        "word/_rels/document.xml.rels": 3,
+        "word/comments.xml": 4,
+        "word/document.xml": 5,
+        "word/endnotes.xml": 6,
+        "word/footnotes.xml": 7,
+        "word/header1.xml": 8,
+        "word/header2.xml": 9,
+        "word/header3.xml": 10,
+        "word/media/image0.png": 11,
+        "word/numbering.xml": 12,
+        "word/settings.xml": 13,
+        "word/styles.xml": 14
+      },
+      "notes": [
+        "1 picture is left out because it can't be read."
+      ],
+      "plain": "# The plan\nSome  bold small, styled, marked  linksecret.1A first note.\n MoreiAn end note.\n\nA quoted paragraph with a border at the left, shading, wide line spacing, and enough words in it to need a second line on the page.\nChecked words. Added. See The plan.\nContents\t5\n- First\n- More of the first\n  - Inner\n- Second\n- A dot\n- Third\n- Ninth\n- First again\nCity | Rooms |\nTall | One | in1 | in2 |\n|\nTwo | Three |\nText in a box\nBeside the box there is text that goes around it, because the frame says so, Logo with a picture.\nLeft column text that is long enough to go on.\nRight column text.\nOne column again.\nOn the second page.\nA wide page.\n"
+    },
+    {
+      "name": "spaces",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 18,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "  One   two\n    three\nfour\n  x  y & € <b>\n    e n­d‑x\n# No level\n###### Deep\n# Zero\n"
+    },
+    {
+      "name": "deleted",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 21,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "Kept rest\nNext\nAll new bold\nOld xy\n- In a list\n"
+    },
+    {
+      "name": "outline",
+      "parts": {
+        "[Content_Types].xml": 22,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 23,
+        "word/document.xml": 24,
+        "word/numbering.xml": 25,
+        "word/settings.xml": 19,
+        "word/styles.xml": 26
+      },
+      "notes": [],
+      "plain": "# Plain\n## Counted\n## Without\n### Third\n## In a list\n"
+    },
+    {
+      "name": "uncovered",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 27,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "Big | a |\nb |\nc |\nd e |\n"
+    },
+    {
+      "name": "pictures",
+      "parts": {
+        "[Content_Types].xml": 28,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 29,
+        "word/document.xml": 30,
+        "word/media/image0.png": 11,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [
+        "5 pictures are left out because they can't be read.",
+        "Embedded objects show as pictures."
+      ],
+      "plain": "In a group\n\nA titleA titleWords & moreAAAA\n"
+    },
+    {
+      "name": "apple",
+      "parts": {
+        "[Content_Types].xml": 22,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 31,
+        "word/_rels/document.xml.rels": 23,
+        "word/document.xml": 32,
+        "word/numbering.xml": 33,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "- Dot\n- More\n- Bare\n"
+    },
+    {
+      "name": "password",
+      "problem": "The document has a password. Save it without one first.",
+      "plain": "! The document has a password. Save it without one first."
+    },
+    {
+      "name": "damaged",
+      "problem": "The .odt file is damaged.",
+      "plain": "\n"
+    },
+    {
+      "name": "nothing",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 34,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "\n"
+    },
+    {
+      "name": "other body",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 35,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "x\n"
+    },
+    {
+      "name": "characters",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 36,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "xabcdefghijkmn\nbbbbbibbik\nMissing\n"
+    },
+    {
+      "name": "paragraphs",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 37,
+        "word/settings.xml": 19,
+        "word/styles.xml": 38
+      },
+      "notes": [],
+      "plain": "a\nb\nc\nd\ne\nf\nbase\n"
+    },
+    {
+      "name": "based on",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 39,
+        "word/settings.xml": 19,
+        "word/styles.xml": 40
+      },
+      "notes": [],
+      "plain": "Onetsrrr\nTwo two\nThree\nStandard\n## Heading\nNone\n"
+    },
+    {
+      "name": "lists",
+      "parts": {
+        "[Content_Types].xml": 22,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 23,
+        "word/document.xml": 41,
+        "word/numbering.xml": 42,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "- Head\n- 1\n- in\n- first\n  - 2\n    - 3\n      - 4\n        - 5\n          - 6\n            - 7\n              - 8\n                - 9\n                - 10\n- seven\n- more\n- goes on\n- B in\n- B in 2\n- B\n- B 2\n  - other inside\n  - same inside\n### goes on with one\n- new\n- y\n- unknown\ncell |\n- no style\n"
+    },
+    {
+      "name": "tables",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 43,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "before\nh1 | h3 |\ntwice | down |\nbetween\nlist in |\n| box |\nend |\nafter\nw |\n"
+    },
+    {
+      "name": "pages",
+      "parts": {
+        "[Content_Types].xml": 44,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 45,
+        "word/document.xml": 46,
+        "word/footer5.xml": 47,
+        "word/footer6.xml": 48,
+        "word/footer7.xml": 49,
+        "word/footer8.xml": 50,
+        "word/footer9.xml": 47,
+        "word/footnotes.xml": 51,
+        "word/header1.xml": 52,
+        "word/header2.xml": 53,
+        "word/header3.xml": 54,
+        "word/header4.xml": 10,
+        "word/settings.xml": 55,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "one\ntwo\ne\nthree\ncolumns\nstill\ntwo\nthree again\nmany\nfive\ncell |\nnext\n"
+    },
+    {
+      "name": "notes",
+      "parts": {
+        "[Content_Types].xml": 56,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 57,
+        "word/comments.xml": 58,
+        "word/document.xml": 59,
+        "word/endnotes.xml": 60,
+        "word/footnotes.xml": 61,
+        "word/settings.xml": 62,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "a*starred iinner\n\nsecond\n b ct |\n- l\n\none two\nxr\n"
+    },
+    {
+      "name": "fields",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 63,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "129todaythennow12xxyAda\ninnoneemptynopath s4m\nno\nno\n"
+    },
+    {
+      "name": "shapes",
+      "parts": {
+        "[Content_Types].xml": 28,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 29,
+        "word/document.xml": 64,
+        "word/media/image0.png": 11,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [
+        "2 pictures are left out because they can't be read."
+      ],
+      "plain": "on the page\n- l\n\na\nb\nc\n\ng\n"
+    },
+    {
+      "name": "only a drawing",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 65,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "\n"
+    },
+    {
+      "name": "lengths",
+      "parts": {
+        "[Content_Types].xml": 15,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 16,
+        "word/_rels/document.xml.rels": 17,
+        "word/document.xml": 66,
+        "word/settings.xml": 19,
+        "word/styles.xml": 20
+      },
+      "notes": [],
+      "plain": "a\nb\nc\nd\ne\nf\n"
+    },
+    {
+      "name": "textutil",
+      "parts": {
+        "[Content_Types].xml": 22,
+        "_rels/.rels": 1,
+        "docProps/core.xml": 67,
+        "word/_rels/document.xml.rels": 23,
+        "word/document.xml": 68,
+        "word/numbering.xml": 69,
+        "word/settings.xml": 19,
+        "word/styles.xml": 70
+      },
+      "notes": [],
+      "plain": "Notes on tea\nWater, leaves, time and patience. Hot!\n- Green\n- Black\n  - Assam\n  - Darjeeling\n- Boil\n- Pour\n- Wait\nKind | Minutes |\nGreen | 2 |\n3 |\nBlack takes 4 |\nSee this page — H2O at 100o. Cold\nTwo\nlines <here> and a tab\n"
+    }
   ]
 }

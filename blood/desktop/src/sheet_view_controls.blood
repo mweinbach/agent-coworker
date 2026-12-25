@@ -9,6 +9,7 @@ const FILLED_FIELD: f32 = 32.0
 fn off_ink(p: Paint, ink: ui.Color) -> ui.Color { p.tint(ink,0.5) }
 
 /// Whether a control is on or open, and whether it can be used now.
+@derive(Copy)
 struct Press { on: bool = false, usable: bool = true }
 
 /// A square button with an icon. One that is `on` keeps the wash of a pressed one.

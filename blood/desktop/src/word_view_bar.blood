@@ -92,7 +92,7 @@ priv fn bar_item(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint, item: BarI
             glyph_popup(mut v,p,"insert","plus","Insert",s.popup.key is "word-insert" | "word-sizes") { at => Popup { key: "word-insert", at, items: insert_rows(at) } }
         }
         .Table => left_menu(mut v,p,s,"table","table","Table") { table_rows(false) }
-        .Review => left_menu(mut v,p,s,"review","file-pen","Review") { review_rows(d) }
+        .Review => left_menu(mut v,p,s,"review","word-review","Review") { review_rows(d) }
         .Notes => tool(mut v,p,"notes","message-square","Comments and changes",d.shows_notes(),.Notes)
         .Find => tool(mut v,p,"find","search","Find and replace",d.find.is_some(),.Find(.Toggle))
         .Zoom => left_menu(mut v,p,s,"zoom","zoom-in","Zoom") { zoom_rows(d) }

@@ -1,0 +1,213 @@
+/// The Word editor as a user meets it: actions of the window go in, and the document, the marks and the requests come out.
+namespace desktop
+
+priv fn State.word_does(mut s: State, move a: WordAction) needs { drawing_fonts.FontFiles } {
+    s.word_action(move a)
+    let _ = s.word_turn(WORD_NOW)
+}
+
+priv fn State.selects(mut s: State, words: str) -> bool needs { drawing_fonts.FontFiles } {
+    let found = s.word.doc[0].session.matches(words)
+    if found.is_empty() { return false }
+    s.word.doc[0].session.select(found[0])
+    let _ = s.word_turn(WORD_NOW)
+    true
+}
+
+priv fn State.has_words(s: State, words: str) -> bool { !s.word.doc[0].session.matches(words).is_empty() }
+
+/// Where the first of these words is in the pane: the middle of its first letters.
+priv fn State.word_spot(mut s: State, words: str) -> (f32,f32) needs { drawing_fonts.FontFiles } {
+    let found = s.word.doc[0].session.matches(words)
+    let rects = s.word.doc[0].session.match_rects(mut s.word.doc[0].fonts,found[0])
+    let r = rects[0]
+    for spot in s.word.doc[0].spots {
+        if spot.index == r.page { return ((spot.x+(r.rect.x+1.0)*s.word.doc[0].scale).to_f32(),(spot.y+(r.rect.y+r.rect.h/2.0)*s.word.doc[0].scale).to_f32()) }
+    }
+    assert false
+    (0.0,0.0)
+}
+
+/// The answer of the workspace to the last save.
+priv fn State.answer_save(mut s: State, move reply: protocol.OfficeOpenResult) needs { drawing_fonts.FontFiles } {
+    for id in s.pending.keys_cloned() {
+        let is_it = s.pending.get_view(id) is .Some(p) && is_word_rpc(p)
+        if !is_it { continue }
+        let q = s.pending.remove(id) ?? return
+        s.word_result(q,std.json.Value.parse(wire.encode(reply)) ?? .Null)
+        let _ = s.word_turn(WORD_NOW)
+        return
+    }
+    assert false
+}
+
+priv fn saved_as(path: str, name: str) -> protocol.OfficeOpenResult {
+    .Ok(.Word { path: path.clone(), version: protocol.FileVersion { modified_at_ms: 1.0, change_time_ms: 1.0, size: 9, fingerprint: name.clone() }, page_count: 1, blocks: [], file: .None })
+}
+
+/// The parameters of the last request, as text.
+priv fn State.last_request(s: State) -> str {
+    let n = s.effects.len()
+    if n == 0 { return "" }
+    match s.effects[n-1] { .Send(text) => text.clone(), _ => "" }
+}
+
+test "typing, keys and undo change the text, and only edits count as unsaved" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word")
+        s.word_does(.Type("not while reading"))
+        assert !s.has_words("not while reading") && !s.preview.dirty
+        s.word.doc[0].is_editable = true
+        assert s.selects("Choose Finch Films")
+        s.word_does(.Type("Choose Finch"))
+        s.word_does(.Type(" & Co"))
+        assert s.has_words("Choose Finch & Co. It costs") && s.preview.dirty
+        s.word_does(.Key { key: .Backspace, mods: ui.Mods {} })
+        assert s.has_words("Finch & C.")
+        s.word_does(.Key { key: .Enter, mods: ui.Mods {} })
+        assert s.word.doc[0].session.paragraph().starts_with(". It costs")
+        let turns: u64 = 0
+        while s.preview.dirty && turns < 20 { s.word_does(.Undo); turns += 1 }
+        assert !s.preview.dirty && s.has_words("Choose Finch Films. It costs")
+        s.word_does(.Redo)
+        assert s.preview.dirty
+    }
+}
+
+test "the mouse puts the caret, chooses words, paragraphs and stretches, and formats what it chose" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        let at = s.word_spot("quoted for one day")
+        let (x,y) = at
+        s.word_does(.Press { x, y, clicks: 2, mods: ui.Mods {} })
+        s.word_does(.Release)
+        assert s.word.doc[0].session.selected_text().trim() == "quoted"
+        s.word_does(.Toggle(.Bold))
+        assert s.word.doc[0].look.bold
+        s.word_does(.Press { x, y, clicks: 3, mods: ui.Mods {} })
+        s.word_does(.Release)
+        assert s.word.doc[0].session.selected_text().starts_with("Alder Studio and Finch Films both")
+        let (to_x,_) = s.word_spot("event capture")
+        s.word_does(.Press { x, y, clicks: 1, mods: ui.Mods {} })
+        assert !s.word.doc[0].session.has_selection()
+        s.word_does(.Drag { x: to_x, y })
+        s.word_does(.Release)
+        assert s.word.doc[0].session.selected_text() == "quoted for one day of "
+        assert s.word.doc[0].marks.any(|m| m.kind == .Selected)
+        // The pointer moves on without the button.
+        s.word_does(.Drag { x, y })
+        assert s.word.doc[0].session.selected_text() == "quoted for one day of "
+    }
+}
+
+test "find goes around all hits and replaces one or all of them, and one undo brings them back" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        let n = s.word.doc[0].session.matches("Finch").len()
+        assert n > 2
+        s.word_does(.Find(.Open))
+        s.word_does(.Field { field: .Query, value: "finch" })
+        s.word_does(.Field { field: .With, value: "Heron" })
+        let first = if s.word.doc[0].find is .Some(f) { f.at } else { 99 }
+        // The first step chooses the hit that is only marked so far.
+        for _ in 0..=n { s.word_does(.Find(.Next)) }
+        assert s.word.doc[0].find is .Some(f) && f.at == first && f.found.len() == n
+        s.word_does(.Find(.Replace))
+        assert s.word.doc[0].session.matches("Finch").len() == n-1 && s.word.doc[0].session.matches("Heron").len() == 1
+        s.word_does(.Find(.ReplaceAll))
+        assert s.word.doc[0].session.matches("Finch").is_empty() && s.word.doc[0].session.matches("Heron").len() == n
+        s.word_does(.Undo)
+        assert s.word.doc[0].session.matches("Finch").len() == n-1
+    }
+}
+
+test "saving sends the whole file with the version it was read at, and typing goes on meanwhile" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        let path = s.preview.path.clone()
+        s.word_does(.Type("Saved text"))
+        s.word_does(.File(.Save))
+        assert s.word.file.saving.is_some()
+        let sent = s.last_request()
+        assert sent.contains(s.word.doc[0].file.hash) && !sent.contains("saveAs")
+        let again = s.effects.len()
+        s.word_does(.File(.Save))
+        assert s.effects.len() == again
+        s.word_does(.Type(" and more"))
+        s.answer_save(saved_as(path,"sha256:new"))
+        assert s.word.file.saving.is_none() && s.preview.dirty && s.word.doc[0].file.hash == "sha256:new"
+        s.word_does(.File(.Save))
+        s.answer_save(saved_as(path,"sha256:newer"))
+        assert !s.preview.dirty && !s.pending_file_changes()
+        s.word_does(.Type("!"))
+        s.word_does(.File(.Save))
+        s.answer_save(.Failed { error: protocol.OfficeOpenError { kind: .Conflict, message: "The file changed on disk." } })
+        assert s.preview.dirty && s.word.file.is_stale && s.word.file.error == "The file changed on disk."
+    }
+}
+
+test "an older file stays as it is: its changes go to a new name, and to the next one when that is taken" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-older")
+        s.word_does(.File(.Save))
+        // It has macros, so the user chooses first.
+        assert s.word.doc[0].file.is_asking && s.word.file.saving.is_none()
+        s.word_does(.File(.Macros(false)))
+        assert s.last_request().contains("Report.docx")
+        s.answer_save(.Failed { error: protocol.OfficeOpenError { kind: .Conflict, message: "taken" } })
+        assert s.last_request().contains("Report 2.docx") && s.word.file.saving.is_some()
+        let made = std.path.join(s.root,"Report 2.docx")
+        s.answer_save(saved_as(made,"sha256:made"))
+        assert s.preview.path == made && !s.preview.dirty && s.word.doc[0].file.copy.is_none()
+        assert s.info.contains("stays as it was")
+    }
+}
+
+test "restrictions of the author hold until the user says otherwise" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-protected")
+        assert s.word.doc[0].is_refused && s.word.doc[0].problem != ""
+        let revision = s.word.doc[0].session.revision()
+        s.word_does(.Type("x"))
+        assert s.word.doc[0].session.revision() == revision
+        s.word_does(.Override(true))
+        s.word_does(.Type("allowed now"))
+        assert s.has_words("allowed now") && !s.word.doc[0].is_refused
+        s.word_does(.Override(false))
+        s.word_does(.Type("again not"))
+        assert !s.has_words("again not") && s.word.doc[0].is_refused
+    }
+}
+
+test "a file that changed on disk is read again without edits, and only marked with them" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word")
+        s.word_changed_on_disk(s.word.doc[0].file.hash.clone())
+        assert s.word.file.asked.is_none()
+        s.word_changed_on_disk("sha256:other")
+        assert s.word.file.asked.is_some() && !s.word.file.is_stale
+        let edited = fixture("word-editor")
+        edited.word_does(.Type("mine"))
+        edited.word_changed_on_disk("sha256:other")
+        assert edited.word.file.is_stale && edited.has_words("mine") && edited.word.file.asked.is_none()
+    }
+}
+
+test "typing into a long document lays out little and stays quick" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let text = "# Long\n\n"
+        for i in 0..3000u64 { text.push("Paragraph $i has a few words, so that all of them together fill very many pages.\n\n") }
+        let s = fixture("word-editor")
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let made = documents.create(mut fonts,doc_edit.NewDocument { markdown: .Some(text) },doc_edit.EditOptions {},office_files.Progress.new())?
+        s.word.doc[0].session = doc_session.Session.open(made.bytes.clone(),doc_session.OpenOptions { author: "Dana Reyes", date: WORD_NOW.clone() })?
+        s.word.doc[0].fonts = move fonts
+        s.word_finish()
+        assert s.word.doc[0].page_count > 50
+        assert s.selects("Paragraph 1500")
+        let from = std.sys.Clock.now()
+        for _ in 0..20 { s.word_does(.Type("x")); let _ = s.word_work() }
+        let each = (std.sys.Clock.now()-from)/20_000_000
+        assert each < 250
+    }
+}

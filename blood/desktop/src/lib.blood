@@ -129,6 +129,7 @@ priv fn run(args: [str]) -> u8 needs { MainThread } {
     r.set_quit_policy(.Ask)
     let fonts = ui.app.FontSet.new()
     fonts.add(FACE_DISPLAY,display_font())
+    fonts.add(FACE_ITALIC,italic_font())
     r.set_fonts(move fonts)
     // Guided setup and the empty chat shell run without a worker or listener.
     // Folder selection or starting an isolated chat grants a working directory.

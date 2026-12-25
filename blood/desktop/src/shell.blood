@@ -13,7 +13,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
     let p = s.paint()
     if s.verifying_exit || s.discard_requested { closing_question(s,mut v,p); return }
-    if s.reading is .Some(book) { full_reply(book,mut v,p); return }
+    if s.reading is .Some(book) { full_reply(s,book,mut v,p); return }
     if s.screen == .Onboarding {
         v.stack("setup",ui.Box.fill()) { mut v =>
             workspace_shell(s,mut v,p)

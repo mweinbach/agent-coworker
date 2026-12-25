@@ -1,14 +1,44 @@
+/// The transcript: the rows of [[Feed]] in a virtual list.
 namespace desktop
 
-fn conversation(s: State, mut v: ui.View<Msg>, p: Paint) {
+/// What the conversation remembers about how it is read.
+struct ChatView {
+    /// The copy button that says "Copied" now.
+    copied: str = "",
+    charts: Vec<(str,ChartLook)> = [],
+    comparison: Option<Comparison> = .None,
+}
+
+/// What only the conversation does.
+enum ChatAction {
+    /// The word "Copied" was there long enough.
+    CopySeen(str),
+    Chart(str,ChartEdit),
+    Compare { key: RowKey, part: u64 }, EndCompare, Differences,
+}
+
+fn State.chat_action(mut s: State, move action: ChatAction) {
+    match move action {
+        .CopySeen(name) => if s.chat.copied == name { s.chat.copied = "" }
+        .Chart(key,edit) => s.chat.edit_chart(key,edit)
+        .Compare { key, part } => s.open_comparison(key,part)
+        .EndCompare => s.chat.comparison = .None
+        .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
+    }
+}
+
+/// `room` is the width of the pane inside its padding.
+fn conversation(s: State, mut v: ui.View<Msg>, p: Paint, room: f32) {
+    let width = std.num.min(768.0,room)
     let at = s.feed.list.shown()
     if s.loading { line(mut v,"Loading messages…",p.dim) }
     if s.feed.skipped { line(mut v,"The transcript reached its display limit.",p.dim,13.0) }
     v.list("transcript",ui.Box { h: .Fill, max_w: 768.0 },at) { mut v =>
         for i in at.first..std.num.min(at.end,s.feed.rows.len()) {
-            v.col_ix(i,ui.Box { gap: 5.0, min_h: 44.0, pad: ui.Insets.xy(4.0,10.0) }) { mut v =>
+            v.col_ix(i,ui.Box { pad: ui.Insets.xy(0.0,8.0) }) { mut v =>
                 let row = s.feed.rows[i]
-                message(row,i,mut v,p,s.trace,s.generation)
+                let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+                message(s,row,i,mut v,p,Prose { width, key: move key },s.trace)
                 if row.retryable && s.can_retry_tool() {
                     let key = RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
                     action(mut v,p,"retry-tool","Ask to retry",.Soft,.RetryTool(move key))
@@ -34,74 +64,39 @@ priv fn transcript_event(move e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-fn message(row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, trace: bool, generation: u64) {
-    let key = RowKey { index: ix, gen: generation, turn: row.turn.clone(), item: row.item.clone() }
-    if row.role is .User {
-        let bg = v.style(ui.Style { bg: .Some(p.select), radius: 12.0 })
-        v.col("person",ui.Box { style: bg, gap: 7.0, pad: ui.Insets.all(14.0) }) { mut v =>
-            paragraph(mut v,"message",shorten(row.text,8192),p.text,15.0)
-            view_actions(row,key,mut v,p)
-        }
-        return
-    }
+fn message(s: State, row: Row, ix: u64, mut v: ui.View<Msg>, p: Paint, how: Prose, trace: bool) {
+    let key = how.key
+    if row.role is .User { user_bubble(row,key,mut v,p,s.chat.copied); return }
     if row.role is .Tool | .Reason {
         action_icon(mut v,p,"details",if row.open != trace { "chevron-down" } else { "chevron-right" },row.label,.Muted,.Expand(ix))
         if row.open == trace { return }
         if row.details != "" { paragraph(mut v,"details",row.details,p.dim,13.0,2) }
     } else if row.role is .Checklist | .Failure { line(mut v,row.label,p.accent,14.0,1) }
-    if row.blocks.is_empty() {
-        paragraph(mut v,"body",shorten(row.text,8192),if row.role is .Failure { p.danger } else { p.text },15.0)
+    if row.blocks.is_empty() && row.tail.is_empty() {
+        passage(mut v,"body",shorten(row.text,8192),if row.role is .Failure { Type { ink: p.danger, ..p.body() } } else { p.body() })
         view_actions(row,key,mut v,p)
         return
     }
-    for j in 0..std.num.min(row.blocks.len(),32) {
-        let b = row.blocks[j]
-        v.col_ix(j,ui.Box { gap: 6.0 }) { mut v =>
-            if b.report is .Some(g) {
-                report_panel(g,mut v,p)
-                if g is .Chart { .. } && row.role is .Agent {
-                    let figure = ChartKey { row: key.clone(), part: j, body: b.body.clone() }
-                    action(mut v,p,"enlarge","Enlarge visualization",.Soft,.InspectChart(move figure))
-                }
-                return
-            }
-            if b.kind == .Gen || b.tag == "svg" {
-                action(mut v,p,"show","Open interactive preview",.Accent,.Generate { row: ix, part: j })
-            }
-            render_block(b,mut v,p)
-            if b.kind is .Code | .Diff {
-                action(mut v,p,"copy-excerpt","Copy code",.Muted,.CopyCode { key: key.clone(), block: j })
-            }
-        }
-    }
-    if row.preview_end > 0 && row.preview_end < row.text.len() {
-        paragraph(mut v,"stream",shorten(row.text[row.preview_end..].trim_start(),8192),p.text,15.0)
+    let shown = std.num.min(row.blocks.len(),MAX_BLOCKS)
+    prose(s,mut v,p,row.blocks,0,shown,how,p.body())
+    if row.blocks.len() <= MAX_BLOCKS && !row.tail.is_empty() {
+        if shown > 0 { spacer(mut v,"gap-tail",10.0) }
+        prose(s,mut v,p,row.tail,0,std.num.min(row.tail.len(),MAX_BLOCKS),Prose { width: how.width, key: how.key.clone(), first: shown, live: true },p.body())
     }
     view_actions(row,key,mut v,p)
 }
 
-fn render_block(b: Block, mut v: ui.View<Msg>, p: Paint) {
-    match b.kind {
-        .Heading => paragraph(mut v,"h",shorten(b.body,2048),p.text,19.0,1)
-        .Bullet => paragraph(mut v,"li","•  ${shorten(b.body,2048)}",p.text,15.0)
-        .Quote | .Check => paragraph(mut v,"note",shorten(b.body,4096),p.dim)
-        .Code | .Gen | .Cells | .Diff => {
-            let style = surface(mut v,p,p.well,9.0)
-            v.col("code",ui.Box { gap: 7.0, pad: ui.Insets.all(13.0), style }) { mut v =>
-                if b.tag != "" { line(mut v,b.tag,p.dim,12.0,2) }
-                paragraph(mut v,"code",shorten(b.body,8192),p.text,13.0,2)
-            }
+/// A reply with more blocks than this offers the rest in the reader, so that one row never slows down the list.
+priv const MAX_BLOCKS: u64 = 160
+
+/// What the user wrote, at the right and as wide as its text.
+priv fn user_bubble(row: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint, copied: str) {
+    v.col("person",ui.Box { align: .End, gap: 4.0 }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.soft), radius: 16.0 })
+        v.col("bubble",ui.Box { w: .Hug, max_w: 580.0, style, pad: ui.Insets.xy(14.0,9.0) }) { mut v =>
+            let text = v.style(ui.Style { color: .Some(p.text), font: p.body().font() })
+            v.text_box("message",shorten(row.text,8192),.Hug,.Hug,text)
         }
-        .Link => if project_attachment(b.tag) {
-            let title = std.path.file_name(b.tag) ?? b.tag.clone()
-            v.row("file",ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                action(mut v,p,"open","▧   ${shorten(title,65)}",.Soft,.ViewFile(b.tag.clone()))
-                line(mut v,"Project file",p.dim,12.0)
-            }
-        } else if safe_link(b.tag) {
-            action(mut v,p,"link","${shorten(b.body,65)}  ↗",.Accent,.OpenUrl(b.tag.clone()))
-        }
-        .Rule => rule(mut v,"divider",p)
-        _ => paragraph(mut v,"body",shorten(b.body,8192),p.text,15.0)
+        copy_chip(mut v,p,"copy","Copy",copied == copy_name(key,.None),.CopyText(key.clone()))
     }
 }

@@ -9,49 +9,48 @@ fn State.inspect_chart(mut s: State, key: ChartKey) {
     if s.screen != .Chat || !s.same_row(key.row) || s.prompt.is_some() || s.widget.source != "" ||
         s.reading.is_some() || s.drawer || s.verifying_exit || s.discard_requested { return }
     let row = s.feed.rows[key.row.index]
-    if row.role != .Agent || key.part >= row.blocks.len() { return }
-    let b = row.blocks[key.part]
+    if row.role != .Agent { return }
+    let .Some(b) = row.block(key.part) else { return }
     if b.kind != .Gen || b.tag != "ui" || b.body != key.body { return }
-    let .Some(.Chart { title,.. }) = b.report else { return }
+    let .Some(.Chart(figure)) = b.report else { return }
     s.reading = .Some(ReadMessage {
-        title: title.clone(), text: b.body.clone(), lines: [], figure: b.report.clone(),
+        title: figure.title.clone(), text: b.body.clone(), lines: [], figure: .Some(figure.clone()),
     })
 }
 
-/// Stack labels and values on narrow screens. Keep the data and title in
-/// one scroller so that long content never moves the close button offscreen.
-fn enlarged_chart(chart: Report, mut v: ui.View<Msg>, p: Paint) {
-    let .Chart { title,name,values,scale,target } = chart else { return }
+/// The chart as large as the window allows, with its numbers below.
+fn enlarged_chart(s: State, f: Figure, mut v: ui.View<Msg>, p: Paint) {
     let bg = fill(mut v,p.bg)
-    let tick = v.style(ui.Style { bg: .Some(p.accent), radius: 5.0 })
-    let track = v.style(ui.Style { bg: .Some(p.rim), radius: 5.0 })
-    let lane = std.num.clamp(v.vp().w-84.0,40.0,876.0)
+    let width = std.num.clamp(v.vp().w-40.0,240.0,1152.0)
     v.col("figure-reader",ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 }, style: bg, gap: 10.0 }) { mut v =>
         v.row("toolbar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0, pad: ui.Insets { left: controls_gap(20.0) } }) { mut v =>
             action_icon(mut v,p,"back","arrow-left","Back",.Soft,.ExitReader)
             v.space()
             action(mut v,p,"copy","Copy chart data",.Soft,.CopyCurrent)
         }
-        v.scroll("chart",ui.Box { h: .Fill, gap: 12.0, max_w: 960.0 }) { mut v =>
-            paragraph(mut v,"title",title,p.text,24.0,1)
-            paragraph(mut v,"series",name,p.dim,15.0,1)
-            if target != "" { paragraph(mut v,"target",target,p.accent,14.0,1) }
-            for i in 0..values.len() {
-                let item = values[i]
-                let height = 12.0f32
-                let extent = if scale > 0.0 { lane * (item.value/scale).to_f32() } else { 0.0 }
-                v.col_ix(i,ui.Box { gap: 6.0, pad: ui.Insets.xy(0.0,4.0) }) { mut v =>
-                    paragraph(mut v,"point",item.label,p.dim,14.0,1)
-                    paragraph(mut v,"value",item.display,p.text,18.0,1)
-                    v.row("track",ui.Box { w: .Fixed { pt: lane }, h: .Fixed { pt: height }, style: track }) { mut v =>
-                        if extent > 0.0 {
-                            v.col("value-band",ui.Box { w: .Fixed { pt: extent }, h: .Fill, style: tick }) { mut v => v.space() }
-                        }
-                    }
-                }
-            }
+        v.scroll("chart",ui.Box { h: .Fill, gap: 24.0, pad: ui.Insets.xy((v.vp().w-40.0-width)/2.0,0.0) }) { mut v =>
+            v.col("large",ui.Box {}) { mut v => chart_view(s,mut v,p,f,"reader",width,std.num.clamp(v.vp().h-330.0,155.0,620.0),.None) }
+            figure_table(mut v,p,f,width)
         }
     }
     v.key(.Escape,ui.Mods {},.ExitReader)
     v.key(.Char { ch: 'c' },ui.Mods { cmd: true },.CopyCurrent)
+}
+
+/// The numbers of the chart as a table.
+priv fn figure_table(mut v: ui.View<Msg>, p: Paint, f: Figure, width: f32) {
+    let cells: Vec<Vec<Vec<Span>>> = [[[Span { text: "" }]]]
+    let columns: Vec<markdown.Alignment> = [.Left]
+    for s in f.series { cells[0].push([Span { text: s.name.clone() }]); columns.push(.Right) }
+    for i in 0..f.labels.len() {
+        let row: Vec<Vec<Span>> = [[Span { text: f.labels[i].clone() }]]
+        for s in f.series { row.push([Span { text: "${exact_text(s.values[i])} ${f.unit}".trim_end() }]) }
+        cells.push(move row)
+    }
+    if f.target is .Some(goal) {
+        let row: Vec<Vec<Span>> = [[Span { text: "Target" }]]
+        for _ in f.series { row.push([Span { text: "${exact_text(goal)} ${f.unit}".trim_end() }]) }
+        cells.push(move row)
+    }
+    v.row("numbers",ui.Box { w: .Fixed { pt: width } }) { mut v => table(mut v,p,Block { kind: .Table, body: "", cells: move cells, columns: move columns },width,p.body()) }
 }

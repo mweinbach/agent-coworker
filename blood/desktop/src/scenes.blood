@@ -121,7 +121,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,CHAT_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -199,6 +199,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
+        let _ = sh.font(FACE_ITALIC,italic_font(),0)
         s.images(mut sh)
         for _ in 0..sel.frames {
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
@@ -317,7 +318,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.chat_scene(name) { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -674,7 +675,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
                 return 1
             }
             if name is "approval" | "needs-input" && state.prompt.is_none() { std.sys.Stdio.eprintln("Decision was not mounted in $name."); return 1 }
-            if name is "word" | "sheet-editor" | "slides-editor" | "comparison" | "comparison-csv" | "word-editor" {
+            if name is "word" | "sheet-editor" | "slides-editor" | "comparison-csv" | "word-editor" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
             if name is "genui-card" | "genui" | "genui-toggle" | "genui-svg" {

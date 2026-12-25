@@ -31,8 +31,9 @@ struct Row {
     label: str = "",
     text: str = "",
     details: str = "",
+    /// The blocks that no later word changes, and while a reply streams, what comes after `preview_end`.
     blocks: Vec<Block> = [],
-    // A report can finish before the same response stops receiving Markdown.
+    tail: Vec<Block> = [],
     preview_end: u64 = 0,
     open: bool = false,
     finalized: bool = false,
@@ -40,14 +41,11 @@ struct Row {
     version: u64 = 0,
 }
 
-@derive(Copy, Eq)
-enum Kind { Text, Heading, Bullet, Code, Quote, Rule, Check, Cells, Link, Gen, Diff, Image }
-
-struct Block {
-    kind: Kind,
-    body: str,
-    tag: str = "",
-    report: Option<Report> = .None,
+/// The block that the view calls `at`: first the settled ones, then those still being written.
+fn Row.block(row: Row, at: u64) -> Option<Block> {
+    if at < row.blocks.len() { return .Some(row.blocks[at].clone()) }
+    if at-row.blocks.len() < row.tail.len() { return .Some(row.tail[at-row.blocks.len()].clone()) }
+    .None
 }
 
 fn Feed.more(mut feed: Feed) { feed.pan(-feed.measured_h) }
@@ -72,9 +70,8 @@ fn Feed.stream(mut f: Feed, turn: str, item: str, role: Role, delta: str) {
     let n = delta.floor_char_boundary(std.num.min(left,delta.len()))
     if n != delta.len() { f.skipped = true }
     if n == 0 { return }
-    let before = f.rows[i].text.len()
     f.rows[i].text.push(delta[..n])
-    if role is .Agent { f.rows[i].commit_reports(before) }
+    if role is .Agent { f.rows[i].advance() }
     f.total += n
     f.version += 1
     f.rows[i].version = f.version
@@ -96,7 +93,7 @@ fn Feed.record(mut f: Feed, turn: str, item: str, role: Role, label: str, text: 
     }
     if role is .Agent {
         if done { next.blocks = rich_text(next.text) }
-        else { next.commit_reports() }
+        else { next.advance() }
     }
     f.total = f.total - row.text.len() - row.details.len() + n + m
     f.version += 1
@@ -200,76 +197,6 @@ fn json_summary(v: std.json.Value, key: str) -> str {
     shorten(x.encode(),16384)
 }
 
-/// No executable HTML or externally loaded images are admitted into a message.
-/// Text that looks like HTML is inert and a user must explicitly follow a link.
-fn rich_text(text: str) -> Vec<Block> {
-    if text.len() > 65536 { return [Block { kind: .Text, body: shorten(text,MAX_ROW) }] }
-    let doc = markdown.read(text)
-    let blocks: Vec<Block> = []
-    let kind = Kind.Text
-    let body = ""
-    let lexer = ""
-    let label = ""
-    let code = false
-    let cells: u64 = 0
-    for ev in doc.events {
-        if blocks.len() >= 255 { return [Block { kind: .Text, body: text.clone() }] }
-        match ev {
-            .Start(tag) => match tag {
-                .Heading(_) => kind = .Heading
-                .Item => kind = .Bullet
-                .BlockQuote => kind = .Quote
-                .TableHead | .TableRow => { kind = .Cells; cells = 0 }
-                .TableCell => { if cells > 0 { body.push("  │  ") }; cells += 1 }
-                .FencedCode(span) => {
-                    lexer = doc.text_of(span).to_owned().trim()
-                    kind = if lexer is "ui" | "genui" { .Gen } else if lexer == "diff" { .Diff } else { .Code }
-                    code = true
-                }
-                .IndentedCode => { code = true; kind = .Code }
-                .Link(t) => {
-                    let url = doc.text_of(t.address).to_owned()
-                    if url.len() < 2048 { label = move url }
-                }
-                _ => {}
-            }
-            .Text(span) | .Code(span) | .Html(span) | .InlineHtml(span) => body.push(doc.text_of(span))
-            .SoftBreak => body.push(" ")
-            .HardBreak => body.push("\n")
-            .Rule => blocks.push(Block { kind: .Rule, body: "" })
-            .TaskListMarker(checked) => body.push(if checked { "✓  " } else { "○  " })
-            .End(end) => match end {
-                .Paragraph | .Heading(_) | .CodeBlock | .TableRow | .TableHead | .Item => {
-                    if !body.trim_view().is_empty() {
-                        blocks.push(Block { kind, body: body.trim_end(), tag: move lexer })
-                        lexer = ""
-                    }
-                    body = ""
-                    kind = .Text
-                    code = false
-                }
-                .Link => {
-                    if !code && project_attachment(label) {
-                        blocks.push(Block { kind: .Link, body: move body, tag: move label })
-                        body = ""
-                    } else if label.starts_with("https://") && label.len() <= 2048 && !code {
-                        blocks.push(Block { kind: .Link, body: move body, tag: move label })
-                        body = ""
-                    }
-                    label = ""
-                }
-                _ => {}
-            }
-            _ => {}
-        }
-    }
-    if body != "" { blocks.push(Block { kind, body, tag: lexer }) }
-    for block in mut blocks {
-        if block.kind == .Gen && block.tag == "ui" { block.report = report_in(block.body) }
-    }
-    if blocks.is_empty() && !text.is_empty() { blocks.push(Block { kind: .Text, body: text.clone() }) }
-    blocks
-}
 fn Feed.pan(mut f: Feed, amount: f32) {
     if !amount.is_finite() { return }
     f.settle()

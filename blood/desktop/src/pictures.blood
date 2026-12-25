@@ -1,0 +1,7 @@
+/// The pictures of a chat. A frame asks for the ones it shows, a worker reads them, and the least used go first.
+namespace desktop
+
+/// Placeholder.
+fn gallery(_s: State, mut v: ui.View<Msg>, p: Paint, pictures: Vec<Picture>, _width: f32) {
+    for i in 0..pictures.len() { passage(mut v,"picture-$i",if pictures[i].alt == "" { pictures[i].caption } else { pictures[i].alt },p.small(p.dim)) }
+}

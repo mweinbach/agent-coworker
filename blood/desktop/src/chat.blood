@@ -8,9 +8,10 @@ fn chat(s: State, mut v: ui.View<Msg>, p: Paint) {
         landing(s,mut v,p,width)
         return
     }
+    if s.chat.comparison is .Some(c) && c.thread == s.active { v.col("compare",ui.Box { h: .Fill }) { mut v => comparison_page(s,mut v,p,c,width) }; return }
     let inset: f32 = if width < 520.0 { 12.0 } else { 24.0 }
     v.col("chat",ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(inset,10.0) }) { mut v =>
-        conversation(s,mut v,p)
+        conversation(s,mut v,p,width-2.0*inset)
         if s.prompt is .Some(q) { approval(s,q,mut v,p) }
         else { composer(s,mut v,p,false,width-2.0*inset) }
     }

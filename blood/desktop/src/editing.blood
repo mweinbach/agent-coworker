@@ -216,7 +216,7 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
                 .Grid => cells(d,mut v,p,scale)
                 .Markdown => {
                     for i in 0..std.num.min(192,d.blocks.len()) {
-                        v.col_ix(i,ui.Box { gap: 8.0, max_w: 900.0 }) { mut v => render_block(d.blocks[i],mut v,p) }
+                        v.col_ix(i,ui.Box { gap: 8.0, max_w: 900.0 }) { mut v => render_block(s,d.blocks[i],mut v,p) }
                     }
                 }
                 .Plain => {

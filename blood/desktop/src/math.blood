@@ -1,0 +1,6 @@
+/// Equations. TODO
+namespace desktop
+fn equation(mut v: ui.View<Msg>, key: str, tex: str, t: Type) {
+    v.text_box(key,tex,.Hug,.Fixed { pt: t.height },v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(t.size,FACE_ITALIC), text_trim: .Cap }))
+}
+fn display_equation(mut v: ui.View<Msg>, _p: Paint, tex: str, t: Type, _width: f32) { equation(mut v,"math",tex,t) }

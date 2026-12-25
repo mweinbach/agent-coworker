@@ -1,0 +1,178 @@
+/// The states of the conversation that a picture can show.
+namespace desktop
+
+const CHAT_SCENES: str = """
+prose
+prose-streaming
+charts
+"""
+
+fn State.chat_scene(mut s: State, name: str) -> bool {
+    match name {
+        "prose" => {
+            s.feed = Feed {}
+            s.feed.record("a","q",.User,"You","What does the settings page do?","",true)
+            s.feed.record("a","m",.Agent,"Cowork",PROSE,"",true)
+            s.title = "Settings page"
+        }
+        "prose-streaming" => {
+            s.feed = Feed {}
+            s.feed.record("a","q",.User,"You","What does the settings page do?","",true)
+            s.running = "a"
+            s.feed.stream("a","m",.Agent,PROSE[..PROSE.floor_char_boundary(PROSE.len()*3/4)])
+        }
+        "insights" => s.sample_chat("Release review","Weekly API health","How did the API perform this week? Are we ready to roll out?",WEEK_REPORT)
+        "handoff" | "comparison" => {
+            s.sample_chat("Vendor review","Compare production quotes","Compare the two production quotes. What does the extra money buy us?",VENDOR_HANDOFF)
+            if name == "comparison" { s.act(.Chat(.Compare { key: RowKey { index: 1, gen: s.generation, turn: "a", item: "m" }, part: 0 })) }
+        }
+        "charts" => s.sample_chat("Release review","Chart kinds","Show me every kind of chart.",CHART_KINDS)
+        _ => return false
+    }
+    true
+}
+
+/// One question and its answer.
+priv fn State.sample_chat(mut s: State, _project: str, title: str, question: str, answer: str) {
+    s.feed = Feed {}
+    s.feed.record("a","q",.User,"You",question,"",true)
+    s.feed.record("a","m",.Agent,"Cowork",answer,"",true)
+    s.title = title.clone()
+}
+
+priv const PROSE: str = r#"The settings page keeps **every option** in one place. It reads `src/settings.rs:42` and *saves on change*, see [the guide](https://example.com/guide) or [the plan](docs/plan.md). ~~Restart~~ is not needed.
+
+## What changed
+
+- Sections in the sidebar, with a **long explanation** that needs a second line in most windows because it goes on and on
+- Rows with a control at the right
+  - Nested, with `inline_code()`
+  - And another
+- Search
+
+1. First step
+2. Second step with `cargo test -p cowork-desktop`
+
+- [x] Review latency
+- [ ] Verify the final canary
+
+> The old page is still there for a week.
+
+```rust
+/// Saves the settings.
+pub fn save(path: &Path, value: u64) -> Result<()> {
+    let text = format!("{value}");
+    fs::write(path, text)?; // 12 bytes
+    Ok(())
+}
+```
+
+| Metric | Monday | Friday |
+|---|---:|---:|
+| Median latency of the **fast** path | 92 ms | 70 ms |
+| 95th percentile | 243 ms | 225 ms |
+| Failed | 0.3% | 0.2% |
+
+### Diff
+
+```diff
+@@ -1,3 +1,3 @@
+ let a = 1
+-let b = 2
++let b = 3
+```
+
+---
+
+That is all."#
+
+priv const WEEK_REPORT: str = r#"```ui
+{
+  "type": "card",
+  "title": "Release checks passed",
+  "subtitle": "Production API · Monday through Sunday",
+  "accent": "success",
+  "body": "The 95th percentile stayed below **250 ms** every day. Error rates were within budget and the team verified rollback."
+}
+```
+
+```ui
+{
+  "type": "stats",
+  "items": [
+    {"label": "P95 latency", "value": "182 ms", "hint": "Down 40 ms since Monday"},
+    {"label": "Error rate", "value": "0.04%", "hint": "0.1% budget"},
+    {"label": "Test coverage", "value": "87%", "hint": "Up 2 points this week"}
+  ]
+}
+```
+
+```ui
+{
+  "type": "chart",
+  "title": "API response time (P95)",
+  "kind": "line",
+  "unit": "ms",
+  "labels": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+  "series": [{"name": "P95 latency", "values": [222, 214, 226, 201, 198, 174, 182]}],
+  "target": 250
+}
+```
+
+```ui
+{
+  "type": "callout",
+  "kind": "warning",
+  "title": "One remaining check",
+  "body": "Test how quickly the cache warms up after **failover** before rolling out to all regions."
+}
+```
+"#
+
+priv const VENDOR_HANDOFF: str = r#"```ui
+{
+  "type": "handoff",
+  "title": "Two quotes for the event film",
+  "summary": "Finch costs $700 more for an earlier first cut and a second round of revisions.",
+  "image": {
+    "src": "visualizations/e7771d5587d96605e4e19e105ad681f73746c3ace7b5a6002fb44409bf976b2f.png",
+    "alt": "visualization",
+    "caption": "First cut delivery timeline (business days)"
+  },
+  "artifact": { "path": "Comparison.csv", "label": "Comparison spreadsheet" },
+  "options": ["Alder Studio", "Finch Films"],
+  "comparison": [
+    { "criterion": "Crew", "left": "2 people", "right": "2 people" },
+    { "criterion": "Production fee", "left": "$6,500", "right": "$7,200" },
+    { "criterion": "First cut", "left": "10 business days", "right": "5 business days" },
+    { "criterion": "Revisions", "left": "1 round", "right": "2 rounds" }
+  ],
+  "sources": [
+    { "path": "Alder.txt", "label": "Alder quote" },
+    { "path": "Finch.txt", "label": "Finch quote" }
+  ],
+  "question": "Do we need the first cut within a week?"
+}
+
+```"#
+
+priv const CHART_KINDS: str = r#"```ui
+{"type": "chart", "title": "Orders", "kind": "bar", "unit": "orders", "labels": ["Q1", "Q2", "Q3", "Q4"], "series": [{"name": "Web", "values": [3200, 4100, 3900, 5200]}, {"name": "Phone", "values": [1200, 900, 1400, 1100]}]}
+```
+
+```ui
+{"type": "chart", "title": "Change against last year", "kind": "stacked", "unit": "%", "labels": ["Q1", "Q2", "Q3", "Q4"], "series": [{"name": "Web", "values": [12, 18, -4, 9]}, {"name": "Phone", "values": [-6, 4, -3, 5]}]}
+```
+
+```ui
+{"type": "chart", "title": "Time to answer", "kind": "area", "unit": "s", "labels": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30"], "series": [{"name": "Median", "values": [4.0, 6.33, 5.0, 7.33, 6.0, 4.67, 7.0, 5.67, 4.33, 6.67, 5.33, 4.0, 6.33, 5.0, 7.33, 6.0, 4.67, 7.0, 5.67, 4.33, 6.67, 5.33, 4.0, 6.33, 5.0, 7.33, 6.0, 4.67, 7.0, 5.67]}], "target": 6}
+```
+
+```ui
+{"type": "chart", "title": "Requests by team", "kind": "horizontal", "unit": "requests", "labels": ["Design", "Platform engineering", "Support", "Research"], "series": [{"name": "Requests", "values": [240, 610, 410, 95]}], "target": 300}
+```
+
+```ui
+{"type":"chart","title":"Empty","labels":[],"series":[]}
+```
+"#

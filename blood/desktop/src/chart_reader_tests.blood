@@ -31,7 +31,7 @@ test "A streamed chart is a local read snapshot. Escape restores the composer wh
         s.act(.InspectChart(move selection))
         if !finalized { s.feed.stream("run","answer",.Agent,"Later Markdown keeps arriving.") }
         let .Some(book) = s.reading else { assert false; return }
-        assert book.figure is .Some(.Chart { .. }) && book.text==source && book.lines.is_empty()
+        assert book.figure.is_some() && book.text==source && book.lines.is_empty()
         assert s.copy_request.is_none() && s.effects.is_empty() && s.widget.source == ""
         let w = ui.Scene.open<Msg>(4096,390.0,720.0)
         let host = ui.FakeShell {}
@@ -130,16 +130,16 @@ test "Click the chart from a rendered, streaming report then read and return wit
             w.invalidate()
         }
         assert s.reading.is_none() && semantic_ids_ok(w)
-        assert accessibility_tree(w).contains("Enlarge visualization")
+        assert accessibility_tree(w).contains("Expand chart")
         let at = s.feed.list.offset()
         let transcript = in_window("shell").child("main").child("chat").child("transcript")
-        let button = transcript.index(0).index(2).child("enlarge")
+        let button = transcript.index(0).index(2).child("figure").child("head").child("enlarge").child("hit")
         click_figure_button(mut w,mut s,button,width,height)
         assert s.reading.is_some()
         w.invalidate()
         let _ = w.step_with(s,mut shell,font,draw)
         let tree = accessibility_tree(w)
-        assert tree.contains("API response time (P95)") && !tree.contains("Enlarge visualization")
+        assert tree.contains("API response time (P95)") && !tree.contains("Expand chart")
         assert tree.contains("P95 latency") && tree.contains("250 ms") && tree.contains("222 ms")
         assert semantic_ids_ok(w) && !tree.contains("Open interactive preview")
         let toolbar = in_window("figure-reader").child("toolbar")
@@ -167,7 +167,7 @@ test "Named chart reader scenes open the actual validated report and a scrollabl
     for name in ["chart-reader","chart-long-labels"] {
         let s = fixture(name)
         let .Some(book) = s.reading else { assert false; return }
-        assert book.figure is .Some(.Chart { .. }) && book.text.starts_with("{")
+        assert book.figure.is_some() && book.text.starts_with("{")
         assert s.active == "review" && s.effects.is_empty() && s.widget.source == ""
         for width in [360.0f32,1160.0f32] {
             let w = ui.Scene.open<Msg>(8192,width,740.0)

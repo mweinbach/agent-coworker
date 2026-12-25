@@ -12,10 +12,24 @@ pub struct Completion {
     pub result: Finished,
 }
 
-priv struct Collected {
+struct Collected {
     project: inference.TurnProjector,
     items: Vec<protocol.TurnItem> = [],
+    index: std.BTreeMap<str,u64> = std.BTreeMap.new(),
     remaining: u64 = 8_388_608,
+}
+
+/// A notice is a snapshot. Streaming emits several snapshots for one tool call. Replay must
+/// preserve its first position and show only the final one, including the output or failure.
+fn Collected.keep(mut state: Collected, n: protocol.Notice) {
+    let .ItemCompleted(item) = n else { return }
+    let key = item.item.id()
+    if state.index.get_cloned(key) is .Some(at) {
+        state.items[at] = item.item.clone()
+    } else {
+        state.index.insert(key,state.items.len())
+        state.items.push(item.item.clone())
+    }
 }
 
 priv fn Collected.emit(mut state: Collected, notices: [protocol.Notice]) needs { Delivery } {
@@ -24,8 +38,16 @@ priv fn Collected.emit(mut state: Collected, notices: [protocol.Notice]) needs {
         let next = protocol.announce(n)
         if next.len() > state.remaining { state.remaining = 0; break }
         state.remaining -= next.len()
-        if n is .ItemCompleted(item) { state.items.push(item.item.clone()) }
+        state.keep(n)
         if !Delivery.publish(n.method(),next) { state.remaining = 0; break }
+    }
+}
+
+priv fn report_tool(sink: std.sync.Shared<std.sync.Mutex<Collected>>, event: inference.StreamEvent) -> bool needs { Delivery } {
+    sink.with_mutex { mut s =>
+        let notices = s.project.add(event)
+        s.emit(notices)
+        s.remaining > 0
     }
 }
 
@@ -57,9 +79,10 @@ pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails {
     ctx.model = model.clone()
     ctx.read_roots = [home.cwd.clone()]
     ctx.strictness.yolo = home.sandboxed_writes
-    ctx.allowed_tools = if j.no_tools { .Some([]) } else if home.sandboxed_writes {
-        .Some(["read","write","edit","grep","glob"])
-    } else { .Some(["read","grep","glob"]) }
+    ctx.can_ask = !j.no_tools
+    ctx.allowed_tools = if j.no_tools { .Some([]) } else {
+        .Some(["read","write","edit","grep","glob","AskUserQuestion"])
+    }
     let setup = tools.Setup {
         ctx, settings: protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto },
         endpoint: inference.Endpoint.of(spec,.Some(url.clone()),model),
@@ -87,6 +110,7 @@ pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails {
             budget -= size
         }
         for round in 1..17 {
+            if tool_core.Host.cancelled() { return .Err(invalid("Turn interrupted.")) }
             let request = inference.StepRequest {
                 model: model.clone(), turn_id: j.id.clone(), base_url: .Some(url.clone()), api_key: .Some("offline-loopback"),
                 messages: messages.clone(), continuation: continuation.clone(), policy: inference.RequestPolicy { max_attempts: 1 },
@@ -133,6 +157,7 @@ pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails {
             // Feed one result at a time into the bounded history, so a long list of reads
             // never retains the entire batch's untrusted file data.
             for call in calls {
+                if tool_core.Host.cancelled() { return .Err(invalid("Turn interrupted.")) }
                 let batch = turn.replies([call.clone()])
                 if batch.len() != 1 { return .Err(busy()) }
                 let answer = batch[0].clone()
@@ -150,6 +175,18 @@ pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails {
                 let size = wire.encode<inference.Message>(reply).len()
                 if size > budget { return .Err(invalid("Conversation too large.")) }
                 budget -= size
+                // The provider announces the request. Only the host knows its disposition.
+                // Close that very item in the stream and in the cold thread/read history.
+                let value_for_ui = match answer.answer {
+                    .Ok(output) => if output.contains_media() {
+                        loose.object([("hasMedia",loose.flag(true))])
+                    } else { output.value() }
+                    .Err(e) => loose.object([("error",loose.text(if j.no_tools { "Tools are disabled for this turn." } else { e.message.clone() }))])
+                }
+                let sent = report_tool(sink,.ToolResult {
+                    key: answer.id.clone(), name: answer.name.clone(), result: value_for_ui, is_error: bad,
+                })
+                if !sent { return .Err(invalid("The event channel closed.")) }
                 messages.push(reply)
             }
         }

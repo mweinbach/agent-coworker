@@ -2,7 +2,7 @@
 /// before routing and never reflect credentials from the process into an HTTP response.
 namespace server
 
-priv bundle Socket = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+bundle Socket = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
 
 priv fn one(req: model_http.Asked, key: str) -> Option<str> {
     let current: Option<str> = .None
@@ -48,6 +48,7 @@ priv fn handle(mut c: model_http.Caller, port: u16, home: harness.Home, token: s
     if req.headers.any({ h => h.0 == "origin" }) { answer(c,403,""); return }
     if req.path == "/ws" && req.query.is_some() && !(req.query ?? "").starts_with("coworkBrowserToken=") { answer(c,400,""); return }
     if !authenticated(req,token) { answer(c,401,""); return }
+    if req.path.starts_with("/cowork/fs/") { workspace(mut c,req,home); return }
     if req.path == "/cowork/health" && req.method is .Get {
         if (try harness.check(home)).is_err() { answer(c,503,"{}"); return }
         answer(c,200,loose.object([("status",loose.text("ok")),("cwd",loose.text(home.cwd)),("db",loose.object([])),
@@ -59,7 +60,7 @@ priv fn handle(mut c: model_http.Caller, port: u16, home: harness.Home, token: s
         if client.trim() == "" || client.len() > 256 { answer(c,400,""); return }
         let body = c.body(2_097_152) catch { model_http.BadRequest { status, .. } => { answer(c,status,""); return } }
         let raw = std.text.from_utf8(body) catch { std.Malformed { .. } => { answer(c,400,""); return } }
-        let .Some(response) = sticky.with_mutex({ mut peers => post(home, mut peers, client, raw) }) else {
+        let .Some(response) = sticky.with_mutex({ mut peers => post(home,mut peers,client,raw) }) else {
             answer(c,429,"")
             return
         }
@@ -78,90 +79,32 @@ priv fn handle(mut c: model_http.Caller, port: u16, home: harness.Home, token: s
     }
     if !c.upgrade(accept,offered.is_some()) { return }
     let peer = Peer { selected: offered.is_some() }
-    while c.message(2_097_152) is .Some(raw) {
-        let frames = dispatch(home, mut peer, raw)
+    let decoder = model_http.Messages.new()
+    conversations(mut c, mut decoder, home, mut peer, sticky)
+}
+
+priv fn conversations(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home,
+    mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, harness.Runtime } {
+    while c.next_message(mut decoder,2_097_152) is .Some(raw) {
+        let frames = serve_frame(home,mut peer,raw,sticky)
         for frame in frames {
             if !send_text(c,frame) {
-                if peer.pending is .Some(j) { mark_failed(home,j) }
+                if peer.pending is .Some(j) { abandon(home,j,sticky) }
                 return
             }
         }
         if std.mem.take(mut peer.pending) is .Some(job) {
-            if !execute(c,home,job,peer.muted) { return }
+            if !execute(mut c,mut decoder,home,job,mut peer,sticky) { return }
         }
     }
 }
 
-/// Send the acknowledgement before asking the provider. Do not keep the database, registry
-/// or HTTP client map locked across inference, user approvals or a slow socket.
-priv fn execute(c: model_http.Caller, home: harness.Home, work: harness.Job, muted: [str]) -> bool needs { Socket, harness.Runtime } {
-    let thread_id = work.record.session_id.clone()
-    let id = work.id.clone()
-    let start = protocol.TurnStartedNotice { thread_id: thread_id.clone(), turn: protocol.Turn { id: id.clone(), status: "inProgress", items: [] } }
-    if !muted.any({ m => m == "turn/started" }) && !send_text(c, protocol.announce(.TurnStarted(start))) {
-        mark_failed(home,work)
-        return false
+fn abandon(home: harness.Home, j: harness.Job, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { harness.Disk, std.sys.Stdio } {
+    sticky.with_mutex { mut peers =>
+        let _ = peers.live.remove(j.record.session_id)
     }
-    let connected = true
-    let delivery = std.sync.Shared.new<Stream>(Stream { frames: std.sync.Channel.new<str>(16), muted: [v.clone() for v in muted] })
-    defer release_stream(move delivery)
-    let done = scope {
-        let run = fork {
-            defer close_delivery(delivery)
-            provide { Publish(delivery.share()) } {
-                try harness.run(home, work)
-            }
-        }
-        while delivery.with({ d => try d.frames.recv() }) is .Ok(packet) {
-            if !send_text(c,packet) {
-                connected = false
-                delivery.with { d => d.frames.close() }
-                std.tasks.scope_token().cancel()
-                break
-            }
-        }
-        run.join_ok()
-    }
-    let complete = false
-    match done {
-        .Ok(report) => {
-            let stored = try harness.save(home,work,report.result)
-            complete = report.result.success && stored.is_ok()
-        }
-        .Err(_) => {
-            mark_failed(home,work)
-        }
-    }
-    let turn = protocol.TurnCompletedTurn { id, status: if complete { "completed" } else { "failed" } }
-    if !connected { return false }
-    if muted.any({ m => m == "turn/completed" }) { return true }
-    send_text(c,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id, turn })))
-}
-
-priv struct Stream { frames: std.sync.Channel<str>, muted: Vec<str> }
-
-priv fn release_stream(move stream: std.sync.Shared<Stream>) {
-    std.sync.Shared.release_with(move stream) { move s =>
-        let Stream { frames, .. } = move s
-        std.sync.Channel.release(move frames)
-    }
-}
-
-priv layer Publish(move out: std.sync.Shared<Stream>): harness.Delivery {
-    defer release_stream(move out)
-    fn publish(method: str, frame: str) -> bool {
-        out.with { d =>
-            for name in d.muted { if name == method { return true } }
-            d.frames.send(frame.clone()).is_ok()
-        }
-    }
-}
-
-priv fn close_delivery(s: std.sync.Shared<Stream>) { s.with { d => d.frames.close() } }
-
-priv fn mark_failed(home: harness.Home, j: harness.Job) needs { harness.Disk, std.sys.Stdio } {
-    let empty = harness.Finished { messages: [], text: "", success: false }
+    let empty = harness.Finished { messages: [], text: "", success: false, interrupted: true }
     if (try harness.save(home,j,empty)).is_err() {
-        std.sys.Stdio.eprintln("Could not mark turn failed. The session needs recovery before it can run again.")
+        std.sys.Stdio.eprintln("Could not record interruption. The session needs recovery before it can run again.")
     }
 }

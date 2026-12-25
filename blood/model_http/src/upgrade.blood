@@ -15,33 +15,75 @@ pub fn Caller.frame(c: Caller, opcode: u8, data: [u8]) -> bool needs { std.sys.N
     c.wrote(http.ws_encode_frame(true, opcode, data, .None))
 }
 
-/// One masked message, with control frames allowed between fragments. Invalid text is never repaired.
-pub fn Caller.message(mut c: Caller, max_bytes: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let until = std.sys.Clock.now() + BODY_NS
-    let parts = std.bytes.Bytes.new()
-    let open = false
-    loop {
-        match http.ws_decode_frame(c.got.view_of(), max_bytes - parts.len()) {
-            .Incomplete => if !c.more(until) { return .None }
-            .Frame { frame: f, consumed } => {
-                c.drop_first(consumed)
-                if !f.masked { return .None }
-                match f.opcode {
-                    http.WS_OPCODE_CLOSE => { let _ = c.frame(http.WS_OPCODE_CLOSE, f.payload); return .None }
-                    http.WS_OPCODE_PING => if !c.frame(http.WS_OPCODE_PONG, f.payload) { return .None }
-                    http.WS_OPCODE_PONG => {}
-                    http.WS_OPCODE_CONTINUATION | http.WS_OPCODE_TEXT => {
-                        if open != (f.opcode == http.WS_OPCODE_CONTINUATION) { return .None }
-                        parts.push_bytes(f.payload)
-                        if f.fin { return safe_text(std.bytes.Bytes.into_vec(move parts)) }
-                        open = true
-                    }
-                    _ => return .None
+/// Fragment state belongs to the connection, including across a turn boundary.
+pub struct Messages {
+    priv parts: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv partial: bool = false,
+}
+
+pub fn Messages.new() -> Messages { Messages {} }
+
+pub enum NextFrame { Idle, Control, Closed, Text(str) }
+
+/// One nonblocking receive at most. Limit control traffic per visit too. No task may read
+/// or write this socket in parallel with the owner.
+pub fn Caller.poll_message(mut c: Caller, mut state: Messages, limit: u64) -> NextFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let read = false
+    if state.parts.len() > limit { return .Closed }
+    for _ in 0..32 {
+        match http.ws_decode_frame(c.got.view_of(), limit - state.parts.len()) {
+            .Incomplete => {
+                // Each pass reads at most one chunk. The owner can service outgoing events
+                // while a second frame, or even the rest of its header, is still arriving.
+                if read { return .Idle }
+                read = true
+                match try std.sys.Net.recv_upto(c.fd, mut c.got, MOST_READ) {
+                    .Ok(n) => if n == 0 { return .Closed }
+                    .Err(e) => return if can_wait(e) { .Idle } else { .Closed }
                 }
             }
-            _ => return .None
+            .Frame { frame: f, consumed } => {
+                c.drop_first(consumed)
+                if !f.masked { return .Closed }
+                match f.opcode {
+                    http.WS_OPCODE_CLOSE => { let _ = c.frame(http.WS_OPCODE_CLOSE, f.payload); return .Closed }
+                    http.WS_OPCODE_PING => if !c.frame(http.WS_OPCODE_PONG, f.payload) { return .Closed }
+                    http.WS_OPCODE_PONG => {}
+                    http.WS_OPCODE_CONTINUATION | http.WS_OPCODE_TEXT => {
+                        if state.partial != (f.opcode == http.WS_OPCODE_CONTINUATION) { return .Closed }
+                        state.parts.push_bytes(f.payload)
+                        if f.fin {
+                            state.partial = false
+                            let .Some(text) = safe_text(std.bytes.Bytes.into_vec(std.mem.take(mut state.parts))) else { return .Closed }
+                            return .Text(text)
+                        }
+                        state.partial = true
+                    }
+                    _ => return .Closed
+                }
+            }
+            _ => return .Closed
         }
     }
+    .Control
+}
+
+/// Wait for a complete message when there is no other work on this connection.
+pub fn Caller.next_message(mut c: Caller, mut state: Messages, limit: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + BODY_NS
+    loop {
+        match c.poll_message(mut state,limit) {
+            .Closed => return .None
+            .Control => {}
+            .Text(t) => return .Some(t)
+            .Idle => if !c.more(until) { return .None }
+        }
+    }
+}
+
+pub fn Caller.message(mut c: Caller, limit: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let state = Messages {}
+    c.next_message(mut state,limit)
 }
 
 priv fn safe_text(bytes: Vec<u8>) -> Option<str> {

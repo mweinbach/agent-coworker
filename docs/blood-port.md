@@ -34,7 +34,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
-| 8 | `cowork-harness`, `cowork-server`. Started. The first local turns run in Blood | 183,400 |
+| 8 | `cowork-harness`, `cowork-server`. Started. Step 8b adds live turn controls and crash recovery | 183,400 |
 | 9 | `cowork-cli`, `cowork-release` | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
@@ -346,11 +346,18 @@ The 61 built-in entries include separate thread operations and both memory confi
 **8a. Local development server.** [Build and test it](../blood/README.md#try-the-local-server). The desktop and mobile builds still start Rust.
 
 - `server` owns the loopback socket, browser token, HTTP and WebSocket framing, initialization and per-client notification preferences. A WebSocket can run one turn at a time. HTTP clients can manage threads with a sticky client id.
-- `harness` owns the workspace and the session store. It can start, list, read, resume, rename, pin and archive threads. It reserves a text turn and its client message id in SQLite before calling a tool. Saving the conversation, projected items and final status uses that revision. A repeat can read the result after a restart. Reusing the id with different arguments fails. A claim interrupted by a process crash needs recovery before more work can run on that thread.
-- The first inference loop streams local Responses events and uses one `tools.with_turn` across the model steps. Only file tools are available. The developer opts into writes at startup. A turn can disable tools even with writes enabled. The session store lives in a separate test home while we check compatibility.
+- `harness` owns the workspace and the session store. It can start, list, read, resume, rename, pin and archive threads. It reserves a text turn and its client message id in SQLite before calling a tool. Saving the conversation, projected items and final status uses that revision. A repeat can read the result after a restart. Reusing the id with different arguments fails. Step 8b handles claims left open by a crash.
+- The first inference loop streams local Responses events and uses one `tools.with_turn` across the model steps. The development profile exposes workspace file tools and questions. A turn can disable tools even if the developer enabled writes at startup. The session store lives in a separate test home while we check compatibility.
 - The development server limits a thread list page to 200 and returns the full count. Request subsequent pages with `offset`. The Rust default has no limit. Browser Origins, external binds and sidecars are disabled for this milestone. Model calls require an explicit numeric loopback endpoint. Unsupported requests return protocol faults.
 
-**Next.** Wire the existing approval, question and cancellation paths into live sessions. Add interruption and restart recovery, replay of journal events, context management, the provider and sign-in routes, the other tool hosts and child sessions. Finish the workspace, filesystem and browser routes and run the rest of the integration suite. Keep durable Task mode out of the port.
+**8b. Live decisions, interruption and restart.**
+
+- The socket owner reads RPC requests, replies and control frames while a worker runs the model and tools. The worker sends tool requests to the initiating socket. Only a matching response on that socket resolves them. Normal file changes need an explicit affirmative decision for each call. A question can have several parts. The server refuses secret questions until there is a private client control.
+- An initialized peer can send `turn/interrupt` with a thread id and an optional turn id. A stale, repeated or idle interrupt returns `interrupted: false`. The owner cancels the worker and any open question before saving the terminal state. Disconnect has the same effect. The terminal event goes to the initiating socket. There is no broadcast, resume subscription or child session tree yet.
+- Each development home admits a single writer process. Before listening it closes interrupted Blood claims in the current workspace, retaining their ids and receipts. A retry reads the resulting turn. It never repeats a tool for recovery. A previous external effect can survive a crash. The server cannot undo that effect or reconstruct model output that never committed. A normal tool completion updates the same item in saved history as in the live event stream.
+- Authenticated workspace HTTP calls support list, read, preview and create-directory. The development server accepts one workspace. The browser cannot use a path argument or an arbitrary parent component to select another root. See the [local server instructions](../blood/README.md#try-the-local-server) for the supported integration cases.
+
+**Next.** Add journal subscriptions and reattachment, context management, provider settings and sign-in routes, the other tool hosts and child sessions. Finish the workspace, filesystem and browser routes. Exercise the desktop and mobile clients. Keep durable Task mode out of the port.
 
 This is where Blood takes over. We build a complete Blood `cowork-server` from the packages in steps 2 to 7 and swap the whole program.
 

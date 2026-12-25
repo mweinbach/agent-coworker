@@ -1,0 +1,150 @@
+namespace harness
+
+priv fn request(home: Home) -> protocol.TurnStartParams needs { Disk } fails { protocol.Fault } {
+    let .ThreadStart(made) = route(home,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail busy() }
+    protocol.TurnStartParams { thread_id: made.thread.id.clone(), client_message_id: .Some("save"),
+        input: .Text("save the file"), references: .None, retry: .None, tools: .None }
+}
+
+priv fn latest_event(home: Home, id: str) -> str needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    db.read(|mut tx: bsqlite.Database| -> str {
+        let rows = tx.query_params("SELECT event_type FROM session_events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(id)])?
+        let .Some(v) = rows.cell(0,0) else { return "" }
+        v.as_str() ?? ""
+    }) catch { _ => fail busy() }
+}
+
+priv fn replace_record(home: Home, job: Job, data: storage.SessionData) needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let change = storage.SessionChange { session_id: job.record.session_id.clone(), event_type: "external", data: data.clone() }
+    if (db.save_session(change,.Some(job.record.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+}
+
+test "a lost claim becomes interrupted once, keeps its receipt and cannot be finished by a stale writer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let lost = reserve(home,p)?
+        let pending = lost.record.data.clone()
+        pending.has_pending_ask = true
+        pending.has_pending_approval = true
+        replace_record(home,lost,pending)?
+        let offline = home.clone()
+        offline.endpoint = .None
+        recover(offline)?
+        recover(offline)?
+        let retry = reserve(offline,p)?
+        assert retry.replay && retry.id == lost.id && retry.current_status == "interrupted"
+        assert retry.record.revision == lost.record.revision + 2
+        assert !retry.record.data.has_pending_ask && !retry.record.data.has_pending_approval
+        assert latest_event(home,p.thread_id)? == "turn.interrupted"
+        let .TurnStart(reply) = retry.reply() else { assert false; return }
+        assert reply.replayed == .Some(true) && reply.turn.id == .Some(lost.id.clone())
+        assert reply.turn.status == "interrupted" && reply.turn.items.is_empty()
+        let .ThreadRead(read) = route(home,.ThreadRead(protocol.ThreadReadParams {
+            thread_id: p.thread_id.clone(), include_turns: .Some(true),
+        }))? else { assert false; return }
+        let .Some(turns) = read.thread.turns else { assert false; return }
+        assert read.thread.status.kind == "idle" && read.thread.message_count == 0
+        assert turns.len() == 1 && turns[0].id == lost.id && turns[0].status == "interrupted"
+        let different = p.clone()
+        different.input = .Text("change the file")
+        assert (try reserve(home,different)).is_err()
+        different.input = p.input.clone()
+        different.tools = .Some(.Nothing)
+        assert (try reserve(home,different)).is_err()
+        let done = Finished { messages: [], text: "Done", success: true }
+        assert (try save(home,lost,done)).is_err()
+        let next = p.clone()
+        next.client_message_id = .Some("new")
+        let fresh = reserve(home,next)?
+        assert !fresh.replay && fresh.id != lost.id
+        assert (try save(home,lost,done)).is_err()
+        save(home,fresh,done)?
+        let prior = reserve(home,p)?
+        assert prior.replay && prior.id == lost.id && prior.current_status == "interrupted"
+        assert prior.record.data.last_message_preview == .Some("Done")
+    }
+}
+
+test "a cold start only closes the current workspace's harness reservations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let other = home.clone()
+        other.cwd = "${home.cwd}/other"
+        std.sys.Fs.make_dir_all(other.cwd)?
+        let p = request(home)?
+        let mine = reserve(home,p)?
+        let q = request(other)?
+        let theirs = reserve(other,q)?
+        assert (try save(home,theirs,Finished { messages: [], text: "", success: false })).is_err()
+        let alien = request(home)?
+        let foreign = reserve(home,alien)?
+        let changed = foreign.record.data.clone()
+        let .Some(raw) = changed.provider_state else { assert false; return }
+        let .Some(claim) = loose.member(raw,"harnessTurns") else { assert false; return }
+        changed.provider_state = .Some(loose.object([("harnessTurns",claim),("foreign",loose.flag(true))]))
+        replace_record(home,foreign,changed)?
+        recover(home)?
+        let prior = reserve(home,p)?
+        assert prior.replay && prior.id == mine.id && prior.current_status == "interrupted"
+        let live = reserve(other,q)?
+        assert live.replay && live.current_status == "inProgress" && live.record.revision == theirs.record.revision
+        assert (try reserve(home,alien)).is_err()
+        assert latest_event(home,alien.thread_id)? == "external"
+        save(other,theirs,Finished { messages: [], text: "", success: false })?
+        assert latest_event(other,q.thread_id)? == "turn.failed"
+    }
+}
+
+test "ambiguous receipts cannot be rewritten or used to run a second call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-claim")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let job = reserve(home,p)?
+        let data = job.record.data.clone()
+        let .Some(raw) = data.provider_state else { assert false; return }
+        let .Some(turns) = loose.member(raw,"harnessTurns") else { assert false; return }
+        let .Some(receipts) = loose.member(raw,"harnessReceipts") else { assert false; return }
+        let rows = loose.items_of(receipts)
+        assert rows.len() == 1
+        let duplicate = loose.list([rows[0].clone(),rows[0].clone()])
+        data.provider_state = .Some(loose.object([("harnessTurns",turns),("harnessReceipts",duplicate)]))
+        replace_record(home,job,data)?
+        recover(home)?
+        assert (try reserve(home,p)).is_err()
+        assert latest_event(home,p.thread_id)? == "external"
+    }
+}
+
+test "live interruption preserves the committed items and can be replayed after startup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = local(tmp.path())
+        let p = request(home)?
+        let job = reserve(home,p)?
+        let partial = Finished { messages: [], text: "Partial", success: false, interrupted: true,
+            items: [protocol.TurnItem.AgentMessage { id: "a", text: "Partial", annotations: .None }] }
+        save(home,job,partial)?
+        recover(home)?
+        let retry = reserve(home,p)?
+        assert retry.replay && retry.current_status == "interrupted" && retry.id == job.id
+        assert retry.record.revision == job.record.revision + 1
+        let .TurnStart(reply) = retry.reply() else { assert false; return }
+        assert reply.turn.items.len() == 1 && reply.turn.items[0].encode().contains("Partial")
+        assert latest_event(home,p.thread_id)? == "turn.interrupted"
+    }
+}

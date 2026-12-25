@@ -1,0 +1,23 @@
+namespace harness
+
+test "turn history replaces earlier snapshots of the same tool call without moving another item" {
+    let s = Collected { project: inference.TurnProjector.new("thread","turn") }
+    let begin = s.project.add(.ToolCallStart { key: "write-1", name: "write" })
+    for event in begin { s.keep(event) }
+    let more = s.project.add(.ToolCallStart { key: "read-2", name: "read" })
+    for event in more { s.keep(event) }
+    // End of arguments is observable before either tool returns.
+    let first_input = s.project.add(.ToolCallEnd { key: "write-1", name: "write" })
+    let second_input = s.project.add(.ToolCallEnd { key: "read-2", name: "read" })
+    for event in first_input { s.keep(event) }
+    for event in second_input { s.keep(event) }
+    assert s.items.len() == 2
+    assert s.items[0] is .ToolCall { state, .. } && state is .InputAvailable
+    let write = s.project.add(.ToolResult { key: "write-1", name: "write", result: loose.text("saved") })
+    let read = s.project.add(.ToolResult { key: "read-2", name: "read", result: .Null, is_error: true })
+    for event in read { s.keep(event) }
+    for event in write { s.keep(event) }
+    assert s.items.len() == 2
+    assert s.items[0] is .ToolCall { tool_name, state, .. } && tool_name == "write" && state is .OutputAvailable
+    assert s.items[1] is .ToolCall { tool_name, state, .. } && tool_name == "read" && state is .OutputError
+}

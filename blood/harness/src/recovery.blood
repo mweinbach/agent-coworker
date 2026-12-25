@@ -1,0 +1,18 @@
+namespace harness
+
+/// Run once under the server's exclusive home lock, before accepting requests. A claim
+/// can outlive a tool's side effects. Close it without calling a provider or a tool.
+pub fn recover(home: Home) needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let roots = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
+    for thread in roots.threads {
+        // A chat can move between projects without changing its working directory.
+        if thread.working_directory != home.cwd || thread.project_path != home.cwd { continue }
+        if !(thread.session.provider is .Openai) { continue }
+        let row = require(mut db, home, thread.session.session_id)?
+        let .Some(history) = turn_history(row.data) else { continue }
+        if !history.active() { continue }
+        finish(mut db, row, row.data.clone(), move history, "interrupted")?
+    }
+}

@@ -16,8 +16,14 @@ test "reserve before tools, reject a second writer and replay only the same requ
             input: .Text("please save"), references: .None, retry: .None, tools: .None }
         let work = reserve(home,p)?
         assert !work.replay
+        let rename = protocol.Request.SessionTitleSet(protocol.SessionTitleSetParams { thread_id: p.thread_id.clone(), title: "Later" })
+        assert (try route(home,rename)).is_err()
+        // Metadata has its own row. Neither operation may steal the turn's session revision.
+        let _ = route(home,.ThreadPinnedSet(protocol.ThreadPinnedSetParams { thread_id: p.thread_id.clone(), pinned: true }))?
+        let _ = route(home,.ThreadArchivedSet(protocol.ThreadArchivedSetParams { thread_id: p.thread_id.clone(), archived: true }))?
         let again = reserve(home,p)?
         assert again.replay && again.id == work.id && again.current_status == "inProgress"
+        assert again.record.revision == work.record.revision
         let different = p.clone()
         different.client_message_id = .Some("b")
         assert (try reserve(home,different)).is_err()
@@ -40,5 +46,12 @@ test "reserve before tools, reject a second writer and replay only the same requ
             input: .Text("next"), references: .None, retry: .None, tools: .Some(.Nothing) })?
         assert second.no_tools && !second.replay && second.id != work.id
         save(home,second,Finished { messages: [], text: "", success: false })?
+        recover(home)?
+        let .ThreadRead(read) = route(home,.ThreadRead(protocol.ThreadReadParams {
+            thread_id: p.thread_id.clone(), include_turns: .Some(true),
+        }))? else { assert false; return }
+        let .Some(turns) = read.thread.turns else { assert false; return }
+        assert turns.len() == 2 && turns[0].status == "completed" && turns[1].status == "failed"
+        assert read.thread.pinned == .Some(true) && read.thread.archived == .Some(true)
     }
 }

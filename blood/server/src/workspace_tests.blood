@@ -1,0 +1,124 @@
+namespace server
+
+priv fn test_workspace(base: str) -> harness.Home needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = config.canonicalize(base)
+    let cwd = config.join(root, "workspace")
+    std.sys.Fs.create_dir(cwd)?
+    harness.Home { cwd, root: config.join(root, "home/.cowork"), provider: .Openai, model: "local" }
+}
+
+priv fn get_file(home: harness.Home, route: str, query: str) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+    workspace_request(home, model_http.Asked {
+        method: .Get, path: "/cowork/fs/$route", query: .Some(query.clone()), headers: [],
+    }, [])?
+}
+
+priv fn mkdir_request(home: harness.Home, json: str) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+    workspace_request(home, model_http.Asked {
+        method: .Post, path: "/cowork/fs/create-directory", query: .None, headers: [],
+    }, std.bytes.of_str(json))?
+}
+
+test "workspace explorer lists folders first and serves a bounded text read and binary preview" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-explorer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let dir = ""
+        std.url.encode_component(mut dir, home.cwd)
+        std.sys.write_text("${home.cwd}/hello +.txt","hello rust server\n")?
+        std.sys.write_text("${home.cwd}/.hidden","hidden")?
+        let form = loose.object([("parentPath",loose.text(home.cwd)), ("name",loose.text("nested-dir"))]).encode()
+        let created = mkdir_request(home, form)?
+        assert created.status == 204 && created.body.is_empty()
+        assert std.sys.Fs.lstat("${home.cwd}/nested-dir")?.kind == .Dir
+        assert (try mkdir_request(home, form)).is_err()
+        let files = get_file(home, "list","path=$dir")?
+        assert files.status == 200
+        let shown = wire.parse<Vec<WorkspaceEntry>>(std.bytes.to_str(files.body)?)?
+        assert shown.len() == 2 && shown[0].is_directory && shown[0].name == "nested-dir"
+        assert shown[1].name == "hello +.txt" && shown[1].path == "${home.cwd}/hello +.txt"
+        assert shown[1].size_bytes == .Some(18) && shown[1].modified_at_ms.is_some()
+        let all = get_file(home, "list","path=.&includeHidden=true")?
+        assert wire.parse<Vec<WorkspaceEntry>>(std.bytes.to_str(all.body)?)?.len() == 3
+        let read = get_file(home, "read","path=${dir}%2Fhello+%2B.txt")?
+        assert read.status == 200 && std.bytes.to_str(read.body)? == r#"{"content":"hello rust server\n"}"#
+        let preview = get_file(home, "preview","path=hello+%2B.txt&maxBytes=5")?
+        assert preview.status == 200 && preview.body == std.bytes.of_str("hello")
+        assert preview.headers.contains(("X-Cowork-Truncated","1"))
+        assert preview.headers.contains(("X-Cowork-Byte-Length","5"))
+        assert preview.headers.contains(("X-Cowork-File-Size","18"))
+        std.sys.Fs.write("${home.cwd}/binary",[0,255,42])?
+        assert get_file(home,"preview","path=binary&maxBytes=0")?.body == [0]
+        assert get_file(home,"preview","path=binary&maxBytes=18446744073709551616")?.body == [0,255,42]
+        let lossy = get_file(home,"read","path=binary")?
+        let result = std.json.Value.parse(std.bytes.to_str(lossy.body)?)?
+        assert loose.string_at(result,"content") == .Some("\0�*")
+        std.sys.write_text("${home.cwd}/large","x".repeat(262_145))?
+        let prefix = get_file(home, "read","path=large")?
+        let read_back = std.json.Value.parse(std.bytes.to_str(prefix.body)?)?
+        assert (loose.string_at(read_back, "content") ?? "").len() == 262_144
+    }
+}
+
+test "workspace refuses traversal, sibling prefixes, bad encoding and multi-component directory names" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let sibling = "${home.cwd}-more"
+        std.sys.Fs.create_dir(sibling)?
+        std.sys.write_text("$sibling/note", "other")?
+        for q in ["", "path=", "path=bad%FF", "path=%", "path=%00", "path=.&path=..", "path=${"x".repeat(4097)}"] {
+            assert (try get_file(home,"read",q)) is .Err(e) && e.status == 400
+        }
+        for q in ["path=%2e%2e%2Fworkspace-more%2Fnote", "path=$sibling/note", "path=dir/../file", "path=/etc/hosts", "path=%2F"] {
+            assert (try get_file(home,"read",q)) is .Err(e) && e.status == 403
+        }
+        assert (try get_file(home,"read","path=gone")) is .Err(missing) && missing.status == 404
+        for name in ["", ".", "..", "a/b", "x\\y", "bad\0name", "x".repeat(256)] {
+            let form = loose.object([("parentPath",loose.text(".")), ("name",loose.text(name))]).encode()
+            assert (try mkdir_request(home,form)).is_err()
+        }
+        for raw in ["{", "[]", "{}", r#"{"parentPath":"..","name":"escaped"}"#, r#"{"parentPath":".","name":true}"#] {
+            assert (try mkdir_request(home,raw)).is_err()
+        }
+        assert (try std.sys.Fs.lstat(config.join(config.canonicalize(tmp.path()),"escaped"))).is_err()
+    }
+}
+
+test "workspace links confer neither access nor metadata and cannot redirect mkdir" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, tool_files.FileSys, tool_core.NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("cowork-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = test_workspace(tmp.path())?
+        let other = config.join(config.canonicalize(tmp.path()), "other")
+        std.sys.Fs.create_dir(other)?
+        std.sys.write_text("$other/note","outside")?
+        std.sys.Fs.symlink(other,"${home.cwd}/alias")?
+        std.sys.Fs.symlink("$other/note","${home.cwd}/link")?
+        std.sys.Fs.symlink("$other/missing","${home.cwd}/dangling")?
+        for route in ["read","preview"] {
+            for target in ["alias/note","link","dangling"] {
+                assert (try get_file(home,route,"path=$target")).is_err()
+            }
+        }
+        assert (try get_file(home,"list","path=alias")).is_err()
+        let listing = get_file(home,"list","path=.")?
+        assert std.bytes.to_str(listing.body)? == "[]"
+        assert (try mkdir_request(home, r#"{"parentPath":"alias","name":"escaped"}"#)).is_err()
+        assert (try std.sys.Fs.lstat("$other/escaped")).is_err()
+        // Even a previously authorized spelling is insufficient after a parent swap.
+        let ctx = tool_core.Context.local(home.cwd, other)
+        let old = "${home.cwd}/real"
+        std.sys.Fs.create_dir(old)?
+        let approved = workspace_path(ctx, "real")?
+        std.sys.Fs.rename(old,"$old.saved")?
+        std.sys.Fs.symlink(other,old)?
+        assert (try create_directory(ctx,approved,"escaped")).is_err()
+        assert (try std.sys.Fs.lstat("$other/escaped")).is_err()
+    }
+}

@@ -4,6 +4,9 @@ namespace server
 
 struct Peer {
     pending: Option<harness.Job> = .None,
+    active: Option<str> = .None,
+    waiting: Option<str> = .None,
+    response: Option<Result<std.json.Value,protocol.Fault>> = .None,
     initialized: bool = false,
     ready: bool = false,
     muted: Vec<str> = [],
@@ -15,7 +18,13 @@ fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> st
     let .Initialize(p) = request else { fail protocol.Fault.new(protocol.error_codes.INVALID_REQUEST,"Expected initialize") }
     let hello = p.trimmed() catch { wire.Invalid { .. } => fail harness.invalid("Invalid client info") }
     let caps = hello.capabilities ?? protocol.ClientCapabilities { experimental_api: .None, tool_retry_lineage: .None, opt_out_notification_methods: .None }
-    peer.muted = caps.opt_out_notification_methods.clone() ?? []
+    let skips = caps.opt_out_notification_methods.clone() ?? []
+    // Sticky initialization outlives the incoming frame. Keep the method list bounded
+    // since a client can opt out of each streamed notification separately.
+    if skips.len() > 256 || skips.any({ name => name.len() > 256 }) {
+        fail harness.invalid("Too many notification preferences or method name too long.")
+    }
+    peer.muted = skips
     peer.initialized = true
     protocol.answer(id, .Initialize(protocol.InitializeResult {
         protocol_version: protocol.JSONRPC_PROTOCOL_VERSION,
@@ -25,7 +34,7 @@ fn accept(mut peer: Peer, id: protocol.FrameId, request: protocol.Request) -> st
     }))
 }
 
-fn dispatch(home: harness.Home, mut peer: Peer, raw: str) -> Vec<str> needs { harness.Disk } {
+fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) -> Vec<str> needs { harness.Disk } {
     let incoming = protocol.read(std.bytes.of_str(raw)) catch {
         protocol.BadFrame { id, fault } => return [protocol.refuse(id,fault)]
     }
@@ -50,11 +59,22 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str) -> Vec<str> needs { ha
                 let reply = accept(mut peer,id,typed) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
                 return [reply]
             }
+            if typed is .TurnInterrupt(p) {
+                let stopped = interrupt(mut clients,p)
+                return [protocol.answer(id,.TurnInterrupt(protocol.TurnInterruptResult { interrupted: .Some(stopped) }))]
+            }
             if typed is .TurnStart(p) {
                 if peer.http { return [protocol.refuse(.Some(id.clone()), harness.invalid("Use a WebSocket for turns."))] }
+                if peer.active is .Some(t) && (t != p.thread_id || p.client_message_id.is_none()) {
+                    return [protocol.refuse(.Some(id.clone()),harness.invalid("This socket already has an active turn."))]
+                }
                 let work = harness.reserve(home,p) catch { e => return [protocol.refuse(.Some(id.clone()),e)] }
                 let result = protocol.answer(id,work.reply())
-                if !work.replay { peer.pending = .Some(work) }
+                if !work.replay {
+                    // Publish the id before acknowledging it, even to a different peer.
+                    clients.live.insert(p.thread_id.clone(),Active { id: work.id.clone() })
+                    peer.pending = .Some(work)
+                }
                 return [result]
             }
             match (try harness.route(home,typed)) {
@@ -62,13 +82,20 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str) -> Vec<str> needs { ha
                 .Err(e) => [protocol.refuse(.Some(id.clone()),e)]
             }
         }
-        .Answer { .. } => []
+        .Answer { id, answer } => {
+            if id is .Text(key) && peer.waiting is .Some(expected) && key == expected && peer.response.is_none() {
+                peer.waiting = .None
+                peer.response = .Some(answer)
+            }
+            []
+        }
     }
 }
 
 /// Stickiness is local to this process. A socket owns its Peer on the stack and never uses
 /// a client-chosen HTTP id. Refuse a new id if every slot is in use.
 struct Clients {
+    live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
 }
 
@@ -76,8 +103,32 @@ fn post(home: harness.Home, mut clients: Clients, id: str, raw: str) -> Option<s
     let old = clients.peers.get_cloned(id)
     if old.is_none() && clients.peers.len() >= 128 { return .None }
     let peer = old ?? Peer { http: true }
-    let frames = dispatch(home, mut peer, raw)
+    let frames = dispatch(home, mut peer, raw, mut clients)
     if peer.initialized { clients.peers.insert(id.clone(), move peer) }
     if frames.is_empty() { return .Some("") }
     .Some(frames[0].clone())
+}
+
+/// A delayed interrupt for an older id can never stop the next turn on the same thread.
+struct Active { id: str, interrupted: bool = false }
+
+fn interrupt(mut clients: Clients, p: protocol.TurnInterruptParams) -> bool {
+    let .Some(active) = clients.live.get_cloned(p.thread_id) else { return false }
+    if p.turn_id is .Some(id) && id != active.id { return false }
+    if active.interrupted { return false }
+    active.interrupted = true
+    clients.live.insert(p.thread_id.clone(),move active)
+    true
+}
+
+/// Every socket has its own pending requests. The registry contains no approval frames.
+fn serve_frame(home: harness.Home, mut peer: Peer, raw: str, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Vec<str> needs { harness.Disk } {
+    let state = peer.clone()
+    let (next,frames) = sticky.with_mutex { mut clients =>
+        let p = state.clone()
+        let frames = dispatch(home,mut p,raw,mut clients)
+        (p,frames)
+    }
+    peer = next
+    frames
 }

@@ -10,7 +10,7 @@ test "local development accepts only an explicit loopback Responses endpoint" {
 }
 
 test "one HTTP id cannot initialize another client's peer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let clients = Clients {}
         let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "local" }
         let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"one"}}}"#

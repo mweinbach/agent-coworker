@@ -59,7 +59,15 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let dirs = config.CoworkPaths.of_home(base)
     dirs.create() ?? return 1
     let home = harness.Home { endpoint: local_endpoint(env.get("OPENAI_BASE_URL")), sandboxed_writes: args.yolo, root: dirs.root.clone(), cwd: workspace.clone(), provider: .Openai, model: "gpt-5.4" }
+    // Recovery changes session revisions. A second server cannot declare the first one's
+    // live work interrupted. SQLite releases this lock even on an abrupt process exit.
+    let owner = config.FileLock.acquire(home.root,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 0 }) catch {
+        config.Error.LockTimeout { .. } => { std.sys.Stdio.eprintln("This development home is already in use."); return 1 }
+        _ => { std.sys.Stdio.eprintln("Could not lock the development home."); return 1 }
+    }
+    defer config.FileLock.release(move owner)
     harness.check(home) ?? return 1
+    harness.recover(home) ?? return 1
     let peers = std.sync.Shared.new_mutex<Clients>(Clients {})
     defer std.sync.Shared.release_mutex(move peers)
     let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)

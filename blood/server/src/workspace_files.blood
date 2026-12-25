@@ -1,0 +1,137 @@
+namespace server
+
+/// The HTTP client has one root. A tool's extra grants (skills, uploads) never expand it.
+/// Reject link aliases even when their target is currently inside the workspace.
+fn workspace_path(ctx: tool_core.Context, raw: str) -> str needs { std.sys.Fs } fails { WorkspaceError } {
+    if raw.len() > 4096 || raw.trim().is_empty() || raw.contains("\0") || raw.contains("\\") { fail bad_path() }
+    let parts = raw.split("/")
+    if parts.len() > 256 { fail bad_path() }
+    if parts.any({ part => part == ".." }) { fail outside() }
+    let full = tool_files.lexical_path(ctx, raw) catch { tool_core.Error { .. } => fail bad_path() }
+    let path = std.path.normalize_in(std.path.host_flavor(), full)
+    if path != ctx.cwd && !std.path.is_under_in(std.path.host_flavor(), path, ctx.cwd) { fail outside() }
+    if path == ctx.cowork_home || std.path.is_under_in(std.path.host_flavor(), path, ctx.cowork_home) { fail outside() }
+    let allowed = tool_files.read_path(ctx, path) catch { tool_core.Error { .. } => fail outside() }
+    if allowed != path { fail outside() }
+    let _ = std.sys.Fs.lstat(path) catch {
+        e => if e.kind is .NotFound { fail WorkspaceError { status: 404, message: "Entry does not exist" } } else { fail outside() }
+    }
+    path
+}
+
+/// Resolve each component from an already-open directory. The final mkdir and each metadata
+/// query take a single child name, so swapping an ancestor for a link cannot redirect them.
+priv fn pin_directory(path: str) -> std.os.DirFd from {} needs { std.os.Libc, std.sys.Fs } fails { WorkspaceError } {
+    if std.os.target() is .Windows { fail outside() }
+    let dir = std.os.DirFd.open_dir_nofollow("/") catch { std.os.Errno { .. } => fail outside() }
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        let next = try dir.open_dir_at_nofollow(part)
+        std.os.DirFd.close_quiet(move dir)
+        let .Ok(child) = move next else { fail outside() }
+        dir = move child
+    }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let actual = std.sys.stat_meta(dir.borrow().fstat() catch { std.os.Errno { .. } => fail outside() })
+    let expected = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail changed() }
+    if actual.file_id().is_none() || actual != expected { fail changed() }
+    move dir
+}
+
+fn create_directory(ctx: tool_core.Context, parent: str, raw: str) needs { WorkspaceIo } fails { WorkspaceError } {
+    let name = raw.trim()
+    if name is "" | "." | ".." || name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains("\0") {
+        fail WorkspaceError { status: 400, message: "Invalid file or directory name" }
+    }
+    let path = config.join(parent, name)
+    let allowed = tool_files.write_path(ctx, path) catch { tool_core.Error { .. } => fail outside() }
+    if allowed != path { fail outside() }
+    let dir = pin_directory(parent)?
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.mkdir_at_bytes(name, config.PRIVATE_DIR_MODE) catch {
+        std.os.Errno { .. } => fail WorkspaceError { status: 400, message: "Cannot create directory" }
+    }
+}
+
+@derive(wire.Json)
+struct WorkspaceEntry {
+    name: str,
+    path: str,
+    is_directory: bool,
+    is_hidden: bool,
+    size_bytes: Option<u64>,
+    modified_at_ms: Option<i64>,
+}
+
+fn list_directory(ctx: tool_core.Context, path: str, hidden: bool) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+    let dir = pin_directory(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries: Vec<WorkspaceEntry> = []
+    let budget: u64 = 1_048_576
+    let visible = tool_files.list(ctx, path, 4096) catch {
+        tool_core.Error { .. } => fail WorkspaceError { status: 400, message: "Could not list directory" }
+    }
+    for entry in visible {
+        let name = entry.name
+        let is_hidden = name.starts_with(".") || name.starts_with("~$")
+        if !hidden && is_hidden { continue }
+        let .Ok(raw) = try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) else { continue }
+        let st = std.sys.stat_meta(raw)
+        if st.kind != entry.kind || (st.kind == .File && st.nlink != 1) { continue }
+        let child = config.join(path, name)
+        let budgeted = child.len() + name.len()
+        if budgeted > budget { fail WorkspaceError { status: 413, message: "Directory listing too large" } }
+        budget -= budgeted
+        entries.push(WorkspaceEntry {
+            name: name.clone(), path: move child, is_directory: st.kind == .Dir, is_hidden,
+            size_bytes: if st.kind == .File { .Some(st.len) } else { .None },
+            modified_at_ms: if st.modified.ns < 0 { .None } else { .Some(st.modified.ns / 1_000_000) },
+        })
+    }
+    entries.sort_by { a, b =>
+        if a.is_directory != b.is_directory { return if a.is_directory { .Less } else { .Greater } }
+        let by_name = std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+        if by_name is .Equal { a.name.cmp(b.name) } else { by_name }
+    }
+    workspace_json(wire.encode(entries))
+}
+
+/// Use the same nonblocking, regular-file-only checked open as a tool call. Sample the opened
+/// file, limit the prefix even if the file grows, then confirm the handle and pathname again.
+fn read_file(ctx: tool_core.Context, path: str, limit: u64, preview: bool) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+    let fd = tool_files.open_checked(ctx, path) catch {
+        tool_core.Error { .. } => fail WorkspaceError { status: 400, message: "Cannot open regular file" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => fail changed() }
+    let cap = std.num.min(st.len, limit)
+    let data = std.bytes.Bytes.new()
+    while data.len() < cap {
+        tool_core.check_cancelled() catch { tool_core.Error { .. } => fail changed() }
+        let want = std.num.min(65_536, cap - data.len())
+        let n = std.sys.Fs.read_at(fd, data.len(), want, mut data) catch {
+            std.sys.IoError { .. } => fail changed()
+        }
+        if n != want { fail changed() }
+    }
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(st) || (try tool_files.opened_file_real_path(fd,path)) != .Ok(path.clone()) {
+        fail changed()
+    }
+    if !preview {
+        let content = std.text.from_utf8_lossy(data.view_of())
+        return workspace_json(loose.object([("content",loose.text(content))]).encode())
+    }
+    let encoded = ""
+    std.url.encode_component(mut encoded, path)
+    let (mtime, ctime) = (st.modified.ns.div_floor(1_000_000), st.changed.ns.div_floor(1_000_000))
+    let truncated = if cap < st.len { "1" } else { "0" }
+    WorkspaceReply {
+        headers: [
+            ("Content-Type", "application/octet-stream"), ("Cache-Control","no-store"),
+            ("X-Cowork-File-Path", encoded), ("X-Cowork-Byte-Length","$cap"), ("X-Cowork-Truncated",truncated),
+            ("X-Cowork-File-Modified-At","$mtime"), ("X-Cowork-File-Change-Time","$ctime"),
+            ("X-Cowork-File-Size","${st.len}"), ("X-Cowork-File-Fingerprint","${st.dev}:${st.inode}:$mtime:$ctime:${st.len}"),
+        ],
+        body: std.bytes.Bytes.into_vec(move data),
+    }
+}

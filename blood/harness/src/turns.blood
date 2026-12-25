@@ -11,29 +11,69 @@ pub struct Job {
     pub no_tools: bool,
 }
 
-priv const SERIES: str = "harnessTurns"
-
-fn initial_state() -> std.json.Value { loose.object([(SERIES,loose.list([])),("harnessReceipts",loose.list([]))]) }
-
-fn running(snapshot: storage.SessionData) -> bool {
-    let values = saved_turns(snapshot)
-    !values.is_empty() && values[values.len()-1].status == "inProgress"
+/// Read the whole claim or none of it. Dropping a bad receipt or turn while rewriting
+/// the rest could turn a retry into a second execution.
+@derive(wire.Json)
+priv struct Receipt {
+    @wire.Json(non_empty) client_id: str,
+    @wire.Json(format: .Sha256) hash: str,
+    @wire.Json(non_empty) turn_id: str,
 }
 
-priv fn saved_status(snapshot: storage.SessionData, id: str) -> str {
-    for t in saved_turns(snapshot) { if t.id == id { return t.status.clone() } }
-    "failed"
+@derive(wire.Json)
+struct TurnHistory {
+    @wire.Json(name: "harnessTurns", max_items: 1024) turns: Vec<protocol.Turn>,
+    @wire.Json(name: "harnessReceipts", max_items: 1024) receipts: Vec<Receipt>,
+}
+
+fn initial_state() -> std.json.Value { loose.object([("harnessTurns",loose.list([])),("harnessReceipts",loose.list([]))]) }
+
+fn turn_history(data: storage.SessionData) -> Option<TurnHistory> {
+    let .Some(state) = data.provider_state else { return .None }
+    let .Ok(h) = try wire.decode<TurnHistory>(state) else { return .None }
+    // Each receipt must name a distinct existing turn. A turn may have no client id.
+    let unclaimed = std.BTreeMap.new<str, bool>()
+    for i in 0..h.turns.len() {
+        let turn = h.turns[i]
+        if unclaimed.contains(turn.id) { return .None }
+        match turn.status {
+            "inProgress" => if i + 1 != h.turns.len() { return .None }
+            "completed" | "interrupted" | "failed" => {}
+            _ => return .None
+        }
+        unclaimed.insert(turn.id.clone(), true)
+    }
+    let keys = std.BTreeSet.new<str>()
+    for r in h.receipts {
+        if keys.contains(r.client_id) || unclaimed.get_cloned(r.turn_id) != .Some(true) { return .None }
+        keys.insert(r.client_id.clone())
+        unclaimed.insert(r.turn_id.clone(), false)
+    }
+    .Some(h)
+}
+
+fn TurnHistory.store(h: TurnHistory, mut data: storage.SessionData) needs { std.sys.Clock } fails { protocol.Fault } {
+    data.provider_state = .Some(std.json.Value.parse(wire.encode<TurnHistory>(h)) catch { _ => fail busy() })
+    data.updated_at = config.now_iso()
+}
+
+fn running(snapshot: storage.SessionData) -> bool {
+    let .Some(h) = turn_history(snapshot) else { return false }
+    h.active()
+}
+
+fn TurnHistory.active(h: TurnHistory) -> bool {
+    !h.turns.is_empty() && h.turns[h.turns.len()-1].status == "inProgress"
+}
+
+priv fn TurnHistory.status(h: TurnHistory, id: str) -> str fails { protocol.Fault } {
+    for t in h.turns { if t.id == id { return t.status.clone() } }
+    fail busy()
 }
 
 fn saved_turns(data: storage.SessionData) -> Vec<protocol.Turn> {
-    let state = data.provider_state.clone() ?? return []
-    let .Some(v) = loose.member(state, SERIES) else { return [] }
-    let turns: Vec<protocol.Turn> = []
-    for value in loose.items_of(v) {
-        let .Ok(t) = try wire.decode<protocol.Turn>(value) else { continue }
-        turns.push(t)
-    }
-    turns
+    let .Some(h) = turn_history(data) else { return [] }
+    h.turns.clone()
 }
 
 priv fn initial(input: protocol.TurnStartInputs) -> str fails { protocol.Fault } {
@@ -56,7 +96,6 @@ priv fn initial(input: protocol.TurnStartInputs) -> str fails { protocol.Fault }
 
 /// A job includes its revision. Neither the language model nor a client can set it.
 pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk } fails { protocol.Fault } {
-    if home.endpoint.is_none() { fail invalid("Connect a loopback model to run a turn.") }
     if p.retry.is_some() || p.references.is_some() { fail invalid("Turn references and retries aren't available here.") }
     let message = initial(p.input)?
     if message.trim() == "" { fail invalid("Missing user input") }
@@ -65,54 +104,41 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk } fa
     defer storage.SessionDb.close(move db)
     let row = require(mut db,home,p.thread_id)?
     if !(row.data.provider is .Openai) { fail invalid("This offline server runs OpenAI Responses only.") }
-    let .Some(owned) = row.data.provider_state else { fail invalid("Only sessions created by the Blood harness can run here.") }
-    if loose.member(owned,SERIES).is_none() { fail invalid("This session belongs to another harness.") }
+    let .Some(history) = turn_history(row.data) else { fail invalid("Only intact sessions created by the Blood harness can run here.") }
     let key = p.client_message_id
-    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(wire.encode<protocol.TurnStartParams>(p))))
     let disabled = p.tools is .Some(.Nothing)
-    let history = row.data.provider_state.clone() ?? loose.object([])
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(wire.encode<protocol.TurnStartParams>(p))))
     if key is .Some(k) {
-        if k.len() > 512 { fail invalid("Message id too long") }
-        if loose.member(history,"harnessReceipts") is .Some(records) {
-            for receipt in loose.items_of(records) {
-                if loose.text_at(receipt,"clientId") != .Some(k.clone()) { continue }
-                if loose.text_at(receipt,"hash") != .Some(digest.clone()) { fail protocol.Fault.new(-32600,"Message id already used for a different request") }
-                let .Some(old) = loose.text_at(receipt,"turnId") else { fail busy() }
-                return Job { current_status: saved_status(row.data,old), record: row, id: old, message, replay: true, no_tools: disabled }
-            }
+        if k.trim() == "" || k.len() > 512 { fail invalid("Invalid message id") }
+        for receipt in history.receipts {
+            if receipt.client_id != k { continue }
+            if receipt.hash != digest { fail protocol.Fault.new(-32600,"Message id already used for a different request") }
+            let old = receipt.turn_id.clone()
+            return Job { current_status: history.status(old)?, record: row, id: old, message, replay: true, no_tools: disabled }
         }
     }
+    if home.endpoint.is_none() { fail invalid("Connect a loopback model to run a turn.") }
     if row.data.has_pending_ask || row.data.has_pending_approval { fail invalid("There is a pending decision in this session.") }
     // Persist the claim before any side effect. Do not run a second call after a lost reply.
     // A crash after a tool but before its receipt needs recovery, not automatic execution.
     let state = row.data.clone()
-    if state.provider_state is .Some(other) && loose.member(other,SERIES).is_none() {
-        fail invalid("This session belongs to another harness.")
-    }
-    let id = fresh_id()?
-    let turns = saved_turns(state)
     let used: u64 = 0
     for v in state.messages {
         used += v.encode().len()
         if used > 16_777_216 { fail invalid("The thread is full.") }
     }
-    if used + history.encode().len() > 16_777_216 { fail invalid("The thread is full.") }
-    let m = loose.member(state.provider_state.clone() ?? loose.object([]),"harnessReceipts")
-    let receipts = if m is .Some(v) { loose.items_of(v) } else { [] }
-    if key is .Some(k) {
-        receipts.push(loose.object([("clientId",loose.text(k)),("hash",loose.text(digest)),("turnId",loose.text(id))]))
-    }
-    if turns.len() >= 1024 || turns.any({ t => t.status == "inProgress" }) {
+    if used + wire.encode<TurnHistory>(history).len() > 16_777_216 { fail invalid("The thread is full.") }
+    if history.turns.len() >= 1024 || history.active() {
         fail invalid("The thread is full or already has a turn in progress.")
     }
-    turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [] })
-    let raw_turns = std.json.Value.parse(wire.encode<Vec<protocol.Turn>>(turns)) catch { _ => fail busy() }
-    state.provider_state = .Some(loose.object([(SERIES,raw_turns),("harnessReceipts",loose.list(receipts))]))
-    state.updated_at = config.now_iso()
+    let id = fresh_id()?
+    if key is .Some(k) { history.receipts.push(Receipt { client_id: k.clone(), hash: digest, turn_id: id.clone() }) }
+    history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [] })
+    history.store(mut state)?
     let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started", data: state }
-    if (db.save_session(claim,.Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+    let .Some(revision) = db.save_session(claim,.Some(row.revision)) catch { _ => fail busy() } else { fail busy() }
     let loaded = require(mut db, home, p.thread_id)?
-    if saved_status(loaded.data,id) != "inProgress" { fail busy() }
+    if loaded.revision != revision { fail busy() }
     Job { record: loaded, id, current_status: "inProgress", message, replay: false, no_tools: disabled }
 }
 
@@ -135,6 +161,7 @@ pub struct Finished {
     pub messages: Vec<inference.Message>,
     pub text: str,
     pub success: bool,
+    pub interrupted: bool = false,
     pub items: Vec<protocol.TurnItem> = [],
 }
 
@@ -150,19 +177,15 @@ pub fn Job.history(j: Job) -> Vec<inference.Message> fails { protocol.Fault } {
 /// Commit the conversation and replay information in the same revision.
 pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protocol.Fault } {
     if j.replay { return }
+    if j.record.data.working_directory != home.cwd { fail invalid("This server belongs to another workspace.") }
     let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
     defer storage.SessionDb.close(move db)
     let s = j.record.data.clone()
-    let turns = saved_turns(s)
-    let m = loose.member(s.provider_state.clone() ?? loose.object([]),"harnessReceipts")
-    let receipts = if m is .Some(v) { loose.items_of(v) } else { [] }
-    if turns.is_empty() { fail busy() }
-    let last = turns.len() - 1
-    if turns[last].id != j.id || turns[last].status != "inProgress" { fail busy() }
-    turns[last].status = if result.success { "completed" } else { "failed" }
-    turns[last].items = result.items.clone()
-    let raw_turns = std.json.Value.parse(wire.encode<Vec<protocol.Turn>>(turns)) catch { _ => fail busy() }
-    s.provider_state = .Some(loose.object([(SERIES,raw_turns),("harnessReceipts",loose.list(receipts))]))
+    let .Some(history) = turn_history(s) else { fail busy() }
+    if !history.active() { fail busy() }
+    let last = history.turns.len() - 1
+    if history.turns[last].id != j.id { fail busy() }
+    history.turns[last].items = result.items.clone()
     for message in result.messages {
         let raw = std.json.Value.parse(wire.encode<inference.Message>(message)) catch { _ => fail busy() }
         s.messages.push(raw)
@@ -172,7 +195,17 @@ pub fn save(home: Home, j: Job, result: Finished) needs { Disk } fails { protoco
         while end > 0 && end < result.text.len() && result.text.byte(end) & 192 == 128 { end -= 1 }
         s.last_message_preview = .Some(result.text[0..end].clone())
     }
-    s.updated_at = config.now_iso()
-    let save = storage.SessionChange { session_id: j.record.session_id.clone(), event_type: "turn.completed", data: s }
-    if (db.save_session(save, .Some(j.record.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+    let status = if result.interrupted { "interrupted" } else if result.success { "completed" } else { "failed" }
+    finish(mut db, j.record, move s, move history, status)?
+}
+
+fn finish(
+    mut db: storage.SessionDb, row: storage.SessionRecord, move data: storage.SessionData, move history: TurnHistory, status: str,
+) needs { Disk } fails { protocol.Fault } {
+    history.turns[history.turns.len()-1].status = status.clone()
+    history.store(mut data)?
+    data.has_pending_ask = false
+    data.has_pending_approval = false
+    let change = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.${status}", data }
+    if (db.save_session(change, .Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
 }

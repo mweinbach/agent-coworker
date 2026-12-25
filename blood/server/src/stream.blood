@@ -1,0 +1,152 @@
+/// Only the socket owner writes. A tool waits on the answer channel while the peer continues
+/// processing requests, including interrupts. A closed or cancelled channel can never grant access.
+namespace server
+
+priv enum Event {
+    Frame(str),
+    Question { id: str, frame: str },
+}
+
+priv struct Stream {
+    frames: std.sync.Channel<Event>,
+    answers: std.sync.Channel<Result<std.json.Value,str>>,
+    muted: Vec<str>,
+    stop: std.sync.Atomic<bool>,
+}
+
+priv fn stream_for(muted: [str]) -> std.sync.Shared<Stream> {
+    std.sync.Shared.new<Stream>(Stream {
+        frames: std.sync.Channel.new<Event>(16),
+        answers: std.sync.Channel.new<Result<std.json.Value,str>>(1),
+        muted: [v.clone() for v in muted], stop: std.sync.Atomic.new(false),
+    })
+}
+
+priv fn release_stream(move stream: std.sync.Shared<Stream>) {
+    std.sync.Shared.release_with(move stream) { move s =>
+        let Stream { frames, answers, .. } = move s
+        std.sync.Channel.release(move frames)
+        std.sync.Channel.release(move answers)
+    }
+}
+
+priv fn enqueue(out: std.sync.Shared<Stream>, method: str, frame: str) -> bool {
+    out.with { s =>
+        for name in s.muted { if name == method { return true } }
+        s.frames.send(.Frame(frame.clone())).is_ok()
+    }
+}
+
+priv layer Publish(move out: std.sync.Shared<Stream>): harness.Delivery, Decisions needs { std.tasks.Tasks } {
+    defer release_stream(move out)
+    fn publish(method: str, frame: str) -> bool { enqueue(out,method,frame) }
+    fn notify(method: str, frame: str) -> bool { enqueue(out,method,frame) }
+    fn stop_after_step() { out.with { d => d.stop.store(true,.Release) } }
+    fn stopped() -> bool { std.tasks.scope_cancelled() || out.with({ d => d.stop.load(.Acquire) }) }
+    fn ask(id: str, frame: str) -> Result<std.json.Value,str> {
+        out.with { d =>
+            if std.tasks.scope_cancelled() || d.stop.load(.Acquire) { return .Err("Turn stopped.") }
+            if d.frames.send(.Question { id: id.clone(), frame: frame.clone() }).is_err() { return .Err("Disconnected.") }
+            let .Ok(answer) = try d.answers.recv() else { return .Err("Turn interrupted.") }
+            answer
+        }
+    }
+}
+
+priv fn close_delivery(s: std.sync.Shared<Stream>) {
+    s.with { d =>
+        d.answers.close()
+        d.frames.close()
+    }
+}
+
+/// The worker owns the model and every tool. The socket remains available for approvals,
+/// interruption and control traffic. Cancel only the inner turn scope.
+priv fn worker(home: harness.Home, work: harness.Job, delivery: std.sync.Shared<Stream>) -> Result<harness.Completion,protocol.Fault> needs { harness.Runtime } {
+    defer close_delivery(delivery)
+    provide { Publish(delivery.share()) } {
+        provide { Interactive(work.record.session_id.clone(),work.id.clone()) } {
+            try harness.run(home,work)
+        }
+    }
+}
+
+priv fn handle_input(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home, mut peer: Peer,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk } {
+    match c.poll_message(mut decoder,2_097_152) {
+        .Closed => false
+        .Idle | .Control => true
+        .Text(raw) => {
+            let frames = serve_frame(home,mut peer,raw,sticky)
+            for f in frames { if !send_text(c,f) { return false } }
+            if std.mem.take(mut peer.response) is .Some(a) {
+                let result: Result<std.json.Value,str> = match a {
+                    .Ok(value) => .Ok(value)
+                    .Err(_) => .Err("Client declined the request.")
+                }
+                if !delivery.with({ d => d.answers.try_send(result.clone()).is_ok() }) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn pump(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home, mut peer: Peer,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk } {
+    loop {
+        if !handle_input(mut c,mut decoder,home,mut peer,sticky,delivery) { return false }
+        if peer.active is .Some(t) && sticky.with_mutex({ mut peers => peers.live.get_cloned(t) is .Some(a) && a.interrupted }) { return true }
+        match delivery.with({ d => d.frames.recv_timeout(10_000_000) }) {
+            .Err(.Closed) => return true
+            .Err(.Timeout) => {}
+            .Ok(.Frame(data)) => if !send_text(c,data) { return false }
+            .Ok(.Question { id, frame }) => {
+                if peer.waiting.is_some() { return false }
+                peer.waiting = .Some(id.clone())
+                if !send_text(c,frame) { return false }
+            }
+        }
+    }
+}
+
+fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home, work: harness.Job, mut peer: Peer,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Runtime } {
+    let thread_id = work.record.session_id.clone()
+    let id = work.id.clone()
+    peer.active = .Some(thread_id.clone())
+    let start = protocol.TurnStartedNotice { thread_id: thread_id.clone(), turn: protocol.Turn { id: id.clone(), status: "inProgress", items: [] } }
+    if !peer.muted.any({ m => m == "turn/started" }) && !send_text(c, protocol.announce(.TurnStarted(start))) {
+        abandon(home,work,sticky)
+        return false
+    }
+
+    let connected = true
+    let delivery = stream_for(peer.muted)
+    defer release_stream(move delivery)
+    let (done,cancelled) = scope {
+        let run = fork { worker(home,work,delivery) }
+        if !pump(mut c,mut decoder,home,mut peer,sticky,delivery) { connected = false }
+        let stopped = sticky.with_mutex { mut peers =>
+            let old = peers.live.remove(thread_id)
+            old is .Some(a) && a.interrupted
+        }
+        if !connected || stopped {
+            close_delivery(delivery)
+            std.tasks.scope_token().cancel()
+        }
+        (run.join_ok(),stopped || !connected || std.tasks.scope_cancelled())
+    }
+    peer.active = .None
+    peer.waiting = .None
+    let report = match done {
+        .Ok(output) => output.result.clone()
+        .Err(_) => harness.Finished { messages: [], text: "", success: false }
+    }
+    report.interrupted = cancelled
+    let stored = try harness.save(home,work,report)
+    let status = if stored.is_err() { "failed" } else if cancelled { "interrupted" } else if report.success { "completed" } else { "failed" }
+    if !connected { return false }
+    if peer.muted.any({ m => m == "turn/completed" }) { return true }
+    let turn = protocol.TurnCompletedTurn { id, status }
+    send_text(c,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id, turn })))
+}

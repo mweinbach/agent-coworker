@@ -1,0 +1,64 @@
+namespace server
+
+priv fn test_session() -> harness.Home {
+    harness.Home { cwd: "", root: "", provider: .Openai, model: "offline" }
+}
+
+test "interrupt is targeted, immediate and idempotent across initialized peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let registry = Clients {}
+        let home = test_session()
+        let peer = Peer { initialized: true, ready: true, active: .Some("thread") }
+        let start = r#"{"id":1,"method":"turn/interrupt","params":{"threadId":"thread"}}"#
+        let stale = r#"{"id":2,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"previous"}}"#
+        let exact = r#"{"id":3,"method":"turn/interrupt","params":{"threadId":"thread","turnId":"this"}}"#
+        assert dispatch(home,mut peer,start,mut registry)[0].contains(r#""interrupted":false"#)
+        registry.live.insert("thread",Active { id: "this" })
+        registry.live.insert("other",Active { id: "that" })
+        assert dispatch(home,mut peer,stale,mut registry)[0].contains(r#""interrupted":false"#)
+        assert dispatch(home,mut peer,exact,mut registry)[0].contains(r#""interrupted":true"#)
+        assert dispatch(home,mut peer,exact,mut registry)[0].contains(r#""interrupted":false"#)
+        assert registry.live.get_cloned("other") is .Some(o) && !o.interrupted
+        registry.live.insert("thread",Active { id: "next" })
+        assert dispatch(home,mut peer,exact,mut registry)[0].contains(r#""interrupted":false"#)
+        assert dispatch(home,mut peer,start,mut registry)[0].contains(r#""interrupted":true"#)
+        let .Some(before) = registry.live.get_cloned("thread") else { assert false; return }
+        assert before.id == "next" && before.interrupted
+    }
+}
+
+test "a response can satisfy only the request displayed on the same socket, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let registry = Clients {}
+        let home = test_session()
+        let peer = Peer { initialized: true, ready: true, waiting: .Some("this") }
+        let other = Peer { initialized: true, ready: true }
+        let right = r#"{"id":"this","result":{"approved":true}}"#
+        assert dispatch(home,mut other,right,mut registry).is_empty()
+        assert dispatch(home,mut peer,r#"{"id":"previous","result":{"approved":true}}"#,mut registry).is_empty()
+        assert dispatch(home,mut peer,r#"{"id":1,"result":{"approved":true}}"#,mut registry).is_empty()
+        assert other.response.is_none() && peer.response.is_none()
+        assert dispatch(home,mut peer,r#"{"id":"this","error":{"code":-32000,"message":"no"}}"#,mut registry).is_empty()
+        assert peer.waiting.is_none()
+        assert dispatch(home,mut peer,right,mut registry).is_empty()
+        assert peer.response is .Some(.Err(err)) && err.code == -32000
+    }
+}
+
+test "closing the owner unblocks a pending approval without writing" {
+    provide { std.tasks.PoolTasks } {
+        let delivery = stream_for([])
+        defer release_stream(move delivery)
+        scope {
+            let model = fork {
+                provide { Publish(delivery.share()) } {
+                    Decisions.ask("one","rpc")
+                }
+            }
+            let next = delivery.with { d => try d.frames.recv() }
+            assert next is .Ok(.Question { id, frame }) && id == "one" && frame == "rpc"
+            close_delivery(delivery)
+            assert model.join_ok().is_err()
+        }
+    }
+}

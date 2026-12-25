@@ -136,8 +136,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
 | `memory_tools/` | `memory_tools` | `crates/cowork-tools/` | Persistent memory, daily files and conversation recall |
 | `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
-| `harness/` | `harness` | `crates/cowork-harness/` | Started. Workspace, session and turn lifecycle, local Responses loop |
-| `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP and WebSocket server |
+| `harness/` | `harness` | `crates/cowork-harness/` | Started. Local Responses turns, durable claims, replay and crash recovery |
+| `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP, workspace files, WebSocket controls and tool approvals |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
@@ -221,26 +221,32 @@ The registry test compares 61 built-in entries across the roles, including the n
 
 ## Try the local server
 
-Step 8a is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
+Step 8b is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 scratch=$(mktemp -d)
 (cd blood && blood build server.main -o "$scratch/cowork-server" --all-errors)
 COWORK_TEST_SERVER_BINARY="$scratch/cowork-server" bun run test \
-  --test-name-pattern='serves /cowork/health|enforces WebSocket subprotocol|supports sticky loopback|streams turn/start|disables tools' \
+  --test-name-pattern='serves /cowork/health|serves /cowork/fs|enforces WebSocket subprotocol|supports sticky loopback|streams turn/start|disables tools' \
   ./test/rust-server.http-and-rpc.integration.test.ts \
   ./test/rust-server.jsonrpc-turns-and-tools.integration.test.ts
 ```
 
-The five tests cover the Origin gate, negotiation and malformed messages, HTTP session isolation, streaming an actual write with a cold restart, and tool suppression and replay. Remove the temporary binary and directory afterwards. To start a server yourself, keep standard input open. EOF shuts it down.
+The six tests cover workspace files, traversal rejection, the Origin gate, negotiation and malformed messages, HTTP session isolation, streaming an actual write with a cold restart, and tool suppression and replay. Remove the temporary binary and directory afterwards. To start a server yourself, keep standard input open. EOF shuts it down.
 
 ```sh
 mkdir "$scratch/work" "$scratch/home"
 COWORK_HOME_OVERRIDE="$scratch/home" "$scratch/cowork-server" --dir "$scratch/work" --host 127.0.0.1 --port 0 --json
 ```
 
-The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account. By default the model can read and search the workspace. Pass `--yolo` only in a workspace where the model can also write and edit without confirmation.
+The first line contains the listening URLs and a fresh browser token. Keep this line private. Use the token in `X-Cowork-Browser-Token` and a separate `x-cowork-client-id` for each HTTP client. Use the WebSocket for `turn/start`. To run a text turn, set `OPENAI_BASE_URL` before starting the process to a test Responses endpoint of the form `http://127.0.0.1:PORT/v1`. The server sends a fixed test value and never looks up an account.
+
+The server keeps one socket per client. Start a turn on a WebSocket. Keep the socket open while it streams. Answer `item/commandExecution/requestApproval` with the exact string id and `{"approved":true}` or `{"approved":false}` in the RPC result. Answer `item/tool/requestUserInput` with `{"answer":"..."}`. Approval covers just that operation. Pass `--yolo` only in a disposable workspace where the model can write and edit without confirmation. Use `tools: "none"` on a turn to suppress all tools, including questions.
+
+To stop a turn, send `turn/interrupt` with the `threadId` and `turnId` you received. The response says whether this request stopped a running turn. Read `turn/completed` on the original socket for the final status. Disconnect also interrupts the turn. After a restart, retry its original `turn/start` with the same `clientMessageId` and arguments to read the receipt without repeating the operation. This works even with the mock provider offline.
+
+The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read`, `/cowork/fs/preview` and `POST /cowork/fs/create-directory`. Use an encoded workspace path and a separate development home. The server refuses traversal, symbolic links and multiply linked files. It does not support a second browser workspace, public binds, rename, trash, open or reveal yet.
 
 ## Try a provider for real
 

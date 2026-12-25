@@ -1,0 +1,192 @@
+namespace server
+
+priv struct Replies {
+    results: Vec<std.json.Value> = [],
+    asked: Vec<std.json.Value> = [],
+    resolved: Vec<std.json.Value> = [],
+    stopped: bool = false,
+    interrupt: bool = false,
+    connected: bool = true,
+    dismissed: bool = false,
+}
+
+priv fn release_replies(move replies: std.sync.Shared<std.sync.Mutex<Replies>>) {
+    std.sync.Shared.release_mutex(move replies)
+}
+
+priv layer Scripted(move replies: std.sync.Shared<std.sync.Mutex<Replies>>): Decisions {
+    defer release_replies(move replies)
+
+    fn stopped() -> bool { replies.with_mutex { mut state => state.stopped } }
+    fn stop_after_step() { replies.with_mutex { mut state => state.dismissed = true } }
+
+    fn ask(id: str, frame: str) -> Result<std.json.Value, str> {
+        let parsed = std.json.Value.parse(frame) catch { std.json.Bad { .. } => return .Err("Invalid frame.") }
+        assert loose.string_at(parsed, "id") == .Some(id.clone())
+        let params = loose.member(parsed, "params") ?? .Null
+        assert loose.string_at(params, "requestId") == .Some(id.clone())
+        assert loose.string_at(params, "threadId") == .Some("t")
+        assert loose.string_at(params, "turnId") == .Some("u")
+        replies.with_mutex { mut state =>
+            let i = state.asked.len()
+            state.asked.push(parsed.clone())
+            if state.interrupt { state.stopped = true }
+            if i >= state.results.len() { return .Err("UI diagnostic") }
+            .Ok(state.results[i].clone())
+        }
+    }
+
+    fn notify(method: str, frame: str) -> bool {
+        assert method == "serverRequest/resolved"
+        let parsed = std.json.Value.parse(frame) catch { std.json.Bad { .. } => return false }
+        assert loose.string_at(parsed, "method") == .Some(method.clone())
+        let params = loose.member(parsed, "params") ?? .Null
+        assert loose.string_at(params, "threadId") == .Some("t")
+        replies.with_mutex { mut state =>
+            let i = state.resolved.len()
+            assert i < state.asked.len()
+            assert loose.string_at(params, "requestId") == loose.string_at(state.asked[i], "id")
+            state.resolved.push(loose.member(params, "response") ?? .Null)
+            state.connected
+        }
+    }
+}
+
+priv fn decision_json(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
+}
+
+test "file approvals identify the exact file and never persist a session approval" {
+    let record = std.sync.Shared.new_mutex(Replies { results: [
+        decision_json(r#"{"decision":"acceptForSession"}"#), loose.flag(false),
+    ] })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Interactive("t", "u") } {
+        assert tool_core.Host.approve_file("/a", .Some(" write "))
+        assert !tool_core.Host.approve_file("/a", .None)
+    }
+    record.with_mutex { mut state =>
+        assert state.asked.len() == 2 && state.resolved.len() == 2
+        assert loose.string_at(state.asked[0], "id") != loose.string_at(state.asked[1], "id")
+        assert loose.string_at(state.asked[0], "method") == .Some("item/commandExecution/requestApproval")
+        let p = loose.member(state.asked[0], "params") ?? .Null
+        assert loose.string_at(p, "command") == .Some("apply_patch /a")
+        assert loose.string_at(p, "reason") == .Some("write")
+        assert loose.string_at(p, "detail") == .Some("Modify file /a")
+        assert loose.string_at(p, "category") == .Some("filesystem")
+        assert loose.member(p, "dangerous") == .Some(loose.flag(false))
+        assert loose.same(state.resolved[0], decision_json(r#"{"kind":"approval","approved":true}"#))
+        assert loose.same(state.resolved[1], decision_json(r#"{"kind":"approval","approved":false}"#))
+    }
+}
+
+test "command prompts carry the review reason and optional fields without the host directory" {
+    let record = std.sync.Shared.new_mutex(Replies { results: [decision_json(r#"{"approved":true}"#)] })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Interactive("t", "u") } {
+        let request = tool_core.Approval {
+            command: "build", cwd: "/project", reason: "sandbox_denied",
+            category: .Some("network"), title: .Some("Project build"), detail: .Some(" "),
+        }
+        assert tool_core.Host.approve(request)
+    }
+    record.with_mutex { mut state =>
+        assert state.asked.len() == 1 && state.resolved.len() == 1
+        let params = loose.member(state.asked[0], "params") ?? .Null
+        assert loose.string_at(params, "reason") == .Some("sandbox_denied_escalation")
+        assert loose.string_at(params, "title") == .Some("Project build")
+        assert loose.string_at(params, "category") == .Some("network")
+        assert loose.member(params, "dangerous") == .Some(loose.flag(true))
+        assert params.get_view("detail").is_none() && params.get_view("cwd").is_none()
+    }
+}
+
+test "an approval requires an unambiguous affirmative response" {
+    for raw in ["true", r#"{"approved":true}"#, r#"{"decision":"accept"}"#, r#"{"decision":"approve","approved":true}"#] {
+        assert accepts(decision_json(raw))
+    }
+    for raw in [
+        "false", "null", r#""yes""#, "1", "{}", r#"{"decision":"decline"}"#,
+        r#"{"approved":"true"}"#, r#"{"answer":"yes"}"#, r#"{"approved":true,"decision":"reject"}"#,
+        r#"{"approved":true,"decision":"unknown"}"#, r#"{"approved":false,"decision":"accept"}"#,
+        r#"{"approved":true,"cancelled":true}"#, r#"{"approved":"wrong","decision":"accept"}"#,
+    ] { assert !accepts(decision_json(raw)) }
+    assert !accepts(loose.object([("approved",loose.flag(false)),("approved",loose.flag(true))]))
+}
+
+test "interruption and loss of the client during approval deny even an affirmative reply" {
+    for r in [
+        Replies { stopped: true }, Replies {}, Replies { results: [loose.flag(true)], interrupt: true },
+        Replies { results: [loose.flag(true)], connected: false },
+    ] {
+        let record = std.sync.Shared.new_mutex(r.clone())
+        defer release_replies(move record)
+        provide { Scripted(record.share()), Interactive("t", "u") } {
+            assert !tool_core.Host.approve_file("/a", .None)
+            assert tool_core.Host.cancelled() == (r.stopped || r.interrupt)
+        }
+        record.with_mutex { mut state =>
+            assert state.asked.len() == if r.stopped { 0 } else { 1 }
+            assert state.asked.len() == state.resolved.len()
+        }
+    }
+}
+
+test "structured questions round trip one by one and retain their original keys" {
+    let record = std.sync.Shared.new_mutex(Replies { results: [
+        decision_json(r#"{"answer":"one"}"#), decision_json(r#"{"answers":{"scope":{"answers":["all"]}}}"#),
+    ] })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Interactive("t", "u") } {
+        let request = decision_json(r#"{"questions":[{"id":"count","question":"How many?","options":[{"label":"one","description":"Single"},{"label":"two"}]},{"id":"scope","question":"Where?"}]}"#)
+        let .Ok(answer) = tool_core.Host.ask(request) else { assert false; return }
+        assert loose.same(answer, decision_json(r#"{"answers":{"count":"one","scope":"all"},"skipped":false}"#))
+    }
+    record.with_mutex { mut state =>
+        assert state.asked.len() == 2 && state.resolved.len() == 2
+        assert loose.string_at(state.asked[0], "method") == .Some("item/tool/requestUserInput")
+        let q = loose.member(state.asked[0], "params") ?? .Null
+        assert loose.string_at(q, "question") == .Some("How many?")
+        assert loose.member(q, "options") == .Some(decision_json(r#"["one","two"]"#))
+        assert q.get_view("questions").is_none()
+        let second = loose.member(state.asked[1], "params") ?? .Null
+        assert loose.string_at(second, "question") == .Some("Where?") && second.get_view("options").is_none()
+        assert loose.same(state.resolved[0], decision_json(r#"{"kind":"ask","answer":"one"}"#))
+        assert loose.same(state.resolved[1], decision_json(r#"{"kind":"ask","answer":"all"}"#))
+    }
+}
+
+test "a malformed or interrupted answer cannot answer a different question" {
+    let request = decision_json(r#"{"questions":[{"id":"first","question":"Choose?"},{"id":"second","question":"Why?"}]}"#)
+    for r in [
+        Replies { results: [decision_json(r#"{"answers":{"second":"wrong"}} "#)] },
+        Replies { results: [decision_json(r#"{"answer":" "}"#)] },
+        Replies { results: [decision_json(r#"{"approved":true}"#)] },
+        Replies { results: [loose.text("abandoned")], interrupt: true }, Replies {},
+    ] {
+        let record = std.sync.Shared.new_mutex(r.clone())
+        defer release_replies(move record)
+        provide { Scripted(record.share()), Interactive("t", "u") } {
+            assert tool_core.Host.ask(request).is_err()
+        }
+        record.with_mutex { mut state =>
+            assert state.asked.len() == 1 && state.resolved.len() == 1
+            assert loose.same(state.resolved[0], decision_json(r#"{"kind":"ask","answer":"[skipped]"}"#))
+        }
+    }
+}
+
+test "a skipped question requests a step boundary and invalid groups never prompt" {
+    let record = std.sync.Shared.new_mutex(Replies { results: [decision_json(r#"{"skipped":true}"#)] })
+    defer release_replies(move record)
+    provide { Scripted(record.share()), Interactive("t", "u") } {
+        for raw in [
+            r#"{"questions":[]}"#, r#"{"questions":[{"id":"a","question":"A?"},{"id":"a","question":"B?"}]}"#,
+            r#"{"questions":[{"id":"a","question":"A?"},{"id":"b","question":"B?","isSecret":true}]}"#,
+        ] { assert tool_core.Host.ask(decision_json(raw)).is_err() }
+        let .Ok(answer) = tool_core.Host.ask(decision_json(r#"{"questions":[{"id":"a","question":"A?"}]}"#)) else { assert false; return }
+        assert loose.same(answer, decision_json(r#"{"answers":{"a":"[skipped]"},"skipped":true}"#))
+        tool_core.Host.stop_after_step()
+    }
+    record.with_mutex { mut state => assert state.asked.len() == 1 && state.dismissed }
+}

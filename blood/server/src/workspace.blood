@@ -1,0 +1,94 @@
+/// Transport calls this only after checking the host, origin and browser token.
+namespace server
+
+bundle WorkspaceIo = { std.sys.Fs, std.os.Libc, tool_files.FileSys, tool_core.Host }
+
+struct WorkspaceError { status: u16, message: str }
+
+fn bad_path() -> WorkspaceError { WorkspaceError { status: 400, message: "Missing or invalid path" } }
+fn outside() -> WorkspaceError { WorkspaceError { status: 403, message: "Path is outside allowed workspace roots" } }
+fn changed() -> WorkspaceError { WorkspaceError { status: 409, message: "Workspace entry changed" } }
+
+struct WorkspaceReply {
+    status: u16 = 200,
+    headers: Vec<(str,str)> = [],
+    body: Vec<u8> = [],
+}
+
+fn workspace_json(text: str) -> WorkspaceReply {
+    WorkspaceReply { headers: [("Content-Type","application/json"),("Cache-Control","no-store")], body: std.bytes.of_str(text) }
+}
+
+fn workspace(mut c: model_http.Caller, req: model_http.Asked, home: harness.Home) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, WorkspaceIo
+} {
+    let bytes: Vec<u8> = []
+    if req.method is .Post && req.path == "/cowork/fs/create-directory" {
+        bytes = c.body(65_536) catch { model_http.BadRequest { status, .. } => { c.answer(status,[],[]); return } }
+    }
+    match (try workspace_request(home, req, bytes)) {
+        .Ok(reply) => c.answer(reply.status, reply.headers, reply.body)
+        .Err(e) => c.answer(e.status, [("Content-Type","text/plain; charset=utf-8"),("Cache-Control","no-store")], std.bytes.of_str(e.message))
+    }
+}
+
+priv const MAX_PREVIEW_BYTES: u64 = 15 * 1024 * 1024
+priv struct FileQuery {
+    path: str = "",
+    include_hidden: bool = false,
+    max_bytes: u64 = MAX_PREVIEW_BYTES,
+}
+
+priv fn component(raw: str) -> str fails { WorkspaceError } {
+    let out = ""
+    std.url.decode_component(raw, mut out) catch { std.Malformed { .. } => fail bad_path() }
+    out
+}
+
+priv fn file_query(raw: str) -> FileQuery fails { WorkspaceError } {
+    let result = FileQuery {}
+    for field in raw.split("&") {
+        let .Ok(pair) = try field.split_once("=") else { continue }
+        let key = component(pair.before)?
+        let value = component(pair.after)?
+        match key {
+            "path" => {
+                if result.path != "" || value == "" { fail bad_path() }
+                result.path = move value
+            }
+            "includeHidden" => result.include_hidden = value == "true"
+            "maxBytes" => {
+                let n = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => MAX_PREVIEW_BYTES }
+                result.max_bytes = std.num.clamp(n, 1, MAX_PREVIEW_BYTES)
+            }
+            _ => {}
+        }
+    }
+    if result.path == "" { fail bad_path() }
+    result
+}
+
+@derive(wire.Json)
+priv struct FolderRequest { parent_path: str, name: str }
+
+fn workspace_request(home: harness.Home, req: model_http.Asked, body: [u8]) -> WorkspaceReply needs { WorkspaceIo } fails { WorkspaceError } {
+    let ctx = tool_core.Context.local(home.cwd, std.path.parent(home.root) ?? home.root.clone())
+    ctx.cowork_home = home.root.clone()
+    if req.method is .Post && req.path == "/cowork/fs/create-directory" {
+        let bad = WorkspaceError { status: 400, message: "Invalid JSON body" }
+        let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail bad }
+        let form = wire.parse<FolderRequest>(text) catch { std.json.Bad { .. } | wire.Invalid { .. } => fail bad }
+        let parent = workspace_path(ctx, form.parent_path)?
+        create_directory(ctx, parent, form.name)?
+        return WorkspaceReply { status: 204 }
+    }
+    if !(req.method is .Get) || !(req.path is "/cowork/fs/list" | "/cowork/fs/read" | "/cowork/fs/preview") {
+        fail WorkspaceError { status: 404, message: "Not found" }
+    }
+    let query = file_query(req.query ?? "")?
+    let path = workspace_path(ctx, query.path)?
+    if req.path == "/cowork/fs/list" { return list_directory(ctx, path, query.include_hidden)? }
+    let preview = req.path == "/cowork/fs/preview"
+    let limit = if preview { query.max_bytes } else { 256 * 1024 }
+    read_file(ctx, path, limit, preview)?
+}

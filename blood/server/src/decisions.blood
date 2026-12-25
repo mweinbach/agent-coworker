@@ -1,0 +1,96 @@
+/// Decisions belong to a single turn on the socket that started it. The transport matches
+/// the id before returning the result. Errors and cancellation never grant permission.
+namespace server
+
+pub shareable service Decisions {
+    fn ask(id: str, frame: str) -> Result<std.json.Value, str>;
+    fn stopped() -> bool;
+    fn notify(method: str, frame: str) -> bool;
+    fn stop_after_step();
+}
+
+/// One counter per turn, including requests made by tools running on other workers.
+pub layer Interactive(thread_id: str, turn_id: str): tool_core.Host needs { Decisions } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn before(_name: str) -> Result<(), str> {
+        if Decisions.stopped() { .Err(tool_core.ABORTED) } else { .Ok(()) }
+    }
+    fn cancelled() -> bool { Decisions.stopped() }
+    fn stop_after_step() { Decisions.stop_after_step() }
+    fn emit(_kind: str, _data: std.json.Value) {}
+
+    fn approve(request: tool_core.Approval) -> bool {
+        let id = "req_cmd_${turn_id}_${next.fetch_add(1, .SeqCst)}"
+        review(thread_id, turn_id, id, request, .Command)
+    }
+
+    fn approve_file(path: str, reason: Option<str>) -> bool {
+        if path.trim_view().is_empty() { return false }
+        let id = "req_file_${turn_id}_${next.fetch_add(1, .SeqCst)}"
+        review(thread_id, turn_id, id, tool_core.Approval {
+            command: "apply_patch $path", reason: (reason ?? "").trim(), cwd: "",
+            detail: .Some("Modify file $path"), category: .Some("filesystem"),
+        }, .File)
+    }
+
+    fn ask(questions: std.json.Value) -> Result<std.json.Value, str> {
+        ask_user(thread_id, turn_id, next, questions)
+    }
+}
+
+priv fn resolve_prompt(thread_id: str, id: str, response: protocol.ServerRequestResponse) -> bool needs { Decisions } {
+    let notice = protocol.Notice.ServerRequestResolved(protocol.ServerRequestResolvedNotice {
+        thread_id: thread_id.clone(), request_id: id.clone(), response: .Some(response.clone()),
+    })
+    Decisions.notify(notice.method(), protocol.announce(notice))
+}
+
+@derive(Copy)
+priv enum Review { File, Command }
+
+priv fn non_blank(value: Option<str>) -> Option<str> {
+    if value is .Some(s) && !s.trim_view().is_empty() { .Some(s.clone()) } else { .None }
+}
+
+priv fn review(thread_id: str, turn_id: str, id: str, request: tool_core.Approval, kind: Review) -> bool needs { Decisions } {
+    if Decisions.stopped() || request.command.trim_view().is_empty() { return false }
+    let reason = if request.reason == "sandbox_denied" && kind is .Command {
+        "sandbox_denied_escalation"
+    } else if request.reason.trim_view().is_empty() { "requires_manual_review" } else { request.reason.clone() }
+    let category: Option<protocol.ApprovalCategory> = match request.category {
+        .Some("filesystem") => .Some(.Filesystem)
+        .Some("network") => .Some(.Network)
+        _ => .None
+    }
+    let prompt = protocol.Ask.ItemCommandExecutionRequestApproval(protocol.ItemCommandExecutionRequestApprovalAsk {
+        thread_id: thread_id.clone(), turn_id: .Some(.Some(turn_id.clone())),
+        request_id: id.clone(), item_id: "commandExecution:$id",
+        command: request.command.clone(), reason, dangerous: kind is .Command,
+        title: non_blank(request.title), detail: non_blank(request.detail), category,
+    })
+    let frame = protocol.request(.Text(id.clone()), prompt)
+    if frame.len() > 2_097_152 { return false }
+    let decision = Decisions.ask(id, frame)
+    let approved = decision is .Ok(reply) && !Decisions.stopped() && accepts(reply)
+    resolve_prompt(thread_id, id, .Approval { approved }) && approved && !Decisions.stopped()
+}
+
+/// The documented boolean forms and the Rust decision aliases. A session choice applies to
+/// this call alone. Every field present must agree, so an explicit denial always wins.
+priv fn accepts(reply: std.json.Value) -> bool {
+    if reply is .Bool { value } { return value }
+    let .Object { keys, values } = reply else { return false }
+    if keys.len() < 1 || keys.len() > 2 || (try tool_core.check_shape(reply)).is_err() { return false }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "approved" => if values[i].as_bool() != .Some(true) { return false }
+            "decision" => match values[i].as_str() {
+                .Some("accept" | "acceptForSession" | "approve" | "approved") => {}
+                _ => return false
+            }
+            _ => return false
+        }
+    }
+    true
+}

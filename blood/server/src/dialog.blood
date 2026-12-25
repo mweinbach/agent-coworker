@@ -1,0 +1,105 @@
+/// A host request contains up to four questions. Each RPC carries exactly one. Collect
+/// answers locally so the client cannot choose another question's destination.
+namespace server
+
+priv const SKIPPED: str = "[skipped]"
+priv const DISMISSED: str = "The question was dismissed."
+
+@derive(wire.Json)
+priv struct QuestionSet {
+    @wire.Json(min_items: 1, max_items: 4) questions: Vec<UserQuestion>,
+}
+
+@derive(wire.Json)
+priv struct UserQuestion {
+    @wire.Json(non_empty, max: 16384) id: str,
+    @wire.Json(non_empty, max: 16384) question: str,
+    @wire.Json(optional) header: Option<str>,
+    @wire.Json(optional) is_other: Option<bool>,
+    @wire.Json(optional) is_secret: Option<bool>,
+    @wire.Json(optional, max_items: 64) options: Option<Vec<UserChoice>>,
+}
+
+@derive(wire.Json)
+priv struct UserChoice {
+    @wire.Json(non_empty, max: 1024) label: str,
+    @wire.Json(optional) description: Option<str>,
+}
+
+/// Validate the whole group before emitting the first prompt. The current RPC has no
+/// private input control, so never project a secret question onto a plain text field.
+priv fn ask_user(thread_id: str, turn_id: str, next: std.sync.Atomic<u64>, request: std.json.Value)
+    -> Result<std.json.Value, str> needs { Decisions } {
+    if Decisions.stopped() { return .Err(tool_core.ABORTED) }
+    let invalid = "Invalid question."
+    if (try tool_core.check_shape(request)).is_err() { return .Err(invalid) }
+    let group = wire.decode<QuestionSet>(request) catch { wire.Invalid { .. } => return .Err(invalid) }
+    let seen = std.BTreeMap.new<str, bool>()
+    for q in group.questions {
+        if q.is_secret == .Some(true) || seen.contains(q.id) { return .Err(invalid) }
+        seen.insert(q.id.clone(), true)
+    }
+    let answers = std.json.object()
+    let skipped = true
+    for q in group.questions {
+        if Decisions.stopped() { return .Err(tool_core.ABORTED) }
+        let id = "req_ask_${turn_id}_${next.fetch_add(1, .SeqCst)}"
+        let options: Option<Vec<str>> = if q.options is .Some(items) { .Some([item.label.clone() for item in items]) } else { .None }
+        let prompt = protocol.Ask.ItemToolRequestUserInput(protocol.ItemToolRequestUserInputAsk {
+            thread_id: thread_id.clone(), turn_id: .Some(.Some(turn_id.clone())),
+            request_id: id.clone(), item_id: "requestUserInput:$id", question: q.question.clone(), options,
+        })
+        let reply = Decisions.ask(id, protocol.request(.Text(id.clone()), prompt))
+        let answer: Option<str> = if reply is .Ok(result) && !Decisions.stopped() { read_answer(result, q.id) } else { .None }
+        let sent = resolve_prompt(thread_id, id, .Ask { answer: answer.clone() ?? SKIPPED })
+        if !sent || Decisions.stopped() { return .Err(tool_core.ABORTED) }
+        let .Some(text) = answer else { return .Err(DISMISSED) }
+        if text != SKIPPED { skipped = false }
+        answers.push(q.id, loose.text(text))
+    }
+    .Ok(loose.object([("answers", answers.finish()), ("skipped", loose.flag(skipped))]))
+}
+
+/// Accept the single-question forms used by the clients. A structured reply must have
+/// exactly one answer for the current question. Never guess from the first key of a map.
+priv fn read_answer(result: std.json.Value, key: str) -> Option<str> {
+    if (try tool_core.check_shape(result)).is_err() { return .None }
+    let text = if result is .Object { keys, .. } {
+        let count = keys.len()
+        if result.get_view("skipped") is .Some(s) {
+            let .Some(skip) = s.as_bool() else { return .None }
+            if skip { return .Some(SKIPPED) }
+            count -= 1
+        }
+        if count != 1 { return .None }
+        if result.get_view("answer") is .Some(a) { a.as_str()? }
+        else if result.get_view("content") is .Some(parts) { content_answer(parts)? }
+        else if result.get_view("answers") is .Some(group) { keyed_answer(group, key)? }
+        else { return .None }
+    } else { result.as_str()? }
+    if text.len() > 65_536 || text.trim_view().is_empty() { return .None }
+    .Some(text)
+}
+
+priv fn keyed_answer(group: std.json.Value, key: str) -> Option<str> {
+    let .Object { keys, values } = group else { return .None }
+    if keys.len() != 1 || keys[0] != key { return .None }
+    let value = values[0]
+    if value is .Str { value: s } { return .Some(s.clone()) }
+    if value is .List { items } && items.len() == 1 { return items[0].as_str() }
+    if value is .Object { keys: fields, values: lists } && fields.len() == 1 && fields[0] == "answers" &&
+       lists[0] is .List { items } && items.len() == 1 { return items[0].as_str() }
+    .None
+}
+
+priv fn content_answer(content: std.json.Value) -> Option<str> {
+    let .List { items } = content else { return .None }
+    if items.len() > 64 { return .None }
+    let lines: Vec<str> = []
+    for i in 0..items.len() {
+        if !(loose.string_at(items[i], "type") is .Some("text" | "inputText")) { return .None }
+        let text = loose.string_at(items[i], "text")?
+        if !text.is_empty() { lines.push(text) }
+    }
+    .Some(std.text.join(lines, "\n").trim())
+}

@@ -9,7 +9,7 @@ fn pdf_screen(s: State, mut v: ui.View<Msg>, p: Paint) {
     v.col("pdf",ui.Box { h: .Fill }) { mut v =>
         pdf_toolbar(d,mut v,p)
         hairline(mut v,"bar-line",p)
-        if d.find is .Some(find) { pdf_find_bar(find,mut v,p) }
+        if d.find is .Some(find) { search_bar(mut v,p,(find.words.clone(),find.count()),!find.found.is_empty(),FindSteps { next: .Pdf(.Find(.Next)), previous: .Pdf(.Find(.Previous)), close: .Pdf(.Find(.Close)) }) { move words => .Pdf(.Words(words)) } }
         if d.is_editing || d.is_dirty() || d.is_stale || d.error != "" { pdf_edit_bar(d,mut v,p); hairline(mut v,"edit-line",p) }
         pdf_notices(d,mut v,p)
         if d.picked is .Some(picked) { if d.note(picked) is .Some(note) { pdf_note_bar(picked,note,mut v,p); hairline(mut v,"note-line",p) } }
@@ -39,24 +39,6 @@ priv fn pdf_toolbar(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {
         v.button_box("zoom",words,.Fixed { pt: 50.0 },.Fixed { pt: CONTROL },style,.Pdf(.Fit))
         glyph_if(mut v,p,d.can_zoom(true),"in","zoom-in","Zoom in",.Pdf(.ZoomStep(true)))
     }
-}
-
-priv fn pdf_find_bar(find: PdfFind, mut v: ui.View<Msg>, p: Paint) {
-    v.row("find-bar",ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-        let spec = field_style(mut v,p,find.words == "")
-        v.col("box",ui.Box { max_w: 340.0 }) { mut v =>
-            v.field("words","Find in document…",find.words,spec) { move value => .Pdf(.Words(move value)) }
-            v.on_key(.Enter,ui.Mods {},.Pdf(.Find(.Next)))
-            v.on_key(.Enter,ui.Mods { shift: true },.Pdf(.Find(.Previous)))
-            v.on_key(.Escape,ui.Mods {},.Pdf(.Find(.Close)))
-        }
-        caption(mut v,"count",find.count(),p.dim,13.0,0,false)
-        let has = !find.found.is_empty()
-        glyph_if(mut v,p,has,"previous","chevron-up","Previous match",.Pdf(.Find(.Previous)))
-        glyph_if(mut v,p,has,"next","chevron-down","Next match",.Pdf(.Find(.Next)))
-        glyph(mut v,p,"close","x","Close find bar",false,.Pdf(.Find(.Close)))
-    }
-    hairline(mut v,"find-line",p)
 }
 
 priv fn pdf_edit_bar(d: PdfDoc, mut v: ui.View<Msg>, p: Paint) {

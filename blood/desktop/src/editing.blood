@@ -147,6 +147,12 @@ fn State.write_copy(mut s: State, stamp: u64, move ready: Document) needs { std.
 fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
     if s.word_shows() { word_screen(s,mut v,p); return }
     if s.pdf_open() { pdf_screen(s,mut v,p); return }
+    if s.text_open() { text_screen(s,mut v,p); return }
+    if s.preview.kind is .Picture { picture_screen(s,mut v,p); return }
+    if s.preview.kind is .Unknown {
+        v.col("preview",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v => paragraph(mut v,"note","Binary file preview is not supported inline. Use Open in default app.",p.dim,15.0) }
+        return
+    }
     let d = s.preview
     let room = s.file_width(v.vp().w)
     let compact = room < 616.0
@@ -175,8 +181,6 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
                     action(mut v,p,"layout",label,.Soft,.PagePreview)
                 }
                 if !compact { line(mut v,"Select a block or cell to edit",p.dim,12.0) }
-            } else if d.kind is .Plain | .Markdown {
-                field(mut v,p,"filter","Find in preview",s.query,.Find)
             }
             v.space()
             glyph(mut v,p,"less","minus","Zoom out",false,.Zoom(-10))
@@ -202,34 +206,9 @@ fn document_view(s: State, mut v: ui.View<Msg>, p: Paint) {
         let scale = d.zoom.to_f32() / 100.0
         v.scroll("doc",ui.Box { h: .Fill, gap: 8.0, style: bg, pad: ui.Insets.all(18.0) }) { mut v =>
             match d.kind {
-                .Picture => {
-                    if d.image_id.is_none() { line(mut v,"Preparing image…",p.dim) }
-                    else {
-                        let w = std.num.max(1.0,std.num.min(d.width.to_f32()*scale, room - 72.0))
-                        let h = d.height.to_f32() * w / std.num.max(1.0,d.width.to_f32())
-                        v.image("picture",ui.Size { w, h },d.image_id)
-                    }
-                }
                 .Word | .Deck => pages(d,mut v,p,scale)
                 .Grid => cells(d,mut v,p,scale,room)
-                .Markdown => {
-                    for i in 0..std.num.min(192,d.blocks.len()) {
-                        v.col_ix(i,ui.Box { gap: 8.0, max_w: 900.0 }) { mut v => render_block(d.blocks[i],mut v,p) }
-                    }
-                }
-                .Plain => {
-                    let q = s.query.value.lower()
-                    let lines = d.body.splitn("\n",1601)
-                    if q != "" { line(mut v,"Filtering the preview…",p.dim,12.0) }
-                    for i in 0..std.num.min(1600, lines.len()) {
-                        if q != "" && !lines[i].lower().contains(q) { continue }
-                        v.row_ix(i,ui.Box { gap: 8.0 }) { mut v =>
-                            line(mut v,"${i+1}",p.faint,12.0,2)
-                            paragraph(mut v,"line",shorten(lines[i],2048),p.text,14.0*scale,2)
-                        }
-                    }
-                }
-                .Unknown | .Pdf => line(mut v,"No native preview for this file",p.dim,16.0)
+                _ => {}
             }
         }
     }

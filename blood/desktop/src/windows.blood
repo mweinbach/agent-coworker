@@ -294,7 +294,7 @@ fn AllWindows.pause(d: AllWindows) -> u64 {
 }
 
 priv fn State.pause(s: State) -> u64 {
-    if s.pdf.is_busy() { 8 }
+    if s.pdf.is_busy() || s.text_is_busy() { 8 }
     else if s.word.has_work || s.word_busy() || s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() { 24 }
     else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 }
 }

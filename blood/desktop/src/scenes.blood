@@ -118,7 +118,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES,WORD_SCENES,PDF_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES,WORD_SCENES,PDF_SCENES,TEXT_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -202,6 +202,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
         if !sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return 2 }
         defer sh.close()
         let _ = sh.font(FACE_DISPLAY,display_font(),0)
+        let _ = sh.font(FACE_SLANT,slant_font(),0)
         let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         s.images(mut sh)
@@ -209,6 +210,12 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
             if provide { system_fonts.Files } { s.word_scene_step(w,1.0) } { s.word_upload(mut sh); w.invalidate() }
+            for _ in 0..12 {
+                let is_changed = s.text_scene_step(sel.scene,w)
+                if !s.text_in_window(mut sh,w) && !is_changed { break }
+                w.invalidate()
+                let _ = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
+            }
             while provide { system_fonts.Files } { pdf.step(mut s,sel.scene,w,1.0,installed) } {
                 let _ = s.pdf_in_window(mut sh,w)
                 w.invalidate()
@@ -330,7 +337,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
     if s.desktop_page_scene(name) || s.shell_scene(name) { return s }
     provide { drawing_fonts.FontFiles.Nothing } { if s.word_scene(name,[],ui.Size { w: 1200.0, h: 800.0 }) { return s } }
-    if s.pdf_scene(name) { return s }
+    if s.pdf_scene(name) || s.text_scene(name) { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -598,7 +605,7 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
     std.sys.Stdio.eprintln("400 messages · 120 frames · 0 idle commits  p50 ${elapsed[60] / 1000} µs  p95 ${elapsed[114] / 1000} µs  p99 ${elapsed[118] / 1000} µs  nodes ${w.node_count()}")
     0
 }
-priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
+fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
     provide { SafeSvg } {
         let jobs = std.mem.take(mut s.work)
         let guard = visualization.RunawayGuard.new()
@@ -607,9 +614,10 @@ priv fn State.resolve_fixture_jobs(mut s: State) needs { std.sys.Clock } {
                 .Word { stamp, read, is_new } => Completion.Word { stamp, is_new, result: open_word(read.clone(),[]) }
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
-                    let result = try inspect_asset(path,bytes.clone())
+                    let result = try document(path,bytes.clone())
                     Completion.Document { stamp, result }
                 }
+                .TextPicture { place, bytes } => Completion.TextPicture { place: place.clone(), shown: read_shown_picture(bytes,SHOT_SIDE) }
                 .Generate { stamp, source, dark, state, event } => {
                     let result = try evaluate_ui(source,dark,state,event,mut guard)
                     Completion.Generated { stamp, result }
@@ -654,7 +662,7 @@ test "real list scroll keeps a stable anchor as text streams and jumps to the ta
 
 /// Sample both responsive breakpoints offline. Each stage goes through the
 /// production renderer, native semantic projection and ordinary draw function.
-priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
     let count: u64 = 0
     let faults: u64 = 0
     for name in scene_names() {
@@ -667,7 +675,7 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             let pdf = PdfScene {}
             let settled = for _ in 0..30 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
-                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) }
+                let is_moved = provide { drawing_fonts.FontFiles.Nothing } { state.word_scene_step(w,1.0) || pdf.step(mut state,name,w,1.0,[]) } || state.text_scene_step(name,w)
                 if !state.feed.measured(w) && !is_moved { break true }
                 w.invalidate()
             } else { false }

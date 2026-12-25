@@ -221,13 +221,14 @@ priv fn AllWindows.look_after(mut d: AllWindows, mut r: ui.app.Runner<u64,Msg>) 
 priv fn State.look_after(mut s: State, id: u64, now: u64, mut r: ui.app.Runner<u64,Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
     let dirty = s.tick(now)
     s.feed.settle()
-    let wants = s.word_waits() || s.pdf_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || (!s.feed.rows.is_empty() && s.screen is .Chat)
+    let wants = s.word_waits() || s.pdf_waits() || s.text_waits() || s.paste_requested || s.copy_request.is_some() || s.has_images() || s.remote.needs_image() || s.chrome.scale != s.chrome.scale_now || (!s.feed.rows.is_empty() && s.screen is .Chat)
     if !wants { return dirty }
     let .Some(i) = r.find_slot(id) else { return dirty }
     let .Some(slot) = r.take_slot(i) else { return dirty }
     if s.clipboard(mut slot.sh) { dirty = true }
     if s.word_in_window(mut slot.sh,slot.session.scene) { dirty = true }
     if s.pdf_in_window(mut slot.sh,slot.session.scene) { dirty = true }
+    if s.text_in_window(mut slot.sh,slot.session.scene) { dirty = true }
     s.images(mut slot.sh)
     s.remote.update_image(mut slot.sh)
     if s.feed.measured(slot.session.scene) { dirty = true }

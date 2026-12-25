@@ -95,6 +95,7 @@ fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
         if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
         return
     }
+    if q.method == SHOT_METHOD { s.got_shot(q,status,move body); return }
     if q.method == "fs/list" { s.got_folder(q,status,move body); return }
     if q.method != "fs/preview" || q.stamp != s.browser.stamp { return }
     s.browser.busy = false

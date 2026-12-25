@@ -197,6 +197,8 @@ fn State.file_arrived(mut s: State, move d: Document) {
         if s.preview.dirty || s.saving.is_some() || s.preview.layout.is_some() { return }
         d.page = std.num.min(s.preview.page,d.pages.saturating_sub(1))
         d.zoom = s.preview.zoom
+        d.look = s.preview.look
+        d.text.keep_place(s.preview.text)
         d.top_row = s.preview.top_row
         d.left_column = s.preview.left_column
         s.preview = move d

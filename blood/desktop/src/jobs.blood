@@ -7,6 +7,7 @@ enum Work {
     Word { stamp: u64, read: WordRead, is_new: bool },
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
+    TextPicture { place: str, bytes: Vec<u8> },
     Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
 }
 
@@ -21,10 +22,11 @@ enum Completion {
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
     Generated { stamp: u64, result: Result<Widget,FileError> },
+    TextPicture { place: str, shown: Option<ShownPicture> },
 }
 
 fn Completion.stamp(c: Completion) -> u64 {
-    match c { .Word { stamp, .. } | .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp, .Pdf { doc, .. } => doc }
+    match c { .Word { stamp, .. } | .Page { stamp, .. } | .Exported { stamp, .. } | .Document { stamp, .. } | .Generated { stamp, .. } => stamp, .Pdf { doc, .. } => doc, .TextPicture { .. } => 0 }
 }
 
 /// The open PDF waits in `desks` between two connections, for the worker of the next one.
@@ -56,9 +58,10 @@ fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Com
                     }
                     .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                     .Inspect { stamp, path, bytes } => {
-                        let result = try inspect_asset(path,move bytes)
+                        let result = try document(path,move bytes)
                         Completion.Document { stamp, result }
                     }
+                    .TextPicture { place, bytes } => Completion.TextPicture { shown: read_shown_picture(bytes.view_of(),SHOT_SIDE), place }
                     .Generate { stamp, source, dark, state, event } => {
                         let result = try evaluate_ui(source,dark,state,event,mut guard)
                         Completion.Generated { stamp, result }
@@ -75,6 +78,7 @@ fn State.accept_job(mut s: State, move job: Completion) {
     match move job {
         .Pdf { doc, answer } => s.pdf_answer(doc,move answer)
         .Word { stamp, is_new, result } => s.word_ready(stamp,is_new,move result)
+        .TextPicture { place, shown } => s.shot_ready(place,move shown)
         .Page { stamp, result } => s.preview.receive_page(stamp,move result)
         .Document { stamp, result } => {
             if stamp != s.browser.stamp { return }
@@ -114,6 +118,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
             .Word { .. } => { s.browser.busy = false; s.word.file.asked = .None; s.error = "A previous file is still opening. Try again." }
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
+            .TextPicture { place, .. } => s.forget_shot(place)
             .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
         }
     }
@@ -128,12 +133,6 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
 /// CPU images live on the worker. Only the host thread may upload or drop a
 /// texture. The headless and interactive paths call this same function.
 fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
-    if s.preview.vector is .Some(pic) {
-        let image = win.replace_image(s.texture,pic.rgba.view_of(),pic.width.to_u64(),pic.height.to_u64())
-        if image.is_none() { s.error = "Could not upload the vector preview." }
-        else { s.preview.image_id = image; s.texture = image }
-        s.preview.vector = .None
-    }
     if s.preview.image is .Some(pic) {
         let image = win.replace_image(s.texture,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
         if image.is_none() && s.preview.layout.is_some() { s.preview.page_error("The window couldn't display this page.") }
@@ -154,6 +153,6 @@ fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
 }
 
 fn State.has_images(s: State) -> bool {
-    s.preview.vector.is_some() || s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
+    s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
         || (s.widget.image_id.is_none() && !s.generated_texture.is_none())
 }

@@ -29,11 +29,11 @@ struct Document {
     picked: Option<u64> = .None,
     dirty: bool = false,
     body: str = "",
-    blocks: Vec<Block> = [],
     note: str = "",
-    vector: Option<visualization.RenderedSvg> = .None,
     image: Option<image.Image> = .None,
     image_id: ui.ImageId = ui.ImageId.none(),
+    text: TextPane = TextPane {},
+    look: PictureLook = PictureLook {},
     width: u32 = 0, height: u32 = 0,
 }
 
@@ -102,20 +102,11 @@ fn document(path: str, move bytes: Vec<u8>) -> Document fails { FileError } {
             }
             d.pages = std.num.max(1,d.tabs.len())
         }
-        .Picture => {
-            let picture = image.decode(bytes.view_of(),image.Caps { max_pixels: 5_000_000, max_chunks: 8192 }) catch {
-                _ => fail FileError { message: "Cannot decode this image within the pixel budget." }
-            }
-            d.width = picture.w
-            d.height = picture.h
-            d.image = .Some(move picture)
-        }
+        .Picture => return picture_document(path,bytes.view_of())?
         .Markdown | .Plain => {
             let source = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => { d.kind = .Unknown; "" } }
             if source.contains("\u{0}") { d.kind = .Unknown }
-            if d.kind != .Unknown { d.body = shorten(source, 256 * 1024) }
-            if source.len() > 262144 { d.note = "Showing the first 256 KiB." }
-            if d.kind is .Markdown { d.blocks = rich_text(d.body) }
+            if d.kind != .Unknown { d.text = TextPane.new(path,source) }
         }
         .Unknown | .Pdf => {}
     }
@@ -213,11 +204,3 @@ priv fn Document.read_table(mut d: Document, bytes: [u8]) fails { FileError } {
 }
 
 fn file_extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
-
-fn inspect_asset(path: str, move bytes: Vec<u8>) -> Document needs { visualization.SvgRasterizer } fails { FileError } {
-    if file_extension(path) != "svg" { return document(path,move bytes)? }
-    if bytes.len() > 65536 { fail FileError { message: "SVG preview is limited to 64 KiB." } }
-    let src = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => fail FileError { message: "Invalid SVG text." } }
-    let pic = visualization.rasterize_rgba(src) catch { e => fail FileError { message: shorten(e.message,160) } }
-    Document { path: path.clone(), kind: .Picture, width: pic.width, height: pic.height, vector: .Some(move pic) }
-}

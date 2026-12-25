@@ -91,7 +91,7 @@ priv fn bar_item(s: State, d: WordDoc, mut v: ui.View<Msg>, p: Paint, item: BarI
         .Insert => {
             glyph_popup(mut v,p,"insert","plus","Insert",s.popup.key is "word-insert" | "word-sizes") { at => Popup { key: "word-insert", at, items: insert_rows(at) } }
         }
-        .Table => left_menu(mut v,p,s,"table","table","Table") { table_rows(false) }
+        .Table => left_menu(mut v,p,s,"table","word-table","Table") { table_rows(false) }
         .Review => left_menu(mut v,p,s,"review","word-review","Review") { review_rows(d) }
         .Notes => tool(mut v,p,"notes","message-square","Comments and changes",d.shows_notes(),.Notes)
         .Find => tool(mut v,p,"find","search","Find and replace",d.find.is_some(),.Find(.Toggle))
@@ -193,11 +193,11 @@ priv fn keys(with: str, key: str) -> str {
 priv fn insert_rows(at: ui.Rect) -> Vec<MenuItem> {
     // The sizes for a table take the place of the menu, below the same button.
     [
-        MenuItem { label: "Table…", icon: "table", msg: .Popup(.Open(word_sizes(at))) }
-        MenuItem { label: "Picture…", icon: "image", msg: .Word(.ChoosePicture) }
+        MenuItem { label: "Table…", icon: "word-table", msg: .Popup(.Open(word_sizes(at))) }
+        MenuItem { label: "Picture…", icon: "file-image", msg: .Word(.ChoosePicture) }
         MenuItem { label: "Link…", icon: "link", keys: keys("","K"), msg: .Word(.Link(.Open)) }
         MenuItem { label: "Comment", icon: "message-square", keys: keys("o","M"), msg: .Word(.Comment(.New)) }
-        MenuItem { label: "Page break", icon: "minus", keys: keys("","↩"), msg: .Word(.PageBreak), group: .Some("") }
+        MenuItem { label: "Page break", icon: "word-break", keys: keys("","↩"), msg: .Word(.PageBreak), group: .Some("") }
     ]
 }
 

@@ -204,7 +204,9 @@ const OWN = {
 
 /** The Rust Word editor's own drawing for its changes, on the grid of Lucide. */
 const WORD = {
+  "word-break": ["M6 3v5h12V3M6 21v-5h12v5M3 12h3M10 12h4M18 12h3"],
   "word-review": ["M4 6h10M4 11h6M4 16h5M13 19l1-3.5L20.5 9 23 11.5 16.5 18z"],
+  "word-table": ["M4 5h16v14H4zM4 10h16M4 14.5h16M10 10v9M15 10v9"],
 };
 
 /** The elements of an SVG body in the form Lucide lists them. */

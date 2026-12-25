@@ -34,7 +34,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
 | 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Done. Live sessions follow in step 8 | 48,000 |
-| 8 | `cowork-harness`, `cowork-server`. Started. Step 8b adds live turn controls and crash recovery | 183,400 |
+| 8 | `cowork-harness`, `cowork-server`. Started. Step 8c adds replay, workspace snapshots and session settings | 183,400 |
 | 9 | `cowork-cli`, `cowork-release` | 7,500 |
 | 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest, except the Office editors, which need 7b | 257,100 |
 
@@ -353,11 +353,18 @@ The 61 built-in entries include separate thread operations and both memory confi
 **8b. Live decisions, interruption and restart.**
 
 - The socket owner reads RPC requests, replies and control frames while a worker runs the model and tools. The worker sends tool requests to the initiating socket. Only a matching response on that socket resolves them. Normal file changes need an explicit affirmative decision for each call. A question can have several parts. The server refuses secret questions until there is a private client control.
-- An initialized peer can send `turn/interrupt` with a thread id and an optional turn id. A stale, repeated or idle interrupt returns `interrupted: false`. The owner cancels the worker and any open question before saving the terminal state. Disconnect has the same effect. The terminal event goes to the initiating socket. There is no broadcast, resume subscription or child session tree yet.
+- An initialized peer can send `turn/interrupt` with a thread id and an optional turn id. A stale, repeated or idle interrupt returns `interrupted: false`. The owner cancels the worker and any open question before saving the terminal state. Disconnect has the same effect. The initiating socket owns the pending request. Step 8c also sends turn events to subscribers.
 - Each development home admits a single writer process. Before listening it closes interrupted Blood claims in the current workspace, retaining their ids and receipts. A retry reads the resulting turn. It never repeats a tool for recovery. A previous external effect can survive a crash. The server cannot undo that effect or reconstruct model output that never committed. A normal tool completion updates the same item in saved history as in the live event stream.
 - Authenticated workspace HTTP calls support list, read, preview and create-directory. The development server accepts one workspace. The browser cannot use a path argument or an arbitrary parent component to select another root. See the [local server instructions](../blood/README.md#try-the-local-server) for the supported integration cases.
 
-**Next.** Add journal subscriptions and reattachment, context management, provider settings and sign-in routes, the other tool hosts and child sessions. Finish the workspace, filesystem and browser routes. Exercise the desktop and mobile clients. Keep durable Task mode out of the port.
+**8c. Reconnect, read history and configure a local session.**
+
+- `storage` saves each turn claim and its start notice in one SQLite transaction. Completion and crash recovery save the final status and notice together. Streamed item changes and resolved decisions go into the per-thread journal before delivery. A retry uses the stored receipt and adds no duplicate notices.
+- `harness` reads the thread, its projected feed, journal tail and replay health. `thread/hydrate` can project only the turns affected after a cursor. The snapshot comes from committed history. `thread/resume` accepts a cursor for replay. If the cursor is ahead of the tail, or the journal cannot supply a contiguous suffix, reload a snapshot. The development build bounds each replay at 16 MiB. For a thread from the earlier build with no journal, the stored turns are still readable.
+- `server` keeps an independent cursor per socket and thread. Starting or resuming a thread follows it. Unsubscribing and muting affect only that socket. A reconnect can receive a decision receipt even if the cursor has passed that event. A pending question or approval stays on its original socket. HTTP has no live subscriptions. An owner disconnect interrupts the turn as in 8b.
+- `cowork/workspace/bootstrap`, `cowork/session/state/read`, the offline provider catalog, authentication methods and status routes work without a profile, SDK process or network probe. Session harness context, a loopback OpenAI model and `maxSteps` persist and affect subsequent runs. Changing them mid-turn fails. Credentials stay outside this server. The [development instructions](../blood/README.md#try-the-local-server) cover local verification.
+
+**Next.** Connect the sign-in and provider runtimes, the remaining tool hosts and child sessions. Add multi-client decision handoff, finish filesystem, workspace and browser routes, then exercise the desktop and mobile clients. Keep durable Task mode out of the port.
 
 This is where Blood takes over. We build a complete Blood `cowork-server` from the packages in steps 2 to 7 and swap the whole program.
 

@@ -1,5 +1,6 @@
 /// A session as `sessions.db` holds it: a row in `sessions`, one in `session_state`, and an event for
-/// each save.
+/// each save. A local writer can couple lifecycle notices to the revision check in the
+/// same transaction. The resulting journal rows use the existing Rust format.
 namespace storage
 
 @derive(Copy, Eq, Show, wire.Json)
@@ -73,6 +74,8 @@ pub struct SessionChange {
     pub event_ts: Option<str> = .None,
     pub direction: str = "system",
     pub payload: Option<std.json.Value> = .None,
+    /// Publish lifecycle events in the same commit as the change of turn ownership.
+    pub journal: Vec<JournalEvent> = [],
     pub data: SessionData,
 }
 
@@ -159,6 +162,15 @@ priv fn save_change(
     write_session(mut tx, id, data, revision)?
     add_event(mut tx, id, revision, change.event_ts ?? data.updated_at, change.direction, change.event_type,
         change.payload ?? std.json.object().finish())?
+    if !change.journal.is_empty() {
+        for event in change.journal {
+            if event.thread_id != id { fail Error.Validation { field: "journal", message: "Journal belongs to another session." } }
+        }
+        let seqs = append(mut tx, change.journal)?
+        if seqs.any({ it => it.is_none() }) {
+            fail Error.Conflict { message: "Thread deleted during session save." }
+        }
+    }
     if (data.execution_state ?? .Completed).needs_owner() {
         upsert(mut tx, "session_execution_leases", ["session_id"], [], [
             ("session_id", text(id)),

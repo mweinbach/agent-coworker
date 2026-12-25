@@ -235,3 +235,34 @@ test "stored messages may nest deeper than usual, but not without end" {
         }
     }
 }
+
+test "a rejected revision or lifecycle write cannot publish half a turn" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-atomic-turn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let claim = change("s", sample("one"))
+        claim.journal = [JournalEvent { thread_id: "s", ts: T0, event_type: "turn/started", payload: parsed("{}") }]
+        assert db.save_session(claim,.Some(0))? == .Some(1)
+        assert db.journal_tail("s")? == 1
+        let stale = try { let _ = db.save_session(claim,.Some(0))?; false } catch {
+            Error.Conflict { .. } => true,
+            _ => ?,
+        }
+        assert stale && db.journal_tail("s")? == 1
+        let terminal = change("s", sample("two"))
+        terminal.journal = [JournalEvent { thread_id: "s", ts: T0, event_type: "turn/completed", payload: parsed("{}") }]
+        exec(mut db,"CREATE TRIGGER block_terminal BEFORE INSERT ON thread_journal_events BEGIN SELECT RAISE(ABORT,'failed'); END")?
+        let blocked = try { let _ = db.save_session(terminal,.Some(1))?; false } catch {
+            bsqlite.Error.Constraint => true,
+            _ => ?,
+        }
+        assert blocked
+        assert db.journal_tail("s")? == 1
+        assert db.session("s")? is .Some(row) && row.revision == 1 && row.data.title == "one"
+        exec(mut db,"DROP TRIGGER block_terminal")?
+        assert db.save_session(terminal,.Some(1))? == .Some(2)
+        assert db.journal_tail("s")? == 2
+    }
+}

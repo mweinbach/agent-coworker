@@ -88,6 +88,8 @@ pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails {
         endpoint: inference.Endpoint.of(spec,.Some(url.clone()),model),
     }
     let history = j.history()?
+    let prompt = system_prompt(j.record.data)?
+    let rounds = max_steps(j.record.data)?
     let sink = std.sync.Shared.new_mutex<Collected>(Collected { project: inference.TurnProjector.new(j.record.session_id,j.id) })
     defer dispose(move sink)
     let result = tools.with_turn<Result<Finished,protocol.Fault>>(setup) { turn =>
@@ -103,18 +105,18 @@ pub fn run(home: Home, j: Job) -> Completion needs { Runtime, Delivery } fails {
         // Validate every id in a batch before executing any of its calls. Bound the encoded
         // conversation, including file contents that need to go back to the model.
         let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
-        let budget: u64 = 16_777_216
+        let budget: u64 = 16_777_216 - prompt.len()
         for entry in messages {
             let size = wire.encode<inference.Message>(entry).len()
             if size > budget { return .Err(invalid("Conversation too large.")) }
             budget -= size
         }
-        for round in 1..17 {
+        for round in 1..(rounds+1) {
             if tool_core.Host.cancelled() { return .Err(invalid("Turn interrupted.")) }
             let request = inference.StepRequest {
                 model: model.clone(), turn_id: j.id.clone(), base_url: .Some(url.clone()), api_key: .Some("offline-loopback"),
                 messages: messages.clone(), continuation: continuation.clone(), policy: inference.RequestPolicy { max_attempts: 1 },
-                system_prompt: "You are Cowork. Work only in the user's current project.",
+                system_prompt: prompt.clone(),
             }
             turn.attach(mut request)
             let response = provide { Events(sink.share()) } {

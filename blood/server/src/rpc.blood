@@ -3,6 +3,8 @@
 namespace server
 
 struct Peer {
+    watches: Vec<Cursor> = [],
+    seen: u64 = 0,
     pending: Option<harness.Job> = .None,
     active: Option<str> = .None,
     waiting: Option<str> = .None,
@@ -73,12 +75,32 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
                 if !work.replay {
                     // Publish the id before acknowledging it, even to a different peer.
                     clients.live.insert(p.thread_id.clone(),Active { id: work.id.clone() })
+                    clients.generation += 1
+                    if !peer.watches.any({ w => w.thread == p.thread_id }) { peer.watches.push(Cursor { thread: p.thread_id.clone(), after: 0 }) }
                     peer.pending = .Some(work)
                 }
                 return [result]
             }
+            if typed is .ThreadUnsubscribe(p) {
+                return detach(mut peer,id,p.thread_id,clients)
+            }
+            let offline = provider_route(home,typed,harness.workspace_session_id(home)) catch {
+                e => return [protocol.refuse(.Some(id.clone()),e)]
+            }
+            if offline is .Some(value) { return [protocol.answer(id,value)] }
             match (try harness.route(home,typed)) {
-                .Ok(answer) => [protocol.answer(id,answer)]
+                .Ok(answer) => {
+                    let out = [protocol.answer(id,answer)]
+                    if peer.http { return out }
+                    if answer is .ThreadResume(ready) && typed is .ThreadResume(args) {
+                        return attach(home,mut peer,id,ready,args)
+                    }
+                    if answer is .ThreadStart(started) {
+                        follow(mut peer,started.thread.id,started.thread.last_event_seq)
+                        if !suppressed(peer,"thread/started") { out.push(protocol.announce(.ThreadStarted(started.clone()))) }
+                    }
+                    out
+                }
                 .Err(e) => [protocol.refuse(.Some(id.clone()),e)]
             }
         }
@@ -95,6 +117,7 @@ fn dispatch(home: harness.Home, mut peer: Peer, raw: str, mut clients: Clients) 
 /// Stickiness is local to this process. A socket owns its Peer on the stack and never uses
 /// a client-chosen HTTP id. Refuse a new id if every slot is in use.
 struct Clients {
+    generation: u64 = 0,
     live: std.BTreeMap<str,Active> = std.BTreeMap.new(),
     peers: std.BTreeMap<str, Peer> = std.BTreeMap.new(),
 }

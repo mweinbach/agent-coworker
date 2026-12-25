@@ -1,0 +1,101 @@
+/// Offline provider settings for the loopback server. A refresh can only rebuild the answer
+/// from bundled metadata. These reads have no filesystem, environment, process or network effects.
+namespace server
+
+fn provider_route(home: harness.Home, request: protocol.Request, id: str) -> Option<protocol.Reply> needs { std.sys.Clock } fails { protocol.Fault } {
+    match request {
+        .ProviderCatalogRead(p) => {
+            harness.check_scope(home, p.cwd)?
+            let event = offline_catalog(home, provider_specs()?)?
+            event.session_id = .Some(id.clone())
+            .Some(.ProviderCatalogRead(protocol.ProviderCatalogResult { event }))
+        }
+        .ProviderAuthMethodsRead(p) => {
+            harness.check_scope(home, p.cwd)?
+            let event = protocol.ProviderAuthMethodsEvent { session_id: .Some(id.clone()), methods: sign_in.all_methods(provider_specs()?) }
+            .Some(.ProviderAuthMethodsRead(protocol.ProviderAuthMethodsReadResult { event }))
+        }
+        .ProviderStatusRefresh(p) => {
+            harness.check_scope(home, p.cwd)?
+            let facts = sign_in.Facts {
+                saved: config.ConnectionStore.empty(), checked_at: config.now_iso(),
+                lmstudio: .Failed { message: "LM Studio is unavailable on the offline server." },
+            }
+            let event = protocol.ProviderStatusEvent { session_id: .Some(id.clone()), providers: sign_in.statuses(provider_specs()?, facts) }
+            .Some(.ProviderStatusRefresh(protocol.ProviderStatusRefreshResult { event }))
+        }
+        .ProviderCodexAppServerStatus(p) => {
+            harness.check_scope(home, p.cwd)?
+            .Some(.ProviderCodexAppServerStatus(protocol.StatusResult { status: offline_runtime() }))
+        }
+        .ProviderRuntimeStatus(p) => {
+            harness.check_scope(home, p.cwd)?
+            if !(p.provider is .CodexCli | .ClaudeSdk | .AntigravityAcp) {
+                fail harness.invalid("This provider does not use a managed runtime.")
+            }
+            .Some(.ProviderRuntimeStatus(protocol.ProviderStatusResult { provider: p.provider, status: offline_runtime() }))
+        }
+        .ProviderCapabilitiesCheck(p) => .Some(.ProviderCapabilitiesCheck(offline_capabilities(home, p)?))
+        _ => .None
+    }
+}
+
+priv fn provider_specs() -> config_core.ProviderSpecs fails { protocol.Fault } {
+    config_core.ProviderSpecs.bundled() catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Invalid bundled providers.") }
+}
+
+priv fn offline_catalog(home: harness.Home, specs: config_core.ProviderSpecs) -> protocol.ProviderCatalogEvent fails { protocol.Fault } {
+    let known = config_core.ModelsDevSnapshot.bundled() catch { _ => fail protocol.Fault.new(protocol.error_codes.INTERNAL_ERROR, "Invalid bundled models.") }
+    // The standalone server has no trusted config/models directory. Use the shipped defaults
+    // as the curated list and let models.dev supply their names, capabilities and successors.
+    let defaults: Vec<config.ModelOverlay> = []
+    for spec in specs.all() {
+        if spec.discovery == .Local { continue }
+        defaults.push(config.ModelOverlay {
+            id: spec.default_model.clone(), provider: spec.id, is_default: .Some(true), display_name: .None, knowledge_cutoff: .None,
+            supports_image_input: .None, prompt_template: .None, provider_options_defaults: .None, supported_reasoning_efforts: .None, models_dev_id: .None,
+        })
+    }
+    let registry = config.ModelRegistry.of_overlays(defaults, specs, known)
+    let all: Vec<protocol.CatalogProvider> = []
+    for spec in specs.all() {
+        let entry = model_catalog.Provider.of(specs, registry, spec.id).bundled(known)
+        entry.state = .Some(.Unreachable)
+        entry.message = .Some("Offline server. Live model discovery is unavailable.")
+        all.push(entry)
+    }
+    let event = model_catalog.whole_catalog(all, [])
+    model_catalog.prefer_model(mut event, home.provider, home.model)
+    event
+}
+
+priv fn offline_runtime() -> protocol.CodexStatus {
+    protocol.CodexStatus {
+        available: false, source: .Missing, command: .None, args: .None, version: .None, pinned_version: .None,
+        pin_matches_current: .None, managed_path: .None, message: "Provider runtimes are disabled on the offline server.",
+    }
+}
+
+/// Only static information. A client-supplied URL is classified as text and never contacted.
+priv fn offline_capabilities(home: harness.Home, p: protocol.ProviderCapabilitiesCheckParams) -> protocol.ProviderCapabilitiesCheckResult fails { protocol.Fault } {
+    harness.check_scope(home, p.cwd)?
+    if p.thread_id.is_some() { fail harness.invalid("Thread-specific capability checks are unavailable.") }
+    if p.provider is .Some(name) && name.len() > 64 { fail harness.invalid("Provider name too long.") }
+    if p.model is .Some(name) && name.len() > 512 { fail harness.invalid("Model name too long.") }
+    if p.base_url is .Some(url) && url.len() > 2048 { fail harness.invalid("Endpoint URL too long.") }
+    let specs = provider_specs()?
+    let provider = home.provider
+    if p.provider is .Some(name) && name.trim() != "" {
+        provider = protocol.ProviderId.parse(name) ?? fail harness.invalid("Unknown provider")
+    }
+    let spec = specs.of(provider)
+    let model = if p.model is .Some(m) && m.trim() != "" { m.trim() }
+        else if provider == home.provider { home.model.clone() }
+        else { spec.default_model.clone() }
+    let strategy = p.strategy ?? .Auto
+    let url = config_core.non_empty(p.base_url ?? "")
+    if url.is_none() && provider == home.provider { url = home.endpoint.clone() }
+    let endpoint = inference.Endpoint.of(spec, url, model)
+    let capabilities = inference.KnownEndpoints.new().report(endpoint, strategy, 0)
+    protocol.ProviderCapabilitiesCheckResult { provider: provider.text(), model, strategy, capabilities }
+}

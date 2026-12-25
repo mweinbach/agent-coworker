@@ -1,5 +1,7 @@
 /// A loopback-only development entry for the Blood server. No external listeners, saved tasks,
 /// credential discovery or implicit home directory. Only start this binary with an explicit root.
+/// Clients on one home use independent journal cursors. Only the initiating socket
+/// receives executable prompts. Provider metadata reads are local and never probe credentials.
 namespace server
 
 priv struct Args {
@@ -61,7 +63,9 @@ pub fn run(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, st
     let home = harness.Home { endpoint: local_endpoint(env.get("OPENAI_BASE_URL")), sandboxed_writes: args.yolo, root: dirs.root.clone(), cwd: workspace.clone(), provider: .Openai, model: "gpt-5.4" }
     // Recovery changes session revisions. A second server cannot declare the first one's
     // live work interrupted. SQLite releases this lock even on an abrupt process exit.
-    let owner = config.FileLock.acquire(home.root,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 0 }) catch {
+    // A supervisor can launch the replacement immediately after closing stdin. Allow
+    // the old socket pool to drain, still requiring exclusive ownership before recovery.
+    let owner = config.FileLock.acquire(home.root,config.file_lock_root(home.root),config.FileLockOptions { timeout_ms: 750 }) catch {
         config.Error.LockTimeout { .. } => { std.sys.Stdio.eprintln("This development home is already in use."); return 1 }
         _ => { std.sys.Stdio.eprintln("Could not lock the development home."); return 1 }
     }

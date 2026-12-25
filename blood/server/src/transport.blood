@@ -33,7 +33,7 @@ priv fn tokens(line: str, key: str) -> bool {
     false
 }
 
-priv fn send_text(c: model_http.Caller, data: str) -> bool needs { Socket } {
+fn send_text(c: model_http.Caller, data: str) -> bool needs { Socket } {
     c.frame(http.WS_OPCODE_TEXT, std.bytes.of_str(data))
 }
 
@@ -85,7 +85,8 @@ priv fn handle(mut c: model_http.Caller, port: u16, home: harness.Home, token: s
 
 priv fn conversations(mut c: model_http.Caller, mut decoder: model_http.Messages, home: harness.Home,
     mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { Socket, harness.Runtime } {
-    while c.next_message(mut decoder,2_097_152) is .Some(raw) {
+    loop {
+        let .Some(raw) = next_input(mut c,mut decoder,home,mut peer,sticky) else { break }
         let frames = serve_frame(home,mut peer,raw,sticky)
         for frame in frames {
             if !send_text(c,frame) {
@@ -102,8 +103,10 @@ priv fn conversations(mut c: model_http.Caller, mut decoder: model_http.Messages
 fn abandon(home: harness.Home, j: harness.Job, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) needs { harness.Disk, std.sys.Stdio } {
     sticky.with_mutex { mut peers =>
         let _ = peers.live.remove(j.record.session_id)
+        peers.generation += 1
     }
     let empty = harness.Finished { messages: [], text: "", success: false, interrupted: true }
+    signal(sticky)
     if (try harness.save(home,j,empty)).is_err() {
         std.sys.Stdio.eprintln("Could not record interruption. The session needs recovery before it can run again.")
     }

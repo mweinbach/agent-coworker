@@ -1,0 +1,22 @@
+namespace server
+
+test "a second subscription replaces the cursor and unsubscribe is local to its peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let registry = Clients {}
+        let home = harness.Home { cwd: "", root: "", provider: .Openai, model: "test" }
+        let peer = Peer { initialized: true, ready: true }
+        let other = Peer { initialized: true, ready: true, muted: ["thread/closed"] }
+        follow(mut peer,"x",8)
+        follow(mut peer,"y",4)
+        follow(mut peer,"x",10)
+        follow(mut other,"x",1)
+        assert peer.watches.len() == 2 && peer.watches[0].after == 10
+        let raw = r#"{"id":1,"method":"thread/unsubscribe","params":{"threadId":"x"}}"#
+        let frames = dispatch(home,mut peer,raw,mut registry)
+        assert frames.len() == 2 && frames[0].contains("unsubscribed") && frames[1].contains("thread/closed")
+        assert peer.watches.len() == 1 && peer.watches[0].thread == "y" && peer.watches[0].after == 4
+        assert other.watches.len() == 1 && other.watches[0].after == 1
+        assert dispatch(home,mut other,raw,mut registry).len() == 1 && other.watches.is_empty()
+        assert dispatch(home,mut peer,raw,mut registry)[0].contains("notLoaded")
+    }
+}

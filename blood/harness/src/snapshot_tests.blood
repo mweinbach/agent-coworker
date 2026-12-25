@@ -1,0 +1,144 @@
+namespace harness
+
+test "workspace control events describe the offline runner, share one id and refuse a second workspace" {
+    let home = Home { cwd: "/work", root: "/test-home", provider: .Openai, model: "local" }
+    let reply = session_state(home,protocol.CwdParams { cwd: .Some("/work") })?
+    let .SessionStateRead(result) = reply else { assert false; return }
+    let state = wire.parse<protocol.SessionStateReadResult>(wire.encode<protocol.SessionStateReadResult>(result))?
+    assert state.events.len() == 3
+    let .ConfigUpdated(first) = state.events[0] else { assert false; return }
+    let .SessionSettings(second) = state.events[1] else { assert false; return }
+    let .SessionConfig(third) = state.events[2] else { assert false; return }
+    assert first.session_id == second.session_id && first.session_id == third.session_id
+    assert first.session_id == workspace_session_id(home) && first.session_id.starts_with("jsonrpc-control:")
+    assert first.config.working_directory == "/work" && first.config.provider == "openai" && first.config.model == "local"
+    assert !second.enable_mcp && !second.enable_memory && second.memory_require_approval
+    assert third.config.yolo == .Some(false) && third.config.max_steps == .Some(16)
+    let .Some(tools) = third.config.tool_calling else { assert false; return }
+    assert !tools.code_mode && !tools.deferred_tool_search
+    let other = home.clone()
+    other.root = "/elsewhere"
+    assert workspace_session_id(other) != first.session_id
+    other = home.clone()
+    other.cwd = "/other"
+    assert workspace_session_id(other) != first.session_id
+    assert (try session_state(home,protocol.CwdParams { cwd: .Some("/other") })).is_err()
+    let wire_text = protocol.answer(.Number(1),reply)
+    assert !wire_text.contains(home.root) && !wire_text.contains("apiKey")
+    assert wire_text.contains("config_updated") && wire_text.contains("session_settings") && wire_text.contains("session_config")
+}
+
+priv fn example_record() -> storage.SessionRecord {
+    let data = storage.SessionData {
+        title: "Example", model: "local", provider: .Openai, working_directory: "/work", enable_mcp: false,
+        created_at: "2026-12-24T20:00:00Z", updated_at: "2026-12-24T20:01:00Z", provider_state: .Some(initial_state()),
+    }
+    storage.SessionRecord { session_id: "thread", revision: 5, message_count: 0, data }
+}
+
+test "snapshot projects final tool items in order once, between the user prompt and model response" {
+    let row = example_record()
+    let .Some(empty) = snapshot(row,0) else { assert false; return }
+    assert empty.session_id == row.session_id && empty.feed.is_empty() && empty.last_event_seq == 0
+    row.data.messages = [
+        std.json.Value.parse(r#"{"role":"user","content":[{"type":"text","text":"read it"}]}"#)?,
+        std.json.Value.parse(r#"{"role":"tool","content":"private provider payload"}"#)?,
+        std.json.Value.parse(r#"{"role":"assistant","content":[{"type":"text","text":"done"}]}"#)?,
+    ]
+    row.message_count = 3
+    let .Some(state) = turn_history(row.data) else { assert false; return }
+    state.turns.push(protocol.Turn { id: "lost", status: "interrupted", items: [] })
+    state.turns.push(protocol.Turn { id: "turn", status: "completed", items: [
+        .Reasoning { id: "summary", mode: .Summary, text: "Plan" },
+        .ToolCall { id: "tool-1", tool_name: "read", state: .OutputAvailable, args: .Some(loose.text("file")),
+            result: .Some(loose.text("printed")), retry_of: .None, input_digest: .None, approval: .None },
+        .AgentMessage { id: "answer", text: "done", annotations: .None },
+    ] })
+    row.data.provider_state = .Some(std.json.Value.parse(wire.encode<TurnHistory>(state))?)
+    let .Some(s) = snapshot(row,7) else { assert false; return }
+    assert s.last_event_seq == 7 && s.message_count == 3 && s.feed.len() == 4
+    assert s.feed[0] is .Message { role: .User, text, .. } && text == "read it"
+    assert s.feed[1] is .Reasoning { id, .. } && id == "summary"
+    assert s.feed[2] is .Tool { id, state, result, .. } && id == "tool-1" && state is .OutputAvailable && result is .Some(r) && r.as_str() == .Some("printed")
+    assert s.feed[3] is .Message { role: .Assistant, id, text, .. } && text == "done" && id == "answer"
+    let body = wire.encode<protocol.CoworkSnapshot>(s)
+    assert !body.contains("private provider payload") && !body.contains("harnessTurns")
+    let _ = wire.parse<protocol.CoworkSnapshot>(body)?
+    row.data.provider_state = .Some(.Null)
+    assert snapshot(row,7).is_none()
+}
+
+test "new turns use saved user items once while older turns retain the conversation fallback" {
+    let row = example_record()
+    row.data.messages = [
+        std.json.Value.parse(r#"{"role":"user","content":"first"}"#)?,
+        std.json.Value.parse(r#"{"role":"assistant","content":"one"}"#)?,
+        std.json.Value.parse(r#"{"role":"user","content":"second"}"#)?,
+        std.json.Value.parse(r#"{"role":"assistant","content":"two"}"#)?,
+    ]
+    row.message_count = row.data.messages.len()
+    let .Some(state) = turn_history(row.data) else { assert false; return }
+    state.turns.push(protocol.Turn { id: "first", status: "completed", items: [
+        .Log { id: "step", line: "ran" },
+    ] })
+    state.turns.push(protocol.Turn { id: "second", status: "completed", items: [
+        .UserMessage { id: "prompt", content: [protocol.TextPart { text: "second" }], annotations: .None,
+            client_message_id: .None, steer_request_id: .None },
+        .AgentMessage { id: "answer", text: "two", annotations: .None },
+    ] })
+    row.data.provider_state = .Some(std.json.Value.parse(wire.encode<TurnHistory>(state))?)
+    let .Some(s) = snapshot(row,9) else { assert false; return }
+    assert s.feed.len() == 5
+    assert s.feed[0] is .Message { role: .User, text, .. } && text == "first"
+    assert s.feed[1] is .Log { id, .. } && id == "step"
+    assert s.feed[2] is .Message { role: .Assistant, text, .. } && text == "one"
+    assert s.feed[3] is .Message { role: .User, id, .. } && id == "prompt"
+    assert s.feed[4] is .Message { role: .Assistant, id, .. } && id == "answer"
+    // A damaged legacy timestamp must not produce a snapshot that fails the client decoder.
+    row.data.updated_at = "not-a-time"
+    assert snapshot(row,9).is_none()
+}
+
+test "a history beyond the projection bound cannot make a partial feed" {
+    let row = example_record()
+    for _ in 0..=MAX_PROJECTION_ITEMS { row.data.messages.push(.Null) }
+    assert snapshot(row,0).is_none()
+}
+
+test "workspace bootstrap shares the control events and excludes drafts and other workspaces" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-bootstrap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: "/here", root: tmp.path(), provider: .Openai, model: "local" }
+        let other = home.clone()
+        other.cwd = "/there"
+        let projects = [home.clone(),other]
+        for project in projects {
+            let .ThreadStart(made) = route(project,.ThreadStart(protocol.ThreadStartParams {
+                cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+            }))? else { assert false; return }
+            let _ = route(project,.SessionTitleSet(protocol.SessionTitleSetParams {
+                thread_id: made.thread.id.clone(), title: project.cwd.clone(),
+            }))?
+        }
+        let _ = route(home,.ThreadStart(protocol.ThreadStartParams {
+            cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+        }))?
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let p = protocol.WorkspaceBootstrapParams { cwd: .None, project_id: .None }
+        let .WorkspaceBootstrap(result) = workspace_bootstrap(home,mut db,p)? else { assert false; return }
+        assert result.project_id.is_none() && result.sections.is_empty()
+        assert result.threads.len() == 1 && result.threads[0].title == home.cwd
+        let .SessionStateRead(state) = session_state(home,protocol.CwdParams { cwd: .None })? else { assert false; return }
+        assert result.state.len() == state.events.len()
+        for i in 0..state.events.len() {
+            assert result.state[i].encode() == wire.encode<protocol.SessionStateEvent>(state.events[i])
+        }
+        p.cwd = .Some("/there")
+        assert (try workspace_bootstrap(home,mut db,p)).is_err()
+        p.cwd = .None
+        p.project_id = .Some("not-this-project")
+        assert (try workspace_bootstrap(home,mut db,p)).is_err()
+    }
+}

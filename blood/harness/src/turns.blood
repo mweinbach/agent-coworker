@@ -24,6 +24,7 @@ priv struct Receipt {
 struct TurnHistory {
     @wire.Json(name: "harnessTurns", max_items: 1024) turns: Vec<protocol.Turn>,
     @wire.Json(name: "harnessReceipts", max_items: 1024) receipts: Vec<Receipt>,
+    @wire.Json(name: "harnessMaxSteps", optional, min: 1, max: 16) max_steps: Option<u64> = .None,
 }
 
 fn initial_state() -> std.json.Value { loose.object([("harnessTurns",loose.list([])),("harnessReceipts",loose.list([]))]) }
@@ -122,7 +123,7 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk } fa
     // Persist the claim before any side effect. Do not run a second call after a lost reply.
     // A crash after a tool but before its receipt needs recovery, not automatic execution.
     let state = row.data.clone()
-    let used: u64 = 0
+    let used = system_prompt(row.data)?.len()
     for v in state.messages {
         used += v.encode().len()
         if used > 16_777_216 { fail invalid("The thread is full.") }
@@ -135,7 +136,8 @@ pub fn reserve(home: Home, p: protocol.TurnStartParams) -> Job needs { Disk } fa
     if key is .Some(k) { history.receipts.push(Receipt { client_id: k.clone(), hash: digest, turn_id: id.clone() }) }
     history.turns.push(protocol.Turn { id: id.clone(), status: "inProgress", items: [] })
     history.store(mut state)?
-    let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started", data: state }
+    let claim = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.started",
+        journal: [started(row.session_id,id,config.now_iso())?], data: state }
     let .Some(revision) = db.save_session(claim,.Some(row.revision)) catch { _ => fail busy() } else { fail busy() }
     let loaded = require(mut db, home, p.thread_id)?
     if loaded.revision != revision { fail busy() }
@@ -203,9 +205,10 @@ fn finish(
     mut db: storage.SessionDb, row: storage.SessionRecord, move data: storage.SessionData, move history: TurnHistory, status: str,
 ) needs { Disk } fails { protocol.Fault } {
     history.turns[history.turns.len()-1].status = status.clone()
+    let ended = completed(row.session_id,history.turns[history.turns.len()-1].id,status)?
     history.store(mut data)?
     data.has_pending_ask = false
     data.has_pending_approval = false
-    let change = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.${status}", data }
+    let change = storage.SessionChange { session_id: row.session_id.clone(), event_type: "turn.${status}", journal: [ended], data }
     if (db.save_session(change, .Some(row.revision)) catch { _ => fail busy() }).is_none() { fail busy() }
 }

@@ -10,15 +10,14 @@ priv enum Event {
 priv struct Stream {
     frames: std.sync.Channel<Event>,
     answers: std.sync.Channel<Result<std.json.Value,str>>,
-    muted: Vec<str>,
     stop: std.sync.Atomic<bool>,
 }
 
-priv fn stream_for(muted: [str]) -> std.sync.Shared<Stream> {
+priv fn stream_for() -> std.sync.Shared<Stream> {
     std.sync.Shared.new<Stream>(Stream {
         frames: std.sync.Channel.new<Event>(16),
         answers: std.sync.Channel.new<Result<std.json.Value,str>>(1),
-        muted: [v.clone() for v in muted], stop: std.sync.Atomic.new(false),
+        stop: std.sync.Atomic.new(false),
     })
 }
 
@@ -30,17 +29,16 @@ priv fn release_stream(move stream: std.sync.Shared<Stream>) {
     }
 }
 
-priv fn enqueue(out: std.sync.Shared<Stream>, method: str, frame: str) -> bool {
+priv fn enqueue(out: std.sync.Shared<Stream>, frame: str) -> bool {
     out.with { s =>
-        for name in s.muted { if name == method { return true } }
         s.frames.send(.Frame(frame.clone())).is_ok()
     }
 }
 
 priv layer Publish(move out: std.sync.Shared<Stream>): harness.Delivery, Decisions needs { std.tasks.Tasks } {
     defer release_stream(move out)
-    fn publish(method: str, frame: str) -> bool { enqueue(out,method,frame) }
-    fn notify(method: str, frame: str) -> bool { enqueue(out,method,frame) }
+    fn publish(_method: str, frame: str) -> bool { enqueue(out,frame) }
+    fn notify(_method: str, frame: str) -> bool { enqueue(out,frame) }
     fn stop_after_step() { out.with { d => d.stop.store(true,.Release) } }
     fn stopped() -> bool { std.tasks.scope_cancelled() || out.with({ d => d.stop.load(.Acquire) }) }
     fn ask(id: str, frame: str) -> Result<std.json.Value,str> {
@@ -95,11 +93,16 @@ priv fn pump(mut c: model_http.Caller, mut decoder: model_http.Messages, home: h
     sticky: std.sync.Shared<std.sync.Mutex<Clients>>, delivery: std.sync.Shared<Stream>) -> bool needs { Socket, harness.Disk } {
     loop {
         if !handle_input(mut c,mut decoder,home,mut peer,sticky,delivery) { return false }
+        if !flush_live(c,home,mut peer,sticky) { return false }
         if peer.active is .Some(t) && sticky.with_mutex({ mut peers => peers.live.get_cloned(t) is .Some(a) && a.interrupted }) { return true }
         match delivery.with({ d => d.frames.recv_timeout(10_000_000) }) {
             .Err(.Closed) => return true
             .Err(.Timeout) => {}
-            .Ok(.Frame(data)) => if !send_text(c,data) { return false }
+            .Ok(.Frame(data)) => {
+                let .Some(thread) = peer.active else { return false }
+                let .Some(active) = sticky.with_mutex({ mut clients => clients.live.get_cloned(thread) }) else { return false }
+                if !forward(c,home,thread,active.id,data,peer,sticky) { return false }
+            }
             .Ok(.Question { id, frame }) => {
                 if peer.waiting.is_some() { return false }
                 peer.waiting = .Some(id.clone())
@@ -121,7 +124,7 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
     }
 
     let connected = true
-    let delivery = stream_for(peer.muted)
+    let delivery = stream_for()
     defer release_stream(move delivery)
     let (done,cancelled) = scope {
         let run = fork { worker(home,work,delivery) }
@@ -144,8 +147,14 @@ fn execute(mut c: model_http.Caller, mut decoder: model_http.Messages, home: har
     }
     report.interrupted = cancelled
     let stored = try harness.save(home,work,report)
+    signal(sticky)
     let status = if stored.is_err() { "failed" } else if cancelled { "interrupted" } else if report.success { "completed" } else { "failed" }
     if !connected { return false }
+    if peer.watches.any({ w => w.thread == thread_id }) {
+        let .Ok(tail) = try harness.tail(home,thread_id) else { return false }
+        follow(mut peer,thread_id,tail)
+    }
+    if !peer.watches.any({ w => w.thread == thread_id }) { return true }
     if peer.muted.any({ m => m == "turn/completed" }) { return true }
     let turn = protocol.TurnCompletedTurn { id, status }
     send_text(c,protocol.announce(.TurnCompleted(protocol.TurnCompletedNotice { thread_id, turn })))

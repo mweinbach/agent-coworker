@@ -1,5 +1,7 @@
 /// The owner of session state. Wire framing and listening sockets belong to server.
-/// For the first stage a thread belongs to exactly one workspace.
+/// A development profile has one workspace. Model changes affect the local loopback endpoint.
+/// Only the initiating socket may answer a tool request. Reattachment projects at most
+/// 16 MiB in a single suffix and keeps committed turns that predate the journal.
 /// Clients cannot supply the root of the store.
 namespace harness
 

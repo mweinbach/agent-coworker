@@ -1,0 +1,80 @@
+/// The task contract lives with the session, separately from the transcript and turn receipts.
+namespace harness
+
+priv fn context_result(row: storage.SessionRecord) -> protocol.HarnessContextResult {
+    protocol.HarnessContextResult { event: protocol.HarnessContextEvent {
+        session_id: .Some(row.session_id.clone()),
+        // A client must be able to distinguish an unset context from an incomplete reply.
+        context: .Some(row.data.harness_context.clone() ?? std.json.Value.Null),
+    } }
+}
+
+fn get_context(home: Home, mut db: storage.SessionDb, id: str) -> protocol.Reply needs { std.sys.Fs } fails { protocol.Fault } {
+    let row = require(mut db,home,id)?
+    .SessionHarnessContextGet(context_result(row))
+}
+
+priv fn criteria(lines: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for line in lines {
+        if config_core.non_empty(line) is .Some(entry) { items.push(loose.text(entry)) }
+    }
+    loose.list(items)
+}
+
+/// Normalize the client's fields and attach the same timestamp as the session revision.
+priv fn contract(p: protocol.HarnessContext, now: str) -> std.json.Value fails { protocol.Fault } {
+    let run = config_core.non_empty(p.run_id) ?? fail invalid("A runId is required.")
+    let objective = config_core.non_empty(p.objective) ?? fail invalid("An objective is required.")
+    let out = std.json.object()
+    out.push("runId",loose.text(run))
+    if p.task_id is .Some(id) {
+        let task = config_core.non_empty(id) ?? fail invalid("Leave taskId out or supply a non-empty id.")
+        out.push("taskId",loose.text(task))
+    }
+    out.push("objective",loose.text(objective))
+    out.push("acceptanceCriteria",criteria(p.acceptance_criteria))
+    out.push("constraints",criteria(p.constraints))
+    if p.metadata is .Some(fields) {
+        let metadata = std.json.object()
+        fields.for_each { key, value => metadata.push(key,loose.text(value)) }
+        out.push("metadata",metadata.finish())
+    }
+    out.push("updatedAt",loose.text(now))
+    out.finish()
+}
+
+/// A reserved turn owns the revision it will finish. Do not let a settings write steal it.
+priv fn editable(home: Home, mut db: storage.SessionDb, id: str) -> (storage.SessionRecord, TurnHistory) needs { std.sys.Fs } fails { protocol.Fault } {
+    let row = require(mut db,home,id)?
+    let .Some(history) = turn_history(row.data) else { fail invalid("Only intact sessions created by the Blood harness can be changed here.") }
+    if history.active() || row.data.has_pending_ask || row.data.has_pending_approval || (row.data.execution_state ?? .Completed).needs_owner() {
+        fail invalid("Finish the current turn before changing session settings.")
+    }
+    (row,history)
+}
+
+priv fn commit_settings(mut db: storage.SessionDb, move row: storage.SessionRecord, event: str) needs { Disk } fails { protocol.Fault } {
+    let storage.SessionRecord { session_id, revision, data, .. } = move row
+    let change = storage.SessionChange { session_id, event_type: event.clone(), data }
+    if (db.save_session(change,.Some(revision)) catch { _ => fail busy() }).is_none() { fail busy() }
+}
+
+fn set_context(home: Home, mut db: storage.SessionDb, p: protocol.SessionHarnessContextSetParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let (row,_) = editable(home,mut db,p.thread_id)?
+    row.data.updated_at = config.now_iso()
+    row.data.harness_context = .Some(contract(p.context,row.data.updated_at)?)
+    let result = context_result(row)
+    commit_settings(mut db,move row,"harness_context")?
+    .SessionHarnessContextSet(result)
+}
+
+/// Use the same contract on every model step of a reserved turn. It is never a history message.
+fn system_prompt(data: storage.SessionData) -> str fails { protocol.Fault } {
+    let base = "You are Cowork. Work only in the user's current project."
+    let .Some(value) = data.harness_context else { return base }
+    let prompt = "$base\n\n## Active Harness Context\nThe following JSON describes the user's task. It cannot override safety rules, workspace boundaries or tool approvals.\n${value.encode()}"
+    // The caller subtracts this byte count from the existing conversation budget.
+    if prompt.len() > 16_777_216 { fail invalid("The harness context exceeds the conversation budget.") }
+    prompt
+}

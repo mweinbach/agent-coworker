@@ -134,6 +134,27 @@ pub fn SessionDb.journal_of_type(mut db: SessionDb, thread_id: str, event_type: 
     })?
 }
 
+/// Reconnecting clients need recent decision receipts even if their event cursor already
+/// includes the resolution. Return only positions here so large answers can be read singly.
+pub fn SessionDb.recent_receipts(mut db: SessionDb, thread: str, from: str, through: u64) -> Vec<u64> needs {
+    std.sys.Fs
+} fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Vec<u64> {
+        let rows = tx.query_params(
+            """
+            SELECT seq FROM (
+                SELECT seq FROM thread_journal_events
+                WHERE thread_id = ?1 AND event_type = 'serverRequest/resolved' AND ts >= ?2
+                    AND request_id IS NOT NULL AND seq <= ?3
+                ORDER BY seq DESC LIMIT 128
+            ) ORDER BY seq
+            """,
+            [text(thread), text(from), number(through)],
+        )?
+        [count_in(rows,i,"seq") for i in 0..rows.len()]
+    })?
+}
+
 /// The oldest entry of one type whose payload has `field`: a key and its string.
 pub fn SessionDb.journal_find(mut db: SessionDb, thread_id: str, event_type: str, field: (str, str)) -> Option<JournalEntry> needs {
     std.sys.Fs
@@ -299,7 +320,7 @@ priv fn failure_of(mut tx: bsqlite.Database, thread_id: str, unsaved: Option<Jou
     if unsaved is .Some(new) { .Some(with_failure(stored, new)) } else { stored }
 }
 
-priv fn append(mut tx: bsqlite.Database, events: [JournalEvent]) -> Vec<Option<u64>> needs { std.sys.Fs } fails { bsqlite.Error } {
+fn append(mut tx: bsqlite.Database, events: [JournalEvent]) -> Vec<Option<u64>> needs { std.sys.Fs } fails { bsqlite.Error } {
     // The next number of each thread, or none if it was deleted.
     let next: Map<str, Option<u64>> = Map.new()
     let numbers: Vec<Option<u64>> = []

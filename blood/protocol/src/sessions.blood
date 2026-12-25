@@ -493,15 +493,17 @@ pub struct SessionConfigSnapshot {
 }
 
 /// `cowork/session/harnessContext/get`, `cowork/session/harnessContext/set`
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 pub struct HarnessContextResult {
     pub event: HarnessContextEvent,
 }
 
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 @wire.Json(open)
 pub struct HarnessContextEvent {
     @wire.Json(name: "type", always: "harness_context") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str> = .None,
+    @wire.Json(optional) pub context: Option<std.json.Value> = .None,
 }
 
 /// `cowork/session/file/upload`

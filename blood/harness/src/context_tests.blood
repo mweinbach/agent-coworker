@@ -1,0 +1,173 @@
+namespace harness
+
+priv fn context_turn(h: Home) -> protocol.TurnStartParams needs { Disk } fails { protocol.Fault } {
+    let .ThreadStart(made) = route(h,.ThreadStart(protocol.ThreadStartParams {
+        cwd: .None, provider: .None, model: .None, client_thread_id: .None, creation_key: .None,
+    }))? else { fail busy() }
+    protocol.TurnStartParams { thread_id: made.thread.id.clone(), client_message_id: .Some("one"),
+        input: .Text("start"), references: .None, retry: .None, tools: .None }
+}
+
+priv fn edit_context(id: str) -> protocol.SessionHarnessContextSetParams {
+    protocol.SessionHarnessContextSetParams { thread_id: id.clone(), context: protocol.HarnessContext {
+        run_id: " run-1 ", task_id: .Some(" task-2 "), objective: "  Prepare report  ",
+        acceptance_criteria: ["", " Review ", " \t"], constraints: [" offline ", " "], metadata: .None,
+    } }
+}
+
+test "harness context replies retain explicit null, normalized fields and the committed timestamp across reopens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-context")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
+        let p = context_turn(home)?
+        let options = storage.OpenOptions { root_dir: home.root.clone() }
+        let first = storage.SessionDb.open(options)?
+        defer storage.SessionDb.close(move first)
+        let initial = get_context(home,mut first,p.thread_id)?
+        let frame = std.json.Value.parse(protocol.answer(.Number(1),initial))?
+        let .Some(result) = loose.member(frame,"result") else { assert false; return }
+        let .Some(event) = loose.member(result,"event") else { assert false; return }
+        assert loose.text_at(event,"type") == .Some("harness_context")
+        assert loose.text_at(event,"sessionId") == .Some(p.thread_id.clone())
+        assert loose.member(event,"context") is .Some(.Null)
+        let before = require(mut first,home,p.thread_id)?
+        let change = edit_context(p.thread_id)
+        let fields = Map.new<str,str>()
+        fields.insert("updatedAt","user text")
+        change.context.metadata = .Some(fields)
+        let .SessionHarnessContextSet(written) = set_context(home,mut first,change)? else { assert false; return }
+        let db = storage.SessionDb.open(options)?
+        defer storage.SessionDb.close(move db)
+        let .SessionHarnessContextGet(read) = get_context(home,mut db,p.thread_id)? else { assert false; return }
+        assert wire.encode<protocol.HarnessContextResult>(written) == wire.encode<protocol.HarnessContextResult>(read)
+        let row = require(mut db,home,p.thread_id)?
+        assert row.revision == before.revision + 1 && row.message_count == 0
+        let .Some(ctx) = read.event.context else { assert false; return }
+        assert row.data.harness_context == .Some(ctx.clone())
+        assert loose.text_at(ctx,"updatedAt") == .Some(row.data.updated_at.clone())
+        assert loose.text_at(ctx,"runId") == .Some("run-1") && loose.text_at(ctx,"taskId") == .Some("task-2")
+        assert loose.text_at(ctx,"objective") == .Some("Prepare report")
+        assert loose.member(ctx,"acceptanceCriteria") == .Some(loose.list([loose.text("Review")]))
+        assert loose.member(ctx,"constraints") == .Some(loose.list([loose.text("offline")]))
+        assert loose.member(ctx,"metadata") == .Some(loose.object([("updatedAt",loose.text("user text"))]))
+        let base = system_prompt(before.data)?
+        assert !base.contains("Active Harness Context")
+        let prompt = system_prompt(row.data)?
+        assert prompt.contains("Active Harness Context") && prompt.contains(ctx.encode())
+        assert prompt.starts_with(base)
+    }
+}
+
+test "a running turn keeps its context and revision, and replacement affects only later turns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-context-turn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let p = context_turn(home)?
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let change = edit_context(p.thread_id)
+        let _ = set_context(home,mut db,change)?
+        let (stale,_) = editable(home,mut db,p.thread_id)?
+        let active = reserve(home,p)?
+        assert (try commit_settings(mut db,move stale,"harness_context")).is_err()
+        let replacement = edit_context(p.thread_id)
+        replacement.context.objective = "New objective"
+        replacement.context.task_id = .None
+        assert (try set_context(home,mut db,replacement)).is_err()
+        let current = require(mut db,home,p.thread_id)?
+        assert current.revision == active.record.revision && current.data.harness_context == active.record.data.harness_context
+        assert system_prompt(active.record.data)?.contains("Prepare report")
+        save(home,active,Finished { messages: [], text: "done", success: true })?
+        let _ = set_context(home,mut db,replacement)?
+        let reloaded = reserve(home,p)?
+        assert reloaded.replay && reloaded.id == active.id
+        let next = p.clone()
+        next.client_message_id = .Some("two")
+        let work = reserve(home,next)?
+        let prompt = system_prompt(work.record.data)?
+        assert prompt.contains("New objective") && !prompt.contains("Prepare report") && !prompt.contains("taskId")
+        assert work.record.data.messages.is_empty()
+        save(home,work,Finished { messages: [], text: "done", success: true })?
+    }
+}
+
+test "invalid harness contracts and foreign workspaces cannot change a session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-context-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local" }
+        let p = context_turn(home)?
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let original = require(mut db,home,p.thread_id)?
+        let other = home.clone()
+        other.cwd = "${home.cwd}/other"
+        let change = edit_context(p.thread_id)
+        assert (try get_context(other,mut db,p.thread_id)).is_err()
+        assert (try set_context(other,mut db,change)).is_err()
+        change.context.task_id = .Some("  ")
+        assert (try set_context(home,mut db,change)).is_err()
+        change.context.task_id = .None
+        change.context.objective = " \n "
+        assert (try set_context(home,mut db,change)).is_err()
+        change.context.objective = "replacement"
+        change.context.run_id = ""
+        assert (try set_context(home,mut db,change)).is_err()
+        let after = require(mut db,home,p.thread_id)?
+        assert after.revision == original.revision && after.data.harness_context.is_none()
+        let unsupported = std.json.Value.parse(r#"{"threadId":"t","context":{"runId":"r","objective":"x","acceptanceCriteria":[],"constraints":[],"updatedAt":"spoofed"}}"#)?
+        assert (try protocol.Request.of("cowork/session/harnessContext/set",.Some(unsupported))).is_err()
+    }
+}
+
+priv fn change_limit(id: str, raw: str) -> protocol.SessionConfigSetParams fails { std.json.Bad, wire.Invalid } {
+    let patch = wire.parse<Map<str,std.json.Value>>(raw)?
+    protocol.SessionConfigSetParams { thread_id: id.clone(), config: patch }
+}
+
+test "local session preferences survive model changes, turn claims, and receipt replay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-preferences")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = Home { cwd: tmp.path(), root: tmp.path(), provider: .Openai, model: "local", endpoint: .Some("http://127.0.0.1:1") }
+        let p = context_turn(home)?
+        let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() })?
+        defer storage.SessionDb.close(move db)
+        let original = require(mut db,home,p.thread_id)?
+        assert max_steps(original.data)? == 16
+        for patch in ["{}",r#"{"maxSteps":null}"#,r#"{"maxSteps":false}"#,r#"{"maxSteps":"3"}"#,
+            r#"{"maxSteps":2.5}"#,r#"{"maxSteps":0}"#,r#"{"maxSteps":-1}"#,r#"{"maxSteps":17}"#,r#"{"maxSteps":3,"yolo":true}"#] {
+            let bad = change_limit(p.thread_id,patch)?
+            assert (try set_config(home,mut db,bad)).is_err()
+        }
+        let model = protocol.SessionModelSetParams { thread_id: p.thread_id.clone(), provider: .Some("anthropic"), model: "local" }
+        assert (try set_model(home,mut db,model)).is_err()
+        model.provider = .Some("openai")
+        for name in [" ", "\u{a0}", "x\ny", std.text.repeat("a",513)] {
+            model.model = name.clone()
+            assert (try set_model(home,mut db,model)).is_err()
+        }
+        let clean = require(mut db,home,p.thread_id)?
+        assert clean.revision == original.revision
+        let patch = change_limit(p.thread_id,r#"{"maxSteps":3}"#)?
+        let .SessionConfigSet(config) = set_config(home,mut db,patch)? else { assert false; return }
+        assert config.event.config.max_steps == .Some(3)
+        model.model = "  local-2  "
+        let .SessionModelSet(chosen) = set_model(home,mut db,model)? else { assert false; return }
+        assert chosen.event.config.model == "local-2" && chosen.event.config.provider == "openai"
+        assert chosen.event.config.working_directory == home.cwd && chosen.event.session_id == p.thread_id
+        let work = reserve(home,p)?
+        assert work.record.data.model == "local-2" && max_steps(work.record.data)? == 3
+        assert (try set_model(home,mut db,model)).is_err()
+        assert (try set_config(home,mut db,patch)).is_err()
+        save(home,work,Finished { messages: [], text: "ok", success: true })?
+        model.provider = .None
+        model.model = "local-3"
+        let _ = set_model(home,mut db,model)?
+        let prior = reserve(home,p)?
+        assert prior.replay && prior.id == work.id && prior.record.data.model == "local-3"
+        assert max_steps(prior.record.data)? == 3
+    }
+}

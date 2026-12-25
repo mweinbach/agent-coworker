@@ -1,0 +1,149 @@
+/// Read the public state of the offline workspace and project committed turns for hydration.
+namespace harness
+
+/// Clients join workspace notices by this control id. It never identifies a stored chat.
+pub fn workspace_session_id(home: Home) -> str {
+    let key = wire.encode<Vec<str>>([home.root.clone(),home.cwd.clone()])
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key)))
+    "jsonrpc-control:${hash}"
+}
+
+fn session_state(home: Home, p: protocol.CwdParams) -> protocol.Reply fails { protocol.Fault } {
+    check_scope(home, p.cwd)?
+    .SessionStateRead(workspace_state(home))
+}
+
+/// Use the exact same root-thread scope, draft filtering and first-page bound as thread/list.
+fn workspace_bootstrap(
+    home: Home, mut db: storage.SessionDb, p: protocol.WorkspaceBootstrapParams,
+) -> protocol.Reply needs { std.sys.Fs } fails { protocol.Fault } {
+    check_scope(home,p.cwd)?
+    let params = protocol.ThreadListParams { cwd: p.cwd.clone(), project_id: p.project_id.clone(), limit: .None, offset: .None }
+    let roots = db.root_threads(.Some(home.cwd.clone())) catch { _ => fail busy() }
+    let page = thread_page(home.cwd,params,roots.threads)?
+    let state: Vec<std.json.Value> = []
+    for event in workspace_state(home).events {
+        state.push(std.json.Value.parse(wire.encode<protocol.SessionStateEvent>(event)) catch { _ => fail busy() })
+    }
+    .WorkspaceBootstrap(protocol.WorkspaceBootstrapResult {
+        threads: page.threads, project_id: page.project_id, sections: page.sections, state,
+    })
+}
+
+/// Only report settings that the local turn runner implements. Do not consult a user's
+/// profile, provider credentials or workspace config for a service that ignores them.
+priv fn workspace_state(home: Home) -> protocol.SessionStateReadResult {
+    let id = workspace_session_id(home)
+    let updated = protocol.SessionConfigUpdatedConfig {
+        provider: home.provider.text().clone(), model: home.model.clone(), working_directory: home.cwd.clone(),
+        output_directory: .None, uploads_directory: .None,
+    }
+    let settings = protocol.SessionSettingsNotice {
+        session_id: id.clone(), enable_mcp: false, enable_memory: false, memory_require_approval: true,
+    }
+    let tools = protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }
+    let config = protocol.SessionConfig {
+        yolo: .Some(home.sandboxed_writes), observability_enabled: .Some(false), backups_enabled: .Some(false),
+        default_backups_enabled: .Some(false), enable_memory: .Some(false), memory_require_approval: .Some(true),
+        advanced_memory: .Some(false), memory_generation_model: .None, skill_improvement_enabled: .Some(false),
+        skill_improvement_model: .None, skill_improvement_scope: .None, skill_improvement_excluded_skills: .None,
+        preferred_child_model: .None, child_model_routing_mode: .None, preferred_child_model_ref: .None,
+        allowed_child_model_refs: .None, max_steps: .Some(16), workflow_max_concurrent_agents: .None,
+        tool_output_overflow_chars: .None, default_tool_output_overflow_chars: .None, provider_options: .None,
+        user_name: .None, user_profile: .None, feature_flags: .None,
+        tool_calling: .Some(tools), default_tool_calling: .Some(.Some(tools)),
+    }
+    protocol.SessionStateReadResult { events: [
+        .ConfigUpdated(protocol.SessionConfigUpdatedNotice { session_id: id.clone(), config: updated }),
+        .SessionSettings(settings),
+        .SessionConfig(protocol.SessionConfigNotice { session_id: id, config }),
+    ] }
+}
+
+/// Project the same completed items clients saw while streaming, including the final
+/// tool state. There are no per-item clocks on older turns, so use the session time.
+priv fn projected(move item: protocol.TurnItem, at: str) -> protocol.FeedItem {
+    let ts = at.clone()
+    match move item {
+        .UserMessage { id, content, annotations, .. } => {
+            let parts = [part.text.clone() for part in content if !part.text.is_empty()]
+            .Message { id, role: .User, ts, text: std.text.join(parts,"\n"), annotations }
+        }
+        .AgentMessage { id, text, annotations } => .Message { id, role: .Assistant, ts, text, annotations }
+        .Reasoning { id, mode, text } => .Reasoning { id, mode, ts, text }
+        .ToolCall { id, tool_name, state, args, result, retry_of, input_digest, approval } => {
+            let decision: Option<protocol.FeedApproval> = match move approval {
+                .Some(a) => .Some(protocol.FeedApproval {
+                    approval_id: a.approval_id, tool_call: a.tool_call, reason: a.reason.map() { move why => protocol.FeedApprovalReason.Other(move why) },
+                })
+                .None => .None
+            }
+            .Tool { id, ts, name: tool_name, state, args, result, retry_of, input_digest, completed_at: .None, approval: decision }
+        }
+        .System { id, line } => .System { id, ts, line }
+        .Log { id, line } => .Log { id, ts, line }
+        .Todos { id, todos } => .Todos { id, ts, todos }
+        .Error { id, message, code, source, data, .. } => .Error { id, ts, message, code, source, data }
+    }
+}
+
+/// A claim allows 16 MiB for the conversation and turn history. The last unclaimed
+/// response can still add model messages and up to 8 MiB of streamed items. Check a
+/// cold record before projecting it, even if a different writer populated the store.
+priv const MAX_PROJECTION_BYTES: u64 = 32 * 1024 * 1024
+priv const MAX_PROJECTION_ITEMS: u64 = 65_536
+
+/// Only the UI items are replayed here. Model history supplies the missing user prompts.
+/// It can also contain provider reasoning, raw tool results or media that should stay private.
+fn snapshot(row: storage.SessionRecord, tail: u64) -> Option<protocol.CoworkSnapshot> {
+    if row.data.messages.len() + row.data.todos.len() > MAX_PROJECTION_ITEMS { return .None }
+    let .Some(raw) = row.data.provider_state else { return .None }
+    let size = raw.encode().len()
+    if size > MAX_PROJECTION_BYTES { return .None }
+    for message in row.data.messages {
+        size += message.encode().len()
+        if size > MAX_PROJECTION_BYTES { return .None }
+    }
+    for todo in row.data.todos {
+        size += todo.encode().len()
+        if size > MAX_PROJECTION_BYTES { return .None }
+    }
+    let .Some(history) = turn_history(row.data) else { return .None }
+    let count = row.data.messages.len() + row.data.todos.len()
+    for t in history.turns {
+        count += t.items.len()
+        if count > MAX_PROJECTION_ITEMS { return .None }
+    }
+    let .Ok(s) = try wire.decode<protocol.CoworkSnapshot>(storage.snapshot_of(row, [])) else { return .None }
+    s.last_event_seq = tail
+    // The initial harness persisted one user message for every successful run and only
+    // the model's items in the turn. A crash can leave an empty turn with no conversation.
+    let cursor: u64 = 0
+    let feed: Vec<protocol.FeedItem> = []
+    for t in history.turns {
+        if t.items.is_empty() && t.status != "completed" { continue }
+        let prompt = false
+        let response = false
+        for item in t.items {
+            if item is .UserMessage { .. } { prompt = true }
+            if item is .AgentMessage { .. } { response = true }
+        }
+        if cursor < s.feed.len() && s.feed[cursor] is .Message { role: .User, .. } {
+            if !prompt { feed.push(s.feed[cursor].clone()) }
+            cursor += 1
+        }
+        for item in t.items { feed.push(projected(item.clone(),s.updated_at)) }
+        // Advance over the assistant's model messages once. Completed items preserve
+        // the actual display order of text and tools, including commentary.
+        while cursor < s.feed.len() && s.feed[cursor] is .Message { role: .Assistant, .. } {
+            if !response { feed.push(s.feed[cursor].clone()) }
+            cursor += 1
+        }
+    }
+    while cursor < s.feed.len() {
+        feed.push(s.feed[cursor].clone())
+        cursor += 1
+    }
+    s.feed = feed
+    .Some(move s)
+}

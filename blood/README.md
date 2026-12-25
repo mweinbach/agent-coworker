@@ -136,8 +136,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `workflow_tools/` | `workflow_tools` | `crates/cowork-tools/` | Workflow programs, child scheduling, replay, limits and costs |
 | `memory_tools/` | `memory_tools` | `crates/cowork-tools/` | Persistent memory, daily files and conversation recall |
 | `tools/` | `tools` | `crates/cowork-tools/` | The dispatcher for a turn and its provider, search and code paths |
-| `harness/` | `harness` | `crates/cowork-harness/` | Started. Local Responses turns, durable claims, replay and crash recovery |
-| `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP, workspace files, WebSocket controls and tool approvals |
+| `harness/` | `harness` | `crates/cowork-harness/` | Started. Local Responses turns, durable claims, crash recovery, settings and journal projections |
+| `server/` | `server` | `crates/cowork-server/` | Started. Authenticated loopback HTTP, workspace files, WebSocket replay, subscriptions, tool approvals and offline provider reads |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
@@ -221,7 +221,7 @@ The registry test compares 61 built-in entries across the roles, including the n
 
 ## Try the local server
 
-Step 8b is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
+Step 8c is a development build. Use a fresh home outside the workspace. The test runner below starts the server with its own home, work directory and mock Responses endpoint. Run it from the repository root on macOS or Linux.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -247,6 +247,12 @@ The server keeps one socket per client. Start a turn on a WebSocket. Keep the so
 To stop a turn, send `turn/interrupt` with the `threadId` and `turnId` you received. The response says whether this request stopped a running turn. Read `turn/completed` on the original socket for the final status. Disconnect also interrupts the turn. After a restart, retry its original `turn/start` with the same `clientMessageId` and arguments to read the receipt without repeating the operation. This works even with the mock provider offline.
 
 The authenticated HTTP explorer supports `GET /cowork/fs/list`, `/cowork/fs/read`, `/cowork/fs/preview` and `POST /cowork/fs/create-directory`. Use an encoded workspace path and a separate development home. The server refuses traversal, symbolic links and multiply linked files. It does not support a second browser workspace, public binds, rename, trash, open or reveal yet.
+
+### Reconnect to a thread
+
+Use `thread/hydrate` with `includeTurns: true` to read a snapshot, turns and `journalTailSeq` without changing subscriptions. The cursor is per thread. Send it as `afterSeq` in `thread/resume` on the new WebSocket. A positive cursor replays the events strictly after it, then follows new events. An absent or zero cursor attaches at the current head. Check `replayHealth` before using a suffix. If `snapshotRequired` is true, replace your view with a fresh hydration. Use `thread/unsubscribe` to stop following that thread on one connection.
+
+Decisions stay with the initiating socket. The server can replay a resolution, never a request that could approve a tool. An owner disconnect still interrupts the turn. The workspace and provider reads use only the development profile and bundled catalog. No login or credential probe runs. Use `cowork/session/harnessContext/set` before the next turn, `cowork/session/model/set` for the local model and `cowork/session/config/set` for `maxSteps` (1 to 16). These changes persist in the separate home.
 
 ## Try a provider for real
 

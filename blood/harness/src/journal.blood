@@ -1,0 +1,184 @@
+/// The SQLite journal is the handoff point between a running turn and its readers. Publish a
+/// lifecycle boundary in the transaction that owns the turn. Project only typed wire messages.
+namespace harness
+
+fn recorded(thread: str, turn: str, ts: str, event: protocol.Notice) -> storage.JournalEvent fails { protocol.Fault } {
+    let body = std.json.Value.parse(protocol.announce(event)) catch { _ => fail busy() }
+    entry(thread,turn,event.method(),loose.member(body,"params") ?? fail busy(),ts)
+}
+
+fn started(thread: str, id: str, ts: str) -> storage.JournalEvent fails { protocol.Fault } {
+    let turn = protocol.Turn { id: id.clone(), status: "inProgress", items: [] }
+    recorded(thread,id,ts,.TurnStarted(protocol.TurnStartedNotice { thread_id: thread.clone(), turn }))?
+}
+
+fn completed(thread: str, id: str, state: str) -> storage.JournalEvent needs { std.sys.Clock } fails { protocol.Fault } {
+    let turn = protocol.TurnCompletedTurn { id: id.clone(), status: state.clone() }
+    recorded(thread,id,config.now_iso(),.TurnCompleted(protocol.TurnCompletedNotice { thread_id: thread.clone(), turn }))?
+}
+
+priv fn entry(thread: str, turn: str, method: str, payload: std.json.Value, now: str) -> storage.JournalEvent {
+    storage.JournalEvent {
+        thread_id: thread.clone(), turn_id: .Some(turn.clone()), ts: now.clone(), event_type: method.clone(),
+        item_id: if loose.string_at(payload,"itemId") is .Some(i) { .Some(i.clone()) } else { loose.string_at(loose.member(payload,"item") ?? .Null,"id") },
+        request_id: loose.string_at(payload,"requestId"), payload: payload.clone(),
+    }
+}
+
+fn replay_health(mut db: storage.SessionDb, id: str, cursor: u64, tail: u64) -> protocol.ReplayHealth needs { std.sys.Fs } fails { protocol.Fault } {
+    let failure = db.journal_failure(id) catch { _ => fail busy() }
+    let reason = if failure.is_some() { protocol.ReplayHealthReason.JournalWriteFailed }
+        else if cursor > tail { protocol.ReplayHealthReason.AfterSeqBeyondTail } else { protocol.ReplayHealthReason.Ok }
+    let counts = failure ?? storage.JournalFailure { failed_writes: 0, dropped_events: 0, last_at: "", last_message: "" }
+    protocol.ReplayHealth {
+        trusted: reason is .Ok, snapshot_required: !(reason is .Ok), reason, tail_seq: tail,
+        failed_write_count: counts.failed_writes, dropped_event_count: counts.dropped_events,
+    }
+}
+
+pub struct Page {
+    pub through: u64,
+    pub health: protocol.ReplayHealth,
+    pub frames: Vec<str> = [],
+}
+
+priv fn broken(mut p: Page) {
+    p.frames.clear()
+    p.health.snapshot_required = true
+    p.health.trusted = false
+    p.health.reason = .JournalWriteFailed
+    p.health.dropped_event_count += 1
+}
+
+/// Apply the same strict decoder for delta hydration and replay. The sequence is per thread.
+/// Never let data in a journal switch threads, forge a reply, or authorize a tool.
+priv fn decode_entry(e: storage.JournalEvent, id: str) -> Option<protocol.Notice> {
+    if e.thread_id != id || loose.string_at(e.payload,"threadId") != .Some(id.clone()) { return .None }
+    let .Ok(.Some(notice)) = try protocol.Notice.decode(e.event_type,e.payload) else { return .None }
+    match notice {
+        protocol.Notice.TurnStarted(n) => if e.turn_id != .Some(n.turn.id.clone()) { return .None }
+        protocol.Notice.TurnCompleted(n) => if e.turn_id != .Some(n.turn.id.clone()) { return .None }
+        protocol.Notice.ItemStarted(n) => if n.turn_id != e.turn_id { return .None }
+        protocol.Notice.ItemCompleted(n) => if n.turn_id != e.turn_id { return .None }
+        protocol.Notice.ItemAgentMessageDelta(n) => if e.turn_id != .Some(n.turn_id.clone()) { return .None }
+        protocol.Notice.ItemReasoningDelta(n) => if e.turn_id != .Some(n.turn_id.clone()) { return .None }
+        protocol.Notice.ServerRequestResolved(n) => if e.request_id != .Some(n.request_id.clone()) { return .None }
+        _ => return .None
+    }
+    .Some(notice)
+}
+
+/// A stale cursor or missing row needs an authoritative read. Avoid loading the unbounded
+/// journal into one row set. Never return a prefix as if it were a complete replay.
+fn window(mut db: storage.SessionDb, id: str, after: u64, end: u64, mut log: protocol.TurnLog, record_frames: bool) -> Page needs { std.sys.Fs } fails { protocol.Fault } {
+    let health = replay_health(mut db,id,after,end)?
+    let page = Page { through: end, health }
+    if !health.trusted { return page }
+    let offset = after
+    let bytes: u64 = 0
+    while offset < end {
+        let batch = db.journal(id,offset,.Some(std.num.min(end-offset,8))) catch { _ => fail busy() }
+        if batch.is_empty() { broken(mut page); break }
+        for row in batch {
+            if row.seq != offset + 1 { broken(mut page); return page }
+            let .Some(notice) = decode_entry(row.event,id) else { broken(mut page); return page }
+            let raw = protocol.announce(notice)
+            bytes += raw.len()
+            if bytes > 16_777_216 { broken(mut page); return page }
+            offset = row.seq
+            if record_frames { page.frames.push(raw) } else { log.add(notice) }
+        }
+    }
+    page
+}
+
+/// The first journaled turn need not be the first turn of the session. Older local
+/// claims have only committed history. Preserve that prefix on a full read, never on a delta.
+fn with_prefix(data: storage.SessionData, move suffix: Vec<protocol.Turn>) -> Vec<protocol.Turn> {
+    let saved = saved_turns(data)
+    if suffix.is_empty() { return saved }
+    if saved.is_empty() || saved[0].id == suffix[0].id { return move suffix }
+    let all: Vec<protocol.Turn> = []
+    for t in saved {
+        if t.id == suffix[0].id {
+            for u in suffix { all.push(u.clone()) }
+            return all
+        }
+        all.push(t.clone())
+    }
+    // There is no common boundary. The committed record remains authoritative.
+    saved
+}
+
+fn read_thread(mut db: storage.SessionDb, home: Home, id: str, include: Option<bool>, cursor: Option<u64>, hydrate: bool)
+    -> protocol.Reply needs { std.sys.Fs } fails { protocol.Fault } {
+    let row = require(mut db,home,id)?
+    let t = summary(mut db,row)?
+    let tail = t.last_event_seq
+    let after = cursor ?? 0
+    let health = replay_health(mut db,id,after,tail)?
+    let turns: Option<Vec<protocol.Turn>> = .None
+    if include == .Some(true) {
+        if tail == 0 || !health.trusted { turns = .Some(saved_turns(row.data)) }
+        else {
+            let log = protocol.TurnLog.new()
+            let page = window(mut db,id,after,tail,mut log,false)?
+            health = page.health
+            turns = if !health.trusted { .Some(saved_turns(row.data)) }
+                else if after == 0 { .Some(with_prefix(row.data,log.turns())) }
+                else { .Some(log.turns()) }
+        }
+    }
+    read_back(t,turns,row,health,hydrate)
+}
+
+/// Return a read-only cursor for WebSocket handoff. A missing session or wrong workspace
+/// is an error even if another connection already subscribes to this id.
+pub fn since(home: Home, id: str, after: u64) -> Page needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let _ = require(mut db,home,id)?
+    let tail = db.journal_tail(id) catch { _ => fail busy() }
+    let log = protocol.TurnLog.new()
+    window(mut db,id,after,tail,mut log,true)?
+}
+
+/// A resolved request is also a receipt. The UI may already have a history cursor but
+/// still need that receipt to dismiss the corresponding prompt. Never send a request here.
+pub fn receipts(home: Home, id: str, cursor: u64) -> Vec<str> needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let _ = require(mut db,home,id)?
+    let cutoff = config.iso_millis(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 300_000_000_000 })
+    let positions = db.recent_receipts(id,cutoff,cursor) catch { _ => fail busy() }
+    let frames: Vec<str> = []
+    for seq in positions {
+        if seq == 0 { continue }
+        let rows = db.journal(id,seq-1,.Some(1)) catch { _ => fail busy() }
+        if rows.len() != 1 || rows[0].seq != seq { continue }
+        let .Some(notice) = decode_entry(rows[0].event,id) else { continue }
+        if notice is .ServerRequestResolved { frames.push(protocol.announce(notice)) }
+    }
+    frames
+}
+
+/// Provider and host notices are committed before delivery. Never store an approval request as
+/// an executable frame. Only the owner is allowed to answer it.
+pub fn record(home: Home, thread: str, turn: str, data: str) -> u64 needs { Disk } fails { protocol.Fault } {
+    let v = std.json.Value.parse(data) catch { _ => fail busy() }
+    let .Some(method) = loose.string_at(v,"method") else { fail busy() }
+    let .Some(payload) = loose.member(v,"params") else { fail busy() }
+    let event = entry(thread,turn,method,payload,config.now_iso())
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let seqs = db.append_journal([event]) catch { _ => fail busy() }
+    if seqs.len() != 1 { fail busy() }
+    seqs[0] ?? fail busy()
+}
+
+pub fn tail(home: Home, thread: str) -> u64 needs { Disk } fails { protocol.Fault } {
+    let db = storage.SessionDb.open(storage.OpenOptions { root_dir: home.root.clone() }) catch { _ => fail busy() }
+    defer storage.SessionDb.close(move db)
+    let _ = require(mut db,home,thread)?
+    db.journal_tail(thread) catch { _ => fail busy() }
+}

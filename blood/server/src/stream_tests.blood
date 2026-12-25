@@ -47,7 +47,7 @@ test "a response can satisfy only the request displayed on the same socket, once
 
 test "closing the owner unblocks a pending approval without writing" {
     provide { std.tasks.PoolTasks } {
-        let delivery = stream_for([])
+        let delivery = stream_for()
         defer release_stream(move delivery)
         scope {
             let model = fork {

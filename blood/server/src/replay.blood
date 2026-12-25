@@ -1,0 +1,110 @@
+/// A socket owns one next-unseen position per thread. The journal, never a best-effort
+/// queue, supplies both catch-up and live frames. Registration and publishing share the
+/// short dispatch lock. No writer waits for another socket to drain.
+namespace server
+
+struct Cursor { thread: str, after: u64 }
+
+fn suppressed(peer: Peer, method: str) -> bool { peer.muted.any({ name => name == method }) }
+
+fn follow(mut peer: Peer, id: str, seq: u64) {
+    for i in 0..peer.watches.len() {
+        if peer.watches[i].thread == id { peer.watches[i].after = seq; return }
+    }
+    peer.watches.push(Cursor { thread: id.clone(), after: seq })
+}
+
+fn detach(mut peer: Peer, id: protocol.FrameId, thread: str, clients: Clients) -> Vec<str> {
+    let status = if clients.live.contains(thread) || peer.watches.any({ w => w.thread == thread }) {
+        protocol.ThreadUnsubscribeStatus.NotSubscribed
+    } else { protocol.ThreadUnsubscribeStatus.NotLoaded }
+    for i in 0..peer.watches.len() {
+        if peer.watches[i].thread != thread { continue }
+        if (try peer.watches.remove(i)).is_err() { break }
+        status = .Unsubscribed
+        break
+    }
+    let frames: Vec<str> = [protocol.answer(id,.ThreadUnsubscribe(protocol.ThreadUnsubscribeResult { status }))]
+    if status is .Unsubscribed && !peer.http && !suppressed(peer,"thread/closed") {
+        frames.push(protocol.announce(.ThreadClosed(protocol.ThreadIdParams { thread_id: thread.clone() })))
+    }
+    frames
+}
+
+priv fn wanted(peer: Peer, frame: str) -> bool {
+    if peer.muted.is_empty() { return true }
+    let .Ok(value) = try std.json.Value.parse(frame) else { return false }
+    let .Some(method) = loose.string_at(value,"method") else { return false }
+    !suppressed(peer,method)
+}
+
+fn attach(home: harness.Home, mut peer: Peer, id: protocol.FrameId, result: protocol.ThreadResumeResult,
+    p: protocol.ThreadResumeParams) -> Vec<str> needs { harness.Disk } {
+    let thread = result.thread.clone()
+    let frames: Vec<str> = [protocol.answer(id,.ThreadResume(result.clone()))]
+    // Without a known cursor, reattach at the current head. A loaded chat already owns its
+    // visible history. Explicit cursors request only the suffix missing after that point.
+    let resume_at = p.after_seq ?? thread.last_event_seq
+    let after = if peer.active == .Some(thread.id.clone()) { thread.last_event_seq } else { resume_at }
+    // The suffix already carries its own resolutions. Only restore older receipts, including
+    // on a cursorless resume. An approval is never offered for a second decision.
+    if thread.last_event_seq > 0 && !suppressed(peer,"serverRequest/resolved") {
+        let cutoff = if after > 0 { std.num.min(after,thread.last_event_seq) } else { thread.last_event_seq }
+        let receipts = harness.receipts(home,p.thread_id,cutoff) catch { fault => return [protocol.refuse(.Some(id.clone()),fault)] }
+        for frame in receipts { frames.push(frame.clone()) }
+    }
+    if after > 0 && after < thread.last_event_seq && result.replay_health is .Some(h) && h.trusted {
+        let page = harness.since(home,p.thread_id,after) catch { fault => return [protocol.refuse(.Some(id.clone()),fault)] }
+        let attached = protocol.ThreadResumeResult { thread: thread.clone(), replay_health: .Some(page.health) }
+        frames[0] = protocol.answer(id,.ThreadResume(attached))
+        for data in page.frames { if wanted(peer,data) { frames.push(data.clone()) } }
+        follow(mut peer,p.thread_id,page.through)
+    } else { follow(mut peer,p.thread_id,thread.last_event_seq) }
+    if !suppressed(peer,"thread/started") { frames.push(protocol.announce(.ThreadStarted(protocol.ThreadResult { thread }))) }
+    frames
+}
+
+fn signal(sticky: std.sync.Shared<std.sync.Mutex<Clients>>) {
+    sticky.with_mutex { mut clients => clients.generation += 1 }
+}
+
+/// A client reconnecting between the database commit and this signal reads the new tail in its
+/// resume. Its first live read will exclude that sequence. A commit after that read advances the
+/// generation again. A gap closes this socket rather than reporting a new cursor as complete.
+fn flush_live(c: model_http.Caller, home: harness.Home, mut peer: Peer, sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool
+    needs { Socket, harness.Disk } {
+    let stamp = sticky.with_mutex { mut clients => clients.generation }
+    if stamp == peer.seen { return true }
+    for i in 0..peer.watches.len() {
+        let channel = peer.watches[i].clone()
+        if peer.active == .Some(channel.thread.clone()) { continue }
+        let .Ok(page) = try harness.since(home,channel.thread,channel.after) else { return false }
+        if page.health.snapshot_required { return false }
+        for data in page.frames { if wanted(peer,data) && !send_text(c,data) { return false } }
+        peer.watches[i].after = page.through
+    }
+    peer.seen = stamp
+    true
+}
+
+fn forward(c: model_http.Caller, home: harness.Home, thread: str, turn: str, frame: str, peer: Peer,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> bool needs { Socket, harness.Disk } {
+    if (try harness.record(home,thread,turn,frame)).is_err() { return false }
+    signal(sticky)
+    if !peer.watches.any({ w => w.thread == thread }) || !wanted(peer,frame) { return true }
+    send_text(c,frame)
+}
+
+fn next_input(mut c: model_http.Caller, mut state: model_http.Messages, home: harness.Home, mut peer: Peer,
+    sticky: std.sync.Shared<std.sync.Mutex<Clients>>) -> Option<str> needs { Socket, harness.Runtime } {
+    if peer.watches.is_empty() { return c.next_message(mut state,2_097_152) }
+    loop {
+        if std.tasks.scope_cancelled() || !flush_live(c,home,mut peer,sticky) { return .None }
+        match c.poll_message(mut state,2_097_152) {
+            .Idle => std.sys.Clock.sleep(std.time.millis(40))
+            .Closed => return .None
+            .Control => {}
+            .Text(raw) => return .Some(raw)
+        }
+    }
+}

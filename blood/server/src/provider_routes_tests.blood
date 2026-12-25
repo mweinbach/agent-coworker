@@ -1,0 +1,104 @@
+namespace server
+
+priv fn offline_home() -> harness.Home {
+    harness.Home { cwd: "/work", root: "/unused", provider: .Openai, model: "gpt-5.4", endpoint: .Some("http://127.0.0.1:12345/v1") }
+}
+
+priv fn provider_read(method: str, params: str) -> protocol.Reply needs { std.sys.Clock } fails { protocol.Fault } {
+    let body = std.json.Value.parse(params) catch { _ => fail protocol.Fault.new(-32603, "Bad test JSON.") }
+    let request = protocol.Request.of("cowork/provider/${method}", .Some(body))?
+    provider_route(offline_home(), request, "workspace-id")? ?? fail protocol.Fault.new(-32601, "Unhandled method.")
+}
+
+test "a scoped refresh returns the whole bundled catalog, with defaults and no live connections" {
+    provide { std.sys.Host } {
+        let .ProviderCatalogRead(result) = provider_read("catalog/read", r#"{"cwd":"/work","refresh":true,"provider":"openai"}"#)? else { assert false; return }
+        let e = result.event
+        assert e.session_id == .Some("workspace-id") && e.connected.is_empty()
+        assert e.all.len() == protocol.ALL_PROVIDERS.len() && e.default.len() == e.all.len()
+        for i in 0..e.all.len() {
+            let p = e.all[i]
+            assert p.id == protocol.ALL_PROVIDERS[i] && p.name != ""
+            assert p.state == .Some(.Unreachable)
+            assert e.default.get_cloned(p.id.text()) == .Some(p.default_model.clone())
+            if p.id == .Lmstudio {
+                assert p.models.is_empty() && p.default_model == ""
+            } else {
+                assert p.models.any({ model => model.id == p.default_model && model.enabled != .Some(false) })
+            }
+        }
+        assert e.default.get_cloned("openai") == .Some("gpt-5.4")
+    }
+}
+
+test "offline authentication methods describe every provider and preserve the sign-in fields" {
+    provide { std.sys.Host } {
+        let .ProviderAuthMethodsRead(result) = provider_read("authMethods/read", r#"{"cwd":"/work"}"#)? else { assert false; return }
+        assert result.event.session_id == .Some("workspace-id")
+        let methods = result.event.methods
+        assert methods.len() == protocol.ALL_PROVIDERS.len()
+        for id in protocol.ALL_PROVIDERS { assert methods.contains(id.text()) }
+        let .Some(codex) = methods.get_view("codex-cli") else { assert false; return }
+        assert !codex.is_empty() && codex[0].id == "oauth_cli" && codex[0].kind == .Oauth
+        let .Some(aws) = methods.get_view("bedrock") else { assert false; return }
+        assert aws.any({ m => m.fields is .Some(fields) && !fields.is_empty() })
+    }
+}
+
+test "refresh, including forced discovery, never reports a login or verified provider" {
+    provide { std.sys.Host } {
+        let .ProviderStatusRefresh(result) = provider_read("status/refresh", r#"{"refreshBedrockDiscovery":true}"#)? else { assert false; return }
+        assert result.event.session_id == .Some("workspace-id")
+        let rows = result.event.providers
+        assert rows.len() == protocol.ALL_PROVIDERS.len()
+        for row in rows {
+            assert !row.authorized && !row.verified && row.account.is_none() && row.usage.is_none()
+            assert row.saved_api_key_masks.is_none() && row.saved_field_masks.is_none()
+            assert config_core.is_rfc3339(row.checked_at)
+            if row.provider == .Lmstudio { assert row.mode == .Error && row.message.contains("offline") }
+            else { assert row.mode == .Missing }
+        }
+    }
+}
+
+test "runtime status reports offline availability without checking or downloading versions" {
+    provide { std.sys.Host } {
+        let .ProviderCodexAppServerStatus(codex) = provider_read("codexAppServer/status", r#"{"checkLatest":true}"#)? else { assert false; return }
+        assert !codex.status.available && codex.status.source == .Missing
+        for id in ["codex-cli", "claude-sdk", "antigravity-acp"] {
+            let .ProviderRuntimeStatus(r) = provider_read("runtime/status", "{\"provider\":\"${id}\"}")? else { assert false; return }
+            assert r.provider.text() == id && !r.status.available && r.status.command.is_none() && r.status.message.contains("offline")
+        }
+        assert (try provider_read("runtime/status", r#"{"provider":"openai"}"#)) is .Err(protocol.Fault { code: -32602, .. })
+    }
+}
+
+test "offline capabilities use the loopback workspace and never claim an endpoint check" {
+    provide { std.sys.Host } {
+        let .ProviderCapabilitiesCheck(own) = provider_read("capabilities/check", r#"{"baseUrl":"  ","refresh":true}"#)? else { assert false; return }
+        assert own.provider == "openai" && own.model == "gpt-5.4" && own.strategy == .Auto
+        assert own.capabilities.source == .StaticClassifier && own.capabilities.checked_at_ms.is_none()
+        assert own.capabilities.endpoint_host == .Some("127.0.0.1") && own.capabilities.native_tool_search.is_none()
+        let .ProviderCapabilitiesCheck(other) = provider_read("capabilities/check", r#"{"baseUrl":"https://api.openai.com/v1","model":"gpt-5.6","refresh":true}"#)? else { assert false; return }
+        assert other.capabilities.source == .StaticClassifier && other.capabilities.checked_at_ms.is_none()
+        assert other.capabilities.endpoint_host == .Some("api.openai.com") && other.capabilities.native_tool_search.is_some()
+        let .ProviderCapabilitiesCheck(claude) = provider_read("capabilities/check", r#"{"provider":"anthropic"}"#)? else { assert false; return }
+        assert claude.model == config_core.ProviderSpecs.bundled()?.of(.Anthropic).default_model
+        let too_long = "x".repeat(513)
+        assert (try provider_read("capabilities/check", "{\"model\":\"${too_long}\"}")) is .Err(protocol.Fault { code: -32602, .. })
+    }
+}
+
+test "every provider read rejects another workspace and leaves mutations for dispatch" {
+    provide { std.sys.Host } {
+        for method in ["catalog/read", "authMethods/read", "status/refresh", "codexAppServer/status", "capabilities/check"] {
+            assert (try provider_read(method, r#"{"cwd":"/other"}"#)) is .Err(protocol.Fault { code: -32602, .. })
+        }
+        assert (try provider_read("runtime/status", r#"{"cwd":"/other","provider":"codex-cli"}"#)) is .Err(protocol.Fault { code: -32602, .. })
+        assert (try provider_read("catalog/read", r#"{"bogusKey":true}"#)) is .Err(protocol.Fault { code: -32602, .. })
+        assert (try provider_read("capabilities/check", r#"{"provider":"bogus"}"#)) is .Err(protocol.Fault { code: -32602, .. })
+        assert (try provider_read("capabilities/check", r#"{"threadId":"foreign"}"#)) is .Err(protocol.Fault { code: -32602, .. })
+        let logout = protocol.Request.ProviderAuthLogout(protocol.CwdProviderParams { cwd: .None, provider: .Openai })
+        assert provider_route(offline_home(), logout, "workspace-id")?.is_none()
+    }
+}

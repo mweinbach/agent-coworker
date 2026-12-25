@@ -1,0 +1,53 @@
+/// Session-local settings that the loopback runner actually uses.
+namespace harness
+
+/// A local Responses server can use names outside the bundled catalog. Keep the same
+/// byte limit as thread/start and reject empty names and control characters.
+fn checked_model(name: str) -> str fails { protocol.Fault } {
+    if name.len() > 512 { fail invalid("Model name too long.") }
+    for c in name.chars() {
+        if c < 32 || (127 <= c && c < 160) { fail invalid("A model name cannot contain control characters.") }
+    }
+    config_core.non_empty(name) ?? fail invalid("A model name is required.")
+}
+
+fn set_model(home: Home, mut db: storage.SessionDb, p: protocol.SessionModelSetParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let (row,_) = editable(home,mut db,p.thread_id)?
+    if row.data.provider != .Openai || protocol.ProviderId.parse(p.provider.clone() ?? "openai") != .Some(.Openai) {
+        fail invalid("The offline server supports only the openai provider on a loopback endpoint.")
+    }
+    row.data.model = checked_model(p.model)?
+    row.data.updated_at = config.now_iso()
+    // No inference continuation survives a turn here. Keep the turn receipts in provider_state.
+    let event = protocol.SessionConfigUpdatedNotice {
+        session_id: row.session_id.clone(), config: protocol.SessionConfigUpdatedConfig {
+            provider: row.data.provider.text().clone(), model: row.data.model.clone(),
+            working_directory: row.data.working_directory.clone(), output_directory: row.data.output_directory.clone(),
+            uploads_directory: row.data.uploads_directory.clone(),
+        },
+    }
+    commit_settings(mut db,move row,"config_updated")?
+    .SessionModelSet(protocol.SessionModelSetResult { event })
+}
+
+/// Clients can reduce the existing step limit, but cannot raise the local runner's ceiling.
+fn max_steps(data: storage.SessionData) -> u64 fails { protocol.Fault } {
+    let .Some(history) = turn_history(data) else { fail invalid("Invalid turn history.") }
+    history.max_steps ?? 16
+}
+
+fn set_config(home: Home, mut db: storage.SessionDb, p: protocol.SessionConfigSetParams) -> protocol.Reply needs { Disk } fails { protocol.Fault } {
+    let (row,history) = editable(home,mut db,p.thread_id)?
+    if p.config.len() != 1 || !p.config.contains("maxSteps") {
+        fail invalid("The offline server supports only maxSteps in a session config patch.")
+    }
+    let config = wire.decode<protocol.SessionConfig>(config_core.object_value(p.config)) catch {
+        _ => fail invalid("maxSteps must be an integer from 1 to 16.")
+    }
+    let steps = config.max_steps ?? 0
+    if steps == 0 || steps > 16 { fail invalid("maxSteps must be an integer from 1 to 16.") }
+    history.max_steps = .Some(steps)
+    history.store(mut row.data)?
+    commit_settings(mut db,move row,"session_config")?
+    .SessionConfigSet(protocol.SessionConfigSnapshot { event: protocol.SessionConfigNotice { session_id: p.thread_id.clone(), config } })
+}

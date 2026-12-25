@@ -5,6 +5,10 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
+        Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "sign_in", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "config_core" }
         Dep { name: "providers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "agent_tools", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] }

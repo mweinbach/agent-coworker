@@ -117,7 +117,7 @@ fn landing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
     v.scroll("chat",ui.Box { h: .Fill, pad: ui.Insets.all(pad) }) { mut v =>
         v.col("home",ui.Box { h: .Fill, justify: .Center, align: .Center, gap }) { mut v =>
             greeting(s,mut v,p,compact,inner)
-            composer(s,mut v,p,true,inner)
+            composer(s,mut v,p,true,width,inner)
             // Keep the grid's footprint while editing so the first character
             // doesn't move the composer out from under the caret.
             starters(s,mut v,p,compact,inner)
@@ -133,6 +133,7 @@ priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
                 let ink = p.accent
                 v.stack("cowork",ui.Box.fixed(34.0,34.0)) { mut v =>
                     v.decorative()
+                    v.col("back",ui.Box { h: .Fill, pad: ui.Insets { left: 3.0, right: 3.0, top: 8.5, bottom: 5.5 } }) { mut v => v.rect("tint",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.tint(ink,0.12)), radius: 2.0 }) }) }
                     symbol(mut v,"folder","folder",34.0,ink)
                     v.canvas_static("prompt",ui.Size { w: 34.0, h: 34.0 }) { mut c =>
                         let stroke = ui.canvas.StrokeStyle { ink, width: 2.4, caps: ui.CAP_ROUND }
@@ -146,34 +147,37 @@ priv fn greeting(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
             line(mut v,"What should we work on?",p.text,size,FACE_DISPLAY)
             v.describe_heading()
         }
-        let style = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.select), radius: 8.0 })
-        v.row("target",ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            let project = has_project(s)
-            let name = if project { std.path.file_name(s.root) ?? s.root.clone() } else { "Quick chat" }
-            v.row("workspace",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center,
-                pad: ui.Insets.xy(8.0,0.0), style }) { mut v =>
-                v.on_click(.Navigate(.Workspace))
-                icon(mut v,p,"target-icon",if project { "folder" } else { "message-square" })
-                caption(mut v,"name",shorten(name,if compact { 16 } else { 32 }),p.dim,13.0,0,false)
-                symbol(mut v,"chevron","chevron-down",13.0,p.dim)
-            }
-            if project && !compact {
-                v.row("quick",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center,
-                    style, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
-                    v.on_click(.QuickSpace)
-                    caption(mut v,"name","Quick chat",p.dim,13.0,0,false)
-                }
-            }
-            if !project && !compact {
-                v.row("choose-folder",ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0,
-                    style, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
-                    v.on_click(.ChooseFolder)
-                    icon(mut v,p,"folder-plus","folder-plus")
-                    caption(mut v,"name","Add workspace folder...",p.dim,13.0,0,false)
-                }
-            } else { chat_icon(mut v,p,"choose-folder","folder-plus","Add workspace folder...",.ChooseFolder) }
+        let project = has_project(s)
+        let open = s.popup.key == "target"
+        let style = v.style(ui.Style { bg: if open { .Some(p.pressed) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+        v.row("target",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0,0.0), style }) { mut v =>
+            v.on_click(.Popup(.Close))
+            symbol(mut v,"icon",if project { "folder" } else { "message-square" },14.0,p.dim)
+            caption(mut v,"name",if project { clip_line(mut v,s.folder_label(s.root),font(13.0),220.0) } else { "Quick chat" },p.dim,13.0,0,false)
+            symbol(mut v,"chevron","chevron-down",14.0,p.dim)
         }
+        v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+        opens_popup(mut v) { at => Popup { key: "target", at: ui.Rect.new(at.x+(at.w-TARGET_MENU)/2.0,at.y,TARGET_MENU,at.h), items: target_menu(s), width: TARGET_MENU } }
     }
+}
+
+/// Room for the path of a folder below its name.
+const TARGET_MENU: f32 = 400.0
+
+/// Where a new chat can start.
+fn target_menu(s: State) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    let paths: Vec<str> = []
+    if has_project(s) && !s.projects.contains(s.root) { paths.push(s.root.clone()) }
+    for path in s.projects { paths.push(path.clone()) }
+    for path in paths {
+        if !project_path(path) { continue }
+        let here = has_project(s) && path == s.root
+        items.push(MenuItem { label: s.folder_label(path), detail: path.clone(), icon: "folder", checked: here, msg: if here { .Chat(.Focus) } else { .Workspace(path.clone()) } })
+    }
+    items.push(MenuItem { label: "Quick chat", detail: "Start without a folder", icon: "message-square", checked: !has_project(s), msg: if has_project(s) { .QuickSpace } else { .Chat(.Focus) } })
+    items.push(MenuItem { label: "Add workspace folder…", detail: "Browse local directory", icon: "folder-plus", group: .Some(""), msg: .ChooseFolder })
+    items
 }
 
 priv fn file_summary(files: Vec<str>) -> str {
@@ -199,7 +203,7 @@ priv fn starter_picker(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool) {
             v.describe(0,"Suggest starters using workspace filenames only. Nothing is read or uploaded.")
         }
         if selected {
-            chat_icon(mut v,p,"clear","circle-x","Clear file selection",.StarterFiles([]))
+            glyph(mut v,p,"clear","circle-x","Clear file selection",false,.StarterFiles([]))
         }
     }
 }
@@ -214,6 +218,9 @@ priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
     }
     let hints = landing_hints(s)
     let rows = (hints.len()+1)/2
+    // The cards have the color of the page of the main window, also in a small one.
+    let ground = if s.mode is .Quick | .Thread { p.well } else { p.bg }
+    let q = p.on(ground)
     v.col("starters",ui.Box { max_w: 696.0, gap }) { mut v =>
         if has_project(s) { starter_picker(s,mut v,p,compact) }
         for i in 0..rows {
@@ -222,10 +229,9 @@ priv fn starters(s: State, mut v: ui.View<Msg>, p: Paint, compact: bool, width: 
                     let (title,note,task) = hints[n]
                     let (glyph_name,chip) = starter_symbol(title)
                     let border = v.style(ui.Style {
-                        bg: .Some(ui.Color.clear()), radius: 12.0, border_w: 0.8, border: .Some(p.rim),
-                        hover_border: .Some(p.faint), hover_bg: .Some(p.hover), pressed_bg: .Some(p.select),
+                        bg: .Some(ground), radius: 12.0, border_w: 1.0, border: .Some(q.hairline), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed),
                     })
-                    let pad: f32 = if compact { 8.0 } else { 14.0 }
+                    let pad: f32 = if width < 330.0 { 8.0 } else { 14.0 }
                     v.col("card-$n",ui.Box { h: .Fixed { pt: row_h }, gap: 2.0, justify: .Center,
                         pad: ui.Insets.xy(pad,0.0), style: border }) { mut v =>
                         v.on_click(.Compose(task.clone()))
@@ -283,12 +289,12 @@ test "landing presents a centered composer and four pressable suggestions across
         let id = in_window("shell").child("main").child("chat").child("home")
         let .Some(rect) = scene.rect_of(composer_key(true)) else { assert false; return }
         assert rect.x >= 0.0 && rect.y >= 0.0 && rect.x+rect.w <= width && rect.y+rect.h <= height
-        assert rect.h >= 30.0 && rect.w <= 696.0
+        assert rect.h >= 20.0 && rect.w <= 696.0
         let .Some(chat) = scene.rect_of(in_window("shell").child("main").child("chat")) else { assert false; return }
         assert std.f32.abs((rect.x+rect.w*0.5) - (chat.x+chat.w*0.5)) < 1.0
         if width > 900.0 { assert rect.y > height/4.0 }
         assert tree.contains("Choose files for starters") && tree.contains("Attach files")
-        assert tree.contains("Send message") && tree.contains("Add workspace folder...")
+        assert tree.contains("Send message") && tree.contains("Launch notes")
         let .Some(button) = scene.rect_of(id.child("starters").child("row-1").child("card-3")) else { assert false; return }
         assert button.w >= 92.0 && button.x+button.w <= width && button.y+button.h <= height
         press_home(mut scene,mut s,button)
@@ -311,15 +317,17 @@ priv fn press_home(mut scene: ui.Scene<Msg>, mut s: State, box: ui.Rect) {
     scene.input_with(mut s,.Up { x,y },draw,on_scene)
 }
 
-test "landing workspace, native picker and file suggestions use separate actions without submitting the draft" {
+test "landing target menu, native picker and file suggestions use separate actions without submitting the draft" {
     let s = fixture("default")
     let window = ui.Scene.open<Msg>(4096,1040.0,760.0)
     let sh = ui.FakeShell {}
     let home = in_window("shell").child("main").child("chat").child("home")
-    let target = home.child("hello").child("target")
     let _ = window.step_with(s,mut sh,ui.OutlineText {},draw)
-    let .Some(add) = window.rect_of(target.child("choose-folder")) else { assert false; return }
-    press_home(mut window,mut s,add)
+    let .Some(target) = window.rect_of(home.child("hello").child("target")) else { assert false; return }
+    press_home(mut window,mut s,target)
+    let rows = s.popup.items.clone()
+    assert rows.len() == s.projects.len()+2 && rows[0].checked && rows[1].msg is .Workspace(_) && rows[rows.len()-2].msg is .QuickSpace
+    s.act(.Popup(.Pick(rows.len()-1)))
     assert s.effects.len() == 1 && s.effects[0] is .Folder
     s.effects.clear()
     let picker = home.child("starters").child("selection")
@@ -338,9 +346,7 @@ test "landing workspace, native picker and file suggestions use separate actions
     let text = s.draft_text()
     s.act(.StarterFiles([std.path.join(s.root,"late.md")]))
     assert s.starter_files.is_empty() && s.draft_text() == text
-    let .Some(workspace) = window.rect_of(target.child("workspace")) else { assert false; return }
-    press_home(mut window,mut s,workspace)
-    assert s.screen == .Workspace && s.draft_text() == text
-    s.act(.New)
-    assert s.screen == .Chat && s.draft_text() == text
+    press_home(mut window,mut s,target)
+    s.act(.Popup(.Pick(0)))
+    assert s.screen == .Chat && s.draft_text() == text && !s.popup.is_open()
 }

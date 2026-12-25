@@ -136,3 +136,20 @@ test "child routing follows the primary model on a provider change and cannot us
         assert allowed.config.preferred_child_model_ref == .Some("openai:local")
     }
 }
+
+test "the folder's settings say how much of a tool's answer goes to the model" {
+    provide { std.sys.Host, tool_files.FileSys } {
+        let tmp = std.r#test.TempDir.with_prefix("harness-output-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = settings_fixture(tmp.path())?
+        assert output_limit(h) == .Some(25_000)
+        let _ = apply_json(h,r#"{"config":{"toolOutputOverflowChars":1200}}"#)?
+        assert output_limit(h) == .Some(1200)
+        let _ = apply_json(h,r#"{"config":{"toolOutputOverflowChars":null}}"#)?
+        assert output_limit(h).is_none()
+        let _ = apply_json(h,r#"{"config":{"clearToolOutputOverflowChars":true}}"#)?
+        assert output_limit(h) == .Some(25_000)
+        config.write_text_atomic(settings_path(h),"{",.Some(config.PRIVATE_FILE_MODE))?
+        assert output_limit(h) == .Some(25_000)
+    }
+}

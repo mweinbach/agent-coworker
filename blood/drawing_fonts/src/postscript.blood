@@ -1,0 +1,173 @@
+/// Fonts of PDF files, which have outlines without the tables around them, and glyphs that are found by names and numbers.
+namespace drawing_fonts
+
+const OP_ENCODING: u64 = 16
+
+/// Opens PostScript outlines that stand alone.
+pub fn Font.open_outlines(data: [u8]) -> Option<Font> {
+    let glyphs = read_cff(data, Span { at: 0, len: data.len() }, false)?.chars.count
+    let file = std.bytes.Bytes.with_capacity(data.len() + 52)
+    let start: u64 = 12 + 2 * 16
+    file.push_u32_be(OTTO_TAG.to_u32())
+    for n in [2u16, 32, 1, 0] { file.push_u16_be(n) }
+    for (tag, at, len) in [(CFF1, start + 8, data.len()), (MAXP, start, 6u64)] {
+        file.push_u32_be(tag.to_u32())
+        file.push_u32_be(0)
+        file.push_u32_be(at.to_u32())
+        file.push_u32_be(len.to_u32())
+    }
+    file.push_u32_be(0x5000)
+    file.push_u16_be(std.num.min(glyphs, 0xffff).to_u16())
+    file.push_u16_be(0)
+    file.push_bytes(data)
+    Font.open(file.into_vec(), 0)
+}
+
+/// The glyph with this number in the collection of characters that the font was made from. Other fonts number their glyphs themselves.
+pub fn Font.glyph_numbered(f: Font, number: u64) -> Option<u32> {
+    if f.outlines is .Cff(c) && c.cid { return .Some(c.glyph_called(f.data, number)?.to_u32()) }
+    if number < f.glyphs { .Some(number.to_u32()) } else { .None }
+}
+
+/// The glyph with this name, in a font with PostScript outlines.
+pub fn Font.glyph_named(f: Font, name: str) -> Option<u32> {
+    let .Cff(c) = f.outlines else { return .None }
+    if name == ".notdef" { return .Some(0) }
+    for i in 0..NAMES.len() {
+        let (known, _) = NAMES[i]
+        if known == name { return .Some(c.glyph_called(f.data, i + 1)?.to_u32()) }
+    }
+    let strings = c.strings(f.data)?
+    let wanted = std.bytes.of_str(name)
+    for i in 0..strings.count {
+        let span = strings.get(f.data, i)?
+        if f.data[span.at..span.end()] == wanted.view_of() { return .Some(c.glyph_called(f.data, OWN_NAMES + i)?.to_u32()) }
+    }
+    .None
+}
+
+/// The glyph of a character code by the font's own table for that.
+pub fn Font.glyph_coded(f: Font, code: u64) -> Option<u32> {
+    let d: [u8] = f.data
+    if f.outlines is .TrueType(_) {
+        if !f.charmap.symbols && !f.charmap.mac_roman { return .None }
+        return .Some((f.charmap.find(d, code) ?? f.charmap.find(d, 0xf000 + code)?).to_u32())
+    }
+    let .Cff(c) = f.outlines else { return .None }
+    let encoding: u64 = 0
+    for e in read_dict(d, c.top(d)?) { if e.op == OP_ENCODING { encoding = arg(e, 0) } }
+    if encoding == 0 { return .Some(c.standard_glyph(d, code)?.to_u32()) }
+    if encoding == 1 || code > 255 { return .None }
+    let at = c.table.at + encoding
+    let format = be8(d, at)?
+    let count = be8(d, at + 1)?
+    let glyph: u64 = 1
+    if format & 127 == 0 {
+        for i in 0..count { if be8(d, at + 2 + i)? == code { return .Some((i + 1).to_u32()) } }
+    } else {
+        for i in 0..count {
+            let first = be8(d, at + 2 + 2 * i)?
+            let more = be8(d, at + 3 + 2 * i)?
+            if code >= first && code - first <= more { return .Some((glyph + code - first).to_u32()) }
+            glyph += more + 1
+        }
+    }
+    if format & 128 == 0 { return .None }
+    let extra = at + 2 + count * (if format & 127 == 0 { 1u64 } else { 2 })
+    for i in 0..be8(d, extra)? {
+        if be8(d, extra + 1 + 3 * i)? == code { return .Some(c.glyph_called(d, be16(d, extra + 2 + 3 * i)?)?.to_u32()) }
+    }
+    .None
+}
+
+/// The character that a glyph name stands for, such as `eacute` or `uni00E9`.
+pub fn char_named(name: str) -> Option<u32> {
+    let plain = name.split(".")[0]
+    if plain.is_empty() { return .None }
+    for (known, char) in NAMES { if known == plain { return .Some(char) } }
+    for (known, char) in MORE_NAMES { if known == plain { return .Some(char) } }
+    let digits = if plain.starts_with("uni") && plain.len() >= 7 { plain[3..7].clone() }
+        else if plain.starts_with("u") && plain.len() >= 5 && plain.len() <= 7 { plain[1..].clone() } else { return .None }
+    let char: u32 = 0
+    for i in 0..digits.len() { char = char * 16 + (std.enc.hex_nibble(digits.byte(i))?).to_u32() }
+    if char > 0x10ffff || (char >= 0xd800 && char < 0xe000) { .None } else { .Some(char) }
+}
+
+/// The name of the glyph of a character, or nothing.
+pub fn name_of_char(char: u32) -> str {
+    for (name, known) in NAMES { if known == char { return "$name" } }
+    for (name, known) in MORE_NAMES { if known == char { return "$name" } }
+    ""
+}
+
+/// More names of Adobe's list that papers and forms use.
+const MORE_NAMES: [(str, u32); 76] = [
+    ("Euro", 0x20ac), ("nbspace", 0xa0), ("ff", 0xfb00), ("ffi", 0xfb03), ("ffl", 0xfb04), ("alpha", 0x3b1), ("beta", 0x3b2),
+    ("gamma", 0x3b3), ("delta", 0x3b4), ("epsilon", 0x3b5), ("epsilon1", 0x3f5), ("zeta", 0x3b6), ("eta", 0x3b7), ("theta", 0x3b8),
+    ("iota", 0x3b9), ("kappa", 0x3ba), ("lambda", 0x3bb), ("nu", 0x3bd), ("xi", 0x3be), ("pi", 0x3c0), ("rho", 0x3c1),
+    ("sigma", 0x3c3), ("tau", 0x3c4), ("upsilon", 0x3c5), ("phi", 0x3c6), ("phi1", 0x3d5), ("chi", 0x3c7), ("psi", 0x3c8),
+    ("omega", 0x3c9), ("Gamma", 0x393), ("Delta", 0x394), ("Theta", 0x398), ("Lambda", 0x39b), ("Xi", 0x39e), ("Pi", 0x3a0),
+    ("Sigma", 0x3a3), ("Phi", 0x3a6), ("Psi", 0x3a8), ("Omega", 0x3a9), ("lessequal", 0x2264), ("greaterequal", 0x2265),
+    ("notequal", 0x2260), ("infinity", 0x221e), ("element", 0x2208), ("summation", 0x2211), ("product", 0x220f),
+    ("integral", 0x222b), ("radical", 0x221a), ("partialdiff", 0x2202), ("approxequal", 0x2248), ("equivalence", 0x2261),
+    ("arrowright", 0x2192), ("arrowleft", 0x2190), ("arrowup", 0x2191), ("arrowdown", 0x2193), ("arrowdblright", 0x21d2),
+    ("union", 0x222a), ("intersection", 0x2229), ("reflexsubset", 0x2286), ("propersubset", 0x2282), ("emptyset", 0x2205),
+    ("logicaland", 0x2227), ("logicalor", 0x2228), ("asteriskmath", 0x2217), ("periodinverted", 0x2d9), ("star", 0x22c6),
+    ("angbracketleft", 0x27e8), ("angbracketright", 0x27e9), ("bardbl", 0x2016), ("universal", 0x2200), ("existential", 0x2203),
+    ("proportional", 0x221d), ("similar", 0x223c), ("prime", 0x2032), ("lozenge", 0x25ca), ("dotmath", 0x22c5),
+]
+
+/// The names that the font has of its own.
+fn Cff.strings(c: Cff, d: [u8]) -> Option<CffIndex> {
+    let names = read_index(d, c.table.at + be8(d, c.table.at + 2)?, false)?
+    read_index(d, read_index(d, names.end, false)?.end, false)
+}
+
+fn Cff.top(c: Cff, d: [u8]) -> Option<Span> {
+    let names = read_index(d, c.table.at + be8(d, c.table.at + 2)?, false)?
+    read_index(d, names.end, false)?.get(d, 0)
+}
+
+/// The number of the first name that a font has of its own.
+const OWN_NAMES: u64 = 391
+
+/// The names that every font knows by their numbers from 1 on, and the characters that they stand for.
+const NAMES: [(str, u32); 228] = [
+    ("space", 0x20), ("exclam", 0x21), ("quotedbl", 0x22), ("numbersign", 0x23), ("dollar", 0x24), ("percent", 0x25),
+    ("ampersand", 0x26), ("quoteright", 0x2019), ("parenleft", 0x28), ("parenright", 0x29), ("asterisk", 0x2a),
+    ("plus", 0x2b), ("comma", 0x2c), ("hyphen", 0x2d), ("period", 0x2e), ("slash", 0x2f), ("zero", 0x30), ("one", 0x31),
+    ("two", 0x32), ("three", 0x33), ("four", 0x34), ("five", 0x35), ("six", 0x36), ("seven", 0x37), ("eight", 0x38),
+    ("nine", 0x39), ("colon", 0x3a), ("semicolon", 0x3b), ("less", 0x3c), ("equal", 0x3d), ("greater", 0x3e),
+    ("question", 0x3f), ("at", 0x40), ("A", 0x41), ("B", 0x42), ("C", 0x43), ("D", 0x44), ("E", 0x45), ("F", 0x46),
+    ("G", 0x47), ("H", 0x48), ("I", 0x49), ("J", 0x4a), ("K", 0x4b), ("L", 0x4c), ("M", 0x4d), ("N", 0x4e), ("O", 0x4f),
+    ("P", 0x50), ("Q", 0x51), ("R", 0x52), ("S", 0x53), ("T", 0x54), ("U", 0x55), ("V", 0x56), ("W", 0x57), ("X", 0x58),
+    ("Y", 0x59), ("Z", 0x5a), ("bracketleft", 0x5b), ("backslash", 0x5c), ("bracketright", 0x5d), ("asciicircum", 0x5e),
+    ("underscore", 0x5f), ("quoteleft", 0x2018), ("a", 0x61), ("b", 0x62), ("c", 0x63), ("d", 0x64), ("e", 0x65),
+    ("f", 0x66), ("g", 0x67), ("h", 0x68), ("i", 0x69), ("j", 0x6a), ("k", 0x6b), ("l", 0x6c), ("m", 0x6d), ("n", 0x6e),
+    ("o", 0x6f), ("p", 0x70), ("q", 0x71), ("r", 0x72), ("s", 0x73), ("t", 0x74), ("u", 0x75), ("v", 0x76), ("w", 0x77),
+    ("x", 0x78), ("y", 0x79), ("z", 0x7a), ("braceleft", 0x7b), ("bar", 0x7c), ("braceright", 0x7d), ("asciitilde", 0x7e),
+    ("exclamdown", 0xa1), ("cent", 0xa2), ("sterling", 0xa3), ("fraction", 0x2044), ("yen", 0xa5), ("florin", 0x192),
+    ("section", 0xa7), ("currency", 0xa4), ("quotesingle", 0x27), ("quotedblleft", 0x201c), ("guillemotleft", 0xab),
+    ("guilsinglleft", 0x2039), ("guilsinglright", 0x203a), ("fi", 0xfb01), ("fl", 0xfb02), ("endash", 0x2013),
+    ("dagger", 0x2020), ("daggerdbl", 0x2021), ("periodcentered", 0xb7), ("paragraph", 0xb6), ("bullet", 0x2022),
+    ("quotesinglbase", 0x201a), ("quotedblbase", 0x201e), ("quotedblright", 0x201d), ("guillemotright", 0xbb),
+    ("ellipsis", 0x2026), ("perthousand", 0x2030), ("questiondown", 0xbf), ("grave", 0x60), ("acute", 0xb4),
+    ("circumflex", 0x2c6), ("tilde", 0x2dc), ("macron", 0xaf), ("breve", 0x2d8), ("dotaccent", 0x2d9), ("dieresis", 0xa8),
+    ("ring", 0x2da), ("cedilla", 0xb8), ("hungarumlaut", 0x2dd), ("ogonek", 0x2db), ("caron", 0x2c7), ("emdash", 0x2014),
+    ("AE", 0xc6), ("ordfeminine", 0xaa), ("Lslash", 0x141), ("Oslash", 0xd8), ("OE", 0x152), ("ordmasculine", 0xba),
+    ("ae", 0xe6), ("dotlessi", 0x131), ("lslash", 0x142), ("oslash", 0xf8), ("oe", 0x153), ("germandbls", 0xdf),
+    ("onesuperior", 0xb9), ("logicalnot", 0xac), ("mu", 0xb5), ("trademark", 0x2122), ("Eth", 0xd0), ("onehalf", 0xbd),
+    ("plusminus", 0xb1), ("Thorn", 0xde), ("onequarter", 0xbc), ("divide", 0xf7), ("brokenbar", 0xa6), ("degree", 0xb0),
+    ("thorn", 0xfe), ("threequarters", 0xbe), ("twosuperior", 0xb2), ("registered", 0xae), ("minus", 0x2212), ("eth", 0xf0),
+    ("multiply", 0xd7), ("threesuperior", 0xb3), ("copyright", 0xa9), ("Aacute", 0xc1), ("Acircumflex", 0xc2),
+    ("Adieresis", 0xc4), ("Agrave", 0xc0), ("Aring", 0xc5), ("Atilde", 0xc3), ("Ccedilla", 0xc7), ("Eacute", 0xc9),
+    ("Ecircumflex", 0xca), ("Edieresis", 0xcb), ("Egrave", 0xc8), ("Iacute", 0xcd), ("Icircumflex", 0xce),
+    ("Idieresis", 0xcf), ("Igrave", 0xcc), ("Ntilde", 0xd1), ("Oacute", 0xd3), ("Ocircumflex", 0xd4), ("Odieresis", 0xd6),
+    ("Ograve", 0xd2), ("Otilde", 0xd5), ("Scaron", 0x160), ("Uacute", 0xda), ("Ucircumflex", 0xdb), ("Udieresis", 0xdc),
+    ("Ugrave", 0xd9), ("Yacute", 0xdd), ("Ydieresis", 0x178), ("Zcaron", 0x17d), ("aacute", 0xe1), ("acircumflex", 0xe2),
+    ("adieresis", 0xe4), ("agrave", 0xe0), ("aring", 0xe5), ("atilde", 0xe3), ("ccedilla", 0xe7), ("eacute", 0xe9),
+    ("ecircumflex", 0xea), ("edieresis", 0xeb), ("egrave", 0xe8), ("iacute", 0xed), ("icircumflex", 0xee),
+    ("idieresis", 0xef), ("igrave", 0xec), ("ntilde", 0xf1), ("oacute", 0xf3), ("ocircumflex", 0xf4), ("odieresis", 0xf6),
+    ("ograve", 0xf2), ("otilde", 0xf5), ("scaron", 0x161), ("uacute", 0xfa), ("ucircumflex", 0xfb), ("udieresis", 0xfc),
+    ("ugrave", 0xf9), ("yacute", 0xfd), ("ydieresis", 0xff), ("zcaron", 0x17e)
+]

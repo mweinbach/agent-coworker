@@ -1,0 +1,304 @@
+/// The slide show, which fills the window, and rehearsals, which play over the slide in the editor.
+///
+/// Actions only note what to do. [[Slides.play]] does it once per turn of the window, which knows the time.
+namespace desktop
+
+/// How long the end of a rehearsal stays on screen before the slide is as it was.
+const REST: f64 = 0.5
+/// How long a word at the top stays.
+const SHORTLY: f64 = 2.0
+
+@derive(Copy,Eq)
+enum ShowKind { Off, Full, Rehearsal }
+
+enum ShowStep { On, Back, First, Last, Click, Press(str), Captions, End }
+
+struct SlideShow {
+    kind: ShowKind = .Off,
+    player: SlidePlayer = SlidePlayer {},
+    /// Slides that are drawn: this one and its neighbours.
+    ready: Vec<SlideScene> = [],
+    asked: Vec<SceneWant> = [],
+    /// For a rehearsal, the slide before and the slide itself.
+    wants: Vec<SceneWant> = [],
+    /// Whether the slide that is waited for comes as it was when it was left.
+    back: bool = false,
+    steps: Vec<ShowStep> = [],
+    /// What the [[Projector]] has to do, the scenes it has, and whether it is at a frame.
+    outbox: Vec<ShowAsk> = [],
+    kept: Vec<u64> = [],
+    drawing: bool = false,
+    /// The picture is not that of the last moment yet.
+    stale: bool = false,
+    image: ui.ImageId = ui.ImageId.none(),
+    fresh: Option<Canvas> = .None,
+    spots: Vec<FrameSpot> = [],
+    has_frame: bool = false,
+    /// Points of the page in the window.
+    width: f64 = 0.0,
+    notice: str = "",
+    notice_ends: Option<f64> = .None,
+    /// When a rehearsal is over.
+    ends: Option<f64> = .None,
+    /// Whether the window has to become full screen, or stop being that.
+    screen: Option<bool> = .None,
+}
+
+fn Slides.is_showing(d: Slides) -> bool { d.show.kind == .Full }
+
+/// Starts the show from the open slide.
+fn Slides.begin_show(mut d: Slides) {
+    if d.facts.slides.is_empty() { return }
+    d.end_show()
+    d.selected = []
+    d.show.kind = .Full
+    d.show.screen = .Some(true)
+}
+
+/// Ends a show or rehearsal.
+fn Slides.end_show(mut d: Slides) {
+    if d.show.kind == .Off { return }
+    let old = std.mem.replace(mut d.show,SlideShow {})
+    if old.kind == .Full { d.show.screen = .Some(false); d.focus = .Stage; d.reveal() }
+    // The pictures of a frame on its way count for nothing, but its answer still comes.
+    d.show.drawing = old.drawing
+    d.show.width = old.width
+    d.show.outbox = old.outbox
+    d.show.asked = old.asked
+    for id in old.kept { d.show.outbox.push(.Forget(id)) }
+    if !old.image.is_none() { d.dropped.push(old.image) }
+}
+
+/// Plays the open slide in the editor, or a part of what it does.
+fn Slides.rehearse(mut d: Slides, moves: SceneMoves) {
+    d.end_show()
+    if !d.has_slide() { return }
+    let here = d.index()
+    if !(moves is .Animation(_)) && d.shown_from(here,false) is .Some(i) { d.show.wants.push(d.scene_want(i,.All)) }
+    d.show.wants.push(d.scene_want(here,moves))
+    d.show.kind = .Rehearsal
+}
+
+/// The next slide that a show stops at, leaving out hidden ones.
+fn Slides.shown_from(d: Slides, here: u64, forward: bool) -> Option<u64> {
+    let i = here
+    while if forward { i+1 < d.facts.slides.len() } else { i > 0 } {
+        i = if forward { i+1 } else { i-1 }
+        if !d.facts.slides[i].hidden { return .Some(i) }
+    }
+    .None
+}
+
+/// Pixels of a slide in the show. Steps keep a window that grows from drawing it again at every point.
+priv fn Slides.show_pixels(d: Slides) -> u64 {
+    if d.show.kind == .Rehearsal { return d.pixels() }
+    std.f64.clamp(std.f64.ceil(d.show.width*d.scale/64.0)*64.0,320.0,4096.0).to_u64()
+}
+
+fn Slides.scene_want(d: Slides, index: u64, moves: SceneMoves) -> SceneWant {
+    let own: view SlideFact = d.facts.slides[index]
+    let before: Option<SceneBefore> = if d.shown_from(index,false) is .Some(i) { .Some(SceneBefore { slide: d.facts.slides[i].id.clone(), stamp: d.facts.slides[i].stamp, number: d.facts.first+i }) } else { .None }
+    SceneWant { slide: own.id.clone(), stamp: own.stamp, number: d.facts.first+index, width: d.show_pixels(), before, moves }
+}
+
+/// A slide that was taken apart. One that nothing asks for anymore is let go.
+fn Slides.take_scene(mut d: Slides, move scene: SlideScene, move parts: Option<SceneParts>) {
+    d.show.asked = [want.clone() for want in d.show.asked if want != scene.want]
+    if d.show.kind == .Off { return }
+    if parts is .Some(_) { let .Some(own) = move parts else { return }; d.show.kept.push(own.id); d.show.outbox.push(.Keep(own)) }
+    d.show.ready.push(scene)
+}
+
+fn SlideShow.scene(own: SlideShow, want: SceneWant) -> Option<u64> { own.ready.find_index { scene => scene.want == want } }
+
+/// Asks for the slides that are needed now and next. Returns whether the first is there.
+priv fn Slides.ask_scenes(mut d: Slides, wants: Vec<SceneWant>) {
+    for want in wants {
+        if d.show.scene(want).is_some() || d.show.asked.contains(want) { continue }
+        d.show.asked.push(want.clone())
+        d.post(.Scene { want: want.clone() })
+    }
+}
+
+/// Lets go of the scenes that nothing needs anymore.
+priv fn SlideShow.tidy(mut own: SlideShow, wants: Vec<SceneWant>) {
+    own.ready = [scene.clone() for scene in own.ready if wants.contains(scene.want)]
+    let used: Vec<u64> = [scene.id for scene in own.ready]
+    if own.player.act is .Some(act) { used.push(act.scene.id) }
+    if own.player.change is .Some(change) && change.from is .Some((id,_)) { used.push(id) }
+    let kept: Vec<u64> = []
+    for id in own.kept { if used.contains(id) { kept.push(id) } else { own.outbox.push(.Forget(id)) } }
+    own.kept = kept
+}
+
+priv fn Slides.go_on(mut d: Slides, now: f64) {
+    let here = d.index()
+    let wants: Vec<SceneWant> = [d.scene_want(here,.All)]
+    for near in [d.shown_from(here,true),d.shown_from(here,false)] { if near is .Some(i) { wants.push(d.scene_want(i,.All)) } }
+    if d.show.width <= 0.0 { return }
+    // The slides around come after the one that shows.
+    if d.show.scene(wants[0]).is_none() { d.ask_scenes([wants[0].clone()]) } else { d.ask_scenes(wants) }
+    let act_at: Option<SceneWant> = if d.show.player.act is .Some(act) { .Some(act.scene.want.clone()) } else { .None }
+    if act_at != .Some(wants[0].clone()) && d.show.scene(wants[0]) is .Some(i) {
+        let scene = d.show.ready[i].clone()
+        if act_at is .Some(old) && old.slide == scene.want.slide {
+            // The window changed its size, or the slide was edited.
+            if d.show.player.act is .Some(_) { let .Some(act) = std.mem.take(mut d.show.player.act) else { return }; act.scene = scene; d.show.player.act = .Some(act) }
+            d.show.player.has_run = true
+        } else { d.show.player.enter(scene,d.show.back,now) }
+    }
+    d.show.tidy(wants)
+}
+
+/// Whether the player is at the open slide, and not at one that is still being left.
+priv fn Slides.is_there(d: Slides) -> bool { d.show.player.act is .Some(act) && act.scene.want.slide == d.current }
+
+/// Goes one step on or back. One step past the last slide ends the show.
+priv fn Slides.advance(mut d: Slides, forward: bool, now: f64) {
+    d.show.notice = ""
+    if d.is_there() && (if forward { d.show.player.forward(now) } else { d.show.player.back() }) { return }
+    let .Some(next) = d.shown_from(d.index(),forward) else { if forward { d.end_show() }; return }
+    d.show.back = !forward
+    d.go_to(next)
+}
+
+priv fn Slides.show_step(mut d: Slides, step: ShowStep, now: f64) {
+    match step {
+        .On => d.advance(true,now)
+        .Back => d.advance(false,now)
+        .Click => if !d.is_there() || d.show.player.takes_clicks() { d.advance(true,now) }
+        .First | .Last => { d.show.back = false; d.go_to(if step is .First { 0 } else { d.facts.slides.len()-1 }) }
+        .Press(shape) => if d.is_there() {
+            d.show.notice = ""
+            if !d.show.player.press(shape,now) { d.show.tell("Video and sound can't be played here yet.",now) }
+        }
+        .Captions => d.show.tell("There are no captions on this slide.",now)
+        .End => d.end_show()
+    }
+}
+
+priv fn SlideShow.tell(mut own: SlideShow, words: str, now: f64) { own.notice = words.clone(); own.notice_ends = .Some(now+SHORTLY) }
+
+/// Moves a show or rehearsal on to this moment, and asks for its picture. Returns whether the view changed.
+fn Slides.play(mut d: Slides, now: f64) -> bool {
+    if d.show.kind == .Off { return false }
+    let changed = false
+    for step in std.mem.take(mut d.show.steps) { if d.show.kind != .Off { d.show_step(step,now); changed = true } }
+    if d.show.kind == .Full {
+        if d.facts.slides.is_empty() { d.end_show(); return true }
+        d.go_on(now)
+        if d.show.notice_ends is .Some(end) && now >= end { d.show.notice = ""; d.show.notice_ends = .None; changed = true }
+    } else if d.show.kind == .Rehearsal && !d.rehearsal_goes_on(now) { d.end_show(); return true }
+    if d.show.kind == .Off { return true }
+    if d.show.player.tick(now) { d.show.stale = true }
+    if d.show.kind == .Full && d.show.player.due() is .Some(due) && now >= due { d.advance(true,now); if d.show.kind == .Off { return true } }
+    d.show.player.cues = []
+    if d.show.stale && !d.show.drawing && d.show.player.want(now,d.show_pixels()) is .Some(want) {
+        d.show.stale = want.is_moving
+        d.show.drawing = true
+        d.show.outbox.push(.Frame(want))
+    }
+    changed
+}
+
+/// Goes on with a rehearsal. Returns false when it is over, or when its slide was changed or left.
+priv fn Slides.rehearsal_goes_on(mut d: Slides, now: f64) -> bool {
+    let wants = d.show.wants.clone()
+    let last: view SceneWant = wants[wants.len()-1]
+    if last.slide != d.current || last.stamp != d.stamp(d.current) { return false }
+    d.ask_scenes(wants)
+    if d.show.player.act.is_none() {
+        for want in wants { if d.show.scene(want).is_none() { return true } }
+        for i in 0..wants.len() { if d.show.scene(wants[i]) is .Some(at) { d.show.player.enter(d.show.ready[at].clone(),i+1 < wants.len(),now) } }
+        return true
+    }
+    if d.show.ends is .Some(end) { return now < end }
+    if !d.show.player.has_rested(now) || d.show.player.forward(now) { return true }
+    d.show.ends = .Some(now+REST)
+    true
+}
+
+fn Slides.take_frame(mut d: Slides, move frame: ShowFrame) {
+    d.show.drawing = false
+    // One of a show that is over says nothing about this one.
+    if d.show.kind == .Off || !d.show.kept.contains(frame.scene) { return }
+    d.show.spots = frame.spots
+    if frame.picture is .Some(_) { d.show.fresh = move frame.picture; d.show.has_frame = true }
+}
+
+/// Exchanges asks and frames with the [[Projector]]. Returns whether something changed.
+fn State.show_turn(mut s: State, asks: std.sync.Channel<ShowAsk>, frames: std.sync.Channel<ShowFrame>) -> bool needs { std.sys.Clock } {
+    let changed = false
+    for _ in 0..8 {
+        let .Ok(frame) = frames.try_recv() else { break }
+        s.slides.take_frame(move frame)
+        changed = true
+    }
+    if s.slides.play(std.sys.Clock.now().to_f64()/1_000_000_000.0) { changed = true }
+    let left: Vec<ShowAsk> = []
+    let queued = std.mem.take(mut s.slides.show.outbox)
+    for ask in move queued {
+        if !left.is_empty() { left.push(move ask); continue }
+        let .Err(e) = asks.try_send(move ask) else { continue }
+        match move e { .Full { item } | .Closed { item } => left.push(move item) }
+    }
+    s.slides.show.outbox = left
+    changed
+}
+
+// What is on screen
+
+/// The show over the whole window.
+fn show_page(s: State, mut v: ui.View<Msg>) {
+    let d: view Slides = s.slides
+    let vp = v.vp()
+    let black = ui.Color.from_rgb(0x000000,1.0)
+    let high = std.f32.min(vp.h,vp.w*(d.facts.h/d.facts.w).to_f32())
+    let wide = high*(d.facts.w/d.facts.h).to_f32()
+    v.stack("slides-show",ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(black), clip_children: true }) }) { mut v =>
+        if !d.show.image.is_none() {
+            placed(mut v,"page",(vp.w-wide)/2.0,(vp.h-high)/2.0) { mut v => v.image("picture",ui.Size { w: wide, h: high },d.show.image) }
+        }
+        if d.show.notice != "" {
+            v.col("above",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: 24.0 } }) { mut v =>
+                v.row("notice",ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(14.0,8.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f1f1f,1.0)), radius: 9.0 }) }) { mut v =>
+                    caption(mut v,"words",d.show.notice,ui.Color.from_rgb(0xffffff,1.0),14.0,0,false)
+                }
+            }
+        }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Slides(.Show(d.show.step_at((e.x-(vp.w-wide)/2.0)/wide,(e.y-(vp.h-high)/2.0)/high))))
+            .Down { .. } | .Move | .Up { .. } | .Wheel { .. } => .Take
+            _ => .Pass
+        }
+    }
+    v.describe(0u8,"Slide ${d.index()+1} of ${d.facts.slides.len()}")
+    let plain = ui.Mods {}
+    v.key(.Right,plain,.Slides(.Show(.On)))
+    v.key(.Down,plain,.Slides(.Show(.On)))
+    v.key(.PageDown,plain,.Slides(.Show(.On)))
+    v.key(.Enter,plain,.Slides(.Show(.On)))
+    v.key(.Space,plain,.Slides(.Show(.On)))
+    v.key(.Left,plain,.Slides(.Show(.Back)))
+    v.key(.Up,plain,.Slides(.Show(.Back)))
+    v.key(.PageUp,plain,.Slides(.Show(.Back)))
+    v.key(.Backspace,plain,.Slides(.Show(.Back)))
+    v.key(.Home,plain,.Slides(.Show(.First)))
+    v.key(.End,plain,.Slides(.Show(.Last)))
+    v.key(.Char { ch: 'c' },plain,.Slides(.Show(.Captions)))
+    v.key(.Escape,plain,.Slides(.Show(.End)))
+}
+
+/// What a click at a place does, in shares of the slide.
+fn SlideShow.step_at(own: SlideShow, x: f32, y: f32) -> ShowStep {
+    if own.player.change.is_some() { return .Click }
+    // The last one is in front.
+    for back in 0..own.spots.len() {
+        let spot: view FrameSpot = own.spots[own.spots.len()-1-back]
+        let (px,py) = (x.to_f64(),y.to_f64())
+        if px >= spot.area.x && py >= spot.area.y && px < spot.area.x+spot.area.w && py < spot.area.y+spot.area.h { return .Press(spot.shape.clone()) }
+    }
+    .Click
+}

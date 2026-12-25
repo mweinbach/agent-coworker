@@ -1,0 +1,517 @@
+/// Charts in a reply, with the look and the controls of `crates/cowork-desktop/src/views/chat/interactive_chart.rs`.
+namespace desktop
+
+@derive(Copy,Eq)
+enum ChartKind { Bar, Stacked, Horizontal, Line, Area }
+
+fn ChartKind.label(k: ChartKind) -> str {
+    match k { .Bar => "Bars", .Stacked => "Stacked", .Horizontal => "Horizontal", .Line => "Line", .Area => "Area" }
+}
+
+struct Series { name: str, values: Vec<f64> }
+struct Figure { title: str, kind: ChartKind, unit: str, labels: Vec<str>, series: Vec<Series>, target: Option<f64> }
+
+/// What the user changed about a chart. It stays while the message scrolls away and streams on.
+@derive(Copy)
+struct ChartLook { index: Option<u64> = .None, pinned: bool = false, hidden: u64 = 0, kind: Option<ChartKind> = .None, choosing: bool = false }
+
+@derive(Copy)
+enum ChartEdit { Point(u64), Leave, Pin(u64), Release, Toggle(u64), Choose, Kind(ChartKind) }
+
+priv fn chart_word(v: std.json.Value, most: u64) -> Option<str> {
+    let .Some(text) = v.as_str() else { return .None }
+    let n: u64 = 0
+    for c in text.chars() { n += 1; if c < 32 || c == 127 { return .None } }
+    if n > most || text.trim_view().is_empty() { .None } else { .Some(text.clone()) }
+}
+
+priv fn chart_number(v: std.json.Value) -> Option<f64> {
+    let x = v.as_f64() ?? return .None
+    if x.is_finite() && std.f64.max(x,-x) <= 1.0e12 { .Some(x) } else { .None }
+}
+
+/// The chart, or what is wrong with it.
+fn figure_in(doc: std.json.Value) -> Result<Figure,str> {
+    let title = ""
+    if loose.text_at(doc,"title") is .Some(text) && text != "" {
+        title = chart_word(loose.text(text),100) ?? return .Err("Use a chart title of 1 to 100 characters and an optional unit of up to 16 characters.")
+    }
+    let unit = ""
+    if loose.text_at(doc,"unit") is .Some(text) && text != "" {
+        unit = chart_word(loose.text(text),16) ?? return .Err("Use a chart title of 1 to 100 characters and an optional unit of up to 16 characters.")
+    }
+    let kind: ChartKind = match loose.text_at(doc,"kind") ?? "bar" {
+        "line" => .Line, "bar" => .Bar, "area" => .Area
+        "horizontal" | "hbar" | "horizontalBar" | "horizontal_bar" | "horizontal-bar" => .Horizontal
+        "stacked" | "stackedBar" | "stacked_bar" | "stacked-bar" => .Stacked
+        other => return .Err("Unknown chart kind \"${shorten(other,40)}\".")
+    }
+    let bad_labels = "Provide 1 to 100 nonempty labels of up to 40 characters."
+    let .Some(.List { items: names }) = doc.get_view("labels") else { return .Err(bad_labels) }
+    if names.len() == 0 || names.len() > 100 { return .Err(bad_labels) }
+    let labels: Vec<str> = []
+    for i in 0..names.len() { labels.push(chart_word(names[i],40) ?? return .Err(bad_labels)) }
+    let bad_series = "Provide 1 to 6 named series of up to 32 characters each, with one value per label."
+    let .Some(.List { items: groups }) = doc.get_view("series") else { return .Err(bad_series) }
+    if groups.len() == 0 || groups.len() > 6 { return .Err(bad_series) }
+    let series: Vec<Series> = []
+    for g in 0..groups.len() {
+        let group = groups[g]
+        let .Some(word) = group.get_view("name") else { return .Err(bad_series) }
+        let name = chart_word(word,32) ?? return .Err(bad_series)
+        let .Some(.List { items: data }) = group.get_view("values") else { return .Err(bad_series) }
+        if data.len() != labels.len() { return .Err(bad_series) }
+        let values: Vec<f64> = []
+        for i in 0..data.len() { values.push(chart_number(data[i]) ?? return .Err("Use finite values and a target within ±1 trillion.")) }
+        series.push(Series { name, values })
+    }
+    let target: Option<f64> = .None
+    if doc.get_view("target") is .Some(goal) && !goal.is_null() {
+        target = .Some(chart_number(goal) ?? return .Err("Use finite values and a target within ±1 trillion."))
+    }
+    .Ok(Figure { title, kind, unit, labels, series, target })
+}
+
+/// The lowest and highest value of the axis: a readable step that covers both sides of zero in four parts.
+fn Figure.bounds(f: Figure, kind: ChartKind, hidden: u64) -> (f64,f64) {
+    let lo = 0.0f64
+    let hi = 0.0f64
+    if kind == .Stacked {
+        for i in 0..f.labels.len() {
+            let up = 0.0f64
+            let down = 0.0f64
+            for j in 0..f.series.len() {
+                if is_hidden(hidden,j) { continue }
+                let x = f.series[j].values[i]
+                if x >= 0.0 { up += x } else { down += x }
+            }
+            lo = std.f64.min(lo,down)
+            hi = std.f64.max(hi,up)
+        }
+    } else {
+        // Hidden series keep the scale, so that what stays can be compared.
+        for s in f.series { for x in s.values { lo = std.f64.min(lo,x); hi = std.f64.max(hi,x) } }
+    }
+    if f.target is .Some(goal) { lo = std.f64.min(lo,goal); hi = std.f64.max(hi,goal) }
+    if lo == hi { return (0.0,1.0) }
+    let size = std.f64.pow(10.0,std.f64.max(-300.0,std.f64.floor(std.f64.log10((hi-lo)/4.0))))
+    for factor in [1.0f64,1.25,1.5,2.0,2.5,3.0,4.0,5.0,6.0,7.5,8.0,10.0,12.5,15.0,20.0] {
+        let step = size*factor
+        let below = std.f64.ceil(-lo/step)
+        let above = std.f64.ceil(hi/step)
+        if below+above <= 4.0 {
+            let split = if hi == 0.0 { 4.0 } else { below }
+            return (-split*step,(4.0-split)*step)
+        }
+    }
+    (lo,hi)
+}
+
+priv fn is_hidden(hidden: u64, j: u64) -> bool { hidden >> j & 1 == 1 }
+
+/// The number of an axis: "0", "250", "3.2k".
+fn tick_text(x: f64) -> str {
+    let size = std.f64.max(x,-x)
+    if size == 0.0 { return "0" }
+    if size < 0.001 || size >= 1.0e9 { return std.text.fmt_f64_sci(x,2) }
+    let (part,unit): (f64,str) = if size >= 1.0e6 { (1.0e6,"M") } else if size >= 1.0e3 { (1.0e3,"k") } else { (1.0,"") }
+    let text = std.text.fmt_f64_fixed(x/part,if size < 1.0 { 5 } else { 2 })
+    let end = text.len()
+    while end > 1 && text.byte(end-1) == '0' { end -= 1 }
+    if text.byte(end-1) == '.' { end -= 1 }
+    "${text[..end]}$unit"
+}
+
+fn exact_text(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out,x)
+    if out.ends_with(".0") { out[..out.len()-2].clone() } else { out }
+}
+
+/// The colours of the series, the same `oklch` values as in Rust.
+fn series_ink(p: Paint, j: u64) -> ui.Color {
+    let inks: [u32; 6] = if p.dark { [0x69b1ff,0x00d3ad,0xfb9512,0xc993ff,0xff7d98,0x6fbed6] } else { [0x276ed2,0x009f7c,0xc46200,0x8851c0,0xbf395b,0x2a7d94] }
+    color(inks[j%6])
+}
+
+fn ChatView.look(c: ChatView, key: str) -> ChartLook {
+    for (name,look) in c.charts { if name == key { return look } }
+    ChartLook {}
+}
+
+fn ChatView.edit_chart(mut c: ChatView, key: str, edit: ChartEdit) {
+    let look = c.look(key)
+    match edit {
+        .Point(i) => if !look.pinned { look.index = .Some(i) }
+        .Leave => if !look.pinned { look.index = .None }
+        .Pin(i) => { look.pinned = !look.pinned || look.index != .Some(i); look.index = .Some(i) }
+        .Release => { look.pinned = false; look.index = .None }
+        .Toggle(j) => look.hidden = look.hidden ^ (1u64 << std.num.min(j,63))
+        .Choose => look.choosing = !look.choosing
+        .Kind(kind) => { look.kind = .Some(kind); look.choosing = false }
+    }
+    c.charts.retain { entry => entry.0 != key }
+    c.charts.push((key.clone(),move look))
+    while c.charts.len() > 32 { c.charts.try_remove(0) }
+}
+
+/// A chart `width` wide. `open` is the message of its "Expand" button, which the big view leaves out.
+fn chart_view(s: State, mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, width: f32, height: f32, open: Option<Msg>) {
+    let look = s.chat.look(key)
+    let kind = look.kind ?? f.kind
+    let count = f.labels.len()
+    let hidden = look.hidden & (1u64 << f.series.len())-1
+    if hidden == (1u64 << f.series.len())-1 { hidden = 0 }
+    let index = std.num.min(look.index ?? count-1,count-1)
+    let large = open.is_none()
+    v.col("figure",ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0,10.0) }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 3.0 }) { mut v =>
+            caption(mut v,"title",f.title,p.text,15.0,ui.FACE_SEMIBOLD,true)
+            if f.title != "" { v.describe_heading() }
+            chart_button(mut v,p,"kind",kind.label(),"Chart type: ${kind.label()}",look.choosing,true,.Chat(.Chart(key.clone(),.Choose)))
+            if open is .Some(msg) { chart_button(mut v,p,"enlarge","Expand","Expand chart",false,false,msg.clone()) }
+        }
+        if look.choosing {
+            v.row("kinds",ui.Box { gap: 3.0, justify: .End }) { mut v =>
+                for option in [ChartKind.Bar,ChartKind.Stacked,ChartKind.Horizontal,ChartKind.Line,ChartKind.Area] {
+                    if option == .Stacked && f.series.len() < 2 && f.kind != .Stacked { continue }
+                    chart_button(mut v,p,"kind-${option.label()}",option.label(),option.label(),option == kind,false,.Chat(.Chart(key.clone(),.Kind(option))))
+                }
+            }
+        }
+        chart_legend(mut v,p,f,key,index,look.pinned,hidden,width)
+        if kind == .Horizontal { sideways(mut v,p,f,key,look,index,hidden,width,if large { height } else { std.num.clamp(count.to_f32()*30.0,120.0,420.0) }) }
+        else { upright(mut v,p,f,key,look,kind,index,hidden,width,height,large) }
+        let hint = if look.pinned { "Click again to unpin" } else if !large { "" } else if kind == .Horizontal { "Hover or use ↑ ↓  ·  Click to pin" } else { "Hover or use ← →  ·  Click to pin" }
+        if hint != "" { v.row("hint",ui.Box { justify: .End }) { mut v => caption(mut v,"words",hint,p.dim,12.0,0,false) } }
+    }
+}
+
+priv fn chart_button(mut v: ui.View<Msg>, p: Paint, key: str, words: str, name: str, on: bool, more: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(if on { p.soft } else { p.ground }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    let w = v.measure_text(words,font(13.0,0))+19.0+if more { 16.0 } else { 0.0 }
+    v.stack(key,ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 26.0 } }) { mut v =>
+        v.button_box("hit",name,.Fill,.Fill,style,move msg)
+        v.row("words",ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+            v.decorative()
+            caption(mut v,"text",words,if on { p.text } else { p.dim },13.0,0,false)
+            if more { symbol(mut v,"more","chevron-down",10.0,p.faint) }
+        }
+    }
+}
+
+/// Splits things of these widths into rows of at most `room`.
+fn wrap_rows(wide: Vec<f32>, room: f32, gap: f32) -> Vec<(u64,u64)> {
+    let rows: Vec<(u64,u64)> = []
+    let from: u64 = 0
+    let x: f32 = 0.0
+    for i in 0..wide.len() {
+        if i > from && x+gap+wide[i] > room { rows.push((from,i)); from = i; x = 0.0 }
+        x += wide[i]+if i > from { gap } else { 0.0 }
+    }
+    if from < wide.len() { rows.push((from,wide.len())) }
+    rows
+}
+
+priv fn chart_legend(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, index: u64, pinned: bool, hidden: u64, width: f32) {
+    let small = font(13.0,0)
+    let status = if pinned { "Pinned · ${f.labels[index]}" } else { f.labels[index].clone() }
+    let words: Vec<str> = [status.clone()]
+    let wide: Vec<f32> = [v.measure_text(status,small)+6.0]
+    let several = f.series.len() > 1
+    for j in 0..f.series.len() {
+        let text = if is_hidden(hidden,j) { f.series[j].name.clone() } else { "${f.series[j].name}  ${exact_text(f.series[j].values[index])}" }
+        wide.push(v.measure_text(text,small)+16.0+if several { 18.0 } else { 0.0 })
+        words.push(move text)
+    }
+    if f.target is .Some(goal) {
+        let text = "– –  Target ${exact_text(goal)}"
+        wide.push(v.measure_text(text,small)+13.0)
+        words.push(move text)
+    }
+    let rows = wrap_rows(wide,width,5.0)
+    v.col("legend",ui.Box { gap: 4.0 }) { mut v =>
+        for r in 0..rows.len() {
+            let (from,to) = rows[r]
+            v.row_ix(r,ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 5.0 }) { mut v =>
+                for i in from..to {
+                    if i == 0 { v.row("at",ui.Box { w: .Fixed { pt: wide[0] } }) { mut v => caption(mut v,"text",words[0],p.text,13.0,0,false) }; continue }
+                    let j = i-1
+                    if j >= f.series.len() { v.row("target",ui.Box { w: .Hug, pad: ui.Insets.xy(6.0,0.0) }) { mut v => caption(mut v,"text",words[i],p.dim,13.0,0,false) }; continue }
+                    let off = is_hidden(hidden,j)
+                    let name = "${if off { "Show" } else { "Hide" }} ${f.series[j].name}"
+                    v.stack("series-$j",ui.Box { w: .Fixed { pt: wide[i] }, h: .Fixed { pt: 26.0 } }) { mut v =>
+                        if several {
+                            let style = v.style(ui.Style { bg: .Some(if off { p.ground } else { p.soft }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0, font: font(0.0,0), pad: ui.Insets.zero() })
+                            v.button_box("hit",name,.Fill,.Fill,style,.Chat(.Chart(key.clone(),.Toggle(j))))
+                        }
+                        v.row("words",ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(if several { 9.0 } else { 0.0 },0.0) }) { mut v =>
+                            v.rect("ink",ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(if off { p.faint } else { series_ink(p,j) }), radius: 3.0 }) })
+                            caption(mut v,"text",words[i],if off { p.dim } else { p.text },13.0,0,false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn described(f: Figure, index: u64, hidden: u64) -> str {
+    let out = "${if f.title == "" { "Chart" } else { f.title.clone() }}, ${f.labels[index]}"
+    for j in 0..f.series.len() { if !is_hidden(hidden,j) { out.push(", ${f.series[j].name} ${exact_text(f.series[j].values[index])} ${f.unit}") } }
+    out
+}
+
+/// What the pointer and the arrow keys do in a plot. `along` is the share of the way through the categories.
+priv fn plot_event(e: ui.InputEvent, key: str, count: u64, look: ChartLook, index: u64, across: bool) -> ui.Reply<Msg> {
+    let share = if across { e.y/std.num.max(1.0,e.rect.h) } else { e.x/std.num.max(1.0,e.rect.w) }
+    let at = std.num.min(std.num.clamp(share*count.to_f32(),0.0,1000.0).to_u64(),count-1)
+    let edit: ChartEdit = match e.kind {
+        .Move => { if look.pinned || look.index == .Some(at) { return .Pass }; .Point(at) }
+        .Leave => { if look.pinned || look.index.is_none() { return .Pass }; .Leave }
+        .Down { button: .Left, .. } => .Pin(at)
+        .Key { key: name, .. } => match name {
+            .Left | .Up => .Point(index-std.num.min(index,1))
+            .Right | .Down => .Point(std.num.min(index+1,count-1))
+            .Home => .Point(0)
+            .End => .Point(count-1)
+            .Escape => { if look.index.is_none() { return .Pass }; .Release }
+            _ => return .Pass
+        }
+        _ => return .Pass
+    }
+    .Send(.Chat(.Chart(key.clone(),move edit)))
+}
+
+priv fn upright(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartLook, kind: ChartKind, index: u64, hidden: u64, width: f32, height: f32, large: bool) {
+    let (lo,hi) = f.bounds(kind,hidden)
+    let count = f.labels.len()
+    let w = std.num.max(40.0,width-64.0)
+    let step = w/count.to_f32()
+    let zero = 8.0+(height-16.0)*(hi/(hi-lo)).to_f32()
+    let scale = (height-16.0)/(hi-lo).to_f32()
+    let shown: Vec<u64> = []
+    for j in 0..f.series.len() { if !is_hidden(hidden,j) { shown.push(j) } }
+    v.col("plot-area",ui.Box { gap: 6.0 }) { mut v =>
+        if f.unit != "" { caption(mut v,"unit",f.unit,p.dim,12.0,0,true) }
+        v.row("graph",ui.Box { gap: 10.0 }) { mut v =>
+            v.col("axis",ui.Box { w: .Fixed { pt: 54.0 }, h: .Fixed { pt: height }, align: .End, justify: .SpaceBetween }) { mut v =>
+                for i in 0..5 { v.row_ix(i,ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center }) { mut v => caption(mut v,"tick",tick_text(lo+(hi-lo)*(4-i).to_f64()/4.0),p.dim,12.0,0,false) } }
+            }
+            v.col("right",ui.Box { w: .Fixed { pt: w }, gap: 4.0 }) { mut v =>
+                v.stack("plot",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: height } }) { mut v =>
+                    v.decorative()
+                    if look.index.is_some() {
+                        v.row("chosen",ui.Box { h: .Fill, pad: ui.Insets { left: step*index.to_f32()+1.0 } }) { mut v =>
+                            v.rect("band",ui.Box { w: .Fixed { pt: std.num.max(1.0,step-2.0) }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.tint(p.accent,if p.dark { 0.12 } else { 0.065 })), radius: 6.0 }) })
+                        }
+                    }
+                    v.canvas_static("grid",ui.Size { w, h: height }) { mut c =>
+                        for i in 0..5 {
+                            let y = 8.5+(height-16.0)*i.to_f32()/4.0
+                            c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(w,y),ui.canvas.StrokeStyle { width: 1.0, ink: p.hairline })
+                        }
+                        c.line(ui.canvas.Pt.new(0.0,zero+0.5),ui.canvas.Pt.new(w,zero+0.5),ui.canvas.StrokeStyle { width: 1.0, ink: p.edge_strong })
+                    }
+                    if kind is .Line | .Area { curves(mut v,p,f,look,kind,shown,w,height,lo,hi) }
+                    else if shown.len()*count > 240 && kind == .Bar { thin_bars(mut v,p,f,shown,w,height,lo,hi) }
+                    else { bars(mut v,p,f,look,kind,shown,step,zero,scale) }
+                    if f.target is .Some(goal) {
+                        let y = 8.0+(height-16.0)*((hi-goal)/(hi-lo)).to_f32()
+                        v.canvas_static("target",ui.Size { w, h: height }) { mut c =>
+                            c.line(ui.canvas.Pt.new(0.0,y),ui.canvas.Pt.new(w,y),ui.canvas.StrokeStyle { width: 1.5, ink: p.dim, dash_period: 9.0, dash_duty: 0.55, caps: ui.CAP_DASH })
+                        }
+                    }
+                }
+                v.on_input { move e => plot_event(e,key,count,look,index,false) }
+                v.describe(0,described(f,index,hidden))
+                category_labels(mut v,p,f,index,w,if large { 12 } else { 8 })
+            }
+        }
+    }
+}
+
+priv fn category_labels(mut v: ui.View<Msg>, p: Paint, f: Figure, index: u64, w: f32, limit: u64) {
+    let count = f.labels.len()
+    let most = std.num.max(1,std.num.min(limit,(w/44.0).to_u64()))
+    let stride = (count+most-1)/most
+    v.row("labels",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+        let start: u64 = 0
+        while start < count {
+            let len = std.num.min(stride,count-start)
+            let i = start+(len-1)/2
+            v.row_ix(start,ui.Box { w: .Fixed { pt: w*len.to_f32()/count.to_f32() }, justify: .Center }) { mut v =>
+                caption(mut v,"label",f.labels[i],if i == index { p.text } else { p.dim },12.0,0,v.measure_text(f.labels[i],font(12.0,0)) > w*len.to_f32()/count.to_f32())
+            }
+            start += stride
+        }
+    }
+}
+
+priv fn bar_style(mut v: ui.View<Msg>, p: Paint, look: ChartLook, i: u64, j: u64, radius: f32) -> ui.StyleId {
+    let ink = series_ink(p,j)
+    v.style(ui.Style { bg: .Some(if look.index is .Some(at) && at != i { p.tint(ink,0.63) } else { ink }), radius })
+}
+
+priv fn bars(mut v: ui.View<Msg>, p: Paint, f: Figure, look: ChartLook, kind: ChartKind, shown: Vec<u64>, step: f32, zero: f32, scale: f32) {
+    let many = std.num.max(1,shown.len()).to_f32()
+    let bar = std.num.min(68.0,step*0.68/if kind == .Stacked { 1.0 } else { many })
+    v.row("bars",ui.Box { h: .Fill }) { mut v =>
+        for i in 0..f.labels.len() {
+            v.row_ix(i,ui.Box { w: .Fixed { pt: step }, h: .Fill, justify: .Center }) { mut v =>
+                if kind == .Stacked {
+                    let up = 0.0f32
+                    for j in shown { up += std.num.max(0.0,f.series[j].values[i].to_f32()*scale) }
+                    v.col("stack",ui.Box { w: .Fixed { pt: std.num.max(1.0,bar-2.0) }, pad: ui.Insets { top: zero-up } }) { mut v =>
+                        for n in 0..shown.len() {
+                            let j = shown[shown.len()-1-n]
+                            let h = f.series[j].values[i].to_f32()*scale
+                            if h > 0.25 { v.rect("up-$j",ui.Box { h: .Fixed { pt: h }, style: bar_style(mut v,p,look,i,j,if n == 0 { 4.0 } else { 0.0 }) }) }
+                        }
+                        for j in shown {
+                            let h = -f.series[j].values[i].to_f32()*scale
+                            if h > 0.25 { v.rect("down-$j",ui.Box { h: .Fixed { pt: h }, style: bar_style(mut v,p,look,i,j,0.0) }) }
+                        }
+                    }
+                    return
+                }
+                for j in shown {
+                    let h = f.series[j].values[i].to_f32()*scale
+                    v.col("bar-$j",ui.Box { w: .Fixed { pt: bar }, pad: ui.Insets { left: bar*0.05, right: bar*0.05, top: if h > 0.0 { zero-h } else { zero } } }) { mut v =>
+                        v.rect("ink",ui.Box { h: .Fixed { pt: std.num.max(h,-h) }, style: bar_style(mut v,p,look,i,j,std.num.min(4.0,bar/5.0)) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Many bars are lines in one canvas per series instead of a node each.
+priv fn thin_bars(mut v: ui.View<Msg>, p: Paint, f: Figure, shown: Vec<u64>, w: f32, height: f32, lo: f64, hi: f64) {
+    let step = w/f.labels.len().to_f32()
+    let bar = step*0.68/shown.len().to_f32()
+    for slot in 0..shown.len() {
+        let j = shown[slot]
+        v.canvas_static("bars-$j",ui.Size { w, h: height }) { mut c =>
+            for i in 0..f.labels.len() {
+                let x = (i.to_f32()+0.5)*step+bar*(slot.to_f32()+0.5-shown.len().to_f32()/2.0)
+                let zero = 8.0+(height-16.0)*(hi/(hi-lo)).to_f32()
+                c.line(ui.canvas.Pt.new(x,zero),ui.canvas.Pt.new(x,zero-(height-16.0)*(f.series[j].values[i]/(hi-lo)).to_f32()),ui.canvas.StrokeStyle { width: bar*0.9, ink: series_ink(p,j) })
+            }
+        }
+    }
+}
+
+priv fn curves(mut v: ui.View<Msg>, p: Paint, f: Figure, look: ChartLook, kind: ChartKind, shown: Vec<u64>, w: f32, height: f32, lo: f64, hi: f64) {
+    let count = f.labels.len()
+    let step = w/count.to_f32()
+    for j in shown {
+        let ink = series_ink(p,j)
+        let points: Vec<ui.canvas.Pt> = []
+        for i in 0..count { points.push(ui.canvas.Pt.new((i.to_f32()+0.5)*step,8.0+(height-16.0)*((hi-f.series[j].values[i])/(hi-lo)).to_f32())) }
+        if kind == .Area {
+            let base = 8.0+(height-16.0)*(hi/(hi-lo)).to_f32()
+            let wash = p.tint(ink,if p.dark { 0.22 } else { 0.14 })
+            // A canvas holds 128 triangles.
+            let from: u64 = 0
+            while from+1 < count {
+                let to = std.num.min(count-1,from+64)
+                v.canvas_static("area-$j-$from",ui.Size { w, h: height }) { mut c =>
+                    // The layout check wants an outline in every drawing.
+                    c.line(ui.canvas.Pt.new(points[from].x,base),ui.canvas.Pt.new(points[to].x,base),ui.canvas.StrokeStyle { width: 0.5, ink: wash })
+                    for i in from..to {
+                        let a = points[i]
+                        let b = points[i+1]
+                        c.tri_solid(a,b,ui.canvas.Pt.new(b.x,base),wash,0)
+                        c.tri_solid(a,ui.canvas.Pt.new(b.x,base),ui.canvas.Pt.new(a.x,base),wash,0)
+                    }
+                }
+                from = to
+            }
+        }
+        v.canvas_static("curve-$j",ui.Size { w, h: height }) { mut c =>
+            for i in 1..count { c.line(points[i-1],points[i],ui.canvas.StrokeStyle { width: 2.6, ink, caps: ui.CAP_ROUND }) }
+            for i in 0..count {
+                let chosen = look.index is .Some(at) && at == i
+                if !chosen && step < 18.0 { continue }
+                let r = if chosen { 5.0 } else { 3.3 }
+                c.arc(points[i],r/2.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: r, ink })
+            }
+        }
+    }
+}
+
+priv fn along(x: f64, lo: f64, hi: f64, w: f32) -> f32 { 4.0+(w-8.0)*((x-lo)/(hi-lo)).to_f32() }
+
+priv fn sideways(mut v: ui.View<Msg>, p: Paint, f: Figure, key: str, look: ChartLook, index: u64, hidden: u64, width: f32, height: f32) {
+    let (lo,hi) = f.bounds(.Bar,hidden)
+    let count = f.labels.len()
+    let most: f32 = 40.0
+    for label in f.labels { most = std.num.max(most,v.measure_text(label,font(12.0,0))+2.0) }
+    let side = std.num.clamp(most,40.0,std.num.min(160.0,width*0.35))
+    let w = std.num.max(40.0,width-side-10.0)
+    let step = height/count.to_f32()
+    let zero = along(0.0,lo,hi,w)
+    let shown: Vec<u64> = []
+    for j in 0..f.series.len() { if !is_hidden(hidden,j) { shown.push(j) } }
+    let bar = std.num.min(24.0,step*0.68/std.num.max(1,shown.len()).to_f32())
+    v.row("graph",ui.Box { gap: 10.0 }) { mut v =>
+        v.col("axis",ui.Box { w: .Fixed { pt: side } }) { mut v =>
+            for i in 0..count {
+                v.row_ix(i,ui.Box { h: .Fixed { pt: step }, align: .Center, justify: .End }) { mut v =>
+                    if step >= 11.0 || i%2 == 0 { caption(mut v,"label",f.labels[i],if i == index { p.text } else { p.dim },12.0,0,v.measure_text(f.labels[i],font(12.0,0)) > side) }
+                }
+            }
+        }
+        v.col("right",ui.Box { w: .Fixed { pt: w }, gap: 4.0 }) { mut v =>
+            v.stack("plot",ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: height } }) { mut v =>
+                v.decorative()
+                if look.index.is_some() {
+                    v.col("chosen",ui.Box { h: .Fill, pad: ui.Insets { top: step*index.to_f32()+1.0 } }) { mut v =>
+                        v.rect("band",ui.Box { h: .Fixed { pt: std.num.max(1.0,step-2.0) }, style: v.style(ui.Style { bg: .Some(p.tint(p.accent,if p.dark { 0.12 } else { 0.065 })), radius: 6.0 }) })
+                    }
+                }
+                v.canvas_static("grid",ui.Size { w, h: height }) { mut c =>
+                    for i in 0..5 {
+                        let x = 4.5+(w-8.0)*i.to_f32()/4.0
+                        c.line(ui.canvas.Pt.new(x,0.0),ui.canvas.Pt.new(x,height),ui.canvas.StrokeStyle { width: 1.0, ink: p.hairline })
+                    }
+                    c.line(ui.canvas.Pt.new(zero+0.5,0.0),ui.canvas.Pt.new(zero+0.5,height),ui.canvas.StrokeStyle { width: 1.0, ink: p.edge_strong })
+                }
+                v.col("bars",ui.Box { h: .Fill }) { mut v =>
+                    for i in 0..count {
+                        v.col_ix(i,ui.Box { h: .Fixed { pt: step }, justify: .Center }) { mut v =>
+                            for j in shown {
+                                let x = along(f.series[j].values[i],lo,hi,w)
+                                v.col("bar-$j",ui.Box { h: .Fixed { pt: bar }, pad: ui.Insets { left: std.num.min(x,zero), top: bar*0.05, bottom: bar*0.05 } }) { mut v =>
+                                    v.rect("ink",ui.Box { w: .Fixed { pt: std.num.max(x-zero,zero-x) }, h: .Fixed { pt: bar*0.9 }, style: bar_style(mut v,p,look,i,j,std.num.min(4.0,bar/5.0)) })
+                                }
+                            }
+                        }
+                    }
+                }
+                if f.target is .Some(goal) {
+                    let x = along(goal,lo,hi,w)
+                    v.canvas_static("target",ui.Size { w, h: height }) { mut c =>
+                        c.line(ui.canvas.Pt.new(x,0.0),ui.canvas.Pt.new(x,height),ui.canvas.StrokeStyle { width: 1.5, ink: p.dim, dash_period: 9.0, dash_duty: 0.55, caps: ui.CAP_DASH })
+                    }
+                }
+            }
+            v.on_input { move e => plot_event(e,key,count,look,index,true) }
+            v.describe(0,described(f,index,hidden))
+            v.row("ticks",ui.Box { h: .Fixed { pt: 18.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
+                for i in 0..5 { caption(mut v,"tick-$i",tick_text(lo+(hi-lo)*i.to_f64()/4.0),p.dim,12.0,0,false) }
+            }
+            if f.unit != "" { v.row("unit",ui.Box { justify: .Center }) { mut v => caption(mut v,"words",f.unit,p.dim,12.0,0,false) } }
+        }
+    }
+}
+
+test "the axis of a chart has four readable steps on both sides of zero" {
+    let f = Figure { title: "", kind: .Bar, unit: "", labels: ["a","b"], series: [Series { name: "x", values: [39.0,-7.0] },Series { name: "y", values: [20.0,5.0] }], target: .None }
+    let (lo,hi) = f.bounds(.Bar,0)
+    assert lo == -15.0 && hi == 45.0 || lo == -20.0 && hi == 60.0
+    let (_,top) = f.bounds(.Stacked,0)
+    assert top >= 59.0
+    assert tick_text(3200.0) == "3.2k" && tick_text(0.25) == "0.25" && tick_text(0.0) == "0" && exact_text(182.0) == "182" && exact_text(0.5) == "0.5"
+}

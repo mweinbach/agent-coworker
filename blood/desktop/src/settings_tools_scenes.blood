@@ -1,0 +1,120 @@
+/// Scenes of the Tool Access page.
+namespace desktop
+
+const TOOL_SCENES: str = """
+tools-plugins
+tools-plugins-empty
+tools-plugin
+tools-plugin-remove
+tools-skills
+tools-skill
+tools-install
+tools-import
+tools-add-market
+tools-market
+tools-connectors
+tools-connectors-empty
+tools-connector-new
+tools-connector-oauth
+tools-connector-local
+tools-search
+tools-apps
+"""
+
+fn State.tools_scene(mut s: State, name: str) -> bool {
+    if !TOOL_SCENES.lines().contains(name) || name == "" { return false }
+    s.screen = .Settings
+    s.settings = .Tools
+    s.models(scene_value(CATALOG_SCENE))
+    s.signin_methods(scene_value(METHODS_SCENE))
+    s.statuses(scene_value(STATUS_SCENE))
+    s.defaults = Defaults { provider: "anthropic", model: "claude-sonnet-4-5", loaded: true, mcp: true, config: scene_value(CONFIG_SCENE) }
+    let empty = name.ends_with("-empty")
+    s.extension_result(Pending { method: "cowork/plugins/catalog/read" },if empty { scene_value(r#"{"event":{"type":"plugins_catalog","catalog":{}}}"#) } else { scene_value(PLUGINS_SCENE) })
+    s.extension_result(Pending { method: "cowork/skills/catalog/read" },if empty { scene_value(r#"{"event":{"type":"skills_catalog","catalog":{}}}"#) } else { scene_value(SKILLS_SCENE) })
+    s.extension_result(Pending { method: "cowork/marketplaces/read" },if empty { scene_value(r#"{"event":{"type":"marketplaces_list","marketplaces":[]}}"#) } else { scene_value(MARKETS_SCENE) })
+    s.servers_result(Pending { method: "cowork/mcp/servers/read" },if empty { scene_value(r#"{"event":{"type":"mcp_servers","servers":[]}}"#) } else { scene_value(SERVERS_SCENE) })
+    let tab = if name.starts_with("tools-skill") || name == "tools-install" { "Skills" } else if name.starts_with("tools-connector") { "Connectors" } else if name == "tools-search" { "Search" } else if name == "tools-apps" { "Apps" } else { "Plugins" }
+    s.pages.reset_text("tools tab",tab)
+    match name {
+        "tools-plugin" => s.act(.Set(.Tool(.Open { plugin: true, at: 0 })))
+        "tools-plugin-remove" => s.act(ask_first("Remove plugin","Remove \"Studio kit\" from your library? Its skills, connectors, and apps will stop being available.","Remove",true,.Set(.Ask(.Nothing))))
+        "tools-skill" => {
+            s.act(.Set(.Tool(.Open { plugin: false, at: 2 })))
+            let id = s.extensions.detail.id.clone()
+            s.extension_result(Pending { method: "cowork/skills/installation/read", value: id },scene_value(r##"{"event":{"content":"# Meeting notes\n\nTurn a transcript into notes with owners and dates.\n\n1. Read the transcript.\n2. Collect every decision.\n3. Write one line for each action."}}"##))
+        }
+        "tools-install" => {
+            s.act(.Set(.Tool(.Install { plugin: false, source: "studio/skills" })))
+            s.extension_result(Pending { method: "cowork/skills/install/preview", value: s.extensions.install.stamp.clone() },scene_value(PREVIEW_SCENE))
+        }
+        "tools-import" => {
+            s.act(.Set(.Tool(.Bring { plugin: true, codex: false })))
+            s.extension_result(Pending { method: "cowork/import/list", value: s.extensions.bring.stamp.clone() },scene_value(IMPORT_SCENE))
+        }
+        "tools-add-market" => s.act(.Set(.Tool(.AddMarket)))
+        "tools-market" => {
+            s.act(.Set(.Tool(.Browse("studio"))))
+            s.extension_result(Pending { method: "cowork/marketplaces/detail", value: "studio" },scene_value(MARKET_SCENE))
+        }
+        "tools-connectors" => {
+            for key in ["user:issues","workspace:design-files"] { s.act(.Set(.Server(.Open(key.clone())))) }
+            s.servers_result(Pending { method: "cowork/mcp/server/validate", value: "workspace:design-files" },scene_value(r#"{"event":{"type":"mcp_server_validation","ok":true,"message":"Connected.","toolCount":14}}"#))
+            s.servers_result(Pending { method: "cowork/mcp/server/auth/authorize", value: "user:issues" },scene_value(r#"{"event":{"type":"mcp_server_auth_challenge","challenge":{"method":"code","instructions":"Sign in on the page, then paste the address it ends at.","url":"https://issues.example/authorize"}}}"#))
+        }
+        "tools-connector-new" => s.act(.Set(.Server(.New)))
+        "tools-connector-oauth" => { s.act(.Set(.Server(.Edit(0)))); s.act(.Set(.Server(.More))) }
+        "tools-connector-local" => { s.act(.Set(.Server(.Edit(1)))); s.pages.reset_text("server name","design files"); s.act(.Set(.Server(.Save))) }
+        "tools-apps" => {
+            s.pages.options.flags.insert("openAiNativeConnectors",true)
+            s.servers_result(Pending { method: "cowork/connectors/openai-native/list" },scene_value(APPS_SCENE))
+        }
+        _ => {}
+    }
+    s.pending.clear()
+    s.effects.clear()
+    true
+}
+
+priv const PLUGINS_SCENE: str = r#"{"event":{"type":"plugins_catalog","catalog":{"plugins":[
+{"id":"studio-kit","scope":"user","name":"studio-kit","interface":{"displayName":"Studio kit"},"description":"Brand rules, layouts and review notes for the design studio.","enabled":true,"skills":[{"name":"brand"},{"name":"layouts"},{"name":"review"}],"mcpServers":["design-files"],"apps":[],"updateAvailable":true,"updateCheckReason":"Version 1.4 is available."},
+{"id":"research","scope":"workspace","name":"research","displayName":"Research","description":"Finds sources and writes citations.","enabled":true,"skills":[{"name":"sources"}],"mcpServers":[]},
+{"id":"travel","scope":"user","name":"travel","displayName":"Travel planner","description":"","enabled":false,"skills":[],"mcpServers":["flights","hotels"],"warnings":["The plugin has no description."]}],
+"availablePlugins":[
+{"id":"finance","name":"finance","displayName":"Finance","description":"Budgets, forecasts and monthly reports.","marketplace":{"name":"cowork","displayName":"Cowork marketplace"},"installSource":"https://example.com/finance"},
+{"id":"writing","name":"writing","displayName":"Writing","description":"Edits drafts for clarity.","marketplace":{"name":"cowork","displayName":"Cowork marketplace"},"installSource":"https://example.com/writing"}]}}}"#
+
+priv const SKILLS_SCENE: str = r#"{"event":{"type":"skills_catalog","catalog":{"installations":[
+{"installationId":"a","name":"documents","displayName":"Documents","description":"Create and edit Word documents.","enabled":true,"scope":"built-in","state":"effective","writable":false},
+{"installationId":"b","name":"meeting-notes","displayName":"Meeting notes","description":"Turn a transcript into notes with owners and dates.","enabled":true,"scope":"global","state":"effective","writable":true,"updateAvailable":true,"origin":{"kind":"github","url":"https://github.com/example/skills"}},
+{"installationId":"c","name":"brand","displayName":"Brand","description":"The studio's colors, type and tone.","enabled":true,"scope":"user","state":"effective","writable":true,"plugin":{"name":"studio-kit","displayName":"Studio kit"}},
+{"installationId":"d","name":"old-notes","displayName":"Old notes","description":"","enabled":false,"scope":"project","state":"disabled","writable":true},
+{"installationId":"e","name":"documents","displayName":"Documents","description":"An older copy.","enabled":true,"scope":"user","state":"shadowed","shadowedByScope":"built-in","writable":true}],
+"availableSkills":[{"name":"slides","displayName":"Slides","description":"Build a presentation from an outline.","marketplace":{"name":"cowork","displayName":"Cowork marketplace"},"installSource":"https://example.com/slides"}]}}}"#
+
+priv const MARKETS_SCENE: str = r#"{"event":{"type":"marketplaces_list","marketplaces":[
+{"id":"cowork","name":"cowork","displayName":"Cowork marketplace","repo":"cowork/marketplace","pluginCount":12,"skillCount":31},
+{"id":"studio","name":"studio","displayName":"Studio","repo":"studio/marketplace","fetchError":"The list could not be read. Check the connection."}]}}"#
+
+priv const MARKET_SCENE: str = r#"{"event":{"detail":{"source":{"displayName":"Studio","repo":"studio/marketplace"},
+"plugins":[{"name":"studio-kit","displayName":"Studio kit","category":"Design","skills":["brand","layouts","review"],"mcpServers":["design-files"],"installed":true,"enabled":true,"installSource":"x"},{"name":"photo","displayName":"Photo desk","category":"Design","skills":["crop","retouch"],"installSource":"https://example.com/photo"}],
+"skills":[{"name":"captions","displayName":"Captions","pluginDisplayName":"Photo desk","installSource":"https://example.com/captions"}],"connectors":[{"name":"design-files","pluginDisplayName":"Studio kit"}]}}}"#
+
+priv const PREVIEW_SCENE: str = r#"{"event":{"preview":{"warnings":["The source has no license file."],"candidates":[
+{"name":"captions","displayName":"Captions","description":"Write captions for a set of photos.","relativeRootPath":"skills/captions","wouldBeEffective":true,"diagnostics":[]},
+{"name":"meeting-notes","displayName":"Meeting notes","description":"Turn a transcript into notes.","relativeRootPath":"skills/meeting-notes","conflictsWithScope":"global","wouldBeEffective":false,"diagnostics":[]},
+{"name":"draft","description":"","relativeRootPath":"skills/draft","diagnostics":[{"code":"missing_description","severity":"error","message":"The skill has no description."}]}]}}}"#
+
+priv const IMPORT_SCENE: str = r#"{"event":{"homeExists":true,"items":[
+{"id":"a","name":"release","displayName":"Release helper","description":"Checks a release before it goes out.","sourcePath":"/Users/me/.claude/plugins/release","conversionRequired":true,"diagnostics":[]},
+{"id":"b","name":"studio-kit","displayName":"Studio kit","description":"Brand rules and layouts.","sourcePath":"/Users/me/.claude/plugins/studio-kit","alreadyInstalledGlobal":true,"diagnostics":[]}]}}"#
+
+priv const SERVERS_SCENE: str = r#"{"event":{"type":"mcp_servers","servers":[
+{"name":"calendar","source":"system","enabled":true,"transport":{"type":"stdio","command":"calendar-server"}},
+{"name":"issues","source":"user","enabled":true,"transport":{"type":"http","url":"https://issues.example/mcp"},"auth":{"type":"oauth","scope":"read write","oauthMode":"code"},"authMode":"missing"},
+{"name":"design-files","source":"workspace","enabled":true,"transport":{"type":"stdio","command":"npx","args":["-y","design-server","."],"env":{"TEAM":"studio"}}},
+{"name":"flights","source":"plugin","enabled":false,"transport":{"type":"http","url":"https://flights.example/mcp"},"pluginDisplayName":"Travel planner","pluginId":"travel","pluginScope":"user"}],"files":[]}}"#
+
+priv const APPS_SCENE: str = r#"{"event":{"authenticated":true,"connectors":[
+{"id":"docs","name":"Team documents","description":"Search shared working notes.","isAccessible":true,"isEnabled":true,"isWorkspaceConnector":true,"installUrl":"https://chatgpt.com/apps/docs"},
+{"id":"mail","name":"Mail","description":"Read and draft messages.","isAccessible":false,"isEnabled":false,"installUrl":"https://chatgpt.com/apps/mail"}]}}"#

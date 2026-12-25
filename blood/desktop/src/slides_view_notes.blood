@@ -1,0 +1,254 @@
+/// The speaker notes below the slide. The library's fields have one line, so this wraps its own text.
+namespace desktop
+
+const NOTE_ROW: f32 = 20.0
+const NOTES_HEIGHT: f32 = 76.0
+const NOTE_ROWS_SHOWN: u64 = 3
+const NOTE_PAD: f32 = 12.0
+const MAX_NOTES: u64 = 100_000
+
+struct SlideNotes {
+    slide: str = "",
+    /// What is in the deck.
+    before: str = "",
+    text: str = "",
+    focused: bool = false,
+    anchor: u64 = 0,
+    focus: u64 = 0,
+    /// The first line that shows, and whether the lines follow the caret.
+    first: u64 = 0,
+    follows: bool = true,
+    dragging: bool = false,
+    composing: (u64,u64) = no_part(),
+    undo: Vec<(str,u64)> = [],
+    redo: Vec<(str,u64)> = [],
+}
+
+/// A wrapped line, with the places where a caret can stand.
+struct NoteLine { from: u64, to: u64, stops: Vec<(u64,f32)> }
+
+fn SlideNotes.span(n: SlideNotes) -> (u64,u64) { (std.num.min(n.anchor,n.focus),std.num.max(n.anchor,n.focus)) }
+
+priv fn SlideNotes.put(mut n: SlideNotes, from: u64, to: u64, words: str) {
+    if n.text.len()+words.len() > MAX_NOTES { return }
+    n.undo.push((n.text.clone(),n.focus))
+    if n.undo.len() > 100 { n.undo.drop_front(1) }
+    n.redo = []
+    n.text = "${n.text[0..from]}$words${n.text[to..]}"
+    n.anchor = from+words.len()
+    n.focus = n.anchor
+    n.follows = true
+}
+
+fn SlideNotes.type_text(mut n: SlideNotes, raw: str) {
+    let words = typed_letters(raw)
+    let (from,to) = if n.composing.0 < n.composing.1 { n.composing } else { n.span() }
+    n.composing = (0,0)
+    if words != "" { n.put(from,to,words) }
+}
+
+fn SlideNotes.compose(mut n: SlideNotes, raw: str, caret: u64) {
+    let words = typed_letters(raw).replace("\n"," ")
+    let (from,to) = if n.composing.0 < n.composing.1 { n.composing } else { n.span() }
+    if words == "" && from == to { return }
+    n.put(from,to,words)
+    n.composing = if words == "" { (0,0) } else { (from,from+words.len()) }
+    n.focus = from+words.floor_char_boundary(std.num.min(caret,words.len()))
+    n.anchor = n.focus
+}
+
+fn SlideNotes.step(mut n: SlideNotes, redo: bool) {
+    let last = if redo { n.redo.try_pop() } else { n.undo.try_pop() }
+    let .Some((text,at)) = last else { return }
+    let now = (n.text.clone(),n.focus)
+    if redo { n.undo.push(now) } else { n.redo.push(now) }
+    n.text = text
+    n.focus = std.num.min(at,n.text.len())
+    n.anchor = n.focus
+}
+
+fn SlideNotes.move_to(mut n: SlideNotes, at: u64, extend: bool) {
+    n.focus = n.text.floor_char_boundary(std.num.min(at,n.text.len()))
+    if !extend { n.anchor = n.focus }
+    n.follows = true
+}
+
+/// Keys in the notes. Going up and down needs the lines, so the view does that.
+fn Slides.notes_key(mut d: Slides, key: ui.KeyIn, m: ui.Mods) {
+    let far = m.cmd || m.ctrl
+    let (from,to) = d.notes.span()
+    let at = d.notes.focus
+    let (para,para_end) = paragraph_at(d.notes.text,at)
+    if far {
+        if is_char(key,'z') { d.notes.step(m.shift); return }
+        if is_char(key,'y') { d.notes.step(true); return }
+        if is_char(key,'v') { d.clip.read = .Some(true); return }
+        if is_char(key,'a') { d.notes.anchor = 0; d.notes.focus = d.notes.text.len(); return }
+        if is_char(key,'c') || is_char(key,'x') {
+            if from == to { return }
+            d.clip.write = .Some(d.notes.text[from..to].clone())
+            d.clip.token = 0
+            if is_char(key,'x') { d.notes.put(from,to,"") }
+            return
+        }
+    }
+    let text = d.notes.text.clone()
+    match key {
+        .Escape => { d.notes.focused = false; d.keep_notes(); d.focus = .Stage }
+        .Enter => d.notes.put(from,to,"\n")
+        .Space if !far => d.notes.put(from,to," ")
+        .Left => d.notes.move_to(if far { para } else if m.opt { word_start(text,at) } else if from < to && !m.shift { from } else { char_before(text,at) },m.shift)
+        .Right => d.notes.move_to(if far { para_end } else if m.opt { word_end(text,at) } else if from < to && !m.shift { to } else { char_after(text,at) },m.shift)
+        .Up if far => d.notes.move_to(0,m.shift)
+        .Down if far => d.notes.move_to(text.len(),m.shift)
+        .Home => d.notes.move_to(para,m.shift)
+        .End => d.notes.move_to(para_end,m.shift)
+        .Backspace => if from < to { d.notes.put(from,to,"") } else if at > 0 { d.notes.put(if far { para } else if m.opt { word_start(text,at) } else { char_before(text,at) },at,"") }
+        .Delete => if from < to { d.notes.put(from,to,"") } else if at < text.len() { d.notes.put(at,if m.opt { word_end(text,at) } else { char_after(text,at) },"") }
+        _ => {}
+    }
+}
+
+fn Slides.notes_press(mut d: Slides, at: u64, clicks: u32, extend: bool) {
+    d.notes.move_to(at,extend)
+    d.notes.dragging = clicks < 2
+    if clicks == 2 && slide_word_at(d.notes.text,at) is .Some((a,b)) { d.notes.anchor = a; d.notes.focus = b }
+    if clicks > 2 { let (a,b) = paragraph_at(d.notes.text,at); d.notes.anchor = a; d.notes.focus = b }
+}
+
+/// Wraps at spaces. The widths of the letters are summed, and each line is stretched to the width it really has.
+priv fn note_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Vec<NoteLine> {
+    let known: std.BTreeMap<u32,f32> = std.BTreeMap.new()
+    let out: Vec<NoteLine> = []
+    let from: u64 = 0
+    for part in text.split("\n") {
+        let end = from+part.len()
+        let line = NoteLine { from, to: from, stops: [(from,0.0)] }
+        // Where the line can wrap: how many places a caret has up to there.
+        let wrap: u64 = 0
+        let at = from
+        while at < end {
+            let c = std.text.decode_char(text,at)
+            let next = at+c.len
+            let ch: u32 = c.c
+            let w = known.get_cloned(ch) ?? -1.0
+            if w < 0.0 { w = v.measure_text(if c.c == '\t' { "    " } else { text[at..next].clone() },font); known.insert(ch,w) }
+            let x = line.stops[line.stops.len()-1].1+w
+            if x > width && c.c != ' ' && line.stops.len() > 1 {
+                let keep = if wrap > 1 { wrap } else { line.stops.len() }
+                let rest: Vec<(u64,f32)> = []
+                let (byte,left) = line.stops[keep-1]
+                for i in keep-1..line.stops.len() { rest.push((line.stops[i].0,line.stops[i].1-left)) }
+                out.push(NoteLine { from: line.from, to: byte, stops: line.stops.slice(0,keep) })
+                line = NoteLine { from: byte, to: at, stops: rest }
+                wrap = 0
+                x = line.stops[line.stops.len()-1].1+w
+            }
+            line.stops.push((next,x))
+            line.to = next
+            if c.c == ' ' { wrap = line.stops.len() }
+            at = next
+        }
+        out.push(line)
+        from = end+1
+    }
+    for l in mut out {
+        let sum = l.stops[l.stops.len()-1].1
+        if sum <= 0.0 { continue }
+        let real = v.measure_text(text[l.from..l.to],font)
+        for s in mut l.stops { s.1 = s.1*real/sum }
+    }
+    out
+}
+
+priv fn row_with(lines: Vec<NoteLine>, at: u64) -> u64 {
+    let row: u64 = 0
+    for i in 0..lines.len() { if lines[i].from <= at { row = i } }
+    row
+}
+
+priv fn NoteLine.x_of(l: NoteLine, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for (byte,own) in l.stops { if byte <= at { x = own } }
+    x
+}
+
+priv fn NoteLine.nearest(l: NoteLine, x: f32) -> u64 {
+    let best = (l.from,std.f32.MAX)
+    for (byte,own) in l.stops { if std.f32.abs(own-x) < best.1 { best = (byte,std.f32.abs(own-x)) } }
+    best.0
+}
+
+/// The place under a point of the pane.
+priv fn note_at(lines: Vec<NoteLine>, first: u64, x: f32, y: f32) -> u64 {
+    let down = std.f32.floor((y-8.0)/NOTE_ROW)
+    let row = if down < 0.0 { std.num.max(first,1)-1 } else { std.num.min(first+down.to_u64(),lines.len()-1) }
+    lines[row].nearest(x-NOTE_PAD)
+}
+
+fn notes_view(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let n: view SlideNotes = s.slides.notes
+    let face = font(14.0,0)
+    let lines = note_lines(mut v,n.text,face,std.num.max(width-2.0*NOTE_PAD,40.0))
+    let caret = row_with(lines,n.focus)
+    let last = std.num.max(lines.len(),NOTE_ROWS_SHOWN)-NOTE_ROWS_SHOWN
+    let first = std.num.min(n.first,last)
+    if n.follows && n.focused {
+        if caret < first { first = caret }
+        if caret >= first+NOTE_ROWS_SHOWN { first = caret+1-NOTE_ROWS_SHOWN }
+    }
+    let (from,to) = n.span()
+    let marked = fill(mut v,p.marked)
+    let ink = fill(mut v,p.accent)
+    let words = v.style(ui.Style { color: .Some(p.text), font: face })
+    v.stack("notes",ui.Box { h: .Fixed { pt: NOTES_HEIGHT }, style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
+        if n.text == "" {
+            v.col("hint",ui.Box { h: .Fill, pad: ui.Insets.xy(NOTE_PAD,8.0) }) { mut v => line(mut v,"Add speaker notes…",p.faint,14.0) }
+        }
+        for row in first..std.num.min(first+NOTE_ROWS_SHOWN+1,lines.len()) {
+            let l: view NoteLine = lines[row]
+            let top = 8.0+(row-first).to_f32()*NOTE_ROW
+            if n.focused && from < to && from <= l.to && to > l.from {
+                let (a,b) = (l.x_of(from),l.x_of(to)+(if to > l.to { 4.0 } else { 0.0 }))
+                v.col("marked-$row",ui.Box { h: .Fill, pad: ui.Insets { left: NOTE_PAD+a, top } }) { mut v =>
+                    v.rect("band",ui.Box { w: .Fixed { pt: std.num.max(b-a,1.0) }, h: .Fixed { pt: NOTE_ROW }, style: marked })
+                }
+            }
+            v.col("line-$row",ui.Box { h: .Fill, pad: ui.Insets { left: NOTE_PAD, top: top+1.0 } }) { mut v =>
+                v.text_box("words",n.text[l.from..l.to].clone().replace("\t","    "),.Hug,.Fixed { pt: NOTE_ROW },words)
+            }
+            if n.focused && row == caret {
+                v.col("caret",ui.Box { h: .Fill, pad: ui.Insets { left: NOTE_PAD+l.x_of(n.focus), top: top+1.0 } }) { mut v =>
+                    v.rect("line",ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: NOTE_ROW-2.0 }, style: ink })
+                }
+            }
+        }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Slides(.NotesPress { at: note_at(lines,first,e.x,e.y), clicks, extend: e.mods.shift }))
+            .Move if n.dragging => .Send(.Slides(.NotesDrag(note_at(lines,first,e.x,e.y))))
+            .Up { .. } | .Cancel => if n.dragging { .Send(.Slides(.NotesUp)) } else { .Pass }
+            .Wheel { dy, .. } => {
+                let row = first.to_f32()-dy/NOTE_ROW
+                .Send(.Slides(.NotesRow(std.num.min(std.num.max(std.f32.round(row),0.0).to_u64(),last))))
+            }
+            .Focus => .Send(.Slides(.NotesFocus(true)))
+            .Blur => .Send(.Slides(.NotesFocus(false)))
+            .Text { text } => .Send(.Slides(.NotesText(text)))
+            .Composing { text, caret } => .Send(.Slides(.NotesComposing { text, caret }))
+            .Key { key, .. } => {
+                if key is .Up | .Down && !(e.mods.cmd || e.mods.ctrl) {
+                    let to = if key is .Up { if caret == 0 { 0 } else { lines[caret-1].nearest(lines[caret].x_of(n.focus)) } }
+                        else if caret+1 >= lines.len() { n.text.len() } else { lines[caret+1].nearest(lines[caret].x_of(n.focus)) }
+                    return .Send(.Slides(.NotesTo { at: to, extend: e.mods.shift }))
+                }
+                if key is .Tab { return .Pass }
+                if key is .Char { .. } && !(e.mods.cmd || e.mods.ctrl) { return .Pass }
+                .Send(.Slides(.NotesKey { key, mods: e.mods }))
+            }
+            _ => .Pass
+        }
+    }
+    v.describe(0u8,n.text)
+}

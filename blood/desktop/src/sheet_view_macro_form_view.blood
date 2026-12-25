@@ -132,7 +132,7 @@ priv fn has_rgb(look: vba_projects.Look) -> bool { look.back_color is .Rgb { .. 
 priv fn form_msg(move what: MacroFormDo) -> Msg { .Sheet(.Macro(.Form(move what))) }
 
 /// Cuts words where a line of `wide` is full. `most` lines are enough.
-fn wrapped(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32, most: u64) -> Vec<str> {
+fn wrapped_lines(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32, most: u64) -> Vec<str> {
     let out: Vec<str> = []
     // A space alone can measure as nothing.
     let space = v.measure_text("a a",face)-v.measure_text("aa",face)
@@ -163,7 +163,7 @@ fn wrapped(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32, most: u64) 
 }
 
 /// Words that fit, with dots in place of the rest.
-fn fitted(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32) -> str {
+fn cut_to_fit(mut v: ui.View<Msg>, text: str, face: ui.Font, wide: f32) -> str {
     let all = shorten(text,1000)
     if v.measure_text(all,face) <= wide { return all }
     let (low,high): (u64,u64) = (0,all.len())
@@ -181,7 +181,7 @@ priv fn paint_words(mut v: ui.View<Msg>, look: vba_projects.Look, words: str, in
     let pitch = form_pitch(look)
     let most = (r.h/pitch).to_u64()+2
     let text = to_field(shorten(words,20000))
-    let lines: Vec<str> = if how.wraps { wrapped(mut v,text,face,r.w,most) } else { text.split("\n") }
+    let lines: Vec<str> = if how.wraps { wrapped_lines(mut v,text,face,r.w,most) } else { text.split("\n") }
     let y = if how.middle { r.y+std.num.max((r.h-lines.len().to_f32()*pitch)/2.0,if lines.len() > 1 { 0.0 } else { -pitch }) } else { r.y }
     for i in 0..std.num.min(lines.len(),most) {
         let own = v.measure_text(lines[i],face)
@@ -375,7 +375,7 @@ priv fn form_content(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macr
         return
     }
     let face = form_font(c.look)
-    let count = if c.word_wrap { wrapped(mut v,to_field(shorten(c.caption,20000)),face,r.w,200).len() } else { c.caption.lines().len() }
+    let count = if c.word_wrap { wrapped_lines(mut v,to_field(shorten(c.caption,20000)),face,r.w,200).len() } else { c.caption.lines().len() }
     let tall = count.to_f32()*form_pitch(c.look)
     let top = if middle { r.y+(r.h-h-4.0-tall)/2.0 } else { r.y }
     paint_words(mut v,c.look,c.caption,ink,ui.Rect.new(r.x,if is_last { top } else { top+h+4.0 },r.w,tall),FormWords { middle: false, ..how })
@@ -425,11 +425,11 @@ priv fn boxed(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, siz
 
 priv fn form_text(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, own: vba_projects.TextBox, size: ui.Size) {
     let box = boxed(mut v,pen,part,size,f.view.focus == .Some(part.id))
-    v.stack("box",box) { mut v => form_field(f,mut v,pen,part,ui.Rect.new(0.0,0.0,size.w,size.h),own.password_char.is_some()) }
+    v.stack("box",box) { mut v => form_text_field(f,mut v,pen,part,ui.Rect.new(0.0,0.0,size.w,size.h),own.password_char.is_some()) }
 }
 
 /// The field that a person types into, for text boxes and combo boxes.
-priv fn form_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, r: ui.Rect, hidden: bool) {
+priv fn form_text_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, r: ui.Rect, hidden: bool) {
     let c = part.control
     let ink = pen.ink(part)
     let .Some(field) = f.fields.get_view(part.id) else { return }
@@ -441,11 +441,11 @@ priv fn form_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_f
     }
     if field.many {
         let look = PaneLook { label: c.name.clone(), w: r.w, h: r.h, size: form_size(c.look), row: form_pitch(c.look), face: 0, ink, is_hidden: hidden, one_line: how.middle, wraps: c.word_wrap && !how.middle, pad: 4.0, align: match c.text_align { .Left => 0.0, .Center => 0.5, .Right => 1.0 } }
-        text_pane(mut v,pen.p,"text",field.pane,look) { move what =>
+        edit_pane(mut v,pen.p,"text",field.pane,look) { move what =>
             match move what {
                 .Focus(on) => form_msg(if on { .Focused { form, control: id } } else { .Pane { form, control: id, what: .Focus(false) } })
                 .Key { key, mods, room } => form_msg(if form_takes_key(part,key,mods) { .Key { form, key, mods, text: "" } } else { .Pane { form, control: id, what: .Key { key, mods, room } } })
-                .Type { text, room } => form_msg(if part.wants.keys && chars_in(text) == 1 { .Key { form, key: .Char { ch: first_letter(text) ?? ' ' }, mods: ui.Mods {}, text } } else { .Pane { form, control: id, what: .Type { text, room } } })
+                .Type { text, room } => form_msg(if part.wants.keys && chars_in(text) == 1 { .Key { form, key: .Char { ch: first_char(text) ?? ' ' }, mods: ui.Mods {}, text } } else { .Pane { form, control: id, what: .Type { text, room } } })
                 other => form_msg(.Pane { form, control: id, what: move other })
             }
         }
@@ -459,7 +459,7 @@ priv fn form_field(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_f
     v.on_input() { move e =>
         match move e.kind {
             .Focus => .Send(form_msg(.Focused { form, control: id }))
-            .Text { text } => if (part.wants.keys || (e.mods.opt && f.has_letter(first_letter(text) ?? ' '))) && !c.is_locked { form_letter_reply(form,text,e.mods) } else { .Pass }
+            .Text { text } => if (part.wants.keys || (e.mods.opt && f.has_letter(first_char(text) ?? ' '))) && !c.is_locked { form_letter_reply(form,text,e.mods) } else { .Pass }
             .Key { key, .. } => if form_takes_key(part,key,e.mods) || (e.mods.opt && key is .Char { ch } && f.has_letter(ch)) { form_key_reply(form,key,e.mods,"") } else { .Pass }
             _ => .Pass
         }
@@ -472,7 +472,7 @@ priv fn form_foreign(mut v: ui.View<Msg>, pen: FormPen, c: vba_projects.Control,
     let box = fixed_box(mut v,size,ui.Style { bg: .Some(p.soft), radius: 4.0, border: .Some(p.edge), border_w: 1.0 })
     v.stack("box",box) { mut v =>
         let face = font(12.0,0)
-        let words = fitted(mut v,"${c.name} (not supported)",face,size.w-12.0)
+        let words = cut_to_fit(mut v,"${c.name} (not supported)",face,size.w-12.0)
         let _ = v.paint_text(words,ui.PaintText { at: ui.Rect.new(6.0,(size.h-15.0)/2.0,size.w-6.0,15.0), color: p.dim, font: face })
     }
 }
@@ -523,7 +523,7 @@ priv fn form_group(g: SheetView, f: OpenForm, mut v: ui.View<Msg>, pen: FormPen,
         let _ = v.paint_rect(ui.PaintRect { at: inside, fill: back ?? ui.Color.clear(), radius: 6.0, border_w: 1.0, border_color: pen.p.edge })
         if c.caption != "" {
             let pitch = form_pitch(c.look)
-            let words = fitted(mut v,to_field(c.caption).replace("\n"," "),form_font(c.look),size.w-20.0)
+            let words = cut_to_fit(mut v,to_field(c.caption).replace("\n"," "),form_font(c.look),size.w-20.0)
             let own = v.measure_text(words,form_font(c.look))
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(6.0,top-pitch/2.0,own+8.0,pitch), fill: back ?? pen.back })
             paint_words(mut v,c.look,words,pen.ink(part),ui.Rect.new(10.0,top-pitch/2.0,own+4.0,pitch),FormWords { align: .Left, wraps: false, middle: false })
@@ -572,7 +572,7 @@ priv fn form_tabs(mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView,
                 place_at(mut v,"tab-${tab.index}",at) { mut v =>
                     let box = fixed_box(mut v,ui.Size { w: at.w, h: at.h },ui.Style { bg: if on { .Some(p.soft) } else { .None }, hover_bg: if can { .Some(p.hover) } else { .None }, radius: 4.0, border: if on { .Some(p.edge) } else { .None }, border_w: if on { 1.0 } else { 0.0 } })
                     v.stack("box",box) { mut v =>
-                        let words = fitted(mut v,tab.caption,face,at.w-19.0)
+                        let words = cut_to_fit(mut v,tab.caption,face,at.w-19.0)
                         paint_words(mut v,part.control.look,words,if tab.usable { pen.ink(part) } else { p.faint },ui.Rect.new(10.0,0.0,at.w-10.0,at.h),FormWords { align: .Left, wraps: false, middle: true })
                     }
                     v.on_input() { move e =>
@@ -680,7 +680,7 @@ fn form_share(range: vba_projects.Range, value: i32) -> f32 {
     std.num.clamp((value.to_f64()-min)/(max-min),0.0,1.0).to_f32()
 }
 
-priv fn along(upright: bool, thick: f32, from: f32, length: f32) -> ui.Rect { if upright { ui.Rect.new(0.0,from,thick,length) } else { ui.Rect.new(from,0.0,length,thick) } }
+priv fn bar_along(upright: bool, thick: f32, from: f32, length: f32) -> ui.Rect { if upright { ui.Rect.new(0.0,from,thick,length) } else { ui.Rect.new(from,0.0,length,thick) } }
 
 priv fn form_scroll_bar(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: macro_forms.PartView, range: vba_projects.Range, size: ui.Size) {
     let p = pen.p
@@ -696,8 +696,8 @@ priv fn form_scroll_bar(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: m
     let can = pen.can(part)
     let box = fixed_box(mut v,size,ui.Style { bg: .Some(p.soft), radius: 4.0, border: .Some(p.edge), border_w: 1.0 })
     v.stack("box",box) { mut v =>
-        form_stepper(mut v,pen,part,false,if upright { "chevron-up" } else { "chevron-left" },along(upright,thick,0.0,step))
-        place_at(mut v,"track",along(upright,thick,step,track)) { mut v =>
+        form_stepper(mut v,pen,part,false,if upright { "chevron-up" } else { "chevron-left" },bar_along(upright,thick,0.0,step))
+        place_at(mut v,"track",bar_along(upright,thick,step,track)) { mut v =>
             let own = if upright { ui.Size { w: thick, h: track } } else { ui.Size { w: track, h: thick } }
             v.stack("box",ui.Box { w: .Fixed { pt: own.w }, h: .Fixed { pt: own.h } }) { mut v =>
                 let wide = std.num.max(thick-6.0,2.0)
@@ -724,7 +724,7 @@ priv fn form_scroll_bar(g: SheetView, mut v: ui.View<Msg>, pen: FormPen, part: m
                 }
             }
         }
-        form_stepper(mut v,pen,part,true,if upright { "chevron-down" } else { "chevron-right" },along(upright,thick,step+track,step))
+        form_stepper(mut v,pen,part,true,if upright { "chevron-down" } else { "chevron-right" },bar_along(upright,thick,step+track,step))
     }
 }
 
@@ -751,7 +751,7 @@ priv fn paint_cells(mut v: ui.View<Msg>, look: vba_projects.Look, columns: Vec<(
     for column in columns {
         let words = texts.get_cloned(column.0) ?? ""
         if words != "" {
-            let shown = fitted(mut v,to_field(words).replace("\n"," "),form_font(look),column.1-4.0)
+            let shown = cut_to_fit(mut v,to_field(words).replace("\n"," "),form_font(look),column.1-4.0)
             paint_words(mut v,look,shown,ink,ui.Rect.new(at,0.0,column.1,line),FormWords { align: .Left, wraps: false, middle: true })
         }
         at += column.1
@@ -826,9 +826,9 @@ priv fn form_combo(f: OpenForm, mut v: ui.View<Msg>, pen: FormPen, part: macro_f
     let wide = size.w-(if has_button { 20.0 } else { 0.0 })
     let box = boxed(mut v,pen,part,size,focused)
     v.stack("box",box) { mut v =>
-        if is_typed { form_field(f,mut v,pen,part,ui.Rect.new(0.0,0.0,wide,size.h),false) }
+        if is_typed { form_text_field(f,mut v,pen,part,ui.Rect.new(0.0,0.0,wide,size.h),false) }
         else {
-            let words = fitted(mut v,to_field(part.control.value).replace("\n"," "),form_font(part.control.look),wide-4.0)
+            let words = cut_to_fit(mut v,to_field(part.control.value).replace("\n"," "),form_font(part.control.look),wide-4.0)
             paint_words(mut v,part.control.look,words,pen.ink(part),ui.Rect.new(4.0,0.0,wide,size.h),FormWords { align: .Left, wraps: false, middle: true })
         }
         if has_button {
@@ -888,7 +888,7 @@ priv fn form_strip(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     let soft = p.on(p.soft)
     v.row("origin",ui.Box { h: .Fixed { pt: FORM_STRIP }, style: v.style(ui.Style { bg: .Some(p.soft) }), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         caption(mut v,"words",words,soft.dim,12.0,0,true)
-        small_button(mut v,soft,"stop",label,!stopping,.Sheet(.Macro(move what)))
+        sheet_small_button(mut v,soft,"stop",label,!stopping,.Sheet(.Macro(move what)))
     }
 }
 

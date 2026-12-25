@@ -1,0 +1,47 @@
+/// Colours for code in replies, line by line. `text_view_colors.blood` knows the languages.
+namespace desktop
+
+/// The code in lines of coloured spans, or nothing for a long one and for plain text.
+fn tinted(source: str, language: str) -> Vec<Vec<Span>> {
+    if language is "" | "text" | "txt" | "plain" | "plaintext" | "console" | "output" || source.len() > TINTED_BYTES { return [] }
+    let bits = color_code(source,family_of(language))
+    let rows: Vec<Vec<Span>> = []
+    let next: u64 = 0
+    let from: u64 = 0
+    while from < source.len() {
+        if rows.len() >= TINTED_LINES { return [] }
+        let end = source.find_from("\n",from) ?? source.len()
+        let to = if end > from && source.byte(end-1) == '\r' { end-1 } else { end }
+        let row: Vec<Span> = []
+        let at = from
+        // A comment or a string can go on in the next line, so its bit stays the next one.
+        while next < bits.len() && bits[next].from < to {
+            let bit = bits[next]
+            let start = std.num.max(bit.from,from)
+            let stop = std.num.min(bit.to,to)
+            if start > at { row.push(Span { text: source[at..start].clone() }) }
+            if stop > start { row.push(Span { text: source[start..stop].clone(), tint: .Code(bit.ink) }) }
+            at = std.num.max(at,stop)
+            if bit.to > to { break }
+            next += 1
+        }
+        if at < to { row.push(Span { text: source[at..to].clone() }) }
+        rows.push(move row)
+        from = end+1
+    }
+    rows
+}
+
+fn Paint.tinted(p: Paint, t: Tint) -> ui.Color {
+    match t {
+        .None => p.text
+        .Code(ink) => p.text_ink(ink)
+        .Dim => p.dim
+        .Faint => p.faint
+        .Accent => p.accent
+        .Good => p.green
+        .Warning => p.warning
+        .Bad => p.danger
+        .Info => p.info
+    }
+}

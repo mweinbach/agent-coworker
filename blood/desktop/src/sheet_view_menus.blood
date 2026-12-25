@@ -115,14 +115,14 @@ fn border_items() -> Vec<MenuItem> {
 }
 
 /// The kinds of charts, with the name that operations have for them.
-const CHART_KINDS: [(str,str,str); 7] = [
+const SHEET_CHART_KINDS: [(str,str,str); 7] = [
     ("Column","column","chart-column"),("Bar","bar","chart-bar"),("Line","line","chart-line"),("Area","area","chart-area"),
     ("Pie","pie","chart-pie"),("Doughnut","doughnut","circle"),("Scatter","scatter","chart-scatter"),
 ]
 
 fn chart_items() -> Vec<MenuItem> {
     let items: Vec<MenuItem> = []
-    for k in CHART_KINDS { items.push(MenuItem { label: k.0.clone(), msg: .Sheet(.InsertChart(k.1.clone())) }) }
+    for k in SHEET_CHART_KINDS { items.push(MenuItem { label: k.0.clone(), msg: .Sheet(.InsertChart(k.1.clone())) }) }
     items
 }
 

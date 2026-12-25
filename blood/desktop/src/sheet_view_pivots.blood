@@ -746,7 +746,7 @@ priv fn pivot_fields(s: State, mut v: ui.View<Msg>, p: Paint) {
 priv fn pivot_list(s: State, mut v: ui.View<Msg>, p: Paint, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, list: PivotList, usable: bool) {
     let g = s.sheet
     v.col(list.key(),ui.Box { gap: 4.0 }) { mut v =>
-        v.row("title",ui.Box { h: .Fixed { pt: TOOL }, align: .Center }) { mut v =>
+        v.row("title",ui.Box { h: .Fixed { pt: SHEET_TOOL }, align: .Center }) { mut v =>
             caption(mut v,"name",list.name(),p.text,14.0,1,true)
             if usable {
                 let key = "sheet-pivot-add-${list.key()}"
@@ -759,7 +759,7 @@ priv fn pivot_list(s: State, mut v: ui.View<Msg>, p: Paint, pivot: sheet_model.P
             let filtered = !(list is .Values) && pivot_field_at(pivot,list,at) is .Some(field) && hides_items(pivot,field)
             let shown = if filtered { "${names[at]} (filtered)" } else { names[at].clone() }
             let key = "sheet-pivot-${list.key()}-$at"
-            filled_choice(mut v,p,key,shown,Press { on: s.popup.key == key, usable })
+            filled_choice(mut v,p,key,shown,ToolLook { on: s.popup.key == key, usable })
             if usable { opens_popup(mut v) { r => Popup { key: key.clone(), at: r, items: chip_items(g,list,at,key,r), width: PIVOT_MENU, right: true } } }
         }
     }
@@ -786,6 +786,6 @@ priv fn pivot_items(g: SheetView, mut v: ui.View<Msg>, p: Paint, field: u32) {
     hairline(mut v,"over-done",p)
     v.row("done",ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,8.0) }) { mut v =>
         small_primary(mut v,p,"apply","Apply",own.items.any({ item => item.on }),.Sheet(.Pivot(.Apply)))
-        small_button(mut v,p,"cancel","Cancel",true,.Sheet(.Pivot(.Cancel)))
+        sheet_small_button(mut v,p,"cancel","Cancel",true,.Sheet(.Pivot(.Cancel)))
     }
 }

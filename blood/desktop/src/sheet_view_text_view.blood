@@ -1,4 +1,4 @@
-/// Draws a `TextPane`: only the rows in sight, with line numbers and colours where it holds code.
+/// Draws a `EditPane`: only the rows in sight, with line numbers and colours where it holds code.
 namespace desktop
 
 const PANE_PAD: f32 = 8.0
@@ -123,7 +123,7 @@ priv fn pane_x(mut v: ui.View<Msg>, text: str, from: u64, at: u64, look: PaneLoo
 }
 
 /// The byte at a place of the pane.
-priv fn TextPane.byte_under(p: TextPane, room: PaneRoom, x: f32, y: f32, each: f32) -> u64 {
+priv fn EditPane.byte_under(p: EditPane, room: PaneRoom, x: f32, y: f32, each: f32) -> u64 {
     let row = std.num.max(p.top+y,0.0).to_u64()
     let rows = room.rows_of(p.text,row,1)
     if rows.is_empty() { return p.text.len() }
@@ -153,10 +153,10 @@ priv fn pane_key(key: ui.KeyIn, mods: ui.Mods, one_line: bool, move room: PaneRo
 }
 
 /// A text that can be changed, `w` wide and `h` high. `send` gets what is done in it.
-fn text_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: TextPane, look: PaneLook, send: |move PaneDo| -> Msg) {
+fn edit_pane(mut v: ui.View<Msg>, p: Paint, key: str, pane: EditPane, look: PaneLook, send: |move PaneDo| -> Msg) {
     let face = font(look.size,look.face)
     let each = if look.is_hidden { v.measure_text("•",face)+1.0 } else { std.num.max(v.measure_text("MMMMMMMMMM",face)/10.0,1.0) }
-    let digits = std.num.max("${line_number(pane.text,pane.text.len())+1}".len(),2).to_f32()
+    let digits = std.num.max("${line_at(pane.text,pane.text.len())+1}".len(),2).to_f32()
     let gutter = if look.is_code { std.f32.round(CODE_PAD+digits*each+CODE_PAD-1.0) } else { 0.0 }
     let left = gutter+(if look.is_code { CODE_PAD } else { look.pad })
     let top = if look.is_code { PANE_PAD } else if look.one_line { std.num.max((look.h-look.row)/2.0,0.0) } else { look.pad/2.0 }

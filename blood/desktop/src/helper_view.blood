@@ -1,0 +1,343 @@
+/// The transcript of a helper, in the column beside the chat that started it.
+///
+/// It is a [[State]] of its own, so the views and the reducer of a chat work for it as they are. Its messages name rows
+/// above [[HELPER]], and [[State.act]] passes those on. What it asks of the window goes to the chat. The pictures belong
+/// to the chat too, which lends them to the helper while that looks at its rows.
+namespace desktop
+
+/// The first `generation` of a helper, and what is added to its row numbers.
+const HELPER: u64 = 1099511627776
+const HELPER_WIDTH: f32 = 432.0
+/// What stands before the names of things that belong to a helper.
+const HELPER_CALL: str = "helper:"
+
+fn State.is_helper(s: State) -> bool { s.generation >= HELPER }
+
+/// The number that a message has for row `i`.
+fn State.row_number(s: State, i: u64) -> u64 { if s.is_helper() { HELPER+i } else { i } }
+
+/// Opens the transcript of a helper in place of the one before.
+fn State.show_helper(mut s: State, id: str) {
+    if id == "" || s.active == "" { return }
+    let name = "Subagent"
+    if s.chrome.facts.agents.find({ a => a.id == id }) is .Some(a) { name = a.name.clone() }
+    else if s.spawned(id) is .Some(step) && step.object != "" { name = shorten(step.object,160) }
+    let tab = RailTab.Agent { id: id.clone(), name }
+    for old in s.chrome.rail.clone() { if old is .Agent { .. } && old != tab { s.remove_tab(old) } }
+    // The small windows have no other tabs.
+    if s.mode != .Main { s.chrome.rail = [] }
+    s.chrome.tab = tab.clone()
+    s.rail_action(.Show(move tab))
+    s.rail_action(.Over(true))
+}
+
+fn State.close_helpers(mut s: State) {
+    for tab in s.chrome.rail.clone() { if tab is .Agent { .. } { s.remove_tab(tab) } }
+}
+
+fn State.leave_helper(mut s: State) {
+    let old = s.helper.pop() ?? return
+    if s.link is .Open { s.ask("thread/unsubscribe",thread_params(old.active),old.active) }
+}
+
+/// Reads the transcript, unless it is there.
+fn State.need_helper(mut s: State, id: str) {
+    if !s.helper.is_empty() && s.helper[0].active == id { return }
+    let text = s.spawn_prompt(id)
+    let now = s.feed.now
+    s.leave_helper()
+    let talk = State { active: id.clone(), root: s.root.clone(), home: s.home.clone(), side: false, generation: HELPER+s.generation, feed: Feed { now, today: s.feed.today, quarter: s.feed.quarter } }
+    talk.asked(text)
+    s.helper.push(move talk)
+    s.lend_look()
+    if s.chrome.facts.chat != s.active || s.chrome.facts.agents.is_empty() { s.ask_agents() }
+    s.ask_helper()
+}
+
+priv fn State.asked(mut h: State, text: str) {
+    if text.trim_view().is_empty() { return }
+    h.chat.asked_text = text.trim().clone()
+    h.chat.asked = rich_text(shorten(h.chat.asked_text,65536))
+}
+
+fn State.ask_helper(mut s: State) {
+    if s.helper.is_empty() || s.link != .Open { return }
+    let id = s.helper[0].active.clone()
+    let params = loose.object([("threadId",loose.text(id)),("includeTurns",loose.flag(true))])
+    let sent = s.issue("thread/read",params,"","$HELPER_CALL$id")
+    s.helper[0].loading = sent
+}
+
+/// The step that started a helper, in the chat or in the helper that shows now.
+priv fn State.spawned(s: State, id: str) -> Option<Step> {
+    if s.feed.spawned(id) is .Some(i) { return s.feed.rows[i].step.clone() }
+    for h in s.helper { if h.feed.spawned(id) is .Some(i) { return h.feed.rows[i].step.clone() } }
+    .None
+}
+
+priv fn Feed.spawned(f: Feed, id: str) -> Option<u64> {
+    let i = f.rows.len()
+    while i > 0 {
+        i -= 1
+        if f.rows[i].step is .Some(step) && step.kind == .Subagent && step.agent == id && f.rows[i].prompt() != "" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Row.prompt(row: Row) -> str { pick(std.json.Value.parse(row.text) ?? .Null,["prompt","task","message","instructions"]) }
+
+priv fn State.spawn_prompt(s: State, id: str) -> str {
+    if s.feed.spawned(id) is .Some(i) { return s.feed.rows[i].prompt() }
+    for h in s.helper { if h.feed.spawned(id) is .Some(i) { return h.feed.rows[i].prompt() } }
+    ""
+}
+
+fn is_helper_call(p: Pending) -> bool { p.method is "thread/read" | "thread/resume" && p.value.starts_with(HELPER_CALL) }
+
+/// Takes the answer of the server, or none when it refused.
+fn State.helper_reply(mut s: State, p: Pending, v: std.json.Value, why: str) {
+    if s.helper.is_empty() || p.value[HELPER_CALL.len()..] != s.helper[0].active { return }
+    if p.method == "thread/resume" { return }
+    let id = s.helper[0].active.clone()
+    s.helper[0].loading = false
+    if why != "" { s.helper[0].error = shorten(why,300); return }
+    let t = get(v,"thread")
+    if string(t,"id") != id || !(get(t,"turns") is .List { .. }) { s.helper[0].error = "The transcript is unavailable."; return }
+    s.helper[0].error = ""
+    s.helper[0].read_helper(t,get(v,"coworkSnapshot"))
+    let seq = loose.count_at(v,"journalTailSeq") ?? loose.count_at(t,"lastEventSeq") ?? 0
+    let _ = s.issue("thread/resume",loose.object([("threadId",loose.text(id)),("afterSeq",number(seq))]),"",p.value)
+}
+
+fn State.read_helper(mut h: State, thread: std.json.Value, snapshot: std.json.Value) {
+    let next = h.new_feed()
+    h.running = next.load(thread,snapshot)
+    h.feed = move next
+    h.skip_prompt()
+}
+
+/// The first message of a helper is its prompt, which stands above the transcript.
+priv fn State.skip_prompt(mut h: State) {
+    if h.feed.rows.is_empty() || !(h.feed.rows[0].role is .User) { return }
+    let first = h.feed.rows[0].text.clone()
+    if h.chat.asked_text == "" { h.asked(first) }
+    if first.trim_view().to_owned() != h.chat.asked_text { return }
+    h.feed.rows[0].hidden = true
+    let _ = h.feed.list.resize(0,0.0)
+}
+
+/// Takes news about the helper's thread. Says whether it was that.
+fn State.helper_event(mut s: State, method: str, p: std.json.Value) -> bool {
+    if s.helper.is_empty() || string(p,"threadId") != s.helper[0].active { return false }
+    let (turn,item) = (string(p,"turnId"),string(p,"itemId"))
+    for h in mut s.helper {
+        match method {
+            "turn/started" => h.running = shorten(string(get(p,"turn"),"id"),1024)
+            "turn/completed" => h.running = ""
+            "item/started" | "item/completed" => { h.feed.item(turn,get(p,"item"),method == "item/completed"); h.skip_prompt() }
+            "item/agentMessage/delta" => h.feed.stream(turn,item,.Agent,string(p,"delta"))
+            "item/reasoning/delta" => h.feed.stream(turn,item,.Reason,string(p,"delta"))
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether a message is about a row or a view of the helper.
+fn State.for_helper(s: State, msg: Msg) -> bool {
+    if s.helper.is_empty() { return false }
+    match msg {
+        .Chat(.Group(i)) => i >= HELPER
+        .Chat(.Step(i)) => i >= HELPER
+        .Chat(.Raw(i)) => i >= HELPER
+        .Chat(.Split(i,_)) => i >= HELPER
+        .Chat(.CopyStep { key, .. }) => key.gen >= HELPER
+        .Chat(.Compare { key, .. }) => key.gen >= HELPER
+        .Chat(.Live(edit)) => edit.block().starts_with("${s.helper[0].active}/")
+        .CopyText(key) => key.gen >= HELPER
+        .InspectText(key) => key.gen >= HELPER
+        .CopyCode { key, .. } => key.gen >= HELPER
+        .InspectChart(key) => key.row.gen >= HELPER
+        _ => false
+    }
+}
+
+priv fn LiveEdit.block(e: LiveEdit) -> str {
+    match e { .Do { block, .. } | .Type { block, .. } | .Press { block, .. } | .Compare(block,_) | .Expand(block,_) | .Explain(block) | .Fix(block) => block.clone() }
+}
+
+fn State.helper_act(mut s: State, move msg: Msg) {
+    let h = s.helper.pop() ?? return
+    h.act(match move msg {
+        .Chat(.Group(i)) => .Chat(.Group(i-HELPER))
+        .Chat(.Step(i)) => .Chat(.Step(i-HELPER))
+        .Chat(.Raw(i)) => .Chat(.Raw(i-HELPER))
+        .Chat(.Split(i,on)) => .Chat(.Split(i-HELPER,on))
+        other => move other
+    })
+    if std.mem.take(mut h.copy_request) is .Some(text) { s.copy_request = .Some(move text); s.chat.copied = h.chat.copied.clone() }
+    if std.mem.take(mut h.reading) is .Some(page) { s.reading = .Some(move page) }
+    if std.mem.take(mut h.chat.comparison) is .Some(c) { s.chat.comparison = .Some(Comparison { thread: s.active.clone(), ..c }) }
+    // Words for the assistant wait in the composer of the chat.
+    let words = h.draft_text()
+    if words != "" { h.set_draft(""); s.take_prompt(words,false) }
+    if h.error != "" { s.error = std.mem.take(mut h.error) }
+    s.helper.push(move h)
+}
+
+/// The helper looks like the chat.
+fn State.lend_look(mut s: State) {
+    let (dark,accent,contrast,link) = (s.dark,s.accent,s.contrast,s.link)
+    for h in mut s.helper {
+        h.dark = dark
+        h.accent = accent
+        h.contrast = contrast
+        h.link = link
+    }
+}
+
+/// Gives the helper what it needs to draw the pictures that are ready.
+fn State.lend_pictures(mut s: State) {
+    if s.helper.is_empty() || s.helper[0].shots.ready == s.shots.ready { return }
+    let known = s.shots.known.clone()
+    s.helper[0].shots.known = move known
+    s.helper[0].shots.ready = s.shots.ready
+}
+
+/// Runs `work` for the helper with the pictures and the numbers of the window.
+fn State.with_helper(mut s: State, work: |mut State| -> ()) {
+    let h = s.helper.pop() ?? return
+    let own = std.mem.replace(mut h.shots,std.mem.replace(mut s.shots,Shots {}))
+    h.serial = s.serial
+    work(mut h)
+    s.serial = h.serial
+    s.shots = std.mem.replace(mut h.shots,move own)
+    while !h.work.is_empty() { s.work.push(h.work.try_remove(0) ?? break) }
+    s.helper.push(move h)
+}
+
+/// What is said about a helper below its prompt.
+priv fn State.helper_line(s: State, helper: Option<Helper>, busy: bool) -> str {
+    let parts: Vec<str> = []
+    if helper is .Some(a) {
+        parts.push(state_look(if busy { "running" } else { a.state.clone() }).0.clone())
+        if a.model != "" { parts.push("Model ${if s.choices.find({ m => m.id == a.model }) is .Some(m) { m.label.clone() } else { a.model.clone() }}") }
+        if a.role != "" { parts.push(a.role.clone()) }
+        if a.depth > 0 { parts.push("depth ${a.depth}") }
+        if a.spent != "" { parts.push(a.spent.clone()) }
+    } else { parts.push(if busy { "Running" } else { "Subagent" }) }
+    std.text.join(parts," · ")
+}
+
+fn helper_tab(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    if s.helper.is_empty() { return }
+    let h = s.helper[0]
+    let a = s.chrome.facts.agents.find({ a => a.id == h.active })
+    let busy = h.running != "" || (a is .Some(a) && a.state is "running" | "busy")
+    let room = width-32.0
+    v.col("helper",ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 8.0 } }) { mut v =>
+        if !h.chat.asked.is_empty() { prompt_card(h,mut v,p,room) }
+        passage(mut v,"about",s.helper_line(a,busy),p.ui_text(p.dim))
+        let trouble = if h.error != "" { h.error.clone() } else if a is .Some(a) { a.error.clone() } else { "" }
+        if trouble != "" {
+            v.row("trouble",ui.Box { gap: 8.0 }) { mut v =>
+                v.col("icon",ui.Box { w: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v => symbol(mut v,"alert","triangle-alert",14.0,p.danger) }
+                set_text(mut v,"words",trouble,p.ui_text(p.danger),room-22.0)
+            }
+        }
+        if h.feed.last().is_none() { passage(mut v,"none",if h.loading { "Loading activity…" } else { "No activity yet" },p.ui_text(p.dim)); return }
+        transcript(h,mut v,p,room)
+        if h.waits_for_words() { working_row(mut v,p) }
+    }
+}
+
+priv const PROMPT_ROOM: f32 = 160.0
+priv const FADE: f32 = 40.0
+
+/// The prompt. A long one ends in a fade until it is opened.
+priv fn prompt_card(h: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let long = h.chat.asked_text.len() > 320 || h.chat.asked_text.lines().len() > 5
+    let q = p.on(p.soft)
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 12.0 })
+    v.col("prompt",ui.Box { gap: 8.0, style, pad: ui.Insets.xy(16.0,14.0) }) { mut v =>
+        let words = Prose { width: width-32.0, key: RowKey { index: 0, gen: 0, turn: "", item: "" } }
+        let n = std.num.min(h.chat.asked.len(),if h.chat.asked_open { MAX_BLOCKS } else { 12 })
+        if !long { prose(h,mut v,q,h.chat.asked,0,n,words,q.body()) }
+        else if h.chat.asked_open { v.scroll("all",ui.Box { max_h: std.num.max(PROMPT_ROOM,v.vp().h*0.45) }) { mut v => prose(h,mut v,q,h.chat.asked,0,n,words,q.body()) } }
+        else {
+            v.stack("start",ui.Box { h: .Fixed { pt: PROMPT_ROOM }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.col("text",ui.Box {}) { mut v => prose(h,mut v,q,h.chat.asked,0,n,words,q.body()) }
+                v.col("fade",ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.decorative()
+                    for i in 0..10 {
+                        let share = (i+1).to_f32()/10.0
+                        v.rect("veil-$i",ui.Box { h: .Fixed { pt: FADE/10.0 }, style: v.style(ui.Style { bg: .Some(p.soft.with_alpha(share*share)) }) })
+                    }
+                }
+            }
+        }
+        if long {
+            v.row("more",ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+                let face = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(q.text), hover_color: .Some(q.accent), font: font(14.0,1), text_trim: .Cap, pad: ui.Insets.zero() })
+                v.button_box("toggle",if h.chat.asked_open { "Show less" } else { "Show more" },.Hug,.Fixed { pt: 22.0 },face,.Chat(.Prompt))
+                v.describe(if h.chat.asked_open { ui.EXPANDED } else { 0u8 },"")
+            }
+        }
+    }
+}
+
+fn State.busy_helpers(s: State) -> u64 {
+    if s.chrome.facts.chat != s.active { return 0 }
+    s.chrome.facts.agents.filter({ a => !(a.state is "closed" | "completed" | "failed" | "errored" | "error" | "cancelled" | "canceled") }).len()
+}
+
+fn stop_question(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let n = s.busy_helpers()
+    let about = if n == 0 { "Stop this active turn and any background subagents?" }
+        else if n == 1 { "1 background subagent is still running. Stop it along with this turn, or keep it running?" }
+        else { "$n background subagents are still running. Stop them along with this turn, or keep them running?" }
+    dialog(mut v,p,"stop-all","Stop running subagents?",460.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
+        paragraph(mut v,"about",about,q.dim,14.0)
+        v.row("answers",ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            action(mut v,q,"cancel","Cancel",.Quiet,.Chrome(.CloseSheet))
+            action(mut v,q,"keep","Keep subagents",.Soft,.Chat(.Stop(false)))
+            action(mut v,q,"all","Stop all",.Danger,.Chat(.Stop(true)))
+        }
+    }
+}
+
+/// The words of a helper, with its reports to the chat as text instead of tagged JSON.
+fn helper_words(text: str) -> str {
+    let out = text.clone()
+    for tag in ["workflow_result","agent_report"] {
+        if !out.contains("<$tag>") { continue }
+        let left = move out
+        out = ""
+        while tagged(left,tag) is .Some(found) {
+            out.push(left[..found.start])
+            out.push("\n\n${if tag == "agent_report" { report_words(found.inner) } else { result_words(found.inner) }}\n\n")
+            left = left[found.end..].clone()
+        }
+        out.push(left)
+    }
+    out
+}
+
+priv fn result_words(raw: str) -> str {
+    let v = std.json.Value.parse(raw.trim()) ?? return "```text\n${raw.trim()}\n```"
+    if v.as_str() is .Some(words) { return words.trim().clone() }
+    "```json\n${std.json.format_pretty(raw.trim()) ?? raw.clone()}\n```"
+}
+
+priv fn report_words(raw: str) -> str {
+    let v = std.json.Value.parse(raw.trim()) ?? .Null
+    let summary = string(v,"summary")
+    if summary == "" { return result_words(raw) }
+    let state = match string(v,"status") { "blocked" => "blocked", "failed" => "failed", _ => "finished" }
+    let quoted: Vec<str> = ["> $line" for line in summary.lines()]
+    let out = "**Report to main agent** · $state\n\n${std.text.join(quoted,"\n")}"
+    let changed: Vec<str> = ["`$path`" for path in strings(v,"filesChanged",200)]
+    if !changed.is_empty() { out.push("\n\n**Files changed:** ${std.text.join(changed,", ")}") }
+    if get(v,"filesRead") is .List { items } && items.len() > 0 { out.push("\n\n**Files read:** ${items.len()} ${if items.len() == 1 { "file" } else { "files" }}") }
+    out
+}

@@ -20,7 +20,7 @@ enum CodeAsk { None, Leave(CodeThen), Delete, Name(CodeNaming) }
 struct Coder {
     module: str = "",
     /// What was opened, by the names of the modules.
-    texts: std.BTreeMap<str,TextPane> = std.BTreeMap.new(),
+    texts: std.BTreeMap<str,EditPane> = std.BTreeMap.new(),
     ask: CodeAsk = .None,
     name: ui.TextField = ui.TextField {},
     finds: bool = false,
@@ -32,7 +32,7 @@ struct Coder {
     /// The person agreed to lose the signature.
     may_unsign: bool = false,
 
-    password: TextPane = TextPane {},
+    password: EditPane = EditPane {},
     is_wrong: bool = false,
     /// The password that opened the code.
     known: str = "",
@@ -93,19 +93,19 @@ priv fn SheetMacros.open_module(mut m: SheetMacros, name: str) {
     let (own,source) = (module.name.clone(),module.source.clone())
     m.coder.module = own.clone()
     if m.coder.texts.contains(own) { return }
-    let pane = TextPane {}
+    let pane = EditPane {}
     pane.set(source)
     m.coder.texts.insert(own,move pane)
 }
 
 /// Changes the shown text in place.
-priv fn Coder.with_text(mut c: Coder, body: |mut TextPane| -> ()) {
+priv fn Coder.with_text(mut c: Coder, body: |mut EditPane| -> ()) {
     let .Some(pane) = c.texts.remove(c.module) else { return }
     body(mut pane)
     c.texts.insert(c.module.clone(),move pane)
 }
 
-fn Coder.text(c: Coder) -> Option<view TextPane> { c.texts.get_view(c.module) }
+fn Coder.text(c: Coder) -> Option<view EditPane> { c.texts.get_view(c.module) }
 
 /// Puts the caret on a line, at its first letter.
 priv fn Coder.go_to_line(mut c: Coder, line: u64) {
@@ -219,7 +219,7 @@ priv fn Coder.step(mut c: Coder, forward: bool, stays: bool) {
 /// The macros of the workbook changed. Text that was saved goes over to the new code, and the rest stays as typed.
 priv fn SheetMacros.settle_code(mut m: SheetMacros, renamed: Option<(str,str)>) {
     let .Some(found) = m.found else { m.coder.texts = std.BTreeMap.new(); return }
-    let kept: std.BTreeMap<str,TextPane> = std.BTreeMap.new()
+    let kept: std.BTreeMap<str,EditPane> = std.BTreeMap.new()
     for name in m.coder.texts.keys_cloned() {
         let .Some(pane) = m.coder.texts.remove(name) else { continue }
         let now = if renamed is .Some((old,new)) && old == name { new.clone() } else { name.clone() }

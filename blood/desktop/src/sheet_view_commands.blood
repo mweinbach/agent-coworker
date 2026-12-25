@@ -596,10 +596,10 @@ fn State.open_link(mut s: State, at: CellSpot) -> bool needs { drawing_fonts.Fon
     let name = address[1..].clone()
     let v = s.sheet
     let place = name.clone()
-    if sheet_model.Area.parse(name[after_mark(name)..]).is_none() {
+    if sheet_model.Area.parse(name[after_sheet_name(name)..]).is_none() {
         if sheet_formulas.find_name(v.book(),v.sheet.to_u32(),name) is .Some(found) { place = found.formula.clone() }
     }
-    let cut = after_mark(place)
+    let cut = after_sheet_name(place)
     let area = sheet_model.Area.parse(place[cut..])
     let sheet = if cut == 0 { Option.Some(v.sheet.to_u32()) } else {
         let own = place[..cut-1].clone()

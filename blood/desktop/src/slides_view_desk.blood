@@ -1,0 +1,672 @@
+/// The open presentation. It lives on a thread of its own, which edits and draws it, so that the window never waits. The view
+/// sends what it wants to know as an [[SlideAsk]], and gets exactly one [[SlideAnswer]] for each, in the same order. Every open
+/// file has a number, so that several can have unsaved edits.
+namespace desktop
+
+const MAX_STEPS: u64 = 100
+const MAX_PICTURE_FILE: u64 = 50 * 1024 * 1024
+/// How many bytes earlier versions of the deck may take before the oldest can't be undone anymore.
+const MAX_HISTORY: u64 = 1024 * 1024 * 1024
+
+/// Where the user is, so that undo leads back there.
+@derive(Eq)
+struct DeckPlace { slide: str = "", shapes: Vec<str> = [] }
+
+/// What happens with new things once an edit is done.
+@derive(Copy,Eq)
+enum SlideThen { Nothing, SelectNew, OpenSlides, ClearSelection, TypeInNew, PickSlides, SelectMedia, PickAnimation, PlayAnimation, PlayTransition }
+
+/// What a file that the user chose is for. The edits still lack the name of the file.
+enum SlideGoal { Picture, Media, Sound(std.json.Value), Captions(std.json.Value) }
+
+struct SlideTyped { of: slide_files.WordsOf, text: str, sources: Vec<slide_edit.Source> }
+
+/// A picture of a slide that the canvas needs.
+struct DrawWant {
+    id: u64, slide: str, number: u64, width: u64, prompts: bool,
+    /// Edits that a drag has not made yet.
+    moves: Vec<std.json.Value> = [],
+    /// Text that is being typed.
+    typed: Option<SlideTyped> = .None,
+    /// Whose words the toolbar tells about.
+    look: Option<slide_files.WordsOf> = .None,
+    /// Whether to tell what moves on it.
+    motion: bool = false,
+}
+
+struct SlideTask { deck: u64, ask: SlideAsk }
+
+struct SlideReply { deck: u64, answer: SlideAnswer }
+
+enum SlideAsk {
+    Open { name: str, bytes: Vec<u8>, password: Option<str> },
+    Change { ops: Vec<std.json.Value>, files: Vec<(str,Vec<u8>)>, at: DeckPlace, tag: str, then: SlideThen },
+    /// Undo, or redo.
+    Step { back: bool, at: DeckPlace },
+    /// Starts to type in a shape or cell.
+    Begin { slide: str, of: slide_files.WordsOf, at: DeckPlace, is_new: bool },
+    /// Ends typing. Without a text, what was typed is left out.
+    End { slide: str, typed: Option<SlideTyped>, drop: bool, at: DeckPlace },
+    /// Formats some of the words that are typed.
+    Words { slide: str, typed: SlideTyped, span: slide_files.Span, format: Option<std.json.Value>, at: DeckPlace },
+    Copy { at: DeckPlace, slides: Vec<str> },
+    Paste { slide: str, at: DeckPlace },
+    /// A file that the user chose. Links to large ones start in `folder`, that of the presentation.
+    Load { path: str, goal: SlideGoal, folder: str },
+    /// Gives every slide a transition. The sound comes from a part of the deck.
+    Spread { op: std.json.Value, file: str, at: DeckPlace },
+    Draw { want: DrawWant },
+    Thumb { slide: str, number: u64, width: u64 },
+    Save { name: str },
+    /// The file as another program left it.
+    Renew { bytes: Vec<u8> },
+    /// The user wants to edit what its author marked as final or protected.
+    Unguard,
+    /// Takes a slide apart for a show.
+    Scene { want: SceneWant },
+    Close,
+}
+
+@derive(Eq)
+struct SlideFact { id: str, stamp: u64, hidden: bool }
+
+/// What the view needs to know of the deck after each change.
+struct DeckFacts {
+    slides: Vec<SlideFact> = [],
+    w: f64 = 960.0, h: f64 = 540.0,
+    first: u64 = 1,
+    /// Part and name of each layout.
+    layouts: Vec<(str,str)> = [],
+    /// A number for the state of the deck, the same again after undo.
+    mark: u64 = 0,
+    can_undo: bool = false, can_redo: bool = false,
+}
+
+struct DrawnView {
+    want: u64, slide: str, stamp: u64,
+    /// Whose words are in `words`.
+    look: str = "",
+    picture: Option<drawing.Picture>,
+    shapes: Vec<slide_layout.ShapeBox> = [],
+    words: Option<slide_files.Words> = .None,
+    /// Where the typed words are.
+    lines: Vec<SlideLine> = [],
+    notes: str = "",
+    layout: str = "",
+    motion: Option<MotionView> = .None,
+    /// The theme's colors with their shades, in the order of [[THEME_COLORS]] and [[SHADES]].
+    swatches: Vec<Option<drawing.Color>> = [],
+    /// Why typed text could not be written.
+    error: str = "",
+}
+
+enum SlideAnswer {
+    Opened { facts: DeckFacts, notes: Vec<str>, is_old: bool, has_macros: bool, guard: slide_files.Guard },
+    /// The file can't be opened. `needs` is whether a password helps, and `wrong` whether the last one did not fit.
+    Refused { message: str, needs: bool, wrong: bool },
+    Changed { facts: DeckFacts, at: Option<DeckPlace>, then: SlideThen, made: Vec<str>, renamed: Vec<(str,str)> = [], animation: Option<u64> = .None },
+    Failed { message: str },
+    Typing { of: slide_files.WordsOf, words: slide_files.Words, is_new: bool },
+    Copied { text: str, count: u64, is_slides: bool, token: u64 },
+    /// A file without bytes is too large to go inside, and `link` leads to it.
+    Loaded { path: str, goal: SlideGoal, bytes: Vec<u8>, link: str, error: str },
+    Drawn(DrawnView),
+    Thumb { slide: str, stamp: u64, number: u64, hidden: bool, picture: Option<drawing.Picture> },
+    Saved { bytes: Vec<u8>, mark: u64, name: str },
+    Renewed { facts: DeckFacts, guard: slide_files.Guard },
+    /// The slide for a player, and its pictures for a [[Projector]].
+    Scene { scene: SlideScene, parts: Option<SceneParts> },
+    Closed,
+}
+
+/// A state of the deck that can come back.
+struct Moment { version: office_files.PackageVersion, mark: u64, stamps: std.BTreeMap<str,u64> }
+
+struct DeckStep { moment: Moment, at: DeckPlace, tag: str }
+
+struct OpenDeck {
+    ed: slide_edit.Editor,
+    now: Moment,
+    undo: Vec<DeckStep> = [],
+    redo: Vec<DeckStep> = [],
+    /// The deck as it was before the typing in hand.
+    base: Option<SlideTyped> = .None,
+    /// Hidden slides, by id and stamp.
+    hidden: std.BTreeMap<str,(u64,bool)>,
+}
+
+struct SlideDesk {
+    book: drawing_fonts.FontBook,
+    raster: drawing_raster.Raster,
+    decks: std.BTreeMap<u64,OpenDeck> = std.BTreeMap.new(),
+    /// Counts states of decks, and decks.
+    count: u64 = 1,
+    clip: Option<slide_edit.Clip> = .None,
+    clip_token: u64 = 0,
+    scenes: u64 = 0,
+    today: str = "",
+    now: str = "",
+}
+
+fn SlideDesk.new(move book: drawing_fonts.FontBook) -> SlideDesk { SlideDesk { book, raster: drawing_raster.Raster.new() } }
+
+/// The message of an engine error, without which operation of a batch it was.
+fn slide_message(message: str) -> str {
+    if !message.starts_with("Operation ") { return message.clone() }
+    let at = message.find("): ") catch { NotFound => return message.clone() }
+    message[at+3..].clone()
+}
+
+fn is_theme_part(name: str) -> bool {
+    for start in ["ppt/slideLayouts/","ppt/slideMasters/","ppt/theme/","/ppt/slideLayouts/","/ppt/slideMasters/","/ppt/theme/","ppt/fonts/"] {
+        if name.starts_with(start) { return true }
+    }
+    false
+}
+
+/// The slides that operations are about.
+fn slides_of_ops(ops: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in ops { if loose.string_at(op,"slide") is .Some(id) { out.push(id) } }
+    out
+}
+
+/// Takes new stamps for the slides that look different than at the last moment.
+fn OpenDeck.settle(mut d: OpenDeck, mut count: u64, about: Vec<str>) fails { office_files.Error } {
+    let changed = d.ed.deck.package.changed_parts(d.now.version) ?? []
+    let everything = changed.is_empty() == false && changed.find_index { name => is_theme_part(name) }.is_some()
+    let stamps: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    count += 1
+    for s in d.ed.all_slides()? {
+        let old = d.now.stamps.get_cloned(s.id)
+        let own = s.part.strip_prefix("/") catch { NotFound => s.part.clone() }
+        let is_new = everything || about.contains(s.id) || changed.find_index { name => name == s.part || name == own }.is_some()
+        stamps.insert(s.id.clone(), if is_new { count } else { old ?? count })
+    }
+    d.now = Moment { version: d.ed.version(), mark: count, stamps }
+}
+
+fn OpenDeck.at_moment(d: OpenDeck, at: DeckPlace, tag: str) -> DeckStep {
+    DeckStep { moment: Moment { version: d.now.version, mark: d.now.mark, stamps: d.now.stamps.clone() }, at: at.clone(), tag: tag.clone() }
+}
+
+/// Remembers the present state before it changes. Repeated steps with the same tag undo together.
+fn OpenDeck.keep(mut d: OpenDeck, at: DeckPlace, tag: str) {
+    d.redo.clear()
+    if tag != "" && !d.undo.is_empty() {
+        let last: view DeckStep = d.undo[d.undo.len()-1]
+        if last.tag == tag && last.at == at { return }
+    }
+    d.undo.push(d.at_moment(at,tag))
+    while d.undo.len() > MAX_STEPS || (d.undo.len() > 1 && d.ed.deck.package.cost_since(d.undo[0].moment.version) > MAX_HISTORY) {
+        d.undo.drop_front(1)
+        d.ed.deck.package.forget_before(d.undo[0].moment.version)
+    }
+}
+
+fn OpenDeck.is_hidden(mut d: OpenDeck, id: str, part: str) -> bool {
+    let stamp = d.now.stamps.get_cloned(id) ?? 0
+    if d.hidden.get_cloned(id) is .Some(known) && known.0 == stamp { return known.1 }
+    let hidden = presentations.is_hidden(mut d.ed.deck,part)
+    d.hidden.insert(id.clone(),(stamp,hidden))
+    hidden
+}
+
+fn OpenDeck.facts(mut d: OpenDeck) -> DeckFacts {
+    let all = d.ed.all_slides() catch { office_files.Error { .. } => [] }
+    let slides: Vec<SlideFact> = []
+    for s in all { slides.push(SlideFact { hidden: d.is_hidden(s.id,s.part), stamp: d.now.stamps.get_cloned(s.id) ?? 0, id: s.id.clone() }) }
+    let layouts: Vec<(str,str)> = []
+    for l in d.ed.deck.layouts() { layouts.push((l.part.clone(),l.name.clone())) }
+    let size = d.ed.deck.size()
+    DeckFacts {
+        slides, layouts, w: std.f64.max(size.w,1.0), h: std.f64.max(size.h,1.0), first: d.ed.deck.first_number(), mark: d.now.mark,
+        can_undo: !d.undo.is_empty(), can_redo: !d.redo.is_empty(),
+    }
+}
+
+fn OpenDeck.part_of(mut d: OpenDeck, id: str) -> Option<(str,u64)> {
+    let all = d.ed.all_slides() catch { office_files.Error { .. } => return .None }
+    for i in 0..all.len() { if all[i].id == id { return .Some((all[i].part.clone(),i)) } }
+    .None
+}
+
+/// The ids of what operations added.
+fn ids_made(made: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for answer in made {
+        for key in ["shape","slide"] { if loose.string_at(answer,key) is .Some(id) && !out.contains(id) { out.push(id); break } }
+        for key in ["shapes","slides"] {
+            let .Some(list) = loose.member(answer,key) else { continue }
+            for item in loose.items_of(list) {
+                let id = item.as_str() ?? loose.string_at(item,"shape") ?? loose.string_at(item,"slide") ?? ""
+                if id != "" && !out.contains(id) { out.push(id) }
+            }
+        }
+    }
+    out
+}
+
+/// The number of the animation that the first operation made or changed.
+fn animation_made(made: [std.json.Value]) -> Option<u64> {
+    if made.is_empty() { return .None }
+    let own = loose.member(made[0],"animation")?
+    own.as_u64()
+}
+
+/// Shapes that shared their number get new ones.
+fn renamed_in(made: [std.json.Value]) -> Vec<(str,str)> {
+    let out: Vec<(str,str)> = []
+    for answer in made {
+        let .Some(names) = loose.member(answer,"new_ids") else { continue }
+        let .Object { keys, values } = names else { continue }
+        for i in 0..keys.len() { if values[i].as_str() is .Some(id) { out.push((keys[i].clone(),id)) } }
+    }
+    out
+}
+
+/// Loses what was typed since the start.
+fn OpenDeck.untype(mut d: OpenDeck) { if d.base.is_some() { let _ = d.ed.restore(d.now.version) } }
+
+/// Writes typed text into the deck, on top of what was there when typing began.
+fn OpenDeck.write(mut d: OpenDeck, slide: str, typed: SlideTyped) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let _ = d.ed.restore(d.now.version)
+    if d.base is .Some(base) && base.text == typed.text { return }
+    d.ed.retype(slide,typed.of,typed.text,typed.sources)?
+}
+
+fn SlideDesk.answer(mut d: SlideDesk, deck: u64, move ask: SlideAsk) -> SlideAnswer needs { drawing_fonts.FontFiles, std.sys.Fs } {
+    match move ask {
+        .Open { name, bytes, password } => return d.open_file(deck,name,bytes,password)
+        .Load { path, goal, folder } => {
+            let taken = if d.decks.get_view(deck) is .Some(o) { o.ed.deck.package.size_at_most() } else { 0 }
+            let room = MAX_SLIDES_FILE-std.num.min(taken,MAX_SLIDES_FILE)
+            let read = try read_chosen(path,goal,folder,room)
+            return match move read {
+                .Ok((bytes,link)) => .Loaded { path, goal, bytes, link, error: "" }
+                .Err(e) => .Loaded { path, goal, bytes: [], link: "", error: e.message }
+            }
+        }
+        .Close => { let _ = d.decks.remove(deck); return .Closed }
+        other => {
+            let .Some(o) = d.decks.remove(deck) else { return .Failed { message: "No presentation is open." } }
+            let answer = d.answer_open(mut o,move other) catch { office_files.Error { message } => SlideAnswer.Failed { message: slide_message(message) } }
+            d.decks.insert(deck,move o)
+            answer
+        }
+    }
+}
+
+/// The start of a file, which is enough to know what it is.
+const HEAD_BYTES: u64 = 64 * 1024
+const MAX_CAPTIONS: u64 = 4 * 1024 * 1024
+
+/// Reads a file that the user chose, or finds the way to one that has no `room` in the presentation.
+fn read_chosen(path: str, goal: SlideGoal, folder: str, room: u64) -> (Vec<u8>,str) needs { std.sys.Fs } fails { FileError } {
+    let lost = "The file can't be read."
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail FileError { message: lost } }
+    let most = match goal { .Picture => MAX_PICTURE_FILE, .Captions(_) => MAX_CAPTIONS, _ => room }
+    let fits = stat.len <= most
+    if !fits && goal is .Picture { fail FileError { message: "The picture is larger than 50 MB." } }
+    if !fits && goal is .Captions(_) { fail FileError { message: "It is larger than 4 MB." } }
+    let bytes = if fits { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileError { message: lost } } } else { file_head(path) catch { std.sys.IoError { .. } => fail FileError { message: lost } } }
+    if goal is .Picture | .Captions(_) { return (bytes,"") }
+    let found = slide_motion.probe(bytes.view_of())
+    if goal is .Sound(_) {
+        if !(found is .Some(own) && own.extension == "wav") { fail FileError { message: "PowerPoint takes only WAV files here." } }
+        if !fits { fail FileError { message: "It is too large to go inside the presentation." } }
+        return (bytes,"")
+    }
+    if found.is_none() { fail FileError { message: "PowerPoint can't play this kind of file. Use MP4, MOV, M4A, MP3, or WAV." } }
+    if fits { return (bytes,"") }
+    let link = std.path.relative(folder,path)
+    if link == "" || link.starts_with("/") { fail FileError { message: "It is too large to go inside the presentation. Move it to the folder of this presentation and add it again. The presentation then links to it." } }
+    ([],link)
+}
+
+fn file_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    let bytes = try std.sys.Fs.read_exact_at(fd,0,HEAD_BYTES)
+    std.sys.Fs.close(move fd)?
+    match move bytes { .Ok(b) => b, .Err(e) => fail e }
+}
+
+fn SlideDesk.open_file(mut d: SlideDesk, number: u64, name: str, bytes: [u8], password: Option<str>) -> SlideAnswer needs { drawing_fonts.FontFiles } {
+    let _ = d.decks.remove(number)
+    let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(d.book.clone()))
+    let opened = if password is .Some(word) {
+        let plain = try presentations.unlock(mut drawer.fonts,bytes,word,d.today,office_files.Progress.new())
+        match move plain {
+            .Ok(made) => {
+                let again = try presentations.open_with_fonts(mut drawer.fonts,made.bytes,d.today)
+                match move again { .Ok(o) => { for note in made.notes { o.notes.push(note.clone()) }; o }, .Err(e) => return refused(e) }
+            }
+            .Err(e) => return refused(e)
+        }
+    } else {
+        let first = try presentations.open_with_fonts(mut drawer.fonts,bytes,d.today)
+        match move first { .Ok(o) => o, .Err(e) => return refused(e) }
+    }
+    let presentations.Opened { deck, notes, is_old, .. } = opened
+    let _ = name
+    d.take(number,slide_edit.Editor.new(deck,drawer),notes,is_old)
+}
+
+fn refused(e: presentations.Error) -> SlideAnswer { .Refused { message: e.message.clone(), needs: e.needs_password(), wrong: e.has_wrong_password() } }
+
+/// Starts with a deck.
+fn SlideDesk.take(mut d: SlideDesk, number: u64, move ed: slide_edit.Editor, move notes: Vec<str>, is_old: bool) -> SlideAnswer {
+    d.count += 1
+    ed.deck.package.origin = d.count
+    let version = ed.version()
+    let o = OpenDeck { ed, now: Moment { version, mark: d.count, stamps: std.BTreeMap.new() }, hidden: std.BTreeMap.new() }
+    o.settle(mut d.count,[]) catch { office_files.Error { message } => return .Refused { message, needs: false, wrong: false } }
+    let answer = SlideAnswer.Opened {
+        facts: o.facts(), notes, is_old, has_macros: o.ed.deck.has_macros(), guard: o.ed.deck.guard(),
+    }
+    d.decks.insert(number,move o)
+    answer
+}
+
+fn SlideDesk.files(d: SlideDesk, move files: Vec<(str,Vec<u8>)>) -> slide_edit.Files {
+    let out = slide_edit.Files.new()
+    for (path,bytes) in move files { out.add(path,bytes) }
+    out.today = d.today.clone()
+    out.now = d.now.clone()
+    out
+}
+
+/// Everything that needs an open deck.
+fn SlideDesk.answer_open(mut d: SlideDesk, mut o: OpenDeck, move ask: SlideAsk) -> SlideAnswer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    match move ask {
+        .Change { ops, files, at, tag, then } => {
+            o.untype()
+            let about = slides_of_ops(ops)
+            let made = o.ed.edit(loose.list(ops),d.files(move files))?
+            o.keep(at,tag)
+            o.settle(mut d.count,about)?
+            .Changed { facts: o.facts(), at: .None, then, renamed: renamed_in(made), made: ids_made(made), animation: animation_made(made) }
+        }
+        .Spread { op, file, at } => {
+            o.untype()
+            let files = slide_edit.Files.new()
+            if file != "" { files.add(loose.string_at(op,"sound") ?? "",slide_shows.media_bytes(o.ed.deck,file)?) }
+            let _ = o.ed.edit(loose.list([op]),files)?
+            o.keep(at,"")
+            o.settle(mut d.count,[])?
+            .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] }
+        }
+        .Step { back, at } => {
+            o.untype()
+            let .Some(step) = (if back { o.undo.try_pop() } else { o.redo.try_pop() }) else { return .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] } }
+            let other = o.at_moment(step.at,"")
+            if !o.ed.restore(step.moment.version) { fail office_files.Error { message: "This can't be undone anymore." } }
+            if back { o.redo.push(other) } else { o.undo.push(other) }
+            o.now = step.moment
+            let _ = at
+            .Changed { facts: o.facts(), at: .Some(step.at), then: .Nothing, made: [] }
+        }
+        .Begin { slide, of, at, is_new } => {
+            let _ = at
+            let .Some((part,index)) = o.part_of(slide) else { fail office_files.Error { message: "The slide is gone." } }
+            let options = slide_layout.DrawOptions { prompts: true, words: .Some(of.clone()) }
+            let drawn = o.ed.drawer.draw(mut o.ed.deck,part,o.ed.deck.first_number()+index,options)?
+            let .Some(words) = drawn.words else { fail office_files.Error { message: "This text can't be changed here." } }
+            // Some text can't be changed, such as text with equations. Say so before typing starts.
+            let trial = SlideTyped { of: of.clone(), text: words.text.clone(), sources: own_sources(words.text) }
+            o.ed.retype(slide,of,trial.text,trial.sources.clone()) catch { office_files.Error { message } => {
+                let _ = o.ed.restore(o.now.version)
+                fail office_files.Error { message }
+            } }
+            let _ = o.ed.restore(o.now.version)
+            o.base = .Some(trial)
+            .Typing { of, words, is_new }
+        }
+        .End { slide, typed, drop, at } => {
+            if drop {
+                // An empty box that was just added goes away again, as if it had never been there.
+                let _ = o.ed.restore(o.now.version)
+                o.base = .None
+                if o.undo.try_pop() is .Some(step) && o.ed.restore(step.moment.version) { o.now = step.moment }
+                o.redo.clear()
+                return .Changed { facts: o.facts(), at: .None, then: .ClearSelection, made: [] }
+            }
+            let is_same = match (typed,o.base) { (.Some(t),.Some(base)) => t.text == base.text, _ => true }
+            if typed is .Some(t) && !is_same {
+                o.write(slide,t)?
+                o.keep(at,"")
+                o.settle(mut d.count,[slide])?
+            } else { o.untype() }
+            o.base = .None
+            .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] }
+        }
+        .Words { slide, typed, span, format, at } => {
+            let same = o.base is .Some(base) && base.text == typed.text
+            if !same {
+                o.write(slide,typed)?
+                o.keep(at,"")
+                o.settle(mut d.count,[slide.clone()])?
+                o.base = .Some(typed.clone())
+            } else { o.untype() }
+            if format is .Some(fields) {
+                o.ed.format_words(slide,typed.of,span,fields)?
+                o.keep(at,"")
+                o.settle(mut d.count,[slide])?
+            }
+            .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] }
+        }
+        .Copy { at, slides } => {
+            o.untype()
+            let clip = if at.shapes.is_empty() { slide_edit.Clip.slides(mut o.ed,slides)? } else { slide_edit.Clip.shapes(mut o.ed,at.slide,at.shapes)? }
+            d.clip_token += 1
+            let answer = SlideAnswer.Copied { text: clip.text(), count: clip.len(), is_slides: clip.has_slides(), token: d.clip_token }
+            d.clip = .Some(clip)
+            answer
+        }
+        .Paste { slide, at } => {
+            o.untype()
+            let .Some(clip) = std.mem.take(mut d.clip) else { fail office_files.Error { message: "Nothing was copied." } }
+            let made = try o.ed.paste(mut clip,slide)
+            let is_slides = clip.has_slides()
+            d.clip = .Some(clip)
+            let ids = match move made { .Ok(ids) => ids, .Err(e) => fail e }
+            o.keep(at,"")
+            o.settle(mut d.count,if is_slides { ids.clone() } else { [slide] })?
+            .Changed { facts: o.facts(), at: .None, then: if is_slides { .OpenSlides } else { .SelectNew }, made: ids }
+        }
+        .Draw { want } => .Drawn(d.draw(mut o,want))
+        .Thumb { slide, number, width } => {
+            let .Some((part,_)) = o.part_of(slide) else { return .Thumb { slide, stamp: 0, number, hidden: false, picture: .None } }
+            // SlideTyped words show in the thumbnail once typing ends.
+            let stamp = o.now.stamps.get_cloned(slide) ?? 0
+            let drawn = try o.ed.drawer.draw(mut o.ed.deck,part,number,slide_layout.DrawOptions {})
+            let picture = match drawn { .Ok(s) => d.paint(mut o.ed.drawer,s.page,width), .Err(_) => Option<drawing.Picture>.None }
+            .Thumb { hidden: o.is_hidden(slide,part), slide, stamp, number, picture }
+        }
+        .Save { name } => {
+            o.untype()
+            let before = o.now.version
+            o.ed.deck.set_file_kind(name)?
+            let bytes = try o.ed.deck.save()
+            let _ = o.ed.version()
+            let _ = o.ed.restore(before)
+            .Saved { bytes: match move bytes { .Ok(b) => b, .Err(e) => fail e }, mark: o.now.mark, name }
+        }
+        .Renew { bytes } => {
+            let opened = presentations.open_with_fonts(mut o.ed.drawer.fonts,bytes,d.today) catch { presentations.Error { message, .. } => fail office_files.Error { message } }
+            // Undo can't lead from one package into another, so the steps before are gone.
+            let presentations.Opened { deck, .. } = opened
+            o.ed.deck = deck
+            d.count += 1
+            o.ed.deck.package.origin = d.count
+            o.undo = []
+            o.redo = []
+            o.base = .None
+            o.hidden.clear()
+            o.now = Moment { version: o.ed.version(), mark: d.count, stamps: std.BTreeMap.new() }
+            o.settle(mut d.count,[])?
+            .Renewed { facts: o.facts(), guard: o.ed.deck.guard() }
+        }
+        .Unguard => {
+            o.ed.deck.unguard()?
+            o.settle(mut d.count,[])?
+            .Changed { facts: o.facts(), at: .None, then: .Nothing, made: [] }
+        }
+        .Scene { want } => {
+            let (scene,parts) = d.scene(mut o,want)
+            .Scene { scene, parts }
+        }
+        _ => fail office_files.Error { message: "No presentation is open." }
+    }
+}
+
+fn SlideDesk.paint(mut d: SlideDesk, mut drawer: slide_layout.Drawer, page: drawing.Page, width: u64) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
+    drawer.fonts.read_pictures(page.ops)
+    let scale = width.to_f64()/std.f64.max(page.width,1.0)
+    let tall = std.f64.ceil(page.height*scale).to_u64()
+    let options = drawing_raster.Options { scale, max_side: std.num.min(std.num.max(width,tall),4096) }
+    .Some(d.raster.draw(page,drawer.pictures,drawer.fonts,options) catch { drawing_raster.Error { .. } => return .None })
+}
+
+const THEME_COLORS: [str; 10] = ["background1","text1","background2","text2","accent1","accent2","accent3","accent4","accent5","accent6"]
+const SHADES: [str; 4] = [""," lighter 60%"," lighter 30%"," darker 25%"]
+
+fn SlideDesk.draw(mut d: SlideDesk, mut o: OpenDeck, want: DrawWant) -> DrawnView needs { drawing_fonts.FontFiles } {
+    let out = DrawnView { want: want.id, slide: want.slide.clone(), picture: .None, stamp: o.now.stamps.get_cloned(want.slide) ?? 0, look: if want.look is .Some(of) { of.shape.clone() } else { "" } }
+    if want.typed is .Some(typed) {
+        o.write(want.slide,typed) catch { office_files.Error { message } => out.error = slide_message(message) }
+        if o.redo.is_empty() == false && o.base is .Some(base) && base.text != typed.text { o.redo.clear() }
+    }
+    if !want.moves.is_empty() {
+        o.redo.clear()
+        // A position that can't be set shows the shape where it was.
+        let _ = o.ed.edit(loose.list(want.moves),slide_edit.Files.new()) catch { office_files.Error { .. } => [] }
+    }
+    if o.part_of(want.slide) is .Some((part,_)) {
+        out.notes = o.ed.deck.speaker_notes(part)
+        out.layout = presentations.layout_of(mut o.ed.deck,part) ?? ""
+        if want.motion { out.motion = motion_of(mut o.ed.deck,part) }
+        for shade in SHADES { for color in THEME_COLORS { out.swatches.push(presentations.color_on(mut o.ed.deck,part,"$color$shade")) } }
+        let of = if want.typed is .Some(typed) { Option<slide_files.WordsOf>.Some(typed.of.clone()) } else { want.look.clone() }
+        let options = slide_layout.DrawOptions { prompts: want.prompts, words: of }
+        let drawn = try o.ed.drawer.draw(mut o.ed.deck,part,want.number,options)
+        match move drawn {
+            .Ok(slide) => {
+                out.picture = d.paint(mut o.ed.drawer,slide.page,want.width)
+                if want.typed is .Some(typed) && slide.words is .Some(words) { out.lines = d.lines_of(mut o,want,typed,part,slide,words) }
+                out.shapes = slide.shapes
+                out.words = slide.words
+            }
+            .Err(e) => out.error = slide_message(e.message)
+        }
+    }
+    if !want.moves.is_empty() { let _ = o.ed.restore(o.now.version) }
+    out
+}
+
+fn motion_of(mut deck: slide_files.Deck, part: str) -> Option<MotionView> {
+    let chain = deck.chain(part) catch { office_files.Error { .. } => return .None }
+    let motion = slide_motion.Motion.of(deck,chain)
+    .Some(MotionView { rows: motion.timeline.rows(), motion })
+}
+
+fn letters_of(slide: slide_layout.DrawnSlide, shape: str) -> Vec<SlideInk> {
+    // A mark is about the outermost shape.
+    let outer = shape.clone()
+    for _ in 0..64 {
+        let at = slide.shapes.find_index { s => s.id == outer } ?? slide.shapes.len()
+        if at == slide.shapes.len() { break }
+        if slide.shapes[at].parent is .Some(parent) { outer = parent.clone() } else { break }
+    }
+    let inks: Vec<SlideInk> = []
+    let runs: u64 = 0
+    for mark in slide.marks {
+        if mark.shape != outer { continue }
+        let end = std.num.min(mark.to,slide.page.ops.len())
+        if mark.from < end { inks_of(slide.page.ops[mark.from..end],drawing.Transform.identity(),0,mut runs,mut inks) }
+    }
+    inks
+}
+
+/// The letters of one shape or cell only.
+fn own_letters(inks: Vec<SlideInk>, slide: slide_layout.DrawnSlide, of: slide_files.WordsOf, area: drawing.Rect) -> Vec<SlideInk> {
+    let at = slide.shapes.find_index { s => s.id == of.shape } ?? slide.shapes.len()
+    if at == slide.shapes.len() { return [] }
+    let shape: view slide_layout.ShapeBox = slide.shapes[at]
+    if of.cell.is_none() && shape.parent.is_none() { return inks.clone() }
+    let c = drawing.Point.at(shape.placed.rect.x+shape.placed.rect.w/2.0,shape.placed.rect.y+shape.placed.rect.h/2.0)
+    let back = drawing.Transform.rotate_at(-shape.placed.rotation,c)
+    let out: Vec<SlideInk> = []
+    for ink in inks {
+        let p = back.apply(drawing.Point.at(ink.x+ink.up.0*ink.size*0.3,ink.y+ink.up.1*ink.size*0.3))
+        if p.x >= area.x-1.0 && p.x <= area.x+area.w+1.0 && p.y >= area.y-1.0 && p.y <= area.y+area.h+1.0 { out.push(ink.clone()) }
+    }
+    out
+}
+
+fn bullets_of(w: slide_files.Words) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for p in w.paragraphs { if p.has_bullet { at.push(p.span.from) } }
+    at
+}
+
+/// Finds the lines of the typed words. Empty lines draw nothing, so a second layout with letters in them tells where they are.
+fn SlideDesk.lines_of(d: SlideDesk, mut o: OpenDeck, want: DrawWant, typed: SlideTyped, part: str, slide: slide_layout.DrawnSlide, words: slide_files.Words) -> Vec<SlideLine> needs { drawing_fonts.FontFiles } {
+    let _ = d
+    let (full,fake) = stand_ins(words.text)
+    if fake.is_empty() { return slide_lines(own_letters(letters_of(slide,typed.of.shape),slide,typed.of,words.area),words.text,bullets_of(words),[]) }
+    let before = o.ed.version()
+    let sources: Vec<slide_edit.Source> = []
+    let at: u64 = 0
+    let taken: u64 = 0
+    while at < full.len() {
+        let c = std.text.decode_char(full,at)
+        if fake.contains(at) { sources.push(slide_edit.Source { at: at-taken, is_old: false }); taken += 1 }
+        else { sources.push(slide_edit.Source { at: at-taken, is_old: true }) }
+        at += c.len
+    }
+    let out: Vec<SlideLine> = []
+    let done = try {
+        o.ed.retype(want.slide,typed.of,full,sources)?
+        let drawn = o.ed.drawer.draw(mut o.ed.deck,part,want.number,slide_layout.DrawOptions { words: .Some(typed.of.clone()) })?
+        if drawn.words is .Some(w) { out = slide_lines(own_letters(letters_of(drawn,typed.of.shape),drawn,typed.of,w.area),w.text,bullets_of(w),fake) }
+    }
+    let _ = done
+    let _ = o.ed.restore(before)
+    out
+}
+
+/// Every character of a text, from itself.
+fn own_sources(text: str) -> Vec<slide_edit.Source> {
+    let out: Vec<slide_edit.Source> = []
+    let at: u64 = 0
+    while at < text.len() {
+        out.push(slide_edit.Source { at, is_old: true })
+        at += std.text.decode_char(text,at).len
+    }
+    out
+}
+
+/// Where this computer keeps its fonts.
+fn font_places() -> system_fonts.Places needs { std.sys.Env } {
+    let system: system_fonts.System = match std.os.target() { .MacOs => .Mac, .Windows => .Windows, _ => .Linux }
+    system_fonts.Places.from_env(system) { name => std.sys.Env.var(name.to_owned()) }
+}
+
+/// Answers what the editor asks until its window closes.
+fn slides_worker(places: system_fonts.Places, asks: std.sync.Channel<SlideTask>, answers: std.sync.Channel<SlideReply>) needs { std.sys.Fs, std.sys.Clock } {
+    provide { system_fonts.Files } {
+        let desk: Option<SlideDesk> = .None
+        while true {
+            let .Ok(task) = try asks.recv() else { return }
+            // Looking for the fonts takes a moment, so it waits for the first deck.
+            let own = std.mem.take(mut desk) ?? SlideDesk.new(drawing_fonts.FontBook.new(system_fonts.list(places)))
+            let now = std.time.format_rfc3339(std.sys.Clock.wall())
+            if now.len() >= 10 { own.today = "${now[5..7]}/${now[8..10]}/${now[0..4]}"; own.now = now }
+            let SlideTask { deck, ask } = move task
+            let answer = own.answer(deck,move ask)
+            desk = .Some(own)
+            if answers.send(SlideReply { deck, answer }).is_err() { return }
+        }
+    }
+}

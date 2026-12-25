@@ -1,0 +1,834 @@
+/// A Word document on screen: real pages, and a caret in them while it is being edited.
+///
+/// The controls only queue a [[WordAction]]. [[State.word_turn]] does the work afterwards, where there are fonts, and leaves
+/// what the view shows in the [[WordDoc]], so that drawing the window reads and never lays out.
+namespace desktop
+
+enum WordAction {
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Type(str)
+    /// Text that an input method hasn't finished.
+    Compose(str)
+    Press { x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Drag { x: f32, y: f32 }
+    Release
+    /// The right button: the caret goes there, unless there is a selection, and the menu opens at `at` in the window.
+    Point { x: f32, y: f32, at: ui.Rect }
+    Scroll { dx: f32, dy: f32 }
+    ScrollTo(f32)
+    Focus(bool)
+    Toggle(doc_session.Toggle)
+    Style(str)
+    Text(doc_edit.TextFormat)
+    Paragraph(doc_edit.ParaFormat)
+    List(doc_edit.ListKind)
+    Indent(doc_session.Indent)
+    Table(doc_session.TableEdit)
+    NewTable { rows: u64, columns: u64 }
+    /// The size under the pointer in the table picker.
+    TableSize { rows: u64, columns: u64 }
+    PageBreak
+    ChoosePicture
+    Picture { name: str, bytes: Vec<u8> }
+    Undo
+    Redo
+    Cut
+    Copy
+    /// From the clipboard, with its formatting or as plain text.
+    Paste { is_plain: bool }
+    Pasted { text: str, is_plain: bool }
+    OpenLink
+    Link(WordLinkStep)
+    Find(WordFindStep)
+    Comment(WordCommentStep)
+    Track
+    ShowChanges
+    /// Accepts or rejects an edit by its number, or all.
+    Settle { verdict: doc_session.Verdict, edit: Option<u64> }
+    ShowChange(u64)
+    /// Fills in a field of a form.
+    Fill { field: str, value: doc_edit.FieldValue }
+    Zoom(PageZoom)
+    ZoomStep(bool)
+    /// Shows or hides the comments and changes.
+    Notes
+    Dismiss
+    Field { field: WordField, value: str }
+    /// Editing goes on although the author restricted it. Only the user can say so.
+    Override(bool)
+    File(WordFileStep)
+    /// The caret shows or hides, unless something happened since this was sent.
+    Blink(u64)
+    /// Gives the keyboard to where typing should go now.
+    Refocus
+}
+
+/// Where typing goes.
+@derive(Copy,Eq)
+enum WordFocus { Pages, Find, Link, Comment }
+
+@derive(Copy,Eq)
+enum WordField { Query, With, Address, Comment }
+@derive(Copy,Eq)
+enum WordLinkStep { Open, Put, Remove, Close }
+@derive(Copy,Eq)
+enum WordFindStep { Toggle, Open, Close, Next, Previous, Replace, ReplaceAll }
+enum WordCommentStep { New, Reply(str), Put, Drop, Resolve(str), Reopen(str), Delete(str), Show(str) }
+
+struct WordFind { query: str = "", with: str = "", found: Vec<doc_session.Match> = [], at: u64 = 0, revision: Option<u64> = .None }
+
+/// A comment being written. `answers` is the comment that it answers.
+struct WordDraft { answers: str = "", text: str = "" }
+
+/// A press with the left button that isn't over.
+@derive(Copy)
+struct WordPress { x: f32, y: f32, clicks: u32, is_held: bool, is_dragged: bool = false }
+
+@derive(Copy,Eq)
+enum MarkKind { Selected, Found, Current, Comment, ActiveComment }
+
+/// A colored area over a page, in points of the page.
+@derive(Copy,Eq)
+struct PageMark { page: u64, rect: drawing.Rect, kind: MarkKind }
+
+/// Tracked changes that belong together, such as the removal and the addition of a replacement: the first and the one after the last.
+@derive(Copy)
+struct WordEdit { from: u64, to: u64 }
+
+/// The table that is being chosen in the picker.
+@derive(Copy,Eq)
+struct TableSize { rows: u64 = 0, columns: u64 = 0 }
+
+struct WordDoc {
+    /// Answers of the workspace name the document that they are for.
+    id: u64
+    session: doc_session.Session
+    fonts: drawing_text.TextFonts
+    file: WordFile
+    paper: Paper
+    view: PageView = PageView {}
+    is_editable: bool = false
+    find: Option<WordFind> = .None
+    /// The address in the link bar while it is open.
+    link: Option<str> = .None
+    draft: Option<WordDraft> = .None
+    /// Whether the user opened or closed the comments and changes. Without a choice they show if there are any.
+    notes_choice: Option<bool> = .None
+    came_with_changes: bool = false
+    active_comment: str = ""
+    table_size: TableSize = TableSize {}
+    composing: str = ""
+    press: Option<WordPress> = .None
+    /// Why the last change was refused, or what a paste left out.
+    problem: str = ""
+    is_refused: bool = false
+    /// The caret has to come into view as soon as its page is laid out.
+    reveals: bool = false
+    focus: WordFocus = .Pages
+
+    /// What the view shows, read after each turn.
+    look: doc_session.Look = doc_session.Look {}
+    styles: Vec<doc_session.ParagraphStyle> = []
+    comments: Vec<doc_edit.Comment> = []
+    changes: Vec<doc_edit.Tracked> = []
+    edits: Vec<WordEdit> = []
+    restrictions: doc_files.Restrictions = doc_files.Restrictions {}
+    in_table: bool = false
+    caret: Option<doc_session.PageRect> = .None
+    marks: Vec<PageMark> = []
+    spots: Vec<PageSpot> = []
+    scale: f64 = 1.0
+    /// The size of all pages on screen.
+    whole_width: f64 = 0.0
+    whole_height: f64 = 0.0
+    page_count: u64 = 0
+    is_complete: bool = false
+    page_notes: Vec<str> = []
+    /// The revision that these were read at.
+    read_at: Option<u64> = .None
+}
+
+/// What an action needs from the app.
+enum WordWish { None, Clipboard(doc_session.Clip), Paste(bool), Picture, Open(str), Save, SaveAs, Choose }
+
+struct WordView {
+    /// At most one.
+    doc: Vec<WordDoc> = []
+    /// Those of other tabs, by their paths.
+    parked: std.BTreeMap<str,WordParked> = std.BTreeMap.new()
+    todo: Vec<WordAction> = []
+    /// The size of the pane for the pages, and the pixels for a point there.
+    pane: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    device: f64 = 1.0
+    /// Where that pane begins in the window.
+    corner_x: f32 = 0.0
+    corner_y: f32 = 0.0
+    /// The width of the whole view.
+    width: f32 = 0.0
+    /// The width of the window.
+    window: f32 = 0.0
+    is_focused: bool = false
+    /// The caret blinks, and starts anew after each action.
+    is_caret_off: bool = false
+    blink: u64 = 0
+    /// What was last copied here, with everything that other programs don't get.
+    clip: Option<doc_session.Clip> = .None
+    to_clipboard: Option<str> = .None
+    paste: Option<bool> = .None
+    file: WordFiles = WordFiles {}
+    /// The number for the next name to try, when a new file next to an old one had a name that is taken.
+    retry: Option<u64> = .None
+    /// Pictures of a closed document that the window still has.
+    unused: Vec<ui.ImageId> = []
+    /// Pages are still being laid out or drawn.
+    has_work: bool = false
+}
+
+fn WordView.is_open(w: WordView) -> bool { !w.doc.is_empty() }
+
+fn State.word_open(s: State) -> bool { s.word.is_open() }
+
+/// Whether the page of the preview belongs to a Word document.
+fn State.word_shows(s: State) -> bool { s.word.is_open() || s.word.file.locked.is_some() }
+
+/// Whether the window has something to do for a document.
+fn State.word_waits(s: State) -> bool { s.word.is_open() || !s.word.todo.is_empty() || !s.word.unused.is_empty() }
+
+fn WordDoc.shows_notes(d: WordDoc) -> bool {
+    if d.notes_choice is .Some(choice) { return choice }
+    d.came_with_changes || !d.comments.is_empty()
+}
+
+fn WordDoc.is_dirty(d: WordDoc) -> bool { d.session.is_edited() }
+
+fn State.word_action(mut s: State, move a: WordAction) { if s.word.todo.len() < 4096 { s.word.todo.push(move a) } }
+
+/// Whether an open menu or card stays open, since this doesn't come from choosing something else.
+fn WordAction.keeps_popup(a: WordAction) -> bool { a is .Focus(_) | .TableSize { .. } | .Field { .. } | .Release | .Blink(_) | .Refocus }
+
+/// Whether the keyboard stays where it is.
+priv fn WordAction.keeps_focus(a: WordAction) -> bool {
+    if a is .Key { mods, .. } { return !(mods.cmd || mods.ctrl) }
+    if a is .Find(step) { return !(step is .Toggle | .Open | .Close) }
+    a.keeps_popup() || a is .Type(_) | .Compose(_) | .Scroll { .. } | .ScrollTo(_) | .Drag { .. } | .Point { .. } | .Pasted { .. }
+}
+
+/// How long the caret shows, and hides.
+priv const BLINK: std.time.Duration = std.time.millis(530)
+
+/// Takes in what the user did. The keyboard follows a moment later, when the document has done it and the field it opened is there.
+fn word_update(mut s: State, move a: WordAction, mut cmds: ui.Cmds<Msg>) {
+    match a {
+        .Blink(stamp) => {
+            if stamp != s.word.blink || !s.word.is_focused || s.word.doc.is_empty() || !s.word.doc[0].is_editable { return }
+            s.word.is_caret_off = !s.word.is_caret_off
+            cmds.after(BLINK,.Word(.Blink(stamp)))
+            return
+        }
+        .Refocus => {
+            if s.word.file.asked.is_some() { cmds.after(std.time.millis(60),.Word(.Refocus)); return }
+            if s.word.doc.is_empty() || s.popup.is_open() { return }
+            cmds.focus(s.word_target())
+            return
+        }
+        _ => {}
+    }
+    let moves_focus = !a.keeps_focus()
+    if !(a is .Scroll { .. } | .ScrollTo(_) | .Drag { .. } | .TableSize { .. } | .Field { .. }) {
+        s.word.blink += 1
+        s.word.is_caret_off = false
+        cmds.after(BLINK,.Word(.Blink(s.word.blink)))
+    }
+    s.act(.Word(move a))
+    if moves_focus { cmds.after(std.time.millis(15),.Word(.Refocus)) }
+}
+
+/// The part of the window that typing goes to.
+priv fn State.word_target(s: State) -> ui.Id {
+    let view = word_root(s)
+    match s.word.doc[0].focus {
+        .Pages => view.child("body").child("pages")
+        .Find => view.child("find-bar").child("find-row").child("find-box").child("find")
+        .Link => view.child("link-bar").child("address-box").child("address")
+        .Comment => {
+            let notes = view.child("body").child("notes")
+            let answers = if s.word.doc[0].draft is .Some(draft) { draft.answers.clone() } else { "" }
+            let at = if answers == "" { notes } else { notes.child("comment-$answers") }
+            at.child("draft").child("text")
+        }
+    }
+}
+
+/// Does what was asked for, and reads what the view shows. True if anything changed. `now` is the time as Word writes it.
+fn State.word_turn(mut s: State, now: str) -> bool needs { drawing_fonts.FontFiles } {
+    let todo = std.mem.take(mut s.word.todo)
+    let did = !todo.is_empty()
+    for a in move todo {
+        match move a {
+            .File(step) => s.word_file(move step)
+            .Focus(on) => { s.word.is_focused = on; if !on && !s.word.doc.is_empty() { s.word.doc[0].composing = "" } }
+            .Point { x, y, at } => {
+                if s.word.doc.is_empty() { continue }
+                s.word.doc[0].point_at(x,y)
+                s.word.doc[0].settle()
+                let items = word_context(s.word.doc[0])
+                let _ = s.popup_action(.Open(Popup { key: "word-context", at, items: move items }))
+            }
+            other => {
+                if s.word.doc.is_empty() { continue }
+                s.word.doc[0].session.set_date(now)
+                if !other.keeps_focus() { s.word.doc[0].focus = .Pages }
+                match s.word.doc[0].run(move other,s.word.clip) {
+                    .None => {}
+                    .Clipboard(clip) => { s.word.to_clipboard = .Some("${clip.text()}"); s.word.clip = .Some(move clip) }
+                    .Paste(is_plain) => s.word.paste = .Some(is_plain)
+                    .Picture => s.effects.push(.WordPicture)
+                    .Open(url) => if safe_link(url) { s.effects.push(.OpenUrl(url)) }
+                    .Save => s.word_file(.Save)
+                    .SaveAs => s.word_file(.SaveAs)
+                    .Choose => {
+                        s.word.doc[0].settle()
+                        let .Some(caret) = s.word.doc[0].caret_box() else { continue }
+                        let at = ui.Rect.new(s.word.corner_x+caret.x,s.word.corner_y+caret.y,caret.w,caret.h)
+                        let items = field_rows(s.word.doc[0])
+                        let _ = s.popup_action(.Open(Popup { key: "word-choices", at, items: move items }))
+                    }
+                }
+            }
+        }
+    }
+    if std.mem.take(mut s.word.retry) is .Some(number) && !s.word.doc.is_empty() {
+        let path = s.word.doc[0].file.new_path(number)
+        s.pack_word(path,number)
+        did = true
+    }
+    if s.word.doc.is_empty() { return did }
+    let (pane,device) = (s.word.pane,s.word.device)
+    let is_moved = s.word.doc[0].place(pane,device)
+    if did || is_moved || s.word.doc[0].read_at.is_none() { s.word.doc[0].settle(); s.word_status(); return true }
+    false
+}
+
+/// Does a few milliseconds of what is left: strips in view first, then the layout of the pages further down. False when all is done.
+fn State.word_work(mut s: State) -> bool needs { drawing_fonts.FontFiles } {
+    if s.word.doc.is_empty() { return false }
+    s.word.doc[0].work()
+}
+
+priv fn WordDoc.place(mut d: WordDoc, pane: ui.Size, device: f64) -> bool {
+    let (w,h) = (pane.w.to_f64(),pane.h.to_f64())
+    if d.view.width == w && d.view.height == h && d.view.device == device { return false }
+    d.view.width = w
+    d.view.height = h
+    d.view.device = device
+    true
+}
+
+priv fn WordDoc.work(mut d: WordDoc) -> bool needs { drawing_fonts.FontFiles } {
+    if d.view.height <= 0.0 { return false }
+    let first: Option<u64> = if d.is_editable && d.caret is .Some(at) { .Some(at.page) } else { .None }
+    if d.paper.draw_next(mut d.session,mut d.fonts,d.view,first) { return true }
+    if !d.session.has_page_work() { return false }
+    let _ = d.session.work_on_pages(mut d.fonts,50_000)
+    d.settle()
+    true
+}
+
+/// Lays out all pages and draws all in view, for a picture of the window that has no later frame.
+fn State.word_finish(mut s: State) needs { drawing_fonts.FontFiles } {
+    if s.word.doc.is_empty() { return }
+    s.word.doc[0].session.finish_pages(mut s.word.doc[0].fonts)
+    s.word.doc[0].settle()
+    if s.word.doc[0].view.height <= 0.0 { return }
+    for _ in 0..MAX_TURNS { if !s.word.doc[0].work() { break } }
+}
+
+priv const MAX_TURNS: u64 = 4096
+
+priv fn WordDoc.go(mut d: WordDoc, motion: doc_session.Motion, moving: doc_session.Moving) needs { drawing_fonts.FontFiles } {
+    d.session.go(mut d.fonts,motion,moving)
+    d.reveals = true
+}
+
+priv fn WordDoc.press_at(mut d: WordDoc, x: f32, y: f32, clicks: u32, moving: doc_session.Moving) needs { drawing_fonts.FontFiles } {
+    let at = d.point(x,y)
+    d.session.press(mut d.fonts,doc_session.Press { clicks: std.num.clamp(clicks.to_u64(),1,3), moving, ..at })
+}
+
+priv fn WordDoc.point(mut d: WordDoc, x: f32, y: f32) -> doc_session.Press needs { drawing_fonts.FontFiles } {
+    let (page,px,py) = d.view.place(d.session.pages(mut d.fonts),x.to_f64(),y.to_f64())
+    doc_session.Press { page, x: px, y: py }
+}
+
+/// The caret for the menu of the right button. A selection stays when the pointer is on it.
+priv fn WordDoc.point_at(mut d: WordDoc, x: f32, y: f32) needs { drawing_fonts.FontFiles } {
+    let at = d.point(x,y)
+    if !d.session.selects(mut d.fonts,at) { d.session.press(mut d.fonts,at) }
+}
+
+/// Whether a link is one to open in a browser or a mail program.
+priv fn opens_outside(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") }
+
+priv fn WordDoc.link_here(d: WordDoc) -> WordWish {
+    if d.session.look().link is .Some(url) && opens_outside(url) { return .Open(url.clone()) }
+    .None
+}
+
+/// What anybody can do who only reads.
+priv fn WordAction.only_reads(a: WordAction) -> bool {
+    if a is .Find(step) { return !(step is .Replace | .ReplaceAll) }
+    a is .Key { .. } | .Press { .. } | .Drag { .. } | .Release | .Scroll { .. } | .ScrollTo(_) | .Copy | .OpenLink | .ShowChange(_)
+        | .Zoom(_) | .ZoomStep(_) | .Notes | .Dismiss | .Field { .. } | .Comment(.Show(_))
+}
+
+/// Does one thing. A refused change leaves the document as it was and says why.
+priv fn WordDoc.run(mut d: WordDoc, move a: WordAction, clip: Option<doc_session.Clip>) -> WordWish needs { drawing_fonts.FontFiles } {
+    if !d.is_editable && !a.only_reads() { return .None }
+    if !a.only_reads() || a is .Key { .. } { d.problem = ""; d.is_refused = false }
+    let before = d.session.revision()
+    let wish = d.step(move a,clip) catch { doc_session.Error { message, kind } => { d.refuse(message,kind); .None } }
+    if d.session.revision() != before {
+        d.composing = ""
+        d.file.outcome = ""
+        d.reveals = true
+    }
+    wish
+}
+
+fn WordDoc.refuse(mut d: WordDoc, message: str, kind: doc_edit.ErrorKind) {
+    // The engine speaks to agents too, who have to ask. The user has the buttons for it above.
+    let end = if kind == .Restricted { message.find(" The restrictions can be overridden") ?? message.len() } else { message.len() }
+    let words: str = message[..end].clone()
+    d.problem = shorten(words,400)
+    d.is_refused = kind == .Restricted
+}
+
+priv fn WordDoc.step(mut d: WordDoc, move a: WordAction, clip: Option<doc_session.Clip>) -> WordWish needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    match move a {
+        .Key { key, mods } => return d.key(key,mods)?
+        .Type(text) => d.session.insert(text)?
+        .Compose(text) => if d.is_editable { d.composing = move text; d.reveals = true }
+        .Press { x, y, clicks, mods } => {
+            d.composing = ""
+            d.press = .Some(WordPress { x, y, clicks, is_held: command(mods) })
+            d.press_at(x,y,clicks,if mods.shift { .SelectionEnd } else { .Caret })
+        }
+        .Drag { x, y } => {
+            let .Some(press) = d.press else { return .None }
+            // A hand that isn't quite still is no drag.
+            let far = (x-press.x)*(x-press.x)+(y-press.y)*(y-press.y) > 9.0
+            if press.clicks > 1 || (!far && !press.is_dragged) { return .None }
+            d.press = .Some(WordPress { is_dragged: true, ..press })
+            d.press_at(x,y,1,.SelectionEnd)
+            d.reveals = true
+        }
+        .Release => {
+            let .Some(press) = std.mem.take(mut d.press) else { return .None }
+            // A link opens with a plain click while reading, and with Command or Ctrl while editing.
+            if press.clicks > 1 || press.is_dragged || d.session.has_selection() { return .None }
+            if press.is_held || !d.is_editable { return d.link_here() }
+            return d.click_field(press.x)?
+        }
+        .Scroll { dx, dy } => {
+            d.view.left += dx.to_f64()
+            d.view.top += dy.to_f64()
+            d.reveals = false
+        }
+        .ScrollTo(top) => { d.view.top = top.to_f64(); d.reveals = false }
+        .Toggle(what) => d.session.toggle(what)?
+        .Style(name) => d.session.set_style(name)?
+        .Text(format) => d.session.format_text(format)?
+        .Paragraph(format) => d.session.format_paragraph(format)?
+        .List(kind) => d.session.toggle_list(kind)?
+        .Indent(by) => d.session.indent(by)?
+        .Table(what) => d.session.edit_table(what)?
+        .NewTable { rows, columns } => { d.table_size = TableSize {}; d.session.insert_table(rows,columns)? }
+        .TableSize { rows, columns } => d.table_size = TableSize { rows, columns }
+        .PageBreak => d.session.insert_page_break()?
+        .ChoosePicture => if d.is_editable { return .Picture }
+        .Picture { name, bytes } => d.session.insert_picture(name,bytes.clone())?
+        .Undo => { let _ = d.session.undo()? }
+        .Redo => { let _ = d.session.redo()? }
+        .Copy => if d.session.copy_selection() is .Some(copied) { return .Clipboard(copied.clone()) }
+        .Cut => {
+            if d.session.cut()? is .Some(copied) { return .Clipboard(copied.clone()) }
+        }
+        .Paste { is_plain } => if d.is_editable { return .Paste(is_plain) }
+        .Pasted { text, is_plain } => d.paste(text,is_plain,clip)?
+        .OpenLink => return d.link_here()
+        .Link(step) => d.link_step(step)?
+        .Find(step) => d.find_step(step)?
+        .Comment(step) => d.comment_step(move step)?
+        .Track => { let on = !d.session.is_tracking(); d.session.set_tracking(on)? }
+        .ShowChanges => d.session.set_show_changes(!d.session.shows_changes())
+        .Settle { verdict, edit } => { let ids = d.ids_of(edit); d.session.settle_changes(verdict,ids)? }
+        .ShowChange(i) => if i < d.changes.len() && d.session.change_spot(d.changes[i]) is .Some(spot) { d.session.select(spot); d.reveals = true }
+        .Fill { field, value } => d.fill(field,value)?
+        .Zoom(zoom) => { d.view.zoom = zoom; d.reveals = d.is_editable }
+        .ZoomStep(closer) => {
+            let now = d.zoom_percent()
+            let to = now
+            if closer { for n in ZOOMS { if n > now { to = n; break } } } else { for n in ZOOMS { if n < now { to = n } } }
+            if to != now { d.view.zoom = .Percent(to) }
+        }
+        .Notes => d.notes_choice = .Some(!d.shows_notes())
+        .Dismiss => { d.problem = ""; d.is_refused = false }
+        .Field { field, value } => d.enter(field,move value)
+        .Override(on) => {
+            d.session.set_restraint(if on { .Override } else { .Respect })
+            d.problem = ""
+            d.is_refused = false
+        }
+        .Focus(_) | .File(_) | .Point { .. } | .Blink(_) | .Refocus => {}
+    }
+    .None
+}
+
+priv fn command(m: ui.Mods) -> bool { if std.os.macos() { m.cmd } else { m.ctrl } }
+
+/// Left and Right go by the direction of the paragraph, as the words in it do.
+priv fn page_motion(key: ui.KeyIn, m: ui.Mods, right_to_left: bool, screen: f64) -> Option<doc_session.Motion> {
+    let mac = std.os.macos()
+    let by_word = if mac { m.opt } else { m.ctrl }
+    let far = mac && m.cmd
+    let (back,forward): (doc_session.Side,doc_session.Side) = if right_to_left { (.Forward,.Back) } else { (.Back,.Forward) }
+    .Some(match key {
+        .Left | .Right => {
+            let side = if key is .Left { back } else { forward }
+            if far { .Line(side) } else if by_word { .Word(side) } else { .Character(side) }
+        }
+        .Home | .End => {
+            let side: doc_session.Side = if key is .Home { .Back } else { .Forward }
+            if m.cmd || m.ctrl { .Document(side) } else { .Line(side) }
+        }
+        .Up => if far { .Document(.Back) } else if by_word { .Paragraph(.Back) } else { .Up }
+        .Down => if far { .Document(.Forward) } else if by_word { .Paragraph(.Forward) } else { .Down }
+        .PageUp => .Screen(.Back,screen)
+        .PageDown => .Screen(.Forward,screen)
+        _ => return .None
+    })
+}
+
+priv fn WordDoc.key(mut d: WordDoc, key: ui.KeyIn, m: ui.Mods) -> WordWish needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    let screen = d.view.height*0.85/std.num.max(d.scale,0.01)
+    if page_motion(key,m,d.session.is_right_to_left(),screen) is .Some(motion) {
+        if d.is_editable || (m.shift && d.session.has_selection()) { d.go(motion,if m.shift { .SelectionEnd } else { .Caret }); return .None }
+        // Without a caret on show, the keys scroll.
+        d.reveals = false
+        d.view.top += match key {
+            .Up => -48.0
+            .Down => 48.0
+            .PageUp => 0.0-d.view.height*0.85
+            .PageDown => d.view.height*0.85
+            .Home => 0.0-d.view.top
+            .End => d.whole_height
+            _ => 0.0
+        }
+        return .None
+    }
+    let chord = command(m)
+    if key is .Escape { d.close_one(); return .None }
+    if chord && key is .Char { ch } { return d.chord(if ch >= 'A' && ch <= 'Z' { ch+32u32 } else { ch },m)? }
+    if !d.is_editable {
+        if key is .Space { d.view.top += if m.shift { 0.0-d.view.height*0.85 } else { d.view.height*0.85 }; d.reveals = false }
+        return .None
+    }
+    let by_word = if std.os.macos() { m.opt } else { m.ctrl }
+    match key {
+        .Space => d.session.insert(" ")?
+        .Enter => if chord { d.session.insert_page_break()? } else if m.shift { d.session.line_break()? } else { d.session.enter_key()? }
+        .Backspace => {
+            if std.os.macos() && m.cmd {
+                if !d.session.has_selection() { d.session.go(mut d.fonts,.Line(.Back),.SelectionEnd) }
+                d.session.delete_selection()?
+            } else { d.session.delete(.Back,if by_word { .Word } else { .Character })? }
+        }
+        .Delete => d.session.delete(.Forward,if by_word { .Word } else { .Character })?
+        .Tab => d.session.tab(if m.shift { .Back } else { .Forward })?
+        _ => {}
+    }
+    .None
+}
+
+/// Escape closes what was opened last over the text.
+priv fn WordDoc.close_one(mut d: WordDoc) {
+    d.focus = .Pages
+    if d.composing != "" { d.composing = "" }
+    else if d.link.is_some() { d.link = .None }
+    else if d.draft.is_some() { d.draft = .None }
+    else { d.find = .None }
+}
+
+fn WordDoc.has_open(d: WordDoc) -> bool { d.composing != "" || d.link.is_some() || d.draft.is_some() || d.find.is_some() }
+
+/// A letter with Command or Ctrl.
+priv fn WordDoc.chord(mut d: WordDoc, c: u32, m: ui.Mods) -> WordWish needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    if m.opt {
+        if !d.is_editable { return .None }
+        if c == '0' { d.session.set_style("Normal")? }
+        else if c >= '1' && c <= '6' { d.session.set_style("Heading ${c-'0'}")? }
+        else if c == 'm' { d.comment_step(.New)? }
+        return .None
+    }
+    match c {
+        'a' => { d.session.select_all(); return .None }
+        'c' => if d.session.copy_selection() is .Some(copied) { return .Clipboard(copied.clone()) } else { return .None }
+        'f' => { d.find_step(.Open)?; return .None }
+        'g' => { if d.find.is_some() { d.find_step(if m.shift { .Previous } else { .Next })? }; return .None }
+        _ => {}
+    }
+    if !d.is_editable { return .None }
+    match c {
+        'b' => d.session.toggle(.Bold)?
+        'i' => d.session.toggle(.Italic)?
+        'u' => d.session.toggle(.Underline)?
+        'x' => if m.shift { d.session.toggle(.Strike)? } else { return d.step(.Cut,.None)? }
+        'v' => return .Paste(m.shift)
+        'z' => if m.shift { let _ = d.session.redo()? } else { let _ = d.session.undo()? }
+        'y' => { let _ = d.session.redo()? }
+        'k' => d.link_step(.Open)?
+        's' => return if m.shift { .SaveAs } else { .Save }
+        '7' | '&' => if m.shift { d.session.toggle_list(.Number)? }
+        '8' | '*' => if m.shift { d.session.toggle_list(.Bullet)? }
+        _ => {}
+    }
+    .None
+}
+
+/// Pastes what was copied here with everything in it, as long as the clipboard still holds it.
+priv fn WordDoc.paste(mut d: WordDoc, copied: str, is_plain: bool, clip: Option<doc_session.Clip>) fails { doc_session.Error } {
+    let text = copied.replace("\r\n","\n")
+    if text == "" { return }
+    if !is_plain && clip is .Some(own) && own.is_on_clipboard(text,own.html_text()) {
+        if d.session.paste(own)? is .Some(note) { d.problem = note.clone() }
+        return
+    }
+    d.session.insert(text)?
+}
+
+/// The formatted text of a clip as the clipboard would hold it.
+priv fn doc_session.Clip.html_text(c: doc_session.Clip) -> Option<str> { if c.html() is .Some(html) { .Some("$html") } else { .None } }
+
+priv fn WordDoc.enter(mut d: WordDoc, field: WordField, move value: str) needs { drawing_fonts.FontFiles } {
+    match field {
+        .Query => {
+            let .Some(find) = std.mem.take(mut d.find) else { return }
+            find.query = shorten(value,1024)
+            d.find = .Some(move find)
+            d.search()
+            d.reveal_match()
+        }
+        .With => if std.mem.take(mut d.find) is .Some(find) { d.find = .Some(WordFind { with: shorten(value,4096), ..find.clone() }) }
+        .Address => if d.link.is_some() { d.link = .Some(shorten(value,4096)) }
+        .Comment => if d.draft is .Some(draft) { d.draft = .Some(WordDraft { answers: draft.answers.clone(), text: shorten(value,16384) }) }
+    }
+}
+
+/// Searches again when the words or the document changed.
+priv fn WordDoc.search(mut d: WordDoc) {
+    let .Some(find) = std.mem.take(mut d.find) else { return }
+    let revision = d.session.revision()
+    if find.revision != .Some(revision) || !find.found.is_empty() || find.query != "" {
+        find.found = if find.query == "" { [] } else { d.session.matches(find.query) }
+        find.at = std.num.min(find.at,if find.found.is_empty() { 0 } else { find.found.len()-1 })
+        find.revision = .Some(revision)
+    }
+    d.find = .Some(move find)
+}
+
+priv fn WordDoc.reveal_match(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
+    let .Some(find) = d.find else { return }
+    if find.at >= find.found.len() { return }
+    let rects = d.session.match_rects(mut d.fonts,find.found[find.at])
+    if rects.is_empty() { return }
+    d.view.reveal(d.session.pages(mut d.fonts),rects[0])
+}
+
+priv fn WordDoc.find_step(mut d: WordDoc, step: WordFindStep) needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    match step {
+        .Toggle => { if d.find.is_some() { d.find = .None } else { d.find_step(.Open)? } }
+        .Close => d.find = .None
+        .Open => {
+            d.focus = .Find
+            // The selected words are what to look for.
+            let selected = d.session.selected_text()
+            let old = std.mem.take(mut d.find) ?? WordFind {}
+            if selected != "" && !selected.contains("\n") && selected.len() <= 1024 { old.query = selected.clone() }
+            d.find = .Some(move old)
+            d.search()
+            // Start with the first match that isn't above the caret.
+            if std.mem.take(mut d.find) is .Some(find) {
+                let at = d.session.next_match(find.found) ?? 0
+                d.find = .Some(WordFind { at, ..find.clone() })
+            }
+        }
+        .Next | .Previous => {
+            d.search()
+            let .Some(find) = std.mem.take(mut d.find) else { return }
+            let n = find.found.len()
+            if n > 0 {
+                let here: view doc_session.Match = find.found[find.at]
+                let is_selected = d.session.anchor().block == here.block && d.session.anchor().offset == here.start && d.session.focus().offset == here.end
+                if is_selected { find.at = if step == .Next { (find.at+1) % n } else { (find.at+n-1) % n } }
+                d.session.select(find.found[find.at])
+                d.reveals = true
+            }
+            d.find = .Some(move find)
+        }
+        .Replace => {
+            d.search()
+            let .Some(find) = d.find else { return }
+            if find.at >= find.found.len() { return }
+            let (found,with) = (find.found[find.at].clone(),find.with.clone())
+            d.session.replace(found,with)?
+            d.search()
+            // Skip what was just put in, which can contain the searched words itself.
+            let .Some(find) = std.mem.take(mut d.find) else { return }
+            let end = found.start+with.len()
+            for i in find.at..find.found.len() {
+                if find.found[i].block != found.block || find.found[i].start >= end { find.at = i; break }
+            }
+            d.find = .Some(move find)
+            d.reveal_match()
+            d.reveals = false
+        }
+        .ReplaceAll => {
+            let .Some(find) = d.find else { return }
+            let (query,with) = (find.query.clone(),find.with.clone())
+            if query == "" { return }
+            let _ = d.session.replace_all(query,with)?
+        }
+    }
+}
+
+/// The address that somebody meant: with `https://` or `mailto:` when they left it out.
+fn whole_address(typed: str) -> str {
+    let link = typed.trim()
+    if link == "" { return "none" }
+    for start in ["#","mailto:","http://","https://"] { if link.starts_with(start) { return link } }
+    if link.contains("@") && !link.contains("/") { return "mailto:$link" }
+    "https://$link"
+}
+
+priv fn WordDoc.link_step(mut d: WordDoc, step: WordLinkStep) fails { doc_session.Error } {
+    match step {
+        .Open => if d.is_editable { d.focus = .Link; d.link = .Some(d.session.look().link ?? "") }
+        .Close => d.link = .None
+        .Remove => { d.link = .None; d.session.link("none")? }
+        .Put => {
+            let .Some(typed) = std.mem.take(mut d.link) else { return }
+            let address = whole_address(typed)
+            d.session.link(address)?
+        }
+    }
+}
+
+priv fn WordDoc.comment_step(mut d: WordDoc, move step: WordCommentStep) needs { drawing_fonts.FontFiles } fails { doc_session.Error } {
+    match move step {
+        .New => if d.is_editable { d.focus = .Comment; d.draft = .Some(WordDraft {}) }
+        .Reply(id) => if d.is_editable { d.focus = .Comment; d.draft = .Some(WordDraft { answers: move id }) }
+        .Drop => d.draft = .None
+        .Put => {
+            let .Some(draft) = d.draft else { return }
+            let (text,answers) = (draft.text.trim(),draft.answers.clone())
+            if text == "" { return }
+            d.draft = .None
+            d.notes_choice = .Some(true)
+            if answers == "" { d.session.comment(text)? } else { d.session.reply(answers,text)? }
+        }
+        .Resolve(id) => d.session.resolve(id,.Resolved)?
+        .Reopen(id) => d.session.resolve(id,.Open)?
+        .Delete(id) => d.session.delete_comment(id)?
+        .Show(id) => {
+            if d.session.comment_spot(mut d.fonts,id) is .Some(spot) {
+                d.session.press(mut d.fonts,doc_session.Press { page: spot.page, x: spot.rect.x+0.5, y: spot.rect.y+spot.rect.h/2.0 })
+                d.view.reveal(d.session.pages(mut d.fonts),spot)
+            }
+            d.active_comment = move id
+        }
+    }
+}
+
+/// Reads what the view shows, after any change, and keeps the caret in sight.
+fn WordDoc.settle(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
+    let revision = d.session.revision()
+    if d.read_at != .Some(revision) {
+        d.search()
+        d.comments = d.session.comments()
+        d.changes = d.session.changes()
+        d.join_changes()
+        d.styles = d.session.styles()
+        d.restrictions = d.session.restrictions()
+        if d.read_at.is_none() { d.came_with_changes = !d.changes.is_empty() }
+        d.read_at = .Some(revision)
+    }
+    d.look = d.session.look()
+    d.in_table = d.session.table().is_some()
+    d.caret = d.session.caret(mut d.fonts)
+    if d.reveals && d.caret is .Some(at) && d.view.height > 0.0 {
+        d.view.reveal(d.session.pages(mut d.fonts),at)
+        d.reveals = false
+    }
+    d.view.settle(d.session.pages(mut d.fonts))
+    // The first look at a page lays it out, which can move the ones below it.
+    let spots = d.view.shown(d.session.pages(mut d.fonts))
+    for spot in spots { let _ = d.session.page(mut d.fonts,spot.index).is_some() }
+    let pages: view doc_layout.Pages = d.session.pages(mut d.fonts)
+    d.view.settle(pages)
+    d.spots = d.view.shown(pages)
+    d.scale = d.view.scale(pages)
+    d.whole_width = d.view.whole_width(pages)
+    d.whole_height = d.view.whole_height(pages)
+    d.page_count = std.num.max(pages.len(),1)
+    d.is_complete = pages.is_complete()
+    d.page_notes = pages.notes()
+    d.read_marks()
+}
+
+priv fn WordDoc.join_changes(mut d: WordDoc) {
+    d.edits.clear()
+    for i in 0..d.changes.len() {
+        if d.changes[i].is_joined && !d.edits.is_empty() { d.edits[d.edits.len()-1].to = i+1 } else { d.edits.push(WordEdit { from: i, to: i+1 }) }
+    }
+}
+
+/// The changes of an edit. None stands for all, as an empty list does.
+priv fn WordDoc.ids_of(d: WordDoc, edit: Option<u64>) -> Vec<str> {
+    let ids: Vec<str> = []
+    if edit is .Some(at) && at < d.edits.len() { for i in d.edits[at].from..d.edits[at].to { ids.push(d.changes[i].id.clone()) } }
+    ids
+}
+
+priv fn WordDoc.read_marks(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
+    d.marks.clear()
+    if d.is_editable { d.note_comment() }
+    let shows_comments = d.shows_notes()
+    for spot in d.spots {
+        let page = spot.index
+        if shows_comments {
+            for c in d.session.comments_on(mut d.fonts,page) { d.marks.push(PageMark { page, rect: c.rect, kind: if c.id == d.active_comment { .ActiveComment } else { .Comment } }) }
+        }
+        if d.find is .Some(find) {
+            for m in d.session.matches_on(mut d.fonts,page,find.found) { d.marks.push(PageMark { page, rect: m.rect, kind: if m.index == find.at { .Current } else { .Found } }) }
+        }
+        for rect in d.session.selection_on(mut d.fonts,page) { d.marks.push(PageMark { page, rect, kind: .Selected }) }
+    }
+}
+
+/// The comment that the caret is in.
+priv fn WordDoc.note_comment(mut d: WordDoc) needs { drawing_fonts.FontFiles } {
+    d.active_comment = ""
+    if d.comments.is_empty() { return }
+    let .Some(at) = d.caret else { return }
+    let (x,y) = (at.rect.x,at.rect.y+at.rect.h/2.0)
+    for c in d.session.comments_on(mut d.fonts,at.page) {
+        let r = c.rect
+        if x >= r.x && x <= r.x+r.w && y >= r.y && y <= r.y+r.h { d.active_comment = c.id.clone(); return }
+    }
+}
+
+/// The page that the bottom bar names, from 0.
+fn WordDoc.page_here(d: WordDoc) -> u64 {
+    if d.is_editable { return if d.caret is .Some(at) { at.page } else { 0 } }
+    if d.spots.is_empty() { 0 } else { d.spots[0].index }
+}

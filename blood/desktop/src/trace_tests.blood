@@ -1,0 +1,111 @@
+namespace desktop
+
+priv fn step_from(text: str) -> Step { step_in(std.json.Value.parse(text) ?? .Null) }
+
+priv fn trace_feed() -> Feed {
+    let s = State {}
+    s.trace_scene("trace-collapsed")
+    s.feed.clone()
+}
+
+test "neighbouring steps are one group with a sentence, and messages divide them" {
+    let f = trace_feed()
+    let lines: Vec<str> = []
+    for i in 0..f.rows.len() { if f.rows[i].is_step() && f.rows[i].head == i { lines.push(f.rows[i].group.sentence.clone()) } }
+    assert lines.len() == 5
+    assert lines[0] == "Read 5 files, ran a command, updating plan, 1 failed"
+    assert lines[1] == "Read 2 files, ran 3 commands"
+    assert lines[3] == "Edited theme.rs, ran a command"
+    assert lines[4] == "Created 2 files, ran a command, edited a file, ran a subagent"
+}
+
+test "steps count the lines of patches, new files and replaced text" {
+    let patch = step_from(r#"{"type":"toolCall","toolName":"apply_patch","state":"completed","args":{"path":"a.rs"},"diff":"--- a/a.rs\n+++ b/a.rs\n@@ -7,2 +7,3 @@\n same\n-old\n+new\n+more\n"}"#)
+    assert patch.added == 2 && patch.removed == 1
+    let d = detail_in(patch,r#"{"path":"a.rs"}"#,"")
+    assert d.files == 1 && d.patch.len() == 6
+    assert d.patch[0].kind == .File && d.patch[0].text == "a.rs"
+    assert d.patch[3].kind == .Removed && d.patch[3].old == 8 && d.patch[5].new == 9
+    let edit = r#"{"path":"b.rs","old_string":"one\ntwo\nthree","new_string":"one\n2\nthree\nfour"}"#
+    let step = step_from("{\"type\":\"toolCall\",\"toolName\":\"edit_file\",\"state\":\"completed\",\"args\":$edit}")
+    assert step.added > 0 && !detail_in(step,edit,"").patch.is_empty()
+}
+
+test "hostile step data stays small and never traps" {
+    for text in ["null","[]","{}",r#"{"toolName":7,"args":[1],"result":"x"}"#,r#"{"toolName":"bash","args":{"command":["bash","-lc"]}}"#,
+        r#"{"toolName":"edit_file","args":{"edits":[null,3,{}]}}"#,r#"{"toolName":"apply_patch","args":{"patch":"@@ -99999999999999999999 +é @@\n+\n-\né"}}"#] {
+        let v = std.json.Value.parse(text) ?? .Null
+        let step = step_in(v)
+        let d = detail_in(step,kept_json(get(v,"args")),kept_json(get(v,"result")))
+        assert d.raw != ""
+    }
+    let big = loose.object([("content",loose.text("é".repeat(300000)))])
+    let kept = kept_json(big)
+    assert kept.len() <= 100000 && (try std.json.Value.parse(kept)) is .Ok(_)
+}
+
+test "a failed step opens its group, and a press closes it again" {
+    let s = State {}
+    s.trace_scene("chat-demo")
+    let head: u64 = 1
+    assert s.feed.is_open(head)
+    s.act(.Chat(.Group(head)))
+    assert !s.feed.is_open(head)
+    s.act(.Chat(.Group(head)))
+    let at: u64 = 3
+    assert s.feed.rows[at].step is .Some(shut) && shut.detail.is_none()
+    s.act(.Chat(.Step(at)))
+    assert s.feed.rows[at].step is .Some(step) && step.detail is .Some(d) && d.command.starts_with("ls -R") && d.output.starts_with("before")
+}
+
+test "an error can send its question again once" {
+    let s = State { active: "thread", link: .Open }
+    s.feed.record("a","q",.User,"You","Fix it","",true)
+    s.feed.record("a","e",.Failure,"Error","Stopped","",true)
+    assert s.can_retry_turn(1)
+    s.act(.Chat(.RetryTurn(1)))
+    assert s.waiting && s.effects.len() == 1
+    let .Send(text) = s.effects[0] else { assert false; return }
+    assert text.contains("\"turn/start\"") && text.contains("Fix it") && text.contains("clientMessageId")
+    s.act(.Chat(.RetryTurn(1)))
+    assert s.effects.len() == 1
+}
+
+test "developers see the notices of the server, everybody else does not" {
+    let s = State {}
+    s.feed.item("a",std.json.Value.parse(r#"{"id":"n","type":"system","line":"Compacted"}"#) ?? .Null,true)
+    assert s.feed.rows[0].hidden
+    s.act(.Set(.Developer))
+    assert !s.feed.rows[0].hidden && s.new_feed().developer
+    s.act(.Set(.Developer))
+    assert s.feed.rows[0].hidden
+}
+
+test "code has a colour for each word, and comments go on in the next line" {
+    let rows = tinted("let a = \"b\" /* one\n\ntwo */ f(a)\n","ts")
+    assert rows.len() == 3 && rows[1].is_empty()
+    assert rows[0][0].text == "let" && rows[0][0].tint == .Code(.Keyword)
+    assert rows[0][rows[0].len()-1].text == "/* one" && rows[2][0].text == "two */" && rows[2][0].tint == .Code(.Comment)
+    for i in 0..rows.len() { assert std.text.join([one.text.clone() for one in rows[i]],"") == "let a = \"b\" /* one\n\ntwo */ f(a)".lines()[i] }
+    assert tinted("plain words","text").is_empty()
+}
+
+test "a reply much taller than the page draws only what is near it, and scrolling brings the rest" {
+    provide { std.sys.Clock.Live } {
+        let s = State { active: "a", screen: .Chat }
+        s.feed = s.new_feed()
+        let text = std.text.join(["Part $i of the reply.\n\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n```" for i in 0..60],"\n\n")
+        s.feed.record("a","m",.Agent,"Cowork",text,"",true)
+        s.feed.settle()
+        let d = ChatWindow.new(mut s)
+        d.show(mut s)
+        let whole = s.feed.rows[0].drawn_h
+        assert whole > 4000.0 && s.feed.rows[0].heights.len() == 120
+        assert d.says("Part 59 of the reply.") && !d.says("Part 3 of the reply.")
+        assert d.w.node_count() < 1200
+        s.act(.Scroll(-100000.0))
+        d.show(mut s)
+        assert d.says("Part 3 of the reply.") && !d.says("Part 59 of the reply.")
+        assert std.f32.abs(s.feed.rows[0].drawn_h-whole) < 1.0
+    }
+}

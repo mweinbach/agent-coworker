@@ -1,0 +1,354 @@
+/// What a reply rests on: the web pages that it cites or that a search found, the servers that it asked, and pictures
+/// that it made. The words and rules are those of `crates/cowork-desktop/src/views/chat/sources_drawer.rs`.
+namespace desktop
+
+/// A web page. Google hides the address of a page behind its own, and then one site can have several links.
+@derive(Eq)
+struct Source { title: str, host: str, urls: Vec<str>, hidden: bool = false }
+
+struct Sources { pages: Vec<Source> = [], links: u64 = 0, searched: bool = false, pictures: bool = false, servers: Vec<str> = [] }
+
+/// How a link in a reply names a page that the reply cites: the row, then the number of the page.
+const CITED: str = "cowork-cite:"
+
+priv const MAX_CITED: u64 = 64
+priv const MAX_FOUND: u64 = 30
+priv const MAX_PAGES: u64 = 200
+priv const GOOGLE: str = "vertexaisearch.cloud.google.com"
+
+fn source(address: str, name: str, domain: str) -> Option<Source> {
+    let url = address.trim_view().to_owned()
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 { return .None }
+    let hidden = url_host(url) == GOOGLE && url.contains("/grounding-api-redirect/")
+    let host = without_www(if domain == "" || domain == GOOGLE { if hidden { "" } else { url_host(url) } } else { shorten(domain,160) })
+    let title = shorten(name.trim(),160)
+    if title == "" || without_www(title) == host { title = if host == "" { "Google Search source" } else { host.clone() } }
+    .Some(Source { title: move title, host: move host, urls: [move url], hidden })
+}
+
+priv fn without_www(host: str) -> str { if host.starts_with("www.") { host[4..].clone() } else { host.clone() } }
+
+/// The pages that a message from the server says it cites.
+priv fn cited_in(message: std.json.Value) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for (key,plain) in [("citations",true),("annotations",false)] {
+        let .List { items } = get(message,key) else { continue }
+        for i in 0..items.len() {
+            if out.len() >= MAX_CITED { return out }
+            let inner = get(items[i],"url_citation")
+            let from = if inner is .Object { .. } { inner } else if plain || string(items[i],"type") == "url_citation" { items[i].clone() } else { continue }
+            let title = pick(from,["title","label"])
+            if source(string(from,"url"),title,string(from,"domain")) is .Some(page) && !out.any({ s => s.urls[0] == page.urls[0] }) { out.push(move page) }
+        }
+    }
+    out
+}
+
+/// The pages in what a web tool was asked and answered.
+fn found_in(asked: std.json.Value, answer: std.json.Value) -> Vec<Source> {
+    let out: Vec<Source> = []
+    if source(string(asked,"url"),string(asked,"title"),"") is .Some(page) { out.push(move page) }
+    find_pages(answer,0,mut out)
+    out
+}
+
+priv fn find_pages(v: std.json.Value, depth: u64, mut out: Vec<Source>) {
+    if depth > 6 || out.len() >= MAX_FOUND { return }
+    match v {
+        .List { items } => for i in 0..items.len() { if out.len() >= MAX_FOUND { return }; find_pages(items[i],depth+1,mut out) }
+        .Object { values, .. } => {
+            let url = pick(v,["url","uri","sourceUrl","source_url","href"])
+            if source(url,pick(v,["title","name","label"]),"") is .Some(page) && !out.any({ s => s.urls[0] == page.urls[0] }) { out.push(move page) }
+            for i in 0..values.len() { if values[i] is .List { .. } | .Object { .. } { find_pages(values[i],depth+1,mut out) } }
+        }
+        _ => {}
+    }
+}
+
+/// Keeps the pages of a finished message or web search, and turns the links to them into marks.
+fn Feed.cite(mut f: Feed, turn: str, item: str, data: std.json.Value) {
+    let .Some(i) = f.by_item.get_cloned("${turn.len()}:$turn$item") else { return }
+    if f.rows[i].step is .Some(step) {
+        if step.kind is .WebSearch | .Fetch || step.tool == "nativeGoogleMaps" { f.rows[i].pages = found_in(get(data,"args"),get(data,"result")) }
+        return
+    }
+    f.rows[i].pages = cited_in(data)
+    if !f.rows[i].pages.is_empty() {
+        let pages = f.rows[i].pages.clone()
+        for b in mut f.rows[i].blocks {
+            mark_links(mut b.spans,pages,i)
+            for line in mut b.cells { for cell in mut line { mark_links(mut cell,pages,i) } }
+        }
+    }
+    if !f.loading { f.count_sources(i) }
+}
+
+priv fn mark_links(mut spans: Vec<Span>, pages: Vec<Source>, row: u64) {
+    for s in mut spans {
+        if s.link == "" { continue }
+        for j in 0..pages.len() { if pages[j].urls[0] == s.link { s.link = "$CITED$row:$j"; break } }
+    }
+}
+
+/// How many sources the chip below a reply names.
+fn Feed.count_sources(mut f: Feed, i: u64) {
+    if !(f.rows[i].role is .Agent) || !f.rows[i].finalized { return }
+    f.rows[i].sources = f.sources_of(i).count()
+}
+
+fn Sources.count(s: Sources) -> u64 {
+    let pages = if s.pages.is_empty() && s.searched { 1 } else { s.pages.len() }
+    pages+s.servers.len()+if s.pictures { 1 } else { 0 }
+}
+
+/// The sources of the turn that the reply in row `at` ends.
+fn Feed.sources_of(f: Feed, at: u64) -> Sources {
+    let first = at
+    while first > 0 && f.rows[first-1].turn == f.rows[at].turn { first -= 1 }
+    let out = Sources {}
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    out.add(f.rows[at],mut seen)
+    for i in first..at { if f.rows[i].role is .Tool { out.add(f.rows[i],mut seen) } }
+    out
+}
+
+/// The sources of the whole chat, and what its replies link to.
+fn State.sources(s: State) -> Sources {
+    let out = Sources {}
+    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
+    for row in s.feed.rows {
+        out.add(row,mut seen)
+        if !(row.role is .Agent) { continue }
+        for b in row.blocks {
+            out.add_links(b.spans,mut seen)
+            for line in b.cells { for cell in line { out.add_links(cell,mut seen) } }
+        }
+    }
+    out
+}
+
+priv fn Sources.add(mut out: Sources, row: Row, mut seen: std.BTreeMap<str,bool>) {
+    if row.step is .Some(step) {
+        if step.kind is .WebSearch | .Fetch { out.searched = true }
+        if shows_html(step.tool) { out.pictures = true }
+        let server = server_of(step)
+        if server != "" && out.servers.len() < 64 && !out.servers.any({ s => std.text.ascii_lower_str(s) == std.text.ascii_lower_str(server) }) { out.servers.push(move server) }
+    }
+    for page in row.pages { out.add_page(page,mut seen) }
+}
+
+fn Sources.add_page(mut out: Sources, page: Source, mut seen: std.BTreeMap<str,bool>) {
+    let url = page.urls[0]
+    if seen.contains(url) || out.pages.len() >= MAX_PAGES { return }
+    seen.insert(url.clone(),true)
+    out.links += 1
+    // Only links whose page Google hides look the same.
+    if page.hidden && (page.host == "" || page.title == page.host) {
+        for old in mut out.pages { if old.hidden && old.title == page.title && old.urls.len() < 9 { old.urls.push(url.clone()); return } }
+    }
+    out.pages.push(page.clone())
+}
+
+priv fn Sources.add_links(mut out: Sources, spans: Vec<Span>, mut seen: std.BTreeMap<str,bool>) {
+    for i in 0..spans.len() {
+        let url = spans[i].link
+        if !url.starts_with("https://") || seen.contains(url) { continue }
+        // A link can change its style on the way.
+        let title = ""
+        for j in i..spans.len() { if spans[j].link != url { break }; title.push(spans[j].text) }
+        if source(url,if title == url { "" } else { title },"") is .Some(page) { out.add_page(page,mut seen) }
+    }
+}
+
+/// The server that a step asked, by the name that people know.
+priv fn server_of(step: Step) -> str {
+    let name = step.tool
+    if std.text.ascii_lower_str(name) == "nativemcpservertool" { return if step.object == "" { "MCP" } else { shorten(step.object,80) } }
+    if !name.starts_with("mcp__") { return "" }
+    let rest = name[5..]
+    let .Ok(end) = try std.text.find(rest,"__") else { return "" }
+    if end == 0 || end+2 >= rest.len() { return "" }
+    server_title(rest[..end].clone())
+}
+
+fn server_title(raw: str) -> str {
+    let capitals = false
+    for b in std.bytes.of_str(raw) { if b >= 'A' && b <= 'Z' { capitals = true } }
+    if capitals && !raw.contains("_") { return raw.clone() }
+    let words: Vec<str> = []
+    for part in raw.replace("-","_").split("_") {
+        let low = std.text.ascii_lower_str(part)
+        if low == "" { continue }
+        words.push(match low { "github" => "GitHub", "youtube" => "YouTube", "mcp" => "MCP", "api" => "API", _ => capital(low) })
+    }
+    if words.is_empty() { "MCP" } else { std.text.join(words," ") }
+}
+
+/// Without the marks that some models leave where a citation stood.
+fn without_marks(text: str) -> str {
+    if !text.contains("\u{e200}cite") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    while true {
+        let start = text.find_from("\u{e200}cite",from) ?? text.len()
+        let end = if start < text.len() { text.find_from("\u{e201}",start) ?? text.len() } else { text.len() }
+        if end == text.len() { out.push(text[from..]); return out }
+        out.push(text[from..start].trim_end())
+        from = end+3
+    }
+    out
+}
+
+/// Shows the sources of one reply beside the chat, or puts them away again.
+fn State.show_sources(mut s: State, at: u64) {
+    if at >= s.feed.rows.len() { return }
+    let row = s.feed.rows[at]
+    let key = RowKey { index: at, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() }
+    if s.shows_sources(at) { s.chat.sources = .None; s.rail_action(.Close(.Sources)); return }
+    s.chat.sources = .Some(move key)
+    s.rail_action(.Show(.Sources))
+    s.rail_action(.Over(true))
+}
+
+fn State.shows_sources(s: State, at: u64) -> bool {
+    s.files_open && s.chrome.tab == .Sources && s.chat.sources is .Some(k) && k.index == at && s.same_row(k)
+}
+
+fn sources_chip(s: State, mut v: ui.View<Msg>, p: Paint, row: Row, at: u64) {
+    if row.sources == 0 { return }
+    let open = s.shows_sources(at)
+    let ink = if open { p.text } else { p.dim }
+    let style = v.style(ui.Style { bg: .Some(if open { p.pressed } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 })
+    v.row("sources",ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, style, align: .Center, gap: 5.0, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
+        v.on_click(.Chat(.Sources(at)))
+        symbol(mut v,"icon","globe",12.0,ink)
+        caption(mut v,"label","Sources & Plugins · ${row.sources}",ink,12.5,1,false)
+    }
+    v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+}
+
+fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let one: Option<u64> = if s.chat.sources is .Some(k) && s.same_row(k) { .Some(k.index) } else { .None }
+    let from = if one is .Some(i) { s.feed.sources_of(i) } else { s.sources() }
+    v.scroll("sources",ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        if one.is_some() {
+            v.row("whose",ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+                caption(mut v,"words","Of this reply",p.dim,13.0,0,true)
+                quiet_button(mut v,p,"all","Show whole chat",.Chat(.AllSources))
+            }
+        }
+        if from.pictures { class_row(mut v,p,"pictures",("sparkles",.Plain),"Visualize","") { mut v => nothing(mut v) } }
+        for i in 0..from.servers.len() {
+            if i > 0 || from.pictures { hairline(mut v,"above-server-$i",p) }
+            class_row(mut v,p,"server-$i",("wrench",.Accent),from.servers[i],"") { mut v => badge(mut v,p,"kind","MCP") }
+        }
+        if from.searched || !from.pages.is_empty() {
+            if from.pictures || !from.servers.is_empty() { hairline(mut v,"above-web",p) }
+            let n = from.pages.len()
+            let count = if n == 0 { "" } else if n < from.links { "$n sites · ${from.links} links" } else if n == 1 { "1 site" } else { "$n sites" }
+            class_row(mut v,p,"web",("globe",.Plain),"Web Search",count) { mut v => nothing(mut v) }
+            for i in 0..n { page_row(mut v,p,i,from.pages[i]) }
+        }
+        if from.count() == 0 { empty_state(mut v,p,"none","globe",("No sources","The pages and servers that the replies used appear here.")) { mut v => nothing(mut v) } }
+    }
+}
+
+@inline
+priv fn class_row(mut v: ui.View<Msg>, p: Paint, key: str, look: (str,Hue), title: str, about: str, last: |mut ui.View<Msg>| -> ()) {
+    let (picture,h) = look
+    v.row(key,ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        let tile = v.style(ui.Style { bg: .Some(if h == .Accent { p.accent_soft } else { p.soft }), radius: 6.0 })
+        v.col("tile",ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: tile, align: .Center, justify: .Center }) { mut v => symbol(mut v,"icon",picture,12.0,hue(p,h)) }
+        caption(mut v,"title",title,p.text,13.5,1,true)
+        if about != "" { caption(mut v,"about",about,p.faint,13.0,0,false) }
+        last(mut v)
+    }
+}
+
+priv fn page_row(mut v: ui.View<Msg>, p: Paint, i: u64, page: Source) {
+    if i > 0 { hairline(mut v,"above-page-$i",p) }
+    let opens = page.urls[0].starts_with("https://")
+    let wash = if opens { p.hover } else { p.ground }
+    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(wash), pressed_bg: .Some(if opens { p.pressed } else { p.ground }), radius: 8.0 })
+    let below = page.host != "" && page.host != page.title
+    v.row("page-$i",ui.Box { h: .Fixed { pt: if below { 50.0 } else { 38.0 } }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        if opens { v.on_click(.OpenUrl(page.urls[0].clone())) }
+        site_tile(mut v,p,if page.host == "" { page.title } else { page.host },20.0)
+        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
+            caption(mut v,"title",page.title,p.text,13.5,1,true)
+            if below { caption(mut v,"host",page.host,p.dim,13.0,0,true) }
+        }
+        if page.urls.len() == 1 { symbol(mut v,"open","external-link",12.0,p.faint) }
+        else { for j in 0..page.urls.len() { if page.urls[j].starts_with("https://") {
+            let chip = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(p.pressed), radius: 6.0, color: .Some(p.dim), font: font(12.5,0), text_trim: .Cap, pad: ui.Insets.zero() })
+            v.button_box("link-$j","${j+1}",.Fixed { pt: 20.0 },.Fixed { pt: 20.0 },chip,.OpenUrl(page.urls[j].clone()))
+            v.describe(0u8,"link ${j+1} of ${page.urls.len()}")
+        } } }
+    }
+}
+
+/// The first letter of a site. Its own picture would need the network.
+priv fn site_tile(mut v: ui.View<Msg>, p: Paint, host: str, side: f32) {
+    let tones: [ui.Color; 4] = [p.accent,p.green,p.info,p.warning]
+    let sum: u64 = 0
+    for b in std.bytes.of_str(host) { sum = (sum*31+b.to_u64()) % 9973 }
+    let ink = tones[sum/7 % 4]
+    let n = host.floor_char_boundary(1)
+    let letter = if n == 0 { "?" } else { std.text.ascii_upper_str(host[..n].clone()) }
+    v.col("site",ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: v.style(ui.Style { bg: .Some(p.tint(ink,0.18)), radius: 6.0 }), align: .Center, justify: .Center }) { mut v =>
+        caption(mut v,"letter",letter,ink,12.0,2,false)
+    }
+}
+
+const CITED_WIDTH: f32 = 316.0
+const CITED_HEIGHT: f32 = 160.0
+
+/// The row and the number in a mark.
+fn State.cited(s: State, mark: str) -> Option<(u64,u64)> {
+    if !mark.starts_with(CITED) { return .None }
+    let rest = mark[CITED.len()..]
+    let .Ok(cut) = try std.text.find(rest,":") else { return .None }
+    let row: Option<u64> = try std.num.parse_u64(rest[..cut])
+    let at: Option<u64> = try std.num.parse_u64(rest[cut+1..])
+    let .Some(row) = row else { return .None }
+    let .Some(at) = at else { return .None }
+    if row >= s.feed.rows.len() || at >= s.feed.rows[row].pages.len() { return .None }
+    .Some((row,at))
+}
+
+/// The page behind the mark that was pressed, and the way to the others of the same reply.
+fn cited_card(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let key = s.popup.key
+    if !key.starts_with(HELPER_CALL) { cited_page(s,mut v,p,"",key); return }
+    for h in s.helper { cited_page(h,mut v,p,HELPER_CALL,key[HELPER_CALL.len()..]) }
+}
+
+priv fn cited_page(s: State, mut v: ui.View<Msg>, p: Paint, whose: str, mark: str) {
+    let .Some((row,at)) = s.cited(mark) else { return }
+    let pages = s.feed.rows[row].pages
+    let n = pages.len()
+    let page = pages[at]
+    v.col("cited",ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            symbol(mut v,"icon","globe",14.0,p.dim)
+            caption(mut v,"which","Source ${at+1} of $n",p.dim,14.0,0,true)
+            if n > 1 {
+                quiet_button(mut v,p,"back","Prev",.Chat(.Cited("$whose$CITED$row:${(at+n-1) % n}")))
+                quiet_button(mut v,p,"next","Next",.Chat(.Cited("$whose$CITED$row:${(at+1) % n}")))
+            }
+            small_glyph(mut v,p,"close","x","Close",false,.Popup(.Close))
+        }
+        let opens = page.urls[0].starts_with("https://")
+        let style = v.style(ui.Style { bg: .Some(p.soft), hover_bg: .Some(if opens { p.pressed } else { p.soft }), radius: 8.0 })
+        let q = p.on(p.soft)
+        v.col("page",ui.Box { h: .Fixed { pt: 102.0 }, style, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            if opens { v.on_click(.OpenUrl(page.urls[0].clone())) }
+            v.row("site",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                caption(mut v,"host",if page.hidden { "Google Search" } else { page.host },q.dim,12.5,1,true)
+                symbol(mut v,"open","external-link",12.0,q.faint)
+            }
+            v.col("title",ui.Box { h: .Fixed { pt: 40.0 }, justify: .Center }) { mut v => set_text(mut v,"words",shorten(page.title,72),Type { size: 14.0, height: 20.0, ink: q.text, face: 1 },CITED_WIDTH-44.0) }
+            if !page.hidden { caption(mut v,"url",page.urls[0],q.faint,12.5,0,true) }
+        }
+    }
+}

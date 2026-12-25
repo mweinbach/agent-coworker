@@ -8,6 +8,8 @@ pub struct ToolAccess {
     pub features: tool_catalog.Features = tool_catalog.Features {},
     pub runtime: Option<runtime_core.Runtime> = .None,
     pub servers: Option<mcp.Setup> = .None,
+    /// Characters of a tool's answer that go to the model. A longer answer goes to a scratch file.
+    pub threshold: Option<u64> = .Some(tool_files.DEFAULT_THRESHOLD),
 }
 
 pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { protocol.Fault } {
@@ -41,5 +43,17 @@ pub fn tool_access(home: Home, j: Job) -> ToolAccess needs { Disk } fails { prot
         mcp: home.enable_mcp && j.record.data.enable_mcp && !j.no_tools &&
             (ctx.is_root || (ctx.allowed_mcp_servers is .Some(ids) && !ids.is_empty())),
     }
-    ToolAccess { ctx, features }
+    ToolAccess { ctx, features, threshold: output_limit(home) }
+}
+
+/// What the folder's settings say. Settings that cannot be read leave the usual limit.
+fn output_limit(home: Home) -> Option<u64> needs { std.sys.Fs } {
+    let usual: Option<u64> = .Some(tool_files.DEFAULT_THRESHOLD)
+    let .Ok(current) = try workspace_home(home) else { return usual }
+    let .Some(saved) = current.workspace_settings else { return usual }
+    match saved.tool_output_overflow_chars {
+        .Some(.Some(n)) => .Some(std.num.max(n,0).to_u64())
+        .Some(.None) => .None
+        .None => usual
+    }
 }

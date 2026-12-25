@@ -3,7 +3,6 @@
 namespace desktop
 
 const BACKUP_PAGE_SIZE: u64 = 6
-const BACKUP_FILE_PAGE: u64 = 12
 const BACKUP_SETTINGS: str = "cowork/session/state/read"
 const BACKUP_DEFAULT: str = "cowork/session/defaults/apply"
 
@@ -39,7 +38,6 @@ struct BackupPanel {
     filter: ui.TextField = ui.TextField {},
     visible: Vec<u64> = [],
     delta: Option<protocol.WorkspaceBackupDeltaEvent> = .None,
-    file_start: u64 = 0,
     notice: str = "",
     problem: str = "",
     config_token: str = "",
@@ -53,7 +51,6 @@ enum BackupAction {
     Refresh,
     Default(u64,bool),
     Select(u64,u64),
-    Files(u64,u64),
     Save(u64,str),
     Inspect(u64),
     Review(u64,BackupOp),
@@ -147,7 +144,6 @@ priv fn State.choose_backup(mut s: State, at: Option<u64>) {
     s.backups.selected = at
     s.backups.review = .None
     s.backups.delta = .None
-    s.backups.file_start = 0
     s.backups.problem = ""
     if s.backups.request is .Some(req) && req.op == .Delta { s.backups.request = .None }
 }
@@ -192,9 +188,6 @@ fn State.backup_action(mut s: State, move action: BackupAction) {
     }
     if s.backups.request.is_some() { return }
     match move action {
-        .Files(stamp,start) => if stamp == revision && s.backups.delta is .Some(d) && start < d.files.len() {
-            s.backups.file_start = start
-        }
         .Save(stamp,id) => {
             if stamp != revision || !backup_id(id) { return }
             if s.backups.current() is .Some(row) {
@@ -238,14 +231,16 @@ priv fn State.issue_backup(mut s: State, op: BackupOp, key: BackupKey) {
     s.backups.notice = ""
     s.backups.problem = ""
     s.backups.delta = .None
-    s.backups.file_start = 0
     if s.issue(op.method(),body.finish(),"","backup:${s.serial+1}") {
         s.backups.request = .Some(BackupRequest { token: "backup:${s.serial}", op, key: key.clone(), previous_count: count })
         if op == .Restore {
             // Invalidate clean previews and old file-worker completions even
             // if the server disconnects after committing the restore.
             s.browser = Browser {}
+            s.close_all_pages()
+            s.drop_all_slides()
             // The editor of workbooks sees by itself that its file changed.
+            for path in s.chrome.parked.keys_cloned() { if s.chrome.parked.get_view(path) is .Some(d) && d.sheet.is_none() { let _ = s.chrome.parked.remove(path) } }
             if !s.sheet.is_open() { s.preview = Document {}; s.edit.set("") }
         }
     }

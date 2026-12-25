@@ -1,0 +1,92 @@
+namespace desktop
+
+/// The desk of the worker and the window, without threads.
+priv fn State.work_on_pdfs(mut s: State, mut desk: PdfDesk) needs { std.sys.Clock } {
+    for _ in 0..200 {
+        let .Some(job) = s.next_pdf_job() else { return }
+        let doc = job.doc
+        let answer = provide { drawing_fonts.FontFiles.Nothing, pdf_tools.LocalOcr } { desk.answer(move job,[]) }
+        s.pdf_answer(doc,move answer)
+    }
+}
+
+priv fn State.open_bytes(mut s: State, path: str, move body: Vec<u8>) {
+    s.act(.ViewFile(path.clone()))
+    let id = "desktop-file-${s.serial}"
+    s.effects.clear()
+    s.got_file(id,200,move body)
+}
+
+test "a Word document keeps its edits, its place in undo and its question while other files show" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let s = fixture("word-editor")
+        let path = s.preview.path.clone()
+        s.word_action(.Type("Kept. "))
+        let _ = s.word_turn(WORD_NOW)
+        let revision = s.word.doc[0].session.revision()
+        s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
+        assert !s.word_open() && s.preview.kind == .Markdown && s.pending_file_changes() && s.parked_edits() == path
+        s.act(.Rail(.Show(.File(path.clone()))))
+        assert s.word_open() && s.preview.path == path && s.preview.dirty && s.word.doc[0].session.revision() == revision
+        assert s.word.parked.is_empty() && s.chrome.parked.len() == 1
+
+        // Closing the tab asks, in the document itself.
+        s.act(.Rail(.Close(.File(path.clone()))))
+        assert s.word_open() && s.word.file.leave.is_some()
+        s.word_action(.File(.Leave { saves: false }))
+        let _ = s.word_turn(WORD_NOW)
+        assert !s.word_open() && !s.pending_file_changes()
+        assert !s.chrome.rail.contains(.File(path.clone())) && s.preview.path == "${s.root}/Notes.md"
+    }
+}
+
+test "a parked Word document is marked when its file changes, and read again only when it has no edits" {
+    let s = fixture("word-editor")
+    let path = s.preview.path.clone()
+    let hash = s.word.doc[0].file.hash.clone()
+    s.word_status()
+    assert s.preview.dirty
+    s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
+    s.changed_on_disk(path,hash)
+    assert s.word.parked.get_view(path) is .Some(d) && !d.file.is_stale
+    s.changed_on_disk(path,"sha256:other")
+    assert s.word.parked.get_view(path) is .Some(d) && d.file.is_stale
+    assert s.unpark(path) && s.word.file.is_stale && s.preview.dirty
+
+    let read = fixture("word")
+    let clean = read.preview.path.clone()
+    read.file_arrived(document("${read.root}/Notes.md",std.bytes.of_str("# Notes"))?)
+    assert read.word.parked.contains(clean)
+    read.changed_on_disk(clean,"sha256:other")
+    assert read.word.parked.is_empty() && !read.chrome.parked.contains(clean)
+}
+
+test "PDFs in several tabs keep their changes and their pages" {
+    provide { std.sys.Host } {
+        let s = fixture("project-files")
+        let desk = PdfDesk {}
+        let (first,second) = ("${s.root}/First.pdf","${s.root}/Second.pdf")
+        s.open_bytes(first,std.bytes.of_str(sample_report()))
+        s.work_on_pdfs(mut desk)
+        assert s.pdf_open() && s.preview.path == first
+        s.pdf_action(.Rotate)
+        s.work_on_pdfs(mut desk)
+        assert s.preview.dirty && s.pdf.doc[0].status.pages[0].width > s.pdf.doc[0].status.pages[0].height
+        s.open_bytes(second,std.bytes.of_str(sample_report()))
+        s.work_on_pdfs(mut desk)
+        assert s.preview.path == second && !s.preview.dirty && s.parked_edits() == first && desk.open.len() == 2
+        s.act(.ViewFile(first.clone()))
+        assert s.preview.path == first && s.preview.dirty && s.pdf.doc[0].status.can_undo
+        // The connection breaks and comes back. The desk still has both.
+        s.restart_pdf()
+        s.work_on_pdfs(mut desk)
+        assert s.preview.dirty
+        s.pdf_action(.Undo)
+        s.work_on_pdfs(mut desk)
+        assert !s.preview.dirty
+        s.act(.Rail(.Close(.File(second.clone()))))
+        s.act(.Rail(.Close(.File(first.clone()))))
+        s.work_on_pdfs(mut desk)
+        assert !s.pdf_open() && s.pdf.parked.is_empty() && desk.open.is_empty() && s.preview.path == ""
+    }
+}

@@ -63,14 +63,14 @@ priv fn State.lock_change(mut s: State, op: str) needs { drawing_fonts.FontFiles
 /// What a person types as a link. A web address can come without its start.
 fn link_address(text: str) -> str {
     if text.starts_with("#") || text.contains("://") || text.starts_with("mailto:") { return text.clone() }
-    if sheet_model.Area.parse(text[after_mark(text)..]).is_some() { return "#$text" }
+    if sheet_model.Area.parse(text[after_sheet_name(text)..]).is_some() { return "#$text" }
     if text.contains("@") && !text.contains(" ") { return "mailto:$text" }
     if text.contains(".") && !text.contains(" ") { return "https://$text" }
     "#$text"
 }
 
 /// The text of a note beside the selected cell.
-fn note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
+fn sheet_note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     if g.drawing.is_some() || !(g.entry is .None) || !(g.drag is .None) { return }
     let .Some(note) = g.note_at(g.picked.at) else { return }
     if note.text == "" && note.talk.is_empty() { return }
@@ -94,7 +94,7 @@ fn note_box(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
 }
 
 /// Where the cells begin in a place such as Notes!A1.
-fn after_mark(place: str) -> u64 { if (try place.rfind("!")) is .Ok(i) { i+1 } else { 0 } }
+fn after_sheet_name(place: str) -> u64 { if (try place.rfind("!")) is .Ok(i) { i+1 } else { 0 } }
 
 /// The question that waits for an answer. Those about an older format stand above the cells instead.
 fn sheet_question(s: State, mut v: ui.View<Msg>, p: Paint) {

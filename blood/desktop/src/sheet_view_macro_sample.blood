@@ -103,23 +103,23 @@ fn at(move c: vba_projects.Control, left: f32, top: f32, width: f32, height: f32
     move c
 }
 
-fn named(name: str, move kind: vba_projects.ControlKind, caption: str = "") -> vba_projects.Control {
+fn sample_part(name: str, move kind: vba_projects.ControlKind, caption: str = "") -> vba_projects.Control {
     let c = vba_projects.Control.new(name,move kind)
     c.caption = caption.clone()
     move c
 }
 
-priv fn label(caption: str, left: f32, top: f32) -> vba_projects.Control { at(named("${caption}Label",.Label,caption),left,top,56.0,14.0) }
+priv fn sample_label(caption: str, left: f32, top: f32) -> vba_projects.Control { at(sample_part("${caption}Label",.Label,caption),left,top,56.0,14.0) }
 
 priv fn marked_choice(caption: str, name: str, move kind: vba_projects.ControlKind, left: f32, top: f32, width: f32, height: f32) -> vba_projects.Control {
-    let c = at(named(name,move kind,caption),left,top,width,height)
+    let c = at(sample_part(name,move kind,caption),left,top,width,height)
     c.value = "0"
     c.look.back_color = .System(15)
     move c
 }
 
 /// A small picture with bars, as the bytes of a .bmp file.
-priv fn bars() -> Vec<u8> {
+priv fn three_bars() -> Vec<u8> {
     let dots: Vec<u8> = []
     // The lowest line comes first.
     for y in 0..48u64 {
@@ -140,48 +140,48 @@ fn number_all(mut controls: Vec<vba_projects.Control>) {
 }
 
 fn sample_form() -> vba_projects.Form {
-    let month = at(named("MonthBox",.ComboBox(vba_projects.List { is_drop_down_list: true, show_drop_button: .Always })),66.0,10.0,90.0,18.0)
+    let month = at(sample_part("MonthBox",.ComboBox(vba_projects.List { is_drop_down_list: true, show_drop_button: .Always })),66.0,10.0,90.0,18.0)
     month.control_tip = "The month that the cost belongs to"
-    let amount = at(named("AmountBox",.TextBox(vba_projects.TextBox {})),66.0,34.0,90.0,18.0)
+    let amount = at(sample_part("AmountBox",.TextBox(vba_projects.TextBox {})),66.0,34.0,90.0,18.0)
     amount.text_align = .Right
-    let how = at(named("OftenFrame",.Frame(vba_projects.Surface {}),"How often"),168.0,4.0,118.0,48.0)
+    let how = at(sample_part("OftenFrame",.Frame(vba_projects.Surface {}),"How often"),168.0,4.0,118.0,48.0)
     how.children = [
         marked_choice("Every month","MonthlyOption",.OptionButton(vba_projects.Choice {}),8.0,8.0,100.0,16.0),
         marked_choice("Once","OnceOption",.OptionButton(vba_projects.Choice {}),8.0,24.0,100.0,16.0),
     ]
-    let first = named("CostPage",.Page(vba_projects.Page {}),"Cost")
+    let first = sample_part("CostPage",.Page(vba_projects.Page {}),"Cost")
     first.children = [
-        label("Month",6.0,13.0), month,
-        label("Amount",6.0,37.0), amount,
-        label("Count",6.0,61.0),
-        at(named("CountBox",.TextBox(vba_projects.TextBox {})),66.0,58.0,40.0,18.0),
-        at(named("CountSpin",.SpinButton(vba_projects.Range.spin_button())),107.0,58.0,14.0,18.0),
-        label("Note",6.0,85.0),
-        at(named("NoteBox",.TextBox(vba_projects.TextBox { is_multi_line: true, enter_makes_line: true })),66.0,82.0,90.0,44.0),
+        sample_label("Month",6.0,13.0), month,
+        sample_label("Amount",6.0,37.0), amount,
+        sample_label("Count",6.0,61.0),
+        at(sample_part("CountBox",.TextBox(vba_projects.TextBox {})),66.0,58.0,40.0,18.0),
+        at(sample_part("CountSpin",.SpinButton(vba_projects.Range.spin_button())),107.0,58.0,14.0,18.0),
+        sample_label("Note",6.0,85.0),
+        at(sample_part("NoteBox",.TextBox(vba_projects.TextBox { is_multi_line: true, enter_makes_line: true })),66.0,82.0,90.0,44.0),
         how,
-        at(named("ItemList",.ListBox(vba_projects.List {})),168.0,58.0,118.0,50.0),
+        at(sample_part("ItemList",.ListBox(vba_projects.List {})),168.0,58.0,118.0,50.0),
         marked_choice("Paid","PaidCheck",.CheckBox(vba_projects.Choice {}),168.0,112.0,60.0,16.0),
     ]
-    let picture = at(named("Chart",.Image(vba_projects.PictureFit { size_mode: .Zoom })),206.0,10.0,80.0,60.0)
-    picture.look.picture = .Some(vba_projects.Picture.new(bars()))
-    let share = at(named("ShareLabel",.Label,"Share: 40%"),6.0,12.0,90.0,14.0)
+    let picture = at(sample_part("Chart",.Image(vba_projects.PictureFit { size_mode: .Zoom })),206.0,10.0,80.0,60.0)
+    picture.look.picture = .Some(vba_projects.Picture.new(three_bars()))
+    let share = at(sample_part("ShareLabel",.Label,"Share: 40%"),6.0,12.0,90.0,14.0)
     share.look.fore_color = .System(8)
-    let second = named("MorePage",.Page(vba_projects.Page {}),"More")
+    let second = sample_part("MorePage",.Page(vba_projects.Page {}),"More")
     second.children = [
         share,
-        at(named("ShareBar",.ScrollBar(vba_projects.Range { max: 100, value: 40, large_change: 10 })),6.0,28.0,180.0,13.0),
+        at(sample_part("ShareBar",.ScrollBar(vba_projects.Range { max: 100, value: 40, large_change: 10 })),6.0,28.0,180.0,13.0),
         marked_choice("Compare","CompareToggle",.ToggleButton(vba_projects.Choice {}),6.0,50.0,70.0,20.0),
-        at(named("TypeBox",.ComboBox(vba_projects.List { show_drop_button: .Always })),84.0,51.0,90.0,18.0),
+        at(sample_part("TypeBox",.ComboBox(vba_projects.List { show_drop_button: .Always })),84.0,51.0,90.0,18.0),
         picture,
-        at(named("Kinds",.TabStrip(vba_projects.TabStrip { tabs: [vba_projects.Tab { name: "Plan", caption: "Plan" },vba_projects.Tab { name: "Actual", caption: "Actual" }], look: vba_projects.TabLook { selected: .Some(0) } })),6.0,78.0,150.0,44.0),
-        at(named("Calendar1",.Unknown("{8E27C92B-1264-101C-8A2F-040224009C02}")),168.0,90.0,118.0,30.0),
+        at(sample_part("Kinds",.TabStrip(vba_projects.TabStrip { tabs: [vba_projects.Tab { name: "Plan", caption: "Plan" },vba_projects.Tab { name: "Actual", caption: "Actual" }], look: vba_projects.TabLook { selected: .Some(0) } })),6.0,78.0,150.0,44.0),
+        at(sample_part("Calendar1",.Unknown("{8E27C92B-1264-101C-8A2F-040224009C02}")),168.0,90.0,118.0,30.0),
     ]
-    let pages = at(named("Pages",.MultiPage(vba_projects.MultiPage { tabs: vba_projects.TabLook { selected: .Some(0) } })),6.0,6.0,298.0,152.0)
+    let pages = at(sample_part("Pages",.MultiPage(vba_projects.MultiPage { tabs: vba_projects.TabLook { selected: .Some(0) } })),6.0,6.0,298.0,152.0)
     pages.children = [first,second]
     let controls: Vec<vba_projects.Control> = [
         pages,
-        at(named("AddButton",.CommandButton(vba_projects.CommandButton { is_default: true }),"Add"),172.0,164.0,62.0,20.0),
-        at(named("CloseButton",.CommandButton(vba_projects.CommandButton { is_cancel: true }),"Close"),240.0,164.0,62.0,20.0),
+        at(sample_part("AddButton",.CommandButton(vba_projects.CommandButton { is_default: true }),"Add"),172.0,164.0,62.0,20.0),
+        at(sample_part("CloseButton",.CommandButton(vba_projects.CommandButton { is_cancel: true }),"Close"),240.0,164.0,62.0,20.0),
     ]
     number_all(mut controls)
     vba_projects.Form { name: "EntryForm", caption: "Add a cost", width: 310.0, height: 190.0, controls }
@@ -319,7 +319,7 @@ priv fn State.pose_code(mut s: State, pose: str) needs { drawing_fonts.FontFiles
         "problem" | "leave" => {
             let wrong = SAMPLE_MACROS.replace("Next at","Next at, then")
             let at = s.sheet.macros.coder.text() is .Some(pane) && pane.text != ""
-            if at { s.sheet.macros.coder.texts.insert("Module1",TextPane { text: wrong, anchor: 0, caret: 0 }) }
+            if at { s.sheet.macros.coder.texts.insert("Module1",EditPane { text: wrong, anchor: 0, caret: 0 }) }
             s.sheet.check_code()
             if pose == "leave" { s.macro_do(.Coder(.Leave(.Close))) }
         }

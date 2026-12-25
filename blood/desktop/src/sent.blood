@@ -1,0 +1,226 @@
+/// A message of the user as it shows: its words with the mentions marked, the document it is about, and the files that went with it.
+namespace desktop
+
+struct Sent {
+    text: str,
+    /// The document of a request that was written beside it.
+    about: str = "",
+    files: Vec<str> = [],
+}
+
+/// Takes the words out of what was sent. Requests about a document come in tags, and the names of files stand in the last lines.
+fn sent_parts(raw: str) -> Sent {
+    let out = Sent { text: raw.trim().clone() }
+    for tag in ["spreadsheet_canvas_request","canvas_request"] {
+        let .Some(found) = tagged(out.text,tag) else { continue }
+        let inner = found.inner
+        if tagged(inner,"assistant_instructions") is .Some(told) { inner = "${inner[..told.start]}${inner[told.end..]}" }
+        out.about = "Canvas"
+        let names: Vec<str> = [tag_text(inner,"title"),tag_text(inner,"file_name"),tag_value(inner,"file","name"),tag_value(inner,"workbook","file_name")]
+        if names.find({ name => name != "" }) is .Some(name) { out.about = name.clone() }
+        let part = tag_text(inner,"selection")
+        if part.starts_with("<") { part = "" }
+        if tagged(inner,"selection") is .Some(chosen) && tag_text(chosen.inner,"value") != "" { part = tag_text(chosen.inner,"value") }
+        let wish = tag_text(inner,"user_request")
+        if wish == "" { wish = tag_text(inner,"instruction") }
+        let parts: Vec<str> = []
+        parts.push(out.text[..found.start].trim().clone())
+        parts.push(if part == "" { "" } else if wish == "" { "“$part”" } else { "“$part”\n" })
+        parts.push(move wish)
+        parts.push(out.text[found.end..].trim().clone())
+        parts = parts.filter { words => words != "" }
+        out.text = std.text.join(parts,"\n")
+    }
+    let edit = "[Canvas Collaborative Edit]"
+    if out.text.starts_with(edit) {
+        if out.about == "" { out.about = "Canvas Edit" }
+        out.text = out.text[edit.len()..].trim().clone()
+    }
+    loop {
+        let from = 0
+        let end = out.text.len()
+        for i in 0..end { if out.text.byte(end-1-i) == '\n' { from = end-i; break } }
+        let line = out.text[from..].trim().clone()
+        if line.starts_with("[") { line = line[1..].clone() }
+        if !line.starts_with("Attached:") || out.files.len() >= 64 { break }
+        let names: Vec<str> = []
+        for name in line[9..].clone().split(",") {
+            let name = name.replace("[","").replace("]","").trim().clone()
+            if name != "" { names.push(shorten(name,255)) }
+        }
+        for name in out.files { names.push(name.clone()) }
+        out.files = move names
+        out.text = out.text[..from].trim().clone()
+    }
+    out
+}
+
+struct Tagged { start: u64, end: u64, inner: str }
+
+/// The first `<tag …>…</tag>`.
+fn tagged(text: str, tag: str) -> Option<Tagged> {
+    let from: u64 = 0
+    loop {
+        let start = text.find_from("<$tag",from) ?? return .None
+        from = start+tag.len()+1
+        if from >= text.len() { return .None }
+        if !(text.byte(from) is '>' | ' ' | '\t' | '\r' | '\n') { continue }
+        let open = text.find_from(">",from) ?? return .None
+        let close = text.find_from("</$tag>",open) ?? return .None
+        return .Some(Tagged { start, end: close+tag.len()+3, inner: text[open+1..close].clone() })
+    }
+}
+
+priv fn tag_text(text: str, tag: str) -> str { if tagged(text,tag) is .Some(t) { untagged(t.inner) } else { "" } }
+
+/// The value of an attribute of the first `<tag …>`.
+priv fn tag_value(text: str, tag: str, name: str) -> str {
+    let start = text.find("<$tag ") ?? return ""
+    let end = text.find_from(">",start) ?? return ""
+    let from = text.find_from(" $name=\"",start) ?? return ""
+    if from >= end { return "" }
+    from += name.len()+3
+    let to = text.find_from("\"",from) ?? return ""
+    untagged(text[from..to].clone())
+}
+
+priv fn untagged(text: str) -> str { text.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"").replace("&apos;","'").replace("&amp;","&").trim().clone() }
+
+/// The names that stand after an @ in the messages, longest first.
+fn State.mention_names(s: State) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in s.extensions.skills { if row.enabled && row.title != "" { names.push(row.title.clone()) } }
+    for row in s.extensions.plugins { if row.enabled && row.title != "" { names.push(row.title.clone()) } }
+    names.sort_by() { a, b => b.len().cmp(a.len()) }
+    names
+}
+
+/// The message with the names of its skills and plugins, as the assistant reads it.
+fn with_mentions(text: str, refs: Vec<Mention>) -> str {
+    let out = ""
+    for m in refs { if !text.contains("@${m.name}") { out.push("@${m.name} ") } }
+    out.push(text)
+    out.trim().clone()
+}
+
+/// Where the mention that begins at an @ ends.
+priv fn mention_end(text: str, at: u64, names: Vec<str>) -> Option<u64> {
+    if at > 0 && !(text.byte(at-1) is ' ' | '\t' | '\n') { return .None }
+    for name in names {
+        let end = at+1+name.len()
+        if end > text.len() || !text.is_char_boundary(end) || !std.text.ascii_lower_str(text[at+1..end].clone()).eq(std.text.ascii_lower_str(name)) { continue }
+        if end < text.len() && word_byte(text.byte(end)) { continue }
+        return .Some(end)
+    }
+    .None
+}
+
+priv fn word_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '_' | '.' }
+
+/// A line of the message. Code between backticks and mentions stand on chips. Other marks stay as they were typed.
+fn sent_spans(text: str, names: Vec<str>) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        let end = at
+        if c == '`' { end = (text.find_from("`",at+1) ?? at) } else if c == '@' { end = mention_end(text,at,names) ?? at }
+        if end <= at+1 { at += 1; continue }
+        if at > from { spans.push(Span { text: text[from..at].clone() }) }
+        if c == '`' { spans.push(Span { text: text[at+1..end].clone(), code: true }); end += 1 }
+        else { spans.push(Span { text: text[at..end].clone(), mention: true }) }
+        from = end
+        at = end
+    }
+    if from < text.len() { spans.push(Span { text: text[from..].clone() }) }
+    spans
+}
+
+fn document_badge(mut v: ui.View<Msg>, p: Paint, name: str) {
+    let q = p.on(p.pressed)
+    v.row("about",ui.Box { w: .Hug, max_w: 232.0, h: .Fixed { pt: 24.0 }, align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0,0.0), style: v.style(ui.Style { bg: .Some(p.pressed), radius: 6.0 }) }) { mut v =>
+        let (picture,_) = file_icon(name)
+        symbol(mut v,"icon",picture,12.0,q.dim)
+        caption(mut v,"name",shorten(name,120),q.text,13.0,1,false)
+    }
+}
+
+const CARD_WIDTH: f32 = 240.0
+
+/// Cards for the files that went with a message, `across` in a row.
+fn sent_files(s: State, mut v: ui.View<Msg>, p: Paint, names: Vec<str>, paths: Vec<str>, width: f32) {
+    let each = std.num.min(CARD_WIDTH,width)
+    let across = std.num.max(1,((width+8.0)/(each+8.0)).to_u64())
+    let n = names.len()
+    for r in 0..(n+across-1)/across {
+        v.row("files-$r",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            for i in r*across..std.num.min(n,(r+1)*across) {
+                let path = if paths.len() == n { paths[i].clone() } else { "" }
+                file_card(s,mut v,p,"file-$i",each,0.0,names[i],path) { mut _v => }
+            }
+        }
+    }
+}
+
+/// A file with its picture, name and kind, and what the caller puts at its end, which is `end` wide.
+@inline
+fn file_card(s: State, mut v: ui.View<Msg>, p: Paint, key: str, width: f32, end: f32, name: str, path: str, tail: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.rim), border_w: 1.0, radius: 10.0 })
+    v.row(key,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 7.0, right: 6.0 }, style }) { mut v =>
+        file_tile(s,mut v,p.on(p.bg),name,path)
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            caption(mut v,"name",cut_name(mut v,name,width-58.0-end),p.text,13.0,2,true)
+            caption(mut v,"kind",file_kind(name),p.dim,13.0,0,true)
+        }
+        tail(mut v)
+    }
+}
+
+/// A long name keeps its ending.
+priv fn cut_name(mut v: ui.View<Msg>, whole: str, room: f32) -> str {
+    let face = font(13.0,2)
+    let name = shorten(whole,120)
+    if v.measure_text(name,face) <= room { return name }
+    let ext = std.path.extension(name) ?? ""
+    if ext == "" || ext.len() > 8 { return name }
+    let to = name.len()-ext.len()-1
+    while to > 0 && v.measure_text("${name[..to]}….$ext",face) > room { to = name.floor_char_boundary(to-1) }
+    "${name[..to].trim()}….$ext"
+}
+
+priv const TILE: f32 = 32.0
+
+priv fn file_tile(s: State, mut v: ui.View<Msg>, p: Paint, name: str, path: str) {
+    if path != "" && s.shots.get(picture_key(path)) is .Some(shot) && shot.state == .Ready && shot.width > 0.0 {
+        let part = std.num.min(TILE/shot.width,TILE/shot.height)
+        let grow = std.num.max(TILE/shot.width,TILE/shot.height)/part
+        v.col("tile",ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, clip_children: true }) }) { mut v =>
+            v.decorative()
+            v.image_styled("image",ui.Size { w: shot.width*part, h: shot.height*part },shot.image,v.style(ui.Style { scale: grow }))
+        }
+        return
+    }
+    let (picture,h) = file_icon(name)
+    let sheet = h == .Good
+    let style = v.style(ui.Style { bg: .Some(if sheet { p.tint(p.green,0.14) } else { p.soft }), radius: 8.0 })
+    v.row("tile",ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, style, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        symbol(mut v,"icon",picture,16.0,if sheet { p.green } else { p.dim })
+    }
+}
+
+fn file_kind(name: str) -> str {
+    let ext = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    if ext == "csv" { return "CSV spreadsheet" }
+    match file_icon(name).0 {
+        "type-image" | "type-drawing" => "Image attachment"
+        "type-pdf" => "PDF document"
+        "type-doc" => "Word document"
+        "type-sheet" => "Spreadsheet"
+        "type-slides" => "Presentation"
+        "type-audio" => "Audio attachment"
+        "type-video" => "Video attachment"
+        _ => "File attachment"
+    }
+}

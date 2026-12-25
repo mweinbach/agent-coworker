@@ -1,0 +1,653 @@
+/// Draws the tree of a program: its frame, the layout, texts and cards. `genui_controls.blood` has what can be used and
+/// `genui_data.blood` tables, code and small charts. Sizes are those of `crates/cowork-desktop/src/views/chat/genui`.
+///
+/// Text needs to know its width, so every element is told how wide it is.
+namespace desktop
+
+/// Where an element stands. A tall one fills the height of its row.
+@derive(Copy)
+struct Room { width: f32, tall: bool = false }
+
+fn Paint.caption_text(p: Paint, ink: ui.Color) -> Type { Type { size: 12.0, height: 16.0, ink } }
+fn Paint.ui_text(p: Paint, ink: ui.Color) -> Type { Type { size: 13.0, height: 18.0, ink } }
+fn Paint.plain_text(p: Paint, ink: ui.Color) -> Type { Type { size: 14.0, height: 20.0, ink } }
+
+fn Hue.ink(h: Hue, p: Paint, usual: ui.Color) -> ui.Color { if h == .Plain { usual } else { hue(p,h) } }
+
+/// The message of an element that calls `handler` with `payload`.
+fn Live.does(b: Live, handler: str, move payload: std.json.Value) -> Msg { .Chat(.Live(.Do { block: b.key.clone(), handler: handler.clone(), payload: move payload })) }
+
+/// The program of a block, or what stands there until it ran.
+fn live_block(s: State, mut v: ui.View<Msg>, p: Paint, key: str, width: f32) {
+    let .Some(i) = s.live.at(key) else { waiting(mut v,p); return }
+    let b = s.live.blocks[i]
+    v.col("live",ui.Box { gap: 8.0 }) { mut v =>
+        if b.view is .Some(top) && !b.empty {
+            node_view(s,mut v,p,b,top,Room { width })
+            if b.error != "" { trouble(s,mut v,p,b,"Something in this view stopped working. This is how it last looked.",width) }
+            else if !b.done { still_writing(mut v,p) }
+        } else if b.error != "" { trouble(s,mut v,p,b,"Couldn’t display this preview.",width) }
+        else if b.view.is_some() && b.done { fault(mut v,p,"empty","This preview is empty.",width) }
+        else { waiting(mut v,p) }
+    }
+}
+
+priv fn waiting(mut v: ui.View<Msg>, p: Paint) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 12.0 })
+    v.row("waiting",ui.Box { style, gap: 8.0, align: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
+        symbol(mut v,"icon","sparkles",14.0,p.accent)
+        caption(mut v,"words","Preparing preview…",p.on(p.soft).dim,13.0,0,false)
+    }
+}
+
+priv fn still_writing(mut v: ui.View<Msg>, p: Paint) {
+    v.row("writing",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        symbol(mut v,"icon","sparkles",12.0,p.accent)
+        caption(mut v,"words","Updating preview…",p.dim,12.0,0,false)
+    }
+}
+
+/// What an element says when it can't be shown.
+fn fault(mut v: ui.View<Msg>, p: Paint, key: str, words: str, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+    v.row(key,ui.Box { style, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("mark",ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => symbol(mut v,"icon","triangle-alert",14.0,p.warning) }
+        set_text(mut v,"words",words,p.ui_text(p.on(p.soft).dim),width-46.0)
+    }
+}
+
+/// An error of the program, which the assistant can be asked to fix.
+priv fn trouble(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, words: str, width: f32) {
+    let q = p.on(p.soft)
+    let mark = "${b.key}:error"
+    v.col("trouble",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("head",ui.Box { gap: 8.0 }) { mut v =>
+            v.row("mark",ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => symbol(mut v,"icon","triangle-alert",14.0,p.warning) }
+            set_text(mut v,"words",words,q.ui_text(q.dim),width-46.0)
+        }
+        v.row("actions",ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            tone_button(mut v,q,"fix","Ask to fix","",.Quiet,.Some(.Chat(.Live(.Fix(b.key.clone())))))
+            tone_button(mut v,q,"details",if b.explained { "Hide details" } else { "Details" },"",.Quiet,.Some(.Chat(.Live(.Explain(b.key.clone())))))
+            if b.explained { copy_chip(mut v,q,"copy","Copy",s.chat.copied == mark,.Chat(.Live(.Press { block: b.key.clone(), press: Press { copy: b.error.clone(), mark: mark.clone() } }))) }
+        }
+        if b.explained {
+            hairline(mut v,"line",q)
+            set_text(mut v,"why",b.error,Type { size: 12.5, height: 18.0, face: ui.FACE_MONO, ink: q.dim },width-24.0)
+        }
+    }
+}
+
+/// An element with what any element can have: a largest width and a share of its strength.
+fn node_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
+    if n.fault != "" { fault(mut v,p,"fault",n.fault,room.width); return }
+    let width = std.num.min(room.width,n.size("maxWidth",room.width,40.0,768.0))
+    let strength = if n.flag("dimmed") { 0.4 } else { n.size("opacity",1.0,0.0,1.0) }
+    if width >= room.width && strength >= 1.0 { node_body(s,mut v,p,b,n,room); return }
+    v.col("part",ui.Box { w: .Fixed { pt: width }, h: if room.tall { .Fill } else { .Hug }, style: v.style(ui.Style { opacity: strength }) }) { mut v => node_body(s,mut v,p,b,n,Room { width, tall: room.tall }) }
+}
+
+priv fn node_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
+    let width = room.width
+    match n.tag {
+        "Stack" => stack_view(s,mut v,p,b,n,room)
+        "Row" => row_view(s,mut v,p,b,n,room,n.space("gap",8.0))
+        "Grid" => grid_view(s,mut v,p,b,n,width)
+        "Card" => card_view(s,mut v,p,b,n,room)
+        "Well" => well_view(s,mut v,p,b,n,room)
+        "Divider" => if n.flag("vertical") { v.rect("line",ui.Box { w: .Fixed { pt: 1.0 }, h: if room.tall { .Fill } else { .Fixed { pt: 20.0 } }, style: fill(mut v,p.hairline) }) } else { hairline(mut v,"line",p) }
+        "Spacer" => spacer(mut v,"space",n.space("size",0.0))
+        "Connector" => connector(mut v,p,n)
+        "Heading" => { flow(s,mut v,p,"heading",n.spans_or("value"),n.type(p),width); v.describe_heading() }
+        "SectionHeader" => section_view(s,mut v,p,b,n,width)
+        "Text" => text_view(s,mut v,p,b,n,room)
+        "Link" => link_view(s,mut v,p,n,width)
+        "Markdown" => prose(s,mut v,p,n.note,0,n.note.len(),inside(width),p.body())
+        "Math" => math_view(s,mut v,p,n,width)
+        "Badge" => badge_view(mut v,p,n)
+        "StatusDot" => status_view(mut v,p,n)
+        "Icon" => if named_icon(n.first(["name","icon"])) is .Some(name) { symbol(mut v,"icon",name,n.size("size",16.0,10.0,48.0),n.tone().ink(p,p.dim)) }
+        "Kbd" => keys_view(mut v,p,n.keys())
+        "Avatar" => avatar(mut v,p,"avatar",(n.first(["name","label"]),n.word("initials")),n.word("status"),n.avatar_size())
+        "AvatarGroup" => avatars(mut v,p,n)
+        "Stat" => stat_view(mut v,p,n,room)
+        "Callout" => callout_view(s,mut v,p,b,n,width)
+        "EmptyState" => empty_view(s,mut v,p,b,n,width)
+        "KeyValue" => pair_view(s,mut v,p,b,n,width)
+        "Progress" => progress_view(mut v,p,n,width)
+        "Gauge" => gauge_view(mut v,p,n)
+        "Donut" => donut_view(mut v,p,n,width)
+        "Sparkline" => sparkline(mut v,p,n.numbers("values"),n.word("kind"),n.tone().ink(p,p.accent),std.num.min(width,n.size("width",width,32.0,768.0)),n.size("height",36.0,14.0,120.0),n.number("target"))
+        "Diff" => changes_view(mut v,p,n,width)
+        "Table" => grid_table(s,mut v,p,b,n,width)
+        "CodeBlock" | "Mermaid" => code_view(s,mut v,p,b,n,width)
+        "Terminal" => terminal_view(s,mut v,p,b,n,width)
+        "Timeline" => timeline_view(mut v,p,b,n,width)
+        "Steps" => steps_view(mut v,p,b,n,width)
+        "Tree" => tree_view(mut v,p,b,n,width)
+        "Chart" => if n.report is .Some(.Chart(figure)) { chart_view(s,mut v,p,figure,"${b.key}#${n.id}",width,200.0,.Some(.Chat(.Live(.Expand(b.key.clone(),n.id))))) }
+        "Svg" => graphic_view(s,mut v,p,n,width)
+        "Image" => if n.report is .Some(.Pictures(list)) { gallery(s,mut v,p,list,width) }
+        "QrCode" => qr_view(s,mut v,p,n)
+        "Spinner" => spinner_view(mut v,p,n)
+        "Skeleton" => skeleton_view(mut v,p,n,width)
+        "Button" => button_view(s,mut v,p,b,n,width)
+        "Checkbox" => check_view(mut v,p,b,n,width)
+        "Switch" => switch_view(mut v,p,b,n,width)
+        "Slider" => slider_view(mut v,p,b,n,width)
+        "RangeSlider" => range_view(mut v,p,b,n,width)
+        "Segmented" => segmented_view(mut v,p,b,n,width)
+        "RadioGroup" => radios_view(mut v,p,b,n,width)
+        "Select" => select_view(s,mut v,p,b,n,width)
+        "Chips" => chips_view(mut v,p,b,n,width)
+        "Rating" => rating_view(mut v,p,b,n)
+        "Calendar" | "DatePicker" => date_view(s,mut v,p,b,n,width)
+        "Stepper" => stepper_view(mut v,p,b,n,width)
+        "Input" | "TextArea" => input_view(mut v,p,b,n,width)
+        "Disclosure" => disclosure_view(s,mut v,p,b,n,width)
+        "Accordion" => accordion_view(s,mut v,p,b,n,width)
+        "FileRow" => file_line(mut v,p,"file",FileRef { path: n.address(), label: n.word("label") },false)
+        "Handoff" => if n.report is .Some(.Handoff(h)) { handoff_card(mut v,p,h,width,.Chat(.Live(.Compare(b.key.clone(),n.id)))) }
+        _ => if n.children.is_empty() && n.spans.is_empty() { fault(mut v,p,"unknown","This element isn’t supported.",width) } else { inner_view(s,mut v,p,b,n,8.0,width) }
+    }
+}
+
+/// Room inside or between: a name or a number.
+fn Node.space(n: Node, key: str, usual: f32) -> f32 {
+    match n.word(key) { "none" => 0.0, "xs" => 4.0, "sm" => 8.0, "md" => 12.0, "lg" => 16.0, "xl" => 24.0, _ => n.size(key,usual,0.0,48.0) }
+}
+
+fn Node.spans_or(n: Node, key: str) -> Vec<Span> { let text = n.word(key); if text == "" { n.spans.clone() } else { [Span { text }] } }
+
+/// How a text or a heading is set.
+fn Node.type(n: Node, p: Paint) -> Type {
+    if n.tag == "Heading" {
+        let level = n.size("level",match n.raw { "h1" => 1.0, "h3" => 3.0, "h4" | "h5" | "h6" => 4.0, _ => 2.0 },1.0,4.0)
+        if level < 1.5 { return Type { size: 32.0, height: 40.0, face: FACE_DISPLAY, ink: p.text } }
+        if level < 2.5 { return Type { size: 17.0, height: 24.0, face: ui.FACE_MEDIUM, ink: p.text } }
+        if level < 3.5 { return Type { size: 15.0, height: 20.0, face: ui.FACE_MEDIUM, ink: p.text } }
+        return Type { size: 12.0, height: 16.0, face: ui.FACE_MEDIUM, ink: p.text }
+    }
+    let ink = if n.word("tone") != "" { n.tone_word().ink(p,p.dim) } else if n.flag("muted") { p.dim } else if n.flag("faint") { p.faint } else { p.text }
+    let t = match n.word("size") {
+        "xs" => p.caption_text(ink), "sm" => p.ui_text(ink), "lg" => Type { height: 24.0, ink }
+        "xl" => Type { size: 22.0, height: 28.0, face: ui.FACE_SEMIBOLD, ink }
+        "2xl" => Type { size: 28.0, height: 34.0, face: ui.FACE_SEMIBOLD, ink }
+        _ => if n.raw == "small" { p.ui_text(ink) } else { p.plain_text(ink) }
+    }
+    match n.word("weight") { "medium" => t.face = ui.FACE_MEDIUM, "semibold" | "bold" => t.face = ui.FACE_SEMIBOLD, "normal" | "regular" => t.face = 0, _ => if n.raw is "strong" | "b" { t.face = ui.FACE_SEMIBOLD } }
+    if n.flag("mono") { t.face = ui.FACE_MONO }
+    t
+}
+
+priv fn Node.tone_word(n: Node) -> Hue { tone_named(n.word("tone")) }
+
+/// How wide an element is by itself. Nothing for one that takes all that there is.
+fn natural(mut v: ui.View<Msg>, p: Paint, s: State, n: Node) -> Option<f32> {
+    let w: f32 = match n.tag {
+        "Text" | "Heading" => if n.children.is_empty() { natural_width(mut v,n.spans,n.type(p))+1.0 } else { return row_width(mut v,p,s,n,4.0) }
+        "Row" => return row_width(mut v,p,s,n,n.space("gap",8.0))
+        "Stack" => {
+            if n.has("surface") { return .None }
+            let most: f32 = if n.spans.is_empty() { 0.0 } else { natural_width(mut v,n.spans,p.plain_text(p.text))+1.0 }
+            for child in n.children { most = std.num.max(most,natural(mut v,p,s,child) ?? return .None) }
+            most+2.0*n.space("padding",0.0)
+        }
+        "Link" => natural_width(mut v,n.link_spans(),p.plain_text(p.text))+16.0
+        "Badge" => badge_width(mut v,n)
+        "StatusDot" => 9.0+if n.word("label") == "" { 0.0 } else { 8.0+v.measure_text(n.word("label"),font(13.0,0)) }
+        "Icon" => n.size("size",16.0,10.0,48.0)
+        "Kbd" => { let sum: f32 = 0.0; for key in n.keys() { sum += key_width(mut v,key)+3.0 }; sum }
+        "Avatar" => n.avatar_size()
+        "AvatarGroup" => n.people_width()
+        "Gauge" => std.num.max(n.size("size",72.0,28.0,180.0),v.measure_text(n.word("label"),font(12.0,0))+2.0)
+        "Sparkline" => if n.has("width") { n.size("width",96.0,24.0,768.0) } else { return .None }
+        "Button" => button_width(mut v,n)
+        "Checkbox" => if n.word("description") == "" { 26.0+v.measure_text(n.option_label("Option"),font(14.0,0)) } else { return .None }
+        "Switch" => 46.0+v.measure_text(n.option_label("Toggle"),font(14.0,0))
+        "Stepper" => if n.word("label") == "" { 130.0 } else { return .None }
+        "Segmented" => segments_width(mut v,n)
+        "Chips" => chips_width(mut v,n)
+        "Rating" => rating_width(mut v,n)
+        "Select" => 200.0
+        "Calendar" => 248.0
+        "DatePicker" => if n.flag("inline") { 248.0 } else { 188.0 }
+        "Svg" => if s.shots.get(n.shot) is .Some(shot) && shot.width > 0.0 { std.num.min(768.0,n.size("width",shot.width,16.0,768.0)) } else { return .None }
+        "QrCode" => n.size("size",148.0,64.0,320.0)
+        "Connector" => connector_width(mut v,n) ?? return .None
+        "Divider" => if n.flag("vertical") { 1.0 } else { return .None }
+        "Spacer" => n.space("size",0.0)
+        "Spinner" => 18.0+if n.word("label") == "" { 0.0 } else { 8.0+v.measure_text(n.word("label"),font(13.0,0)) }
+        "Skeleton" => if n.has("width") { n.size("width",120.0,8.0,768.0) } else { return .None }
+        _ => return .None
+    }
+    .Some(std.num.min(std.num.max(w,n.size("minWidth",0.0,0.0,768.0)),n.size("maxWidth",4096.0,40.0,768.0)))
+}
+
+priv fn row_width(mut v: ui.View<Msg>, p: Paint, s: State, n: Node, gap: f32) -> Option<f32> {
+    let sum: f32 = 0.0
+    for child in n.children { if child.grows() > 0.0 { return .None }; sum += (natural(mut v,p,s,child) ?? return .None)+gap }
+    .Some(std.num.max(0.0,sum-gap)+2.0*n.space("padding",0.0)+if n.spans.is_empty() { 0.0 } else { natural_width(mut v,n.spans,p.plain_text(p.text))+1.0 })
+}
+
+/// Its share of the room that is left in a row.
+priv fn Node.grows(n: Node) -> f32 {
+    if n.tag == "Spacer" && !n.has("size") { return 1.0 }
+    if n.flag("grow") { 1.0 } else { n.size("grow",0.0,0.1,4.0) }
+}
+
+/// The words or the elements inside, below each other.
+fn inner_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, gap: f32, width: f32) {
+    if n.children.is_empty() { if !n.spans.is_empty() { flow(s,mut v,p,"words",n.spans,p.plain_text(p.text),width) }; return }
+    let side = match n.word("align") { "start" => ui.Align.Start, "center" => ui.Align.Center, "end" => ui.Align.End, _ => {
+        v.col("items",ui.Box { gap }) { mut v => for i in 0..n.children.len() { v.col_ix(i,ui.Box {}) { mut v => node_view(s,mut v,p,b,n.children[i],Room { width }) } } }
+        return
+    } }
+    v.col("items",ui.Box { gap, align: side }) { mut v =>
+        for i in 0..n.children.len() {
+            let own = std.num.min(width,natural(mut v,p,s,n.children[i]) ?? width)
+            v.col_ix(i,ui.Box { w: .Fixed { pt: own } }) { mut v => node_view(s,mut v,p,b,n.children[i],Room { width: own }) }
+        }
+    }
+}
+
+priv fn stack_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
+    let kind = n.word("surface")
+    let card = kind is "card" | "panel"
+    let q = if card { p.on(p.bg) } else if kind is "well" | "soft" { p.on(p.soft) } else { p }
+    let pad = n.space("padding",if card { 16.0 } else if kind is "well" | "soft" { 12.0 } else { 0.0 })
+    let style = if card { card_style(mut v,p) } else if kind is "well" | "soft" { v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }) } else { ui.StyleId.none() }
+    let press = n.press()
+    v.col("stack",ui.Box { style, pad: ui.Insets.all(pad), h: if room.tall { .Fill } else { .Hug }, justify: if n.word("justify") == "center" { .Center } else if n.word("justify") == "end" { .End } else { .Start } }) { mut v =>
+        if press != "" { v.on_click(b.does(press,.Null)) }
+        inner_view(s,mut v,q,b,n,n.space("gap",12.0),room.width-2.0*pad)
+    }
+    if press != "" { v.describe(0u8,"") }
+}
+
+/// Elements side by side. What doesn't fit goes to the next line, and what is left goes to those that can grow.
+priv fn row_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room, gap: f32) {
+    let pad = n.space("padding",0.0)
+    let width = room.width-2.0*pad
+    let press = n.press()
+    if n.children.is_empty() { flow(s,mut v,p,"words",n.spans,p.plain_text(p.text),width); return }
+    let wide: Vec<f32> = []
+    let grow: Vec<f32> = []
+    for child in n.children {
+        let own = natural(mut v,p,s,child)
+        wide.push(std.num.min(width,own ?? std.num.max(160.0,child.size("minWidth",0.0,0.0,768.0))))
+        grow.push(if own.is_none() && !child.has("grow") { 1.0 } else { child.grows() })
+    }
+    let rows: Vec<(u64,u64)> = if n.flag("wrap",true) { wrap_rows(wide,width+0.5,gap) } else { [(0,wide.len())] }
+    let align = match n.word("align") { "start" | "stretch" => ui.Align.Start, "end" => ui.Align.End, _ => ui.Align.Center }
+    let tall = n.word("align") == "stretch"
+    v.col("rows",ui.Box { gap, pad: ui.Insets.all(pad) }) { mut v =>
+        if press != "" { v.on_click(b.does(press,.Null)) }
+        for r in 0..rows.len() {
+            let (from,to) = rows[r]
+            let gaps = gap*(to-from-1).to_f32()
+            let line = wide.slice(from,to)
+            let taken = gaps
+            let shares: f32 = 0.0
+            for i in from..to { taken += wide[i]; shares += grow[i] }
+            if taken > width { fit_columns(mut line,std.num.max(8.0,width-gaps)) }
+            else if shares > 0.0 { for i in from..to { line[i-from] += (width-taken)*grow[i]/shares } }
+            let justify = match n.word("justify") { "center" => ui.Justify.Center, "end" => ui.Justify.End, "between" => ui.Justify.SpaceBetween, "around" | "evenly" => ui.Justify.SpaceAround, _ => ui.Justify.Start }
+            v.row_ix(r,ui.Box { gap, align, justify }) { mut v =>
+                for i in from..to {
+                    v.col_ix(i,ui.Box { w: .Fixed { pt: line[i-from] }, h: if tall { .Fill } else { .Hug } }) { mut v => node_view(s,mut v,p,b,n.children[i],Room { width: line[i-from], tall }) }
+                }
+            }
+        }
+    }
+    if press != "" { v.describe(0u8,"") }
+}
+
+/// Columns of the same width. There are fewer in a narrow chat.
+priv fn grid_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let count = n.children.len()
+    if count == 0 { return }
+    let gap = n.space("gap",12.0)
+    let asked = n.size(if n.has("cols") { "cols" } else { "columns" },0.0,1.0,6.0).to_u64()
+    let least = n.size("minColWidth",match asked { 0 => 190.0, 1 => 80.0, 2 => 220.0, 3 => 176.0, 4 => 140.0, _ => 100.0 },80.0,480.0)
+    let fit = std.num.max(1,((width+gap)/(least+gap)).to_u64())
+    let columns = std.num.max(1,std.num.min(fit,if asked > 0 { std.num.min(asked,count) } else { count }))
+    let each = (width-gap*(columns-1).to_f32())/columns.to_f32()
+    v.col("grid",ui.Box { gap }) { mut v =>
+        for r in 0..(count+columns-1)/columns {
+            v.row_ix(r,ui.Box { gap }) { mut v =>
+                for i in r*columns..std.num.min(count,(r+1)*columns) {
+                    v.col_ix(i,ui.Box { w: .Fixed { pt: each }, h: .Fill }) { mut v => node_view(s,mut v,p,b,n.children[i],Room { width: each, tall: true }) }
+                }
+            }
+        }
+    }
+}
+
+/// A badge at the end of a line. Without a tone it is grey.
+fn tag(mut v: ui.View<Msg>, p: Paint, n: Node, usual: Hue = .Plain) {
+    let word = n.word("badge")
+    if word == "" { return }
+    let tone = n.first(["badgeTone","badgeVariant"])
+    badge(mut v,p,"badge",word,if tone == "" { usual } else { tone_named(tone) })
+}
+
+priv fn card_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
+    let (title,about,mark) = (n.word("title"),n.word("subtitle"),n.first(["accent","tone"]))
+    let h = if mark == "" { Hue.Plain } else { named_hue(mark) }
+    let picture = named_icon(n.word("icon")) ?? if mark == "" { "" } else { hue_icon(h) }
+    let folds = n.flag("collapsible")
+    let open = !folds || n.flag("open",true)
+    let full = open && (!n.note.is_empty() || !n.children.is_empty() || !n.spans.is_empty())
+    let headed = title != "" || about != "" || n.word("badge") != "" || picture != "" || folds
+    let press = n.press()
+    let toggle = if n.handler("onToggle") == "" { n.handler("onChange") } else { n.handler("onToggle") }
+    let edge = if n.flag("active") { hue(p,if h == .Plain { .Accent } else { h }) } else if n.flag("dashed") { p.edge_strong } else { p.edge }
+    let q = p.on(p.bg)
+    let pad = n.space("padding",16.0)
+    let style = v.style(ui.Style { bg: .Some(p.bg), radius: 12.0, border: .Some(edge), border_w: if n.flag("active") { 1.5 } else { 1.0 }, hover_bg: if press == "" { .None } else { .Some(q.hover) }, clip_children: folds })
+    v.col("card",ui.Box { style, h: if room.tall { .Fill } else { .Hug } }) { mut v =>
+        if press != "" { v.on_click(b.does(press,.Null)) }
+        if headed {
+            let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if folds { .Some(q.hover) } else { .None } })
+            v.row("head",ui.Box { style: hover, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+                if folds { v.on_click(b.does(toggle,.Bool { value: !open })) }
+                if picture != "" { hue_tile(mut v,q,"tile",picture,h) }
+                v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                    if title != "" { passage(mut v,"title",title,Type { size: 15.0, height: 20.0, face: ui.FACE_MEDIUM, ink: q.text }); v.describe_heading() }
+                    if about != "" { passage(mut v,"about",about,q.ui_text(q.dim)) }
+                }
+                tag(mut v,q,n,h)
+                if folds { symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },16.0,q.dim) }
+            }
+            if folds { v.describe(if open { ui.EXPANDED } else { 0u8 },"") }
+            if full { hairline(mut v,"line",q) }
+        }
+        if full {
+            v.col("body",ui.Box { gap: n.space("gap",12.0), pad: ui.Insets.all(pad) }) { mut v =>
+                if !n.note.is_empty() { prose(s,mut v,q,n.note,0,n.note.len(),inside(room.width-2.0*pad),q.body()) }
+                inner_view(s,mut v,q,b,n,n.space("gap",12.0),room.width-2.0*pad)
+            }
+        }
+    }
+    if press != "" { v.describe(0u8,"") }
+}
+
+priv fn well_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
+    let title = n.first(["title","label"])
+    let active = n.flag("active")
+    let tone = n.word("tone")
+    let h: Hue = if tone != "" { tone_named(tone) } else if active { .Accent } else { .Plain }
+    let ground = if h != .Plain { p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 }) } else if n.word("surface") is "panel" | "card" { p.bg } else { p.soft }
+    let q = p.on(ground)
+    let press = n.press()
+    let framed = n.flag("border",active || n.flag("dashed")) || press != ""
+    let edge = if active { hue(p,h) } else if h != .Plain { q.tint(hue(p,h),0.4) } else if n.flag("dashed") { p.edge_strong } else { p.edge }
+    let pad = n.space("padding",12.0)
+    let style = v.style(ui.Style { bg: .Some(ground), radius: 8.0, border: if framed { .Some(edge) } else { .None }, border_w: if !framed { 0.0 } else if active { 1.5 } else { 1.0 }, hover_bg: if press == "" { .None } else { .Some(q.hover) } })
+    v.col("well",ui.Box { style, gap: 8.0, pad: ui.Insets.all(pad), h: if room.tall { .Fill } else { .Hug } }) { mut v =>
+        if press != "" { v.on_click(b.does(press,.Null)) }
+        if title != "" { passage(mut v,"title",title,Type { size: 12.0, height: 16.0, face: ui.FACE_SEMIBOLD, ink: h.ink(p,q.dim) }) }
+        inner_view(s,mut v,q,b,n,n.space("gap",8.0),room.width-2.0*pad)
+    }
+    if press != "" { v.describe(0u8,"") }
+}
+
+priv fn Node.pointing(n: Node) -> (bool,bool,bool) {
+    let (across,start,end) = match n.first(["direction","dir"]) {
+        "right" | "horizontal" | "row" => (true,false,true), "left" => (true,true,false), "both" | "lr" | "rl" | "both-x" => (true,true,true)
+        "up" => (false,true,false), "tb" | "ud" | "both-y" => (false,true,true), _ => (false,false,true)
+    }
+    let heads = n.flag("arrow",true)
+    (across,heads && (start || n.flag("bidirectional")),heads && (end || n.flag("bidirectional")))
+}
+
+priv fn Node.reach(n: Node) -> f32 { n.size(if n.has("length") { "length" } else { "size" },if n.word("label") == "" { 28.0 } else { 18.0 },10.0,160.0) }
+
+priv fn connector_width(mut v: ui.View<Msg>, n: Node) -> Option<f32> {
+    let (across,_,_) = n.pointing()
+    let pill = if n.word("label") == "" { 0.0 } else { v.measure_text(n.word("label"),font(12.0,0))+19.0 }
+    if across { .Some(if pill == 0.0 { n.reach() } else { 2.0*n.reach()+pill }) } else { .None }
+}
+
+/// A line from one card to the next, with a word on it.
+priv fn connector(mut v: ui.View<Msg>, p: Paint, n: Node) {
+    let (across,start,end) = n.pointing()
+    let h = n.tone_word()
+    let ink = h.ink(p,p.edge_strong)
+    let label = n.word("label")
+    let dashed = n.flag("dashed")
+    let line = n.reach()
+    if across {
+        v.row("connector",ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v => connector_parts(mut v,p,(across,start,end),line,dashed,ink,label,h) }
+        return
+    }
+    v.col("connector",ui.Box { align: .Center }) { mut v => connector_parts(mut v,p,(across,start,end),line,dashed,ink,label,h) }
+}
+
+priv fn connector_parts(mut v: ui.View<Msg>, p: Paint, to: (bool,bool,bool), line: f32, dashed: bool, ink: ui.Color, label: str, h: Hue) {
+    let (across,start,end) = to
+    arrow(mut v,"from",across,line,start,end && label == "",dashed,ink)
+    if label == "" { return }
+    let style = v.style(ui.Style { bg: .Some(p.bg), radius: 6.0, border: .Some(if h == .Plain { p.edge } else { p.tint(ink,0.35) }), border_w: 1.0 })
+    v.row("pill",ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, style, align: .Center, pad: ui.Insets.xy(8.0,0.0) }) { mut v => caption(mut v,"word",label,h.ink(p,p.dim),12.0,0,false) }
+    arrow(mut v,"to",across,line,false,end,dashed,ink)
+}
+
+priv fn turned(across: bool, x: f32, y: f32) -> ui.canvas.Pt { if across { ui.canvas.Pt.new(x,7.0+y) } else { ui.canvas.Pt.new(7.0+y,x) } }
+
+priv fn arrow(mut v: ui.View<Msg>, key: str, across: bool, line: f32, start: bool, end: bool, dashed: bool, ink: ui.Color) {
+    v.canvas_static(key,if across { ui.Size { w: line, h: 14.0 } } else { ui.Size { w: 14.0, h: line } }) { mut c =>
+        let from: f32 = if start { 4.5 } else { 0.0 }
+        let to = if end { line-4.5 } else { line }
+        if to > from+0.5 { c.line(turned(across,from,0.0),turned(across,to,0.0),if dashed { ui.canvas.StrokeStyle { ink, width: 1.5, caps: ui.CAP_DASH, dash_period: 7.0, dash_duty: 0.57 } } else { ui.canvas.StrokeStyle { ink, width: 1.5 } }) }
+        if start { c.tri_solid(turned(across,0.0,0.0),turned(across,5.5,-4.0),turned(across,5.5,4.0),ink,0) }
+        if end { c.tri_solid(turned(across,line,0.0),turned(across,line-5.5,-4.0),turned(across,line-5.5,4.0),ink,0) }
+    }
+    v.decorative()
+}
+
+priv fn section_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let about = n.first(["description","subtitle"])
+    v.row("section",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+            passage(mut v,"title",n.first(["title","label"]),Type { size: 15.0, height: 20.0, face: ui.FACE_MEDIUM, ink: p.text })
+            v.describe_heading()
+            if about != "" { passage(mut v,"about",about,p.ui_text(p.dim)) }
+        }
+        if n.children.is_empty() { tag(mut v,p,n) } else {
+            for i in 0..n.children.len() {
+                let own = std.num.min(width/2.0,natural(mut v,p,s,n.children[i]) ?? 120.0)
+                v.col_ix(i,ui.Box { w: .Fixed { pt: own } }) { mut v => node_view(s,mut v,p,b,n.children[i],Room { width: own }) }
+            }
+        }
+    }
+}
+
+priv fn text_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, room: Room) {
+    if !n.children.is_empty() { row_view(s,mut v,p,b,n,room,4.0); return }
+    let t = n.type(p)
+    if !n.flag("wrap",true) { caption(mut v,"text",n.text(),t.ink,t.size,t.face,true); return }
+    match n.word("align") {
+        "center" => cell_text(s,mut v,p,n.spans,.Center,t,room.width)
+        "end" | "right" => cell_text(s,mut v,p,n.spans,.Right,t,room.width)
+        _ => flow(s,mut v,p,"text",n.spans,t,room.width)
+    }
+}
+
+/// The words of a link, or its address.
+priv fn Node.link_spans(n: Node) -> Vec<Span> {
+    let to = n.address()
+    let words = n.first(["label","value"])
+    let text = if words != "" { words } else { n.text().trim() }
+    [Span { text: if text == "" { if to == "" { "Link" } else { to.clone() } } else { text }, link: to }]
+}
+
+priv fn link_view(s: State, mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    let spans = n.link_spans()
+    let wide = std.num.min(width-16.0,natural_width(mut v,spans,p.plain_text(p.text))+1.0)
+    v.row("link",ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.col("words",ui.Box { w: .Fixed { pt: wide } }) { mut v => flow(s,mut v,p,"text",spans,p.plain_text(p.text),wide) }
+        if spans[0].link.starts_with("https://") { symbol(mut v,"icon","external-link",11.0,p.accent) }
+    }
+}
+
+priv fn math_view(s: State, mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    if n.note.is_empty() { return }
+    if n.note[0].kind is .Math { display_equation(s,mut v,p,n.note[0].body,p.body(),width) } else { flow(s,mut v,p,"formula",n.note[0].spans,p.body(),width) }
+}
+
+priv fn Node.badge_word(n: Node) -> str {
+    let word = n.first(["label","value"])
+    if word == "" { word = n.text().trim() }
+    if n.word("count") != "" { word = if word == "" { n.word("count") } else { "$word ${n.word("count")}" } }
+    word
+}
+
+priv fn badge_width(mut v: ui.View<Msg>, n: Node) -> f32 {
+    15.0+v.measure_text(n.badge_word(),font(12.0,1))+if named_icon(n.word("icon")).is_some() { 16.0 } else if n.flag("dot") { 11.0 } else { 0.0 }
+}
+
+priv fn badge_view(mut v: ui.View<Msg>, p: Paint, n: Node) {
+    let h = tone_named(n.first(["tone","variant"]))
+    let ink = hue(p,h)
+    let style = v.style(ui.Style { bg: .Some(if h == .Plain { p.soft } else { p.tint(ink,0.12) }), radius: 6.0 })
+    v.row("badge",ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, style, align: .Center, gap: 4.0, pad: ui.Insets.xy(7.0,0.0) }) { mut v =>
+        if named_icon(n.word("icon")) is .Some(name) { symbol(mut v,"icon",name,12.0,ink) } else if n.flag("dot") { dot(mut v,p,"dot",h) }
+        caption(mut v,"word",n.badge_word(),ink,12.0,1,false)
+    }
+}
+
+priv fn status_view(mut v: ui.View<Msg>, p: Paint, n: Node) {
+    let size = n.size("size",7.0,5.0,14.0)
+    let h = tone_named(n.first(["tone","status"]))
+    v.row("status",ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.rect("dot",ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: v.style(ui.Style { bg: .Some(hue(p,h)), corners: .Circle }) })
+        if n.word("label") != "" { caption(mut v,"label",n.word("label"),p.text,13.0,0,true) }
+    }
+}
+
+priv fn stat_view(mut v: ui.View<Msg>, p: Paint, n: Node, room: Room) {
+    let q = p.on(p.soft)
+    let (label,hint) = (n.word("label"),n.first(["hint","delta"]))
+    let number = if n.word("value") == "" { "—" } else { n.word("value") }
+    let h = n.tone_word()
+    let picture = named_icon(n.word("icon")) ?? ""
+    let ink = if hint == "" { h.ink(p,q.text) } else { q.text }
+    let points = n.numbers("sparkline")
+    let width = room.width-32.0
+    v.col("stat",ui.Box { h: if room.tall { .Fill } else { .Hug }, gap: 3.0, style: v.style(ui.Style { bg: .Some(p.soft), radius: 12.0 }), pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        if label != "" || picture != "" {
+            v.row("head",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                set_text(mut v,"label",label,Type { size: 12.0, height: 16.0, face: ui.FACE_MEDIUM, ink: q.dim },width-if picture == "" { 0.0 } else { 22.0 })
+                if picture != "" { symbol(mut v,"icon",picture,16.0,h.ink(p,q.dim)) }
+            }
+        }
+        set_text(mut v,"value",number,if number.len() > 14 { Type { size: 17.0, height: 24.0, face: ui.FACE_MEDIUM, ink } } else { Type { size: 24.0, height: 30.0, face: ui.FACE_SEMIBOLD, ink } },width)
+        if hint != "" { set_text(mut v,"hint",hint,q.caption_text(if h is .Plain | .Accent { q.dim } else { hue(p,h) }),width) }
+        if !points.is_empty() { spacer(mut v,"room",1.0); sparkline(mut v,q,points,"area",h.ink(p,p.accent),width,26.0,.None) }
+    }
+}
+
+priv fn callout_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let kind = std.text.ascii_lower_str(n.first(["kind","tone"]))
+    let h = if kind == "" { Hue.Info } else { named_hue(kind) }
+    let ink = hue(p,h)
+    let ground = p.tint(ink,if p.dark { 0.115 } else { 0.075 })
+    let q = p.on(ground)
+    let inner = width-60.0
+    v.row("callout",ui.Box { style: v.style(ui.Style { bg: .Some(ground), radius: 12.0, border: .Some(q.tint(ink,0.18)), border_w: 1.0 }), gap: 10.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        v.row("mark",ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => symbol(mut v,"icon",if kind is "tip" | "idea" { "lightbulb" } else { hue_icon(h) },18.0,ink) }
+        v.col("words",ui.Box { gap: 4.0 }) { mut v =>
+            if n.word("title") != "" { set_text(mut v,"title",n.word("title"),Type { size: 15.0, height: 20.0, face: ui.FACE_MEDIUM, ink: q.text },inner) }
+            if !n.note.is_empty() { prose(s,mut v,q,n.note,0,n.note.len(),inside(inner),q.body()) }
+            if !n.children.is_empty() || n.first(["body","message","text"]) != "" { inner_view(s,mut v,q,b,n,8.0,inner) }
+        }
+    }
+}
+
+priv fn empty_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let title = n.word("title")
+    let about = n.first(["subtitle","description","message"])
+    v.col("empty",ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0,24.0) }) { mut v =>
+        symbol(mut v,"icon",named_icon(n.word("icon")) ?? "sparkles",24.0,p.faint)
+        caption(mut v,"title",if title == "" { "Nothing here yet" } else { title },p.text,15.0,1,false)
+        if about != "" { v.row("words",ui.Box { max_w: 420.0 }) { mut v => cell_text(s,mut v,p,[Span { text: about }],.Center,p.ui_text(p.dim),std.num.min(420.0,width-32.0)) } }
+        if !n.children.is_empty() { v.row("actions",ui.Box { justify: .Center, gap: 8.0 }) { mut v =>
+            for i in 0..n.children.len() {
+                let own = std.num.min(width-32.0,natural(mut v,p,s,n.children[i]) ?? width-32.0)
+                v.col_ix(i,ui.Box { w: .Fixed { pt: own } }) { mut v => node_view(s,mut v,p,b,n.children[i],Room { width: own }) }
+            }
+        } }
+    }
+}
+
+/// A name at the left and its value at the right.
+priv fn pair_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let value = n.word("value")
+    let t = Type { face: ui.FACE_MEDIUM, ..p.plain_text(n.tone_word().ink(p,p.text)) }
+    let side = if value != "" { std.num.min(width*0.65,v.measure_text(value,font(14.0,1))+1.0) }
+        else if n.children.is_empty() { if n.spans.is_empty() { 0.0 } else { std.num.min(width*0.65,natural_width(mut v,n.spans,t)+1.0) } }
+        else { std.num.min(width*0.65,row_width(mut v,p,s,n,8.0) ?? width*0.65) }
+    let left = width-side-12.0
+    v.row("pair",ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0,4.0) }) { mut v =>
+        v.col("words",ui.Box { gap: 2.0, w: .Fixed { pt: left } }) { mut v =>
+            set_text(mut v,"label",n.word("label"),p.plain_text(p.dim),left)
+            if n.word("hint") != "" { set_text(mut v,"hint",n.word("hint"),p.caption_text(p.faint),left) }
+        }
+        v.col("value",ui.Box { w: .Fixed { pt: side } }) { mut v =>
+            if value != "" { cell_text(s,mut v,p,[Span { text: value }],.Right,t,side) }
+            else if n.children.is_empty() { flow(s,mut v,p,"words",n.spans,t,side) }
+            else { row_view(s,mut v,p,b,n,Room { width: side },8.0) }
+        }
+    }
+}
+
+/// The Lucide name for a word that programs use, as in Rust's `named_icon`.
+fn named_icon(name: str) -> Option<str> {
+    let found = match std.text.ascii_lower_str(name.trim()) {
+        "info" | "help" => "info"
+        "check" | "done" | "ok" | "tick" => "check"
+        "check-circle" | "success" => "circle-check"
+        "warning" | "warn" | "alert" => "triangle-alert"
+        "error" | "danger" | "x" | "x-circle" | "close" | "fail" => "circle-x"
+        "shield" | "security" => "shield-alert"
+        "sparkles" | "ai" | "magic" => "sparkles"
+        "search" | "scan" => "scan-search"
+        "folder" | "dir" => "folder"
+        "file" | "doc" | "document" => "file-text"
+        "file-plus" | "new-file" => "file-plus"
+        "spreadsheet" | "table" | "sheet" | "csv" => "file-spreadsheet"
+        "terminal" | "code" | "command" | "shell" | "cli" => "terminal"
+        "clock" | "time" | "history" | "schedule" => "clock"
+        "lock" | "private" | "key" => "lock"
+        "globe" | "web" | "network" | "world" => "globe"
+        "link" | "external" => "external-link"
+        "lightbulb" | "bulb" | "idea" | "tip" => "lightbulb"
+        "book" | "docs" | "guide" => "book-open"
+        "compass" | "explore" | "map" => "compass"
+        "checklist" | "tasks" | "todo" => "list-checks"
+        "wrench" | "tool" | "tools" | "settings" | "build" => "wrench"
+        "image" | "photo" | "picture" => "image"
+        "audio" | "music" | "sound" => "file-audio"
+        "video" | "film" | "media" => "file-video"
+        "message" | "chat" | "comment" => "message-square"
+        "pencil" | "edit" | "write" => "pencil"
+        "save" | "download" => "save"
+        "copy" | "clipboard" => "copy"
+        "paperclip" | "attach" => "paperclip"
+        "grid" | "layout" | "compare" => "grid-2x2"
+        "list" => "list"
+        "list-ordered" => "list-ordered"
+        "signal" | "chart" | "bars" | "metrics" => "chart-column"
+        "arrow-up" | "up" => "arrow-up"
+        "arrow-down" | "down" => "arrow-down"
+        "chevron-right" => "chevron-right"
+        "chevron-down" => "chevron-down"
+        "rotate" | "undo" | "refresh" | "retry" => "rotate-ccw"
+        "pending" | "dashed" => "circle-dashed"
+        "maximize" | "expand" => "maximize-2"
+        "minimize" | "collapse" => "minimize-2"
+        _ => return .None
+    }
+    .Some(found.clone())
+}

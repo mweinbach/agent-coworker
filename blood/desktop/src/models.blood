@@ -1,0 +1,230 @@
+/// The model of a chat and how hard it thinks, chosen in the pop-ups of the composer.
+namespace desktop
+
+struct Picker {
+    query: ui.TextField = ui.TextField {},
+    /// Only this provider's models show.
+    provider: str = "",
+    /// The place in `State.choices` that Enter takes.
+    chosen: u64 = 0,
+    /// The server does not report the effort of a saved chat, so the choices are kept here by chat.
+    efforts: std.BTreeMap<str,str> = std.BTreeMap.new(),
+    next_effort: str = "",
+}
+
+enum ModelAction { Open, Provider(str), Use(u64), Move(bool), Take, Effort(str), Step(bool) }
+
+const EFFORTS: [str; 9] = ["none","minimal","light","low","medium","high","xhigh","max","dynamic"]
+const MAX_KEPT_EFFORTS: u64 = 64
+
+fn State.model_action(mut s: State, move action: ModelAction) {
+    match move action {
+        .Open => {
+            s.picker.query.set("")
+            s.picker.provider = ""
+            let rows = s.model_rows()
+            s.picker.chosen = s.model_at() ?? if rows.is_empty() { 0 } else { rows[0] }
+        }
+        .Provider(id) => { s.picker.provider = move id; s.picker.query.set(""); s.first_model() }
+        .Use(i) => { s.popup = Popup {}; s.act(.UseModel(i)) }
+        .Move(down) => {
+            let rows = s.model_rows()
+            let n = rows.len()
+            for i in 0..n { if rows[i] == s.picker.chosen { s.picker.chosen = rows[if down { (i+1) % n } else { (i+n-1) % n }]; return } }
+            s.first_model()
+        }
+        .Take => if s.model_rows().contains(s.picker.chosen) { let at = s.picker.chosen; s.model_action(.Use(at)) }
+        .Effort(level) => s.set_effort(level)
+        .Step(up) => {
+            let (levels,now) = (s.efforts(),s.effort())
+            for i in 0..levels.len() {
+                if levels[i] != now { continue }
+                if up && i+1 < levels.len() { s.set_effort(levels[i+1].clone()) }
+                if !up && i > 0 { s.set_effort(levels[i-1].clone()) }
+                return
+            }
+        }
+    }
+}
+
+fn State.first_model(mut s: State) {
+    let rows = s.model_rows()
+    if !rows.contains(s.picker.chosen) { s.picker.chosen = if rows.is_empty() { 0 } else { rows[0] } }
+}
+
+/// The models of connected providers that match the search. A search looks at every provider.
+fn State.model_rows(s: State) -> Vec<u64> {
+    let query = s.picker.query.value.lower()
+    let ready: Vec<str> = []
+    for provider in s.providers { if provider.ready { ready.push(provider.id.clone()) } }
+    let rows: Vec<u64> = []
+    for i in 0..s.choices.len() {
+        let m = s.choices[i]
+        if !ready.contains(m.provider) { continue }
+        if query.trim_view().is_empty() {
+            if s.picker.provider == "" || s.picker.provider == m.provider { rows.push(i) }
+            continue
+        }
+        let words = "${s.provider_name(m.provider)} ${m.provider} ${m.label} ${m.id}".lower()
+        let all = true
+        for word in query.split(" ") { all = all && words.contains(word) }
+        if all { rows.push(i) }
+    }
+    rows
+}
+
+fn State.provider_name(s: State, id: str) -> str {
+    for provider in s.providers { if provider.id == id && provider.name != "" { return provider.name.clone() } }
+    id.clone()
+}
+
+/// Where the model of this chat is in the catalogue.
+fn State.model_at(s: State) -> Option<u64> {
+    for i in 0..s.choices.len() { if s.choices[i].id == s.model && (s.provider == "" || s.provider == s.choices[i].provider) { return .Some(i) } }
+    .None
+}
+
+fn State.model_label(s: State) -> str {
+    if s.model_at() is .Some(i) { s.choices[i].label.clone() } else { s.model.clone() }
+}
+
+/// How hard the model of this chat can think, from least to most. Empty when it can't be set.
+fn State.efforts(s: State) -> Vec<str> {
+    let .Some(i) = s.model_at() else { return [] }
+    if !s.choices[i].reasons { return [] }
+    if s.choices[i].efforts.is_empty() { return ["low","medium","high"] }
+    s.choices[i].efforts.clone()
+}
+
+fn State.effort(s: State) -> str {
+    let levels = s.efforts()
+    if levels.is_empty() { return "" }
+    let wanted = if s.active == "" { s.picker.next_effort.clone() } else { s.picker.efforts.get_cloned(s.active) ?? "" }
+    let usual = if s.model_at() is .Some(i) { s.choices[i].effort.clone() } else { "" }
+    for level in [wanted,usual,"medium"] { if levels.contains(level) { return level.clone() } }
+    levels[0].clone()
+}
+
+priv fn State.set_effort(mut s: State, level: str) {
+    if s.running != "" || s.waiting || s.starting || !s.efforts().contains(level) || s.effort() == level { return }
+    if s.active != "" {
+        if !s.send_effort(level,"effort") { return }
+        s.keep_effort(level)
+    }
+    // The next chat starts with what was chosen last.
+    s.picker.next_effort = level.clone()
+    s.effects.push(.Remember)
+}
+
+fn State.keep_effort(mut s: State, level: str) {
+    if s.picker.efforts.len() >= MAX_KEPT_EFFORTS && !s.picker.efforts.contains(s.active) { s.picker.efforts.clear() }
+    s.picker.efforts.insert(s.active.clone(),level.clone())
+}
+
+fn State.send_effort(mut s: State, level: str, why: str) -> bool {
+    let options = match s.provider {
+        "google" => if level is "none" | "dynamic" { loose.object([]) } else { loose.object([("thinkingConfig",loose.object([("thinkingLevel",loose.text(level))]))]) }
+        "anthropic" => loose.object([("effort",loose.text(level))])
+        _ => loose.object([("reasoningEffort",loose.text(level))])
+    }
+    let config = loose.object([("providerOptions",loose.object([(s.provider.clone(),options)]))])
+    let thread = s.active.clone()
+    s.issue("cowork/session/config/set",loose.object([("threadId",loose.text(thread)),("config",config)]),thread,why)
+}
+
+/// A new chat gets the chosen effort before its first turn. Returns false when there is nothing to set.
+fn State.start_with_effort(mut s: State) -> bool {
+    let level = s.picker.next_effort.clone()
+    if level == "" || !s.efforts().contains(level) { return false }
+    if !s.send_effort(level,FIRST_TURN) { return false }
+    s.keep_effort(level)
+    s.starting = true
+    true
+}
+
+/// Marks the setting that the first turn of a chat waits for.
+const FIRST_TURN: str = "first"
+
+/// Whether a model can think, the steps that it offers, and the usual one.
+fn efforts_of(entry: std.json.Value) -> (bool,Vec<str>,str) {
+    let thinking = get(entry,"reasoning")
+    let listed = if thinking.is_null() { strings(entry,"reasoningEfforts",EFFORTS.len()) } else { strings(thinking,"availableEfforts",EFFORTS.len()) }
+    let efforts: Vec<str> = []
+    for level in listed { if known_effort(level) && !efforts.contains(level) { efforts.push(level.clone()) } }
+    let on = get(entry,"supportsReasoning").as_bool() ?? (!thinking.is_null() || !efforts.is_empty())
+    (on,efforts,string(thinking,"defaultEffort").trim())
+}
+
+fn Picker.saved(k: Picker) -> std.json.Value {
+    let chats: Vec<(str,std.json.Value)> = []
+    k.efforts.for_each { chat,level => chats.push((chat.clone(),loose.text(level))) }
+    loose.object([("next",loose.text(k.next_effort)),("chats",loose.object(chats))])
+}
+
+fn Picker.restore(mut k: Picker, saved: std.json.Value) {
+    k.next_effort = shorten(string(saved,"next"),32)
+    let .Object { keys, values } = get(saved,"chats") else { return }
+    for i in 0..keys.len() {
+        if k.efforts.len() >= MAX_KEPT_EFFORTS || keys[i].len() > 1024 { return }
+        if values[i].as_str() is .Some(word) && known_effort(word) { k.efforts.insert(keys[i].clone(),word.clone()) }
+    }
+}
+
+/// The name of an effort, in full and for a slider with many stops.
+fn effort_words(level: str) -> (str,str) {
+    match level {
+        "none" => ("None","Off")
+        "minimal" => ("Minimal","Min")
+        "light" => ("Light","Light")
+        "low" => ("Low","Low")
+        "medium" => ("Medium","Med")
+        "high" => ("High","High")
+        "xhigh" => ("Extra high","XHigh")
+        "max" => ("Max","Max")
+        "dynamic" => ("Dynamic","Auto")
+        _ => (level.clone(),level.clone())
+    }
+}
+
+fn effort_about(level: str) -> str {
+    match level {
+        "none" => "No extended thinking"
+        "minimal" => "Fastest responses"
+        "light" => "Light, fast reasoning"
+        "low" => "Quick, light reasoning"
+        "medium" => "Balanced speed and depth"
+        "high" => "Thorough multi-step analysis"
+        "xhigh" => "Deepest verification"
+        "max" => "Maximum thinking budget"
+        "dynamic" => "Adapts to task complexity"
+        _ => "Adjusts reasoning depth"
+    }
+}
+
+priv fn known_effort(level: str) -> bool {
+    for one in EFFORTS { if one == level { return true } }
+    false
+}
+
+test "a new chat gets the chosen effort before its first turn, and a later change is saved for that chat" {
+    let s = State { link: .Open, launch: "x", tools: true, active: "a", provider: "anthropic", model: "claude-opus-4-8" }
+    s.models(std.json.Value.parse(DEMO_MODELS)?)
+    s.act(.Text { input: .FindModel, value: "claude 4.5" })
+    assert s.model_rows().len() == 2 && s.effort() == "high"
+    s.picker.next_effort = "max"
+    assert s.start_with_effort() && s.starting
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("cowork/session/config/set") && frame.contains(r#""providerOptions":{"anthropic":{"effort":"max"}}"#)
+    // Without its result there is no turn yet.
+    assert s.effects.len() == 1
+    s.starting = false
+    s.effects.clear()
+    s.act(.Model(.Step(false)))
+    assert s.effort() == "high" && s.effects.len() == 2
+    let kept = s.picker.saved()
+    let back = Picker {}
+    back.restore(kept)
+    assert back.next_effort == "high" && back.efforts.get_cloned("a") == .Some("high")
+    s.model = "claude-haiku-4-5"
+    assert s.efforts().is_empty() && !s.start_with_effort()
+}

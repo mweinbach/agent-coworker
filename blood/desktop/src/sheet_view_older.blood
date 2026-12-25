@@ -12,7 +12,7 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     if g.ask == .KeepMacros {
         older_question(mut v,p,"This file has macros. Should the new file keep them? They run only when you start one or turn them on.") { mut v =>
             small_primary(mut v,p,"yes","Keep macros (.${new_kind(g,true)})",true,.Sheet(.Answer(true)))
-            small_button(mut v,p,"other","Leave out macros (.${new_kind(g,false)})",true,.Sheet(.Do(.LeaveMacros)))
+            sheet_small_button(mut v,p,"other","Leave out macros (.${new_kind(g,false)})",true,.Sheet(.Do(.LeaveMacros)))
             small_quiet(mut v,p,"no","Cancel",.Sheet(.Answer(false)))
         }
         return
@@ -20,8 +20,8 @@ fn older_notice(g: SheetView, mut v: ui.View<Msg>, p: Paint) {
     if g.ask == .Leave {
         let usable = !g.save.busy
         older_question(mut v,p,"Save your changes before leaving?") { mut v =>
-            small_button(mut v,p,"no","Keep editing",usable,.Sheet(.Answer(false)))
-            small_button(mut v,p,"other","Discard",usable,.Sheet(.Do(.Discard)),.Danger)
+            sheet_small_button(mut v,p,"no","Keep editing",usable,.Sheet(.Answer(false)))
+            sheet_small_button(mut v,p,"other","Discard",usable,.Sheet(.Do(.Discard)),.Danger)
             small_primary(mut v,p,"yes","Save changes",usable,.Sheet(.Answer(true)))
         }
         return

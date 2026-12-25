@@ -39,8 +39,6 @@ enum SheetAction {
     Pivot(PivotDo),
     /// Gives the focus to what waits for it, which is drawn by now.
     FocusNow,
-    /// Sees to it that `FocusNow` comes after the next picture.
-    FocusSoon,
     StopOpening,
     /// Percent more, less, or 0 for the usual size.
     Zoom(i32),
@@ -79,7 +77,7 @@ fn sheet_input(move e: ui.InputEvent, busy: bool) -> ui.Reply<Msg> {
 }
 
 /// Which keys the grid takes from the text field that has the focus.
-fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: Typing) -> ui.Reply<Msg> {
+fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: CellTyping) -> ui.Reply<Msg> {
     if mods.opt { return .Pass }
     let command = mods.cmd || mods.ctrl
     let used = if command {
@@ -106,7 +104,7 @@ fn sheet_key(key: ui.KeyIn, mods: ui.Mods, entry: Typing) -> ui.Reply<Msg> {
 /// Does something in the editor from its window, and gives the focus to where typing goes on.
 fn State.sheet_update(mut s: State, move action: SheetAction, mut cmds: ui.Cmds<Msg>) needs { drawing_fonts.FontFiles } {
     let now = action is .FocusNow
-    if !(action is .Focused(_) | .FocusNow | .FocusSoon) { s.popup = Popup {} }
+    if !(action is .Focused(_) | .FocusNow) { s.popup = Popup {} }
     s.sheet_action(move action)
     if !s.sheet.focus_on.is_empty() {
         // A field that only now appears can't take the focus before it is drawn.
@@ -131,7 +129,7 @@ fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fo
     if action is .StopOpening { s.cancel_opening(); return }
     if !s.sheet.is_open() { return }
     // The grid gives the focus back to the formula bar, but not to a field that isn't its own.
-    s.sheet.refocus = !(action is .Focused(_) | .FindText(_) | .ReplaceText(_) | .TabName(_) | .RenameTab(_) | .Move { .. } | .Wheel { .. } | .ChartText { .. } | .AnswerText(_) | .FilterText(_) | .Filter(_) | .MoreTabs(_) | .FocusNow | .FocusSoon | .Pivot(.Text { .. }) | .Pivot(.Query(_)) | .Pivot(.Answer { .. }) | .Pivot(.Check(_)) | .Pivot(.Place(_)) | .Pivot(.Mark(_)) | .Pivot(.MarkAll(_)) | .Pivot(.Menu { .. }) | .Pivot(.Submit) | .Macro(_) | .Do(.Find) | .Do(.FindNext) | .Do(.FindBack) | .Do(.Replace) | .Do(.ReplaceAll))
+    s.sheet.refocus = !(action is .Focused(_) | .FindText(_) | .ReplaceText(_) | .TabName(_) | .RenameTab(_) | .Move { .. } | .Wheel { .. } | .ChartText { .. } | .AnswerText(_) | .FilterText(_) | .Filter(_) | .MoreTabs(_) | .FocusNow | .Pivot(.Text { .. }) | .Pivot(.Query(_)) | .Pivot(.Answer { .. }) | .Pivot(.Check(_)) | .Pivot(.Place(_)) | .Pivot(.Mark(_)) | .Pivot(.MarkAll(_)) | .Pivot(.Menu { .. }) | .Pivot(.Submit) | .Macro(_) | .Do(.Find) | .Do(.FindNext) | .Do(.FindBack) | .Do(.Replace) | .Do(.ReplaceAll))
     match move action {
         .Down { x, y, right, clicks, mods } => s.sheet_down(x,y,right,clicks,mods)
         .Move { x, y } => { s.sheet.pointer = (x,y); s.sheet.drag_to(x,y) }
@@ -195,7 +193,7 @@ fn State.sheet_action(mut s: State, move action: SheetAction) needs { drawing_fo
         .Filter(what) => s.filter_do(what)
         .Pivot(what) => s.pivot_do(move what)
         .Zoom(by) => s.sheet.set_zoom(if by == 100-s.preview.zoom { 1.0 } else { s.sheet.zoom+by.to_f64()/100.0 })
-        .FocusNow | .FocusSoon | .StopOpening => {}
+        .FocusNow | .StopOpening => {}
         .FilterText(change) => { let _ = s.sheet.filter.text.apply_change(change) }
         .Colors(what) => s.popup = Popup { key: "sheet-colors", at: ui.Rect.new(s.sheet.corner.0+s.sheet.size.w-SWATCHES_WIDE-60.0,s.sheet.corner.1-50.0,0.0,0.0), card: if what is .Fill { .SheetFill } else { .SheetInk }, width: SWATCHES_WIDE }
     }
@@ -497,7 +495,7 @@ priv fn SheetView.turn_reference(mut v: SheetView) {
     for r in references(v.field.value) {
         if caret < r.from || caret > r.to { continue }
         let text = v.field.value[r.from..r.to].clone()
-        let split = after_mark(text)
+        let split = after_sheet_name(text)
         let cells = text[split..].clone()
         let first = cells.split(":")[0].clone()
         let col_fixed = first.starts_with("$")

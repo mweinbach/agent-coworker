@@ -1,0 +1,91 @@
+namespace desktop
+
+/// The newest request with this method.
+priv fn State.sent(s: State, method: str) -> str {
+    let id = ""
+    s.pending.for_each() { key, p => if p.method == method { id = key.clone() } }
+    id
+}
+
+/// Answers that request. False without one.
+priv fn State.answer(mut s: State, method: str, v: std.json.Value) -> bool {
+    let .Some(p) = s.pending.remove(s.sent(method)) else { return false }
+    s.result(p,v)
+    true
+}
+
+priv fn transcript_of(id: str, items: str) -> std.json.Value {
+    let turns = std.json.Value.parse("[{\"id\":\"h\",\"status\":\"inProgress\",\"items\":[$items]}]") ?? .Null
+    loose.object([("journalTailSeq",number(7)),("thread",loose.object([("id",loose.text(id)),("turns",turns)]))])
+}
+
+priv const FOUND: str = r#"{"id":"q","type":"userMessage","content":[{"type":"text","text":"Look at the settings."}]},{"id":"r","type":"toolCall","toolName":"read","state":"completed","args":{"path":"src/mod.rs"},"result":{"content":"mod usage;"}},{"id":"a","type":"agentMessage","text":"```rust\nlet row = 1;\n```"}"#
+
+test "a step opens the helper that it started, whose rows and buttons work beside those of the chat" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("trace-live")
+        s.link = .Open
+        let d = ChatWindow.new(mut s)
+        assert d.press(mut s,"Running subagent Migrate shell views to primitives")
+        assert s.chrome.tab == RailTab.Agent { id: "sub-shell-1", name: "Migrate shell views to primitives" }
+        assert d.says("migrating one area") && d.says("Loading activity")
+        // An answer about another thread shows nothing of it.
+        assert s.answer("thread/read",transcript_of("other",FOUND))
+        assert s.helper[0].feed.rows.is_empty() && s.helper[0].error == "The transcript is unavailable."
+        s.ask_helper()
+        assert s.answer("thread/read",transcript_of("sub-shell-1",FOUND))
+        assert s.sent("thread/resume") != ""
+        d.show(mut s)
+        assert !d.says("Loading activity") && !d.says("unavailable")
+        let rows = s.feed.rows.len()
+        assert d.press(mut s,"Read mod.rs") && !d.says("\"src/mod.rs")
+        s.act(.Chat(.Step(HELPER+1)))
+        d.show(mut s)
+        assert d.says("\"src/mod.rs")
+        s.act(.Chat(.Step(HELPER+1)))
+        d.show(mut s)
+        assert d.press(mut s,"Copy")
+        assert s.copy_request == .Some("let row = 1;") && s.feed.rows.len() == rows
+        // A mark of the helper opens the page that the helper cites.
+        s.helper[0].feed.rows[2].pages = [Source { title: "Settings guide", host: "example.org", urls: ["https://example.org/guide"] }]
+        s.act(.Popup(.Open(Popup { key: "$HELPER_CALL${CITED}2:0", at: ui.Rect.new(900.0,180.0,60.0,18.0), card: .Cited, width: CITED_WIDTH })))
+        d.show(mut s)
+        assert d.says("Settings guide")
+        s.act(.Popup(.Close))
+        // News goes to the thread that it is about.
+        let news = std.json.Value.parse(r#"{"threadId":"sub-shell-1","turnId":"h","itemId":"b","delta":"All moved."}"#) ?? .Null
+        s.event("item/agentMessage/delta",news)
+        assert s.helper[0].feed.rows[3].text == "All moved." && s.feed.rows.len() == rows
+        s.act(.Rail(.Close(s.chrome.tab.clone())))
+        assert s.helper.is_empty() && !s.chrome.rail.any({ t => t is .Agent { .. } })
+        assert s.sent("thread/unsubscribe") != ""
+    }
+}
+
+test "another chat closes the helper of the one before, and a late answer does nothing" {
+    let s = fixture("trace-live")
+    s.link = .Open
+    s.act(.Rail(.Agent("sub-settings-1")))
+    s.act(.Rail(.Agent("sub-shell-1")))
+    assert s.helper.len() == 1 && s.chrome.rail.filter({ t => t is .Agent { .. } }).len() == 1
+    assert s.answer("thread/read",transcript_of("sub-settings-1",FOUND)) && s.helper[0].feed.rows.is_empty()
+    let other = s.chats.find({ c => c.id != s.active })
+    let .Some(other) = other else { assert false; return }
+    s.act(.Chat(.Group(HELPER+99999)))
+    s.running = ""
+    s.select(other.id)
+    assert s.helper.is_empty() && !(s.chrome.tab is .Agent { .. })
+    s.act(.Chat(.Group(HELPER+1)))
+    s.act(.Rail(.Agent("")))
+    assert s.helper.is_empty()
+}
+
+test "a report of a helper reads as text, whatever is in it" {
+    let words = helper_words("Done.<agent_report>{\"status\":\"blocked\",\"summary\":\"No key.\\nAsk for one.\",\"filesChanged\":[\"a.md\"],\"filesRead\":[1,2]}</agent_report>")
+    assert words.contains("**Report to main agent** · blocked\n\n> No key.\n> Ask for one.")
+    assert words.contains("**Files changed:** `a.md`") && words.contains("**Files read:** 2 files") && !words.contains("agent_report")
+    assert helper_words("<workflow_result>\"All good\"</workflow_result>").trim() == "All good"
+    assert helper_words("<workflow_result>{\"a\":1}</workflow_result>").contains("```json")
+    assert helper_words("<agent_report>oops</agent_report>").contains("```text\noops")
+    assert helper_words("<agent_report>never closed") == "<agent_report>never closed"
+}

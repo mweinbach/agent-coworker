@@ -1,13 +1,13 @@
-/// Keep summaries of recently opened root chats only. The desktop connects to
-/// one project at a time. Never retain the feed, pricing catalog or turn log.
+/// Keeps summaries of the root chats that were opened in this window, from every project. Never the feed, the
+/// price list or the log of turns.
 namespace desktop
 
-const USAGE_CHATS: u64 = 16
+const USAGE_CHATS: u64 = 128
 const USAGE_MODELS: u64 = 32
 const BUDGET_METHOD: str = "cowork/session/usageBudget/set"
 
 @derive(Copy,Eq)
-enum UsageTab { Providers, Models, Chats, Project }
+enum UsageTab { Overview, Sessions, Models, Workspaces }
 
 @derive(Copy,Eq)
 enum UsageSource { Session, Model, Turn }
@@ -24,6 +24,9 @@ struct UsageCount {
 struct UsageModel { provider: str, model: str, count: UsageCount }
 struct ChatUsage {
     id: str, title: str, count: UsageCount,
+    /// Its project, with the name that people know, and the model that it uses.
+    folder: str = "", place: str = "", model: str = "",
+    last: Option<UsageCount> = .None,
     models: Vec<UsageModel> = [],
     incomplete: bool = false,
 }
@@ -32,8 +35,7 @@ struct UsageBook {
     recent: Vec<ChatUsage> = [],
     current: Option<UsageCount> = .None,
     last: Option<UsageCount> = .None,
-    tab: UsageTab = .Providers,
-    page: u64 = 0,
+    tab: UsageTab = .Overview,
     status: Option<protocol.BudgetStatus> = .None,
     editor: BudgetEditor = BudgetEditor {},
     root_chat: bool = false,
@@ -115,6 +117,9 @@ priv fn usage_name(v: std.json.Value, field: str) -> Option<str> {
 struct UsageRow {
     label: str, detail: str = "", totals: UsageCount = UsageCount {},
     sessions: u64 = 0, last_session: u64 = 0,
+    /// The models of a provider.
+    names: Vec<str> = [],
+    last: Option<UsageCount> = .None,
 }
 
 struct UsageReport {
@@ -123,6 +128,7 @@ struct UsageReport {
     providers: Vec<UsageRow> = [],
     models: Vec<UsageRow> = [],
     chats: Vec<UsageRow> = [],
+    places: Vec<UsageRow> = [],
     incomplete: bool = false,
 }
 
@@ -153,20 +159,25 @@ fn State.usage_report(s: State) -> UsageReport {
     let key = usage_key(s.launch)
     let providers: std.SecureMap<str,u64> = std.SecureMap.with_key(key)
     let models: std.SecureMap<str,u64> = std.SecureMap.with_key(key)
+    let places: std.SecureMap<str,u64> = std.SecureMap.with_key(key)
     for chat in s.usage.recent {
         out.sessions += 1
         out.totals.add(chat.count)
         out.incomplete = out.incomplete || chat.incomplete
-        out.chats.push(UsageRow { label: chat.title.clone(), detail: "Chat total", totals: chat.count.clone(), sessions: 1 })
+        out.chats.push(UsageRow { label: chat.title.clone(), detail: chat.model.clone(), totals: chat.count.clone(), last: chat.last.clone(), sessions: 1 })
+        add_group(mut out.places,mut places,chat.folder,chat.place,"",chat.count,out.sessions)
         for m in chat.models {
             let group = "${m.provider.len()}:${m.provider}${m.model}"
             add_group(mut out.providers,mut providers,m.provider,m.provider,"",m.count,out.sessions)
+            let row = providers.get_cloned_str(m.provider) ?? 0
+            if !out.providers[row].names.contains(m.model) { out.providers[row].names.push(m.model.clone()) }
             add_group(mut out.models,mut models,group,m.model,m.provider,m.count,out.sessions)
         }
     }
     rank_usage(mut out.providers)
     rank_usage(mut out.models)
     rank_usage(mut out.chats)
+    rank_usage(mut out.places)
     move out
 }
 

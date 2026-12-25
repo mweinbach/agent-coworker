@@ -14,6 +14,12 @@ fn UsageBook.forget(mut u: UsageBook, id: str) {
     }
 }
 
+/// The last turn arrives on its own.
+fn UsageBook.keep_last(mut u: UsageBook, id: str) {
+    let last = u.last.clone()
+    for chat in mut u.recent { if chat.id == id { chat.last = last.clone() } }
+}
+
 fn UsageBook.cache(mut u: UsageBook, move row: ChatUsage) {
     u.current = .Some(row.count.clone())
     u.forget(row.id)
@@ -79,6 +85,7 @@ fn State.usage_snapshot(mut s: State, response: std.json.Value, revision: str = 
     if snapshot.get_view("lastTurnUsage") is .Some(last) && last.get_view("usage") is .Some(turn) {
         s.usage.last = usage_numbers(turn,.Turn)
     }
+    s.usage.keep_last(s.active)
 }
 
 fn UsageBook.unavailable(mut u: UsageBook) {
@@ -87,6 +94,10 @@ fn UsageBook.unavailable(mut u: UsageBook) {
 
 fn State.accept_usage(mut s: State, v: std.json.Value) -> bool {
     let .Some(row) = usage_summary(v,s.active,s.title) else { return false }
+    row.folder = if s.one_off { "" } else { s.root.clone() }
+    row.place = s.workspace_label()
+    row.model = s.model.clone()
+    row.last = s.usage.last.clone()
     let .Some(b) = budget_of(v) else { return false }
     // Live updates and journal hydration can describe the same chat
     // at different instants. Never let an older frame lift a confirmed stop.
@@ -123,6 +134,7 @@ fn State.usage_event(mut s: State, method: str, p: std.json.Value) {
             if id == "" || id.len() > 1024 || (s.running != "" && s.running != id) { return }
             let .Some(v) = p.get_view("usage") else { return }
             s.usage.last = usage_numbers(v,.Turn)
+            s.usage.keep_last(s.active)
         }
         "cowork/session/usage" => {
             let .Some(v) = p.get_view("usage") else { s.usage.unavailable(); return }

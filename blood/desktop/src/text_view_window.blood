@@ -1,0 +1,221 @@
+/// Where the text preview meets the window and the server: the size of its pane, how wide letters are, and pictures.
+namespace desktop
+
+/// Pictures that stay in the window's memory, and requests at the same time.
+priv const TEXT_SHOTS: u64 = 48
+priv const TEXT_ASKS: u64 = 4
+const TEXT_SHOT_SIDE: u64 = 2048
+const SHOT_METHOD: str = "fs/document-picture"
+
+/// A picture of a document. Its size stays known when it leaves the memory.
+struct TextShot {
+    w: f32 = 0.0, h: f32 = 0.0,
+    image: ui.ImageId = ui.ImageId.none(),
+    pixels: Option<image.Image> = .None,
+    is_asked: bool = false, is_failed: bool = false,
+    /// The turn that needed it last.
+    seen: u64 = 0,
+}
+
+struct TextShots {
+    known: std.BTreeMap<str,TextShot> = std.BTreeMap.new(),
+    unused: Vec<ui.ImageId> = [],
+    turn: u64 = 0,
+}
+
+/// A picture that was read, no larger than the window can use, and its real size.
+struct ShownPicture { image: image.Image, w: f32, h: f32 }
+
+fn State.text_waits(s: State) -> bool { s.text_open() || s.preview.kind is .Picture || !s.shots_of_text.unused.is_empty() }
+
+/// Whether the text needs more turns soon.
+fn State.text_is_busy(s: State) -> bool { s.text_open() && s.preview.text.waits() }
+
+/// Reads how large the pane is.
+fn State.text_measure(mut s: State, w: ui.Scene<Msg>) {
+    if s.text_open() {
+        if w.rect_of(text_root(s).child("text")) is .Some(pane) && (pane.w != s.preview.text.pane.w || pane.h != s.preview.text.pane.h) {
+            s.preview.text.pane = ui.Size { w: pane.w, h: pane.h }
+            s.preview.text.is_drawn = false
+        }
+    } else if s.preview.kind is .Picture { if w.rect_of(picture_root(s).child("picture")) is .Some(pane) { s.preview.look.pane = ui.Size { w: pane.w, h: pane.h } } }
+}
+
+/// One turn for the open text. True if the window has to be drawn again.
+fn State.text_in_window(mut s: State, mut win: ui.Window, w: ui.Scene<Msg>) -> bool needs { ui.WindowHost } {
+    for id in std.mem.take(mut s.shots_of_text.unused) { win.release_image(id) }
+    let before = s.preview.look.pane
+    s.word.window = w.slab.v.vp().w
+    s.text_measure(w)
+    if s.preview.kind is .Picture { return s.preview.look.pane.w != before.w || s.preview.look.pane.h != before.h }
+    if !s.text_open() { return false }
+    if s.preview.text.link > 0 { let _ = win.set_cursor(.Pointer) }
+    let is_changed = s.upload_shots(mut win)
+    if s.preview.text.widths.window != win.host_handle() {
+        s.preview.text.widths = TextWidths { window: win.host_handle() }
+        s.preview.text.break_anew()
+    }
+    if s.text_turn() { is_changed = true }
+    is_changed
+}
+
+/// Lays out, does what waited, and asks for the pictures near the view.
+fn State.text_turn(mut s: State) -> bool needs { ui.WindowHost } {
+    let follow: Option<Msg> = .None
+    let root = s.root.clone()
+    let t = std.mem.replace(mut s.preview.text,TextPane {})
+    let is_changed = t.turn(s.preview.zoom,s.shots_of_text.known,root,mut follow)
+    s.preview.text = move t
+    s.ask_shots()
+    if move follow is .Some(msg) { s.act(move msg); return true }
+    is_changed
+}
+
+priv fn State.ask_shots(mut s: State) {
+    let t: view TextPane = s.preview.text
+    if !t.read.is_markdown { return }
+    let (top,bottom) = (t.top-t.pane.h.to_f64(),t.top+2.0*t.pane.h.to_f64())
+    let near: Vec<u64> = []
+    for shape in t.layout.shapes { if shape.kind is .Picture(part) && shape.top < bottom && shape.top+shape.h.to_f64() > top { near.push(part) } }
+    let i = t.layout.first_row(top)
+    while i < t.layout.rows.len() && t.layout.rows[i].top < bottom { let part = t.layout.rows[i].part; if t.read.parts[part].kind is .Picture { near.push(part) }; i += 1 }
+    let sources: Vec<(str,str)> = []
+    for part in near { let source = t.read.parts[part].source.clone(); sources.push((picture_place(t.folder,source),source)) }
+    s.shots_of_text.turn += 1
+    for (place,source) in sources { s.ask_shot(place,source) }
+}
+
+priv fn State.ask_shot(mut s: State, place: str, source: str) {
+    if place == "" { return }
+    let shot = s.shots_of_text.known.remove(place) ?? TextShot {}
+    shot.seen = s.shots_of_text.turn
+    if shot.image.is_none() && shot.pixels.is_none() && !shot.is_failed && !shot.is_asked {
+        if source.starts_with("data:") {
+            shot.is_asked = true
+            if data_address(source) is .Some(bytes) { s.work.push(.TextPicture { place: place.clone(), bytes: move bytes }) } else { shot.is_failed = true }
+        } else if !allowed(s.root,place) { shot.is_failed = true }
+        else if s.link == .Open && !s.reconnect && s.shots_on_their_way() < TEXT_ASKS && s.pending.len() < 48 {
+            shot.is_asked = true
+            let encoded = ""
+            std.url.encode_component(mut encoded,place)
+            s.serial += 1
+            let id = "desktop-file-${s.serial}"
+            s.pending.insert(id.clone(),Pending { method: SHOT_METHOD.clone(), value: place.clone(), stamp: s.serial })
+            s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_FILE}" })
+        }
+    }
+    s.shots_of_text.known.insert(place.clone(),move shot)
+}
+
+priv fn State.shots_on_their_way(s: State) -> u64 {
+    let n: u64 = 0
+    for id in s.pending.keys_cloned() { if s.pending.get_view(id) is .Some(q) && q.method == SHOT_METHOD { n += 1 } }
+    n
+}
+
+/// The server's answer about a picture of a document.
+fn State.got_shot(mut s: State, q: Pending, status: u16, move body: Vec<u8>) {
+    if status == 200 && !body.is_empty() && body.len() < MAX_FILE { s.work.push(.TextPicture { place: q.value.clone(), bytes: move body }) } else { s.shot_ready(q.value,.None) }
+}
+
+/// A picture was read, or can't be.
+fn State.shot_ready(mut s: State, place: str, move got: Option<ShownPicture>) {
+    let shot = s.shots_of_text.known.remove(place) ?? return
+    shot.is_asked = false
+    let had = shot.w
+    if move got is .Some(pic) {
+        let ShownPicture { image, w, h } = move pic
+        shot.w = w
+        shot.h = h
+        shot.pixels = .Some(move image)
+    } else { shot.is_failed = true }
+    let is_new = shot.w != had
+    s.shots_of_text.known.insert(place.clone(),move shot)
+    if is_new && s.text_open() { s.preview.text.break_anew() }
+}
+
+/// A picture that was tried in vain while offline may be there now, and one that an agent wrote is another one.
+fn State.forget_shot(mut s: State, place: str) {
+    let old = s.shots_of_text.known.remove(place)
+    if old is .Some(shot) && !shot.image.is_none() { s.shots_of_text.unused.push(shot.image) }
+}
+
+/// Another project, or no connection.
+fn State.forget_shots(mut s: State) { for place in s.shots_of_text.known.keys_cloned() { s.forget_shot(place) } }
+
+/// Lays out again around what shows.
+fn TextPane.break_anew(mut t: TextPane) {
+    if t.anchor.is_none() { t.anchor = t.top_place() }
+    t.layout = TextLayout { width: t.layout.width, scale: t.layout.scale }
+    t.lines = []
+    t.is_drawn = false
+}
+
+/// Hands pictures to the window, and takes back those that were out of sight for longest.
+fn State.upload_shots(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    let is_changed = false
+    let held: u64 = 0
+    let oldest: Option<str> = .None
+    let least = std.u64.MAX
+    for place in s.shots_of_text.known.keys_cloned() {
+        let now = s.shots_of_text.known.get_view(place)
+        let (waits,has,seen) = if now is .Some(shot) { (shot.pixels.is_some(),!shot.image.is_none(),shot.seen) } else { (false,false,0u64) }
+        if waits {
+            let shot = s.shots_of_text.known.remove(place) ?? continue
+            if std.mem.take(mut shot.pixels) is .Some(pic) {
+                shot.image = win.replace_image(shot.image,pic.pixels.view_of(),pic.w.to_u64(),pic.h.to_u64())
+                if shot.image.is_none() { shot.is_failed = true }
+            }
+            s.shots_of_text.known.insert(place.clone(),move shot)
+            is_changed = true
+        }
+        if has { held += 1; if seen < least { least = seen; oldest = .Some(place.clone()) } }
+    }
+    if held > TEXT_SHOTS && least < s.shots_of_text.turn && oldest is .Some(place) {
+        let shot = s.shots_of_text.known.remove(place) ?? return is_changed
+        win.release_image(shot.image)
+        shot.image = ui.ImageId.none()
+        s.shots_of_text.known.insert(place,move shot)
+    }
+    is_changed
+}
+
+/// The bytes that a `data:` address holds.
+fn data_address(address: str) -> Option<Vec<u8>> {
+    let .Ok(comma) = try address.find(",") else { return .None }
+    if comma > 256 { return .None }
+    let head = address[..comma].clone().lower()
+    if !head.starts_with("data:image/") { return .None }
+    let rest: str = address[comma+1..].clone()
+    if head.ends_with(";base64") { return (try std.enc.base64_decode_vec_with(std.bytes.of_str(rest).view_of(),.Standard,.Lenient)).ok() }
+    let text = ""
+    if (try std.url.decode_component(rest,mut text)).is_err() { return .None }
+    .Some(std.bytes.of_str(text))
+}
+
+/// Reads a picture of any kind that Office documents can have, and SVG. Its longer side has at most `side` pixels.
+fn read_shown_picture(bytes: [u8], side: u64) -> Option<ShownPicture> {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let inner = drawing.Pictures.new()
+        let .Ok(shapes) = try drawing_pictures.to_page(bytes,mut fonts,mut inner) else { return .None }
+        if move shapes is .Some(page) {
+            // SVG counts in pixels, of which 96 are 72 points.
+            let (w,h) = (page.width*4.0/3.0,page.height*4.0/3.0)
+            if !(w >= 1.0 && h >= 1.0 && w <= 20000.0 && h <= 20000.0) { return .None }
+            drawing_pictures.read_svg_glyphs(mut fonts,page.ops)
+            let .Ok(pic) = try drawing_text.page_to_picture(mut fonts,page,inner,drawing_raster.Options { scale: 8.0/3.0, max_side: side }) else { return .None }
+            return .Some(ShownPicture { image: image.Image { w: pic.width.to_u32(), h: pic.height.to_u32(), pixels: move pic.rgba }, w: w.to_f32(), h: h.to_f32() })
+        }
+        let .Ok(pic) = try drawing_raster.decode(bytes) else { return .None }
+        if pic.width == 0 || pic.height == 0 { return .None }
+        let (w,h) = (pic.width.to_f32(),pic.height.to_f32())
+        let made = image.Image { w: pic.width.to_u32(), h: pic.height.to_u32(), pixels: move pic.rgba }
+        let k = side.to_f32()/std.num.max(w,h)
+        if k < 1.0 {
+            let .Ok(small) = try image.resize_with_cap(made,std.num.max(1.0,w*k).to_u32(),std.num.max(1.0,h*k).to_u32(),256*1024*1024) else { return .None }
+            made = move small
+        }
+        .Some(ShownPicture { image: move made, w, h })
+    }
+}

@@ -2,49 +2,123 @@
 namespace desktop
 
 fn desktop_page(s: State, mut v: ui.View<Msg>, p: Paint) {
-    section_header(mut v,p,"look","Appearance","Colors for every window. Changes apply at once.")
-    setting(mut v,p,"theme","Theme","",true) { mut v =>
-        segments(mut v,p,"theme",["Light","Dark"],if s.dark { 1 } else { 0 }) { i => .Theme(i == 1) }
+    let o = s.pages.options
+    section_header(mut v,p,"quick","Quick chat","Open the lighter-weight floating chat surface without bringing the full app window forward.",0.0) { mut v =>
+        press(mut v,p,"open","","Open quick chat",.Soft,true,.Chrome(.QuickWindow))
     }
-    setting(mut v,p,"accent","Accent color","Links, selections and charts use it.",false) { mut v =>
-        choice_box(mut v,p,s,"accent","Accent color",s.accent.label(),180.0) { accent_rows(s) }
+    setting(mut v,p,"icon",Setting { title: "Show quick chat icon", first: true,
+        about: "Keep the compact popup available from the macOS menu bar or Windows/Linux system tray.",
+        meta: "Quick chat icon support is unavailable in this build." }) { mut v => limited_switch(mut v,p,"icon","Show quick chat icon",Flip { on: false, can: false },.Dismiss) }
+    setting(mut v,p,"shortcut-on",Setting { title: "Enable global shortcut", about: "Shortcut: ${chord_label(o.shortcut)}" }) { mut v =>
+        switch(mut v,p,"shortcut","Enable quick chat shortcut",o.shortcut_on,.Set(.Shortcut(.Toggle)))
     }
-    setting(mut v,p,"contrast","High contrast","Stronger text and edges.",false) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }
-    setting(mut v,p,"side","Show sidebar","The same as ⌘ B.",false) { mut v => switch(mut v,p,"side","Show sidebar",s.side,.Sidebar) }
+    hairline(mut v,"record-line",p)
+    v.col("record",ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0,16.0) }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            page_text(mut v,"title","Change shortcut",p.text)
+            page_text(mut v,"about","Global accelerator registered for summoning the Quick Chat window.",p.dim)
+        }
+        v.row("box",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            shortcut_box(s,mut v,p,if v.vp().w < 560.0 { 180.0 } else { 260.0 })
+            press(mut v,p,"usual","","Use default",.Soft,o.shortcut != USUAL_CHORD,.Set(.Shortcut(.Usual)))
+            press(mut v,p,"clear","","Clear",.Quiet,o.shortcut != "",.Set(.Shortcut(.Clear)))
+        }
+        page_text(mut v,"help","Click the recorder and press a modifier combination. Press Escape to cancel or Backspace to clear.",p.dim)
+        if s.pages.shortcut.problem != "" { notice(mut v,p,"problem",.Bad,s.pages.shortcut.problem) { mut v => nothing(mut v) } }
+    }
 
-    section_header(mut v,p,"start","Projects","Cowork keeps the folder paths on this computer only. Drafts stay in memory.")
-    setting(mut v,p,"reopen","Reopen the last project","Otherwise the project picker shows at launch.",true) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
-    setting(mut v,p,"remember","Remember recent projects","",false) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
+    section_header(mut v,p,"look","Appearance & motion","Customize window appearance, accent palette, contrast, and motion across desktop surfaces.",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"theme",Setting { title: "Theme", about: "Follow your OS color scheme or force light or dark appearance.", first: true, wide: 230.0 }) { mut v =>
+        segments(mut v,p,"theme",["System","Light","Dark"],match o.look { .System => 0, .Light => 1, .Dark => 2 }) { i => .Set(.Theme(LOOKS[i])) }
+    }
+    setting(mut v,p,"accent",Setting { title: "Accent color", about: s.accent.about(), wide: 420.0 }) { mut v => accent_choice(s,mut v,p) }
+    setting(mut v,p,"motion",Setting { title: "Motion style", wide: 200.0, about: if o.lively { "Lively Material 3 Expressive spatial bounce with smooth non-overshooting color and fade curves." }
+        else { "Calm Apple-style critically damped settling with minimal bounce." } }) { mut v =>
+        segments(mut v,p,"motion",["Expressive","Standard"],if o.lively { 0 } else { 1 }) { i => .Set(.Motion(i == 0)) }
+    }
+    setting(mut v,p,"contrast",Setting { title: "High contrast", about: "Increase borders and surface separation for stronger visual contrast." }) { mut v => switch(mut v,p,"contrast","High contrast",s.contrast,.Contrast) }
+    setting(mut v,p,"still",Setting { title: "Reduce motion", about: "Minimize spring and layout transitions throughout the desktop interface." }) { mut v => switch(mut v,p,"still","Reduce motion",o.still,.Set(.Reduce)) }
+    setting(mut v,p,"side",Setting { title: "Show sidebar", about: "The same as ${if std.os.macos() { "⌘ B" } else { "Ctrl+B" }}." }) { mut v => switch(mut v,p,"side","Show sidebar",s.side,.Sidebar) }
+
+    section_header(mut v,p,"optional","Optional features","",28.0) { mut v => nothing(mut v) }
+    let busy = s.preview.dirty
+    setting(mut v,p,"canvas",Setting { title: "Canvas", about: "Edit documents alongside your conversation.", first: true,
+        meta: if busy { "Save or discard your Canvas changes before turning it off." } else { "" } }) { mut v =>
+        limited_switch(mut v,p,"canvas","Canvas",Flip { on: s.flag("canvas"), can: !busy },.Set(.Flag("canvas")))
+    }
+    let shared = s.remote.host != ""
+    setting(mut v,p,"remote",Setting { title: "Remote access", about: "Show the Remote access page in Settings. Start pairing there when you want to connect a phone.",
+        meta: if shared { "Stop the current session in Remote access before hiding this page." } else { "" } }) { mut v =>
+        limited_switch(mut v,p,"remote","Remote access",Flip { on: s.flag("remoteAccess") || shared, can: !shared },.Set(.Flag("remoteAccess")))
+    }
+
+    section_header(mut v,p,"start","Projects","Cowork keeps the folder paths on this computer only. Drafts stay in memory.",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"reopen",Setting { title: "Reopen the last project", about: "Otherwise the project picker shows at launch.", first: true }) { mut v => switch(mut v,p,"reopen","Reopen the last project",s.auto_start,.Startup) }
+    setting(mut v,p,"remember",Setting { title: "Remember recent projects" }) { mut v => switch(mut v,p,"remember","Remember recent projects",s.persist_projects,.KeepProjects) }
     if !s.projects.is_empty() {
-        setting(mut v,p,"forget","Recent projects",counted(s.projects.len(),"folder"),false) { mut v => action(mut v,p,"forget","Clear",.Border,.ClearProjects) }
+        setting(mut v,p,"forget",Setting { title: "Recent projects", about: counted(s.projects.len(),"folder") }) { mut v => press(mut v,p,"forget","","Clear",.Soft,true,.ClearProjects) }
     }
 
-    section_header(mut v,p,"quick","Quick chat","A small window for a short conversation.")
-    setting(mut v,p,"quick-key","System-wide shortcut",if std.os.macos() { "⌘ ⇧ Space opens it from any app." } else { "Ctrl Shift Space opens it from any app." },true) { mut v => switch(mut v,p,"quick-key","System-wide shortcut",s.chrome.quick_key,.Chrome(.QuickKey)) }
-
-    section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes while another screen is open. It leaves out the message, the project and the title.")
-    setting(mut v,p,"notify","Turn alerts","",true) { mut v => switch(mut v,p,"notify","Turn alerts",s.notify,.Notifications) }
-    if s.notify { setting(mut v,p,"test","Try it","",false) { mut v => action(mut v,p,"test","Send a test",.Border,.TestNotification) } }
+    section_header(mut v,p,"alerts","Notifications","An alert when a turn finishes while another screen is open. It leaves out the message, the project and the title.",28.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"notify",Setting { title: "Turn alerts", first: true }) { mut v => switch(mut v,p,"notify","Turn alerts",s.notify,.Notifications) }
+    if s.notify { setting(mut v,p,"test",Setting { title: "Try it" }) { mut v => press(mut v,p,"test","","Send a test",.Soft,true,.TestNotification) } }
 }
 
-priv fn accent_rows(s: State) -> Vec<MenuItem> {
-    let rows: Vec<MenuItem> = []
-    for accent in ACCENTS { rows.push(MenuItem { label: accent.label(), msg: .Accent(accent), checked: accent == s.accent }) }
-    rows
+/// The colours as dots, and their names.
+priv fn accent_choice(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..ACCENTS.len() { names.push(ACCENTS[i].label()); if ACCENTS[i] == s.accent { at = i } }
+    v.row("accents",ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        if v.vp().w >= 560.0 { v.row("dots",ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            for i in 0..ACCENTS.len() {
+                let on = i == at
+                let ring = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), corners: .Circle, border: .Some(p.text), border_w: if on { 1.5 } else { 0.0 }, font: font(0.0,0), text_trim: .Cap, pad: ui.Insets.zero() })
+                v.stack("dot-$i",ui.Box.fixed(14.0,14.0)) { mut v =>
+                    v.button_box("action","Use ${names[i]}",.Fill,.Fill,ring,.Accent(ACCENTS[i]))
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"")
+                    v.row("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        let ink = v.style(ui.Style { bg: .Some(ACCENTS[i].swatch(p)), corners: .Circle })
+                        v.rect("ink",ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: ink })
+                    }
+                }
+            }
+        } }
+        segments(mut v,p,"names",names,at) { i => .Accent(ACCENTS[i]) }
+    }
 }
 
-priv fn counted(n: u64, thing: str) -> str { "$n $thing${if n == 1 { "" } else { "s" }}" }
+fn counted(n: u64, thing: str) -> str { "$n $thing${if n == 1 { "" } else { "s" }}" }
 
 const DESKTOP_PAGE_SCENES: str = """
 settings-desktop
-settings-desktop-menu
+settings-desktop-shortcut
+settings-privacy
+settings-privacy-traces
+settings-experiments
+settings-updates
+settings-diagnostics
+settings-list
 """
 
-/// Sets up a scene of this page.
+/// Sets up a scene of the pages that work without the server.
 fn State.desktop_page_scene(mut s: State, name: str) -> bool {
-    if !(name is "settings-desktop" | "settings-desktop-menu") { return false }
+    if !DESKTOP_PAGE_SCENES.lines().contains(name) { return false }
     s.screen = .Settings
-    s.settings = .Desktop
-    if name == "settings-desktop-menu" { s.popup = Popup { key: "accent", at: ui.Rect.new(900.0,190.0,180.0,32.0), width: 180.0, items: accent_rows(s), chosen: 2 } }
+    s.settings = match name {
+        "settings-privacy" | "settings-privacy-traces" => .Privacy
+        "settings-experiments" => .Experiments
+        "settings-updates" => .Updates
+        "settings-diagnostics" => .Diagnostics
+        _ => .Desktop
+    }
+    match name {
+        "settings-desktop-shortcut" => { s.pages.shortcut = Recorder { on: true, problem: "Add ⌘, ⌃ or ⌥ to the shortcut." }; s.pages.options.shortcut_on = true }
+        "settings-privacy-traces" => { s.pages.options.channels = [.Traces,.Crashes]; s.act(ask_for_payloads()) }
+        "settings-experiments" => s.pages.options.flags.insert("workflows",true)
+        "settings-list" => s.pages.list_open = true
+        _ => {}
+    }
     true
 }

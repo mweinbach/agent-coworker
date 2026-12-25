@@ -2,7 +2,7 @@
 /// app's home and writes the ones that are missing or changed. Without them the text uses the system's font.
 namespace desktop
 
-/// Faces from 16 are the app's own. The greeting has the first.
+/// Faces from 16 are the app's own. The greeting has 16, and slanted text 17.
 const FACE_INTER: u8 = 20
 
 /// `ui` names its own faces 0 to 2 regular, medium and semibold. Every label goes through here, so they mean Inter.
@@ -33,6 +33,7 @@ fn keep_file(mut paths: Vec<str>, dir: str, name: str, bytes: [u8]) needs { std.
 fn interface_fonts(home: str) -> ui.app.FontSet needs { std.sys.Fs } {
     let fonts = ui.app.FontSet.new()
     fonts.add(FACE_DISPLAY,display_font())
+    fonts.add(FACE_ITALIC,italic_font())
     let files = typeface_files(std.path.join(home,"fonts"))
     for i in 0..files.len() { fonts.add(FACE_INTER+i.to_u8(),files[i]) }
     fonts
@@ -40,7 +41,7 @@ fn interface_fonts(home: str) -> ui.app.FontSet needs { std.sys.Fs } {
 
 test "the typeface is written once, and a damaged file is replaced" {
     provide { std.sys.MemFs } {
-        assert interface_fonts("/home").len() == 4
+        assert interface_fonts("/home").len() == 5
         let path = "/home/fonts/Inter-Medium.ttf"
         std.sys.Fs.write(path,std.bytes.of_str("broken"))?
         assert typeface_files("/home/fonts").len() == 3

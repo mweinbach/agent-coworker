@@ -1,0 +1,54 @@
+namespace desktop
+
+test "a message shows its words, and the files and documents that went with it" {
+    let sent = sent_parts("Compare these.\n[Attached: a.md]\n[Attached: b, c.png]\n")
+    assert sent.text == "Compare these." && sent.files == ["a.md","b","c.png"]
+    assert sent_parts("Attached: [plan.md], [notes.txt]").files == ["plan.md","notes.txt"]
+    assert sent_parts("Attached: is a word\nthat I use.").files.is_empty()
+    let edit = "Hi\n<canvas_request version=\"1\"><assistant_instructions><instruction>Secret</instruction></assistant_instructions><file path=\"/p\" name=\"A &amp; B.md\" /><selection>x &lt; y</selection><user_request>Shorter</user_request></canvas_request>"
+    let sent = sent_parts(edit)
+    assert sent.about == "A & B.md" && sent.text == "Hi\n“x < y”\n\nShorter"
+    let sheet = sent_parts("<spreadsheet_canvas_request><workbook file_name=\"b.xlsx\"/><selection><range>A1</range><value>12</value></selection><instruction>Sum</instruction></spreadsheet_canvas_request>")
+    assert sheet.about == "b.xlsx" && sheet.text == "“12”\n\nSum"
+}
+
+test "broken tags and marks stay as they were typed" {
+    for raw in ["<canvas_request","<canvas_request>","<canvas_request>never closed","</canvas_request>","<canvas_requests>x</canvas_requests>","[Attached:","`","``","a ` b","@"] {
+        let sent = sent_parts(raw)
+        assert sent.about == "" && (sent.text == raw || sent.files.is_empty())
+        let back = ""
+        for span in sent_spans(raw,["slides"]) { back.push(span.text) }
+        assert back == raw
+    }
+    assert sent_parts("[Attached: 1]\n".repeat(5000)).files.len() <= 200
+}
+
+test "a mention is marked where a name of a skill or plugin ends" {
+    let names: Vec<str> = ["slides pro","slides"]
+    let spans = sent_spans("@Slides Pro and @slides, not me@slides or @slidesX `@slides`",names)
+    let marked = spans.filter { x => x.mention }
+    assert marked.len() == 2 && marked[0].text == "@Slides Pro" && marked[1].text == "@slides"
+    assert spans[spans.len()-1].code && spans[spans.len()-1].text == "@slides"
+    let refs: Vec<Mention> = [Mention { kind: "skill", name: "slides" },Mention { kind: "plugin", name: "Linear" }]
+    assert with_mentions("Ask @Linear for it",refs) == "@slides Ask @Linear for it"
+    assert with_mentions("",refs) == "@slides @Linear"
+}
+
+test "stopping a turn asks about the helpers that still work" {
+    provide { std.sys.Clock.Live } {
+        let s = fixture("stop-helpers")
+        s.link = .Open
+        let d = ChatWindow.new(mut s)
+        assert s.running != "" && d.says("Stop running subagents?") && d.says("2 background subagents")
+        let before = s.effects.len()
+        assert d.press(mut s,"Cancel") && s.effects.len() == before && s.running != ""
+        s.act(.Interrupt)
+        d.show(mut s)
+        assert d.press(mut s,"Stop all") && s.effects.len() == before+1
+        assert s.effects[before] is .Send(frame) && frame.contains("\"includeSubagents\":true")
+        // Without helpers it stops at once, and leaves alone what it does not know.
+        s.chrome.facts.agents.clear()
+        s.act(.Interrupt)
+        assert s.effects[before+1] is .Send(frame) && frame.contains("\"includeSubagents\":false")
+    }
+}

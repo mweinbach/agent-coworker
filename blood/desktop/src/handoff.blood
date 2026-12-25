@@ -1,0 +1,268 @@
+/// What an agent hands over: a card in the reply, and a page that compares two options. All of it is plain text and
+/// references to files of the project.
+namespace desktop
+
+struct FileRef { path: str, label: str }
+/// Two values for one criterion. An empty value was not provided.
+struct Criterion { name: str, left: str, right: str }
+
+struct Handoff {
+    title: str, summary: str, question: str,
+    options: Option<(str,str)>, rows: Vec<Criterion>,
+    figure: Option<Figure>, picture: Option<Picture>,
+    artifact: Option<FileRef>, sources: Vec<FileRef>,
+}
+
+/// The page that compares the options, in place of the transcript of `thread`.
+struct Comparison { thread: str, handoff: Handoff, differences: bool = false }
+
+fn file_ref(v: std.json.Value) -> FileRef {
+    let path = words_at(v,"path",1024)
+    while path.starts_with("./") { path = path[2..].clone() }
+    let usable = project_attachment(path) && !path.contains(":") && !path.contains("\\")
+    FileRef { path: if usable { path.clone() } else { "" }, label: words_at(v,"label",200) }
+}
+
+priv fn cell_word(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    if x.as_str() is .Some(text) { return if text.trim_view().is_empty() { "" } else { shorten(text,2000) } }
+    if x.is_null() { "" } else { shorten(x.encode(),2000) }
+}
+
+fn handoff_in(doc: std.json.Value) -> Handoff {
+    let options: Option<(str,str)> = .None
+    if doc.get_view("options") is .Some(.List { items }) && items.len() == 2 && items[0].as_str() is .Some(a) && items[1].as_str() is .Some(b)
+        && !a.trim_view().is_empty() && !b.trim_view().is_empty() { options = .Some((shorten(a.trim(),200),shorten(b.trim(),200))) }
+    let rows: Vec<Criterion> = []
+    if doc.get_view("comparison") is .Some(.List { items }) {
+        for i in 0..std.num.min(200,items.len()) { rows.push(Criterion { name: words_at(items[i],"criterion",300), left: cell_word(items[i],"left"), right: cell_word(items[i],"right") }) }
+    }
+    let sources: Vec<FileRef> = []
+    if doc.get_view("sources") is .Some(.List { items }) { for i in 0..std.num.min(100,items.len()) { sources.push(file_ref(items[i])) } }
+    let figure: Option<Figure> = .None
+    if doc.get_view("chart") is .Some(chart) && figure_in(chart) is .Ok(f) { figure = .Some(f) }
+    let picture: Option<Picture> = .None
+    if doc.get_view("image") is .Some(image) && words_at(image,"src",MAX_ROW) != "" { picture = .Some(picture_in(image)) }
+    let artifact: Option<FileRef> = .None
+    if doc.get_view("artifact") is .Some(file) && !file.is_null() { artifact = .Some(file_ref(file)) }
+    Handoff { title: words_at(doc,"title",300), summary: words_at(doc,"summary"), question: words_at(doc,"question"), options, rows, figure, picture, artifact, sources }
+}
+
+fn State.open_comparison(mut s: State, key: RowKey, part: u64) {
+    if !s.same_row(key) { return }
+    let .Some(b) = s.feed.rows[key.index].block(part) else { return }
+    if b.report is .Some(.Handoff(h)) && h.options.is_some() {
+        s.chat.comparison = .Some(Comparison { thread: s.active.clone(), handoff: h.clone() })
+    }
+}
+
+fn file_line(mut v: ui.View<Msg>, p: Paint, key: str, f: FileRef, named: bool) {
+    let name = if f.label != "" && !named { f.label.clone() } else if f.path != "" { f.path.clone() } else { "File reference" }
+    let below = if f.path == "" { "Preview unavailable: expected a workspace-relative file path." } else if name != f.path { f.path.clone() } else { "" }
+    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
+    v.row(key,ui.Box { style, gap: 10.0, align: .Center, min_h: 40.0, pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
+        if f.path != "" { v.on_click(.ViewFile(f.path.clone())) }
+        symbol(mut v,"icon","file-text",14.0,p.dim)
+        v.col("words",ui.Box { gap: 1.0 }) { mut v =>
+            passage(mut v,"name",name,Type { size: 14.0, height: 19.0, ink: p.text })
+            if below != "" { passage(mut v,"path",below,Type { size: 12.0, height: 16.0, ink: p.dim }) }
+        }
+        if f.path != "" {
+            caption(mut v,"open","Preview",p.dim,13.0,0,false)
+            symbol(mut v,"more","chevron-right",14.0,p.faint)
+        }
+    }
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, p: Paint, words: str) {
+    passage(mut v,key,words,Type { size: 13.0, height: 18.0, face: ui.FACE_MEDIUM, ink: p.dim })
+}
+
+fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, width: f32, open: Msg) {
+    let style = card_style(mut v,p)
+    let q = p.on(p.bg)
+    let full = h.options.is_some() && !h.rows.is_empty()
+    for r in h.rows { if r.name == "" { full = false } }
+    v.col("handoff",ui.Box { style, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("head",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            hue_tile(mut v,q,"tile","file-text",.Accent)
+            v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                passage(mut v,"kind","Agent handoff",Type { size: 12.0, height: 16.0, ink: q.dim })
+                passage(mut v,"title",if h.title == "" { "Untitled handoff" } else { h.title.clone() },Type { size: 17.0, height: 23.0, face: ui.FACE_SEMIBOLD, ink: q.text })
+                v.describe_heading()
+            }
+        }
+        passage(mut v,"summary",if h.summary == "" { "No summary provided." } else { h.summary.clone() },q.body())
+        if full && h.options is .Some((left,right)) {
+            hairline(mut v,"line",q)
+            v.row("foot",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.col("words",ui.Box { gap: 2.0 }) { mut v =>
+                    passage(mut v,"options","$left vs. $right",Type { face: ui.FACE_SEMIBOLD, ..q.body() })
+                    passage(mut v,"count","${h.rows.len()} ${if h.rows.len() == 1 { "criterion" } else { "criteria" }}",Type { size: 12.0, height: 16.0, ink: q.dim })
+                }
+                action(mut v,q,"open-comparison","Open comparison",.Primary,open.clone())
+            }
+            return
+        }
+        if h.artifact is .Some(file) {
+            v.col("artifact",ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v,"label",q,"Deliverable")
+                let well = v.style(ui.Style { bg: .Some(q.soft), radius: 8.0 })
+                v.col("well",ui.Box { style: well }) { mut v => file_line(mut v,q.on(q.soft),"file",file,false) }
+            }
+        }
+        if !h.rows.is_empty() {
+            v.col("comparison",ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v,"label",q,"Comparison")
+                if h.options.is_none() { passage(mut v,"missing","Comparison unavailable: two option names are needed.",Type { size: 12.0, height: 16.0, ink: q.dim }) }
+                else { criteria_table(mut v,q,h,false,width-34.0) }
+            }
+        }
+        if !h.sources.is_empty() {
+            v.col("sources",ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v,"label",q,"Cited files")
+                for i in 0..h.sources.len() {
+                    if i > 0 { hairline(mut v,"line-$i",q) }
+                    file_line(mut v,q,"file-$i",h.sources[i],false)
+                }
+            }
+        }
+        if h.question != "" {
+            hairline(mut v,"line",q)
+            v.col("question",ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v,"label",q,"Open question")
+                passage(mut v,"words",h.question,q.body())
+            }
+        }
+    }
+}
+
+/// The options side by side. In a narrow pane the criterion stands above both values.
+priv fn criteria_table(mut v: ui.View<Msg>, p: Paint, h: Handoff, only: bool, width: f32) {
+    let (left,right) = h.options ?? ("First option","Second option")
+    let differences: u64 = 0
+    for r in h.rows { if r.left != r.right { differences += 1 } }
+    let frame = v.style(ui.Style { radius: 12.0, border: .Some(p.edge), border_w: 1.0, clip_children: true })
+    let head = fill(mut v,p.soft)
+    let q = p.on(p.soft)
+    v.col("table",ui.Box { style: frame }) { mut v =>
+        v.col("legend",ui.Box { style: head }) { mut v =>
+            two_sides(mut v,width,
+                { mut v => passage(mut v,"count","$differences ${if differences == 1 { "difference" } else { "differences" }}",q.small(q.dim)) },
+                { mut v => passage(mut v,"left",left,Type { face: ui.FACE_SEMIBOLD, ..q.body() }) },
+                { mut v => passage(mut v,"right",right,Type { face: ui.FACE_SEMIBOLD, ..q.body() }) })
+        }
+        let shown: u64 = 0
+        for i in 0..h.rows.len() {
+            let r = h.rows[i]
+            let same = r.left == r.right
+            if only && same { continue }
+            shown += 1
+            v.col_ix(i,ui.Box {}) { mut v =>
+                hairline(mut v,"line",p)
+                let left_ink = if same || r.left == "" { p.dim } else { p.text }
+                let right_ink = if same || r.right == "" { p.dim } else { p.text }
+                two_sides(mut v,width,
+                    { mut v => passage(mut v,"name",if r.name == "" { "Unnamed criterion" } else { r.name.clone() },Type { face: ui.FACE_SEMIBOLD, ..p.body() }) },
+                    { mut v => passage(mut v,"left",if r.left == "" { "Not provided" } else { r.left.clone() },Type { ink: left_ink, ..p.body() }) },
+                    { mut v => passage(mut v,"right",if r.right == "" { "Not provided" } else { r.right.clone() },Type { ink: right_ink, ..p.body() }) })
+            }
+        }
+        if shown == 0 {
+            v.col("none",ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+                passage(mut v,"words",if h.rows.is_empty() { "No comparison criteria were provided." } else { "No differences in the reported values. Turn off the filter to see all criteria." },p.small(p.dim))
+            }
+        }
+    }
+}
+
+priv fn two_sides(mut v: ui.View<Msg>, width: f32, name: |mut ui.View<Msg>| -> (), left: |mut ui.View<Msg>| -> (), right: |mut ui.View<Msg>| -> ()) {
+    let room = width-34.0
+    let stacked = room < 400.0
+    let first = if stacked { room } else { room*0.28 }
+    let half = if stacked { (room-16.0)/2.0 } else { (room-first-32.0)/2.0 }
+    v.col("pair",ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
+        if stacked { v.col("name",ui.Box {}) { mut v => name(mut v) } }
+        v.row("cells",ui.Box { gap: 16.0 }) { mut v =>
+            if !stacked { v.col("name",ui.Box { w: .Fixed { pt: first } }) { mut v => name(mut v) } }
+            v.col("left",ui.Box { w: .Fixed { pt: half } }) { mut v => left(mut v) }
+            v.col("right",ui.Box { w: .Fixed { pt: half } }) { mut v => right(mut v) }
+        }
+    }
+}
+
+fn comparison_page(s: State, mut v: ui.View<Msg>, p: Paint, c: Comparison, room: f32) {
+    let h = c.handoff
+    let width = std.num.min(768.0,room-32.0)
+    v.row("bar",ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        action_icon(mut v,p,"back","chevron-left","Back to chat",.Muted,.Chat(.EndCompare))
+    }
+    hairline(mut v,"bar-line",p)
+    v.scroll("comparison",ui.Box { h: .Fill }) { mut v =>
+        v.col("report",ui.Box { gap: 24.0, pad: ui.Insets.xy((room-width)/2.0,24.0) }) { mut v =>
+            v.col("intro",ui.Box { gap: 8.0 }) { mut v =>
+                v.row("kind",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    symbol(mut v,"icon","layout-grid",14.0,p.accent)
+                    caption(mut v,"words","Agent comparison",p.accent,13.0,ui.FACE_MEDIUM,true)
+                }
+                passage(mut v,"title",if h.title == "" { "Comparison" } else { h.title.clone() },Type { size: 32.0, height: 40.0, face: FACE_DISPLAY, ink: p.text })
+                v.describe_heading()
+                if h.summary != "" { passage(mut v,"summary",h.summary,Type { size: 16.0, height: 24.0, ink: p.text }) }
+            }
+            if h.figure is .Some(f) { chart_view(s,mut v,p,f,"comparison/${c.thread}/${h.title}",width,200.0,.None) }
+            else if h.picture is .Some(picture) { gallery(s,mut v,p,[picture.clone()],width) }
+            v.col("criteria",ui.Box { gap: 8.0 }) { mut v =>
+                v.row("head",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    caption(mut v,"heading","Criteria",p.text,17.0,ui.FACE_SEMIBOLD,true)
+                    v.describe_heading()
+                    check_box(mut v,p,"filter","Differences only",c.differences,.Chat(.Differences))
+                }
+                criteria_table(mut v,p,h,c.differences,width)
+            }
+            if h.question != "" {
+                let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+                let q = p.on(p.soft)
+                v.row("question",ui.Box { style, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                    symbol(mut v,"icon","lightbulb",19.0,q.accent)
+                    v.col("words",ui.Box { gap: 4.0 }) { mut v =>
+                        passage(mut v,"heading","Open question",Type { face: ui.FACE_SEMIBOLD, ..q.body() })
+                        passage(mut v,"text",h.question,q.body())
+                    }
+                }
+            }
+            if h.artifact is .Some(file) { files_card(mut v,p,"artifact","Deliverable",[file.clone()],true) }
+            if !h.sources.is_empty() { files_card(mut v,p,"sources","Sources",h.sources,false) }
+        }
+    }
+    v.key(.Escape,ui.Mods {},.Chat(.EndCompare))
+}
+
+priv fn files_card(mut v: ui.View<Msg>, p: Paint, key: str, title: str, files: Vec<FileRef>, named: bool) {
+    v.col(key,ui.Box { gap: 8.0 }) { mut v =>
+        caption(mut v,"heading",title,p.text,17.0,ui.FACE_SEMIBOLD,true)
+        v.describe_heading()
+        let style = card_style(mut v,p)
+        let q = p.on(p.bg)
+        v.col("card",ui.Box { style, pad: ui.Insets.all(4.0) }) { mut v =>
+            for i in 0..files.len() {
+                if i > 0 { hairline(mut v,"line-$i",q) }
+                file_line(mut v,q,"file-$i",files[i],named)
+            }
+        }
+    }
+}
+
+/// A small box with a tick and its words, one target for the pointer.
+fn check_box(mut v: ui.View<Msg>, p: Paint, key: str, words: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), radius: 6.0, font: font(0.0,0), pad: ui.Insets.zero() })
+    let w = v.measure_text(words,font(14.0,0))+37.0
+    v.stack(key,ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        v.button_box("hit",words,.Fill,.Fill,style,move msg)
+        v.describe(if on { ui.CHECKED } else { 0 },"")
+        v.row("look",ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0,0.0) }) { mut v =>
+            v.decorative()
+            check_mark(mut v,p,on)
+            caption(mut v,"words",words,p.dim,14.0,0,false)
+        }
+    }
+}

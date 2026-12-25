@@ -137,15 +137,20 @@ fn position(a: [u64], byte: u64) -> u64 {
 }
 
 fn Run.piece(r: Run, start: u64, end: u64) -> Box {
-    let n = (r.hi - r.lo).to_f64()
-    let step = r.advance / n
-    let x1 = (std.num.max(start, r.lo) - r.lo).to_f64() * step
-    let x2 = (std.num.min(end, r.hi) - r.lo).to_f64() * step
-    if r.text.is_ascii() && std.f64.abs(r.matrix.b) < 0.001 {
-        let clipped = area([r.matrix.e + x1 * r.matrix.a, r.rect.y0, r.matrix.e + x2 * r.matrix.a, r.rect.y1])
-        return clipped
+    let from = std.num.max(start, r.lo) - r.lo
+    let to = std.num.min(end, r.hi) - r.lo
+    r.matrix.box(area([r.place(from), -r.em * 0.22, r.place(to), 0.81 * r.em]))
+}
+
+/// How far the text at this byte is from the start of the run.
+fn Run.place(r: Run, at: u64) -> f64 {
+    let lo: u64 = 0
+    let hi = r.letters.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.letters[mid].at < at { lo = mid + 1 } else { hi = mid }
     }
-    r.rect
+    if lo < r.letters.len() { r.letters[lo].x } else { r.advance }
 }
 
 fn Scene.hit(s: Scene, page: u64, first: u64, last: u64, offsets: [u64]) -> Hit fails { tool_core.Error } {

@@ -1,0 +1,103 @@
+/// Messages that the user sends while a turn runs. The server gives them to the model between two steps.
+namespace desktop
+
+struct Steer { tag: str, turn: str, text: str, refs: Vec<Mention> = [], accepted: bool = false }
+
+/// A message that did not arrive, and why.
+struct Unsent { text: str, refs: Vec<Mention>, reason: str }
+
+fn State.can_steer(s: State) -> bool {
+    s.running != "" && s.active != "" && s.link is .Open && s.has_draft_content() && s.attachments.is_empty() && !s.usage.stopped() && s.chat.steers.len() < 64
+}
+
+fn State.steer(mut s: State) {
+    if !s.can_steer() { return }
+    if !s.references.is_empty() && !s.tools { s.error = "Enable tools or remove the installed references first."; return }
+    let text = s.draft_text()
+    let tag = "desktop-${s.launch}-steer-${s.serial + 1}"
+    let o = std.json.object()
+    o.push("threadId",loose.text(s.active))
+    o.push("turnId",loose.text(s.running))
+    o.push("clientMessageId",loose.text(tag))
+    o.push("input",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(with_mentions(text,s.references)))])]))
+    if !s.references.is_empty() {
+        let refs: Vec<std.json.Value> = []
+        for m in s.references { refs.push(loose.object([("kind",loose.text(m.kind)),("name",loose.text(m.name))])) }
+        o.push("references",loose.list(refs))
+    }
+    let thread = s.active.clone()
+    if !s.issue("turn/steer",o.finish(),thread,tag) { return }
+    s.chat.steers.push(Steer { tag, turn: s.running.clone(), text, refs: s.references.clone() })
+    s.chat.unsent = .None
+    s.references.clear()
+    s.set_draft("")
+}
+
+fn State.steer_accepted(mut s: State, tag: str) {
+    for m in mut s.chat.steers { if m.tag == tag { m.accepted = true } }
+}
+
+/// The message is in the transcript now.
+fn State.steer_arrived(mut s: State, tag: str) { if tag != "" { s.chat.steers = s.chat.steers.filter { m => m.tag != tag } } }
+
+fn State.steer_failed(mut s: State, tag: str, reason: str) {
+    for m in s.chat.steers { if m.tag == tag { let failed = m.clone(); s.keep_unsent(failed,reason) } }
+    s.steer_arrived(tag)
+}
+
+/// What the turn never took would be lost when it ends.
+fn State.steers_ended(mut s: State, reason: str) {
+    let left = std.mem.take(mut s.chat.steers)
+    for m in left { s.keep_unsent(m,reason) }
+}
+
+priv fn State.keep_unsent(mut s: State, m: Steer, reason: str) {
+    if s.chat.unsent is .Some(old) {
+        let joined = old.clone()
+        joined.text.push("\n\n")
+        joined.text.push(m.text)
+        for r in m.refs { if !joined.refs.contains(r) && joined.refs.len() < 8 { joined.refs.push(r.clone()) } }
+        s.chat.unsent = .Some(move joined)
+        return
+    }
+    s.chat.unsent = .Some(Unsent { text: m.text.clone(), refs: m.refs.clone(), reason: shorten(reason,300) })
+}
+
+/// Sends the message as it was. What the user writes now stays in the composer.
+fn State.resend(mut s: State) {
+    if s.running != "" || s.waiting || s.starting || s.loading || s.link != .Open { return }
+    let .Some(lost) = std.mem.take(mut s.chat.unsent) else { return }
+    let later = s.draft_text()
+    let refs = std.mem.take(mut s.references)
+    let files = std.mem.take(mut s.attachments)
+    s.set_draft(lost.text)
+    s.references = lost.refs.clone()
+    s.send()
+    if !s.waiting && !s.starting { s.chat.unsent = .Some(move lost) }
+    s.set_draft(later)
+    s.references = move refs
+    s.attachments = move files
+}
+
+test "a message sent while a turn runs stays visible until the model takes it, and can be sent again when it does not" {
+    let s = State { active: "a", running: "t", link: .Open, launch: "x", tools: true }
+    s.act(.Compose("Check the tests too"))
+    s.act(.Send)
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    let sent = std.json.Value.parse(frame)?
+    let params = get(sent,"params")
+    assert string(sent,"method") == "turn/steer" && string(params,"turnId") == "t" && frame.contains("Check the tests too")
+    assert s.draft_text() == "" && s.chat.steers.len() == 1 && !s.chat.steers[0].accepted
+    s.receive(client.answer(.Text(string(sent,"id")),loose.object([("turnId",loose.text("t")),("steerRequestId",loose.text("q"))])))
+    assert s.chat.steers[0].accepted
+    let tag = string(params,"clientMessageId")
+    s.event("item/completed",loose.object([("threadId",loose.text("a")),("turnId",loose.text("t")),("item",std.json.Value.parse("{\"type\":\"userMessage\",\"id\":\"i\",\"clientMessageId\":\"$tag\",\"content\":[{\"type\":\"text\",\"text\":\"Check the tests too\"}]}")?)]))
+    assert s.chat.steers.is_empty() && s.feed.rows.len() == 1
+    s.act(.Compose("And the docs"))
+    s.act(.Send)
+    s.act(.Compose("A later idea"))
+    s.event("turn/completed",std.json.Value.parse(r#"{"threadId":"a","turn":{"id":"t","status":"completed"}}"#)?)
+    assert s.chat.steers.is_empty() && s.chat.unsent is .Some(m) && m.text == "And the docs"
+    s.act(.Chat(.Resend))
+    assert s.chat.unsent.is_none() && s.sending_text == "And the docs" && s.draft_text() == "A later idea"
+}

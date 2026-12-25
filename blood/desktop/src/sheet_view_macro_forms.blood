@@ -14,7 +14,7 @@ const FORM_ITSELF: u32 = std.u32.MAX
 /// The text of a control while a person types in it. One with several lines is typed in `pane`.
 struct FormField {
     line: ui.TextField = ui.TextField {},
-    pane: TextPane = TextPane { away: true },
+    pane: EditPane = EditPane { away: true },
     /// Typed in `pane`: the fields of the library have one line, hide nothing, and don't tell where the caret is, which a key for
     /// the code needs.
     many: bool = false,
@@ -349,7 +349,7 @@ fn letter_code(c: u32) -> i32 {
     }
 }
 
-fn first_letter(text: str) -> Option<u32> {
+fn first_char(text: str) -> Option<u32> {
     for c in text.chars() { return .Some(c) }
     .None
 }
@@ -362,7 +362,7 @@ fn form_press(key: ui.KeyIn, mods: ui.Mods, text: str) -> Option<macro_forms.Pre
         .F { n } => 111+n.to_i32()
         .Space => { letter = .Some(' '); 32 }
         .Char { ch } => {
-            let typed = first_letter(text) ?? ch
+            let typed = first_char(text) ?? ch
             if text != "" { letter = .Some(typed) }
             letter_code(typed)
         }

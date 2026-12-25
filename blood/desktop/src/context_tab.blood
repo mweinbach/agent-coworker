@@ -1,10 +1,10 @@
-/// The tab about the open chat: what it costs, its plan, its helpers and its workflow runs. And the tab with its sources.
+/// The tab about the open chat: what it costs, its plan, its helpers and its workflow runs.
 namespace desktop
 
 struct Todo { status: str, words: str }
 
 /// A helper that the chat started.
-struct Helper { id: str, name: str, role: str, model: str, state: str, last: str }
+struct Helper { id: str, name: str, role: str = "", model: str = "", state: str = "", depth: u64 = 0, spent: str = "", error: str = "" }
 
 struct RunStep { name: str, state: str }
 struct Run { id: str, name: str, state: str, phase: str, steps: Vec<RunStep>, log: Vec<str>, cost: Option<f64>, problem: str }
@@ -58,9 +58,23 @@ priv fn State.keep_helper(mut s: State, v: std.json.Value) {
     if name == "" { name = string(v,"title") }
     let run = string(v,"executionState")
     let next = Helper { id: id.clone(), name: if name == "" { "Subagent" } else { shorten(name,160) }, role: shorten(string(v,"role"),80), model: shorten(string(v,"effectiveModel"),160),
-        state: if get(v,"busy").as_bool() == .Some(true) { "running" } else if run == "" { shorten(string(v,"lifecycleState"),40) } else { shorten(run,40) }, last: shorten(loose.text_at(v,"lastMessagePreview") ?? "",4000) }
+        state: if get(v,"busy").as_bool() == .Some(true) { "running" } else if run == "" { shorten(string(v,"lifecycleState"),40) } else { shorten(run,40) },
+        depth: std.num.min(loose.count_at(v,"depth") ?? 0,99), spent: helper_cost(v), error: shorten(if string(v,"error") != "" { string(v,"error") } else { string(get(v,"error"),"message") },2000) }
     for old in mut s.chrome.facts.agents { if old.id == id { old = move next; return } }
     if s.chrome.facts.agents.len() < MAX_HELPERS { s.chrome.facts.agents.push(move next) }
+}
+
+/// What a helper used, in a few words.
+priv fn helper_cost(v: std.json.Value) -> str {
+    if string(v,"usageLabel") != "" { return shorten(string(v,"usageLabel"),80) }
+    let used = get(v,"sessionUsage")
+    if used.is_null() { used = get(v,"lastTurnUsage") }
+    let tokens = (loose.count_at(used,"totalPromptTokens") ?? 0).saturating_add(loose.count_at(used,"totalCompletionTokens") ?? 0)
+    let parts: Vec<str> = []
+    if tokens > 0u64 { parts.push("${usage_tokens(.Some(tokens))} tok") }
+    let cost = usage_usd(used,"estimatedTotalCostUsd")
+    if cost is .Some(usd) && usd > 0.0 { parts.push(usage_cost(cost)) }
+    std.text.join(parts," · ")
 }
 
 priv fn State.keep_run(mut s: State, v: std.json.Value) {
@@ -117,7 +131,7 @@ fn state_look(state: str) -> (str,Hue,str) {
 
 /// A group of the tab: its picture and name, then what it holds. A line above parts it from the one before.
 @inline
-priv fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: |mut ui.View<Msg>| -> ()) {
+fn part(mut v: ui.View<Msg>, p: Paint, key: str, name: str, title: str, mut first: bool, body: |mut ui.View<Msg>| -> ()) {
     if !first { hairline(mut v,"above-$key",p) }
     first = false
     v.col(key,ui.Box { gap: 8.0, pad: ui.Insets.xy(16.0,12.0) }) { mut v =>
@@ -229,19 +243,6 @@ priv fn work_row(mut v: ui.View<Msg>, p: Paint, key: str, words: (str,str,str), 
     }
 }
 
-fn agent_sheet(s: State, id: str, mut v: ui.View<Msg>, p: Paint) {
-    let .Some(a) = s.chrome.facts.agents.find({ a => a.id == id }) else { return }
-    dialog(mut v,p,"agent",a.name,500.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
-        let (word,h,_) = state_look(a.state)
-        v.row("state",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            badge(mut v,q,"word",word,h)
-            caption(mut v,"kind",if a.model == "" { a.role.clone() } else { "${a.role} · ${a.model}" },q.dim,13.0,0,true)
-        }
-        if a.last == "" { paragraph(mut v,"none","No message from this agent yet.",q.dim) }
-        else { v.scroll("last",ui.Box { max_h: 320.0 }) { mut v => paragraph(mut v,"words",a.last,q.text) } }
-    }
-}
-
 fn run_sheet(s: State, id: str, mut v: ui.View<Msg>, p: Paint) {
     let .Some(r) = s.chrome.facts.runs.find({ r => r.id == id }) else { return }
     dialog(mut v,p,"run",r.name,500.0,{ => .Chrome(.CloseSheet) }) { mut v, q =>
@@ -263,65 +264,5 @@ fn run_sheet(s: State, id: str, mut v: ui.View<Msg>, p: Paint) {
             if !r.log.is_empty() { well(mut v,q,"log",std.text.join(r.log,"\n")) }
         }
         if r.steps.is_empty() && r.log.is_empty() && r.problem == "" { paragraph(mut v,"none","No output summary recorded for this workflow run.",q.dim) }
-    }
-}
-
-struct Source { title: str, url: str, host: str }
-
-/// The web pages that the replies of the open chat link to, each once.
-fn State.sources(s: State) -> Vec<Source> {
-    let out: Vec<Source> = []
-    let seen: std.BTreeMap<str,bool> = std.BTreeMap.new()
-    for row in s.feed.rows {
-        if !(row.role is .Agent) { continue }
-        for b in row.blocks {
-            if b.kind != .Link || !b.tag.starts_with("https://") || !safe_link(b.tag) || seen.contains(b.tag) { continue }
-            seen.insert(b.tag.clone(),true)
-            let host = url_host(b.tag)
-            out.push(Source { title: if b.body.trim_view().is_empty() { host.clone() } else { shorten(b.body,160) }, url: b.tag.clone(), host })
-            if out.len() == 200 { return out }
-        }
-    }
-    out
-}
-
-/// The tools that ran in the open chat, each once.
-priv fn State.tools_used(s: State) -> Vec<str> {
-    let out: Vec<str> = []
-    for row in s.feed.rows {
-        if !(row.role is .Tool) { continue }
-        let name = row.label.splitn("  ·  ",2)[0].clone()
-        if name != "" && !out.contains(name) && out.len() < 64 { out.push(move name) }
-    }
-    out
-}
-
-fn sources_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let sources = s.sources()
-    let tools = s.tools_used()
-    let first = true
-    v.scroll("sources",ui.Box { h: .Fill, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
-        if !sources.is_empty() {
-            part(mut v,p,"pages","globe","Sources (${sources.len()})",mut first) { mut v =>
-                for i in 0..sources.len() {
-                    let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
-                    v.row("source-$i",ui.Box { h: .Fixed { pt: 46.0 }, style, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
-                        v.on_click(.OpenUrl(sources[i].url.clone()))
-                        symbol(mut v,"icon","globe",16.0,p.dim)
-                        v.col("text",ui.Box { gap: 1.0 }) { mut v =>
-                            caption(mut v,"title",sources[i].title,p.text,14.0,0,true)
-                            caption(mut v,"host",sources[i].host,p.dim,13.0,0,true)
-                        }
-                        symbol(mut v,"open","external-link",14.0,p.faint)
-                    }
-                }
-            }
-        }
-        if !tools.is_empty() {
-            part(mut v,p,"tools","wrench","Tools used",mut first) { mut v =>
-                for i in 0..tools.len() { v.row("tool-$i",ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0,0.0) }) { mut v => symbol(mut v,"icon","wrench",14.0,p.dim); caption(mut v,"name",tools[i],p.text,14.0,0,true) } }
-            }
-        }
-        if first { empty_state(mut v,p,"none","globe",("No sources","Pages and tools that the replies used appear here.")) { mut v => nothing(mut v) } }
     }
 }

@@ -1,0 +1,144 @@
+/// Settings, Remote access: the bridge to a phone, the code that pairs one, and the phones that are trusted.
+namespace desktop
+
+fn remote_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let on = s.remote.host != ""
+    let open = s.link == .Open && !s.reconnect
+    if on { press(mut v,p,"stop","wifi","Stop",.Soft,open,.Remote(.Stop)) }
+    else { press(mut v,p,"enable","wifi","Enable remote access",.Primary,open && s.root != "" && s.flag("remoteAccess"),.Remote(.Enable)) }
+    press(mut v,p,"renew","refresh-ccw","Rotate QR / certificate",.Soft,on && open,.Remote(.Renew))
+}
+
+fn remote_question(mut v: ui.View<Msg>, p: Paint, r: RemoteReview) {
+    dialog(mut v,p,"confirm",r.title,440.0,|| -> Msg { .Remote(.Cancel) }) { mut v,p =>
+        page_text(mut v,"about",r.question,p.dim)
+        dialog_answer(mut v,p,r.label,if r.danger { .Danger } else { .Primary },true,.Remote(.Confirm),.Remote(.Cancel))
+    }
+}
+
+fn remote_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let a = s.remote
+    let on = a.host != ""
+    v.col("remote",ui.Box { gap: 28.0 }) { mut v =>
+        if on && !s.flag("remoteAccess") { notice(mut v,p,"hidden",.Warning,"Remote access is turned off. Stop the active session to disconnect your devices.") { mut v => nothing(mut v) } }
+        if a.notice != "" { notice(mut v,p,"notice",.Bad,a.notice) { mut v => nothing(mut v) } }
+        if s.link == .Offline { notice(mut v,p,"offline",.Warning,"The project server is not running.") { mut v => press(mut v,p,"recover","","Reconnect with access off",.Soft,s.root != "",.Reconnect) } }
+        v.col("bridge",ui.Box {}) { mut v => bridge(s,mut v,p) }
+        let whole = page_width(v)
+        let beside = whole >= 624.0
+        let parts = if beside { v.open_row("parts",ui.Box { gap: 16.0, align: .Start }) } else { v.open_col("parts",ui.Box { gap: 28.0 }) }
+        let width = if beside { (whole-16.0)/2.0 } else { whole }
+        v.col("pairing",ui.Box { w: .Fixed { pt: width } }) { mut v => pairing(s,mut v,p,width) }
+        v.col("devices",ui.Box { w: .Fixed { pt: width } }) { mut v => trusted_phones(s,mut v,p) }
+        v.end(move parts)
+    }
+}
+
+priv fn bridge(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let a = s.remote
+    let on = a.host != ""
+    section_header(mut v,p,"header","Workspace bridge","Expose a single workspace to your phone while the desktop runs.",0.0) { mut v =>
+        if on { badge(mut v,p,"state","Running",.Good) } else if s.link == .Offline { badge(mut v,p,"state","Unavailable",.Warning) } else { badge(mut v,p,"state","Idle") }
+    }
+    let none = s.root == ""
+    setting(mut v,p,"workspace",Setting { title: if none { "No workspace selected" } else { s.workspace_label() }, first: true,
+        about: if none { "Select or add a workspace before starting the mobile bridge." } else { s.root.clone() } }) { mut v => nothing(mut v) }
+    if on {
+        let kind = if a.host == "127.0.0.1" { "This computer only" } else if client.Relay.matches(s.phone_relay,a.host) { "OpenTunnel relay" } else { "Private network" }
+        setting(mut v,p,"endpoint",Setting { title: "Endpoint", about: if a.port == 0 { a.host.clone() } else { "${a.host}:${a.port}" } }) { mut v => badge(mut v,p,"kind",kind) }
+        return
+    }
+    if none { return }
+    setting(mut v,p,"address",Setting { title: "Network address", wide: 210.0,
+        about: "This computer's private IPv4 address on a network you trust. Leave it blank to test on this computer only. Access ends when you switch projects, reconnect or close Cowork." }) { mut v =>
+        v.col("address-box",ui.Box.fixed(210.0,32.0)) { mut v =>
+            let spec = field_style(mut v,p,a.address.value == "")
+            v.field("address","127.0.0.1",a.address.value,spec) { move value => .Text { input: .MobileAddress, value: move value } }
+        }
+    }
+    if s.phone_relay is .Some(target) {
+        setting(mut v,p,"relay",Setting { title: "OpenTunnel relay", wide: 150.0, about: "Away from this network? Pair through ${target.host}. The relay stays off until you confirm." }) { mut v =>
+            press(mut v,p,"use","","Use OpenTunnel…",.Soft,s.link == .Open && s.flag("remoteAccess"),.Remote(.Relay))
+        }
+    }
+}
+
+priv fn pairing(s: State, mut v: ui.View<Msg>, p: Paint, width: f32) {
+    let a = s.remote
+    section_header(mut v,p,"header","Pairing QR","Scan this QR code from Cowork Mobile or copy the pairing key manually.",0.0) { mut v => nothing(mut v) }
+    if a.host == "" {
+        empty_state(mut v,p,"none","qr-code",("Enable remote access to generate a pairing QR","Once the bridge is running, scan the QR code from Cowork Mobile.")) { mut v => nothing(mut v) }
+        return
+    }
+    if !a.showing || a.image.is_none() {
+        let words = if a.host == "127.0.0.1" { "Only apps on this computer can reach it. For a phone, stop access and enter this computer's private address." }
+            else { "Show it when your phone is ready. New phones start with all permissions off." }
+        empty_state(mut v,p,"hidden","qr-code",("The pairing QR is hidden",words)) { mut v => press(mut v,p,"reveal","eye","Show QR code",.Primary,a.port != 0 && !a.busy,.Remote(.Reveal)) }
+        return
+    }
+    v.col("code",ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.xy(0.0,24.0) }) { mut v =>
+        let size = std.num.min(QR_SIZE.to_f32(),width-22.0)
+        let white = v.style(ui.Style { bg: .Some(color(0xffffff)), border: .Some(p.edge), border_w: 1.0, radius: 12.0 })
+        v.col("card",ui.Box { w: .Fixed { pt: size+20.0 }, h: .Fixed { pt: size+20.0 }, style: white, pad: ui.Insets.all(10.0) }) { mut v =>
+            v.image("pairing-image",ui.Size { w: size, h: size },a.image)
+        }
+        v.row("buttons",ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            press(mut v,p,"copy","copy",if a.copied { "Pairing key copied" } else { "Copy pairing key" },.Soft,a.code.is_some(),.Remote(.Copy))
+            press(mut v,p,"hide","eye-off","Hide",.Soft,true,.Remote(.Hide))
+        }
+        page_text(mut v,"note","Works once, for ten minutes after access was enabled. Keep it private.",p.dim,true)
+    }
+}
+
+priv fn trusted_phones(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let a = s.remote
+    let free = s.link == .Open && !a.busy && a.request.is_none()
+    let n = a.devices.len()
+    section_header(mut v,p,"header","Trusted devices","Trust is scoped to this workspace. Revoked phones lose access immediately.",0.0) { mut v => nothing(mut v) }
+    if a.host != "" {
+        v.row("all",ui.Box { gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+            press(mut v,p,"refresh","refresh-ccw","Refresh",.Soft,free,.Remote(.Refresh))
+            if n > 0 { press(mut v,p,"forget-all","trash-2","Forget all devices",.Danger,free,.Remote(.ForgetAll)) }
+        }
+    }
+    if n == 0 {
+        if a.busy || a.request.is_some() { spacer(mut v,"above",12.0); page_text(mut v,"reading","Checking device access…",p.dim); return }
+        empty_state(mut v,p,"none","smartphone",("No trusted device yet","Scan the pairing QR to connect your first mobile device.")) { mut v => nothing(mut v) }
+        return
+    }
+    for i in s.pages.rows_from("phones",n)..s.pages.rows_to("phones",n) {
+        if i > s.pages.rows_from("phones",n) { hairline(mut v,"line-$i",p) }
+        phone_card(s,mut v,p,i,free)
+    }
+    more_rows(s,mut v,p,"phones",n)
+}
+
+priv fn phone_card(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, free: bool) {
+    let d = s.remote.devices[i]
+    v.col("phone-$i",ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0,14.0) }) { mut v =>
+        v.row("head",ui.Box { gap: 12.0, justify: .SpaceBetween }) { mut v =>
+            v.col("about",ui.Box { gap: 4.0 }) { mut v =>
+                v.row("name",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    symbol(mut v,"icon","smartphone",15.0,p.text)
+                    caption(mut v,"words",d.name,p.text,14.0,0,true)
+                }
+                page_text(mut v,"id","Device ID: ${shorten(d.id,80)}",p.dim)
+                page_text(mut v,"key","Fingerprint: ${d.fingerprint}",p.dim)
+                if d.paired != "" { page_text(mut v,"paired","Paired: ${s.pages.local_time(d.paired)}",p.dim) }
+                if d.connected != "" { page_text(mut v,"connected","Last connected: ${s.pages.local_time(d.connected)}",p.dim) }
+            }
+            press(mut v,p,"forget","trash-2","Forget",.Danger,free,.Remote(.Forget(i)))
+        }
+        hairline(mut v,"line",p)
+        page_text(mut v,"rights","Permissions",p.dim)
+        let names = permission_names()
+        // Rust begins with reading, which the server names last.
+        for k in 0..names.len() {
+            let j = (k+names.len()-1)%names.len()
+            v.row("right-$j",ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                caption(mut v,"name",names[j],p.dim,14.0,0,true)
+                limited_switch(mut v,p,"switch",names[j],Flip { on: d.permissions[j], can: free },.Remote(.Toggle(i,j)))
+            }
+        }
+    }
+}

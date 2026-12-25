@@ -51,7 +51,8 @@ priv fn State.list_folder(mut s: State, path: str, quiet: bool) {
     let id = "desktop-file-${s.serial}"
     s.browser.asked.insert(folder.clone(),true)
     s.pending.insert(id.clone(),Pending { method: "fs/list", value: folder, thread: if quiet { "quiet" } else { "" }, stamp: s.serial })
-    s.effects.push(.File { id, path: "/cowork/fs/list?path=$encoded" })
+    let hidden = if s.pages.options.hidden_files { "&includeHidden=true" } else { "" }
+    s.effects.push(.File { id, path: "/cowork/fs/list?path=$encoded$hidden" })
 }
 
 priv fn State.can_read_files(mut s: State, quiet: bool) -> bool {
@@ -63,18 +64,23 @@ priv fn State.can_read_files(mut s: State, quiet: bool) -> bool {
 priv fn State.full_path(s: State, path: str) -> str { if std.path.is_abs(path) { path.clone() } else { std.path.join(s.root,path) } }
 
 fn State.open_file(mut s: State, path: str) {
-    if !s.can_read_files(false) { return }
     let full = s.full_path(path)
     if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
-    if full == s.preview.path { s.file_opened(); return }
-    if s.saving.is_some() { s.error = "Finish saving the copy before opening another file."; return }
+    if full == s.open_path() && full != "" { s.file_opened(); return }
+    if s.is_saving() { s.error = "Finish saving before opening another file."; return }
     if !s.flush_editor() { return }
     if s.unpark(full) { return }
+    if !s.can_read_files(false) { return }
+    if !allowed(s.root,full) { s.error = "Choose a path inside this project."; return }
     if s.browser.busy { s.error = "Wait for the previous file to open."; return }
+    if is_slides_path(full) { s.error = ""; s.open_slides(full); return }
     s.error = ""
     s.info = ""
     s.fetch_file(full)
 }
+
+/// Pages are laid out and drawn as they come into view, so these files can be long. The engines take as much.
+priv fn most_bytes(path: str) -> u64 { if format(path) == .Pdf || is_word_file(path) { client.FILE_BYTES } else { MAX_FILE } }
 
 fn State.fetch_file(mut s: State, full: str) {
     if s.pending.len() >= 64 || !s.can_read_files(true) || !allowed(s.root,full) { return }
@@ -90,23 +96,36 @@ fn State.fetch_file(mut s: State, full: str) {
     s.serial += 1
     let id = "desktop-file-${s.serial}"
     s.pending.insert(id.clone(),Pending { method: "fs/preview", value: full.clone(), stamp: s.serial })
-    s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${MAX_FILE+1}" })
+    s.effects.push(.File { id, path: "/cowork/fs/preview?path=$encoded&maxBytes=${most_bytes(full)+1}" })
     s.browser.stamp = s.serial
+    s.opening.name = std.path.file_name(full) ?? ""
     s.browser.busy = true
 }
 
 fn State.got_file(mut s: State, id: str, status: u16, move body: Vec<u8>) {
     let .Some(q) = s.pending.remove(id) else { return }
+    if q.method == SLIDES_RAW { s.got_slides(q,status,move body); return }
     if q.method == "fs/attachment" {
         if id == s.upload.request { s.attachment_read(q,status,body.view_of()) }
         return
     }
+    if q.method == SHOT_METHOD { s.got_shot(q,status,move body); return }
+    if q.method == PICTURE_METHOD { s.got_picture(q.value,status,move body); return }
     if q.method == "fs/list" { s.got_folder(q,status,move body); return }
     if q.method != "fs/preview" || q.stamp != s.browser.stamp { return }
     s.browser.busy = false
-    if status != 200 { s.error = file_problem(status); return }
-    if body.len() > MAX_FILE { s.error = "This preview exceeds 12 MiB. Attach the file to ask about it."; return }
+    if status != 200 { s.stop_reloading(); s.error = file_problem(status); return }
+    let is_pdf = format(q.value) == .Pdf
+    let most = most_bytes(q.value)
+    if body.len() > most {
+        s.stop_reloading()
+        s.error = "This preview exceeds ${most/(1024*1024)} MiB. Attach the file to ask about it."
+        return
+    }
+    if s.shows_same_pages(q.value,body.view_of()) { return }
     s.browser.busy = true
+    if is_pdf { s.read_pdf(q.value,move body); return }
+    if is_word_file(q.value) { s.work.push(.Word { stamp: q.stamp, read: WordRead { path: q.value.clone(), bytes: move body }, is_new: true }); return }
     s.work.push(.Inspect { stamp: q.stamp, path: q.value.clone(), bytes: move body })
 }
 
@@ -157,6 +176,11 @@ fn State.reread_files(mut s: State) {
     for path in s.browser.open.keys_cloned() { s.list_folder(path,true) }
 }
 
+/// Lists the tree again with or without hidden files, now or when it shows next.
+fn State.forget_files(mut s: State) {
+    if s.files_open { s.reread_files() } else { s.browser.folder = "" }
+}
+
 enum FileAction { Fold(str), Rename(str), RenameDone, RenameCancel, More }
 
 fn State.file_action(mut s: State, move action: FileAction) {
@@ -194,7 +218,9 @@ fn name_problem(name: str) -> str {
 /// A file or folder has a new name on the disk.
 fn State.file_renamed(mut s: State, old: str, new: str) {
     if s.preview.path == old { s.preview.path = new.clone() }
+    if s.slides.file.path == old { s.slides.file.path = new.clone() }
     s.move_file_tab(old,new)
+    s.rename_pages(old,new)
     let _ = s.browser.open.remove(old)
     s.list_folder(std.path.parent(old) ?? "",true)
 }
@@ -405,5 +431,5 @@ test "workspace documents in Markdown stay inside the sidecar" {
         assert !project_attachment(bad)
     }
     let blocks = rich_text("[Preview](docs/report.docx)")
-    assert blocks.any(|part| part.kind == .Link && part.tag == "docs/report.docx")
+    assert blocks.len() == 1 && blocks[0].spans[0].link == "docs/report.docx"
 }

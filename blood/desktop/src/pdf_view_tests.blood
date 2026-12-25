@@ -1,0 +1,139 @@
+/// The PDF viewer as a user meets it, with its worker but without threads.
+namespace desktop
+
+priv struct PdfTry { s: State, desk: PdfDesk = PdfDesk {} }
+
+priv fn opened_pdf() -> PdfTry needs { std.sys.Clock } {
+    let t = PdfTry { s: fixture("scene") }
+    t.s.read_pdf("${t.s.root}/Visit.pdf",std.bytes.of_str(sample_report()))
+    t.work()
+    let _ = t.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+    t.work()
+    t
+}
+
+priv fn PdfTry.work(mut t: PdfTry) needs { std.sys.Clock } {
+    for _ in 0..400 {
+        let .Some(job) = t.s.next_pdf_job() else { return }
+        let doc = job.doc
+        let answer = provide { drawing_fonts.FontFiles.Nothing, pdf_tools.LocalOcr } { t.desk.answer(move job,[]) }
+        t.s.pdf_answer(doc,move answer)
+    }
+    assert false
+}
+
+priv fn PdfTry.does(mut t: PdfTry, move a: PdfAction) needs { std.sys.Clock } { t.s.pdf_action(move a); t.work() }
+
+priv fn PdfTry.press(mut t: PdfTry, x: f64, y: f64, clicks: u32) needs { std.sys.Clock } {
+    let spot = t.s.pdf.doc[0].spot(0)
+    let k = t.s.pdf.doc[0].scale
+    t.does(.Press { x: (spot.x+x*k).to_f32(), y: (spot.y+y*k).to_f32(), clicks, extends: false })
+    t.does(.Release)
+}
+
+test "a PDF turns pages, fits and zooms, and stays inside its pages" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        assert t.s.pdf.doc[0].status.pages.len() == 3 && t.s.pdf.doc[0].here == 0
+        t.does(.Turn(1))
+        assert t.s.pdf.doc[0].here == 1
+        t.does(.Turn(9))
+        t.does(.Scroll { dx: 0.0, dy: 99999.0 })
+        assert t.s.pdf.doc[0].here == 2
+        let share = t.s.pdf.doc[0].share()
+        t.does(.ZoomStep(true))
+        assert t.s.pdf.doc[0].share() > share && t.s.pdf.doc[0].here == 2
+        t.does(.Fit)
+        t.does(.Go(0))
+        t.does(.Scroll { dx: -500.0, dy: -500.0 })
+        assert t.s.pdf.doc[0].here == 0 && t.s.pdf.doc[0].top >= 0.0
+    }
+}
+
+test "searching a PDF finds words on all pages and goes around" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.does(.Find(.Open))
+        t.does(.Words("room"))
+        let n = if t.s.pdf.doc[0].find is .Some(f) { f.found.len() } else { 0 }
+        assert n >= 6
+        t.does(.Find(.Previous))
+        assert t.s.pdf.doc[0].here == 2
+        t.does(.Find(.Next))
+        assert t.s.pdf.doc[0].here == 0 && t.s.pdf.doc[0].find is .Some(f) && f.at == 0
+        t.does(.Words("no such words"))
+        assert t.s.pdf.doc[0].find is .Some(f) && f.found.is_empty()
+    }
+}
+
+test "words of a PDF are chosen and copied, and links go to pages and ask before the web" {
+    provide { std.sys.Host } {
+        let t = opened_pdf()
+        t.press(80.0,88.0,2)
+        t.does(.Copy)
+        assert t.s.copy_request == .Some("Studio")
+        t.press(100.0,317.0,1)
+        assert t.s.pdf.doc[0].here == 2
+        t.does(.Go(0))
+        t.press(240.0,317.0,1)
+        assert t.s.effects.any(|e| e is .OpenUrl("https://example.com/rooms"))
+    }
+}
+
+test "marks can be undone, and saving writes them unless the file changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pdf-view-")?
+        let done = try mark_and_save(dir.path().clone())
+        dir.close()?
+        done?
+    }
+}
+
+priv fn mark_and_save(root: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root,"Visit.pdf")
+    std.sys.write_text(path,sample_report())?
+    let t = PdfTry { s: fixture("scene") }
+    t.s.root = root.clone()
+    t.s.read_pdf(path,std.bytes.of_str(sample_report()))
+    t.work()
+    let _ = t.s.pdf.doc[0].place_in(ui.Size { w: 660.0, h: 700.0 },1.0)
+    t.does(.Edit)
+    t.s.pdf.doc[0].choose("two rooms")
+    t.does(.Mark(.Highlight))
+    assert t.s.preview.dirty && t.s.pending_file_changes()
+    t.does(.Undo)
+    assert !t.s.preview.dirty
+    t.does(.Redo)
+    t.does(.Save { overwrites: false })
+    t.write()
+    assert !t.s.preview.dirty && t.s.pdf.doc[0].error == "" && t.s.info == "Saved."
+    assert std.sys.Fs.read(path)?.len() > sample_report().len()
+    // Another program writes the file. Saving doesn't overwrite that unasked.
+    std.sys.write_text(path,"${sample_report()}\n")?
+    t.does(.Rotate)
+    t.does(.Save { overwrites: false })
+    t.write()
+    assert t.s.preview.dirty && t.s.pdf.doc[0].is_conflict
+    t.does(.Save { overwrites: true })
+    t.write()
+    assert !t.s.preview.dirty && t.s.pdf.doc[0].error == ""
+}
+
+/// Does what the app does with the packed file.
+priv fn PdfTry.write(mut t: PdfTry) needs { std.sys.Clock, std.sys.Fs } {
+    for e in std.mem.take(mut t.s.effects) { if e is .WritePdf(w) { t.s.write_pdf(w) } }
+    t.work()
+}
+
+test "a long scan opens, and other files stop at their own size" {
+    let s = fixture("chat")
+    for (name,size,opens) in [("Scan.pdf",40u64,true),("Report.docx",40,true),("Scan.pdf",101,false),("notes.txt",13,false)] {
+        s.error = ""
+        s.work.clear()
+        s.fetch_file(std.path.join(s.root,name))
+        let .File { id, path } = s.effects[s.effects.len()-1] else { assert false; return }
+        assert path.contains("maxBytes=${if name == "notes.txt" { MAX_FILE+1 } else { client.FILE_BYTES+1 }}")
+        s.got_file(id.clone(),200,std.bytes.of_str(std.text.repeat("a",size*1024*1024)))
+        assert (s.error == "") == opens
+    }
+}

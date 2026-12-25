@@ -1,0 +1,292 @@
+/// Colours for source code: which language a file has, and what its words are. It knows words, not grammar, so it takes time in
+/// proportion to the length of the text and never fails.
+namespace desktop
+
+/// What a stretch of text is, for its colour.
+@derive(Copy,Eq)
+enum TextInk { Plain, Dim, Faint, Link, Keyword, Quoted, Number, Comment, Type, Call, Property, Mark, Added, Removed }
+
+/// Kinds of files without code, as the table of Rust's `lang_for_path` has them. Code in a language that isn't known is coloured too.
+priv const NO_CODE: str = " 1c 7z a aac adoc ai apk arrow asc asciidoc avi avif avro bak bib bin bmp bz2 cer cfg changelog citation class conf config copying crt csv dat db deb der desktop device dist dll dmg doc dockerignore docx ds_store dta dylib editorconfig eml env eot eps epub err eslintignore example exe feather feature flac gif gitattributes gitignore gitkeep gitmodules gpg gz htaccess http icns ico ignore ini ipa iso jar jpeg jpg key lib license local lock lockb log logs lz4 m4a m4v mailmap man mbox mdc mediawiki mkv mov mp3 mp4 msi news notice npmignore o obj ogg old opus orc org orig otf out p12 parquet patents path pdf pem pfx pkg plain plist png po pod pot potx ppt pptx prettierignore properties ps psd psv pub pyc pyd pyo qmldir rar readme reg rej rest rlib rmeta rpm rst rtf sample service sha256 sha512 sig snap so socket sqlite sqlite3 srt ssv sum swo swp tar target temp texi text tgz tif tiff timer tmp todo tsv ttf txt vtt war wav webm webp whl wiki woff woff2 xls xlsx xz zip zst "
+
+/// How a language writes things.
+@derive(Copy,Eq)
+enum CodeFamily { Any, Script, Rust, Python, Ruby, Shell, Sql, Lua, Lisp, Data, Markup, Style, Diff, Tex }
+
+/// The family of the file at `path`, or nothing for a file that is no code.
+fn code_family(path: str) -> Option<CodeFamily> {
+    let name = std.path.file_name(path) ?? ""
+    match name.lower() {
+        "makefile" | "gnumakefile" | "dockerfile" | "containerfile" => return .Some(.Shell)
+        "cmakelists.txt" => return .Some(.Shell)
+        "build" | "buck" | "workspace" | "tiltfile" | "package" => return .Some(.Python)
+        "gemfile" | "rakefile" | "guardfile" | "capfile" | "brewfile" | "vagrantfile" | "dangerfile" | "appraisals" | "berksfile" | "thorfile" => return .Some(.Ruby)
+        _ => {}
+    }
+    let ext = file_extension(name)
+    if ext == "" || ext.len() > 24 || name.starts_with(".") && !name[1..].contains(".") || ext.ends_with("~") || NO_CODE.contains(" $ext ") { return .None }
+    let digits = std.bytes.of_str(ext).filter({ b => is_code_digit(b) }).len()
+    if digits == ext.len() { return .None }
+    let stem = name.lower()
+    if stem.starts_with("license.") || stem.starts_with("copying.") || stem.starts_with(".env.") { return .None }
+    .Some(family_of(ext))
+}
+
+/// The family of a language by the name that a block of code gives it, or by the ending of a file.
+fn family_of(name: str) -> CodeFamily {
+    match name {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "javascript" | "typescript" | "vue" | "svelte" | "astro" => .Script
+        "rs" | "rust" | "blood" | "ron" => .Rust
+        "py" | "pyi" | "pyw" | "python" | "bzl" | "bazel" | "star" | "mojo" | "gd" | "nim" => .Python
+        "rb" | "ruby" | "rake" | "gemspec" | "podspec" | "ex" | "exs" | "elixir" | "cr" | "jl" | "julia" => .Ruby
+        "sh" | "bash" | "zsh" | "fish" | "shell" | "console" | "ps1" | "psm1" | "psd1" | "powershell" | "cmake" | "mk" | "makefile" | "dockerfile" | "docker" | "pl" | "pm" | "perl" | "r" | "nix" | "awk" | "tcl" => .Shell
+        "sql" | "psql" | "mysql" | "sqlite" => .Sql
+        "lua" | "luau" | "hs" | "lhs" | "haskell" | "elm" | "ada" | "adb" | "vhd" | "vhdl" | "applescript" => .Lua
+        "lisp" | "cl" | "lsp" | "el" | "clj" | "cljs" | "cljc" | "clojure" | "scm" | "ss" | "sld" | "scheme" | "rkt" | "edn" | "asm" | "wat" => .Lisp
+        "json" | "json5" | "jsonc" | "jsonl" | "yaml" | "yml" | "toml" | "tf" | "tfvars" | "hcl" | "graphql" | "gql" | "cue" | "prisma" => .Data
+        "html" | "htm" | "xml" | "xhtml" | "svg" | "xsd" | "xsl" | "xslt" | "plist" | "storyboard" => .Markup
+        "css" | "scss" | "sass" | "less" => .Style
+        "diff" | "patch" => .Diff
+        "tex" | "ltx" | "sty" | "cls" | "erl" | "hrl" | "erlang" | "m" | "mat" | "matlab" | "prolog" => .Tex
+        _ => .Any
+    }
+}
+
+priv fn CodeFamily.keywords(f: CodeFamily) -> str {
+    match f {
+        .Script => " abstract any as async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface is keyof let namespace never new null number object of package private protected public readonly return satisfies set static string super switch symbol this throw true try type typeof undefined unknown var void while with yield "
+        .Rust => " as async await break const continue crate defer derive dyn else enum extern fail fails false fn for fork from if impl implements in is let linear loop match mod move mut namespace needs package priv provide pub ref return scope self Self service static struct super test trait true try type union unsafe use where while assert str bool char u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 "
+        .Python => " and as assert async await break case class continue def del elif else except False finally for from global if import in is lambda match None nonlocal not or pass raise return self True try while with yield var let proc func extends "
+        .Ruby => " alias and begin break case class def defined defmodule defp do else elsif end ensure false fn for function if import in let local module mutable next nil not or raise redo require rescue retry return self struct super then true undef unless until use using when while with yield "
+        .Shell => " add and arg begin break case cmd continue copy cut declare do done echo elif else elseif end endforeach endfunction endif endmacro entrypoint env esac eval exec exit export expose false fi for foreach from function if in inherit label let local macro my not null or our param printf read readonly return run set shift source sub test then throw trap true try unset until use user volume while workdir "
+        .Sql => " add all alter and as asc begin between by cascade case check column commit constraint create cross database default delete desc distinct drop else end except exists false foreign from full group having if in index inner insert intersect into is join key left like limit not null offset on or order outer over partition primary references returning right rollback select set table then transaction trigger true truncate union unique update using values view when where with "
+        .Lua => " and begin break case class deriving do else elseif end entity false for function goto hiding if import in infix instance is let local loop module new newtype nil not of on or out package port procedure qualified record repeat return set tell then to true type until where while with "
+        .Lisp => " and begin case cond def defmacro defn defun define do else export fn global if import in lambda let let* local loop module ns nil not or param quote recur require result set! setq true false type use when while "
+        .Data => " true false null nil yes no on off enum input interface model mutation query resource data variable output provider locals module type scalar schema union generator datasource fragment subscription "
+        .Style => " important and from to not only media import include mixin use forward extend if else for each while return function "
+        .Tex => " after begin break case catch else elseif end false for function fun global if of otherwise parfor persistent receive return switch true try when while "
+        .Markup | .Diff => ""
+        .Any => " abstract and as assert async await base begin bool break byte case catch chan char class const constexpr continue decimal def default defer del delete do done double elif else elsif end enum error except explicit export extends extern false final finally fixed float fn for foreach friend from fun func function global go goto if impl implements import in include inline instanceof int interface internal is lambda let lock long loop map match mod module move mut mutable namespace native new nil none noexcept not null nullptr object of open operator or out override package params pass print priv private protected protocol pub public raise range readonly record ref register return sealed select self short signed sizeof static string struct super switch synchronized template then this throw throws trait transient true try type typedef typename uint union unsafe unsigned use using val var virtual void volatile when where while with yield "
+    }
+}
+
+priv fn CodeFamily.has_hash(f: CodeFamily) -> bool { f is .Python | .Ruby | .Shell | .Data }
+
+/// `//` and `/* */`.
+priv fn CodeFamily.has_slashes(f: CodeFamily) -> bool { f is .Any | .Script | .Rust | .Data | .Style }
+
+priv fn is_code_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+priv fn is_code_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The coloured stretches of a text, in order. What is between them is plain.
+fn color_code(text: str, family: CodeFamily) -> Vec<TextBit> {
+    let out: Vec<TextBit> = []
+    if family is .Diff { color_diff(text,mut out); return out }
+    let words = family.keywords()
+    let at: u64 = 0
+    let n = text.len()
+    // Whether a tag of XML or HTML is open.
+    let is_tag = false
+    // At the start of a line, after its indentation.
+    let is_first = true
+    while at < n {
+        let b = text.byte(at)
+        if b == '\n' { is_first = true; at += 1; continue }
+        if b == ' ' || b == '\t' || b == '\r' { at += 1; continue }
+        let was_first = is_first
+        is_first = false
+        if family is .Markup {
+            if text[at..].starts_with("<!--") { let to = past(text,at+4,"-->"); put_ink(mut out,at,to,.Comment); at = to; continue }
+            if !is_tag {
+                if b == '<' { is_tag = true; let to = after_mark(text,at); put_ink(mut out,at,to,.Mark); at = to; let end = code_word_end(text,at); put_ink(mut out,at,end,.Keyword); at = end; continue }
+                if b == '&' { let end = code_word_end(text,at+1); if end < n && text.byte(end) == ';' { put_ink(mut out,at,end+1,.Number); at = end+1; continue } }
+                at = text_end(text,at+1)
+                continue
+            }
+            if b == '>' { is_tag = false; put_ink(mut out,at,at+1,.Mark); at += 1; continue }
+        }
+        let comment = comment_end(text,at,family,was_first)
+        if comment > at { put_ink(mut out,at,comment,.Comment); at = comment; continue }
+        if b == '"' || b == '\'' || b == '`' {
+            let to = quote_end(text,at,family)
+            if to > at {
+                let ink: TextInk = if family is .Data && next_byte(text,to) == ':' { .Property } else { .Quoted }
+                put_ink(mut out,at,to,ink)
+                at = to
+                continue
+            }
+        }
+        if is_code_digit(b) || (b == '#' && family is .Style && at+1 < n && is_code_digit(text.byte(at+1))) {
+            let to = at+1
+            while to < n && (is_code_digit(text.byte(to)) || is_code_letter(text.byte(to)) || (text.byte(to) == '.' && to+1 < n && is_code_digit(text.byte(to+1)))) { to += 1 }
+            put_ink(mut out,at,to,.Number)
+            at = to
+            continue
+        }
+        if is_code_letter(b) || (b == '\\' && family is .Tex) {
+            let to = std.num.max(code_word_end(text,at+1),at+1)
+            // Names in these have dashes.
+            if family is .Markup | .Style | .Data | .Lisp { while to+1 < n && text.byte(to) is '-' | ':' && is_code_letter(text.byte(to+1)) { to = code_word_end(text,to+1) } }
+            let word: str = text[at..to].clone()
+            put_ink(mut out,at,to,word_ink(text,word,to,family,words,was_first))
+            at = to
+            continue
+        }
+        if b == '$' && family is .Shell { let to = code_word_end(text,at+1); if to > at+1 { put_ink(mut out,at,to,.Type); at = to; continue } }
+        if b == '@' && family is .Any | .Script | .Python | .Rust | .Style { let to = code_word_end(text,at+1); if to > at+1 { put_ink(mut out,at,to,.Property); at = to; continue } }
+        let to = text.floor_char_boundary(std.num.min(at+1,n))
+        put_ink(mut out,at,std.num.max(to,at+1),.Mark)
+        at = std.num.max(to,at+1)
+    }
+    out
+}
+
+priv fn word_ink(text: str, word: str, to: u64, family: CodeFamily, words: str, was_first: bool) -> TextInk {
+    let next = next_byte(text,to)
+    match family {
+        .Markup => return .Property
+        .Data => {
+            if next is ':' | '=' { return .Property }
+            return if words.contains(" $word ") { .Keyword } else { .Plain }
+        }
+        .Style => {
+            if next == ':' { return .Property }
+            if next == '(' { return .Call }
+            return if words.contains(" $word ") { .Keyword } else { .Plain }
+        }
+        .Tex => if word.starts_with("\\") { return .Keyword }
+        // Without its case, as most write it in capitals.
+        .Sql => { if words.contains(" ${word.lower()} ") { return .Keyword }; return if next == '(' { .Call } else { .Plain } }
+        .Shell => if words.contains(" ${word.lower()} ") && (was_first || word.lower() == word) { return .Keyword }
+        _ => {}
+    }
+    if words.contains(" $word ") { return .Keyword }
+    let b = word.byte(0)
+    if b >= 'A' && b <= 'Z' { return .Type }
+    if to < text.len() && text.byte(to) is '(' | '!' && !(to+1 < text.len() && text.byte(to) == '!' && text.byte(to+1) == '=') { return .Call }
+    // What follows a dot, but not the end of a range.
+    let from = to-word.len()
+    if from > 1 && text.byte(from-1) == '.' && text.byte(from-2) != '.' { return .Property }
+    .Plain
+}
+
+/// Marks of the same colour that follow each other are one stretch, as there are many.
+priv fn put_ink(mut out: Vec<TextBit>, from: u64, to: u64, ink: TextInk) {
+    if ink == .Plain || to <= from { return }
+    let n = out.len()
+    if n > 0 && out[n-1].ink == ink && out[n-1].to == from { out[n-1].to = to; return }
+    out.push(TextBit { from, to, cut: .Code, ink })
+}
+
+priv fn code_word_end(text: str, from: u64) -> u64 {
+    let to = std.num.min(from,text.len())
+    while to < text.len() && (is_code_letter(text.byte(to)) || is_code_digit(text.byte(to))) { to += 1 }
+    to
+}
+
+/// The next byte after spaces in the same line, or 0.
+priv fn next_byte(text: str, from: u64) -> u8 {
+    let at = from
+    while at < text.len() && text.byte(at) == ' ' && at < from+64 { at += 1 }
+    if at < text.len() { text.byte(at) } else { 0 }
+}
+
+/// Past the next `words`, or the end of the text.
+priv fn past(text: str, from: u64, words: str) -> u64 {
+    if from >= text.len() { return text.len() }
+    if (try text.find_from(words,from)).ok() is .Some(at) { at+words.len() } else { text.len() }
+}
+
+priv fn line_end(text: str, from: u64) -> u64 {
+    let to = from
+    while to < text.len() && text.byte(to) != '\n' { to += 1 }
+    to
+}
+
+priv fn text_end(text: str, from: u64) -> u64 {
+    let to = from
+    while to < text.len() && !(text.byte(to) is '<' | '&' | '\n') { to += 1 }
+    to
+}
+
+/// Past `<`, `</`, `<!` or `<?`.
+priv fn after_mark(text: str, at: u64) -> u64 { if at+1 < text.len() && text.byte(at+1) is '/' | '!' | '?' { at+2 } else { at+1 } }
+
+/// The end of the comment that begins here, or `at`.
+priv fn comment_end(text: str, at: u64, family: CodeFamily, was_first: bool) -> u64 {
+    let b = text.byte(at)
+    let two = if at+1 < text.len() { text.byte(at+1) } else { 0u8 }
+    if b == '#' && family.has_hash() && (was_first || (at > 0 && text.byte(at-1) is ' ' | '\t')) { return line_end(text,at) }
+    if b == '/' && family.has_slashes() {
+        if two == '/' && !(family is .Style | .Data && at > 0 && text.byte(at-1) == ':') { return line_end(text,at) }
+        if two == '*' { return past(text,at+2,"*/") }
+    }
+    if b == '/' && two == '*' && family is .Sql { return past(text,at+2,"*/") }
+    if b == '-' && two == '-' && family is .Sql | .Lua { return line_end(text,at) }
+    if b == ';' && family is .Lisp { return line_end(text,at) }
+    if b == '%' && family is .Tex { return line_end(text,at) }
+    at
+}
+
+/// The end of the string that begins here, or `at` for a mark that begins none.
+priv fn quote_end(text: str, at: u64, family: CodeFamily) -> u64 {
+    let b = text.byte(at)
+    let n = text.len()
+    if family is .Any | .Rust | .Python | .Data {
+        let triple = if b == '"' { "\"\"\"" } else { "'''" }
+        if b != '`' && text[at..].starts_with(triple) { return past(text,at+3,triple) }
+    }
+    if family is .Lisp | .Tex && b != '"' { return at }
+    // A lifetime or a letter in quotes.
+    if family is .Rust && b == '\'' && !(at+1 < n && text.byte(at+1) == '\\') {
+        let to = at+2
+        while to < n && !text.is_char_boundary(to) { to += 1 }
+        return if to < n && text.byte(to) == '\'' { to+1 } else { at }
+    }
+    let goes_on = b == '`' && family is .Script | .Any
+    let to = at+1
+    while to < n {
+        let c = text.byte(to)
+        if c == '\\' { to += 2; continue }
+        if c == b { return to+1 }
+        // An apostrophe, or a string that is still being written.
+        if c == '\n' && !goes_on { return if b == '\'' { at } else { to } }
+        to += 1
+    }
+    if b == '\'' { at } else { n }
+}
+
+priv fn color_diff(text: str, mut out: Vec<TextBit>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let to = line_end(text,at)
+        if to > at {
+            let ink: TextInk = match text.byte(at) {
+                '+' => if text[at..to].starts_with("+++") { .Dim } else { .Added }
+                '-' => if text[at..to].starts_with("---") { .Dim } else { .Removed }
+                '@' => .Call
+                ' ' => .Plain
+                _ => .Dim
+            }
+            put_ink(mut out,at,to,ink)
+        }
+        at = to+1
+    }
+}
+
+/// The colours of Rune's syntax theme.
+fn Paint.text_ink(p: Paint, ink: TextInk) -> ui.Color {
+    match ink {
+        .Plain => p.text
+        .Dim | .Mark => p.dim
+        .Faint => p.faint
+        .Link => p.accent
+        .Comment => ui.Color.mix_srgb(p.dim,p.faint,0.4)
+        .Keyword => color(if p.dark { 0xcfb0f4 } else { 0x7955a0 })
+        .Quoted | .Added => color(if p.dark { 0x97d198 } else { 0x357a3a })
+        .Number => color(if p.dark { 0xf0b17d } else { 0x9a5505 })
+        .Type => color(if p.dark { 0x67d4d4 } else { 0x007d7e })
+        .Call => color(if p.dark { 0x94c3ff } else { 0x346aac })
+        .Property | .Removed => color(if p.dark { 0xf7a6ae } else { 0xa04556 })
+    }
+}

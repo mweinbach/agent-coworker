@@ -380,7 +380,7 @@ fn slicer_settings(s: State, mut v: ui.View<Msg>, p: Paint) {
             items
         }
     }
-    small_opener(mut v,p,"sheet-slicer-style","Style",Press { on: s.popup.key == "sheet-slicer-style" })
+    small_opener(mut v,p,"sheet-slicer-style","Style",ToolLook { on: s.popup.key == "sheet-slicer-style" })
     opens_popup(mut v) { at => Popup { key: "sheet-slicer-style", at, card: .SheetSlicer, width: SLICER_STYLES_WIDE } }
     if slicer.targets is .Pivots(_) && slicer.obstacle.is_none() {
         small_choice(mut v,p,s,"sheet-slicer-pivots","Filters",true) { g.shared_items(slicer) }

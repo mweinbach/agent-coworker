@@ -1,0 +1,684 @@
+/// The parts of `ui` blocks that show data: tables, comparisons, code, lists of events and small charts.
+namespace desktop
+
+fn Node.numbers(n: Node, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in n.items(if key == "values" && !n.has("values") { "data" } else { key },240) { if finite(v) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// Words side by side, with those that went struck and those that came in green.
+fn changes_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    let q = p.on(p.soft)
+    let t = q.plain_text(q.text)
+    let room = width-24.0
+    if !n.note.is_empty() {
+        v.col("diff",ui.Box { style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), pad: ui.Insets.all(8.0) }) { mut v => patch(mut v,q,n.note[0].body,Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: q.text }) }
+        return
+    }
+    // The runs of each line, with how wide they are.
+    let lines: Vec<Vec<(Change,f32)>> = [[]]
+    let x: f32 = 0.0
+    let space = v.measure_text(" ",font(14.0,0))
+    for change in n.changes {
+        let pad: f32 = if change.side == .Both { 0.0 } else { 10.0 }
+        let fresh = true
+        // A change stays on one line when it can.
+        if change.side != .Both && x > 0.0 { let whole = v.measure_text(change.text,font(14.0,0))+pad+0.5; if whole <= room && x+5.0+whole > room { lines.push([]); x = 0.0 } }
+        for word in change.text.split(" ") {
+            let w = v.measure_text(word,font(14.0,0))+0.5
+            let last = lines.len()-1
+            let more = if fresh { 5.0+pad } else { space }
+            if x > 0.0 && x+more+w > room { lines.push([(Change { text: word.clone(), side: change.side },w+pad)]); x = w+pad; fresh = false; continue }
+            if fresh { lines[last].push((Change { text: word.clone(), side: change.side },w+pad)); x += w+pad+if x > 0.0 { 5.0 } else { 0.0 }; fresh = false; continue }
+            let end = lines[last].len()-1
+            lines[last][end].0.text.push(" ")
+            lines[last][end].0.text.push(word)
+            lines[last][end].1 += space+w
+            x += space+w
+        }
+    }
+    v.col("diff",ui.Box { gap: 5.0, style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), pad: ui.Insets.all(12.0) }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i,ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 5.0 }) { mut v =>
+                for j in 0..lines[i].len() {
+                    let (run,wide) = lines[i][j]
+                    let ink = match run.side { .Both => t.ink, .Old => p.danger, .New => p.green }
+                    let bg = if run.side == .Both { ui.Color.clear() } else { q.tint(ink,if p.dark { 0.18 } else { 0.14 }) }
+                    v.stack("run-$j",ui.Box { w: .Fixed { pt: std.num.min(room,wide) }, h: .Fill, style: v.style(ui.Style { bg: .Some(bg), radius: 4.0 }) }) { mut v =>
+                        let words = v.style(ui.Style { color: .Some(ink), font: font(14.0,0), text_trim: .Cap, skip_text_measure: true, text_align: .Some(.Center) })
+                        v.text_box("text",run.text,.Fill,.Fill,words)
+                        if run.side == .Old { v.col("line",ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(5.0,0.0) }) { mut v => v.rect("ink",ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v,ink) }) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Makes columns fill `room`. Those of a fixed width keep it.
+priv fn spread(mut wide: Vec<f32>, heads: Vec<GridHead>, room: f32) {
+    let sum: f32 = 0.0
+    for w in wide { sum += w }
+    if sum > room { fit_columns(mut wide,room); return }
+    let loose_sum: f32 = 0.0
+    for i in 0..wide.len() { if heads[i].width == 0.0 { loose_sum += wide[i] } }
+    if loose_sum <= 0.0 { return }
+    for i in 0..wide.len() { if heads[i].width == 0.0 { wide[i] += (room-sum)*wide[i]/loose_sum } }
+}
+
+fn grid_table(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let .Some(g) = n.grid else { return }
+    let compact = n.flag("compact")
+    let px: f32 = if compact { 8.0 } else { 12.0 }
+    let py: f32 = if compact { 5.0 } else { 8.0 }
+    let t: Type = if compact { p.ui_text(p.text) } else { p.plain_text(p.text) }
+    let wide: Vec<f32> = []
+    for c in 0..g.heads.len() {
+        let h = g.heads[c]
+        if h.width > 0.0 { wide.push(h.width); continue }
+        let most = v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+if h.sorts { 15.0 } else { 0.0 }
+        for row in g.rows {
+            let cell = row.cells[c]
+            most = std.num.max(most,v.measure_text(shorten(cell.text,160),font(if cell.badge { 12.0 } else { t.size },if cell.mono { ui.FACE_MONO } else { 0 }))+if cell.badge { 14.0 } else { 1.0 })
+        }
+        wide.push(std.num.max(h.least,std.num.min(most,420.0)+2.0*px))
+    }
+    spread(mut wide,g.heads,width-2.0)
+    let q = p.on(p.bg)
+    let sorter = n.handler("onSort")
+    let click = n.handler("onRowClick")
+    let sorted = n.word("sortKey")
+    let down = std.text.ascii_lower_str(n.word("sortDir")) == "desc"
+    let mark = "${b.key}#${n.id}"
+    let hint = n.first(["searchPlaceholder","placeholder"])
+    if hint == "" { hint = "Filter rows…" }
+    v.col("table",ui.Box { gap: 8.0 }) { mut v =>
+        if n.flag("searchable") || g.csv != "" {
+            v.row("tools",ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
+                if n.flag("searchable") { v.row("search",ui.Box { w: .Fixed { pt: std.num.min(300.0,width*0.6) } }) { mut v => text_field(mut v,p,b,n,(hint.clone(),hint),n.handler("onSearch"),"") } }
+                v.space()
+                if g.csv != "" { copy_chip(mut v,p,"csv","Copy CSV",s.chat.copied == mark,.Chat(.Live(.Press { block: b.key.clone(), press: Press { copy: g.csv.clone(), mark: mark.clone() } }))) }
+            }
+        }
+        v.col("frame",ui.Box { style: v.style(ui.Style { bg: .Some(p.bg), radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
+            v.row("head",ui.Box { style: fill(mut v,q.soft) }) { mut v =>
+                for c in 0..g.heads.len() {
+                    let h = g.heads[c]
+                    let on = sorted != "" && (h.key == sorted || h.label == sorted)
+                    let live = h.sorts && sorter != ""
+                    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if live { .Some(q.hover) } else { .None } })
+                    v.row_ix(c,ui.Box { w: .Fixed { pt: wide[c] }, h: .Fixed { pt: 20.0+2.0*py }, style, align: .Center, gap: 4.0, justify: match h.side { .Right => .End, .Center => .Center, _ => .Start }, pad: ui.Insets.xy(px,0.0) }) { mut v =>
+                        if live { v.on_click(b.does(sorter,loose.text(h.key))) }
+                        let free = wide[c]-2.0*px-if on { 15.0 } else { 0.0 }
+                        let own = std.num.min(free,v.measure_text(h.label,font(13.0,ui.FACE_SEMIBOLD))+1.0)
+                        v.row("words",ui.Box { w: .Fixed { pt: own } }) { mut v => caption(mut v,"label",h.label,if on { q.text } else { q.dim },13.0,ui.FACE_SEMIBOLD,true) }
+                        if on { symbol(mut v,"order",if down { "chevron-down" } else { "chevron-up" },11.0,p.accent) }
+                    }
+                    if live { v.describe(if on { ui.SELECTED } else { 0u8 },"") }
+                }
+            }
+            if g.rows.is_empty() {
+                hairline(mut v,"line",q)
+                let words = if b.text(n).trim_view().is_empty() { if n.word("empty") == "" { "No rows" } else { n.word("empty") } } else { "No matching rows" }
+                v.row("empty",ui.Box { justify: .Center, pad: ui.Insets.all(16.0) }) { mut v => caption(mut v,"words",words,q.dim,13.0,0,false) }
+            }
+            for r in 0..g.rows.len() {
+                let row = g.rows[r]
+                let bg = if row.tone != .Plain { q.tint(hue(p,row.tone),if p.dark { 0.08 } else { 0.05 }) } else if n.flag("striped") && r%2 == 1 { ui.Color.mix_srgb(p.bg,q.soft,0.55) } else { p.bg }
+                hairline(mut v,"line-$r",q)
+                v.row("row-$r",ui.Box { style: v.style(ui.Style { bg: .Some(bg), hover_bg: if click == "" { .None } else { .Some(ui.Color.over_srgb(bg,p.text,0.05)) } }), align: .Center }) { mut v =>
+                    if click != "" { v.on_click(b.does(click,number(row.index))) }
+                    for c in 0..row.cells.len() {
+                        let cell = row.cells[c]
+                        v.row_ix(c,ui.Box { w: .Fixed { pt: wide[c] }, justify: match cell.side { .Right => .End, .Center => .Center, _ => .Start }, pad: ui.Insets.xy(px,py) }) { mut v =>
+                            if cell.badge { badge(mut v,q,"badge",cell.text,cell.tone); return }
+                            let look = Type { size: if cell.mono { t.size*0.92 } else { t.size }, height: t.height, face: if cell.mono { ui.FACE_MONO } else if cell.tone == .Plain { 0 } else { ui.FACE_MEDIUM }, ink: cell.tone.ink(p,q.text) }
+                            if cell.side is .Left | .None { set_text(mut v,"text",cell.text,look,wide[c]-2.0*px) } else { cell_text(s,mut v,q,[Span { text: cell.text.clone() }],cell.side,look,wide[c]-2.0*px) }
+                        }
+                    }
+                }
+                if click != "" { v.describe(0u8,"") }
+            }
+            if g.pages < 2 { return }
+            hairline(mut v,"foot-line",q)
+            let turn = n.handler("onPage")
+            v.row("foot",ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+                caption(mut v,"count","${g.from+1}–${g.from+g.rows.len()} of ${g.total}",q.dim,12.0,0,true)
+                tone_button(mut v,q,"before","Prev","",.Quiet,if g.page == 0 || turn == "" { .None } else { .Some(b.does(turn,number(g.page-1))) })
+                tone_button(mut v,q,"after","Next","",.Quiet,if g.page+1 >= g.pages || turn == "" { .None } else { .Some(b.does(turn,number(g.page+1))) })
+            }
+        }
+    }
+}
+
+/// The frame of code and terminals: a line with a name and a copy button, and the text.
+priv fn code_frame(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, picture: str, title: str, copy: str, body: |mut ui.View<Msg>, Paint| -> ()) {
+    let q = p.on(p.code)
+    let mark = "${b.key}#${n.id}"
+    v.col("code",ui.Box { style: v.style(ui.Style { bg: .Some(p.code), radius: 8.0, border: .Some(p.edge), border_w: 1.0, clip_children: true }) }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, right: 5.0 } }) { mut v =>
+            if picture != "" { symbol(mut v,"icon",picture,13.0,q.dim) }
+            caption(mut v,"title",title,q.dim,12.5,ui.FACE_MONO,true)
+            if n.number("exitCode") is .Some(code) { badge(mut v,q,"exit","exit ${std.f64.round(code).to_i64()}",if std.f64.round(code) == 0.0 { .Good } else { .Bad }) }
+            if copy != "" && n.flag("copyable",true) { copy_chip(mut v,q,"copy","Copy",s.chat.copied == mark,.Chat(.Live(.Press { block: b.key.clone(), press: Press { copy: copy.clone(), mark: mark.clone() } }))) }
+        }
+        hairline(mut v,"line",q)
+        let most = n.size("maxHeight",0.0,60.0,640.0)
+        if most > 0.0 { v.scroll("text",ui.Box { max_h: most, pad: ui.Insets.all(12.0) }) { mut v => body(mut v,q) } }
+        else { v.col("text",ui.Box { pad: ui.Insets.all(12.0) }) { mut v => body(mut v,q) } }
+    }
+}
+
+fn code_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    if n.note.is_empty() { return }
+    let code = n.note[0]
+    let title = n.first(["title","filename","language"])
+    if title == "" { title = if code.tag == "" { "code" } else { code.tag.clone() } }
+    code_frame(s,mut v,p,b,n,"",title,code.body) { mut v, q =>
+        let mono = Type { size: 12.5, height: 18.0, face: ui.FACE_MONO, ink: q.text }
+        let numbered = n.flag("lineNumbers") && !code.lines.is_empty()
+        let side = if numbered { v.measure_text("${code.lines.len()}",mono.font())+13.0 } else { 0.0 }
+        if code.lines.is_empty() { set_text(mut v,"text",code.body,mono,width-26.0); return }
+        for i in 0..code.lines.len() {
+            v.row_ix(i,ui.Box { min_h: mono.height }) { mut v =>
+                if numbered { v.row("number",ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: mono.height }, align: .Center, justify: .End, pad: ui.Insets { right: 12.0 } }) { mut v => v.decorative(); caption(mut v,"text","${i+1}",q.faint,12.5,ui.FACE_MONO,false) } }
+                if !code.lines[i].is_empty() { flow(s,mut v,q,"line",code.lines[i],mono,width-26.0-side) }
+            }
+        }
+    }
+}
+
+fn terminal_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let command = n.first(["command","cmd"])
+    let output = n.first(["output","code","value"])
+    if output == "" { output = n.text() }
+    while output.ends_with("\n") { output = output[..output.len()-1].clone() }
+    if command == "" && output == "" { fault(mut v,p,"none","No terminal command or output.",width); return }
+    let title = n.first(["title","cwd"])
+    let all = if command == "" { output.clone() } else if output == "" { command.clone() } else { "$command\n$output" }
+    code_frame(s,mut v,p,b,n,"terminal",if title == "" { "Terminal" } else { title },all) { mut v, q =>
+        let mono = Type { size: 12.5, height: 18.0, face: ui.FACE_MONO, ink: q.text }
+        v.col("lines",ui.Box { gap: 6.0 }) { mut v =>
+            if command != "" { v.row("command",ui.Box { gap: 6.0 }) { mut v =>
+                v.row("mark",ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => caption(mut v,"text",r"$",p.accent,12.5,ui.FACE_MONO,false) }
+                set_text(mut v,"text",command,mono,width-44.0)
+            } }
+            if output != "" { set_text(mut v,"output",output,Type { ink: q.dim, ..mono },width-26.0) }
+        }
+    }
+}
+
+priv fn status_hue(status: str) -> Hue {
+    match status { "done" | "complete" | "completed" | "success" => .Good, "active" | "current" | "running" | "in-progress" => .Accent, "error" | "failed" | "danger" => .Bad, "warning" | "warn" => .Warning, "info" => .Info, _ => .Plain }
+}
+
+fn timeline_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let items = n.items(if n.has("items") { "items" } else { "events" },64)
+    if items.is_empty() { fault(mut v,p,"none","No timeline items.",width); return }
+    let click = n.on(["onItemClick","onClick","onSelect"])
+    v.col("timeline",ui.Box {}) { mut v =>
+        for i in 0..items.len() {
+            let item = items[i]
+            let status = std.text.ascii_lower_str(entry_word(item,["status"]))
+            let named = entry_word(item,["tone"])
+            let h = if named == "" { status_hue(status) } else { tone_named(named) }
+            let picture = named_icon(entry_word(item,["icon"])) ?? match status_hue(status) { .Good => "circle-check", .Bad => "circle-x", .Warning => "triangle-alert", _ => if status is "pending" | "todo" | "upcoming" { "circle-dashed" } else { "" } }
+            let title = entry_word(item,["title","label"])
+            if title == "" { title = "Event" }
+            let (when,about,word) = (entry_word(item,["time","date","subtitle"]),entry_word(item,["description","body","detail"]),entry_word(item,["badge"]))
+            let last = i+1 == items.len()
+            v.row_ix(i,ui.Box { gap: 8.0, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if click == "" { .None } else { .Some(p.hover) }, radius: 6.0 }) }) { mut v =>
+                if click != "" { v.on_click(b.does(click,item.clone())) }
+                v.col("rail",ui.Box { w: .Fixed { pt: 18.0 }, h: .Fill, align: .Center, gap: 3.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                    v.decorative()
+                    if picture != "" { symbol(mut v,"icon",picture,15.0,h.ink(p,p.dim)) } else {
+                        v.row("mark",ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center }) { mut v => v.rect("dot",ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(h.ink(p,p.edge_strong)), corners: .Circle }) }) }
+                    }
+                    if !last { v.rect("line",ui.Box { w: .Fixed { pt: 1.5 }, h: .Fill, min_h: 14.0, style: fill(mut v,p.edge) }) }
+                }
+                v.col("words",ui.Box { gap: 3.0, pad: ui.Insets { bottom: if last { 0.0 } else { 12.0 } } }) { mut v =>
+                    v.row("head",ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        let side = (if when == "" { 0.0 } else { v.measure_text(when,font(12.0,0))+7.0 })+if word == "" { 0.0 } else { v.measure_text(word,font(12.0,1))+21.0 }
+                        let own = std.num.min(std.num.max(60.0,width-26.0-side),v.measure_text(title,font(14.0,1))+1.0)
+                        v.col("title",ui.Box { w: .Fixed { pt: own } }) { mut v => set_text(mut v,"text",title,Type { face: ui.FACE_MEDIUM, ..p.plain_text(p.text) },own) }
+                        if word != "" { badge(mut v,p,"badge",word,if entry_word(item,["badgeTone"]) == "" { h } else { tone_named(entry_word(item,["badgeTone"])) }) }
+                        v.space()
+                        if when != "" { caption(mut v,"when",when,p.faint,12.0,0,false) }
+                    }
+                    if about != "" { set_text(mut v,"about",about,p.ui_text(p.dim),width-26.0) }
+                }
+            }
+            if click != "" { v.describe(0u8,"") }
+        }
+    }
+}
+
+/// Numbered steps with lines between them. In a narrow place they stand below each other.
+fn steps_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let items = n.items(if n.has("items") { "items" } else { "steps" },16)
+    if items.is_empty() { return }
+    let current = n.size("current",0.0,0.0,64.0).to_u64()
+    let click = n.on(["onChange","onSelect"])
+    let wide: Vec<f32> = []
+    let sum: f32 = 0.0
+    for item in items {
+        let w = 38.0+std.num.max(v.measure_text(step_title(item),font(13.0,2)),v.measure_text(entry_word(item,["description","subtitle"]),font(12.0,0)))
+        wide.push(std.num.min(w,width))
+        sum += w
+    }
+    let count = items.len()
+    let across = sum+28.0*(count-1).to_f32() <= width
+    let line = if count > 1 { (width-sum)/(count-1).to_f32()-12.0 } else { 0.0 }
+    if across {
+        v.row("steps",ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..count {
+                step(mut v,p,b,items[i],i,current,click,wide[i])
+                if i+1 < count { v.col("line-$i",ui.Box { w: .Fixed { pt: line }, pad: ui.Insets { top: 13.0 } }) { mut v => v.rect("ink",ui.Box { h: .Fixed { pt: 1.5 }, style: fill(mut v,if i < current { p.green } else { p.edge }) }) } }
+            }
+        }
+        return
+    }
+    v.col("steps",ui.Box { gap: 4.0 }) { mut v => for i in 0..count { step(mut v,p,b,items[i],i,current,click,width) } }
+}
+
+priv fn step_title(item: std.json.Value) -> str {
+    if item.is_object() { let word = entry_word(item,["label","title"]); if word == "" { "Step" } else { word } } else { plain_text(item) }
+}
+
+priv fn step(mut v: ui.View<Msg>, p: Paint, b: Live, item: std.json.Value, i: u64, current: u64, click: str, width: f32) {
+    let status = std.text.ascii_lower_str(entry_word(item,["status"]))
+    let h: Hue = if status != "" { status_hue(status) } else if i < current { .Good } else if i == current { .Accent } else { .Plain }
+    let about = entry_word(item,["description","subtitle"])
+    v.row("step-$i",ui.Box { w: .Fixed { pt: width }, gap: 7.0, pad: ui.Insets.xy(4.0,3.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if click == "" { .None } else { .Some(p.hover) }, radius: 6.0 }) }) { mut v =>
+        if click != "" { v.on_click(b.does(click,number(i))) }
+        let circle = v.style(ui.Style { bg: .Some(h.ink(p,p.soft)), corners: .Circle, border: .Some(h.ink(p,p.edge_strong)), border_w: 1.0 })
+        v.row("mark",ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: circle, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if h == .Good { symbol(mut v,"tick","check",12.0,p.bg) } else { caption(mut v,"number","${i+1}",if h == .Plain { p.dim } else { p.bg },11.0,ui.FACE_SEMIBOLD,false) }
+        }
+        v.col("words",ui.Box { gap: 1.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            set_text(mut v,"title",step_title(item),Type { face: if h == .Accent { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ..p.ui_text(if h == .Bad { p.danger } else if h == .Plain { p.dim } else { p.text }) },width-36.0)
+            if about != "" { set_text(mut v,"about",about,p.caption_text(p.faint),width-36.0) }
+        }
+    }
+    if click != "" { v.describe(0u8,"") }
+}
+
+priv struct Branch { item: std.json.Value, id: str, depth: u64 }
+
+/// The rows of a tree whose parents are all open.
+priv fn open_rows(items: Vec<std.json.Value>, prefix: str, depth: u64, open: Vec<str>, mut out: Vec<Branch>) {
+    if depth > 12 { return }
+    for i in 0..items.len() {
+        if out.len() >= 400 { return }
+        if !items[i].is_object() { continue }
+        let id = entry_word(items[i],["id"])
+        if id == "" { id = if prefix == "" { "$i" } else { "$prefix.$i" } }
+        let opened = open.contains(id)
+        out.push(Branch { item: items[i].clone(), id: id.clone(), depth })
+        if opened && items[i].get_view("children") is .Some(.List { items: below }) { open_rows([below[j].clone() for j in 0..below.len()],id,depth+1,open,mut out) }
+    }
+}
+
+fn tree_view(mut v: ui.View<Msg>, p: Paint, b: Live, n: Node, width: f32) {
+    let items = n.items(if n.has("items") { "items" } else { "nodes" },400)
+    if items.is_empty() { fault(mut v,p,"none","No tree items.",width); return }
+    let open = [plain_text(x) for x in n.items("expanded",400)]
+    let rows: Vec<Branch> = []
+    open_rows(items,"",0,open,mut rows)
+    let q = p.on(p.soft)
+    let (toggle,choose) = (n.on(["onToggle"]),n.on(["onSelect"]))
+    let chosen = n.word("selected")
+    v.col("tree",ui.Box { gap: 1.0, style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), pad: ui.Insets.all(4.0) }) { mut v =>
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let folder = r.item.get_view("children") is .Some(.List { items: below }) && below.len() > 0
+            let holds = folder || std.text.ascii_lower_str(entry_word(r.item,["kind"])) is "folder" | "dir"
+            let on = chosen != "" && chosen == r.id
+            let label = entry_word(r.item,["label","name"])
+            if label == "" { label = r.id.clone() }
+            let style = v.style(ui.Style { bg: .Some(if on { q.accent_soft } else { ui.Color.clear() }), hover_bg: .Some(q.hover), radius: 6.0 })
+            v.row_ix(i,ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, style, pad: ui.Insets { left: 8.0+16.0*r.depth.to_f32(), right: 8.0 } }) { mut v =>
+                // A folder opens, and everything can be chosen.
+                if folder && toggle != "" { v.on_click(b.does(toggle,loose.text(r.id))) }
+                else if choose != "" { v.on_click(b.does(choose,loose.object([("id",loose.text(r.id)),("label",loose.text(label))]))) }
+                if folder { symbol(mut v,"arrow",if open.contains(r.id) { "chevron-down" } else { "chevron-right" },12.0,q.dim) } else { v.spacer("no-arrow",.Fixed { pt: 12.0 },.Fixed { pt: 1.0 }) }
+                symbol(mut v,"icon",named_icon(entry_word(r.item,["icon"])) ?? if holds { "folder" } else { "file-text" },14.0,q.dim)
+                caption(mut v,"label",label,if on { p.accent } else { q.text },13.0,if holds || on { ui.FACE_MEDIUM } else { 0 },true)
+                if entry_word(r.item,["detail","meta"]) != "" { caption(mut v,"detail",entry_word(r.item,["detail","meta"]),q.faint,12.0,0,false) }
+                if entry_word(r.item,["badge"]) != "" { badge(mut v,q,"badge",entry_word(r.item,["badge"]),tone_named(entry_word(r.item,["badgeTone"]))) }
+            }
+            v.describe((if on { ui.SELECTED } else { 0u8 }) | (if folder && open.contains(r.id) { ui.EXPANDED } else { 0u8 }),"")
+        }
+    }
+}
+
+/// The parts of a bar or a ring, with their colours.
+priv struct Slice { value: f64, ink: ui.Color, label: str, words: str }
+
+priv fn Node.slices(n: Node, p: Paint, most: u64) -> Vec<Slice> {
+    let out: Vec<Slice> = []
+    for item in n.items(if n.has("segments") { "segments" } else { "data" },most) {
+        if !item.is_object() { continue }
+        let value = if item.get_view("value") is .Some(x) { std.num.max(0.0,finite(x) ?? 0.0) } else { 0.0 }
+        let tone = entry_word(item,["tone"])
+        out.push(Slice { value, ink: if tone == "" { series_ink(p,out.len()) } else { tone_named(tone).ink(p,p.edge_strong) }, label: entry_word(item,["label","name"]), words: entry_word(item,["valueText"]) })
+    }
+    out
+}
+
+fn progress_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    let parts = n.slices(p,12)
+    let label = n.word("label")
+    if parts.is_empty() {
+        let most = std.num.max(0.0001,n.number("max") ?? 100.0)
+        let share = std.num.clamp((n.number("value") ?? 0.0)/most,0.0,1.0)
+        let words = if n.word("valueText") != "" { n.word("valueText") } else if n.flag("showValue") { "${std.f64.round(share*100.0).to_i64()}%" } else { "" }
+        let ink = tone_named(n.word("tone")).ink(p,p.tint(p.dim,0.6))
+        v.col("progress",ui.Box { gap: 4.0 }) { mut v =>
+            if label != "" || words != "" { v.row("head",ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0 }) { mut v => caption(mut v,"label",label,p.text,14.0,0,true); caption(mut v,"value",words,p.dim,14.0,0,false) } }
+            v.row("track",ui.Box { h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { radius: 4.0, border: .Some(p.edge_strong), border_w: 1.0, clip_children: true }) }) { mut v =>
+                if share > 0.0 { v.rect("done",ui.Box { w: .Fixed { pt: std.num.max(8.0,width*share.to_f32()) }, h: .Fill, style: v.style(ui.Style { bg: .Some(ink), radius: 4.0 }) }) }
+            }
+            v.describe(0u8,"${std.f64.round(share*100.0).to_i64()}%")
+        }
+        return
+    }
+    let sum: f64 = 0.0
+    let many: u64 = 0
+    for part in parts { sum += part.value; if part.value > 0.0 { many += 1 } }
+    let total = std.num.max(0.0001,std.num.max(sum,n.number("max") ?? 0.0))
+    let room = width-1.5*many.to_f32()
+    let words = n.word("valueText")
+    v.col("progress",ui.Box { gap: 6.0 }) { mut v =>
+        if label != "" || words != "" { v.row("head",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v => caption(mut v,"label",label,p.dim,13.0,0,true); caption(mut v,"value",words,p.text,13.0,ui.FACE_SEMIBOLD,false) } }
+        v.row("track",ui.Box { h: .Fixed { pt: 8.0 }, gap: 1.5, style: v.style(ui.Style { bg: .Some(p.soft), radius: 4.0, clip_children: true }) }) { mut v =>
+            for i in 0..parts.len() { if parts[i].value > 0.0 { v.rect("part-$i",ui.Box { w: .Fixed { pt: std.num.max(1.0,room*(parts[i].value/total).to_f32()) }, h: .Fill, style: fill(mut v,parts[i].ink) }) } }
+        }
+        if n.flag("showLegend",true) && parts.any({ x => x.label != "" }) { legend(mut v,p,parts,n.flag("showValue"),width) }
+    }
+}
+
+priv fn legend(mut v: ui.View<Msg>, p: Paint, parts: Vec<Slice>, values: bool, width: f32) {
+    let named = [x.clone() for x in parts if x.label != ""]
+    let words = [if x.words != "" { x.words.clone() } else if values { exact_text(x.value) } else { "" } for x in named]
+    let wide = [std.num.min(width,14.0+v.measure_text(named[i].label,font(12.0,0))+if words[i] == "" { 0.0 } else { 5.0+v.measure_text(words[i],font(12.0,2)) }) for i in 0..named.len()]
+    let rows = wrap_rows(wide,width,10.0)
+    v.col("legend",ui.Box { gap: 4.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r,ui.Box { gap: 10.0 }) { mut v =>
+                for i in rows[r].0..rows[r].1 {
+                    v.row_ix(i,ui.Box { w: .Fixed { pt: wide[i] }, h: .Fixed { pt: 16.0 }, align: .Center, gap: 5.0 }) { mut v =>
+                        v.rect("mark",ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(named[i].ink), radius: 2.5 }) })
+                        caption(mut v,"label",named[i].label,p.dim,12.0,0,true)
+                        if words[i] != "" { caption(mut v,"value",words[i],p.text,12.0,ui.FACE_SEMIBOLD,false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A ring that starts at the top, in parts of a whole.
+priv fn ring(mut c: ui.canvas.Ctx, size: f32, thick: f32, track: ui.Color, parts: [(f32,ui.Color)]) {
+    let mid = ui.canvas.Pt.new(size/2.0,size/2.0)
+    let r = (size-thick)/2.0
+    let turn = 2.0*std.f32.PI
+    c.arc(mid,r,0.0,turn-0.0001,ui.canvas.StrokeStyle { ink: track, width: thick })
+    let apart = if parts.len() > 1 { std.num.min(0.08,1.6/r) } else { 0.0 }
+    let at = -turn/4.0
+    for (share,ink) in parts {
+        let far = std.num.max(0.01,share*turn-apart)
+        if share > 0.0 { c.arc(mid,r,at,at+std.num.min(far,turn-0.0001),ui.canvas.StrokeStyle { ink, width: thick }) }
+        at += share*turn
+    }
+}
+
+fn gauge_view(mut v: ui.View<Msg>, p: Paint, n: Node) {
+    if !n.items("segments",1).is_empty() { donut_view(mut v,p,n,400.0); return }
+    let size = n.size("size",72.0,28.0,180.0)
+    let share = std.num.clamp((n.number("value") ?? 0.0)/std.num.max(0.0001,n.number("max") ?? 100.0),0.0,1.0).to_f32()
+    let thick = n.size("thickness",std.num.clamp(size*0.1,4.0,12.0),2.5,size*0.3)
+    let h = tone_named(n.word("tone"))
+    let words = if n.word("valueText") == "" { "${std.f32.round(share*100.0).to_i64()}%" } else { n.word("valueText") }
+    v.col("gauge",ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.stack("ring",ui.Box.fixed(size,size)) { mut v =>
+            v.canvas_static("arc",ui.Size { w: size, h: size }) { mut c => ring(mut c,size,thick,p.soft,[(share,h.ink(p,p.accent))]) }
+            v.describe(0u8,words)
+            if n.flag("showValue",true) && size >= 44.0 { v.row("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => caption(mut v,"value",words,p.text,std.num.clamp(size*0.22,11.0,22.0),ui.FACE_SEMIBOLD,false) } }
+        }
+        if n.word("label") != "" { caption(mut v,"label",n.word("label"),p.dim,12.0,0,false) }
+    }
+}
+
+fn donut_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    let parts = n.slices(p,16)
+    if parts.is_empty() { fault(mut v,p,"none","No segments to display.",width); return }
+    let sum: f64 = 0.0
+    for part in parts { sum += part.value }
+    let size = n.size("size",120.0,64.0,220.0)
+    let thick = n.size("thickness",std.num.clamp(size*0.16,10.0,24.0),6.0,size*0.42)
+    let (middle,below) = (n.first(["centerValue","valueText"]),n.word("centerLabel"))
+    let named = n.flag("showLegend",true) && parts.any({ x => x.label != "" })
+    let beside = width-size-16.0 >= 140.0
+    let shares = [((x.value/std.num.max(sum,0.0001)).to_f32(),x.ink) for x in parts if x.value > 0.0]
+    let shape = ui.Box { gap: 16.0, align: if beside { .Center } else { .Start } }
+    let rows = if beside { 1u64 } else { 2u64 }
+    v.col("donut",ui.Box { gap: 12.0 }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r,shape) { mut v =>
+                if r == 0 {
+                    v.stack("ring",ui.Box.fixed(size,size)) { mut v =>
+                        v.canvas_static("arc",ui.Size { w: size, h: size }) { mut c => ring(mut c,size,thick,p.soft,shares) }
+                        v.describe(0u8,if n.word("label") == "" { "Donut chart" } else { n.word("label") })
+                        if size-2.0*thick >= 44.0 { v.col("middle",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            if middle != "" { caption(mut v,"value",middle,p.text,std.num.clamp(size*0.16,12.0,22.0),ui.FACE_SEMIBOLD,false) }
+                            if below != "" { caption(mut v,"label",below,p.dim,12.0,0,false) }
+                        } }
+                    }
+                }
+                if named && r+1 == rows {
+                    v.col("legend",ui.Box { gap: 6.0 }) { mut v =>
+                        for i in 0..parts.len() {
+                            let x = parts[i]
+                            if x.label == "" { continue }
+                            v.row_ix(i,ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                                v.rect("mark",ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(x.ink), radius: 3.0 }) })
+                                caption(mut v,"label",x.label,p.text,13.0,0,true)
+                                if n.flag("showValue",true) { caption(mut v,"value",if x.words == "" { "${exact_text(x.value)} (${std.f64.round(x.value/std.num.max(sum,0.0001)*100.0).to_i64()}%)" } else { x.words.clone() },p.dim,13.0,0,false) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A chart without axes, in the height of a line or two.
+fn sparkline(mut v: ui.View<Msg>, p: Paint, values: Vec<f64>, kind: str, ink: ui.Color, width: f32, height: f32, target: Option<f64>) {
+    if values.is_empty() { return }
+    let bars = kind is "bar" | "bars"
+    let px: f32 = if bars { 1.0 } else { 3.5 }
+    let py: f32 = if bars { 2.0 } else { 4.0 }
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for x in values { lo = std.num.min(lo,x); hi = std.num.max(hi,x) }
+    if bars { lo = std.num.min(lo,0.0); hi = std.num.max(hi,0.0) }
+    if target is .Some(x) { lo = std.num.min(lo,x); hi = std.num.max(hi,x) }
+    if hi-lo < 1.0e-12 { hi = lo+1.0 }
+    let count = values.len()
+    let ys = [py+(height-2.0*py)*((hi-x)/(hi-lo)).to_f32() for x in values]
+    let level: Option<f32> = if target is .Some(x) { .Some(py+(height-2.0*py)*((hi-x)/(hi-lo)).to_f32()) } else { .None }
+    let ground = py+(height-2.0*py)*(hi/(hi-lo)).to_f32()
+    let wash = p.tint(ink,if p.dark { 0.24 } else { 0.14 })
+    // A canvas holds 128 triangles and 256 lines.
+    let every = std.num.max(1,(count+59)/60)
+    v.canvas_static("spark",ui.Size { w: width, h: height }) { mut c =>
+        if level is .Some(y) { c.line(ui.canvas.Pt.new(px,y),ui.canvas.Pt.new(width-px,y),ui.canvas.StrokeStyle { ink: p.dim, width: 1.0, caps: ui.CAP_DASH, dash_period: 6.0, dash_duty: 0.5 }) }
+        if bars {
+            let slot = (width-2.0*px)/count.to_f32()
+            let w = std.num.max(1.5,slot*0.72)
+            for i in 0..count {
+                let x = px+(i.to_f32()+0.5)*slot
+                let to = if std.f32.abs(ys[i]-ground) < 1.0 { ground-1.0 } else { ys[i] }
+                c.line(ui.canvas.Pt.new(x,ground),ui.canvas.Pt.new(x,to),ui.canvas.StrokeStyle { ink: if i+1 == count { ink } else { p.tint(ink,0.62) }, width: w })
+            }
+            return
+        }
+        let step = (width-2.0*px)/std.num.max(1,count-1).to_f32()
+        let last = ui.canvas.Pt.new(if count == 1 { width/2.0 } else { px },ys[0])
+        let at: u64 = 0
+        while at+1 < count {
+            at = std.num.min(count-1,at+every)
+            let next = ui.canvas.Pt.new(px+at.to_f32()*step,ys[at])
+            if kind == "area" {
+                let (a,z) = (ui.canvas.Pt.new(last.x,height-py),ui.canvas.Pt.new(next.x,height-py))
+                c.tri_solid(last,next,z,wash,0)
+                c.tri_solid(last,z,a,wash,0)
+            }
+            c.line(last,next,ui.canvas.StrokeStyle { ink, width: 1.8, caps: ui.CAP_ROUND })
+            last = next
+        }
+        c.line(last,ui.canvas.Pt.new(last.x+0.05,last.y),ui.canvas.StrokeStyle { ink, width: 5.2, caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}
+
+/// A drawing of the program. A press opens it in the preview.
+fn graphic_view(s: State, mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    let shot = s.shots.get(n.shot) ?? Shot {}
+    let words = n.word("caption")
+    if shot.state == .Failed { fault(mut v,p,"failed","Couldn’t render this diagram.",width); return }
+    if shot.width <= 0.0 {
+        v.row("drawing",ui.Box { h: .Fixed { pt: 64.0 }, style: v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 }), align: .Center, justify: .Center }) { mut v => caption(mut v,"words","Rendering diagram…",p.on(p.soft).dim,13.0,0,false) }
+        return
+    }
+    let own = std.num.min(std.num.min(width,768.0),n.size("width",shot.width,16.0,768.0))
+    let size = ui.Size { w: own, h: own*shot.height/shot.width }
+    let name = n.first(["alt","title","caption"])
+    if name == "" { name = "Diagram" }
+    v.col("graphic",ui.Box { gap: 6.0 }) { mut v =>
+        v.stack("frame",ui.Box.fixed(size.w,size.h)) { mut v =>
+            v.image("image",size,shot.image)
+            if n.flag("zoomable",true) {
+                let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.0,0), pad: ui.Insets.zero(), radius: 8.0 })
+                v.button_box("open","Enlarge $name",.Fill,.Fill,clear,.Chat(.Look(.Open([Seen { key: n.shot.clone(), label: name.clone() }],0),Stage {})))
+            } else { v.describe(0u8,name) }
+        }
+        if words != "" { set_text(mut v,"caption",words,p.ui_text(p.dim),width) }
+    }
+}
+
+fn qr_view(s: State, mut v: ui.View<Msg>, p: Paint, n: Node) {
+    let size = n.size("size",148.0,64.0,320.0)
+    let shot = s.shots.get(n.shot) ?? Shot {}
+    v.col("qr",ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.col("frame",ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: v.style(ui.Style { bg: .Some(color(0xffffff)), radius: 8.0 }), align: .Center, justify: .Center }) { mut v =>
+            if shot.width > 0.0 { v.image("code",ui.Size { w: size-12.0, h: size-12.0 },shot.image); v.describe(0u8,"QR code") }
+        }
+        if n.word("caption") != "" { caption(mut v,"caption",n.word("caption"),p.dim,12.0,0,false) }
+    }
+}
+
+fn spinner_view(mut v: ui.View<Msg>, p: Paint, n: Node) {
+    v.row("spinner",ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        ui.kit.spinner(mut v,"turning",n.size("size",16.0,10.0,48.0),tone_named(n.word("tone")).ink(p,p.accent))
+        if n.word("label") != "" { caption(mut v,"label",n.word("label"),p.dim,13.0,0,true) }
+    }
+}
+
+fn skeleton_view(mut v: ui.View<Msg>, p: Paint, n: Node, width: f32) {
+    if n.flag("circle") {
+        let size = n.size("size",36.0,12.0,160.0)
+        v.rect("circle",ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: v.style(ui.Style { bg: .Some(p.soft), corners: .Circle }) })
+        return
+    }
+    let lines = n.size("lines",1.0,1.0,12.0).to_u64()
+    let own = std.num.min(width,n.size("width",width,16.0,768.0))
+    v.col("lines",ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..lines {
+            v.rect("line-$i",ui.Box { w: .Fixed { pt: if lines > 1 && i+1 == lines { own*0.6 } else { own } }, h: .Fixed { pt: n.size("height",14.0,8.0,320.0) }, style: v.style(ui.Style { bg: .Some(p.soft), radius: n.size("radius",6.0,0.0,32.0) }) })
+        }
+    }
+}
+
+fn Node.keys(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.props.get_view("keys") is .Some(v) && v.is_array() { for x in n.items("keys",6) { let word = plain_text(x).trim(); if word != "" { out.push(key_sign(word)) } }; return out }
+    let text = n.first(["keys","shortcut","value"])
+    if text == "" { text = n.text() }
+    for part in text.split("+") { let word = part.trim(); if word != "" && out.len() < 6 { out.push(key_sign(word)) } }
+    out
+}
+
+/// macOS writes its modifier keys as signs.
+priv fn key_sign(word: str) -> str {
+    if !std.os.macos() { return word.clone() }
+    match std.text.ascii_lower_str(word) { "cmd" | "command" | "meta" | "mod" => "⌘", "shift" => "⇧", "alt" | "option" | "opt" => "⌥", "ctrl" | "control" => "⌃", "enter" | "return" => "↩", "escape" => "Esc", _ => word.clone() }
+}
+
+fn key_width(mut v: ui.View<Msg>, word: str) -> f32 { std.num.max(20.0,v.measure_text(word,font(12.0,1))+11.0) }
+
+fn keys_view(mut v: ui.View<Msg>, p: Paint, keys: Vec<str>) {
+    v.row("keys",ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        for i in 0..keys.len() {
+            v.row_ix(i,ui.Box { w: .Fixed { pt: key_width(mut v,keys[i]) }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(p.soft), radius: 4.0, border: .Some(p.edge), border_w: 1.0 }) }) { mut v => caption(mut v,"key",keys[i],p.dim,12.0,1,false) }
+        }
+    }
+}
+
+fn Node.avatar_size(n: Node) -> f32 {
+    match n.word("size") { "xs" => 18.0, "sm" => 24.0, "lg" => 40.0, "xl" => 48.0, _ => n.size("size",30.0,16.0,64.0) }
+}
+
+/// The first letters of two words.
+priv fn initials(name: str) -> str {
+    let out = ""
+    let words = std.text.split_whitespace(name)
+    for i in 0..std.num.min(words.len(),2) { out.push(std.text.ascii_upper_str(words[i][..std.text.decode_char(words[i],0).len].clone())) }
+    if out == "" { "?" } else { out }
+}
+
+/// A round sign for a person, with a dot for their state.
+fn avatar(mut v: ui.View<Msg>, p: Paint, key: str, who: (str,str), status: str, size: f32, h: Hue = .Plain) {
+    let (name,letters) = who
+    let bg = if h == .Plain { p.soft } else { p.tint(hue(p,h),if p.dark { 0.14 } else { 0.10 }) }
+    v.stack(key,ui.Box.fixed(size,size)) { mut v =>
+        v.row("face",ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), corners: .Circle, border: .Some(p.edge), border_w: 1.0 }) }) { mut v =>
+            caption(mut v,"letters",if letters == "" { initials(name) } else { shorten(letters,8) },h.ink(p,p.text),std.num.clamp(size*0.38,9.0,18.0),ui.FACE_SEMIBOLD,false)
+        }
+        if status == "" { return }
+        let state: Hue = match std.text.ascii_lower_str(status) { "online" | "active" | "available" => .Good, "busy" | "dnd" | "error" => .Bad, "away" | "idle" | "warning" => .Warning, _ => .Plain }
+        let small = std.num.clamp(size*0.3,6.0,11.0)
+        v.col("corner",ui.Box { h: .Fill, align: .End, justify: .End }) { mut v => v.rect("dot",ui.Box { w: .Fixed { pt: small }, h: .Fixed { pt: small }, style: v.style(ui.Style { bg: .Some(hue(p,state)), corners: .Circle, border: .Some(p.bg), border_w: 1.5 }) }) }
+    }
+}
+
+priv fn Node.people(n: Node) -> Vec<std.json.Value> { n.items(if n.has("items") { "items" } else if n.has("avatars") { "avatars" } else { "names" },64) }
+
+fn Node.people_width(n: Node) -> f32 {
+    let (all,most) = (n.people().len(),n.size("max",5.0,1.0,16.0).to_u64())
+    let faces = if all > most { most } else { std.num.max(all,1)-1 }
+    n.avatar_size()*(1.0+0.75*faces.to_f32())
+}
+
+/// People in a row, each over the edge of the one before.
+fn avatars(mut v: ui.View<Msg>, p: Paint, n: Node) {
+    let items = n.people()
+    if items.is_empty() { return }
+    let size = n.avatar_size()
+    let shown = std.num.min(items.len(),n.size("max",5.0,1.0,16.0).to_u64())
+    let more = items.len()-shown
+    let step = size*0.75
+    v.stack("people",ui.Box.fixed(size+step*(if more > 0 { shown } else { shown-1 }).to_f32(),size)) { mut v =>
+        for i in 0..(if more > 0 { shown+1 } else { shown }) {
+            v.row_ix(i,ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: step*i.to_f32() } }) { mut v =>
+                if i == shown { avatar(mut v,p,"more",("","+$more"),"",size) }
+                else if items[i].is_object() { avatar(mut v,p,"one",(entry_word(items[i],["name","label"]),""),entry_word(items[i],["status"]),size,tone_named(entry_word(items[i],["tone"]))) }
+                else { avatar(mut v,p,"one",(plain_text(items[i]),""),"",size) }
+            }
+        }
+    }
+}

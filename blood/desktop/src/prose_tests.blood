@@ -1,0 +1,40 @@
+namespace desktop
+
+/// Spans as a line, with `<tex>` for equations and `[code]` for code.
+priv fn marked(spans: Vec<Span>) -> str {
+    let out = ""
+    for s in spans { out.push(if s.math { "<${s.text}>" } else if s.code { "[${s.text}]" } else { s.text.clone() }) }
+    out
+}
+
+test "equations in lines keep their signs, and prices and code stay as they are" {
+    let cases = [
+        (r"So $$a_1 * b_1 * c\,d$$ holds.",r"So <a_1 * b_1 * c\,d> holds."),
+        ("It costs $$5, then $$$$6 and more.","It costs $$5, then $$$$6 and more."),
+        ("The shell reads `$$$$` as its number, `$$$$x$$$$` too.","The shell reads [$$$$] as its number, [$$$$x$$$$] too."),
+        (r"Not \$$x$$ here.","Not $$$$x$$$$ here."),
+        ("Nothing: $$$$$$$$ and $$$$ $$$$.","Nothing: $$$$$$$$ and $$$$ $$$$."),
+        ("Two $$$$x$$$$, $$$$y$$$$ and\n$$$$z$$$$.","Two <x>, <y> and <z>."),
+        ("**Bold $$$$x$$$$ text**","Bold <x> text"),
+    ]
+    for c in cases {
+        let got = marked(rich_text(c.0)[0].spans)
+        assert got == c.1
+    }
+    let table = rich_text("| a | b |\n| --- | --- |\n| $$$$|x|$$$$ | 2 |")[0].cells
+    assert marked(table[1][0]) == "<|x|>" && marked(table[1][1]) == "2"
+    let code = rich_text("    $$$$x$$$$\n\n```sh\necho $$$$ $$$$\n```")
+    assert code[0].body == "$$$$x$$$$" && code[1].body == "echo $$$$ $$$$"
+    assert rich_text("A blank $$$$x\n\ny$$$$ line").len() == 2
+    // The place of an equation can't be forged.
+    assert marked(rich_text("\u{E000}0\u{E001} $$$$x$$$$")[0].spans) == "\u{E000}0\u{E001} $$$$x$$$$"
+}
+
+test "an equation that is still being written shows as code" {
+    let row = Row { role: .Agent, turn: "t", item: "i", text: "The mean is $$$$\\frac{a_1}{b" }
+    row.advance()
+    assert marked(row.tail[0].spans) == "The mean is [$$$$\\frac{a_1}{b]"
+    row.text.push("}$$$$ now")
+    row.advance()
+    assert marked(row.tail[0].spans) == "The mean is <\\frac{a_1}{b}> now"
+}

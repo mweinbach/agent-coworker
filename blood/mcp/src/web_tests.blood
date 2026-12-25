@@ -13,6 +13,8 @@ struct Far {
     polls: u64 = 0,
     /// The legacy server has a stream of its own.
     streams: bool = false,
+    /// How many streams were opened. Only the last one speaks, as the client may have left the others.
+    opened: u64 = 0,
     /// The name of the header that the tool `region` wants.
     header: str = "Region",
 }
@@ -168,7 +170,11 @@ priv fn serve_sse(c: model_http.Caller, far: std.sync.Mutex<Far>) needs { std.sy
 
 /// Sends what there is to say, as long as someone listens.
 priv fn serve_stream(c: model_http.Caller, far: std.sync.Mutex<Far>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    while !std.tasks.scope_cancelled() {
+    let own = far.with { mut f =>
+        f.opened += 1
+        f.opened
+    }
+    while !std.tasks.scope_cancelled() && far.with({ mut f => f.opened }) == own {
         for line in far.with({ mut f => std.mem.replace(mut f.to_say, []) }) { if line != "" { if !c.send(event_of(line, "")) { return } } }
         std.sys.Clock.sleep(std.time.millis(5))
     }
@@ -319,9 +325,11 @@ priv fn listen(port: u16, setup: Setup, far: std.sync.Mutex<Far>) -> str needs {
         .Err(e) => e.text("x")
         .Ok(c) => {
             let first = try c.refresh_tools()
-            let _ = saw(far, "/legacy GET")
-            // The stream opens beside a call, so this one makes sure that it did.
-            let _ = try c.call(call_of("a", loose.object([])))
+            // The stream opens beside a request. If the answer to that is there first, the next request tries again.
+            for _ in 0..200 {
+                if c.hub.with({ mut h => h.stream is .Open }) { break }
+                let _ = try c.call(call_of("a", loose.object([])))
+            }
             let again = try c.refresh_tools()
             far.with { mut f => f.to_say.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}") }
             for _ in 0..300 {

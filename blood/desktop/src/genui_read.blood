@@ -1,0 +1,471 @@
+/// Reads the tree that a program returned. Everything costly happens here, on the worker: markdown, tables, comparisons
+/// and graphics. Drawing only looks things up.
+namespace desktop
+
+/// One element. `tag` is the name that several spellings share, `raw` the one in the program.
+struct Node {
+    tag: str,
+    raw: str = "",
+    props: Map<str,std.json.Value> = Map.new(),
+    handlers: Map<str,str> = Map.new(),
+    children: Vec<Node> = [],
+    /// Its words, when it has only words inside.
+    spans: Vec<Span> = [],
+    /// Markdown, an equation or code.
+    note: Vec<Block> = [],
+    report: Option<Report> = .None,
+    grid: Option<Grid> = .None,
+    changes: Vec<Change> = [],
+    /// The name of its picture among the [[Shots]].
+    shot: str = "",
+    /// What is wrong with it.
+    fault: str = "",
+    id: u64 = 0,
+}
+
+/// The rows of a table that show, after its filter, its order and its pages.
+struct Grid { heads: Vec<GridHead>, rows: Vec<GridRow>, total: u64 = 0, from: u64 = 0, page: u64 = 0, pages: u64 = 1, csv: str = "" }
+struct GridHead { key: str, label: str, side: markdown.Alignment = .Left, sorts: bool = false, mono: bool = false, width: f32 = 0.0, least: f32 = 0.0 }
+struct GridRow { index: u64, tone: Hue = .Plain, cells: Vec<GridCell> = [] }
+struct GridCell { text: str = "—", tone: Hue = .Plain, badge: bool = false, mono: bool = false, side: markdown.Alignment = .Left, number: Option<f64> = .None, unit: str = "" }
+
+/// Words that both versions have, or that only one of them has.
+struct Change { text: str, side: ChangeSide }
+@derive(Copy,Eq)
+enum ChangeSide { Both, Old, New }
+
+priv const GRID_ROWS: u64 = 200
+priv const GRID_COLUMNS: u64 = 24
+/// Longer texts are compared as a whole.
+priv const COMPARED_WORDS: u64 = 320
+
+struct TreeReader { known: Vec<str> = [], next: u64 = 0, jobs: Vec<PictureJob> = [], drawings: Vec<Block> = [], graphics: Vec<str> = [] }
+
+/// A string, a number or a truth value as text.
+fn plain_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) { return text }
+    if v.is_number() || v.is_bool() { v.encode() } else { "" }
+}
+
+fn finite(v: std.json.Value) -> Option<f64> {
+    let x = v.as_f64() ?? { let text = v.as_str() ?? return .None; std.num.parse_f64(text.trim()) ?? return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+fn Node.word(n: Node, key: str) -> str { if n.props.get_view(key) is .Some(v) { plain_text(v) } else { "" } }
+
+/// The first of these that says something.
+fn Node.first(n: Node, keys: [str]) -> str {
+    for key in keys { let text = n.word(key); if !text.trim_view().is_empty() { return text } }
+    ""
+}
+
+fn Node.number(n: Node, key: str) -> Option<f64> { if n.props.get_view(key) is .Some(v) { finite(v) } else { .None } }
+
+/// A number between two others, or `usual`.
+fn Node.size(n: Node, key: str, usual: f32, least: f32, most: f32) -> f32 {
+    if n.number(key) is .Some(x) { std.num.clamp(x,least.to_f64(),most.to_f64()).to_f32() } else { usual }
+}
+
+fn Node.flag(n: Node, key: str, usual: bool = false) -> bool { if n.props.get_view(key) is .Some(v) { v.as_bool() ?? usual } else { usual } }
+
+fn Node.has(n: Node, key: str) -> bool { if n.props.get_view(key) is .Some(v) { !v.is_null() } else { false } }
+
+fn Node.handler(n: Node, key: str) -> str { n.handlers.get_cloned(key) ?? "" }
+
+fn Node.press(n: Node) -> str { let id = n.handler("onClick"); if id == "" { n.handler("onPress") } else { id } }
+
+/// What an entry of a list says under one of these names.
+fn entry_word(v: std.json.Value, keys: [str]) -> str {
+    for key in keys { if v.get_view(key) is .Some(x) { let text = plain_text(x); if text != "" { return text } } }
+    ""
+}
+
+fn entry_flag(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+fn Node.items(n: Node, key: str, most: u64) -> Vec<std.json.Value> {
+    let .Some(.List { items }) = n.props.get_view(key) else { return [] }
+    [items[i].clone() for i in 0..std.num.min(items.len(),most)]
+}
+
+/// The words of a tone. Unknown ones have no colour.
+fn tone_named(name: str) -> Hue {
+    match std.text.ascii_lower_str(name.trim()) {
+        "accent" | "primary" | "tip" => .Accent
+        "danger" | "error" | "red" | "negative" => .Bad
+        "success" | "green" | "positive" => .Good
+        "warning" | "warn" | "yellow" | "amber" => .Warning
+        "info" | "blue" => .Info
+        _ => .Plain
+    }
+}
+
+fn Node.tone(n: Node) -> Hue { tone_named(n.first(["tone","variant","accent","kind","status"])) }
+
+/// All the words inside.
+fn Node.text(n: Node) -> str {
+    let out = ""
+    for s in n.spans { out.push(s.text) }
+    for child in n.children { out.push(child.text()) }
+    out
+}
+
+/// Its label, or the words inside.
+fn Node.label(n: Node) -> str {
+    let text = n.first(["label","title","value"])
+    if text == "" { n.text().trim() } else { text }
+}
+
+/// All props as one document, for what the data blocks read too.
+priv fn Node.document(n: Node) -> std.json.Value {
+    let o = std.json.object()
+    for key in n.props.keys_view() { if n.props.get_view(key) is .Some(v) { o.push(key,v.clone()) } }
+    o.finish()
+}
+
+fn TreeReader.read(mut r: TreeReader, top: protocol.genui.UiNode) -> Node {
+    let children = r.children([top.clone()])
+    if children.len() == 1 { return children.pop() ?? Node { tag: "Stack" } }
+    Node { tag: "Stack", children }
+}
+
+priv fn TreeReader.children(mut r: TreeReader, from: Vec<protocol.genui.UiNode>) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let words: Vec<Span> = []
+    r.gather(from,mut words,mut out)
+    r.close_words(mut words,mut out)
+    out
+}
+
+/// Texts that follow each other are one text.
+priv fn TreeReader.gather(mut r: TreeReader, from: Vec<protocol.genui.UiNode>, mut words: Vec<Span>, mut out: Vec<Node>) {
+    for one in from {
+        match one {
+            .Text { text } => if text != "" { words.push(Span { text: text.clone() }) }
+            .Fragment { children } => r.gather(children,mut words,mut out)
+            .Element { .. } => { r.close_words(mut words,mut out); out.push(r.element(one)) }
+        }
+    }
+}
+
+priv fn TreeReader.close_words(mut r: TreeReader, mut words: Vec<Span>, mut out: Vec<Node>) {
+    let spans = std.mem.take(mut words)
+    if spans.all({ s => s.text.trim_view().is_empty() }) { return }
+    r.next += 1
+    out.push(Node { tag: "Text", spans: joined(spans), id: r.next })
+}
+
+priv fn joined(spans: Vec<Span>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in spans {
+        let n = out.len()
+        if n > 0 && out[n-1].same_style(s) { out[n-1].text.push(s.text) } else { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Whether there are only words inside, perhaps in several styles.
+priv fn only_words(from: Vec<protocol.genui.UiNode>) -> bool {
+    for one in from {
+        match one {
+            .Text { .. } => {}
+            .Fragment { children } => if !only_words(children) { return false }
+            .Element { tag, children, .. } => if !(protocol.genui.canonical_tag(tag) is "Text" | "Link") || !only_words(children) { return false }
+        }
+    }
+    true
+}
+
+/// The style of a text element inside of another.
+priv fn inner_style(outer: Span, n: Node) -> Span {
+    let s = Span { text: "", ..outer.clone() }
+    match n.raw {
+        "strong" | "b" => s.bold = true
+        "em" | "i" => s.italic = true
+        "code" => s.code = true
+        _ => {}
+    }
+    if n.word("weight").lower() is "semibold" | "bold" { s.bold = true }
+    if n.has("italic") { s.italic = n.flag("italic") }
+    if n.has("mono") { s.code = n.flag("mono") }
+    if n.flag("strike") { s.strike = true }
+    if n.word("tone") != "" {
+        s.tint = match tone_named(n.word("tone")) { .Plain => .Dim, .Accent => .Accent, .Good => .Good, .Warning => .Warning, .Bad => .Bad, .Info => .Info }
+    } else if n.flag("muted") { s.tint = .Dim } else if n.flag("faint") { s.tint = .Faint }
+    if n.tag == "Link" { s.link = n.address() }
+    s
+}
+
+/// Where a link goes: a web address or a file of the project. Nothing for anything else.
+fn Node.address(n: Node) -> str {
+    let url = n.first(["href","url"])
+    if safe_link(url) { return url }
+    let path = n.first(["path","href"])
+    while path.starts_with("./") { path = path[2..].clone() }
+    if project_attachment(path) { path } else { "" }
+}
+
+priv fn inner_words(from: Vec<protocol.genui.UiNode>, style: Span, mut out: Vec<Span>) {
+    for one in from {
+        match one {
+            .Text { text } => out.push(Span { text: text.clone(), ..style.clone() })
+            .Fragment { children } => inner_words(children,style,mut out)
+            .Element { tag, props, children, .. } => {
+                let n = Node { tag: protocol.genui.canonical_tag(tag), raw: tag.clone(), props: props.clone() }
+                let inner = inner_style(style,n)
+                if n.word("value") != "" { out.push(Span { text: n.word("value"), ..inner.clone() }) } else { inner_words(children,inner,mut out) }
+            }
+        }
+    }
+}
+
+priv fn TreeReader.element(mut r: TreeReader, from: protocol.genui.UiNode) -> Node {
+    let .Element { tag: raw, props, handlers, children, .. } = from else { return Node { tag: "Stack" } }
+    r.next += 1
+    let n = Node { tag: protocol.genui.canonical_tag(raw), raw: raw.clone(), props: props.clone(), handlers: handlers.clone(), id: r.next }
+    if only_words(children) {
+        // The box of a text has its own style, so only what is inside adds one.
+        let style = Span { text: "", italic: n.tag == "Text" && (n.raw is "em" | "i" || n.flag("italic")), strike: n.tag == "Text" && n.flag("strike"), code: n.tag == "Text" && n.raw == "code" }
+        let words: Vec<Span> = []
+        if n.tag == "Text" && n.word("value") != "" { words.push(Span { text: n.word("value"), ..style }) } else { inner_words(children,style,mut words) }
+        n.spans = joined(words)
+    } else { n.children = r.children(children) }
+    match n.tag {
+        "Markdown" => { let text = n.first(["content","body","value"]); r.note(mut n,if text == "" { n.text() } else { text }) }
+        "Card" => r.note(mut n,n.word("body"))
+        "Callout" => { let text = n.first(["body","message","text"]); r.note(mut n,if text == "" && n.children.is_empty() { n.text() } else { text }) }
+        "Math" => {
+            let tex = n.first(["code","formula","value","latex"])
+            if tex == "" { tex = n.text() }
+            if tex.trim_view().is_empty() { n.fault = "This formula is empty."; return n }
+            n.note = [if n.flag("block",true) { Block { kind: .Math, body: tex.trim() } } else { Block { kind: .Text, body: tex.clone(), spans: [Span { text: tex.trim(), math: true }] } }]
+            r.drawings.push(n.note[0].clone())
+        }
+        "CodeBlock" | "Mermaid" => {
+            let code = n.first(["code","value","chart","content","source"])
+            if code == "" { code = n.text() }
+            while code.ends_with("\n") { code = code[..code.len()-1].clone() }
+            let language = std.text.ascii_lower_str(n.word("language"))
+            n.note = [Block { kind: .Code, tag: if n.tag == "Mermaid" { "mermaid" } else { language.clone() }, lines: tinted(code,language), body: code }]
+        }
+        "Chart" => match figure_in(n.document()) {
+            .Ok(figure) => n.report = .Some(.Chart(figure))
+            .Err(why) => n.fault = why
+        }
+        "Handoff" => n.report = .Some(.Handoff(handoff_in(n.document())))
+        "Image" => {
+            let picture = picture_in(n.document())
+            picture.height = n.size("maxHeight",if picture.height > 0.0 { picture.height } else { 420.0 },80.0,640.0)
+            if picture.src == "" { n.fault = "This picture has no source."; return n }
+            r.drawings.push(Block { kind: .Image, body: picture.alt.clone(), tag: picture.src.clone() })
+            n.report = .Some(.Pictures([picture]))
+        }
+        "Svg" => r.graphic(mut n)
+        "QrCode" => {
+            let words = n.first(["value","data","text","url"])
+            if words == "" { words = n.text() }
+            if words == "" { n.fault = "This QR code is empty."; return n }
+            if words.len() > MAX_QR { n.fault = "This text is too long for a QR code."; return n }
+            n.shot = "q:$words"
+            r.ask(n.shot,.Qr(words))
+        }
+        "Table" => read_grid(mut n)
+        "Diff" => read_changes(mut n)
+        _ => {}
+    }
+    n
+}
+
+priv fn TreeReader.note(mut r: TreeReader, mut n: Node, text: str) {
+    if text.trim_view().is_empty() { return }
+    n.note = rich_text(text)
+    for b in n.note { if b.kind is .Image | .Math | .Table || b.spans.any({ s => s.math }) { r.drawings.push(b.clone()) } }
+}
+
+priv fn TreeReader.ask(mut r: TreeReader, key: str, move what: PictureSource) {
+    if r.graphics.contains(key) { return }
+    r.graphics.push(key.clone())
+    if !r.known.contains(key) { r.jobs.push(PictureJob { key: key.clone(), what: move what }) }
+}
+
+priv fn TreeReader.graphic(mut r: TreeReader, mut n: Node) {
+    let markup = n.word("markup")
+    if markup == "" { n.fault = "Diagram markup is missing."; return }
+    let doc = visualization.validate_svg(markup) catch { e => { n.fault = "Couldn’t render this diagram. ${shorten(e.message,200)}"; return } }
+    let source = doc.source.clone()
+    if doc.style_sheet is .Some(css) && (try source.find(">")) is .Ok(at) && at > 0 && source.byte(at-1) != '/' {
+        source = "${source[..at+1]}<style>$css</style>${source[at+1..]}"
+    }
+    n.shot = "v:${visualization.svg_markup_hash(markup)}"
+    r.ask(n.shot,.Graphic { svg: source, width: doc.width.to_f32(), height: doc.height.to_f32() })
+}
+
+priv fn side_named(name: str, usual: markdown.Alignment) -> markdown.Alignment {
+    match std.text.ascii_lower_str(name) { "right" | "end" => .Right, "center" => .Center, "left" | "start" => .Left, _ => usual }
+}
+
+/// The number in "$1,204.50", "37%" or "88 ms", and its unit. Cells with the same unit are ordered by the number.
+priv fn number_in(text: str) -> (Option<f64>,str) {
+    let clean = text.trim()
+    for sign in [r"$","€","£","¥",",","_"] { clean = clean.replace(sign,"") }
+    let end: u64 = 0
+    while end < clean.len() && (clean.byte(end) >= '0' && clean.byte(end) <= '9' || clean.byte(end) is '.' | '-' | '+') { end += 1 }
+    let unit = clean[end..].trim()
+    if unit.len() > 12 { return (.None,"") }
+    let x = std.num.parse_f64(clean[..end]) ?? return (.None,"")
+    if x.is_finite() { (.Some(x),unit) } else { (.None,"") }
+}
+
+priv fn cell_words(v: std.json.Value) -> str {
+    if v.as_bool() is .Some(on) { return if on { "Yes" } else { "No" } }
+    if v.is_null() { return "" }
+    v.as_str() ?? v.encode()
+}
+
+priv fn grid_cell(v: std.json.Value, head: GridHead) -> GridCell {
+    let cell = GridCell { mono: head.mono, side: head.side }
+    let inner = v.clone()
+    if v.is_object() {
+        inner = .Null
+        for key in ["value","label","text"] { if inner.is_null() && v.get_view(key) is .Some(x) { inner = x.to_owned() } }
+        cell.tone = tone_named(entry_word(v,["tone"]))
+        cell.badge = entry_flag(v,"badge")
+        if v.get_view("mono") is .Some(x) { cell.mono = x.as_bool() ?? cell.mono }
+        cell.side = side_named(entry_word(v,["align"]),head.side)
+        if v.get_view("sortValue") is .Some(x) { cell.number = x.as_f64() }
+    }
+    let text = shorten(cell_words(inner),4096)
+    if text != "" { cell.text = text.clone() }
+    if cell.number.is_none() { cell.number = inner.as_f64() }
+    if cell.number.is_none() { let (x,unit) = number_in(text); cell.number = x; cell.unit = move unit }
+    cell
+}
+
+priv fn read_grid(mut n: Node) {
+    let sorts = n.flag("sortable")
+    let heads: Vec<GridHead> = []
+    for item in n.items("columns",GRID_COLUMNS) {
+        let at = heads.len()
+        if item.as_str() is .Some(name) { heads.push(GridHead { key: name.clone(), label: if name.trim_view().is_empty() { "Col ${at+1}" } else { name.trim() }, sorts }); continue }
+        if !item.is_object() { continue }
+        let key = entry_word(item,["key","accessor","field"])
+        if key == "" { key = "$at" }
+        let label = entry_word(item,["label","title","header"])
+        let width = if item.get_view("width") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+        let least = if item.get_view("minWidth") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+        heads.push(GridHead {
+            label: if label.trim_view().is_empty() { key.clone() } else { label.trim() }, key,
+            side: side_named(entry_word(item,["align"]),if entry_flag(item,"numeric") { .Right } else { .Left }),
+            sorts: if item.get_view("sortable") is .Some(x) { x.as_bool() ?? sorts } else { sorts }, mono: entry_flag(item,"mono"),
+            width: if width > 0.0 { std.num.clamp(width,48.0,480.0).to_f32() } else { 0.0 }, least: if least > 0.0 { std.num.clamp(least,48.0,480.0).to_f32() } else { 0.0 },
+        })
+    }
+    let from = n.items(if n.has("rows") { "rows" } else { "data" },GRID_ROWS)
+    if heads.is_empty() && !from.is_empty() && from[0] is .Object { keys, .. } {
+        for i in 0..keys.len() { if !keys[i].starts_with("_") && heads.len() < GRID_COLUMNS { heads.push(GridHead { key: keys[i].clone(), label: keys[i].clone(), sorts }) } }
+    }
+    if heads.is_empty() { n.fault = "This table has no columns."; return }
+    let needle = std.text.ascii_lower_str(n.word("query").trim())
+    let rows: Vec<GridRow> = []
+    for i in 0..from.len() {
+        let row = GridRow { index: i, tone: tone_named(entry_word(from[i],["_tone"])) }
+        let hit = needle == ""
+        for c in 0..heads.len() {
+            let value = if from[i].is_array() { from[i].at_view(c) } else { from[i].get_view(heads[c].key) }
+            let cell = if value is .Some(v) { grid_cell(v,heads[c]) } else { GridCell { mono: heads[c].mono, side: heads[c].side } }
+            if !hit && std.text.ascii_lower_str(cell.text).contains(needle) { hit = true }
+            row.cells.push(move cell)
+        }
+        if hit { rows.push(move row) }
+    }
+    let key = n.word("sortKey")
+    let down = std.text.ascii_lower_str(n.word("sortDir")) == "desc"
+    if key != "" { for c in 0..heads.len() { if heads[c].key == key || heads[c].label == key { rows.sort_by({ a, b => cell_order(a.cells[c],b.cells[c],down) }); break } } }
+    let total = rows.len()
+    let size = if n.number("pageSize") is .Some(x) && x >= 1.0 { std.num.min(x,200.0).to_u64() } else { GRID_ROWS }
+    let pages = std.num.max(1,(total+size-1)/size)
+    let page = if n.number("page") is .Some(x) { std.num.min(std.num.clamp(x,0.0,1000.0).to_u64(),pages-1) } else { 0 }
+    let csv = if n.flag("copyCsv") || n.flag("exportable") { grid_csv(heads,rows) } else { "" }
+    let first = page*size
+    n.grid = .Some(Grid { heads, rows: rows.slice(first,std.num.min(total,first+size)), total, from: first, page, pages, csv })
+}
+
+/// Empty cells come last, whatever the direction.
+priv fn cell_order(a: GridCell, b: GridCell, down: bool) -> std.Ordering {
+    if a.text == "—" || b.text == "—" { return if a.text == b.text { .Equal } else if a.text == "—" { .Greater } else { .Less } }
+    let less = false
+    let more = false
+    if a.number is .Some(x) && b.number is .Some(y) && a.unit == b.unit { less = x < y; more = x > y }
+    else { let (x,y) = (std.text.ascii_lower_str(a.text),std.text.ascii_lower_str(b.text)); less = x < y; more = x > y }
+    if less == more { .Equal } else if less != down { .Less } else { .Greater }
+}
+
+priv fn csv_word(text: str) -> str {
+    let safe = if text == "—" { "" } else { text }
+    if safe.contains(",") || safe.contains("\"") || safe.contains("\n") { "\"${safe.replace("\"","\"\"")}\"" } else { safe.clone() }
+}
+
+priv fn grid_csv(heads: Vec<GridHead>, rows: Vec<GridRow>) -> str {
+    let lines: Vec<str> = [std.text.join([csv_word(h.label) for h in heads],",")]
+    for row in rows { lines.push(std.text.join([csv_word(c.text) for c in row.cells],",")) }
+    std.text.join(lines,"\n")
+}
+
+/// The numbers of a chart, for the clipboard.
+fn Figure.csv(f: Figure) -> str {
+    let head: Vec<str> = [""]
+    for s in f.series { head.push(csv_word(s.name)) }
+    let lines: Vec<str> = [std.text.join(head,",")]
+    for i in 0..f.labels.len() {
+        let row: Vec<str> = [csv_word(f.labels[i])]
+        for s in f.series { row.push(exact_text(s.values[i])) }
+        lines.push(std.text.join(row,","))
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn read_changes(mut n: Node) {
+    let (before,after) = (n.first(["before","original"]),n.first(["after","revised"]))
+    if before == "" && after == "" { n.fault = "This comparison is empty."; return }
+    if std.text.ascii_lower_str(n.word("mode")) is "line" | "lines" || before.contains("\n") || after.contains("\n") {
+        let body = ""
+        for c in compared(before.lines(),after.lines()) {
+            if body != "" { body.push("\n") }
+            body.push(match c.side { .Both => " ", .Old => "-", .New => "+" })
+            body.push(c.text)
+        }
+        n.note = [Block { kind: .Diff, body }]
+        return
+    }
+    for c in compared(std.text.split_whitespace(before),std.text.split_whitespace(after)) {
+        let at = n.changes.len()
+        if at > 0 && n.changes[at-1].side == c.side { n.changes[at-1].text.push(" "); n.changes[at-1].text.push(c.text) } else { n.changes.push(c.clone()) }
+    }
+}
+
+/// The longest common sequence. Long texts stand one after the other.
+priv fn compared(a: Vec<str>, b: Vec<str>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    if a.len() > COMPARED_WORDS || b.len() > COMPARED_WORDS {
+        for one in a { out.push(Change { text: one.clone(), side: .Old }) }
+        for one in b { out.push(Change { text: one.clone(), side: .New }) }
+        return out
+    }
+    let wide = b.len()+1
+    let best: Vec<u16> = Vec.filled((a.len()+1)*wide,0u16)
+    for back in 0..a.len() {
+        let i = a.len()-1-back
+        for left in 0..b.len() {
+            let j = b.len()-1-left
+            best[i*wide+j] = if a[i] == b[j] { best[(i+1)*wide+j+1]+1 } else { std.num.max(best[(i+1)*wide+j],best[i*wide+j+1]) }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] { out.push(Change { text: a[i].clone(), side: .Both }); i += 1; j += 1 }
+        else if j >= b.len() || (i < a.len() && best[(i+1)*wide+j] >= best[i*wide+j+1]) { out.push(Change { text: a[i].clone(), side: .Old }); i += 1 }
+        else { out.push(Change { text: b[j].clone(), side: .New }); j += 1 }
+    }
+    out
+}

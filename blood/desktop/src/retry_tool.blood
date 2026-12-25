@@ -14,19 +14,24 @@ fn State.can_retry_tool(s: State) -> bool {
 
 fn State.retry_tool(mut s: State, key: RowKey) {
     if !s.can_retry_tool() || !s.same_row(key) || !s.feed.rows[key.index].retryable { return }
+    let retry = loose.object([("toolItemIds",loose.list([loose.text(key.item)]))])
+    if s.start_retry(key.item.clone(),CONTINUE_FAILED,.Some(retry)) { s.info = "Asked Cowork to reconsider the failed step." }
+}
+
+/// Starts a turn again because of the row `item`.
+fn State.start_retry(mut s: State, move item: str, input: str, retry: Option<std.json.Value>) -> bool {
     // A reconnect can lose a receipt after the server has committed the retry.
     // Reuse that one id until we can prove whether the request was accepted.
-    if s.retry_turn.item != key.item || s.retry_turn.receipt == "" {
-        s.retry_turn = ToolRetry { item: key.item.clone(), receipt: "retry-${s.launch}-${s.serial + 1}" }
-    }
-    let retry = loose.object([("toolItemIds",loose.list([loose.text(key.item)]))])
-    let params = loose.object([
-        ("threadId",loose.text(s.active)),("clientMessageId",loose.text(s.retry_turn.receipt)),
-        ("input",loose.text(CONTINUE_FAILED)),("retry",retry),
-    ])
+    if s.retry_turn.item != item || s.retry_turn.receipt == "" { s.retry_turn = ToolRetry { item: move item, receipt: "retry-${s.launch}-${s.serial + 1}" } }
+    let params = std.json.object()
+    params.push("threadId",loose.text(s.active))
+    params.push("clientMessageId",loose.text(s.retry_turn.receipt))
+    params.push("input",loose.text(input))
+    if retry is .Some(one) { params.push("retry",one) }
     let thread = s.active.clone()
-    s.waiting = s.issue("turn/start",params,thread,TOOL_RETRY)
-    if s.waiting { s.error = ""; s.info = "Asked Cowork to reconsider the failed step." }
+    s.waiting = s.issue("turn/start",params.finish(),thread,TOOL_RETRY)
+    if s.waiting { s.error = ""; s.info = "" }
+    s.waiting
 }
 
 fn State.confirm_retry(mut s: State, p: Pending, v: std.json.Value) {
@@ -50,6 +55,11 @@ fn State.confirm_retry(mut s: State, p: Pending, v: std.json.Value) {
 fn Feed.retry_status(mut f: Feed, turn: str, id: str, data: std.json.Value, status: str) {
     let .Some(ix) = f.index(turn,id,.Tool) else { return }
     if f.rows[ix].role != .Tool { return }
+    f.find_retry(ix,data,status)
+    if !f.loading { f.regroup() }
+}
+
+priv fn Feed.find_retry(mut f: Feed, ix: u64, data: std.json.Value, status: str) {
     let failed = status is "output-error" | "output-denied"
     if status == "output-available" && data.get_view("result") is .Some(value) {
         if value is .Str { .. } {

@@ -3,7 +3,7 @@
 namespace desktop
 
 enum UsageAction {
-    Tab(UsageTab), Rows(u64), Refresh,
+    Tab(UsageTab), Refresh, Estimates(bool),
     Edit { stamp: u64, stop: bool, text: str },
     Save(u64), DropStop(u64), Reset(u64),
 }
@@ -63,8 +63,8 @@ fn State.usage_action(mut s: State, move intent: UsageAction) {
     }
     if s.screen != .Settings || s.settings != .Usage { return }
     match move intent {
-        .Tab(tab) => { s.usage.tab = tab; s.usage.page = 0 }
-        .Rows(page) => s.usage.page = std.num.min(page,USAGE_CHATS*USAGE_MODELS)
+        .Tab(tab) => s.usage.tab = tab
+        .Estimates(on) => s.pages.ask = if on { .Estimates } else { .Nothing }
         .Refresh => s.request_usage()
         .Edit { stamp,stop,text } => {
             if stamp != s.generation || !s.can_edit_budget() { return }

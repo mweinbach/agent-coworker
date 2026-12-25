@@ -1,0 +1,224 @@
+/// Settings, Tool Access: the MCP servers with their sign-in and editor, and the apps of a ChatGPT account.
+/// The requests are in `mcp_servers.blood`.
+namespace desktop
+
+priv fn source_name(source: str) -> str {
+    match source { "user" => "All projects", "workspace" => "This project", "plugin" => "Plugin", "system" => "Built-in", _ => "Custom" }
+}
+
+priv fn auth_name(c: Connector) -> str {
+    match if c.mode != "" { c.mode.clone() } else { c.auth.clone() } {
+        "" | "none" => "None", "missing" => "Not connected", "api_key" => "API key", "oauth" => "OAuth", "oauth_pending" => "OAuth sign-in pending", "error" => "Error", x => x
+    }
+}
+
+fn connectors_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let o = s.pages.servers
+    let open = s.link == .Open
+    section_header(mut v,p,"servers","Custom connectors","Connect remote HTTP/SSE MCP servers or run local stdio tools.",0.0) { mut v =>
+        if !o.list.is_empty() { press(mut v,p,"add","plus","Add connector",.Primary,open,.Set(.Server(.New))) }
+    }
+    if s.link == .Open && !(s.defaults.mcp && s.has_mcp()) {
+        spacer(mut v,"above-off",8.0)
+        notice(mut v,p,"off",.Plain,"MCP tools are off, so chats do not use these connectors.") { mut v => press(mut v,p,"turn-on","","Turn on",.Soft,true,.Set(.Behavior(.Mcp))) }
+    }
+    if o.problem != "" { spacer(mut v,"above-problem",8.0); notice(mut v,p,"problem",.Bad,o.problem) { mut v => nothing(mut v) } }
+    if !o.warnings.is_empty() { spacer(mut v,"above-warnings",8.0); notice(mut v,p,"warnings",.Warning,std.text.join(o.warnings,"\n")) { mut v => nothing(mut v) } }
+    if o.list.is_empty() {
+        if o.loaded { empty_state(mut v,p,"none","wrench",("No custom connectors configured","Add a hosted remote server URL or a local stdio command.")) { mut v => press(mut v,p,"add","plus","Add connector",.Primary,open,.Set(.Server(.New))) } }
+        else if s.asking("cowork/mcp/servers/read") { page_text(mut v,"reading","Loading connectors…",p.dim) }
+        return
+    }
+    let q = s.pages.text("connector search")
+    let found: Vec<u64> = []
+    for i in 0..o.list.len() { let c = o.list[i]; if search_hits(q,[c.name.clone(),"${source_name(c.source)}\n${c.kind}",c.line.clone()]) { found.push(i) } }
+    list_search(s,mut v,p,"connector search","Search connectors...",280.0,"${found.len()} of ${o.list.len()}")
+    if found.is_empty() { empty_state(mut v,p,"no-match","search",("No matching connectors","No connectors matched \"${q.trim()}\".")) { mut v => nothing(mut v) } }
+    for k in s.pages.rows_from("connectors",found.len())..s.pages.rows_to("connectors",found.len()) { connector_row(s,mut v,p,found[k]) }
+    more_rows(s,mut v,p,"connectors",found.len())
+}
+
+priv fn connector_row(s: State, mut v: ui.View<Msg>, p: Paint, i: u64) {
+    let c = s.pages.servers.list[i]
+    let key = c.key()
+    let open = s.pages.servers.open.contains(key)
+    let can = s.link == .Open && !s.busy_with(key)
+    let said = s.pages.servers.said.get_cloned(key)
+    let marks: Vec<(str,Hue)> = [(if c.plugin != "" { c.plugin.clone() } else { source_name(c.source) },.Plain)]
+    if !c.enabled { marks.push(("Disabled",.Plain)) }
+    else if c.wants_sign_in() { marks.push(("Sign-in required",.Warning)) }
+    else if c.mode == "error" || said is .Some((false,_)) { marks.push(("Error",.Bad)) }
+    else if said is .Some((true,_)) { marks.push(("Connected",.Good)) }
+    let needs = 44.0+if c.editable() { buttons_width(mut v,["Edit"]) } else { 0.0 }+if c.wants_sign_in() { buttons_width(mut v,["Authenticate"]) } else { 0.0 }
+    let whole = page_width(v)
+    let below = whole-needs < 300.0
+    v.col("connector $key",ui.Box {}) { mut v =>
+        let row = if below { v.open_col("row",ui.Box { gap: 6.0, pad: ui.Insets.xy(0.0,8.0) }) } else { v.open_row("row",ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0,8.0) }) }
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 8.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed) })
+        v.row("head",ui.Box { style, gap: 10.0, align: .Center, pad: ui.Insets.all(4.0) }) { mut v =>
+            v.on_click(.Set(.Server(.Open(key.clone()))))
+            v.describe(if open { ui.EXPANDED } else { 0u8 },"")
+            symbol(mut v,"arrow",if open { "chevron-down" } else { "chevron-right" },14.0,p.dim)
+            monogram(mut v,p,"mark",c.name)
+            v.col("names",ui.Box {}) { mut v => name_flow(mut v,p,c.name,marks,whole-74.0-if below { 0.0 } else { needs+12.0 }) }
+        }
+        v.row("controls",ui.Box { w: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: if below { 70.0 } else { 0.0 } } }) { mut v =>
+            if c.wants_sign_in() { press(mut v,p,"sign-in","","Authenticate",.Soft,can,.Set(.Server(.SignIn(i)))) }
+            limited_switch(mut v,p,"on","Enable ${c.name}",Flip { on: c.enabled, can },.Set(.Server(.Switch(i))))
+            if c.editable() { press(mut v,p,"edit","","Edit",.Quiet,can,.Set(.Server(.Edit(i)))) }
+        }
+        v.end(move row)
+        if open { connector_body(s,mut v,p,i,can,said) }
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, p: Paint, name: str, value: str) {
+    let whole = if page_width(v) < 480.0 { v.open_col(name,ui.Box { gap: 2.0 }) } else { v.open_row(name,ui.Box { gap: 12.0 }) }
+    v.row("name",ui.Box { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => caption(mut v,"words",name,p.dim,13.0,0,true) }
+    page_text(mut v,"value",value,p.text)
+    v.end(move whole)
+}
+
+priv fn connector_body(s: State, mut v: ui.View<Msg>, p: Paint, i: u64, can: bool, said: Option<(bool,str)>) {
+    let o = s.pages.servers
+    let c = o.list[i]
+    let key = c.key()
+    let side: f32 = if page_width(v) < 480.0 { 12.0 } else { 42.0 }
+    let room = page_width(v)-2.0*side
+    v.col("body",ui.Box { gap: 10.0, pad: ui.Insets { left: side, right: side, bottom: 14.0 } }) { mut v =>
+        fact(mut v,p,"Connection",c.line)
+        fact(mut v,p,"Authentication",auth_name(c))
+        if said is .Some((ok,words)) { notice(mut v,p,"said",if ok { .Good } else { .Bad },words) { mut v => nothing(mut v) } }
+        else if c.mode == "error" && c.message != "" { notice(mut v,p,"said",.Bad,c.message) { mut v => nothing(mut v) } }
+        let buttons: Vec<(str,str,Tone,bool,Msg)> = [("",if s.busy_with(key) { "Working…" } else { "Test connection" },.Soft,can,.Set(.Server(.Test(i))))]
+        let oauth = c.auth == "oauth" || c.wants_sign_in()
+        if oauth {
+            buttons.push(("","Sign in",.Soft,can,.Set(.Server(.SignIn(i)))))
+            buttons.push(("","Paste sign-in code",.Quiet,true,.Set(.Server(.Paste(key.clone())))))
+        }
+        if c.editable() { buttons.push(("","Remove",.Danger,can,ask_first("Remove connector","Remove connector \"${c.name}\"? Cowork will no longer be able to use tools from this server.","Remove",true,.Set(.Server(.Remove(c.name.clone(),c.source.clone())))))) }
+        button_flow(mut v,p,"actions",buttons,room)
+        if o.code == key {
+            if o.about != "" { page_text(mut v,"how",o.about,p.dim) }
+            if o.url != "" {
+                v.row("page",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if safe_link(o.url) { press(mut v,p,"open","external-link","Open sign-in page",.Primary,true,.OpenUrl(o.url.clone())) }
+                    press(mut v,p,"copy","copy","Copy link",.Soft,true,.Set(.Server(.CopyPage)))
+                }
+            }
+            v.row("code",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                form_field(s,mut v,p,"secret connector code","Paste OAuth callback URL or code...",std.num.min(280.0,room-90.0))
+                press(mut v,p,"send","","Continue",.Soft,can && s.pages.text("secret connector code").trim() != "",.Set(.Server(.SendCode(i))))
+            }
+        }
+        if c.auth == "api_key" || c.mode == "api_key" {
+            let form = "secret connector $key"
+            v.row("key",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                secret_field(s,mut v,p,form,"Paste API key...",std.num.min(292.0,room-90.0))
+                press(mut v,p,"save","","Save key",.Soft,can && s.pages.text(form).trim() != "",.Set(.Server(.SaveKey(i))))
+            }
+        }
+    }
+}
+
+fn server_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(d) = s.pages.servers.draft else { return }
+    let old = d.old != ""
+    let saving = s.pages.servers.saving
+    dialog(mut v,p,"server",if old { "Edit connector" } else { "Add connector" },520.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        let width = dialog_width(v,520.0)
+        let narrow = width < 460.0
+        dialog_scroll(mut v,"form",520.0,10.0) { mut v =>
+            page_text(mut v,"about","Configure a remote MCP endpoint or a local command-line connector.",p.dim)
+            if !old {
+                labelled(mut v,p,"scope","Scope") { mut v => segments(mut v,p,"parts",[if narrow { "User" } else { "User (all workspaces)" },"Workspace"],if d.folder { 1 } else { 0 }) { i => .Set(.Server(.Place(i == 1))) } }
+            }
+            labelled(mut v,p,"transport","Transport") { mut v =>
+                segments(mut v,p,"parts",if narrow { ["HTTP","SSE","Local"] } else { ["Remote (HTTP)","Legacy SSE","Local (stdio)"] },match d.kind { "http" => 0, "sse" => 1, _ => 2 }) { i => .Set(.Server(.Kind(match i { 0 => "http", 1 => "sse", _ => "stdio" }))) }
+            }
+            labelled(mut v,p,"name","Name") { mut v => form_field(s,mut v,p,"server name","e.g. github-tools",0.0) }
+            if d.kind == "stdio" {
+                labelled(mut v,p,"command","Command") { mut v => form_field(s,mut v,p,"server command","e.g. npx",0.0) }
+                labelled(mut v,p,"args","Arguments") { mut v => form_field(s,mut v,p,"server args","-y @modelcontextprotocol/server-filesystem .",0.0) }
+                labelled(mut v,p,"env","Environment variables (KEY=VALUE per line)") { mut v => text_area(s,mut v,p,"secret server env","Environment variables","API_TOKEN=secret",Area { rows: 3, width }) }
+            } else {
+                labelled(mut v,p,"url","Server URL") { mut v => form_field(s,mut v,p,"server url","https://example.com/mcp",0.0) }
+                labelled(mut v,p,"auth","Authentication") { mut v =>
+                    segments(mut v,p,"parts",["None","API key","OAuth"],match d.auth { "api_key" => 1, "oauth" => 2, _ => 0 }) { i => .Set(.Server(.Auth(match i { 1 => "api_key", 2 => "oauth", _ => "none" }))) }
+                }
+                labelled(mut v,p,"headers","HTTP headers (Name: value per line)") { mut v => text_area(s,mut v,p,"secret server headers","HTTP headers","Authorization: Bearer ...",Area { rows: 3, width }) }
+            }
+            v.row("more",ui.Box {}) { mut v => press(mut v,p,"button",if d.more { "chevron-down" } else { "chevron-right" },if d.more { "Hide advanced" } else { "Advanced" },.Quiet,true,.Set(.Server(.More))) }
+            if d.more { server_extras(s,mut v,p,d,narrow) }
+            v.row("enabled",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                page_text(mut v,"name","Enable connector immediately",p.text)
+                switch(mut v,p,"switch","Enable connector immediately",d.enabled,.Set(.Server(.Enabled)))
+            }
+        }
+        if s.pages.servers.fault != "" { notice(mut v,p,"fault",.Bad,s.pages.servers.fault) { mut v => nothing(mut v) } }
+        dialog_answer(mut v,p,if saving { "Saving..." } else if old { "Save connector" } else { "Add connector" },.Primary,!saving && s.link == .Open,.Set(.Server(.Save)))
+    }
+}
+
+/// Two fields beside each other, or below in a narrow window. The second has the width `last`, or half.
+priv fn field_pair(s: State, mut v: ui.View<Msg>, p: Paint, narrow: bool, a: (str,str,str), b: (str,str,str), last: f32 = 0.0) {
+    let whole = if narrow { v.open_col("pair ${a.1}",ui.Box { gap: 10.0 }) } else { v.open_row("pair ${a.1}",ui.Box { gap: 8.0 }) }
+    labelled(mut v,p,"first",a.0) { mut v => form_field(s,mut v,p,a.1,a.2,0.0) }
+    v.col("second",ui.Box { w: if last > 0.0 && !narrow { .Fixed { pt: last } } else { .Fill }, gap: 4.0 }) { mut v => field_name(mut v,p,"name",b.0); form_field(s,mut v,p,b.1,b.2,0.0) }
+    v.end(move whole)
+}
+
+priv fn server_extras(s: State, mut v: ui.View<Msg>, p: Paint, d: ServerDraft, narrow: bool) {
+    if d.kind == "stdio" { labelled(mut v,p,"cwd","Working directory (optional)") { mut v => form_field(s,mut v,p,"server cwd","/path/to/directory",0.0) } }
+    else if d.auth == "api_key" {
+        labelled(mut v,p,"header","API key header name (optional)") { mut v => form_field(s,mut v,p,"server header","Authorization",0.0) }
+        field_pair(s,mut v,p,narrow,("Prefix (optional)","server prefix","Bearer"),("Key ID (optional)","server key id","default"))
+    } else if d.auth == "oauth" {
+        labelled(mut v,p,"flow","OAuth flow mode") { mut v => segments(mut v,p,"parts",["Automatic","Paste a code"],if d.paste { 1 } else { 0 }) { i => .Set(.Server(.PasteCode(i == 1))) } }
+        field_pair(s,mut v,p,narrow,("OAuth scope (optional)","server scope","read write"),("OAuth resource (optional)","server resource","https://api.example.com"))
+    }
+    field_pair(s,mut v,p,narrow,("Icon URL (optional)","server icon","https://example.com/icon.png"),("Retries (optional)","server retries","3"),110.0)
+    v.row("required",ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+            page_text(mut v,"name","Required",p.text)
+            page_text(mut v,"about","Treat sessions as broken when this connector fails to start.",p.dim)
+        }
+        switch(mut v,p,"switch","Required",d.required,.Set(.Server(.Required)))
+    }
+}
+
+fn apps_tab(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let a = s.pages.servers.apps
+    section_header(mut v,p,"apps","ChatGPT apps for Codex","Enable ChatGPT apps from the Codex app-server for the current folder or chat.",0.0) { mut v => nothing(mut v) }
+    let on = a.list.count(|x| x.enabled)
+    if a.loaded { name_flow(mut v,p,"",[(if a.signed_in { "Codex authenticated" } else { "Codex sign-in required" },if a.signed_in { .Good } else { .Warning }),("$on enabled",.Plain),("${a.list.count(|x| x.reachable)} connected",.Plain)],page_width(v)) }
+    if a.problem != "" { spacer(mut v,"above-problem",8.0); notice(mut v,p,"problem",.Bad,a.problem) { mut v => nothing(mut v) } }
+    if a.note != "" { spacer(mut v,"above-note",8.0); notice(mut v,p,"note",.Plain,a.note) { mut v => nothing(mut v) } }
+    if a.list.is_empty() {
+        if a.loaded { empty_state(mut v,p,"none","wrench",("No connectors loaded","Refresh after signing in to Codex or connecting ChatGPT apps.")) { mut v => nothing(mut v) } }
+        else { page_text(mut v,"reading","Loading apps…",p.dim) }
+        return
+    }
+    let q = s.pages.text("app search")
+    let only = s.pages.text("apps on") != ""
+    let found: Vec<u64> = []
+    for i in 0..a.list.len() { let x = a.list[i]; if (x.enabled || !only) && search_hits(q,[x.name.clone(),x.id.clone(),x.about.clone()]) { found.push(i) } }
+    list_search(s,mut v,p,"app search","Search connectors by name, id, or description",340.0,"")
+    v.row("only",ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        switch(mut v,p,"switch","Enabled only",only,.Set(.Server(.OnlyOn)))
+        page_text(mut v,"name","Enabled only",p.dim)
+    }
+    if found.is_empty() { empty_state(mut v,p,"no-match","search",("No connectors match the current filters","Adjust the search query or turn off \"Enabled only\".")) { mut v => nothing(mut v) } }
+    for k in s.pages.rows_from("apps",found.len())..s.pages.rows_to("apps",found.len()) {
+        let x = a.list[found[k]]
+        if k > 0 { hairline(mut v,"line-$k",p) }
+        let marks: Vec<(str,Hue)> = if x.folder { [("Workspace",.Plain)] } else { [] }
+        marks.push(if x.reachable { ("Connected",.Good) } else { ("Directory",.Plain) })
+        let link = safe_link(x.url)
+        item_row(mut v,p,"app ${x.id}",(x.name.clone(),if x.about == "" { x.id.clone() } else { "${x.id}\n${x.about}" }),marks,44.0+if link { buttons_width(mut v,["Manage in ChatGPT"]) } else { 0.0 }) { mut v =>
+            if link { press(mut v,p,"manage","","Manage in ChatGPT",.Quiet,true,.OpenUrl(x.url.clone())) }
+            limited_switch(mut v,p,"on","Enable ${x.name}",Flip { on: x.enabled, can: s.link == .Open && x.reachable && !s.busy_with(x.id) },.Set(.Server(.App(x.id.clone(),!x.enabled))))
+        }
+    }
+    more_rows(s,mut v,p,"apps",found.len())
+}

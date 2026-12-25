@@ -63,11 +63,11 @@ fn close_button(mut v: ui.View<Msg>, p: Paint, move msg: Msg, size: f32 = CONTRO
 }
 
 /// A field that shows a dot for each character, as the library's own fields can't.
-fn secret_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, wide: f32, pane: TextPane, move enter: Msg, send: |move PaneDo| -> Msg) {
+fn sheet_secret_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, wide: f32, pane: EditPane, move enter: Msg, send: |move PaneDo| -> Msg) {
     let style = v.style(ui.Style { bg: .Some(p.input), radius: 8.0, border: .Some(if pane.away { p.edge } else { p.accent }), border_w: 1.5, clip_children: true })
     v.stack(key,ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: FILLED_FIELD }, style }) { mut v =>
         if pane.text == "" { v.row("hint",ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v => v.decorative(); caption(mut v,"words",label,p.dim,14.0,0,true) } }
-        text_pane(mut v,p,"text",pane,PaneLook { label: label.clone(), w: wide, h: FILLED_FIELD, size: 14.0, face: 0, ink: p.text, is_hidden: true, one_line: true },send)
+        edit_pane(mut v,p,"text",pane,PaneLook { label: label.clone(), w: wide, h: FILLED_FIELD, size: 14.0, face: 0, ink: p.text, is_hidden: true, one_line: true },send)
         v.on_key(.Enter,ui.Mods {},move enter)
     }
 }
@@ -187,8 +187,8 @@ priv fn macro_list(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
                             v.row("first",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => caption(mut v,"name",own.name,p.text,14.0,0,true) }
                             v.row("second",ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => caption(mut v,"module",own.module,p.dim,12.0,0,true) }
                         }
-                        small_button(mut v,p,"view","View code",true,macro_msg(.Code { module: own.module.clone(), line: own.line }))
-                        small_button(mut v,p,"run","Run",reason == "",macro_msg(.Ask(own.full_name())))
+                        sheet_small_button(mut v,p,"view","View code",true,macro_msg(.Code { module: own.module.clone(), line: own.line }))
+                        sheet_small_button(mut v,p,"run","Run",reason == "",macro_msg(.Ask(own.full_name())))
                     }
                 }
             }
@@ -258,7 +258,7 @@ priv fn locked_window(g: SheetView, name: str, mut v: ui.View<Msg>, p: Paint) {
     let about = if asks { "Enter the password that was set for the macros. You can run them without it." } else { found.lock.refusal(.None) ?? "" }
     macro_window(mut v,p,"The code in $name is protected",about,MACRO_WIDE,.Some(.Close),true) { mut v, p =>
         if asks {
-            secret_field(mut v,p,"password","Password",std.num.min(MACRO_WIDE,v.vp().w-32.0)-32.0,c.password,macro_msg(.Coder(.Unlock))) { move what => macro_msg(.Coder(.Password(move what))) }
+            sheet_secret_field(mut v,p,"password","Password",std.num.min(MACRO_WIDE,v.vp().w-32.0)-32.0,c.password,macro_msg(.Coder(.Unlock))) { move what => macro_msg(.Coder(.Password(move what))) }
             if c.is_wrong { paragraph(mut v,"wrong","That is not the password. Capital letters count.",p.danger,13.0) }
         }
         macro_actions(mut v) { mut v =>

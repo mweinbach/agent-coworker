@@ -139,6 +139,19 @@ test "the file tree reads a folder when it opens, and lists nothing outside the 
     assert !s.browser.busy && s.effects.is_empty()
 }
 
+test "hidden files are listed when the user asks for them" {
+    let s = fixture("default")
+    s.link = .Open
+    s.browser.folder = s.root.clone()
+    s.files_open = true
+    s.act(.Set(.HiddenFiles))
+    let .Ok(.File { path, .. }) = try s.effects.pop() else { assert false; return }
+    assert path.ends_with("&includeHidden=true")
+    s.files_open = false
+    s.act(.Set(.HiddenFiles))
+    assert !s.pages.options.hidden_files && s.browser.folder == ""
+}
+
 test "a file takes a new name only after it is checked" {
     let s = State { root: "/Example", link: .Open }
     s.act(.File(.Rename("/Example/Docs/Brief.md")))
@@ -155,8 +168,9 @@ test "a file takes a new name only after it is checked" {
 }
 
 test "a file with edits waits behind its tab and comes back as it was" {
-    let s = fixture("word-editor")
+    let s = fixture("sheet-editor")
     let first = s.preview.path.clone()
+    s.act(.ChangeBlock(1))
     s.edit.set("Keep my paragraph")
     s.file_arrived(document("${s.root}/Notes.md",std.bytes.of_str("# Notes"))?)
     assert s.preview.path != first && s.chrome.parked.contains(first) && s.pending_file_changes()

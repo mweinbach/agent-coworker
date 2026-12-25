@@ -1,0 +1,136 @@
+/// The scenes of the text, Markdown and picture previews.
+namespace desktop
+
+const TEXT_SCENES: str = """
+text-markdown
+text-tables
+text-source
+text-plain
+text-find
+text-context
+text-binary
+picture-fit
+picture-zoomed
+opening-file
+"""
+
+priv const SAMPLE_PICTURE: str = """
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="160"><rect fill="#e9e4dc" width="480" height="160" rx="14"/><rect x="36" y="28" width="380" height="24" rx="8" fill="#d97757"/><rect x="36" y="68" width="240" height="24" rx="8" fill="#6a9bcc"/><rect x="36" y="108" width="310" height="24" rx="8" fill="#788c5d"/></svg>
+"""
+
+priv fn sample_notes() -> str {
+    let picture = ""
+    std.url.encode_component(mut picture,SAMPLE_PICTURE)
+    """
+# Launch notes
+
+The studio opens on **12 March**. This page keeps the *open questions*, the plan and the [budget](budget.xlsx) in one place. See also [the risks](#risks) and `make release`.
+
+## Plan
+
+1. Agree on the layout
+2. Order the furniture
+   - Desks and chairs
+   - ~~A second sofa~~
+3. Invite the neighbours
+
+- [x] Sign the lease
+- [ ] Paint the *front* room
+
+> The landlord wants the keys back by noon.
+>
+> > Ask whether one o'clock is fine too.
+
+![Hours per week](data:image/svg+xml,$picture)
+
+### Risks
+
+```rust
+/// Days until the opening.
+fn days_left(today: u32) -> Option<u32> {
+    let opening = 71; // 12 March
+    opening.checked_sub(today)
+}
+```
+
+---
+
+Written by the team.
+"""
+}
+
+priv fn sample_tables() -> str {
+    """
+## Suppliers
+
+| Supplier | Delivers | Price |
+|:---|:---:|---:|
+| Holm & Sons | Desks, chairs and a long table for the meeting room | 4,200 |
+| Lumen | **Lamps** | 860 |
+| Kvist | `KV-20` shelves | 1,140 |
+
+## Weeks
+
+| Week | Monday | Tuesday | Wednesday | Thursday | Friday | Saturday | Sunday | Total | Owner |
+|---|---|---|---|---|---|---|---|---|---|
+| 10 | Paint the walls | Paint the doors | Dry | Floors in the back rooms | Floors in front | Closed | Closed | 38 hours | Workshop team |
+| 11 | Desks arrive | Build desks | Lamps | Network and phones | Last checks | Opening | Clean up | 46 hours | Everybody |
+"""
+}
+
+priv fn sample_source() -> str {
+    let out = """
+use std::collections::BTreeMap;
+
+/// Counts how often each word comes in a text.
+pub fn count_words(text: &str) -> BTreeMap<String, usize> {
+\tlet mut counts = BTreeMap::new();
+\tfor word in text.split_whitespace() {
+\t\t*counts.entry(word.to_lowercase()).or_insert(0) += 1;
+\t}
+\tcounts
+}
+
+"""
+    for i in 1..60u64 { out.push("#[test]\nfn finds_word_$i() {\n    let counts = count_words(\"one two two\"); // the second word comes twice, and a long line goes on to the side\n    assert_eq!(counts[\"two\"], 2);\n}\n\n") }
+    out
+}
+
+/// Opens the file of a scene. False if the scene is about something else.
+fn State.text_scene(mut s: State, name: str) -> bool {
+    if !TEXT_SCENES.lines().any({ line => line == name }) { return false }
+    let (file,body): (str,str) = match name {
+        "text-markdown" | "text-find" => ("Launch notes.md",sample_notes())
+        "text-tables" => ("Suppliers.md",sample_tables())
+        "text-source" | "text-context" | "opening-file" => ("src/words.rs",sample_source())
+        "text-plain" => ("Notes.txt","Call the landlord about the keys.\n\nThe painter comes on Tuesday at nine. Leave the back door open, put the furniture in the middle of the room and cover it with the sheets from the cellar.\n\n\tone\ttwo\tthree\n")
+        "text-binary" => ("archive.bin","PK\u{0}\u{1}")
+        _ => ("Hours.svg",SAMPLE_PICTURE)
+    }
+    s.accept_job(.Document { stamp: s.browser.stamp, result: try document(std.path.join(s.root,file),std.bytes.of_str(body)) })
+    s.screen = .Preview
+    match name {
+        "text-find" => { s.act(.Reading(.Find(.Open))); s.act(.Reading(.Words("the"))) }
+        "text-context" => {
+            s.act(.Reading(.All))
+            s.popup = Popup { key: "context text", at: ui.Rect.new(420.0,260.0,0.0,0.0), items: text_context(s.preview.text,0.0,0.0) }
+        }
+        "opening-file" => s.opening = Opening { name: "Budget 2026.xlsx", is_shown: true }
+        _ => {}
+    }
+    true
+}
+
+/// Lays out what the scene shows. True if it has to be drawn again.
+fn State.text_scene_step(mut s: State, name: str, w: ui.Scene<Msg>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let before = s.preview.look.pane
+    s.text_measure(w)
+    if s.preview.kind is .Picture {
+        if name == "picture-zoomed" && s.preview.look.share.is_none() { s.act(.Picture(.Toggle)); for _ in 0..4 { s.act(.Picture(.Step(true))) }; return true }
+        return s.preview.look.pane.w != before.w || s.preview.look.pane.h != before.h
+    }
+    if !s.text_open() { return false }
+    let is_changed = s.text_turn()
+    if !s.work.is_empty() { let kit = PictureFonts { letters: [] }; let _ = s.resolve_fixture_jobs(mut kit); return true }
+    is_changed
+}

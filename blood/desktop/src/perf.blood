@@ -1,212 +1,666 @@
-/// Headless scene CPU benchmarks at fixed dimensions. Excludes a window
-/// server, shader compilation, upload to the GPU and sidecar latency. Names
-/// follow the Rust UI bench. Keep timing gates opt-in to avoid flaky unit tests.
+/// The same steps as Rust's `ui_perf` benchmark, on the same chats, in an offscreen window with real fonts.
+///
+/// Every step is one turn of the event loop: a message from the server or the user, one drawing, and what the
+/// drawing measured. The clock moves 1/120 s a turn. Files and slides are read before the timer, as another
+/// thread does it in the app. Opening a chat has more to do here than in Rust, whose fixture has all chats in
+/// memory: Blood takes the answer of the server apart too.
 namespace desktop
 
 const PERF_CASES: str = "open_thread\nswitch_thread\nstreaming\ntyping\nscroll\nsettings\nresize\nidle\nstreaming_burst\nsidebar_toggle\ninspector_toggle\nresize_breakpoints\ntyping_while_streaming\nscroll_full_history\noverlays\ncanvas_and_previews\nidle_with_bg_activity\nstreaming_ui"
 
-@derive(Copy)
-struct SampleStats {
-    med: u64, p95: u64, p99: u64, maximum: u64,
-    commits: u64, nodes: u64, steps: u64,
+const PERF_ROOT: str = "/Example/Perf Project"
+const PERF_FRAME: u64 = 8_333_333
+/// The time on the clock of the fixture, in seconds. Its chats are a little older.
+const PERF_NOW: u64 = 1_700_030_000
+/// The turns that one step may take to come to rest, 2 seconds.
+const PERF_REST: u64 = 240
+
+struct PerfOptions { which: Vec<str> = [], items: u64 = 400, gpu: bool = false, gate: bool = false, pictures: str = "" }
+
+/// The offscreen app.
+struct Rig {
+    d: AllWindows,
+    w: ui.Scene<Msg>,
+    sh: ui.Window,
+    stand: SlideStand,
+    kit: PictureFonts,
+    /// What the server answers when a chat opens, by its id.
+    answers: std.BTreeMap<str,str>,
+    clock: u64 = 0,
+    size: ui.Size = ui.Size { w: 1280.0, h: 820.0 },
+    gpu: bool = false,
+    /// Turns that made a new layout, and all that drew something.
+    commits: u64 = 0,
+    paints: u64 = 0,
+    most_nodes: u64 = 0,
+    problem: str = "",
 }
 
-/// The Rust reference takes eight samples to open a chat but reports more
-/// than 500 for animated panels. Bound the allocation and the per-run work,
-/// without silently padding either measurement to the other case's size.
-priv fn measurement_size(rows: u64, frames: u64) -> bool {
-    rows >= 100 && rows <= 3990 && frames > 0 && frames <= 1024
+struct Samples {
+    /// Nanoseconds: of each step, of the GPU's part of it, and until everything was at rest.
+    cpu: Vec<u64> = [],
+    gpu: Vec<u64> = [],
+    rest: Vec<u64> = [],
+    turns: Vec<u64> = [],
+    commits: u64 = 0,
+    paints: u64 = 0,
 }
 
-fn ui_perf(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
-    let which = "all"
-    let size: u64 = 400
-    let steps: u64 = 150
-    let gate = false
+/// What a step needs from outside.
+bundle PerfHost = { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, drawing_fonts.FontFiles }
+
+fn ui_perf(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let cases = PERF_CASES.split("\n")
+    let o = PerfOptions {}
     let i: u64 = 1
     while i < args.len {
         let flag = args[i]
         i += 1
-        if flag == "--check" { gate = true; continue }
+        if flag == "--gpu" { o.gpu = true; continue }
+        if flag == "--check" { o.gate = true; continue }
         if i >= args.len { std.sys.Stdio.eprintln("Missing a performance option value."); return 2 }
         match flag {
-            "--case" => which = args[i].clone()
-            "--items" => size = std.num.parse_u64(args[i]) ?? return 2
-            "--steps" => steps = std.num.parse_u64(args[i]) ?? return 2
+            "--case" => {
+                if !cases.contains(args[i]) { std.sys.Stdio.eprintln("Unknown performance scenario."); return 2 }
+                o.which.push(args[i].clone())
+            }
+            "--items" => o.items = std.num.parse_u64(args[i]) ?? return 2
+            "--snap" => o.pictures = args[i].clone()
             _ => return 2
         }
         i += 1
     }
-    let cases = PERF_CASES.split("\n")
-    if which != "all" && !cases.contains(which) { std.sys.Stdio.eprintln("Unknown performance scenario."); return 2 }
-    if !measurement_size(size,steps) {
-        std.sys.Stdio.eprintln("Use 100 to 3990 history rows and 1 to 1024 steps per case.")
-        return 2
-    }
-    std.sys.Stdio.eprintln("Cowork desktop • $size rows • $steps samples • Blood ui scene CPU with outline text • 1280x820")
+    if o.items < 10 || o.items > 2000 { std.sys.Stdio.eprintln("Use 10 to 2000 items in the long chats."); return 2 }
     let failures: u64 = 0
     for name in cases {
-        if which != "all" && which != name { continue }
-        let .Some(stats) = measure_case(name,size,steps) else { std.sys.Stdio.eprintln("Invalid performance case: $name"); return 1 }
-        let row = loose.object([
-            ("case",loose.text(name)), ("steps",number(stats.steps)), ("sourceItems",number(size)),
-            ("medianUs",number(stats.med/1000)), ("p95Us",number(stats.p95/1000)), ("p99Us",number(stats.p99/1000)),
-            ("maxUs",number(stats.maximum/1000)), ("commits",number(stats.commits)), ("nodes",number(stats.nodes)),
-            ("renderer",loose.text("scene-cpu-outline")),
-        ]).encode()
-        std.sys.Stdio.write_out(std.bytes.of_str("$row\n")) catch {
-            _ => { std.sys.Stdio.eprintln("Could not write performance measurements."); return 2 }
-        }
-        if gate && !passes_case(name,stats) { failures += 1; std.sys.Stdio.eprintln("$name missed a UI budget.") }
+        if !o.which.is_empty() && !o.which.contains(name) { continue }
+        let ok = provide { system_fonts.Files } { run_case(name,o) }
+        if !ok { failures += 1 }
     }
     if failures > 0 { 1 } else { 0 }
 }
 
-priv fn passes_case(name: str, stats: SampleStats) -> bool {
-    if stats.nodes < 5 || stats.nodes >= 8192 || stats.commits > stats.steps { return false }
+priv fn run_case(name: str, o: PerfOptions) -> bool needs { PerfHost } {
+    let r = Rig.open(o)
+    defer r.sh.close()
+    if !r.sh.is_open() { std.sys.Stdio.eprintln("Offscreen rendering is unavailable."); return false }
+    let t = Samples {}
+    r.play(name,mut t,o.items)
+    if r.problem != "" { std.sys.Stdio.eprintln("$name: ${r.problem}"); return false }
+    if r.d.main.error != "" { std.sys.Stdio.eprintln("$name: ${r.d.main.error}"); return false }
+    if o.pictures != "" {
+        r.w.invalidate()
+        let _ = r.turn()
+        let _ = r.sh.present_offscreen(mut r.w,.Rebuild { cause: .Msg },true)
+        if !r.sh.screenshot(std.path.join(o.pictures,"$name.png")) { std.sys.Stdio.eprintln("Could not write the picture of $name."); return false }
+    }
+    t.commits = std.num.min(t.commits,std.u64.MAX)
+    let sorted = t.cpu.clone()
+    sorted.sort()
+    if sorted.is_empty() { std.sys.Stdio.eprintln("$name took no steps."); return false }
+    let both: Vec<u64> = []
+    for k in 0..t.gpu.len() { both.push(t.gpu[k]+t.cpu[k]) }
+    both.sort()
+    let gpu = t.gpu.clone()
+    gpu.sort()
+    let fields: Vec<(str,std.json.Value)> = [
+        ("scenario",loose.text(name)),("steps",number(sorted.len())),("items",number(o.items)),
+        ("median_us",number(percent(sorted,50)/1000)),("p95_us",number(percent(sorted,95)/1000)),
+        ("p99_us",number(percent(sorted,99)/1000)),("max_us",number(percent(sorted,100)/1000)),
+        ("sum_us",number(sum_of(sorted)/1000)),
+        ("commits",number(t.commits)),("paints",number(t.paints)),("nodes",number(r.most_nodes)),
+    ]
+    if !t.rest.is_empty() {
+        t.rest.sort()
+        t.turns.sort()
+        fields.push(("settle_us",number(percent(t.rest,50)/1000)))
+        fields.push(("settle_frames",number(percent(t.turns,50))))
+    }
+    if !gpu.is_empty() {
+        fields.push(("gpu_median_us",number(percent(gpu,50)/1000)))
+        fields.push(("gpu_p95_us",number(percent(gpu,95)/1000)))
+        fields.push(("total_median_us",number(percent(both,50)/1000)))
+        fields.push(("total_p95_us",number(percent(both,95)/1000)))
+        fields.push(("total_max_us",number(percent(both,100)/1000)))
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${loose.object(fields).encode()}\n")) catch { std.sys.IoError { .. } => return false }
+    if !o.gate { return true }
+    let shown = if both.is_empty() { sorted } else { both }
+    let over = over_budget(name,shown,percent(sorted,50),t.commits)
+    if over != "" { std.sys.Stdio.eprintln("$name: $over") }
+    over == ""
+}
+
+/// The nearest measured value, rounded as the reference does it.
+priv fn percent(sorted: Vec<u64>, p: u64) -> u64 { sorted[((sorted.len()-1)*p+50)/100] }
+
+priv fn sum_of(values: Vec<u64>) -> u64 { let n: u64 = 0; for v in values { n += v }; n }
+
+const PERF_120: u64 = 8_333_333
+const PERF_60: u64 = 16_666_667
+
+/// Which of the reference's limits a case misses.
+priv fn over_budget(name: str, sorted: Vec<u64>, median: u64, commits: u64) -> str {
+    let p95 = percent(sorted,95)
+    let most = percent(sorted,100)
     match name {
-        "idle" | "idle_with_bg_activity" => stats.commits == 0 && stats.p95 <= 2000000
-        "open_thread" | "switch_thread" | "settings" => stats.med <= 8333333 && stats.p95 <= 16666666
-        _ => stats.p95 <= 8333333 && stats.maximum <= 16666666
+        "idle" | "idle_with_bg_activity" => if commits != 0 { "drew $commits times at rest" } else if p95 > 2_000_000 { "took more than 2 ms at rest" } else { "" }
+        "open_thread" | "switch_thread" | "settings" => if median > PERF_120 { "the median is over 8.33 ms" } else if p95 > PERF_60 { "p95 is over 16.67 ms" } else { "" }
+        _ => if name == "resize_breakpoints" && commits*100 > sorted.len()*105 { "more than one layout a step" } else if p95 > PERF_120 { "p95 is over 8.33 ms" } else if most > PERF_60 { "the slowest step is over 16.67 ms" } else { "" }
     }
 }
 
-priv fn measure_case(name: str, count: u64, samples: u64) -> Option<SampleStats> needs { std.sys.Clock } {
-    if !measurement_size(count,samples) { return .None }
-    let long = fixture("chat-demo")
-    for i in 0..count {
-        let user = i % 3 == 0
-        let body = if user { "Can you check item $i?" } else { "## Review $i\n\nThree owners confirmed the current plan.\n\n- Prepare the report\n- Avoid duplicate notifications" }
-        long.feed.record("history","row-$i",if user { .User } else { .Agent },"",body,"",true)
+priv fn Rig.open(o: PerfOptions) -> Rig needs { PerfHost } {
+    let s = perf_state(o.items)
+    let letters = std.sys.Fs.read(math_font()) ?? []
+    let r = Rig {
+        d: AllWindows { main: move s }, w: ui.Scene.open<Msg>(8192,1280.0,820.0),
+        sh: ui.Window.open(1280.0,820.0,"Cowork",.Dark,.Headless { scale: .Retina2x }),
+        stand: SlideStand.new(drawing_fonts.FontBook.new(system_fonts.list(font_places()))), kit: PictureFonts { letters },
+        answers: std.BTreeMap.new(), gpu: o.gpu,
     }
-    long.feed.settle()
-    let state = move long
-    let other = Feed {}
-    for i in 0..count { other.record("second","choice-$i",.Agent,"Cowork","A second thread, row $i","",true) }
-    other.settle()
-    if name == "idle_with_bg_activity" {
-        for i in 0..std.num.min(state.chats.len(),4) { state.chats[i].attention = true }
+    for i in 0..3 { r.answers.insert(perf_chat(i),perf_answer(perf_chat(i),if i < 2 { o.items } else { 10 })) }
+    if !r.sh.is_open() { return r }
+    let _ = r.sh.font(FACE_DISPLAY,display_font(),0)
+    let _ = r.sh.font(FACE_ITALIC,italic_font(),0)
+    let files = typeface_files(std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","cowork-perf-fonts"))
+    for i in 0..files.len() { let _ = r.sh.font(FACE_INTER+i.to_u8(),files[i],0) }
+    let _ = r.rest()
+    // The pipelines and the first letters are made outside the timer.
+    if r.gpu { let _ = r.sh.present_offscreen(mut r.w,.Rebuild { cause: .Msg },true) }
+    r
+}
+
+/// One turn of the event loop. Says whether it drew.
+priv fn Rig.turn(mut r: Rig) -> bool needs { PerfHost } {
+    r.clock += PERF_FRAME
+    r.w.input_with(mut r.d.main,.Tick { now_ns: r.clock },draw,on_scene)
+    if r.d.settle() { r.w.invalidate() }
+    let kind = r.w.step_host_with(r.d.main,mut r.sh,draw)
+    r.most_nodes = std.num.max(r.most_nodes,r.w.node_count())
+    if r.d.main.look_around(PERF_NOW+r.clock/1_000_000_000) { r.w.invalidate() }
+    if r.d.main.keep_window(mut r.sh,r.w) { r.w.invalidate() }
+    r.d.main.ask_pictures()
+    r.d.main.ask_live()
+    if r.d.main.slides.is_open() { r.d.main.slides.refresh() }
+    match kind {
+        .Idle => false
+        .Paint => { r.paints += 1; true }
+        _ => { r.paints += 1; r.commits += 1; true }
     }
-    let scene = ui.Scene.open<Msg>(8192,1280.0,820.0)
-    let streaming = name is "streaming" | "streaming_ui"
-    let document = ""
-    if streaming {
-        state.active = "perf"
-        state.running = "run"
-        state.screen = .Chat
-        document = streaming_doc(name == "streaming_ui")
+}
+
+/// What other threads do meanwhile, outside the timer.
+priv fn Rig.others(mut r: Rig) needs { PerfHost } {
+    r.d.main.effects.clear()
+    r.d.main.pending = std.BTreeMap.new()
+    r.d.main.extensions.loading = false
+    if !(r.d.main.work.is_empty() && r.d.main.shots.jobs.is_empty()) && r.d.main.resolve_fixture_jobs(mut r.kit) { r.w.invalidate() }
+    if r.d.main.slides.is_open() && !(r.d.main.slides.outbox.is_empty() && r.d.main.slides.show.outbox.is_empty()) {
+        r.d.main.answer_slides(mut r.stand)
+        r.w.invalidate()
     }
-    let cursor: u64 = 0
-    let host = ui.FakeShell {}
-    let font = ui.OutlineText {}
-    for _ in 0..12 {
-        let _ = scene.step_with(state,mut host,font,draw)
-        if !state.feed.measured(scene) { break }
-        scene.invalidate()
+}
+
+/// Turns until nothing changes. Returns how many it took.
+priv fn Rig.rest(mut r: Rig) -> u64 needs { PerfHost } {
+    for n in 1..=PERF_REST {
+        let drew = r.turn()
+        r.others()
+        if !drew { return n }
     }
-    let idle = host.presented
-    let times: Vec<u64> = []
-    let idle_case = name is "idle" | "idle_with_bg_activity"
-    let highest: u64 = 0
-    for i in 0..samples {
-        let before = std.sys.Clock.now()
-        match name {
-            "open_thread" | "switch_thread" => {
-                let swapped = std.mem.replace(mut state.feed,move other)
-                state.active = if i % 2 == 0 { "thread-a" } else { "thread-b" }
-                state.title = if i % 2 == 0 { "Readiness" } else { "Planning" }
-                other = move swapped
-            }
-            "streaming" | "streaming_ui" => {
-                let end = document.floor_char_boundary(document.len()*(i+1)/samples)
-                state.feed_delta(document[cursor..end])
-                cursor = end
-            }
-            "streaming_burst" => for _ in 0..12 { state.feed.stream("run","last",.Agent," more") }
-            "typing" => state.draft.set("Working through the updated project plan, part $i")
-            "typing_while_streaming" => {
-                state.draft.set("Check the second milestone $i")
-                state.feed.stream("run","last",.Agent," and the timing")
-            }
-            "scroll" | "scroll_full_history" => {
-                let distance = if name == "scroll" { 48.0 } else { ui.engine.points(state.feed.list.rows.total()) * 2.0 / samples.to_f32() }
-                state.act(.Scroll(if i*2 < samples { -distance } else { distance }))
-            }
-            "settings" => {
-                state.screen = .Settings
-                state.settings = match i % 4 { 0 => .General, 1 => .Models, 2 => .Desktop, _ => .Tools }
-            }
-            "sidebar_toggle" => state.act(.Sidebar)
-            "inspector_toggle" => state.act(.Inspector)
-            "resize" | "resize_breakpoints" => {
-                let width: f32 = if name == "resize" { 1030.0 + (i%45).to_f32()*3.0 } else {
-                    match i % 4 { 0 => 839.0, 1 => 841.0, 2 => 1080.0, _ => 519.0 }
-                }
-                scene.input_with(mut state,.Resize { width, height: 820.0 },draw,on_scene)
-            }
-            "overlays" => if i % 2 == 0 { state.open_sheet(.Palette) } else { state.act(.Chrome(.CloseSheet)) }
-            "canvas_and_previews" => {
-                let sample = ["word-editor","comparison-csv","sheet-editor","slides-editor"][i%4]
-                state.load_office_scene(sample)
-                if state.preview.fields.is_empty() { return .None }
-            }
-            "idle" | "idle_with_bg_activity" => {}
-            _ => return .None
+    PERF_REST
+}
+
+/// Times what a step does together with the turn after it.
+priv fn Rig.time(mut r: Rig, mut t: Samples, step: |mut Rig| -> ()) -> bool needs { PerfHost } {
+    let (commits,paints) = (r.commits,r.paints)
+    let began = std.sys.Clock.now()
+    step(mut r)
+    let drew = r.turn()
+    t.cpu.push(std.sys.Clock.now()-began)
+    t.commits += r.commits-commits
+    t.paints += r.paints-paints
+    if r.gpu {
+        let began = std.sys.Clock.now()
+        let _ = r.sh.present_offscreen(mut r.w,if drew { .Paint } else { .Idle },true)
+        t.gpu.push(std.sys.Clock.now()-began)
+    }
+    r.others()
+    drew
+}
+
+/// The same, and then how long it takes until everything is at rest.
+priv fn Rig.time_rest(mut r: Rig, mut t: Samples, step: |mut Rig| -> ()) needs { PerfHost } {
+    let _ = r.time(mut t,step)
+    let took: u64 = 0
+    for n in 1..=PERF_REST {
+        let began = std.sys.Clock.now()
+        let drew = r.turn()
+        took += std.sys.Clock.now()-began
+        r.others()
+        if !drew || n == PERF_REST { t.turns.push(n); break }
+    }
+    t.rest.push(took)
+}
+
+priv fn Rig.act(mut r: Rig, move msg: Msg) { r.d.main.act(move msg); r.w.invalidate() }
+
+priv fn Rig.hear(mut r: Rig, frame: str) { if r.d.receive(frame) { r.w.invalidate() } }
+
+priv fn Rig.input(mut r: Rig, ev: ui.Input) { r.w.input_with(mut r.d.main,ev,draw,on_scene) }
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { r.input(.Key { key, mods }) }
+
+priv fn Rig.letter(mut r: Rig, text: str) { r.input(.Commit { text: text.clone() }) }
+
+priv fn Rig.center(mut r: Rig, id: ui.Id) -> Option<(f32,f32)> {
+    let .Some(b) = r.w.rect_of(id) else { return .None }
+    .Some((b.x+b.w*0.5,b.y+b.h*0.5))
+}
+
+priv fn Rig.click(mut r: Rig, id: ui.Id) -> bool {
+    let .Some((x,y)) = r.center(id) else { r.problem = "Something to press is not on the screen."; return false }
+    r.input(.Move { x, y })
+    r.input(.Down { x, y })
+    r.input(.Up { x, y })
+    true
+}
+
+priv fn chat_row_key(id: str) -> ui.Id {
+    in_window("shell").child("side").child("pane").child("sidebar").child("navigation").child("project-$PERF_ROOT").child("tree").child("chats").child("chat-$id")
+}
+
+/// Opens a chat with its row in the sidebar, and gives it the server's answer at once.
+priv fn Rig.open_chat(mut r: Rig, id: str) {
+    if !r.click(chat_row_key(id)) { return }
+    if r.d.main.active != id { r.problem = "The chat did not open."; return }
+    let ask = ""
+    r.d.main.pending.for_each { key,p => if p.method == "thread/read" && p.thread == id { ask = key.clone() } }
+    let .Some(body) = r.answers.get_cloned(id) else { return }
+    r.hear("{\"id\":\"$ask\",\"result\":$body}")
+}
+
+/// Leaves the pointer over a row until its shade is there.
+priv fn Rig.hover(mut r: Rig, id: str) needs { PerfHost } {
+    if r.center(chat_row_key(id)) is .Some((x,y)) { r.input(.Move { x, y }); let _ = r.rest() }
+}
+
+priv fn Rig.start_long(mut r: Rig) needs { PerfHost } { r.open_chat(perf_chat(0)); let _ = r.rest() }
+
+priv fn Rig.focus_composer(mut r: Rig) needs { PerfHost } { let _ = r.click(composer_key(false)); let _ = r.rest() }
+
+priv fn turn_begins(chat: str) -> str { "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$chat\",\"turn\":{\"id\":\"run\",\"status\":\"inProgress\"}}}" }
+
+priv fn delta(chat: str, item: str, words: str) -> str {
+    loose.object([("method",loose.text("item/agentMessage/delta")),("params",loose.object([
+        ("threadId",loose.text(chat)),("turnId",loose.text("run")),("itemId",loose.text(item)),("delta",loose.text(words))]))]).encode()
+}
+
+/// The text in about `n` pieces of the same length, cut between letters.
+priv fn pieces(text: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 1..=n {
+        let end = text.floor_char_boundary(text.len()*i/n)
+        if end > from { out.push(text[from..end].clone()); from = end }
+    }
+    out
+}
+
+/// Whether the answer that streamed in is there in full.
+priv fn Rig.streamed(mut r: Rig, body: str) {
+    let n = r.d.main.feed.rows.len()
+    if n == 0 || r.d.main.feed.rows[n-1].text != body { r.problem = "The streamed answer is not complete." }
+}
+
+priv fn Rig.feed_place(mut r: Rig) -> (f32,f32) {
+    let feed = in_window("shell").child("main").child("chat").child("feed").child("transcript")
+    r.center(feed) ?? { r.problem = "The chat is not on the screen."; (0.0,0.0) }
+}
+
+priv fn Rig.play(mut r: Rig, name: str, mut t: Samples, items: u64) needs { PerfHost } {
+    let long = perf_chat(0)
+    match name {
+        "open_thread" => for _ in 0..8 {
+            r.act(.New)
+            let _ = r.rest()
+            r.hover(long)
+            r.time_rest(mut t) { mut r => r.open_chat(long) }
         }
-        state.feed.settle()
-        if !idle_case { scene.invalidate() }
-        let _ = scene.step_with(state,mut host,font,draw)
-        let _ = state.feed.measured(scene)
-        times.push(std.sys.Clock.now() - before)
-        highest = std.num.max(highest,scene.node_count())
+        "switch_thread" => {
+            r.start_long()
+            for i in 0..16 {
+                let next = perf_chat((i+1)%2)
+                r.hover(next)
+                r.time_rest(mut t) { mut r => r.open_chat(next) }
+            }
+        }
+        "streaming" | "streaming_ui" => {
+            r.start_long()
+            r.hear(turn_begins(long))
+            let _ = r.rest()
+            let body = if name == "streaming" { PERF_STREAM.clone() } else { "$PERF_REPORT\n\n$PERF_STREAM" }
+            for words in pieces(body,150) {
+                let frame = delta(long,"stream",words)
+                let _ = r.time(mut t) { mut r => r.hear(frame) }
+            }
+            r.streamed(body)
+            if name == "streaming_ui" && !r.d.main.feed.has_report() { r.problem = "The report was not read." }
+        }
+        "streaming_burst" => {
+            r.start_long()
+            r.hear(turn_begins(long))
+            let _ = r.rest()
+            let frames = [delta(long,"stream",words) for words in pieces(PERF_STREAM,240)]
+            for i in 0..frames.len()/8 { let _ = r.time(mut t) { mut r => for k in 0..8 { r.hear(frames[i*8+k]) } } }
+            r.streamed(PERF_STREAM)
+        }
+        "typing" => {
+            r.start_long()
+            r.focus_composer()
+            let words = "please profile the transcript and fix the lag"
+            for i in 0..words.len() { let _ = r.time(mut t) { mut r => r.letter(words[i..i+1].clone()) } }
+            if r.d.main.draft.value != words { r.problem = "The composer has “${r.d.main.draft.value}”." }
+        }
+        "typing_while_streaming" => {
+            r.start_long()
+            r.focus_composer()
+            r.hear(turn_begins(long))
+            let _ = r.rest()
+            let words = "please focus on the layout text shaping cache and also check sidebar memoization"
+            let parts = pieces(PERF_STREAM,60)
+            for i in 0..parts.len() {
+                let frame = delta(long,"stream",parts[i])
+                let k = i%words.len()
+                let _ = r.time(mut t) { mut r => r.hear(frame); r.letter(words[k..k+1].clone()) }
+            }
+            r.streamed(PERF_STREAM)
+            if r.d.main.draft.value.len() != parts.len() { r.problem = "The composer lost letters." }
+        }
+        "scroll" | "scroll_full_history" => {
+            r.start_long()
+            let far: f32 = if name == "scroll" { 120.0 } else { 240.0 }
+            if name == "scroll_full_history" { r.open_last_change(); let _ = r.rest() }
+            let (x,y) = r.feed_place()
+            let start = r.d.main.feed.list.offset()
+            for i in 0..160 { let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: if i < 80 { 0.0-far } else { far } }) } }
+            if start == 0 || items < 10 { r.problem = "The chat has nothing to scroll." }
+        }
+        "settings" => {
+            r.start_long()
+            for _ in 0..8 {
+                r.time_rest(mut t) { mut r => r.act(.Settings(.Models)) }
+                r.time_rest(mut t) { mut r => r.act(.Navigate(.Chat)) }
+            }
+        }
+        "resize" | "resize_breakpoints" => {
+            r.start_long()
+            let (steps,by): (u64,f32) = if name == "resize" { (60,8.0) } else { (120,10.0) }
+            for i in 0..steps {
+                // The second case starts with its first change.
+                let k = if name == "resize" { i } else { i+1 }
+                let out = if k <= steps/2 { k } else { steps-k }
+                let _ = r.time(mut t) { mut r => r.input(.Resize { width: 1280.0-out.to_f32()*by, height: 820.0 }) }
+            }
+        }
+        "idle" => { r.start_long(); for _ in 0..240 { let _ = r.time(mut t) { mut _r => {} } } }
+        "idle_with_bg_activity" => {
+            r.start_long()
+            let other = perf_chat(2)
+            r.hear(turn_begins(other))
+            let _ = r.rest()
+            let frame = delta(other,"other","background token ")
+            for i in 0..120 { let _ = r.time(mut t) { mut r => if i%15 == 0 { r.hear(frame) } } }
+        }
+        "sidebar_toggle" | "inspector_toggle" => {
+            r.start_long()
+            let left = name == "sidebar_toggle"
+            for _ in 0..6 {
+                let (first,turns) = (t.cpu.len(),t.turns.len())
+                let more = r.time(mut t) { mut r => r.act(if left { .Sidebar } else { .Inspector }) }
+                while more && t.cpu.len()-first < PERF_REST { more = r.time(mut t) { mut _r => {} } }
+                let took: u64 = 0
+                for i in first..t.cpu.len() { took += t.cpu[i] }
+                t.rest.push(took)
+                t.turns.push(t.cpu.len()-first)
+                if t.turns.len() != turns+1 { return }
+            }
+        }
+        "overlays" => r.play_overlays(mut t)
+        "canvas_and_previews" => r.play_previews(mut t)
+        _ => r.problem = "Unknown scenario."
     }
-    if streaming {
-        let .Some(reply) = state.feed.rows.get_view(state.feed.rows.len()-1) else { return .None }
-        if state.error != "" || reply.text != document || reply.item != "last" { return .None }
-        if name == "streaming_ui" {
-            if !state.feed.has_report() { return .None }
-            // Keep semantics out of the timer. Decoding a chart alone cannot
-            // demonstrate that the streaming transcript lets a reader open it.
-            let transcript = in_window("shell").child("main").child("chat").child("transcript")
-            let figure = transcript.index(state.feed.rows.len()-1).index(2).child("enlarge")
-            let .Some(box) = scene.rect_of(figure) else { return .None }
-            if box.w < 20.0 || box.h < 20.0 || !accessibility_tree(scene).contains("Enlarge visualization") { return .None }
+}
+
+/// Opens the last step that changed a file, with its lines.
+priv fn Rig.open_last_change(mut r: Rig) {
+    let n = r.d.main.feed.rows.len()
+    for k in 0..n {
+        let i = n-1-k
+        if r.d.main.feed.rows[i].step is .Some(step) && step.change != "" {
+            let head = r.d.main.feed.rows[i].head
+            if !r.d.main.feed.is_open(head) { r.d.main.fold(head,true) }
+            r.d.main.feed.rows[i].fold = .Open
+            r.d.main.feed.version += 1
+            r.w.invalidate()
+            return
         }
     }
-    times.sort()
-    let .Some(peak) = times.get_cloned(samples-1) else { return .None }
-    .Some(SampleStats { med: times[samples/2], p95: times[(samples*95-1)/100], p99: times[(samples*99-1)/100],
-        maximum: peak, commits: host.presented-idle, nodes: highest, steps: samples })
+    r.problem = "No step changed a file."
 }
 
-/// A mix of headings, paragraphs, links, fenced code, lists and a table.
-/// Use the actual client decoder and event reducer for each streamed update.
-priv fn State.feed_delta(mut s: State, text: str) {
-    let data = loose.object([("threadId",loose.text("perf")),("turnId",loose.text("run")),
-        ("itemId",loose.text("last")),("delta",loose.text(text))])
-    s.receive(loose.object([("method",loose.text("item/agentMessage/delta")),("params",data)]).encode())
+priv fn Rig.type_words(mut r: Rig, mut t: Samples, words: str) needs { PerfHost } {
+    for i in 0..words.len() { let _ = r.time(mut t) { mut r => r.letter(words[i..i+1].clone()) } }
 }
 
-priv fn streaming_doc(report: bool) -> str {
-    let body = if report { REVIEW_FENCES.clone() } else { "" }
-    let i: u64 = 0
-    while body.len() < 6150 {
-        body.push("## Frame $i\n\nThe visible transcript accounts for most of the update. Keep the older rows stable once measured.\n\n")
-        body.push("- Preserve the selected conversation\n- Limit offscreen layout\n- Keep the last paragraph in view\n\n")
-        body.push("```text\nrow $i    measure 1.03 ms   paint 0.72 ms\n```\n\n")
-        body.push("| Component | Time |\n| --- | ---: |\n| Feed | 1.03 ms |\n| Sidebar | 0.20 ms |\n\n")
-        i += 1
+priv fn Rig.keys(mut r: Rig, mut t: Samples, keys: Vec<ui.KeyIn>) needs { PerfHost } {
+    for key in keys { let _ = r.time(mut t) { mut r => r.key(key) } }
+}
+
+priv fn Rig.play_overlays(mut r: Rig, mut t: Samples) needs { PerfHost } {
+    r.start_long()
+    r.focus_composer()
+    r.type_words(mut t,"@skill-1")
+    if r.d.main.suggestions().len() < 2 { r.problem = "No skills were offered."; return }
+    r.keys(mut t,[.Escape])
+    let model = in_window("shell").child("main").child("chat").child("composer").child("actions").child("model")
+    let _ = r.time(mut t) { mut r => { let _ = r.click(model) } }
+    if !r.d.main.popup.is_open() { r.problem = "The list of models did not open."; return }
+    let _ = r.rest()
+    r.type_words(mut t,"claude")
+    if r.d.main.picker.query.value != "claude" { r.problem = "The list of models did not take letters."; return }
+    r.keys(mut t,[.Down,.Down,.Escape])
+    let _ = r.time(mut t) { mut r => r.key(.Char { ch: 'k' },ui.Mods { cmd: true }) }
+    if !(r.d.main.chrome.sheet is .Palette) { r.problem = "The command list did not open."; return }
+    let _ = r.rest()
+    r.type_words(mut t,"perf thread")
+    if r.d.main.query.value != "perf thread" { r.problem = "The command list did not take letters."; return }
+    r.keys(mut t,[.Down,.Down,.Escape])
+}
+
+/// 500 rows of 20 cells, as in the reference.
+priv fn perf_table() -> str {
+    let out = ""
+    for c in 0..20 { if c > 0 { out.push(",") }; out.push("Col_${two_places(c)}") }
+    out.push("\n")
+    for row in 1..=500 {
+        let n = "$row"
+        out.push("Row-${std.text.repeat("0",4-n.len())}$n,Workspace-${row%6}")
+        for c in 2..20 {
+            if c%3 == 0 {
+                let part = "${row*17%1000}"
+                out.push(",\"${row+c},${std.text.repeat("0",3-part.len())}$part.${two_places(c*5)}\"")
+            } else if c%3 == 1 { out.push(",${row%97}.25%") } else { out.push(",metric_${row}_$c") }
+        }
+        out.push("\n")
     }
-    body
+    out
 }
 
-test "UI measurement accepts the reference frame counts and rejects zero or oversized requests" {
-    // These are frame counts reported by the unchanged reference fixture.
-    for n in [8u64,16,30,34,45,60,120,150,160,240,480,537] {
-        assert measurement_size(400,n)
+priv fn two_places(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The deck of the reference: 20 slides with a title and five lines.
+priv fn perf_deck() -> str {
+    let slides: Vec<std.json.Value> = []
+    for i in 1..=20 {
+        slides.push(loose.object([("title",loose.text("Slide $i: Desktop Render Throughput & Latency Budget")),("layout",loose.text("content")),("body",loose.list([
+            loose.text("Target frame time: 8.33 ms @ 120 Hz / 16.67 ms @ 60 Hz (slide $i)"),
+            loose.text("Incremental memoization across shell chrome, feed rows, and markdown blocks"),
+            loose.text("Off-thread image decode + URI-keyed GPU pixel cache prevents base64 stalls"),
+            loose.text("Filtered FSEvents watcher eliminates 40 ms explorer clone & canonicalize bursts"),
+            loose.text("Zero idle commits and zero background spinner ticks on collapsed panes")]))]))
     }
-    assert measurement_size(100,1) && measurement_size(3990,1024)
-    assert !measurement_size(99,100) && !measurement_size(3991,100)
-    assert !measurement_size(400,0) && !measurement_size(400,1025)
-    assert !measurement_size(400,std.u64.MAX)
+    loose.object([("slides",loose.list(slides))]).encode()
+}
+
+priv fn Rig.play_previews(mut r: Rig, mut t: Samples) needs { PerfHost } {
+    r.start_long()
+    let table = std.path.join(PERF_ROOT,"metrics_500x20.csv")
+    let _ = r.time(mut t) { mut r => r.act(.ViewFile(table.clone())) }
+    let done = read_perf_table(table,r.d.main.browser.stamp)
+    let _ = r.time(mut t) { mut r => { r.d.main.accept_job(std.mem.replace(mut done,.TextPicture { place: "", shown: .None })); r.w.invalidate() } }
+    let _ = r.rest()
+    if r.d.main.open_path() != table { r.problem = "The table did not open. ${r.d.main.error}"; return }
+    let (x,y) = r.file_place()
+    for i in 0..16 { let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: if i < 8 { 180.0 } else { -180.0 } }) } }
+    for i in 0..8 { let _ = r.time(mut t) { mut r => r.input(.Wheel { x, y, dy: 0.0, dx: if i < 4 { 240.0 } else { -240.0 } }) } }
+    let deck = std.path.join(PERF_ROOT,"perf_deck.pptx")
+    let _ = r.time(mut t) { mut r => r.act(.ViewFile(deck.clone())) }
+    let outline = std.json.Value.parse(perf_deck()) ?? .Null
+    let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(r.stand.desk.book.clone()))
+    let ed = slide_edit.create(outline,slide_edit.Files.new(),drawer,"2026-10-05T09:00:00Z") catch { office_files.Error { message, .. } => { r.problem = message; return } }
+    r.d.main.slides.scale = 2.0
+    r.d.main.slides.file.loading = true
+    r.d.main.slides.owed += 1
+    r.d.main.slides.waiting += 1
+    let first: Option<SlideAnswer> = .Some(r.stand.desk.take(r.d.main.slides.deck,move ed.editor,[],false))
+    let _ = r.time(mut t) { mut r => { if std.mem.take(mut first) is .Some(answer) { r.d.main.slides.accept(move answer) }; r.w.invalidate() } }
+    let _ = r.rest()
+    if r.d.main.slides.facts.slides.len() != 20 { r.problem = "The deck did not open. ${r.d.main.slides.error}"; return }
+    for i in 1..=10 { let _ = r.time(mut t) { mut r => r.act(.Slides(.Go(i))) } }
+    for _ in 0..8 { let _ = r.time(mut t) { mut r => r.act(.Slides(.ListWheel(160.0))) } }
+}
+
+priv fn Rig.file_place(mut r: Rig) -> (f32,f32) { (r.size.w-300.0,r.size.h*0.55) }
+
+priv fn read_perf_table(path: str, stamp: u64) -> Completion needs { std.sys.Clock } {
+    .Document { stamp, result: try document(path,std.bytes.of_str(perf_table())) }
+}
+
+priv fn perf_chat(i: u64) -> str { "th-perf-$i" }
+
+/// The window of the reference: six projects with 60 chats, 12 providers with 84 models, 40 skills, 4 plugins and 100 files.
+priv fn perf_state(_items: u64) -> State {
+    let s = State { root: PERF_ROOT, active: "", link: .Open, launch: "fixture", model: "claude-sonnet-4-5", provider: "anthropic", ready_once: true, dark: true }
+    s.path.set(s.root)
+    let names = ["Perf Project","Core Harness","Protocol SDK","Desktop Rune","Mobile Client","Docs & Specs"]
+    for name in names { s.projects.push("/Example/$name") }
+    for i in 0..60 {
+        let c = Chat { id: perf_chat(i), title: "Perf thread $i: investigate transcript lag", provider: "anthropic", model: "claude-sonnet-4-5", pinned: i >= 2 && i <= 4, updated: 1_700_000_060-i }
+        let home = if i < 12 { 0 } else { i%6 }
+        if home == 0 { s.chats.push(c); continue }
+        let there = s.chrome.elsewhere.remove("/Example/${names[home]}") ?? []
+        there.push(c)
+        s.chrome.elsewhere.insert("/Example/${names[home]}",there)
+    }
+    s.chat_range = ChatRange { start: 0, after: s.chats.len(), total: s.chats.len() }
+    let list: Vec<std.json.Value> = []
+    let on: Vec<std.json.Value> = []
+    let at = ("","")
+    let models: Vec<std.json.Value> = []
+    for row in PERF_PROVIDERS.split("\n") {
+        let part = row.trim().split("|")
+        if row.starts_with("  ") {
+            let thinks = part[2] == "true"
+            let efforts: Vec<std.json.Value> = if thinks { [loose.text("low"),loose.text("medium"),loose.text("high")] } else { [] }
+            models.push(loose.object([("id",loose.text(part[0])),("displayName",loose.text(part[1])),("supportsReasoning",loose.flag(thinks)),("reasoningEfforts",loose.list(efforts))]))
+            continue
+        }
+        if at.0 != "" { list.push(perf_provider(at,std.mem.take(mut models))) }
+        at = (part[0].clone(),part[1].clone())
+        if part[2] == "on" { on.push(loose.text(part[0])) }
+    }
+    list.push(perf_provider(at,models))
+    s.models(loose.object([("all",loose.list(list)),("connected",loose.list(on))]))
+    for i in 0..40 { s.extensions.skills.push(Extension { id: "skill-$i", title: "skill-$i", scope: if i%2 == 0 { "global" } else { "project" }, description: "A bundled skill used to populate the mention catalog.", enabled: true }) }
+    for i in 0..4 { s.extensions.plugins.push(Extension { id: "plugin-$i", title: "plugin-$i", label: "Plugin $i", scope: "workspace", description: "Workspace plugin providing tools and skills.", enabled: true, skills: 3, servers: 1 }) }
+    s.extensions.loaded = true
+    s.browser.folder = s.root.clone()
+    let folders = ["src","crates","docs","tests"]
+    for k in 0..4 {
+        let folder = std.path.join(s.root,folders[k])
+        s.browser.items.push(Entry { path: folder.clone(), name: folders[k].clone(), folder: true, bytes: 0 })
+        s.browser.open.insert(folder.clone(),true)
+        let inside: Vec<Entry> = []
+        for i in 0..20 { let name = "module_${k}_${two_places(i)}.${if k == 2 { "md" } else { "rs" }}"; inside.push(Entry { path: std.path.join(folder,name), name, folder: false, bytes: 2048+i*512 }) }
+        s.browser.inside.insert(folder,inside)
+    }
+    for i in 0..16 { let name = "config-${two_places(i)}.toml"; s.browser.items.push(Entry { path: std.path.join(s.root,name), name, folder: false, bytes: 1024+i*256 }) }
+    s
+}
+
+priv fn perf_provider(what: (str,str), models: Vec<std.json.Value>) -> std.json.Value {
+    loose.object([("id",loose.text(what.0)),("name",loose.text(what.1)),("state",loose.text("ready")),("models",loose.list(models))])
+}
+
+/// The server's answer for a chat of `items` rows: a question, a thought, a file that was read, an edit or a command, and an answer.
+priv fn perf_answer(chat: str, items: u64) -> str {
+    let turns: Vec<std.json.Value> = []
+    let kept: Vec<std.json.Value> = []
+    let made: u64 = 0
+    let n: u64 = 0
+    while made < items {
+        let tag = "$chat-$n"
+        let edit = n%3 == 0
+        let file = loose.object([("path",loose.text("crates/cowork-desktop/src/views/chat/feed.rs"))])
+        let rows: Vec<std.json.Value> = [
+            loose.object([("type",loose.text("userMessage")),("id",loose.text("u-$tag")),("content",loose.list([loose.object([("type",loose.text("text")),("text",loose.text(PERF_ASK))])]))]),
+            loose.object([("type",loose.text("reasoning")),("id",loose.text("r-$tag")),("mode",loose.text("summary")),("text",loose.text("**Planning** Read the feed builder, patch the virtual-row cache, then measure."))]),
+            perf_step("t1-$tag","read_file",file.clone(),loose.object([("lines",number(288))]),""),
+            if edit { perf_step("t2-$tag","edit_file",file,loose.object([("status",loose.text("applied")),("filesChanged",number(1))]),PERF_CHANGE) }
+            else { perf_step("t2-$tag","bash",loose.object([("command",loose.text("cargo test -p cowork-desktop"))]),loose.object([("exitCode",number(0)),("stdout",loose.text(std.text.repeat("test result: ok. 412 passed; 0 failed\n",6)))]),"") },
+            loose.object([("type",loose.text("agentMessage")),("id",loose.text("a-$tag")),("text",loose.text(if n%4 == 3 { PERF_MATH } else { PERF_CODE }))]),
+        ]
+        let shown: Vec<std.json.Value> = []
+        for i in 0..rows.len() {
+            if made == items { break }
+            kept.push(loose.object([("id",get(rows[i],"id").clone()),("ts",loose.text(std.time.format_rfc3339(std.time.Timestamp { ns: (1_700_000_000+n.to_i64()*60+i.to_i64())*1_000_000_000 })))]))
+            shown.push(rows[i].clone())
+            made += 1
+        }
+        turns.push(loose.object([("id",loose.text("turn-$tag")),("status",loose.text("completed")),("items",loose.list(shown))]))
+        n += 1
+    }
+    loose.object([
+        ("thread",loose.object([("id",loose.text(chat)),("turns",loose.list(turns))])),
+        ("coworkSnapshot",loose.object([("sessionId",loose.text(chat)),("sessionKind",loose.text("root")),("sessionUsage",.Null),("feed",loose.list(kept))])),
+    ]).encode()
+}
+
+priv fn perf_step(id: str, tool: str, args: std.json.Value, result: std.json.Value, change: str) -> std.json.Value {
+    let fields: Vec<(str,std.json.Value)> = [("type",loose.text("toolCall")),("id",loose.text(id)),("toolName",loose.text(tool)),("state",loose.text("output-available")),("args",args.clone()),("result",result.clone())]
+    if change != "" { fields.push(("diff",loose.text(change))) }
+    loose.object(fields)
+}
+
+test "the speed comparison counts like the reference" {
+    let v: Vec<u64> = [i for i in 0..44]
+    assert percent(v,50) == 22 && percent(v,95) == 41 && percent(v,100) == 43
+    assert pieces(PERF_STREAM,150).len() == 150 && pieces(PERF_STREAM,240).len() == 240
+    assert std.text.join(pieces(PERF_STREAM,240),"") == PERF_STREAM
+    assert over_budget("idle",[1],1,1) != "" && over_budget("scroll",[1],1,1) == "" && over_budget("scroll",[PERF_60*2],1,1) != ""
+}
+
+test "the long chat of the speed comparison has the rows of the reference" {
+    let s = perf_state(400)
+    assert s.chats.len() == 20 && s.providers.len() == 12 && s.browser.items.len() == 20
+    s.act(.Select(perf_chat(0)))
+    let ask = ""
+    s.pending.for_each { key,p => if p.method == "thread/read" { ask = key.clone() } }
+    s.receive("{\"id\":\"$ask\",\"result\":${perf_answer(perf_chat(0),400)}}")
+    assert s.error == "" && s.feed.rows.len() == 400
+    let changes: u64 = 0
+    for row in s.feed.rows { if row.step is .Some(step) && step.change != "" { changes += 1 } }
+    assert changes == 27
 }

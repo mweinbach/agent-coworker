@@ -7,7 +7,7 @@ struct RowKey { index: u64, gen: u64, turn: str, item: str }
 
 struct ReadMessage {
     title: str, text: str, lines: Vec<str>,
-    figure: Option<Report> = .None,
+    figure: Option<Figure> = .None,
 }
 
 fn State.same_row(s: State, key: RowKey) -> bool {
@@ -45,24 +45,15 @@ fn State.copy_reply(mut s: State, k: RowKey, part: Option<u64>) {
     if !s.same_row(k) { s.error = "This message changed. Select it again."; return }
     let row = s.feed.rows[k.index]
     if part is .Some(i) {
-        if i < row.blocks.len() && row.blocks[i].kind is .Code | .Diff {
-            s.copy_request = .Some(row.blocks[i].body.clone())
+        if row.block(i) is .Some(b) && b.kind is .Code | .Diff | .Gen {
+            s.copy_request = .Some(b.body.clone())
+            s.chat.copied = copy_name(k,part)
         }
-    } else if row.text != "" { s.copy_request = .Some(row.text.clone()) }
+    } else if row.text != "" { s.copy_request = .Some(if row.role is .User { sent_parts(row.text).text } else { row.text.clone() }); s.chat.copied = copy_name(k,part) }
 }
 
-fn view_actions(m: Row, key: RowKey, mut v: ui.View<Msg>, p: Paint) {
-    if !m.finalized || m.text == "" { return }
-    v.row("message-actions",ui.Box { gap: 4.0 }) { mut v =>
-        action_icon(mut v,p,"copy","copy","Copy",.Muted,.CopyText(key.clone()))
-        if m.text.len() > 2048 || m.blocks.len() > 32 || m.details != "" {
-            action(mut v,p,"all","Read in full",.Muted,.InspectText(key.clone()))
-        }
-    }
-}
-
-fn full_reply(r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
-    if r.figure is .Some(chart) { enlarged_chart(chart,mut v,p); return }
+fn full_reply(s: State, r: ReadMessage, mut v: ui.View<Msg>, p: Paint) {
+    if r.figure is .Some(chart) { enlarged_chart(s,chart,mut v,p); return }
     let bg = fill(mut v,p.bg)
     v.col("raw-message",ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 }, style: bg, gap: 10.0 }) { mut v =>
         v.row("toolbar",ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 6.0, pad: ui.Insets { left: controls_gap(20.0) } }) { mut v =>

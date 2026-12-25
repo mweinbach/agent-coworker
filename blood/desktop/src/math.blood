@@ -1,0 +1,48 @@
+/// Equations in a reply, drawn by `drawing_math`. Until one is there, and when it can't be read, its TeX shows as code.
+namespace desktop
+
+/// The pictures of the equations between these spans. Nothing when there are none.
+fn State.drawn_math(s: State, spans: Vec<Span>) -> Vec<Option<Shot>> {
+    if !spans.any({ one => one.math }) { return [] }
+    [if one.math { s.shots.equation(one.text,MathLook { display: false, dark: s.dark }) } else { .None } for one in spans]
+}
+
+/// How far the middle of the letters is above the line that they stand on, for a size of 1.
+priv const MIDDLE: f32 = 0.352
+
+/// How far an equation reaches above and below the middle of its line.
+priv fn reach(shot: Shot, t: Type) -> f32 {
+    let k = t.size/MATH_SIZE
+    std.num.max(shot.base*k-MIDDLE*t.size,(shot.height-shot.base)*k+MIDDLE*t.size)
+}
+
+/// A line is as high as the equations in it need.
+fn line_height(line: Vec<Piece>, drawn: Vec<Option<Shot>>, t: Type) -> f32 {
+    let half = t.height/2.0
+    for run in line { if run.is_drawn && drawn[run.span] is .Some(shot) { half = std.num.max(half,reach(shot,t)) } }
+    half*2.0
+}
+
+fn inline_equation(mut v: ui.View<Msg>, p: Paint, key: str, tex: str, shot: Shot, t: Type, width: f32) {
+    let k = width/shot.width
+    let half = std.num.max(reach(shot,t),t.height/2.0)
+    v.col(key,ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: half*2.0 }, pad: ui.Insets { top: std.num.max(0.0,half+MIDDLE*t.size-shot.base*k) } }) { mut v =>
+        v.image_styled("image",ui.Size { w: width, h: shot.height*k },shot.image,v.style(ui.Style { opacity: if t.ink == p.dim { 0.7 } else { 1.0 } }))
+        v.describe(0,tex)
+    }
+}
+
+fn display_equation(s: State, mut v: ui.View<Msg>, p: Paint, tex: str, t: Type, width: f32) {
+    let .Some(shot) = s.shots.equation(tex,MathLook { display: true, dark: s.dark }) else {
+        let q = p.on(p.code)
+        v.col("source",ui.Box { style: v.style(ui.Style { bg: .Some(p.code), radius: 6.0, border: .Some(p.hairline), border_w: 1.0 }), pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
+            set_text(mut v,"tex","$$$$\n$tex\n$$$$",Type { size: 12.5, height: 19.0, face: ui.FACE_MONO, ink: q.text },width-24.0)
+        }
+        return
+    }
+    let k = std.num.min(1.0,width/shot.width)*t.size/MATH_SIZE
+    v.col("equation",ui.Box { align: .Center, pad: ui.Insets.xy(0.0,8.0) }) { mut v =>
+        v.image("image",ui.Size { w: shot.width*k, h: shot.height*k },shot.image)
+        v.describe(0,tex)
+    }
+}

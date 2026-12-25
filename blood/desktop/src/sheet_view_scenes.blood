@@ -105,13 +105,13 @@ priv fn orders() -> str {
     rows
 }
 
-priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 priv fn visits() -> str {
     let rows = "[[\"Day\",\"City\",\"Kind\",\"Guests\"]"
     let cities = ["Lisbon","Oslo","Rome","Vienna","Zurich"]
     let kinds = ["Tour","Talk","Workshop"]
-    for n in 0..60 { rows.push(",[\"${2025+n/40}-${two(n*7%12+1)}-${two(n%28+1)}\",\"${cities[n%5]}\",\"${kinds[n*5%3]}\",${5+n*13%40}]") }
+    for n in 0..60 { rows.push(",[\"${2025+n/40}-${two_digits(n*7%12+1)}-${two_digits(n%28+1)}\",\"${cities[n%5]}\",\"${kinds[n*5%3]}\",${5+n*13%40}]") }
     rows.push("]")
     rows
 }

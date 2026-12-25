@@ -1,166 +1,187 @@
-/// Project commands never carry a thread id. Save only the selected setting.
-/// Check the effective state again after an acknowledgement. The current chat
-/// remains on the same model and configuration.
+/// The settings of the open folder that the server keeps. Every settings page reads and changes them here.
+///
+/// A change shows at once and goes to the server as a patch. After the last one is confirmed, everything is read again, so
+/// what shows is what the server really uses. Open chats keep their settings.
 namespace desktop
 
 const FOLDER_GET: str = "cowork/session/state/read"
 const FOLDER_SET: str = "cowork/session/defaults/apply"
 
-struct Behavior {
+struct Defaults {
     provider: str = "",
     model: str = "",
-    code_mode: Option<bool> = .None,
-    deferred: Option<bool> = .None,
-    strategy: str = "",
-    agents: Option<u64> = .None,
-    busy: bool = false,
+    mcp: bool = true,
+    /// The `config` of the server's `session_config`.
+    config: std.json.Value = .Null,
     loaded: bool = false,
-    saving: bool = false,
+    reading: bool = false,
+    /// Changes that the server has not confirmed yet.
+    saving: u64 = 0,
+    /// Start the server again once they are, because it reads some choices only then.
+    restart: bool = false,
     ticket: str = "",
-    report: str = "",
+    problem: str = "",
 }
 
-enum BehaviorEdit {
-    Reload,
-    Code(bool),
-    Search(bool),
-    Strategy(str),
-    Agents(u64),
-    Inherit,
+fn defaults_method(method: str) -> bool { method == FOLDER_GET || method == FOLDER_SET }
+
+fn Defaults.flag(d: Defaults, key: str, usual: bool) -> bool { get(d.config,key).as_bool() ?? usual }
+fn Defaults.text(d: Defaults, key: str) -> str { string(d.config,key) }
+fn Defaults.tool_calls(d: Defaults, key: str) -> bool { get(get(d.config,"toolCalling"),key).as_bool() ?? true }
+
+fn State.read_defaults(mut s: State) {
+    if s.defaults.reading || s.root == "" || s.reconnect || s.link != .Open { return }
+    let ticket = "${s.serial+1}"
+    if s.issue(FOLDER_GET,loose.object([("cwd",loose.text(s.root))]),"",ticket) {
+        s.defaults.reading = true
+        s.defaults.ticket = ticket
+    }
 }
 
-fn project_policy(method: str) -> bool { method == FOLDER_GET || method == FOLDER_SET }
-
-fn State.read_behavior(mut s: State, saved: bool) {
-    if s.behavior.busy || s.root == "" || s.reconnect { return }
-    if s.screen != .Settings || s.settings != .Defaults { return }
-    let args = loose.object([("cwd",loose.text(s.root))])
-    let token = "${s.serial+1}"
-    if s.issue(FOLDER_GET,args,"",token) { s.behavior = Behavior { busy: true, ticket: token, saving: saved } }
+/// Changes some of the settings, for this folder and, unless folders differ, for the ones that open later.
+/// `patch` has the fields of `cowork/session/defaults/apply`.
+fn State.save_defaults(mut s: State, patch: std.json.Value) -> bool {
+    if s.root == "" { s.error = "Open a folder first."; return false }
+    if !s.send_defaults(patch) { return false }
+    s.defaults.adopt(patch)
+    s.defaults.problem = ""
+    if !s.pages.options.per_folder {
+        s.pages.options.shared = merged(s.pages.options.shared,patch)
+        s.effects.push(.Remember)
+    }
+    true
 }
 
-fn State.behavior_change(mut s: State, move edit: BehaviorEdit) {
-    if s.screen != .Settings || s.settings != .Defaults || s.root == "" || s.reconnect || s.behavior.busy { return }
-    if edit is .Reload { s.read_behavior(false); return }
-    if !s.behavior.loaded { return }
-    let c = std.json.object()
-    let tc = std.json.object()
-    let calls = edit is .Code(_) | .Search(_) | .Strategy(_)
-    match move edit {
-        .Reload => return
-        .Code(on) => tc.push("codeMode",loose.flag(on))
-        .Search(on) => tc.push("deferredToolSearch",loose.flag(on))
-        .Strategy(name) => {
-            if !(name is "auto" | "native" | "harness") { return }
-            tc.push("strategy",loose.text(name))
+fn State.save_config(mut s: State, fields: [(str,std.json.Value)]) -> bool {
+    s.save_defaults(loose.object([("config",loose.object(fields))]))
+}
+
+priv fn State.send_defaults(mut s: State, patch: std.json.Value) -> bool {
+    if !s.issue(FOLDER_SET,merged(loose.object([("cwd",loose.text(s.root))]),patch),"","") { return false }
+    s.defaults.saving += 1
+    true
+}
+
+priv fn Defaults.adopt(mut d: Defaults, patch: std.json.Value) {
+    if string(patch,"model") != "" { d.provider = string(patch,"provider"); d.model = string(patch,"model") }
+    d.mcp = get(patch,"enableMcp").as_bool() ?? d.mcp
+    d.config = merged(d.config,get(patch,"config"))
+}
+
+/// Gives a folder that has just opened the settings of the others.
+fn State.share_defaults(mut s: State) {
+    if s.pages.options.per_folder || !(s.pages.options.shared is .Object { .. }) { return }
+    let _ = s.send_defaults(s.pages.options.shared.clone())
+}
+
+/// Takes the settings of this folder for all of them.
+fn State.share_everywhere(mut s: State) {
+    s.pages.options.per_folder = false
+    let config = std.json.object()
+    for key in ["backupsEnabled","advancedMemory","memoryGenerationModel","skillImprovementEnabled","skillImprovementModel","skillImprovementScope",
+        "skillImprovementExcludedSkills","toolOutputOverflowChars","preferredChildModel","childModelRoutingMode","preferredChildModelRef","allowedChildModelRefs",
+        "workflowMaxConcurrentAgents","providerOptions","userName","userProfile","toolCalling"] {
+        let value = get(s.defaults.config,key)
+        // Null turns the saving of large output off.
+        if value != .Null || (key == "toolOutputOverflowChars" && !s.defaults.saves_output()) { config.push(key,value) }
+    }
+    let all = std.json.object()
+    if s.defaults.provider != "" && s.defaults.model != "" {
+        all.push("provider",loose.text(s.defaults.provider))
+        all.push("model",loose.text(s.defaults.model))
+    }
+    all.push("enableMcp",loose.flag(s.defaults.mcp))
+    all.push("config",config.finish())
+    s.pages.options.shared = all.finish()
+    s.effects.push(.Remember)
+}
+
+/// `a` with the fields of `b` put over it, also inside objects. A field `clearName` takes `name` away.
+fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = b else { return a.clone() }
+    let out = std.json.object()
+    if a is .Object { keys: old, values: olds } {
+        for i in 0..std.num.min(old.len(),olds.len()) {
+            let key = old[i]
+            if keys.view_of().any(|k| k == key || k == clear_name(key) || clear_name(k) == key) { continue }
+            out.push(key,olds[i].clone())
         }
-        .Agents(n) => {
-            if n < 1 || n > 16 { return }
-            c.push("workflowMaxConcurrentAgents",number(n))
-        }
-        .Inherit => c.push("clearToolCalling",loose.flag(true))
     }
-    if calls { c.push("toolCalling",tc.finish()) }
-    let body = loose.object([("cwd",loose.text(s.root)),("config",c.finish())])
-    let token = "${s.serial+1}"
-    if s.issue(FOLDER_SET,body,"",token) {
-        s.behavior.busy = true
-        s.behavior.ticket = token
-        s.behavior.saving = true
-        s.behavior.report = ""
+    for i in 0..std.num.min(keys.len(),values.len()) {
+        out.push(keys[i],if values[i] is .Object { .. } { merged(get(a,keys[i]),values[i]) } else { values[i].clone() })
     }
+    out.finish()
 }
 
-fn State.behavior_failed(mut s: State, r: Pending) {
-    if s.behavior.busy && r.value == s.behavior.ticket {
-        s.behavior = Behavior { report: "Could not confirm these settings. Reload the project before changing them." }
-    }
-}
+priv fn clear_name(key: str) -> str { if key == "" { "" } else { "clear${key[..1].upper()}${key[1..]}" } }
 
-fn State.behavior_result(mut s: State, r: Pending, reply: std.json.Value) {
-    if !s.behavior.busy || r.value != s.behavior.ticket { return }
-    if r.method == FOLDER_SET {
-        // The acknowledgement lacks the effective provider and some inherited
-        // properties. Reload only if the user still has this panel open.
-        s.behavior = Behavior {}
-        s.read_behavior(true)
+fn State.defaults_failed(mut s: State, r: Pending, reason: str) {
+    if r.method == FOLDER_GET {
+        if r.value == s.defaults.ticket { s.defaults.reading = false; s.defaults.problem = shorten(reason,300) }
         return
     }
-    let .List { items } = get(reply,"events") else { s.behavior_failed(r); return }
-    let updated = Behavior {}
-    for i in 0..std.num.min(items.len(),32) {
-        let entry = items[i]
-        let cfg = get(entry,"config")
-        match string(entry,"type") {
-            "config_updated" => {
-                updated.model = shorten(string(cfg,"model"),256)
-                updated.provider = shorten(string(cfg,"provider"),128)
-            }
-            "session_config" => {
-                let tc = get(cfg,"toolCalling")
-                updated.code_mode = get(tc,"codeMode").as_bool()
-                updated.deferred = get(tc,"deferredToolSearch").as_bool()
-                let strategy = string(tc,"strategy")
-                if strategy is "auto" | "native" | "harness" { updated.strategy = strategy }
-                if loose.count_at(cfg,"workflowMaxConcurrentAgents") is .Some(n) && n >= 1 && n <= 16 { updated.agents = .Some(n) }
-                updated.loaded = true
-            }
+    s.defaults.saving -= std.num.min(s.defaults.saving,1)
+    s.defaults.restart = false
+    s.defaults.problem = "The settings could not be saved. ${shorten(reason,300)}"
+    s.read_defaults()
+}
+
+fn State.defaults_result(mut s: State, r: Pending, reply: std.json.Value) {
+    if r.method == FOLDER_SET {
+        s.defaults.saving -= std.num.min(s.defaults.saving,1)
+        if s.defaults.saving > 0 { return }
+        if s.defaults.restart { s.defaults.restart = false; s.act(.Reconnect); return }
+        s.read_defaults()
+        return
+    }
+    if r.value != s.defaults.ticket { return }
+    s.defaults.reading = false
+    // A change on its way would be lost under an older answer.
+    if s.defaults.saving > 0 { return }
+    for event in loose.items_of(get(reply,"events")) {
+        let config = get(event,"config")
+        match string(event,"type") {
+            "config_updated" => { s.defaults.model = shorten(string(config,"model"),256); s.defaults.provider = shorten(string(config,"provider"),128) }
+            "session_config" => { s.defaults.config = config; s.defaults.loaded = true }
+            "session_settings" => s.defaults.mcp = get(event,"enableMcp").as_bool() ?? get(get(event,"settings"),"enableMcp").as_bool() ?? s.defaults.mcp
             _ => {}
         }
     }
-    if !updated.loaded { s.behavior_failed(r); return }
-    if s.behavior.saving { updated.report = "Saved for future chats in this project." }
-    s.behavior = move updated
+    s.fill_forms()
 }
 
-priv fn flag_label(value: Option<bool>) -> str {
-    if value is .Some(b) { return if b { "On" } else { "Off" } }
-    "Server default"
+/// Puts what the server has in the fields that nobody has changed.
+fn State.fill_forms(mut s: State) {
+    let profile = get(s.defaults.config,"userProfile")
+    s.pages.fill("profile name",s.defaults.text("userName"))
+    for key in ["instructions","work","details"] { s.pages.fill("profile $key",string(profile,key)) }
+    s.pages.fill("threshold","${loose.count_at(s.defaults.config,"toolOutputOverflowChars") ?? USUAL_OVERFLOW}")
+    s.pages.fill("concurrent","${loose.count_at(s.defaults.config,"workflowMaxConcurrentAgents") ?? 12}")
 }
 
-fn behavior_section(s: State, mut v: ui.View<Msg>, p: Paint) {
-    let b = s.behavior
-    paragraph(mut v,"location",s.root,p.dim)
-    paragraph(mut v,"scope","These changes apply to new chats in this folder. Open chats keep their settings. This page cannot grant tool or account permissions.",p.dim)
-    if b.report != "" { paragraph(mut v,"result",b.report,if b.loaded { p.green } else { p.danger }) }
-    if b.busy { line(mut v,if b.saving { "Checking saved settings…" } else { "Loading project settings…" },p.dim); return }
-    action(mut v,p,"refresh","Reload project settings",.Soft,.Behavior(.Reload))
-    if !b.loaded || s.link != .Open { return }
-    let style = surface(mut v,p,p.panel)
-    v.col("models",ui.Box { style, gap: 9.0, pad: ui.Insets.all(16.0) }) { mut v =>
-        line(mut v,"Model for new chats",p.text,17.0,1)
-        if b.model != "" { paragraph(mut v,"inherited","Project    ·    ${b.provider} / ${b.model}",p.dim) }
-        if s.next_model != "" {
-            paragraph(mut v,"selected","This desktop overrides project choices with ${s.next_model} for new chats.",p.dim)
-            action(mut v,p,"inherit","Use each project’s model",.Soft,.InheritModel)
-        }
-    }
-    v.col("options",ui.Box { style, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
-        line(mut v,"Tool calling",p.text,17.0,1)
-        paragraph(mut v,"detail","Auto lets the integration choose. Native uses the provider’s own format. Harness lets Cowork coordinate calls.",p.dim)
-        v.row("formats",ui.Box { gap: 6.0 }) { mut v =>
-            for mode in ["auto","native","harness"] {
-                let name = if mode == "auto" { "Auto" } else if mode == "native" { "Native" } else { "Harness" }
-                action(mut v,p,mode,name,if b.strategy == mode { .Primary } else { .Soft },.Behavior(.Strategy(mode.clone())))
-            }
-        }
-        action(mut v,p,"code","Code mode   ·   ${flag_label(b.code_mode)}",.Soft,.Behavior(.Code(b.code_mode != .Some(true))))
-        action(mut v,p,"search","Deferred tool search   ·   ${flag_label(b.deferred)}",.Soft,.Behavior(.Search(b.deferred != .Some(true))))
-        action(mut v,p,"inherit","Reset tool calling to server defaults",.Quiet,.Behavior(.Inherit))
-    }
-    v.col("capacity",ui.Box { style, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
-        line(mut v,"Parallel agents",p.text,17.0,1)
-        paragraph(mut v,"limit","Maximum agents a workflow can run together. More workers can increase costs.",p.dim)
-        if b.agents is .Some(n) { line(mut v,"Current limit    $n",p.text) }
-        else { line(mut v,"Using the server limit",p.dim) }
-        v.row("workers",ui.Box { gap: 6.0 }) { mut v =>
-            for n in [1u64,2,4,8,16] {
-                action(mut v,p,"limit-$n","$n",if b.agents == .Some(n) { .Primary } else { .Soft },.Behavior(.Agents(n)))
-            }
-        }
-    }
+/// Why the settings of the folder cannot be changed now, above a page that needs them.
+fn defaults_notice(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let d = s.defaults
+    if d.problem != "" { notice(mut v,p,"defaults-problem",.Bad,d.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,s.link == .Open,.Set(.ReadDefaults)) }; spacer(mut v,"below-problem",20.0) }
 }
 
-fn sample_behavior() -> Behavior {
-    Behavior { loaded: true, provider: "local", model: "Workspace model", deferred: .Some(true), code_mode: .Some(false), strategy: "auto", agents: .Some(4) }
+test "a change shows at once, is merged, and an old answer cannot undo it" {
+    let s = State { link: .Open, root: "/Example" }
+    s.read_defaults()
+    let ticket = s.defaults.ticket.clone()
+    assert s.save_config([("toolCalling",loose.object([("codeMode",loose.flag(false))]))])
+    assert !s.defaults.tool_calls("codeMode") && s.defaults.tool_calls("deferredToolSearch")
+    let old = std.json.Value.parse(r#"{"events":[{"type":"session_config","config":{"toolCalling":{"codeMode":true,"strategy":"native"}}}]}"#)?
+    s.defaults_result(Pending { method: FOLDER_GET, value: ticket },old)
+    assert !s.defaults.tool_calls("codeMode")
+    s.defaults_result(Pending { method: FOLDER_SET },.Null)
+    assert s.defaults.reading && s.defaults.saving == 0
+    // The next folder starts with the same choice.
+    let next = State { link: .Open, root: "/Other" }
+    next.pages.options.shared = s.pages.options.shared.clone()
+    next.share_defaults()
+    let .Some(.Send(frame)) = next.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("/Other") && frame.contains(r#""codeMode":false"#)
+    let v = merged(std.json.Value.parse(r#"{"a":1,"clearB":true,"c":{"x":1,"y":2}}"#)?,std.json.Value.parse(r#"{"b":3,"clearA":true,"c":{"y":5}}"#)?)
+    assert v.encode() == r#"{"c":{"x":1,"y":5},"b":3,"clearA":true}"# || v.encode() == r#"{"b":3,"clearA":true,"c":{"x":1,"y":5}}"#
 }

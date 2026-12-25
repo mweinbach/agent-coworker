@@ -70,7 +70,10 @@ pub struct Worker {
 }
 
 const MAX_MESSAGE: u64 = 40 * 1024 * 1024
-priv const QUEUE_BYTES: u64 = 48 * 1024 * 1024
+/// The largest file that the server gives for a preview.
+pub const FILE_BYTES: u64 = 100 * 1024 * 1024
+priv const QUEUE_OUT: u64 = 48 * 1024 * 1024
+priv const QUEUE_IN: u64 = QUEUE_OUT + FILE_BYTES
 
 /// Snapshot discovery and the server's small environment outside the worker task. The host's
 /// process environment service cannot be called safely from a fork.
@@ -117,16 +120,16 @@ priv fn Event.size(e: Event) -> u64 {
     }
 }
 
-priv fn reserve(bytes: std.sync.Atomic<u64>, n: u64) -> bool {
-    if n > MAX_MESSAGE { return false }
-    if bytes.fetch_add(n,.AcqRel) <= QUEUE_BYTES - n { return true }
+priv fn reserve(bytes: std.sync.Atomic<u64>, n: u64, most: u64) -> bool {
+    if n > most { return false }
+    if bytes.fetch_add(n,.AcqRel) <= most - n { return true }
     let _ = bytes.fetch_sub(n,.AcqRel)
     false
 }
 
 priv fn Worker.queue(w: Worker, move command: Command) -> bool {
     let n = command.size()
-    if !reserve(w.queued_out, n) { return false }
+    if !reserve(w.queued_out, n, QUEUE_OUT) { return false }
     if w.commands.try_send(move command).is_ok() { return true }
     let _ = w.queued_out.fetch_sub(n,.AcqRel)
     false
@@ -157,7 +160,7 @@ pub fn Worker.device_reply(w: Worker) -> Option<DeviceReply> { w.devices.try_rec
 
 fn Worker.deliver(w: Worker, move event: Event) -> bool {
     let n = event.size()
-    if !reserve(w.queued_in, n) { return false }
+    if !reserve(w.queued_in, n, QUEUE_IN) { return false }
     if w.events.try_send(move event).is_ok() { return true }
     let _ = w.queued_in.fetch_sub(n,.AcqRel)
     false

@@ -82,14 +82,14 @@ End Sub
 """
 
 priv fn small_form() -> vba_projects.Form {
-    let sure = at(named("SureCheck",.CheckBox(vba_projects.Choice {})),10.0,60.0,80.0,16.0)
+    let sure = at(sample_part("SureCheck",.CheckBox(vba_projects.Choice {})),10.0,60.0,80.0,16.0)
     sure.caption = "Sure"
     sure.value = "0"
     let controls: Vec<vba_projects.Control> = [
-        at(named("NameBox",.TextBox(vba_projects.TextBox {})),10.0,10.0,100.0,18.0),
-        at(named("TownBox",.ComboBox(vba_projects.List { show_drop_button: .Always })),10.0,34.0,100.0,18.0),
+        at(sample_part("NameBox",.TextBox(vba_projects.TextBox {})),10.0,10.0,100.0,18.0),
+        at(sample_part("TownBox",.ComboBox(vba_projects.List { show_drop_button: .Always })),10.0,34.0,100.0,18.0),
         sure,
-        at(named("OkButton",.CommandButton(vba_projects.CommandButton { is_default: true })),120.0,100.0,60.0,20.0),
+        at(sample_part("OkButton",.CommandButton(vba_projects.CommandButton { is_default: true })),120.0,100.0,60.0,20.0),
     ]
     number_all(mut controls)
     vba_projects.Form { name: "SmallForm", caption: "Small", width: 200.0, height: 140.0, controls }

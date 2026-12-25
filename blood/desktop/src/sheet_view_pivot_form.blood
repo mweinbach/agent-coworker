@@ -33,14 +33,14 @@ struct PivotQuestion { name: str, label: str, reply: PivotReply }
 
 priv fn choice(label: str, value: str) -> PivotChoice { PivotChoice { label: label.clone(), value: value.clone() } }
 
-priv fn pick(name: str, label: str, move choices: Vec<PivotChoice>) -> PivotQuestion { PivotQuestion { name: name.clone(), label: label.clone(), reply: .Pick(choices) } }
+priv fn pick_question(name: str, label: str, move choices: Vec<PivotChoice>) -> PivotQuestion { PivotQuestion { name: name.clone(), label: label.clone(), reply: .Pick(choices) } }
 
 priv fn text_place(name: str) -> u64 {
     for i in 0..PIVOT_TEXTS.len() { if PIVOT_TEXTS[i] == name { return i } }
     0
 }
 
-priv fn typed(name: str, label: str, example: str) -> PivotQuestion { PivotQuestion { name: name.clone(), label: label.clone(), reply: .Typed { at: text_place(name), example: example.clone() } } }
+priv fn typed_question(name: str, label: str, example: str) -> PivotQuestion { PivotQuestion { name: name.clone(), label: label.clone(), reply: .Typed { at: text_place(name), example: example.clone() } } }
 
 /// How people read a comparison of dates.
 priv fn date_words(compare: sheet_model.FilterCompare) -> str {
@@ -204,11 +204,11 @@ fn SheetView.pivot_questions(v: SheetView) -> Vec<PivotQuestion> {
             if sheet_pivots.has_dates(cache,field) { kinds.push(choice("Date","date")) }
             if !values.is_empty() { for k in [("Value","value"),("Largest","top"),("Smallest","bottom")] { kinds.push(choice(k.0,k.1)) } }
             let by = own.answer("kind",kinds)
-            all.push(pick("kind","Filter by",move kinds))
-            if by is "value" | "top" | "bottom" && values.len() > 1 { all.push(pick("of","Value",move values)) }
+            all.push(pick_question("kind","Filter by",move kinds))
+            if by is "value" | "top" | "bottom" && values.len() > 1 { all.push(pick_question("of","Value",move values)) }
             if by is "top" | "bottom" {
-                all.push(pick("unit","How many",[choice("Number of items","count"),choice("Percent of the total","percent"),choice("Items that add up to","sum")]))
-                all.push(typed("count","Number","10"))
+                all.push(pick_question("unit","How many",[choice("Number of items","count"),choice("Percent of the total","percent"),choice("Items that add up to","sum")]))
+                all.push(typed_question("count","Number","10"))
                 return all
             }
             let ways: Vec<PivotChoice> = []
@@ -218,24 +218,24 @@ fn SheetView.pivot_questions(v: SheetView) -> Vec<PivotQuestion> {
                 ways.push(PivotChoice { label: if period is .Today | .Yesterday | .Tomorrow { "is ${period.words()}" } else { "is in ${period.words()}" }, value: period.op_name() })
             } }
             let way = own.answer("is",ways)
-            all.push(pick("is","Condition",move ways))
+            all.push(pick_question("is","Condition",move ways))
             let (label,example) = if by == "date" { ("Date","2026-01-31") } else if by == "value" { ("Number","100") } else { ("Text","A") }
             for c in COMPARES {
                 if sheet_pivots.compare_op_name(c) != way { continue }
-                all.push(typed("value",label,example))
-                if c is .Between | .NotBetween { all.push(typed("and","And",example)) }
+                all.push(typed_question("value",label,example))
+                if c is .Between | .NotBetween { all.push(typed_question("and","And",example)) }
             }
         }
         .Sort => {
-            all.push(pick("order","Order",[choice("Largest first","descending"),choice("Smallest first","ascending")]))
-            if values.len() > 1 { all.push(pick("of","Value",move values)) }
+            all.push(pick_question("order","Order",[choice("Largest first","descending"),choice("Smallest first","ascending")]))
+            if values.len() > 1 { all.push(pick_question("of","Value",move values)) }
             let across = fields_across(pivot,field)
             for level in 0..across.len() {
                 let choices: Vec<PivotChoice> = if level > 0 { [choice("Total","")] } else { [] }
                 for item in item_choices(pivot,cache,across[level]) { choices.push(choice(item.label,item.value)) }
                 let name = "in-${across[level]}"
                 let total = own.answer(name,choices) == ""
-                all.push(pick(name,pivot.field_name(cache,across[level]),move choices))
+                all.push(pick_question(name,pivot.field_name(cache,across[level]),move choices))
                 // Inside a total there is nothing more to choose.
                 if total { break }
             }
@@ -246,19 +246,19 @@ fn SheetView.pivot_questions(v: SheetView) -> Vec<PivotQuestion> {
                 all.push(PivotQuestion { name: name.clone(), label: "${name[..1].upper()}${name[1..]}", reply: .Tick })
             }
             let units = own.units()
-            if units.len() == 1 && units[0] == "days" { all.push(typed("by","Days in a group","1")) }
-            all.push(typed("start","From this day","The first one"))
-            all.push(typed("end","Before this day","After the last one"))
+            if units.len() == 1 && units[0] == "days" { all.push(typed_question("by","Days in a group","1")) }
+            all.push(typed_question("start","From this day","The first one"))
+            all.push(typed_question("end","Before this day","After the last one"))
         } else {
-            all.push(typed("by","Size of each step","10"))
-            all.push(typed("start","From","The smallest one"))
-            all.push(typed("end","To","The largest one"))
+            all.push(typed_question("by","Size of each step","10"))
+            all.push(typed_question("start","From","The smallest one"))
+            all.push(typed_question("end","To","The largest one"))
         }
         .Compare { .. } => {
             let ways: Vec<PivotChoice> = []
             for s in PIVOT_SHOWN { ways.push(PivotChoice { label: s.1.clone(), value: s.0.op_name() }) }
             let way = own.answer("show_as",ways)
-            all.push(pick("show_as","Show as",move ways))
+            all.push(pick_question("show_as","Show as",move ways))
             for s in PIVOT_SHOWN {
                 if s.0.op_name() != way || !s.0.needs_field() { continue }
                 let fields = fields_on(pivot.rows)
@@ -266,13 +266,13 @@ fn SheetView.pivot_questions(v: SheetView) -> Vec<PivotQuestion> {
                 let choices: Vec<PivotChoice> = []
                 for f in fields { let name = pivot.field_name(cache,f); choices.push(choice(name,name)) }
                 let along = own.answer("base_field",choices)
-                all.push(pick("base_field","Along",move choices))
+                all.push(pick_question("base_field","Along",move choices))
                 if !s.0.needs_item() { continue }
                 for f in fields {
                     if pivot.field_name(cache,f) != along { continue }
                     let items: Vec<PivotChoice> = [choice("The one before","previous"),choice("The one after","next")]
                     for item in item_choices(pivot,cache,f) { items.push(choice(item.label,item.value)) }
-                    all.push(pick("base_item","Compared with",move items))
+                    all.push(pick_question("base_item","Compared with",move items))
                     break
                 }
             }
@@ -282,10 +282,10 @@ fn SheetView.pivot_questions(v: SheetView) -> Vec<PivotQuestion> {
             if !known.is_empty() {
                 let choices: Vec<PivotChoice> = [choice("New","")]
                 for k in known { choices.push(choice(k.label,k.label)) }
-                all.push(pick("which","Change",move choices))
+                all.push(pick_question("which","Change",move choices))
             }
-            if own.picked(all,"which") == "" { all.push(typed("name","Name","Margin")) }
-            all.push(if kind is .Field { typed("formula","Formula with other fields","=Sales-Costs") } else { typed("formula","Formula with other items","=North+South") })
+            if own.picked(all,"which") == "" { all.push(typed_question("name","Name","Margin")) }
+            all.push(if kind is .Field { typed_question("formula","Formula with other fields","=Sales-Costs") } else { typed_question("formula","Formula with other items","=North+South") })
         }
     }
     all
@@ -443,7 +443,7 @@ fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u3
                     let own = g.pivots.answer(question.name,choices)
                     let shown = ""
                     for c in choices { if c.value == own { shown = c.label.clone() } }
-                    filled_choice(mut v,p,key,shown,Press { on: s.popup.key == key })
+                    filled_choice(mut v,p,key,shown,ToolLook { on: s.popup.key == key })
                     opens_popup(mut v) { at =>
                         let items: Vec<MenuItem> = []
                         for c in choices { items.push(MenuItem { label: c.label.clone(), checked: c.value == own, msg: .Sheet(.Pivot(.Answer { name: question.name.clone(), value: c.value.clone() })) }) }
@@ -454,7 +454,7 @@ fn pivot_form(s: State, mut v: ui.View<Msg>, p: Paint, kind: PivotAsk, field: u3
         }
         v.row("done",ui.Box { gap: 8.0 }) { mut v =>
             small_primary(mut v,p,"apply","Apply",true,.Sheet(.Pivot(.Submit)))
-            if g.pivot_removal(pivot,cache,questions,kind,field) is .Some(gone) { small_button(mut v,p,"remove",gone.0,true,.Sheet(.Pivot(.Finish(g.pivot_op("change_pivot",gone.1))))) }
+            if g.pivot_removal(pivot,cache,questions,kind,field) is .Some(gone) { sheet_small_button(mut v,p,"remove",gone.0,true,.Sheet(.Pivot(.Finish(g.pivot_op("change_pivot",gone.1))))) }
         }
     }
 }

@@ -9,10 +9,11 @@
 ///   reject encrypted trailers even with a checked password file. The editor saves
 ///   a full new revision, refuses signed files, and supports visual signatures only.
 /// - Text uses PDF text operators, simple encodings, widths and ToUnicode maps.
-///   Rasterization uses bundled fonts. Kerning, vertical and complex script layout,
-///   clipping, optional content, transparency, shadings and arbitrary annotation
-///   appearances can differ from a full viewer. Image support includes common
-///   Flate, raw and JPEG streams. Inline images, JPX and fax filters are limited.
+///   Pages are drawn with the fonts in the file, and with similar ones for those
+///   that aren't in it. Vertical text, optional content, blending, gradients (one
+///   color stands for them), JPEG 2000, JBIG2 and fax pictures aren't drawn yet.
+/// - [[Viewer]] is an open file for a window. It leaves out what it can't read,
+///   where the tools refuse the page.
 /// - LocalOcr matches clean, separated printed English letters and numbers. Scans
 ///   with other fonts, noisy backgrounds or handwriting need a better Ocr layer.
 ///   An unreadable scan has no invented transcription. OCR only adds a text layer.
@@ -32,5 +33,5 @@
 ///   on the extractor. The file service owns path checks and publishing. Approval,
 ///   role, cancellation and OCR are host inputs, never fields in model arguments.
 ///   Per-call limits include 100 MiB input, 20,000 pages, 500,000 objects,
-///   32 MiB decoded per stream and 10 million pixels per image.
+///   32 MiB decoded per stream and 40 million pixels per image.
 namespace pdf_tools

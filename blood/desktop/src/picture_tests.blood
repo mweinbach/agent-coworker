@@ -1,0 +1,66 @@
+namespace desktop
+
+test "only pictures inside the project are read" {
+    let root = "/work/site"
+    assert picture_path(root,"./shots/a%20b.png") is .Some("/work/site/shots/a b.png")
+    assert picture_path(root,"file:///work/site/a.jpg") is .Some("/work/site/a.jpg")
+    for bad in ["../secret.png","/etc/logo.png","%2e%2e/secret.png","https://example.com/a.png","file:///etc/a.png","notes.txt",""] {
+        assert picture_path(root,bad).is_none()
+    }
+}
+
+test "pictures inside a message are decoded, and broken ones are refused" {
+    assert inline_bytes("data:image/png;base64,aGk=") is .Some(b) && b == std.bytes.of_str("hi")
+    assert inline_bytes("data:image/svg+xml,%3Csvg/%3E") is .Some(b) && b == std.bytes.of_str("<svg/>")
+    for bad in ["data:text/html,x","data:image/png;base64","image/png,x"] { assert inline_bytes(bad).is_none() }
+    let kit = PictureFonts { letters: [] }
+    let out = draw_pictures([
+        PictureJob { key: "bad", what: .File(std.bytes.of_str("not a picture")) },
+        PictureJob { key: "svg", what: .Inline("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20'/%3E%3C/svg%3E") },
+        PictureJob { key: "tex", what: .Math("x^2",MathLook { display: false, dark: true }) },
+        PictureJob { key: "wrong", what: .Math("\\frac{a}{b",MathLook { display: true, dark: true }) },
+    ],mut kit)
+    assert out[0].image.is_none() && out[3].image.is_none()
+    assert out[1].image.is_some() && out[1].width == 40.0 && out[1].height == 20.0
+    assert out[2].image.is_some() && out[2].base > 0.0
+}
+
+test "a picture is asked for once, and the oldest ones make room" {
+    let t = Shots {}
+    let blocks = rich_text("Both $$$$x$$$$ and $$$$x$$$$ and ![a](data:image/png;base64,aGk=)")
+    t.clock = 1
+    t.need_blocks(blocks,9,false)
+    t.need_blocks(blocks,9,false)
+    assert t.jobs.len() == 2 && t.waits()
+    let third = SHOT_BYTES/3
+    for i in 0..4 {
+        t.clock += 1
+        let _ = t.known.insert(math_key("n$i",MathLook { display: true, dark: false }),Shot { state: .Ready, bytes: third, used: t.clock })
+        t.bytes += third
+        t.receive([])
+    }
+    assert t.equation("n0",MathLook { display: true, dark: false }).is_none()
+    assert t.equation("n3",MathLook { display: true, dark: false }).is_some()
+    assert t.bytes <= SHOT_BYTES
+    // An answer for a picture that is gone changes nothing.
+    t.receive([Drawn { key: "p:gone.png" }])
+    assert t.get("p:gone.png").is_none()
+}
+
+test "the preview keeps the picture in view, and Fit and a press beside it leave" {
+    let s = State {}
+    let r = Stage { w: 800.0, h: 600.0, fit_w: 400.0, fit_h: 300.0, fit: 0.5 }
+    s.look(.Open([Seen { key: "a", label: "A" },Seen { key: "b", label: "B" }],0),r)
+    s.look(.Zoom(1000.0),r)
+    assert s.chat.picture is .Some(l) && l.zoom == 16.0
+    s.look(.Down { x: 400.0, y: 300.0, twice: false },r)
+    s.look(.Move { x: 9.0e9, y: 300.0 },r)
+    s.look(.Up,r)
+    assert s.chat.picture is .Some(l) && l.x == 2800.0 && l.held.is_none()
+    s.look(.Next(true),r)
+    s.look(.Next(true),r)
+    assert s.chat.picture is .Some(l) && l.at == 1 && l.zoom == 1.0
+    s.look(.Down { x: 5.0, y: 5.0, twice: false },r)
+    s.look(.Up,r)
+    assert s.chat.picture.is_none()
+}

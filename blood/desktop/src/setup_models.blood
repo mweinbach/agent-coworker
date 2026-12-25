@@ -87,7 +87,7 @@ priv fn State.setup_editing(s: State) -> bool {
 }
 
 fn is_setup_model_rpc(r: Pending) -> bool {
-    r.value.starts_with("setup:") && (project_policy(r.method) || r.method == STUDIO_STATUS || r.method == STUDIO_START)
+    r.value.starts_with("setup:") && (defaults_method(r.method) || r.method == STUDIO_STATUS || r.method == STUDIO_START)
 }
 
 fn State.setup_load_defaults(mut s: State) {
@@ -229,7 +229,8 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
             .SignIn(id,method) => {
                 if s.setup_models.expanded != id || s.checking_providers() || !s.providers.any({ row => row.id == id && !row.ready }) { return }
                 let .Some(entry) = s.auth_method(id,method) else { return }
-                if s.setup_models.offers(id,entry) { s.connect_provider(id,method) }
+                if !s.setup_models.offers(id,entry) { return }
+                if entry.api { s.models_action(.SaveKey(id.clone(),method.clone())) } else { s.connect_provider(id,method) }
             }
             .Refresh => if !s.checking_providers() { s.study_models() }
             .CheckStudio | .StartStudio => {
@@ -243,6 +244,7 @@ fn State.setup_model_action(mut s: State, move action: SetupModelAction) {
             }
             .Expand(id) => {
                 if !setup_visible(id) || !s.providers.any({ row => row.id == id }) { return }
+                s.pages.wipe_secrets()
                 if s.setup_models.expanded == id {
                     s.setup_models.expanded = ""
                     s.setup_models.order.clear()
@@ -377,13 +379,28 @@ priv fn setup_provider_details(s: State, row: Provider, mut v: ui.View<Msg>, p: 
         for i in 0..methods.len() {
             let method = methods[i]
             if !s.setup_models.offers(row.id,method) { continue }
-            let label = if method.api { "Choose API key…" } else { "Sign in with Codex" }
-            action(mut v,p,"signin-$i",label,.Primary,.SetupModel(.SignIn(row.id.clone(),method.method.clone())))
+            let start = Msg.SetupModel(.SignIn(row.id.clone(),method.method.clone()))
+            if method.api { setup_key(s,mut v,p,"signin-$i",row,method,move start) }
+            else { action(mut v,p,"signin-$i","Sign in with Codex",.Primary,move start) }
             available = true
         }
     }
     if !available {
         check_again(s,mut v,p,"No supported sign-in method is available here. Check the provider setup, then check again.")
+    }
+}
+
+/// A field for the key, with the button that saves it.
+priv fn setup_key(s: State, mut v: ui.View<Msg>, p: Paint, key: str, row: Provider, method: SignIn, move save: Msg) {
+    let form = "secret key ${row.id} ${method.method}"
+    let small = v.vp().w < 560.0
+    let card = std.num.min(520.0,v.vp().w-(if small { 24.0 } else { 48.0 }))-(if small { 32.0 } else { 48.0 })
+    v.col(key,ui.Box { gap: 6.0 }) { mut v =>
+        caption(mut v,"words",method.label,p.dim,13.0,0,false)
+        v.row("enter",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            secret_field(s,mut v,p,form,"Paste your API key…",std.num.min(360.0,card-32.0-108.0))
+            press(mut v,p,"save","key","Save key",.Primary,s.pages.text(form).trim() != "",move save)
+        }
     }
 }
 
@@ -429,9 +446,10 @@ fn setup_providers(s: State, mut v: ui.View<Msg>, p: Paint) {
                 let expanded = if s.challenge is .Some(c) { c.provider == id } else { s.setup_models.expanded == id }
                 let on = s.setup_models.enabled(id)
                 v.col("provider-$i",ui.Box { style: card }) { mut v =>
-                    v.row("summary",ui.Box { style: press, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0,11.0) }) { mut v =>
+                    v.row("summary",ui.Box { style: press, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0,10.0) }) { mut v =>
                         v.on_click(.SetupModel(.Expand(id.clone())))
                         v.describe(if expanded { ui.EXPANDED } else { 0u8 },"")
+                        monogram(mut v,q,"mark",setup_name(row))
                         caption(mut v,"name",setup_name(row),q.text,14.0,0,true)
                         badge(mut v,q,"state",if !on { "Disabled" } else if row.ready { "Connected" } else { "Not connected" },if on && row.ready { .Good } else { .Plain })
                         symbol(mut v,"chevron",if expanded { "chevron-down" } else { "chevron-right" },16.0,q.dim)

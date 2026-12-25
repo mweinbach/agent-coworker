@@ -1,0 +1,161 @@
+/// A picture in the whole window, that can be made larger and moved. As `image_preview.rs` and the `ImageZoom` of Rune's kit.
+namespace desktop
+
+/// A picture of the store and what it is called.
+struct Seen { key: str, label: str }
+
+/// The open preview. `x` and `y` are how far the middle of the picture is from the middle of the page.
+struct Look {
+    items: Vec<Seen>, at: u64 = 0,
+    zoom: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0,
+    /// Where the pointer went down, and whether it moved since.
+    held: Option<(f32,f32)> = .None,
+    moved: bool = false,
+}
+
+/// The room of the picture on the page: its place for the picture, and the picture when all of it shows.
+@derive(Copy)
+struct Stage { w: f32 = 0.0, h: f32 = 0.0, fit_w: f32 = 0.0, fit_h: f32 = 0.0, fit: f32 = 1.0 }
+
+enum LookAction {
+    Open(Vec<Seen>,u64), Close, Next(bool), Fit,
+    Zoom(f32),
+    /// Larger or smaller around a place, which stays where it is.
+    At { factor: f32, x: f32, y: f32 },
+    Down { x: f32, y: f32, twice: bool }, Move { x: f32, y: f32 }, Up,
+}
+
+priv const LOOK_STEP: f32 = 1.4142
+/// Pixels of the picture get this large, in points.
+priv const LOOK_MOST: f32 = 8.0
+
+priv fn Look.keep_inside(mut l: Look, r: Stage) {
+    l.zoom = std.num.clamp(l.zoom,1.0,std.num.max(1.0,LOOK_MOST/std.num.max(0.001,r.fit)))
+    let across = std.num.max(0.0,(r.fit_w*l.zoom-r.w)/2.0)
+    let down = std.num.max(0.0,(r.fit_h*l.zoom-r.h)/2.0)
+    l.x = std.num.clamp(l.x,-across,across)
+    l.y = std.num.clamp(l.y,-down,down)
+}
+
+priv fn Look.zoom_at(mut l: Look, to: f32, x: f32, y: f32, r: Stage) {
+    if !to.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    let from = l.zoom
+    l.zoom = to
+    l.keep_inside(r)
+    let k = l.zoom/from
+    let px = x-r.w/2.0
+    let py = y-r.h/2.0
+    l.x = px-(px-l.x)*k
+    l.y = py-(py-l.y)*k
+    l.keep_inside(r)
+}
+
+fn State.look(mut s: State, move action: LookAction, r: Stage) {
+    let l = std.mem.take(mut s.chat.picture) ?? Look { items: [] }
+    if l.items.is_empty() && !(action is .Open(_,_)) { return }
+    match move action {
+        .Open(items,at) => { if at >= items.len() { return }; l = Look { items: move items, at } }
+        .Close => return
+        .Next(on) => {
+            let to = if on { l.at+1 } else if l.at > 0 { l.at-1 } else { l.at }
+            if to < l.items.len() && to != l.at { l = Look { items: l.items.clone(), at: to } }
+        }
+        .Fit => { l.zoom = 1.0; l.x = 0.0; l.y = 0.0 }
+        .Zoom(factor) => l.zoom_at(l.zoom*factor,r.w/2.0,r.h/2.0,r)
+        .At { factor, x, y } => l.zoom_at(l.zoom*factor,x,y,r)
+        .Down { x, y, twice } => {
+            if twice && l.zoom > 1.0 { l.zoom = 1.0; l.keep_inside(r) }
+            else if twice { l.zoom_at(if r.fit < 0.67 { 1.0/r.fit } else { 2.0 },x,y,r) }
+            l.held = .Some((x,y))
+            // The second press of two never closes the page.
+            l.moved = twice
+        }
+        .Move { x, y } => if l.held is .Some(from) {
+            if std.f32.abs(x-from.0)+std.f32.abs(y-from.1) > 3.0 { l.moved = true }
+            if l.moved { l.x += x-from.0; l.y += y-from.1; l.held = .Some((x,y)); l.keep_inside(r) }
+        }
+        .Up => {
+            // A press beside the picture closes it.
+            if l.held is .Some(at) && !l.moved && (std.f32.abs(at.0-r.w/2.0-l.x) > r.fit_w*l.zoom/2.0 || std.f32.abs(at.1-r.h/2.0-l.y) > r.fit_h*l.zoom/2.0) { return }
+            l.held = .None
+        }
+    }
+    s.chat.picture = .Some(move l)
+}
+
+priv const LOOK_BAND: f32 = 52.0
+
+fn picture_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(open) = s.chat.picture else { return }
+    let l = open.clone()
+    let shot = s.shots.get(l.items[l.at].key) ?? Shot { state: .Failed }
+    let vp = v.vp()
+    let side = std.num.clamp(vp.w*0.03,8.0,36.0)
+    let r = Stage { w: std.num.max(1.0,vp.w-2.0*side), h: std.num.max(1.0,vp.h-2.0*LOOK_BAND) }
+    let ready = shot.state == .Ready && shot.width > 0.0 && shot.height > 0.0
+    if ready {
+        r.fit = std.num.min(1.0,std.num.min(std.num.max(1.0,r.w-24.0)/shot.width,std.num.max(1.0,r.h-24.0)/shot.height))
+        r.fit_w = shot.width*r.fit
+        r.fit_h = shot.height*r.fit
+    }
+    l.keep_inside(r)
+    v.stack("picture-preview",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.bg) }) }) { mut v =>
+        v.key(.Escape,ui.Mods {},.Chat(.Look(if l.zoom > 1.0 { .Fit } else { .Close },r)))
+        v.key(.Char { ch: '=' },ui.Mods { cmd: true },.Chat(.Look(.Zoom(LOOK_STEP),r)))
+        v.key(.Char { ch: '-' },ui.Mods { cmd: true },.Chat(.Look(.Zoom(1.0/LOOK_STEP),r)))
+        v.key(.Char { ch: '0' },ui.Mods { cmd: true },.Chat(.Look(.Fit,r)))
+        if l.zoom <= 1.0 {
+            v.key(.Left,ui.Mods {},.Chat(.Look(.Next(false),r)))
+            v.key(.Right,ui.Mods {},.Chat(.Look(.Next(true),r)))
+        }
+        v.col("place",ui.Box { h: .Fill, pad: ui.Insets.xy(side,LOOK_BAND) }) { mut v =>
+            v.col("stage",ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                if ready {
+                    let more = std.num.max(0.0001,l.zoom-1.0)
+                    v.image_styled("image",ui.Size { w: r.fit_w, h: r.fit_h },shot.image,v.style(ui.Style { scale: l.zoom, anchor_x: 0.5-l.x/(r.fit_w*more), anchor_y: 0.5-l.y/(r.fit_h*more) }))
+                } else { caption(mut v,"words",if shot.state == .Failed { "Image unavailable" } else { "Loading image…" },p.dim,14.0,0,false) }
+            }
+            let held = l.held.is_some()
+            v.describe(0,l.items[l.at].label)
+            v.on_input() { move e =>
+                let action: Option<LookAction> = match e.kind {
+                    .Down { button, clicks } => if button == .Left { .Some(.Down { x: e.x, y: e.y, twice: clicks == 2 }) } else { .None }
+                    .Move => if held { .Some(.Move { x: e.x, y: e.y }) } else { .None }
+                    .Up { .. } => .Some(.Up)
+                    .Cancel => .Some(.Up)
+                    .Wheel { dy, .. } => .Some(.At { factor: std.f32.exp(-std.num.clamp(dy,-30.0,30.0)/100.0), x: e.x, y: e.y })
+                    _ => .None
+                }
+                if move action is .Some(a) { .Send(.Chat(.Look(move a,r))) } else { .Pass }
+            }
+        }
+        v.col("foot",ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            v.row("bars",ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let panel = floating(mut v,p,20.0)
+                let q = p.on(p.popup)
+                if l.items.len() > 1 {
+                    v.row("steps",ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, style: panel, align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+                        bar_button(mut v,q,"previous","chevron-left","Previous image",l.at > 0,.Next(false),r)
+                        caption(mut v,"count","${l.at+1} / ${l.items.len()}",q.dim,13.0,0,false)
+                        bar_button(mut v,q,"next","chevron-right","Next image",l.at+1 < l.items.len(),.Next(true),r)
+                    }
+                }
+                v.row("zoom",ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, style: panel, align: .Center, gap: 2.0, pad: ui.Insets.xy(4.0,0.0) }) { mut v =>
+                    bar_button(mut v,q,"out","minus","Zoom out",l.zoom > 1.0,.Zoom(1.0/LOOK_STEP),r)
+                    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(q.hover), pressed_bg: .Some(q.pressed), radius: 8.0, font: font(0.0,0), pad: ui.Insets.zero() })
+                    v.stack("level",ui.Box.fixed(60.0,28.0)) { mut v =>
+                        v.button_box("fit","Fit to window",.Fill,.Fill,quiet,.Chat(.Look(.Fit,r)))
+                        v.col("words",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); caption(mut v,"level","${std.f32.round(l.zoom*r.fit*100.0).to_u64()}%",q.dim,13.0,0,false) }
+                    }
+                    bar_button(mut v,q,"in","plus","Zoom in",ready && l.zoom*r.fit < LOOK_MOST-0.01,.Zoom(LOOK_STEP),r)
+                    v.rect("line",ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: fill(mut v,q.hairline) })
+                    bar_button(mut v,q,"close","x","Close preview",true,.Close,r)
+                }
+            }
+        }
+    }
+}
+
+priv fn bar_button(mut v: ui.View<Msg>, p: Paint, key: str, icon: str, label: str, on: bool, move action: LookAction, r: Stage) {
+    if on { glyph(mut v,p,key,icon,label,false,.Chat(.Look(move action,r))) } else { glyph_off(mut v,p,key,icon) }
+}

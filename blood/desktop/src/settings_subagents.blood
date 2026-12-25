@@ -1,0 +1,397 @@
+/// Settings, Subagents: how many run at once, and the profiles that a chat can hand work to.
+namespace desktop
+
+struct SubagentsPage {
+    profiles: Vec<SavedHelper> = [],
+    warnings: Vec<str> = [],
+    loaded: bool = false,
+    /// Shows the profiles of the folder instead of the ones for every folder.
+    folder: bool = false,
+    /// What the editor holds besides its texts.
+    draft: Option<SavedHelper> = .None,
+    saving: bool = false,
+    problem: str = "",
+}
+
+/// A profile: a kind of subagent, with what it is told and what it may use.
+struct SavedHelper {
+    id: str = "", folder: bool = false, name: str = "", about: str = "", prompt: str = "",
+    enabled: bool = true, role: str = "worker", model: str = "", effort: str = "",
+    tools: Vec<str> = [], servers: Vec<str> = [], skills: Vec<str> = [],
+    /// Kept as the server sent them, because no control shows them.
+    task: str = "", context: str = "",
+    built_in: bool = false, locked: bool = false, off_here: bool = false, shadowed: bool = false,
+}
+
+enum HelperAction {
+    Read, Folder(bool), Limit(u64), ApplyLimit, New, Edit(u64), Save, Copy(u64), Delete(str,bool), Here(str,bool),
+    Scope(bool), Role(str), Enabled, Model(str), Effort(str), Tool(str), Server(str), Skill(str),
+}
+
+priv const ROLES: [(str,str); 5] = [("default","Default"),("explorer","Explorer"),("research","Research"),("worker","Worker"),("reviewer","Reviewer")]
+priv const BUILT_IN: [str; 11] = ["bash","read","write","edit","glob","grep","webSearch","webFetch","skill","memory","todoWrite"]
+priv const HELPER_EFFORTS: [str; 8] = ["none","minimal","light","low","medium","high","xhigh","max"]
+
+priv fn SavedHelper.key(h: SavedHelper) -> str { "${if h.folder { "workspace" } else { "global" }}:${h.id}" }
+priv fn SavedHelper.fixed(h: SavedHelper) -> bool { h.locked || h.id == "default" }
+
+priv fn role_name(id: str) -> str {
+    for (role,name) in ROLES { if role == id { return name.clone() } }
+    id.clone()
+}
+
+/// The tools that a template starts with.
+priv fn role_tools(role: str) -> Vec<str> {
+    match role {
+        "explorer" | "reviewer" => ["bash","read","glob","grep"]
+        "research" => ["read","webSearch","webFetch"]
+        _ => { let out: Vec<str> = []; for t in BUILT_IN { out.push(t.clone()) }; out }
+    }
+}
+
+/// The id for a name: small letters and digits with dashes between the words, at most 80.
+fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for c in std.bytes.of_str(name.lower()) {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if gap && out.len() > 0 && out.len() < 79 { out.push_byte('-') }
+            gap = false
+            if out.len() < 80 { out.push_byte(c) }
+        } else { gap = true }
+    }
+    out.to_str() ?? ""
+}
+
+/// Puts `x` in the list, or takes it out.
+fn toggle_text(mut list: Vec<str>, x: str) {
+    let n = list.len()
+    list = list.filter { y => y != x }
+    if list.len() == n { list.push(x.clone()) }
+}
+
+fn State.helper_action(mut s: State, move a: HelperAction) {
+    match move a {
+        .Read => s.read_helpers()
+        .Folder(on) => s.pages.agents.folder = on
+        .Limit(n) => { if s.save_config([("workflowMaxConcurrentAgents",number(std.num.clamp(n,1,16)))]) { s.pages.reset_text("concurrent","${std.num.clamp(n,1,16)}") } }
+        .ApplyLimit => {
+            let n = std.num.parse_u64(s.pages.text("concurrent").trim()) ?? s.helper_limit()
+            s.helper_action(.Limit(n))
+        }
+        .New => s.edit_helper(SavedHelper { folder: s.pages.agents.folder, tools: role_tools("worker") })
+        .Edit(at) => if s.pages.agents.profiles.get_cloned(at) is .Some(h) && !h.fixed() { s.edit_helper(move h) }
+        .Save => s.save_helper()
+        .Copy(at) => {
+            let .Some(h) = s.pages.agents.profiles.get_cloned(at) else { return }
+            let target = if h.folder { "global" } else { "workspace" }
+            if s.agent_request("copy",("copy",loose.object([("sourceRef",loose.text(h.key())),("targetScope",loose.text(target))])),("",.Null)) { s.pages.agents.folder = !h.folder }
+        }
+        .Delete(id,folder) => { let _ = s.agent_request("delete",("id",loose.text(id)),("scope",loose.text(if folder { "workspace" } else { "global" }))) }
+        .Here(id,on) => { let _ = s.agent_request("workspaceAvailability/set",("id",loose.text(id)),("disabled",loose.flag(!on))) }
+        edit => {
+            let .Some(h) = std.mem.take(mut s.pages.agents.draft) else { return }
+            match move edit {
+                .Scope(folder) => if h.id == "" { h.folder = folder }
+                .Role(role) => { h.tools = role_tools(role); h.role = move role }
+                .Enabled => h.enabled = !h.enabled
+                .Model(id) => { h.model = move id; if !takes_effort(h.model) { h.effort = "" } }
+                .Effort(id) => h.effort = move id
+                .Tool(id) => toggle_text(mut h.tools,id)
+                .Server(id) => toggle_text(mut h.servers,id)
+                .Skill(id) => toggle_text(mut h.skills,id)
+                _ => {}
+            }
+            s.pages.agents.draft = .Some(move h)
+        }
+    }
+}
+
+priv fn State.helper_limit(s: State) -> u64 { std.num.clamp(loose.count_at(s.defaults.config,"workflowMaxConcurrentAgents") ?? 12,1,16) }
+
+priv fn takes_effort(model: str) -> bool { !(model.starts_with("nvidia:") || model.starts_with("minimax:") || model.starts_with("baseten:")) }
+
+fn State.read_helpers(mut s: State) {
+    if s.asking("cowork/agentProfiles/catalog/read") || s.link != .Open { return }
+    s.ask("cowork/agentProfiles/catalog/read",loose.object([("cwd",loose.text(s.root))]),"")
+}
+
+/// Sends a change. Every answer has all the profiles.
+priv fn State.agent_request(mut s: State, what: str, a: (str,std.json.Value), b: (str,std.json.Value)) -> bool {
+    let body = std.json.object()
+    body.push("cwd",loose.text(s.root))
+    body.push(a.0,a.1)
+    if b.0 != "" { body.push(b.0,b.1) }
+    s.pages.agents.problem = ""
+    s.issue("cowork/agentProfiles/$what",body.finish(),"","")
+}
+
+priv fn State.edit_helper(mut s: State, move h: SavedHelper) {
+    s.pages.reset_text("agent name",h.name)
+    s.pages.reset_text("agent about",h.about)
+    s.pages.reset_text("agent prompt",h.prompt)
+    s.pages.agents.draft = .Some(move h)
+    s.pages.agents.saving = false
+    s.pages.agents.problem = ""
+    s.pages.ask = .Helper
+}
+
+priv fn State.helper_id(s: State, h: SavedHelper) -> str { if h.id != "" { h.id.clone() } else { slug(s.pages.text("agent name")) } }
+
+priv fn State.save_helper(mut s: State) {
+    let .Some(h) = s.pages.agents.draft.clone() else { return }
+    let name = s.pages.text("agent name").trim()
+    let id = s.helper_id(h)
+    if s.pages.agents.saving || name == "" || id == "" || id == "default" { return }
+    if h.id == "" && s.pages.agents.profiles.any(|x| x.id == id && x.folder == h.folder) {
+        s.pages.agents.problem = "There is already a subagent with the id $id. Choose another name."
+        return
+    }
+    let o = std.json.object()
+    o.push("version",number(1))
+    o.push("id",loose.text(id))
+    o.push("scope",loose.text(if h.folder { "workspace" } else { "global" }))
+    o.push("displayName",loose.text(shorten(name,120)))
+    o.push("description",loose.text(shorten(s.pages.text("agent about").trim(),2000)))
+    o.push("enabled",loose.flag(h.enabled))
+    o.push("baseRole",loose.text(h.role))
+    o.push("prompt",loose.text(s.pages.text("agent prompt")))
+    o.push("allowedBuiltInTools",loose.list(texts(h.tools)))
+    o.push("allowedMcpServers",loose.list(texts(h.servers)))
+    o.push("skillNames",loose.list(texts(h.skills)))
+    for (key,value) in [("model",h.model.clone()),("reasoningEffort",h.effort.clone()),("defaultTaskType",h.task.clone()),("defaultContextMode",h.context.clone())] {
+        if value != "" { o.push(key,loose.text(value)) }
+    }
+    s.pages.agents.saving = s.agent_request("upsert",("profile",o.finish()),("",.Null))
+}
+
+fn State.helpers_failed(mut s: State, r: Pending, reason: str) {
+    s.pages.agents.saving = false
+    s.pages.agents.problem = shorten(reason,400)
+    if !(s.pages.ask is .Helper) && r.method != "cowork/agentProfiles/catalog/read" { s.error = shorten(reason,400) }
+}
+
+fn State.helpers_result(mut s: State, r: Pending, reply: std.json.Value) {
+    let catalog = get(get(reply,"event"),"catalog")
+    let a = SubagentsPage { folder: s.pages.agents.folder, loaded: true, draft: std.mem.take(mut s.pages.agents.draft), saving: s.pages.agents.saving }
+    for item in loose.items_of(get(catalog,"profiles")) { if a.profiles.len() < 1024 { if SavedHelper.read(item) is .Some(h) { a.profiles.push(move h) } } }
+    a.profiles.sort_by(|x,y| if x.fixed() != y.fixed() { if x.fixed() { .Less } else { .Greater } } else { x.name.lower().cmp(y.name.lower()) })
+    for d in loose.items_of(get(catalog,"diagnostics")) {
+        if a.warnings.len() < 5 { a.warnings.push(shorten("[${string(d,"scope")}] ${string(d,"path")}: ${string(d,"message")}",400)) }
+    }
+    if r.method == "cowork/agentProfiles/upsert" && a.saving {
+        a.saving = false
+        if a.draft is .Some(h) { a.folder = h.folder }
+        a.draft = .None
+        if s.pages.ask is .Helper { s.pages.ask = .Nothing }
+    }
+    s.pages.agents = move a
+}
+
+priv fn SavedHelper.read(item: std.json.Value) -> Option<SavedHelper> {
+    let x = get(item,"profile")
+    let id = string(x,"id")
+    if id == "" || id.len() > 80 { return .None }
+    let name = shorten(string(x,"displayName"),120)
+    .Some(SavedHelper {
+        folder: string(item,"scope") == "workspace", name: if name == "" { id.clone() } else { name }, id,
+        about: shorten(string(x,"description"),2000), prompt: shorten(string(x,"prompt"),40000), enabled: get(x,"enabled").as_bool() ?? true,
+        role: shorten(string(x,"baseRole"),40), model: shorten(string(x,"model"),300), effort: shorten(string(x,"reasoningEffort"),20),
+        tools: strings(x,"allowedBuiltInTools",256), servers: strings(x,"allowedMcpServers",256), skills: strings(x,"skillNames",512),
+        task: shorten(string(x,"defaultTaskType"),40), context: shorten(string(x,"defaultContextMode"),40),
+        built_in: get(item,"builtIn").as_bool() ?? false, locked: get(item,"locked").as_bool() ?? false,
+        off_here: get(item,"workspaceDisabled").as_bool() ?? false, shadowed: get(item,"shadowed").as_bool() ?? false,
+    })
+}
+
+fn helpers_actions(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let busy = s.asking("cowork/agentProfiles/catalog/read")
+    press(mut v,p,"refresh","refresh-ccw",if busy { "Refreshing…" } else { "Refresh" },.Soft,s.link == .Open && !busy,.Set(.Agents(.Read)))
+    press(mut v,p,"new","plus","New subagent",.Primary,s.link == .Open,.Set(.Agents(.New)))
+}
+
+fn helpers_page(s: State, mut v: ui.View<Msg>, p: Paint) {
+    connection_notice(s,mut v,p)
+    let a = s.pages.agents
+    let open = s.link == .Open
+    let limit = s.helper_limit()
+    section_header(mut v,p,"limits","Multi-agent limits","Applies to every workflow run in this workspace.",0.0) { mut v => nothing(mut v) }
+    setting(mut v,p,"limit",Setting { title: "Concurrent workflow agents", first: true, wide: 260.0, about: "How many child agents one workflow run may have in flight (1–16). Lower this for local models to avoid exhausting request pools." }) { mut v =>
+        v.row("controls",ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            press(mut v,p,"less","","-",.Soft,open && limit > 1,.Set(.Agents(.Limit(limit-std.num.min(limit,1)))))
+            form_field(s,mut v,p,"concurrent","Concurrent workflow agents",68.0)
+            press(mut v,p,"more","","+",.Soft,open && limit < 16,.Set(.Agents(.Limit(limit+1))))
+            press(mut v,p,"apply","","Apply",.Soft,open && s.pages.changed("concurrent"),.Set(.Agents(.ApplyLimit)))
+        }
+    }
+    spacer(mut v,"above-scope",20.0)
+    let q = s.pages.text("agent search")
+    v.row("scope",ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        segments(mut v,p,"which",["Global","Workspace"],if a.folder { 1 } else { 0 }) { i => .Set(.Agents(.Folder(i == 1))) }
+        v.col("search",ui.Box { w: .Fill, max_w: 240.0 }) { mut v =>
+            search_text(mut v,p,"box","Search subagents…",q) { move value => .Set(.Type { name: "agent search", value: move value }) }
+        }
+    }
+    spacer(mut v,"below-scope",8.0)
+    page_text(mut v,"which-about",if a.folder { "Workspace subagents only apply to the selected workspace. One-off chats always use global subagents." } else { "Global subagents are available in every workspace and chat." },p.dim)
+    let place = if s.root == "" { "this workspace" } else { folder_name(s.root) }
+    if a.folder && s.root != "" { setting(mut v,p,"place",Setting { title: "Profile workspace: $place", about: s.root.clone(), first: true }) { mut v => nothing(mut v) } }
+    if a.problem != "" || !a.warnings.is_empty() { spacer(mut v,"above-notice",12.0) }
+    if a.problem != "" && !(s.pages.ask is .Helper) { notice(mut v,p,"problem",.Bad,a.problem) { mut v => press(mut v,p,"again","","Retry",.Soft,open,.Set(.Agents(.Read))) } }
+    if !a.warnings.is_empty() { notice(mut v,p,"warnings",.Warning,"Agent profile warnings:\n${std.text.join(a.warnings,"\n")}") { mut v => nothing(mut v) } }
+    let shown: u64 = 0
+    for i in 0..a.profiles.len() {
+        let h = a.profiles[i]
+        if h.folder != a.folder || !search_hits(q,[h.name.clone(),h.id.clone(),h.about.clone()]) { continue }
+        if shown > 0 { hairline(mut v,"line-$i",p) }
+        shown += 1
+        helper_row(s,mut v,p,h,i)
+    }
+    if shown > 0 { return }
+    if !a.loaded { if open { page_text(mut v,"reading","Loading subagents…",p.dim) }; return }
+    let search = q.trim() != ""
+    let title = if search { "No matching subagents" } else if a.folder { "No subagents in $place" } else { "No global subagents" }
+    empty_state(mut v,p,"none","users-round",(title,if search { "Clear the search filter or create a new subagent profile." } else { "Create a subagent to delegate focused work to it from any chat." })) { mut v =>
+        press(mut v,p,"create","plus","Create",.Soft,open,.Set(.Agents(.New)))
+    }
+}
+
+priv fn helper_row(s: State, mut v: ui.View<Msg>, p: Paint, h: SavedHelper, i: u64) {
+    let marks: Vec<(str,Hue)> = []
+    if h.built_in { marks.push(("Built-in",.Plain)) }
+    if h.fixed() { marks.push(("Locked",.Plain)) }
+    if !h.enabled { marks.push(("Off",.Plain)) }
+    if h.off_here { marks.push(("Disabled in workspace",.Warning)) }
+    if h.shadowed { marks.push(("Shadowed",.Plain)) }
+    marks.push((role_name(h.role),.Plain))
+    if h.model != "" { marks.push((h.model.clone(),.Good)) }
+    let about = if h.about.trim() == "" { "${role_name(h.role)} template · ${counted(h.tools.len(),"tool")} allowed" } else { h.about.clone() }
+    let open = s.link == .Open
+    item_row(mut v,p,h.key(),(h.name.clone(),about),marks,if h.fixed() { 200.0 } else { 330.0 }) { mut v =>
+        if !h.folder && !h.fixed() { limited_switch(mut v,p,"here","Enable ${h.name} in workspace",Flip { on: !h.off_here, can: open },.Set(.Agents(.Here(h.id.clone(),h.off_here)))) }
+        if !h.fixed() { press(mut v,p,"edit","","Edit",.Soft,open,.Set(.Agents(.Edit(i)))) }
+        press(mut v,p,"copy","copy",if h.folder { "Copy global" } else { "Copy local" },.Quiet,open,.Set(.Agents(.Copy(i))))
+        press(mut v,p,"delete","trash-2","Delete",.Quiet,open && !h.fixed() && !h.built_in,
+            ask_first("Delete subagent","Delete the \"${h.name}\" subagent? This subagent will be permanently removed.","Delete",true,.Set(.Agents(.Delete(h.id.clone(),h.folder)))))
+    }
+}
+
+fn helper_dialog(s: State, mut v: ui.View<Msg>, p: Paint) {
+    let .Some(h) = s.pages.agents.draft else { return }
+    let old = h.id != ""
+    let id = s.helper_id(h)
+    dialog(mut v,p,"helper",if old { "Edit subagent" } else { "New subagent" },620.0,|| -> Msg { .Set(.Ask(.Nothing)) }) { mut v,p =>
+        let width = std.num.min(620.0,v.vp().w-32.0)-40.0
+        let narrow = width < 480.0
+        v.scroll("form",ui.Box { h: .Fixed { pt: std.num.clamp(v.vp().h-190.0,160.0,430.0) }, gap: 14.0 }) { mut v =>
+            page_text(mut v,"about","One-off chats can only use global profiles. Choose Global if this subagent should be available there.",p.dim)
+            v.row("kind",ui.Box { gap: 12.0, align: .End }) { mut v =>
+                v.col("scope",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    field_name(mut v,p,"name","Scope")
+                    if old { v.row("fixed",ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => badge(mut v,p,"word",if h.folder { "Workspace" } else { "Global" }) } }
+                    else { select_box(s,mut v,p,"agent-scope","Subagent profile scope",[("global","Global"),("workspace","Workspace")],if h.folder { "workspace" } else { "global" },if narrow { 120.0 } else { 150.0 }) { id => .Set(.Agents(.Scope(id == "workspace"))) } }
+                }
+                v.col("role",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    field_name(mut v,p,"name","Template")
+                    select_box(s,mut v,p,"agent-role","Subagent base role",ROLES,h.role,if narrow { 130.0 } else { 160.0 }) { id => .Set(.Agents(.Role(id.clone()))) }
+                }
+                v.col("on",ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+                    field_name(mut v,p,"name","Enabled")
+                    switch(mut v,p,"switch","Enabled",h.enabled,.Set(.Agents(.Enabled)))
+                }
+            }
+            let names = if narrow { v.open_col("names",ui.Box { gap: 12.0 }) } else { v.open_row("names",ui.Box { gap: 12.0 }) }
+            labelled(mut v,p,"name-field","Name") { mut v => form_field(s,mut v,p,"agent name","Code Reviewer",0.0) }
+            v.col("id",ui.Box { w: .Fixed { pt: 210.0 }, gap: 4.0 }) { mut v =>
+                field_name(mut v,p,"name","Subagent id")
+                let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+                v.row("box",ui.Box { h: .Fixed { pt: 32.0 }, style, align: .Center, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+                    caption(mut v,"id",if old { h.key() } else if id == "" { "generated from name" } else { id.clone() },p.dim,13.0,ui.FACE_MONO,true)
+                }
+            }
+            v.end(move names)
+            labelled(mut v,p,"about-field","Description") { mut v => form_field(s,mut v,p,"agent about","Short summary of when Cowork should delegate to this subagent",0.0) }
+            labelled(mut v,p,"prompt-field","Prompt") { mut v => text_area(s,mut v,p,"agent prompt","Prompt","Add or edit this subagent prompt.",Area { rows: 4, width }) }
+            let models = if narrow { v.open_col("models",ui.Box { gap: 12.0 }) } else { v.open_row("models",ui.Box { gap: 12.0 }) }
+            v.col("model",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                field_name(mut v,p,"name","Model target")
+                let list: Vec<(str,str)> = [("","Inherit parent model")]
+                for m in s.choices { list.push(("${m.provider}:${m.id}","${s.provider_title(m.provider)} · ${m.label}")) }
+                select_box(s,mut v,p,"agent-model","Subagent model",list,h.model,260.0) { id => .Set(.Agents(.Model(id.clone()))) }
+            }
+            if takes_effort(h.model) {
+                v.col("effort",ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    field_name(mut v,p,"name","Reasoning")
+                    let list: Vec<(str,str)> = [("","Inherit")]
+                    for e in HELPER_EFFORTS { list.push((e.clone(),e.clone())) }
+                    select_box(s,mut v,p,"agent-effort","Subagent reasoning effort",list,h.effort,150.0) { id => .Set(.Agents(.Effort(id.clone()))) }
+                }
+            }
+            v.end(move models)
+            check_group(mut v,p,"Built-in tools",known(BUILT_IN,h.tools),h.tools,width) { id => .Set(.Agents(.Tool(id.clone()))) }
+            check_group(mut v,p,"MCP servers",known(s.server_names(),h.servers),h.servers,width) { id => .Set(.Agents(.Server(id.clone()))) }
+            check_group(mut v,p,"Skills",known(s.skill_names(),h.skills),h.skills,width) { id => .Set(.Agents(.Skill(id.clone()))) }
+        }
+        if s.pages.agents.problem != "" { notice(mut v,p,"problem",.Bad,s.pages.agents.problem) { mut v => nothing(mut v) } }
+        let ready = !s.pages.agents.saving && s.link == .Open && s.pages.text("agent name").trim() != "" && id != "" && id != "default"
+        dialog_answer(mut v,p,if s.pages.agents.saving { "Saving..." } else { "Save" },.Primary,ready,.Set(.Agents(.Save)))
+    }
+}
+
+/// What there is to choose from, with what a profile names already although it is gone.
+priv fn known(names: [str], used: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { out.push(n.clone()) }
+    for n in used { if !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+/// Boxes to tick in columns, with a name and how many are on.
+priv fn check_group(mut v: ui.View<Msg>, p: Paint, name: str, all: Vec<str>, on: Vec<str>, width: f32, make: |str| -> Msg) {
+    if all.is_empty() { return }
+    let columns = std.num.max(1,(width/150.0).to_u64())
+    v.col(name,ui.Box { gap: 6.0 }) { mut v =>
+        v.row("top",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            caption(mut v,"name",name,p.dim,13.0,0,false)
+            badge(mut v,p,"count","${on.len()}")
+        }
+        let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
+        v.col("box",ui.Box { style, pad: ui.Insets.all(4.0) }) { mut v =>
+            let inner = p.on(p.soft)
+            let at: u64 = 0
+            while at < all.len() {
+                v.row_ix(at,ui.Box {}) { mut v =>
+                    for i in at..at+columns {
+                        if i < all.len() { tick_row(mut v,inner,"tick-$i",all[i],Flip { on: on.contains(all[i]) },make(all[i])) }
+                        else { v.col_ix(i,ui.Box { w: .Fill }) { mut v => nothing(mut v) } }
+                    }
+                }
+                at += columns
+            }
+        }
+    }
+}
+
+test "a profile keeps what the editor does not show and closes only when the server has it" {
+    assert slug("  Code Reviewer!! 2") == "code-reviewer-2" && slug("é") == ""
+    let s = State { link: .Open, root: "/Work" }
+    s.pages.agents.folder = true
+    s.helpers_result(Pending { method: "cowork/agentProfiles/catalog/read" },std.json.Value.parse(r#"{"event":{"catalog":{"profiles":[
+        {"scope":"workspace","profile":{"id":"review","displayName":"Review","description":"","enabled":true,"baseRole":"reviewer","prompt":"Read it.","allowedBuiltInTools":["read","custom"],"allowedMcpServers":["gone"],"skillNames":[],"defaultTaskType":"verify"}},
+        {"scope":"global","locked":true,"builtIn":true,"profile":{"id":"default","displayName":"Default","enabled":true,"baseRole":"default"}}],"diagnostics":[]}}}"#)?)
+    assert s.pages.agents.profiles[0].id == "default"
+    s.act(.Set(.Agents(.Edit(0))))
+    assert s.pages.agents.draft.is_none()
+    s.act(.Set(.Agents(.Edit(1))))
+    s.act(.Set(.Agents(.Tool("read"))))
+    s.act(.Set(.Agents(.Save)))
+    s.act(.Set(.Agents(.Save)))
+    assert s.effects.len() == 1 && s.pages.ask is .Helper
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains(r#""allowedBuiltInTools":["custom"]"#) && frame.contains(r#""defaultTaskType":"verify""#) && frame.contains(r#""allowedMcpServers":["gone"]"#)
+    s.receive(r#"{"id":"desktop-1","error":{"code":-32000,"message":"The folder is read-only."}}"#)
+    assert s.pages.ask is .Helper && s.pages.agents.problem.contains("read-only")
+    s.act(.Set(.Agents(.Save)))
+    s.receive(r#"{"id":"desktop-2","result":{"event":{"catalog":{"profiles":[],"diagnostics":[]}}}}"#)
+    assert s.pages.ask is .Nothing && s.pages.agents.draft.is_none()
+}

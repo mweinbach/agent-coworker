@@ -204,6 +204,18 @@ fn SheetView.focus_key(v: SheetView) -> ui.Id {
     key
 }
 
+/// The field that waits for the focus, once it is drawn. One that doesn't come is forgotten, so that it can't take the focus much later.
+fn SheetView.next_focus(mut v: SheetView, scene: ui.Scene<Msg>) -> Option<ui.Id> {
+    if v.focus_on.is_empty() { return .None }
+    let key = v.focus_key()
+    let shows = scene.rect_of(key).is_some()
+    v.focus_missed += 1
+    if !shows && v.focus_missed < 6 { return .None }
+    v.focus_missed = 0
+    v.focus_on.clear()
+    if shows { .Some(key) } else { .None }
+}
+
 /// Takes the size of the grid from the last frame. Gives whether it changed.
 fn State.sheet_measured(mut s: State, scene: ui.Scene<Msg>) -> bool {
     if !s.file_shown() || !s.sheet.is_open() { return false }
@@ -342,7 +354,7 @@ fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
                     let clip = v.style(ui.Style { bg: .Some(color(PAPER)), clip_children: true })
                     v.stack("clip",ui.Box { w: .Fixed { pt: pane.w }, h: .Fixed { pt: pane.h }, style: clip }) { mut v =>
                         pane_cells(g,mut v,pane,0.0,0.0)
-                        selection_marks(g,mut v,p,pane)
+                        sheet_selection_marks(g,mut v,p,pane)
                         cover_marks(g,mut v,pane)
                         macro_buttons(g,mut v,pane)
                         v.stack("filters",ui.Box { h: .Fill }) { mut v => filter_buttons(g,mut v,p,pane) }
@@ -352,7 +364,7 @@ fn sheet_grid(s: State, mut v: ui.View<Msg>, p: Paint) {
                 }
             }
             headings(g,mut v,p.on(p.well),panes)
-            note_box(g,mut v,p)
+            sheet_note_box(g,mut v,p)
             drawing_card(s,mut v,p)
         }
     }
@@ -405,7 +417,7 @@ priv fn dashed(mut v: ui.View<Msg>, r: ui.Rect, width: f32, ink: ui.Color) {
 const REFERENCE_INKS: [u32; 6] = [0x17703a,0x005cc0,0x8a3ab9,0xb03434,0x0e7a80,0x8a5a00]
 
 /// The wash and the frames of the selected cells.
-priv fn selection_marks(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
+priv fn sheet_selection_marks(g: SheetView, mut v: ui.View<Msg>, p: Paint, pane: SheetPane) {
     let ink = p.accent
     v.stack("selection",ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         let whole = g.in_pane(pane,g.paper(g.area()))

@@ -11,8 +11,10 @@ enum Sheet {
     /// The chat that goes into the new section.
     Section(str),
     Trash(str),
-    /// A helper or a workflow run of the open chat.
-    Agent(str), Run(str),
+    /// A workflow run of the open chat.
+    Run(str),
+    /// Whether to stop the helpers with the turn.
+    StopAll,
 }
 
 fn Sheet.is_open(h: Sheet) -> bool { !(h is .None) }
@@ -75,7 +77,7 @@ fn State.palette_hits(s: State) -> Vec<Hit> {
         Hit { group: "Actions", icon: "side-folder", title: "Toggle left sidebar", about: "Show or collapse workspace and thread navigation", msg: .Sidebar },
         Hit { group: "Actions", icon: "type-text", title: "Toggle context inspector", about: "Show or hide usage, subagents, workflows, and files", msg: .Inspector },
         Hit { group: "Actions", icon: "side-sparkles", title: if s.dark { "Switch to Light theme" } else { "Switch to Dark theme" }, about: "Toggle appearance mode", msg: .Theme(!s.dark) },
-        Hit { group: "Actions", icon: "side-settings", title: "Open Settings", about: "Configure providers, models, MCP, tools, and privacy", msg: .Settings(.General) },
+        Hit { group: "Actions", icon: "side-settings", title: "Open Settings", about: "Configure providers, models, MCP, tools, and privacy", msg: .Navigate(.Settings) },
     ]
     if s.active != "" && !s.busy_chat(s.active) {
         actions.push(Hit { group: "Actions", icon: "git-fork", title: "Fork chat", about: "Continue a copy of this conversation", msg: .Fork })
@@ -83,8 +85,9 @@ fn State.palette_hits(s: State) -> Vec<Hit> {
     for hit in move actions { if matches(q,hit.title,hit.about) { out.push(move hit) } }
     s.chat_hits(q,"Recent Chats",PALETTE_CHATS,mut out)
     s.folder_hits(q,"Workspaces",SEARCH_FOLDERS,mut out)
-    for (_,pages) in topics() {
-        for (section,name,picture) in pages {
+    for (_,pages) in topics(s) {
+        for (section,picture) in pages {
+            let name = section_title(section)
             if matches(q,"Settings: $name","") { out.push(Hit { group: "Settings", icon: picture.clone(), title: "Settings: $name", msg: .Settings(section) }) }
         }
     }
@@ -153,8 +156,8 @@ fn sheet_layer(s: State, mut v: ui.View<Msg>, p: Paint) {
         .Delete(id,title) => question(mut v,p,"delete-chat",("Delete chat permanently?","Delete \"$title\"? All messages and artifacts in this chat will be removed.",""),"Delete",.Chrome(.Change(id.clone(),.Delete,"")))
         .Trash(path) => question(mut v,p,"trash",("Move to Trash","Are you sure you want to move this file to the trash?",path.clone()),"Move to Trash",.Chrome(.ToTrash(path.clone())))
         .Section(_) => section_question(s,mut v,p)
-        .Agent(id) => agent_sheet(s,id,mut v,p)
         .Run(id) => run_sheet(s,id,mut v,p)
+        .StopAll => stop_question(s,mut v,p)
     }
 }
 
@@ -212,15 +215,15 @@ priv fn finder(s: State, mut v: ui.View<Msg>, p: Paint) {
     let vp = v.vp()
     let hits = s.hits()
     let chosen = std.num.min(s.highlighted,hits.len().saturating_sub(1))
-    v.stack("sheet",ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+    v.stack("sheet",ui.Box { h: .Fill, style: layer(mut v) }) { mut v =>
         v.key(.Escape,ui.Mods {},.Chrome(.CloseSheet))
         v.key(.Down,ui.Mods {},.StepResult(true))
         v.key(.Up,ui.Mods {},.StepResult(false))
         v.key(.Enter,ui.Mods {},.ChooseResult(chosen))
         if search { for i in 0..std.num.min(hits.len(),9) { v.key(.Char { ch: '1'+i.to_u32() },ui.Mods { cmd: true },.ChooseResult(i)) } }
-        backdrop(mut v,p.scrim,.Chrome(.CloseSheet))
-        v.col("place",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: BAR, bottom: 16.0 } }) { mut v =>
-            let panel = floating(mut v,p,16.0)
+        backdrop(mut v,p.veil(),.Chrome(.CloseSheet))
+        v.col("place",ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: BAR, bottom: 16.0 }, style: coming(mut v,p) }) { mut v =>
+            let panel = floating(mut v,Paint { anchor: 0.35, ..p },16.0)
             let q = p.on(p.popup)
             let wide = std.num.min(if search { 600.0 } else { 580.0 },vp.w-32.0)
             v.col("card",ui.Box { w: .Fixed { pt: wide }, h: .Hug, max_h: std.num.min(520.0,vp.h-BAR-16.0), style: panel }) { mut v =>

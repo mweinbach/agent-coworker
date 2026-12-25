@@ -24,7 +24,7 @@ struct Picked { start: CellSpot = CellSpot {}, end: CellSpot = CellSpot {}, at: 
 
 /// What typing goes to.
 @derive(Copy,Eq,Show)
-enum Typing { None, Typed, Editing }
+enum CellTyping { None, Typed, Editing }
 
 /// What the pointer drags.
 @derive(Copy,Eq,Show)
@@ -104,7 +104,7 @@ struct SheetView {
     frame: u64 = 0,
 
     field: ui.TextField = ui.TextField {},
-    entry: Typing = .None,
+    entry: CellTyping = .None,
     /// Cells that arrow keys or the mouse put into a formula, and where their name stands in the text.
     pointed: Option<(sheet_model.Area,u64,u64)> = .None,
     completing: u64 = 0,
@@ -116,6 +116,8 @@ struct SheetView {
     refocus: bool = false,
     /// The keys of a field that gets the focus once it is drawn, below the editor or, after "window", below the window.
     focus_on: Vec<str> = [],
+    /// Pictures since then in which it didn't show.
+    focus_missed: u32 = 0,
     /// Whether the editor stands in the column beside the chat.
     in_rail: bool = false,
     /// Whether keys go to the cells and the formula bar.

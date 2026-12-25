@@ -116,27 +116,6 @@ fn Book.write(d: Book) -> Vec<u8> fails { tool_core.Error } {
     f.out.into_vec()
 }
 
-/// Decode only the bytes actually consumed by a call, charging repeated references too.
-fn Book.unpack(mut d: Book, slot: u64) -> Vec<u8> fails { tool_core.Error } {
-    if d.objects[slot].kind != .Stream { fail tool_core.error("This PDF object is not a stream.") }
-    if d.get(slot, "F") != 0 { fail tool_core.error("External PDF streams are refused.") }
-    let filter = d.get(slot, "Filter")
-    let name = if d.objects[filter].kind == .Array && d.objects[filter].values.len() == 1 {
-        d.name_of(d.objects[filter].values[0])
-    } else { d.name_of(filter) }
-    let raw = d.objects[slot].bytes.view_of()
-    let cap = std.num.min(STREAM_LIMIT, OUTPUT_LIMIT - d.decoded)
-    let data: Vec<u8> = if filter == 0 {
-        if raw.len() > cap { fail tool_core.error(TOO_BIG) }
-        raw.to_vec()
-    } else if name == "FlateDecode" || name == "Fl" {
-        if d.dim(d.get(slot, "DecodeParms"), "Predictor") > 1 { fail tool_core.error("Unsupported PDF predictor.") }
-        std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: cap, max_blocks: 1000000 }) catch { _ => fail tool_core.error("Invalid or oversized compressed PDF stream.") }
-    } else { fail tool_core.error("Unsupported PDF stream filter /$name.") }
-    d.decoded += data.len()
-    data
-}
-
 fn Book.contents(mut d: Book, page: u64) -> Vec<u8> fails { tool_core.Error } {
     let at = d.get(page, "Contents")
     if at == 0 || d.objects[at].kind == .Nil { return [] }

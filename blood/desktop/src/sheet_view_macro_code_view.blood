@@ -55,7 +55,7 @@ priv fn unsign_note(mut v: ui.View<Msg>, p: Paint) {
     v.row("signed",ui.Box { style: v.style(ui.Style { bg: .Some(p.tint(p.warning,0.12)), radius: 8.0 }), gap: 8.0, pad: ui.Insets.xy(10.0,8.0) }) { mut v =>
         symbol(mut v,"icon","triangle-alert",16.0,p.warning)
         lines_of(mut v,"words",SIGNED_CODE,p.text,14.0,20.0,code_room(mut v)-190.0)
-        small_button(mut v,p.on(p.tint(p.warning,0.12)),"unsign","Change the code",true,code_msg(.AllowUnsigned))
+        sheet_small_button(mut v,p.on(p.tint(p.warning,0.12)),"unsign","Change the code",true,code_msg(.AllowUnsigned))
     }
 }
 
@@ -75,8 +75,8 @@ priv fn code_modules(g: SheetView, found: FoundMacros, mut v: ui.View<Msg>, p: P
         }
         if g.can_change_code() {
             v.row("add",ui.Box { gap: 4.0 }) { mut v =>
-                small_button(mut v,p,"new-module","New module",true,code_msg(.Name(.Module)))
-                small_button(mut v,p,"new-class","New class",true,code_msg(.Name(.Class)))
+                sheet_small_button(mut v,p,"new-module","New module",true,code_msg(.Name(.Module)))
+                sheet_small_button(mut v,p,"new-class","New class",true,code_msg(.Name(.Class)))
             }
         }
     }
@@ -99,10 +99,10 @@ priv fn code_head(g: SheetView, found: FoundMacros, mut v: ui.View<Msg>, p: Pain
     v.row("head",ui.Box { h: .Fixed { pt: CODE_HEAD }, align: .Center, gap: 4.0 }) { mut v =>
         caption(mut v,"name",g.module_label(name),p.text,14.0,0,true)
         if has_free_name && g.can_change_code() {
-            small_button(mut v,p,"rename","Rename",true,code_msg(.Name(.Rename)))
-            small_button(mut v,p,"delete","Delete",true,code_msg(.AskDelete))
+            sheet_small_button(mut v,p,"rename","Rename",true,code_msg(.Name(.Rename)))
+            sheet_small_button(mut v,p,"delete","Delete",true,code_msg(.AskDelete))
         }
-        tool(mut v,p,"open-find","search","Find",Press {},code_msg(.Find(true)))
+        sheet_tool(mut v,p,"open-find","search","Find",ToolLook {},code_msg(.Find(true)))
     }
 }
 
@@ -122,8 +122,8 @@ priv fn code_find(c: Coder, mut v: ui.View<Msg>, p: Paint) {
             v.on_key(.Enter,ui.Mods { shift: true },code_msg(.Step(false)))
             v.on_key(.Escape,ui.Mods {},code_msg(.Find(false)))
         }
-        tool(mut v,p,"previous","arrow-up","Previous match",Press { usable: count > 0 },code_msg(.Step(false)))
-        tool(mut v,p,"next","arrow-down","Next match",Press { usable: count > 0 },code_msg(.Step(true)))
+        sheet_tool(mut v,p,"previous","arrow-up","Previous match",ToolLook { usable: count > 0 },code_msg(.Step(false)))
+        sheet_tool(mut v,p,"next","arrow-down","Next match",ToolLook { usable: count > 0 },code_msg(.Step(true)))
         caption(mut v,"count",words,p.dim,13.0,0,true)
         glyph(mut v,p,"close","x","Close search",false,code_msg(.Find(false)))
     }
@@ -139,19 +139,19 @@ priv fn code_text(g: SheetView, mut v: ui.View<Msg>, p: Paint, wide: f32, high: 
             marks: if c.finds { c.found.clone() } else { [] }, mark_size: c.query.value.len(), chosen: if c.finds { c.chosen_match() } else { .None },
             problem: if c.problem is .Some((line,_)) { .Some(line) } else { .None },
         }
-        text_pane(mut v,p,"code",pane,look) { move what => code_msg(.Pane(move what)) }
+        edit_pane(mut v,p,"code",pane,look) { move what => code_msg(.Pane(move what)) }
     }
 }
 
 /// Where the caret is, or what is wrong with the code. It always has the same height.
 priv fn code_status(c: Coder, mut v: ui.View<Msg>, p: Paint) {
-    let line = if c.text() is .Some(pane) { line_number(pane.text,pane.caret) } else { 0 }
+    let line = if c.text() is .Some(pane) { line_at(pane.text,pane.caret) } else { 0 }
     v.row("status",ui.Box { h: .Fixed { pt: CODE_HEAD }, align: .Center, gap: 8.0 }) { mut v =>
         let .Some((wrong,text)) = c.problem else { caption(mut v,"words","Line ${line+1}",p.dim,13.0,0,true); return }
         // The line that somebody types is not wrong yet, only unfinished.
         let is_here = wrong == line
         caption(mut v,"words","Line ${wrong+1}: $text",if is_here { p.dim } else { p.danger },13.0,0,true)
-        small_button(mut v,p,"go","Go to line",!is_here,code_msg(.Line(wrong)))
+        sheet_small_button(mut v,p,"go","Go to line",!is_here,code_msg(.Line(wrong)))
     }
 }
 

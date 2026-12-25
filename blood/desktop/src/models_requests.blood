@@ -1,0 +1,327 @@
+/// What the Models page asks the server: keys and sign-ins, runtimes, LM Studio, and which models are on.
+namespace desktop
+
+struct ModelsPage {
+    /// The provider that shows its account.
+    open: str = "",
+    /// The way to sign in that shows, when a provider has several.
+    method: str = "",
+    runtimes: std.BTreeMap<str,Runtime> = std.BTreeMap.new(),
+    studio: Option<StudioReport> = .None,
+}
+
+/// The program that Cowork runs for a provider.
+struct Runtime {
+    source: str = "", version: str = "", latest: str = "", command: str = "", message: str = "",
+    known: bool = false, busy: bool = false,
+}
+
+struct StudioReport { installed: bool, running: bool, url: str = "", message: str = "" }
+
+enum ModelsAction {
+    Refresh, Open(str), Show(str), Method(str), Manage(str), Reload(str), SearchKeys,
+    SaveKey(str,str), SaveConfig(str,str), CopyKey(str,str), SendCode, Disconnect(str),
+    CheckRuntime(str), GetRuntime(str), Studio, CheckStudio, StartStudio, ShowLocal(str),
+    Turn(str,str,bool), TurnAll(str,bool), Compact(str,str,bool), Reset(str), AddModel(str), Remove(str,str),
+    UseProvider(str), UseModel(str), Routing(str), Prefer(str), Allow(str),
+}
+
+priv const RUNTIME: str = "cowork/provider/runtime/status"
+priv const RUNTIME_GET: str = "cowork/provider/runtime/update"
+priv const STUDIO: str = "cowork/provider/lmstudio/local/status"
+priv const STUDIO_RUN: str = "cowork/provider/lmstudio/local/start"
+
+/// The requests whose answers come to [[State.models_result]].
+fn models_method(method: str) -> bool {
+    method is "cowork/provider/runtime/status" | "cowork/provider/runtime/update" | "cowork/provider/lmstudio/local/status" | "cowork/provider/lmstudio/local/start"
+        || method.starts_with("cowork/provider/model/") || method.starts_with("cowork/provider/customModel/")
+}
+
+/// Whether an answer to `method` is on its way.
+fn State.asking(s: State, method: str) -> bool {
+    for (_,p) in s.pending.entries_cloned() { if p.method == method { return true } }
+    false
+}
+
+/// The provider and model that a new chat gets.
+fn State.default_model(s: State) -> (str,str) {
+    if s.next_model != "" { (s.next_provider.clone(),s.next_model.clone()) } else { (s.defaults.provider.clone(),s.defaults.model.clone()) }
+}
+
+/// The models of a provider that pickers show, for a select.
+fn State.model_options(s: State, provider: str) -> Vec<(str,str)> {
+    let out: Vec<(str,str)> = []
+    for m in s.choices { if m.provider == provider { out.push((m.id.clone(),m.label.clone())) } }
+    out
+}
+
+/// Whether every needed field of a provider's form has something in it.
+fn State.config_ready(s: State, provider: str, m: SignIn) -> bool {
+    m.fields.any(|f| s.pages.text(config_form(provider,m.method,f)).trim() != "")
+        && !m.fields.any(|f| f.required && s.pages.text(config_form(provider,m.method,f)).trim() == "")
+}
+
+fn State.models_action(mut s: State, move a: ModelsAction) {
+    match move a {
+        .Refresh => { s.reload_models(""); s.check_runtime("codex-cli",true); s.check_runtime("antigravity-acp",true) }
+        .Reload(id) => s.reload_models(id)
+        .Open(id) => s.open_provider(if s.pages.models.open == id { "" } else { id })
+        .Show(id) => { s.pages.ask = .Nothing; s.open_provider(id) }
+        .Method(id) => { s.pages.models.method = move id; s.pages.wipe_secrets() }
+        .Manage(id) => { let _ = s.pages.form.remove("model search"); let _ = s.pages.form.remove("custom model"); s.pages.ask = .ModelList(move id) }
+        .SearchKeys => { s.pages.form.insert("tools tab","Search"); s.act(.Settings(.Tools)) }
+        .SaveKey(id,method) => {
+            let key = s.pages.text("secret key $id $method").trim()
+            if s.pending_auth || !s.may_use(id) { return }
+            if invalid_credential(key) { s.error = "A key is one line without control characters."; return }
+            s.pending_auth = s.issue("cowork/provider/auth/setApiKey",loose.object([("provider",loose.text(id)),("methodId",loose.text(method)),("apiKey",loose.text(key))]),"",id)
+        }
+        .SaveConfig(id,method) => s.save_provider_config(id,method)
+        .CopyKey(id,from) => {
+            if s.pending_auth || !s.may_use(id) { return }
+            s.pending_auth = s.issue("cowork/provider/auth/copyApiKey",loose.object([("provider",loose.text(id)),("sourceProvider",loose.text(from))]),"",id)
+        }
+        .SendCode => s.finish_sign_in(true)
+        .Disconnect(id) => {
+            if s.pending_auth { return }
+            s.pending_auth = s.issue("cowork/provider/auth/logout",loose.object([("provider",loose.text(id))]),"",id)
+        }
+        .CheckRuntime(id) => s.check_runtime(id,true)
+        .GetRuntime(id) => s.runtime_request(RUNTIME_GET,id,("force",loose.flag(true)))
+        .Studio => {
+            s.pages.options.no_studio = !s.pages.options.no_studio
+            s.list_choices()
+            s.effects.push(.Remember)
+        }
+        .CheckStudio => s.studio_request(STUDIO)
+        .StartStudio => s.studio_request(STUDIO_RUN)
+        .ShowLocal(id) => {
+            toggle_text(mut s.pages.options.hidden_models,id)
+            s.list_choices()
+            s.effects.push(.Remember)
+        }
+        .Turn(id,model,on) => s.turn_models(id,[move model],on)
+        .TurnAll(id,on) => {
+            let q = s.pages.text("model search")
+            let names: Vec<str> = []
+            for p in s.providers { if p.id == id { for m in p.offers { if m.on != on && search_hits(q,[m.id.clone(),m.name.clone()]) { names.push(m.id.clone()) } } } }
+            // The server takes 256 models at a time.
+            let at: u64 = 0
+            while at < names.len() { s.turn_models(id,names.slice(at,std.num.min(at+256,names.len())),on); at += 256 }
+        }
+        .Compact(id,model,on) => s.models_request("model/setCompaction",id,("model",loose.text(model)),("compaction",loose.text(if on { "auto" } else { "disabled" })))
+        .Reset(id) => s.ask("cowork/provider/model/resetEnabled",loose.object([("provider",loose.text(id))]),"")
+        .AddModel(id) => {
+            let name = s.pages.text("custom model").trim()
+            if name != "" { s.ask("cowork/provider/customModel/add",loose.object([("provider",loose.text(id)),("modelId",loose.text(name))]),"") }
+        }
+        .Remove(id,model) => s.ask("cowork/provider/customModel/delete",loose.object([("provider",loose.text(id)),("modelId",loose.text(model))]),"")
+        .UseProvider(id) => {
+            let usual = if s.provider_named(id) is .Some(p) { p.model.clone() } else { "" }
+            let list = s.model_options(id)
+            let model = if list.any(|x| x.0 == usual) { usual } else if list.is_empty() { "" } else { list[0].0.clone() }
+            if model == "" { s.error = "Turn on a model of ${s.provider_title(id)} first."; return }
+            s.use_default(id,model)
+        }
+        .UseModel(id) => { let (provider,_) = s.default_model(); s.use_default(provider,id) }
+        .Routing(id) => { let _ = s.save_config([("childModelRoutingMode",loose.text(id))]) }
+        .Prefer(id) => {
+            let (provider,_) = s.default_model()
+            let _ = s.save_config([("preferredChildModel",loose.text(id)),("preferredChildModelRef",loose.text("$provider:$id"))])
+        }
+        .Allow(id) => s.allow_child(id)
+    }
+}
+
+priv fn State.reload_models(mut s: State, id: str) {
+    if s.asking("cowork/provider/catalog/read") { return }
+    let p = std.json.object()
+    p.push("refresh",loose.flag(true))
+    if id != "" { p.push("provider",loose.text(id)) }
+    s.ask("cowork/provider/catalog/read",p.finish(),"")
+    s.ask("cowork/provider/status/refresh",loose.object([]),"")
+}
+
+priv fn State.open_provider(mut s: State, id: str) {
+    s.pages.wipe_secrets()
+    s.pages.reveal = ""
+    s.pages.models.method = ""
+    if !s.pending_auth { s.challenge = .None }
+    s.pages.models.open = id.clone()
+    if client_app(id) != "" && !s.pages.models.runtimes.contains(id) { s.check_runtime(id,false) }
+    if id == "lmstudio" && s.pages.models.studio.is_none() && !s.pages.options.no_studio { s.studio_request(STUDIO) }
+}
+
+/// Providers that need the user's leave in this window go through the page that explains what they do.
+priv fn State.may_use(mut s: State, id: str) -> bool {
+    if s.mode == .Main && s.server == "" && s.needs_provider_permission(id) { s.act(.Setup(.Providers)); return false }
+    true
+}
+
+priv fn State.save_provider_config(mut s: State, id: str, method: str) {
+    let .Some(m) = s.auth_method(id,method) else { return }
+    if s.pending_auth || !s.config_ready(id,m) || !s.may_use(id) { return }
+    let values = std.json.object()
+    for f in m.fields {
+        let value = s.pages.text(config_form(id,method,f)).trim()
+        if value == "" { continue }
+        if invalid_credential(value) { s.error = "${f.label} is one line without control characters."; return }
+        values.push(f.id,loose.text(value))
+    }
+    s.pending_auth = s.issue("cowork/provider/auth/setConfig",loose.object([("provider",loose.text(id)),("methodId",loose.text(method)),("values",values.finish())]),"",id)
+}
+
+/// Tells the server that the sign-in page is done, with the code it gave when there is one.
+/// Ways that need no code wait for the browser in this request, so they start it at once.
+fn State.finish_sign_in(mut s: State, asked: bool) {
+    let .Some(c) = s.challenge else { return }
+    let .Some(m) = s.auth_method(c.provider,c.method) else { return }
+    if s.pending_auth || m.api || (m.code && !asked) { return }
+    let p = std.json.object()
+    p.push("provider",loose.text(c.provider))
+    p.push("methodId",loose.text(c.method))
+    if m.code {
+        let code = s.pages.text("secret code ${c.provider}").trim()
+        if invalid_credential(code) { s.error = "Paste the code or the address of the page that opened."; return }
+        p.push("code",loose.text(code))
+    }
+    s.pending_auth = s.issue("cowork/provider/auth/callback",p.finish(),"",c.provider)
+}
+
+priv fn State.check_runtime(mut s: State, id: str, latest: bool) { s.runtime_request(RUNTIME,id,("checkLatest",loose.flag(latest))) }
+
+priv fn State.runtime_request(mut s: State, method: str, id: str, more: (str,std.json.Value)) {
+    let r = s.pages.models.runtimes.get_cloned(id) ?? Runtime {}
+    if r.busy || s.link != .Open || !s.providers.any(|p| p.id == id) { return }
+    r.busy = s.issue(method,loose.object([("provider",loose.text(id)),more.clone()]),"",id)
+    s.pages.models.runtimes.insert(id.clone(),move r)
+}
+
+priv fn State.studio_request(mut s: State, method: str) {
+    let url = s.pages.text("studio url").trim()
+    s.ask(method,if url == "" { loose.object([]) } else { loose.object([("baseUrl",loose.text(url))]) },"")
+}
+
+priv fn State.models_request(mut s: State, method: str, id: str, a: (str,std.json.Value), b: (str,std.json.Value)) {
+    s.ask("cowork/provider/$method",loose.object([("provider",loose.text(id)),a.clone(),b.clone()]),"")
+}
+
+/// Shows the change at once. The answer has the whole catalog, and a failure reads it again.
+priv fn State.turn_models(mut s: State, id: str, names: Vec<str>, on: bool) {
+    let list: Vec<std.json.Value> = []
+    for n in names { list.push(loose.object([("id",loose.text(n)),("enabled",loose.flag(on))])) }
+    if !s.issue("cowork/provider/model/setEnabled",loose.object([("provider",loose.text(id)),("models",loose.list(list))]),"","") { return }
+    for p in mut s.providers { if p.id == id { for m in mut p.offers { if names.contains(m.id) { m.on = on } } } }
+    s.list_choices()
+}
+
+/// Makes a model the one of new chats, here and in the settings of the folder.
+fn State.use_default(mut s: State, provider: str, model: str) {
+    let config = std.json.object()
+    // A subagent that follows the chat stays with its provider.
+    if s.defaults.text("childModelRoutingMode") != "cross-provider-allowlist" && (s.defaults.provider != provider || s.defaults.text("preferredChildModel") is "") {
+        config.push("preferredChildModel",loose.text(model))
+        config.push("preferredChildModelRef",loose.text("$provider:$model"))
+    }
+    if !s.save_defaults(loose.object([("provider",loose.text(provider)),("model",loose.text(model)),("config",config.finish())])) { return }
+    s.next_provider = provider.clone()
+    s.next_model = model.clone()
+    s.for_next_chat()
+    s.effects.push(.Remember)
+}
+
+priv fn State.allow_child(mut s: State, id: str) {
+    let next: Vec<str> = []
+    let had = false
+    for x in strings(s.defaults.config,"allowedChildModelRefs",512) { if x == id { had = true } else { next.push(x.clone()) } }
+    if !had { next.push(id.clone()) }
+    if next.is_empty() { s.error = "Keep at least one model for subagents."; return }
+    let preferred = s.defaults.text("preferredChildModelRef")
+    let _ = s.save_config([("allowedChildModelRefs",loose.list(texts(next))),("preferredChildModelRef",loose.text(if next.contains(preferred) { preferred } else { next[0].clone() }))])
+}
+
+fn State.models_failed(mut s: State, r: Pending, reason: str) {
+    if r.method == RUNTIME || r.method == RUNTIME_GET {
+        let t = s.pages.models.runtimes.get_cloned(r.value) ?? Runtime {}
+        t.busy = false
+        t.message = shorten(reason,300)
+        s.pages.models.runtimes.insert(r.value.clone(),move t)
+        return
+    }
+    if r.method == STUDIO || r.method == STUDIO_RUN { s.pages.models.studio = .Some(StudioReport { installed: true, running: false, message: shorten(reason,300) }); return }
+    s.error = shorten(reason,300)
+    s.study_models()
+}
+
+fn State.models_result(mut s: State, r: Pending, reply: std.json.Value) {
+    let event = get(reply,"event")
+    let status = if get(event,"status") is .Object { .. } { get(event,"status") } else if get(reply,"status") is .Object { .. } { get(reply,"status") } else { reply }
+    if r.method == RUNTIME || r.method == RUNTIME_GET {
+        let t = Runtime {
+            source: shorten(string(status,"source"),40), version: shorten(string(status,"version"),80), command: shorten(string(status,"command"),1024),
+            latest: shorten(string(status,"latestVersion"),80), message: shorten(string(status,"message"),400), known: true,
+        }
+        if t.source == "" && get(status,"available").as_bool() == .Some(true) { t.source = "system" }
+        s.pages.models.runtimes.insert(r.value.clone(),move t)
+        if r.method == RUNTIME_GET { s.study_models() }
+        return
+    }
+    if r.method == STUDIO || r.method == STUDIO_RUN {
+        let running = get(status,"running").as_bool() ?? false
+        s.pages.models.studio = .Some(StudioReport { installed: get(status,"installed").as_bool() ?? true, running, url: shorten(string(status,"baseUrl"),300), message: shorten(string(status,"message"),400) })
+        if running { s.reload_models("lmstudio") }
+        return
+    }
+    if r.method == "cowork/provider/customModel/add" { let _ = s.pages.form.remove("custom model") }
+    s.models(event)
+}
+
+/// The state of a runtime in a word and a line about it. `account` is the app that holds the account.
+fn Runtime.words(r: Runtime, id: str, account: str) -> (str,str) {
+    if r.busy { return ("Checking…","Checking the runtime…") }
+    let word = match r.source { "system" => "System", "managed" => "Downloaded", "override" => "Override", _ => if id == "codex-cli" && r.known { "Not installed" } else if id is "antigravity-acp" | "codex-cli" && !r.known { "Not checked" } else { "Not downloaded" } }
+    if r.message != "" { return (word,r.message.clone()) }
+    if !r.known || r.source is "" | "missing" {
+        return (word,match id {
+            "codex-cli" => "Connects to your installed Codex CLI (codex app-server). Check runtime to inspect it.",
+            "claude-sdk" => "Downloads and SHA-256 verifies the pinned Claude Code SDK runtime on demand.",
+            _ => "Uses a compatible installed agy (>= 1.5.0) when present. Check to inspect it.",
+        })
+    }
+    let parts: Vec<str> = []
+    if r.command != "" { parts.push(r.command.clone()) }
+    if r.latest != "" { parts.push(if r.latest == r.version { "Up to date" } else { "Update ${r.latest} available" }) }
+    if account != "" { parts.push("Account managed in $account") }
+    (word,std.text.join(parts," · "))
+}
+
+test "a key goes out once, leaves no copy behind, and models change at once" {
+    let s = State { link: .Open, root: "/Example", server: "mine" }
+    s.signin_methods(std.json.Value.parse(r#"{"methods":{"openai":[{"id":"api_key","label":"API key","type":"api"}],"bedrock":[{"id":"aws","label":"Keys","type":"api","fields":[{"id":"accessKeyId","label":"Access key"},{"id":"secret","label":"Secret","kind":"password","secret":true}]}]}}"#)?)
+    s.models(std.json.Value.parse(r#"{"all":[{"id":"openai","name":"OpenAI","defaultModel":"a","models":[{"id":"a","displayName":"A"},{"id":"b","displayName":"B"},{"id":"c","displayName":"C","enabled":false}]}],"connected":["openai"],"default":{}}"#)?)
+    s.act(.Set(.Models(.Open("openai"))))
+    s.act(.Set(.Type { name: "secret key openai api_key", value: "sk-example" }))
+    s.act(.Set(.Models(.SaveKey("openai","api_key"))))
+    assert s.pending_auth
+    let .Some(.Send(frame)) = s.effects.get_cloned(0) else { assert false; return }
+    assert frame.contains("sk-example")
+    for (_,p) in s.pending.entries_cloned() { assert p.value == "openai" }
+    s.auth_result(std.json.Value.parse(r#"{"type":"provider_auth_result","provider":"openai","ok":true}"#)?,"openai")
+    assert s.pages.text("secret key openai api_key") == ""
+
+    assert s.choices.len() == 2
+    s.act(.Set(.Type { name: "model search", value: "b" }))
+    s.act(.Set(.Models(.TurnAll("openai",false))))
+    assert s.choices.len() == 1 && s.choices[0].id == "a"
+    s.act(.Set(.Models(.UseProvider("openai"))))
+    assert s.default_model() == ("openai","a") && s.defaults.text("preferredChildModelRef") == "openai:a"
+
+    // Every needed field has to have something.
+    let .Some(m) = s.auth_method("bedrock","aws") else { assert false; return }
+    s.act(.Set(.Type { name: "config bedrock aws accessKeyId", value: "AK" }))
+    assert !s.config_ready("bedrock",m)
+    s.act(.Set(.Type { name: "secret config bedrock aws secret", value: "x" }))
+    assert s.config_ready("bedrock",m)
+    s.act(.Set(.Models(.Open("bedrock"))))
+    assert s.pages.text("secret config bedrock aws secret") == ""
+}

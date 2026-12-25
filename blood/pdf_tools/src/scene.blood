@@ -5,15 +5,21 @@ namespace pdf_tools
 const MAX_TEXT: u64 = 8 * 1024 * 1024
 const MAX_RUNS: u64 = 60000
 const MAX_PAINT: u64 = 50000
+const MAX_CLIPS: u64 = 20000
 
 struct Run {
     text: str, font: str, face: u64, size: f64, rect: Box, matrix: Matrix, advance: f64,
     lo: u64, hi: u64, start: u64, end: u64,
     color: drawing.Color, hidden: bool, form: bool, simple: bool,
+    letters: Vec<Letter> = [],
+    /// The size of the font before the matrix, and how much wider than usual the text is.
+    em: f64 = 0.0, stretch: f64 = 1.0,
 }
 
 struct ImageUse {
     slot: u64, name: str, matrix: Matrix, rect: Box, start: u64, end: u64, form: bool,
+    /// What a picture is drawn with that only says where.
+    color: drawing.Color,
 }
 
 struct VectorMark { path: drawing.Path, fill: Option<drawing.Color>, pen: Option<drawing.Stroke>, even: bool }
@@ -27,12 +33,20 @@ struct Scene {
     faces: Vec<Typeface> = [Typeface {}],
     known: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>(),
     uncertain: bool = false,
+    /// The parts of the page that steps are limited to, each inside of another one, and which one each step has. 0 is all of the page.
+    clips: Vec<Clip> = [], limits: Vec<u64> = [],
 }
+
+struct Clip { path: drawing.Path, within: u64 }
 
 struct Graphics {
     matrix: Matrix, font: u64 = 0, size: f64 = 12.0, leading: f64 = 0.0, rise: f64 = 0.0, scale: f64 = 1.0,
     mode: u64 = 0, word: f64 = 0.0, tracking: f64 = 0.0,
     fill: drawing.Color = drawing.BLACK, stroke: drawing.Color = drawing.BLACK, width: f64 = 1.0,
+    cap: drawing.LineCap = .Butt, join: drawing.LineJoin = .Miter, dash: Vec<f64> = [],
+    clip: u64 = 0,
+    /// The full color when a number says how much there is of one ink.
+    fill_ink: Option<drawing.Color> = .None, stroke_ink: Option<drawing.Color> = .None,
 }
 
 struct Interpreter {
@@ -109,13 +123,14 @@ fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut p
     let font = page.faces[state.font]
     let b = std.bytes.Bytes.new()
     let advance: f64 = 0.0
+    let letters: Vec<Letter> = []
     let chars_left = page.room
     let prepared = op.word == "TJ" || op.word == "Tj"
     let start = if op.word == "\"" && args.len >= 3 { 2u64 } else { 0u64 }
     if op.word == "'" || op.word == "\"" { m.next_line(0.0, -state.leading)? }
     for i in start..args.len {
         let arg = args[i]
-        if arg.kind == .Bytes { font.letters(arg.bytes, mut b, mut advance, mut chars_left)? }
+        if arg.kind == .Bytes { font.letters(arg.bytes, mut b, mut advance, mut chars_left, mut letters)? }
         else if op.word == "TJ" && arg.kind == .Number {
             advance -= arg.number
             if arg.number < -225.0 && b.len() > 0 && b.view_of()[b.len() - 1] != ' ' { b.push_byte(' ') }
@@ -126,9 +141,14 @@ fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut p
     if page.runs.len() >= MAX_RUNS || text.len() > page.room { fail tool_core.error(TOO_BIG) }
     page.room -= text.len()
     let words: f64 = 0.0
-    for c in text.chars() { if c == ' ' { words += 1.0 } }
     let size = state.size
-    let dist = (advance * size / 1000.0 + (page.room + text.len() - chars_left).to_f64() * state.tracking + words * state.word) * state.scale
+    let count: f64 = 0.0
+    for letter in mut letters {
+        letter.x = (letter.x * size / 1000.0 + count * state.tracking + words * state.word) * state.scale
+        count += 1.0
+        if letter.code == ' ' && font.step == 1 { words += 1.0 }
+    }
+    let dist = (advance * size / 1000.0 + count * state.tracking + words * state.word) * state.scale
     if !drawing.is_finite(dist) || std.f64.abs(dist) > 1e8 { fail tool_core.error("PDF line extends past the drawing limit.") }
     let t = m.text.shift(0.0, state.rise)?.then(state.matrix)?
     let r = t.box(area([0.0, -size * 0.22, dist, 0.81 * size]))
@@ -141,26 +161,41 @@ fn Interpreter.show_text(mut m: Interpreter, args: [Operand], op: Operand, mut p
     let lo = page.text.len()
     page.text.push(text)
     let hi = page.text.len()
-    let simple = !font.composite && font.unicode.is_empty() && prepared && text.is_ascii() && state.tracking == 0.0 && state.word == 0.0
-    page.steps.push(.Text(page.runs.len()))
+    let simple = !font.composite && !font.has_map && prepared && text.is_ascii() && state.tracking == 0.0 && state.word == 0.0
+    page.step(.Text(page.runs.len()), state.clip)
     page.runs.push(Run {
         text, font: font.base.clone(), face: state.font, size: outer, rect: r, matrix: t,
         advance: dist, lo, hi, start: m.start, end: op.end, color: state.fill,
         hidden: state.mode == 3 || state.mode == 7, form: m.depth != 0, simple,
+        letters, em: size, stretch: state.scale,
     })
     m.text = m.text.shift(dist, 0.0)?
 }
 
 fn Interpreter.paint(mut m: Interpreter, op: str, mut p: Scene) {
+    // A path that limits the later steps doesn't limit its own one.
+    let clip = m.state.clip
+    if std.mem.take(mut m.pending_clip) && !m.path.is_empty() && p.clips.len() < MAX_CLIPS {
+        p.clips.push(Clip { path: m.path.clone(), within: clip })
+        m.state.clip = p.clips.len()
+    }
     if m.path.is_empty() { return }
     if op == "n" { m.path = drawing.Path {}; return }
     if op == "s" || op == "b" || op == "b*" { m.path.close() }
     let fill: Option<drawing.Color> = if op == "S" || op == "s" { .None } else { .Some(m.state.fill) }
     let pen: Option<drawing.Stroke> = if op == "f" || op == "F" || op == "f*" { .None } else {
-        .Some(drawing.Stroke { color: m.state.stroke, width: std.f64.clamp(m.state.width, 0.1, 1000.0) })
+        let t = m.state.matrix
+        let k = std.f64.sqrt(std.f64.abs(t.a * t.d - t.b * t.c))
+        let dash = [std.f64.clamp(x * k, 0.0, 10000.0) for x in m.state.dash]
+        .Some(drawing.Stroke { color: m.state.stroke, width: std.f64.clamp(m.state.width * k, 0.1, 1000.0), dash, cap: m.state.cap, join: m.state.join })
     }
     let path = std.mem.replace(mut m.path, drawing.Path {})
-    p.steps.push(.Shape(VectorMark { path, fill, pen, even: op.ends_with("*") }))
+    p.step(.Shape(VectorMark { path, fill, pen, even: op.ends_with("*") }), clip)
+}
+
+fn Scene.step(mut s: Scene, move step: Step, clip: u64) {
+    s.steps.push(move step)
+    s.limits.push(clip)
 }
 
 fn argument(args: [Operand], from_end: u64) -> f64 {
@@ -209,9 +244,33 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
         "Tw" => m.state.word = y,
         "Tc" => m.state.tracking = y,
         "Tj" | "TJ" | "'" | "\"" => m.show_text(args, op, mut page)?,
-        "g" | "rg" | "k" | "sc" | "scn" => m.state.fill = ink(args, args.len),
-        "G" | "RG" | "K" | "SC" | "SCN" => m.state.stroke = ink(args, args.len),
+        "g" | "rg" | "k" | "sc" | "scn" => {
+            if word is "g" | "rg" | "k" { m.state.fill_ink = .None }
+            m.state.fill = d.color_of(m.resources, args, m.state.fill_ink).with_alpha(m.state.fill.a.to_f64() / 255.0)
+        },
+        "G" | "RG" | "K" | "SC" | "SCN" => {
+            if word is "G" | "RG" | "K" { m.state.stroke_ink = .None }
+            m.state.stroke = d.color_of(m.resources, args, m.state.stroke_ink).with_alpha(m.state.stroke.a.to_f64() / 255.0)
+        },
         "w" => m.state.width = y,
+        "J" => { page.uncertain = true; m.state.cap = if y == 1.0 { .Round } else if y == 2.0 { .Square } else { .Butt } },
+        "j" => { page.uncertain = true; m.state.join = if y == 1.0 { .Round } else if y == 2.0 { .Bevel } else { .Miter } },
+        "d" => {
+            page.uncertain = true
+            let dash = [v.number for v in args if v.kind == .Number]
+            if !dash.is_empty() { let _ = dash.pop() ?? 0.0 }
+            let total: f64 = 0.0
+            for v in dash { total += v }
+            m.state.dash = if total > 0.0 && dash.len() <= 32 { move dash } else { [] }
+        },
+        "W" | "W*" => { page.uncertain = true; m.pending_clip = true },
+        "cs" | "CS" => if args.len > 0 {
+            // A new color space starts with black, or with all of its ink.
+            let full = d.ink_of(m.resources, args[args.len - 1].word)
+            let first = full ?? drawing.BLACK
+            if word == "cs" { m.state.fill_ink = full; m.state.fill = first.with_alpha(m.state.fill.a.to_f64() / 255.0) }
+            else { m.state.stroke_ink = full; m.state.stroke = first.with_alpha(m.state.stroke.a.to_f64() / 255.0) }
+        },
         "m" | "l" => {
             let pt = t.point(x, y)
             if word == "m" { m.path.move_to(pt.x, pt.y) } else { m.path.line_to(pt.x, pt.y) }
@@ -238,8 +297,8 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
             if id == 0 { fail tool_core.error("No /$label in PDF page resources.") }
             if d.tag(id, "Subtype") == "Image" {
                 let r = t.box(area([0.0, 0.0, 1.0, 1.0]))
-                page.steps.push(.Picture(page.images.len()))
-                page.images.push(ImageUse { slot: id, name: label.clone(), rect: r, matrix: t, start: m.start, end: op.end, form: m.depth != 0 })
+                page.step(.Picture(page.images.len()), m.state.clip)
+                page.images.push(ImageUse { slot: id, name: label.clone(), rect: r, matrix: t, start: m.start, end: op.end, form: m.depth != 0, color: m.state.fill })
             } else if d.tag(id, "Subtype") == "Form" {
                 let transform = d.transform(id).then(t)?
                 let own = d.get(id, "Resources")
@@ -249,7 +308,14 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
                 child.scan(data, mut d, mut page)?
             } else { page.uncertain = true }
         },
-        "BDC" | "BMC" | "EMC" | "ET" | "CS" | "cs" | "ri" | "i" | "BX" | "EX" => {},
+        "BDC" | "BMC" | "EMC" | "ET" | "ri" | "i" | "BX" | "EX" => {},
+        "sh" => {
+            page.uncertain = true
+            if args.len > 0 && m.state.clip > 0 {
+                let c = d.shade(d.get(d.get(m.resources, "Shading"), args[args.len - 1].word)).with_alpha(m.state.fill.a.to_f64() / 255.0)
+                page.step(.Shape(VectorMark { path: page.clips[m.state.clip - 1].path.clone(), fill: .Some(c), pen: .None, even: false }), m.state.clip)
+            }
+        },
         "gs" => {
             if args.len == 1 {
                 let id = d.get(d.get(m.resources, "ExtGState"), args[0].word)
@@ -260,6 +326,47 @@ fn Interpreter.apply(mut m: Interpreter, op: Operand, args: [Operand], mut d: Bo
         _ => page.uncertain = true,
     }
 }
+
+/// The color of an ink at its full strength, for a color space that says how much there is of one.
+fn Book.ink_of(d: Book, resources: u64, name: str) -> Option<drawing.Color> {
+    let space = d.objects[d.get(d.get(resources, "ColorSpace"), name)].values.view_of()
+    if space.len < 4 || !one_of(d.name_of(space[0]), ["Separation", "DeviceN"]) { return .None }
+    .Some(d.end_color(space[3], "C1") ?? drawing.BLACK)
+}
+
+/// A color at an end of a function between two of them.
+fn Book.end_color(d: Book, function: u64, key: str) -> Option<drawing.Color> {
+    let part = function
+    let parts = d.items(function, "Functions")
+    if parts.len > 0 { part = parts[if key == "C0" { 0 } else { parts.len - 1 }] }
+    let c = [d.number(id, 0.0) for id in d.items(part, key)]
+    match c.len() {
+        1 => .Some(rgb(c[0], c[0], c[0]))
+        3 => .Some(rgb(c[0], c[1], c[2]))
+        4 => .Some(rgb((1.0 - c[0]) * (1.0 - c[3]), (1.0 - c[1]) * (1.0 - c[3]), (1.0 - c[2]) * (1.0 - c[3])))
+        _ => .None
+    }
+}
+
+/// One color for what changes over its area, between those at its ends.
+fn Book.shade(d: Book, shading: u64) -> drawing.Color {
+    let function = d.get(shading, "Function")
+    let (.Some(a), .Some(b)) = (d.end_color(function, "C0"), d.end_color(function, "C1")) else { return drawing.Color.rgb(200, 200, 200) }
+    drawing.Color.rgb(half(a.r, b.r), half(a.g, b.g), half(a.b, b.b))
+}
+
+fn half(a: u8, b: u8) -> u8 { ((a.to_u64() + b.to_u64()) / 2).to_u8() }
+
+fn Book.color_of(d: Book, resources: u64, args: [Operand], full: Option<drawing.Color>) -> drawing.Color {
+    if args.len > 0 && args[args.len - 1].kind == .Name {
+        return d.shade(d.get(d.get(d.get(resources, "Pattern"), args[args.len - 1].word), "Shading"))
+    }
+    let .Some(c) = full else { return ink(args, args.len) }
+    let much = std.f64.clamp(argument(args, 1), 0.0, 1.0)
+    rgb(faded(c.r, much), faded(c.g, much), faded(c.b, much))
+}
+
+fn faded(part: u8, much: f64) -> f64 { 1.0 - much * (1.0 - part.to_f64() / 255.0) }
 
 fn Interpreter.scan(mut m: Interpreter, data: [u8], mut d: Book, mut page: Scene) fails { tool_core.Error } {
     if m.depth > 12 { fail tool_core.error("PDF form nesting limit reached.") }
@@ -276,7 +383,10 @@ fn Interpreter.scan(mut m: Interpreter, data: [u8], mut d: Book, mut page: Scene
             if arg.word == "BI" {
                 if !args.is_empty() { fail tool_core.error("Unexpected arguments before inline image.") }
                 m.inline_picture(data, mut i, mut d, mut page)?
-            } else { m.apply(arg, args, mut d, mut page)? }
+            } else {
+                let done = try m.apply(arg, args, mut d, mut page)
+                if !d.lenient { done? }
+            }
             args.clear()
         } else {
             if args.len() >= 65536 { fail tool_core.error(TOO_BIG) }

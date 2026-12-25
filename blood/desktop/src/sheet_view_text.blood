@@ -7,7 +7,7 @@ const MAX_PANE_HISTORY: u64 = 16*1024*1024
 
 struct PaneStep { text: str, anchor: u64, caret: u64 }
 
-struct TextPane {
+struct EditPane {
     text: str = "",
     anchor: u64 = 0,
     caret: u64 = 0,
@@ -95,7 +95,7 @@ fn PaneRoom.rows_of(r: PaneRoom, text: str, first: u64, count: u64) -> Vec<(u64,
 /// The row with a byte, and its number.
 fn PaneRoom.row_at(r: PaneRoom, text: str, at: u64) -> ((u64,u64),u64) {
     let line = line_around(text,at)
-    if r.wrap <= 0.0 { return (line,line_number(text,at)) }
+    if r.wrap <= 0.0 { return (line,line_at(text,at)) }
     let row: u64 = 0
     let from: u64 = 0
     while true {
@@ -123,10 +123,10 @@ fn PaneRoom.byte_near(r: PaneRoom, text: str, row: (u64,u64), x: f32) -> u64 {
     row.1
 }
 
-fn TextPane.from(p: TextPane) -> u64 { std.num.min(p.anchor,p.caret) }
-fn TextPane.to(p: TextPane) -> u64 { std.num.max(p.anchor,p.caret) }
+fn EditPane.from(p: EditPane) -> u64 { std.num.min(p.anchor,p.caret) }
+fn EditPane.to(p: EditPane) -> u64 { std.num.max(p.anchor,p.caret) }
 
-fn TextPane.set(mut p: TextPane, text: str) {
+fn EditPane.set(mut p: EditPane, text: str) {
     p.text = text.clone()
     p.anchor = 0
     p.caret = 0
@@ -135,13 +135,13 @@ fn TextPane.set(mut p: TextPane, text: str) {
     p.typing = false
 }
 
-fn TextPane.select(mut p: TextPane, from: u64, to: u64) {
+fn EditPane.select(mut p: EditPane, from: u64, to: u64) {
     p.anchor = p.text.floor_char_boundary(std.num.min(from,p.text.len()))
     p.caret = p.text.floor_char_boundary(std.num.min(to,p.text.len()))
     p.goal = .None
 }
 
-fn TextPane.selected(p: TextPane) -> str { p.text[p.from()..p.to()].clone() }
+fn EditPane.selected(p: EditPane) -> str { p.text[p.from()..p.to()].clone() }
 
 /// Where the line with this byte starts and ends, without its break.
 fn line_around(text: str, at: u64) -> (u64,u64) {
@@ -152,15 +152,9 @@ fn line_around(text: str, at: u64) -> (u64,u64) {
     (from,to)
 }
 
-fn line_number(text: str, at: u64) -> u64 {
+fn line_at(text: str, at: u64) -> u64 {
     let n: u64 = 0
     for i in 0..at { if text.byte(i) == '\n' { n += 1 } }
-    n
-}
-
-fn chars_in(text: str) -> u64 {
-    let n: u64 = 0
-    for b in std.bytes.of_str(text) { if b & 0xc0 != 0x80 { n += 1 } }
     n
 }
 
@@ -179,23 +173,23 @@ priv fn next_char(text: str, at: u64) -> u64 {
 
 priv fn previous_char(text: str, at: u64) -> u64 { if at == 0 { 0 } else { text.floor_char_boundary(at-1) } }
 
-priv fn is_word(b: u8) -> bool { is_name_byte(b) && b != '.' && b != '$' }
+priv fn is_code_word(b: u8) -> bool { is_name_byte(b) && b != '.' && b != '$' }
 
-priv fn word_end(text: str, at: u64) -> u64 {
+priv fn word_ends(text: str, at: u64) -> u64 {
     let i = at
-    while i < text.len() && !is_word(text.byte(i)) { i += 1 }
-    while i < text.len() && is_word(text.byte(i)) { i += 1 }
+    while i < text.len() && !is_code_word(text.byte(i)) { i += 1 }
+    while i < text.len() && is_code_word(text.byte(i)) { i += 1 }
     i
 }
 
-priv fn word_start(text: str, at: u64) -> u64 {
+priv fn word_starts(text: str, at: u64) -> u64 {
     let i = at
-    while i > 0 && !is_word(text.byte(i-1)) { i -= 1 }
-    while i > 0 && is_word(text.byte(i-1)) { i -= 1 }
+    while i > 0 && !is_code_word(text.byte(i-1)) { i -= 1 }
+    while i > 0 && is_code_word(text.byte(i-1)) { i -= 1 }
     i
 }
 
-priv fn TextPane.keep(mut p: TextPane, typing: bool) {
+priv fn EditPane.keep(mut p: EditPane, typing: bool) {
     let joined = typing && p.typing && !p.undo.is_empty()
     p.typing = typing
     p.redo.clear()
@@ -208,7 +202,7 @@ priv fn TextPane.keep(mut p: TextPane, typing: bool) {
 }
 
 /// Puts text in place of what is selected.
-fn TextPane.insert(mut p: TextPane, text: str) {
+fn EditPane.insert(mut p: EditPane, text: str) {
     if p.read_only { return }
     let words = to_field(text)
     let letter = p.anchor == p.caret && chars_in(words) == 1 && words != "\n"
@@ -221,7 +215,7 @@ fn TextPane.insert(mut p: TextPane, text: str) {
     p.goal = .None
 }
 
-priv fn TextPane.step(mut p: TextPane, forward: bool) {
+priv fn EditPane.step(mut p: EditPane, forward: bool) {
     let step = if forward { p.redo.pop() ?? return } else { p.undo.pop() ?? return }
     let now = PaneStep { text: std.mem.replace(mut p.text,step.text.clone()), anchor: p.anchor, caret: p.caret }
     if forward { p.undo.push(move now) } else { p.redo.push(move now) }
@@ -230,14 +224,14 @@ priv fn TextPane.step(mut p: TextPane, forward: bool) {
     p.typing = false
 }
 
-priv fn TextPane.go(mut p: TextPane, to: u64, extend: bool) {
+priv fn EditPane.go(mut p: EditPane, to: u64, extend: bool) {
     p.caret = to
     if !extend { p.anchor = to }
     p.typing = false
 }
 
 /// Moves the caret by rows, and keeps to its column.
-priv fn TextPane.by_rows(mut p: TextPane, count: i64, extend: bool) {
+priv fn EditPane.by_rows(mut p: EditPane, count: i64, extend: bool) {
     let (here,row) = p.room.row_at(p.text,p.caret)
     let column = p.goal ?? chars_in(p.text[here.0..p.caret])
     let to = row.to_i64()+count
@@ -250,7 +244,7 @@ priv fn TextPane.by_rows(mut p: TextPane, count: i64, extend: bool) {
 }
 
 /// Moves the selected lines in or out by one step.
-priv fn TextPane.indent(mut p: TextPane, out: bool) {
+priv fn EditPane.indent(mut p: EditPane, out: bool) {
     let from = line_around(p.text,p.from()).0
     let last = if p.to() > p.from() && p.text.byte(p.to()-1) == '\n' { p.to()-1 } else { p.to() }
     let to = line_around(p.text,last).1
@@ -270,13 +264,13 @@ priv fn TextPane.indent(mut p: TextPane, out: bool) {
 }
 
 /// Does what a person did. Gives the text for the clipboard, if that was it.
-fn TextPane.act(mut p: TextPane, move what: PaneDo) -> str {
+fn EditPane.act(mut p: EditPane, move what: PaneDo) -> str {
     match move what {
         .Down { at, extend, clicks } => {
             p.go(at,extend)
             p.goal = .None
             p.held = true
-            if clicks == 2 { p.anchor = if at < p.text.len() && is_word(p.text.byte(at)) { word_start(p.text,at+1) } else { at }; p.caret = word_end(p.text,p.anchor) }
+            if clicks == 2 { p.anchor = if at < p.text.len() && is_code_word(p.text.byte(at)) { word_starts(p.text,at+1) } else { at }; p.caret = word_ends(p.text,p.anchor) }
             if clicks >= 3 { let line = line_around(p.text,at); p.anchor = line.0; p.caret = std.num.min(line.1+1,p.text.len()) }
         }
         .Move { at, room } => if p.held { p.caret = at; p.room = room; p.reveal() }
@@ -296,7 +290,7 @@ fn TextPane.act(mut p: TextPane, move what: PaneDo) -> str {
     ""
 }
 
-priv fn TextPane.widest(p: TextPane) -> f32 {
+priv fn EditPane.widest(p: EditPane) -> f32 {
     let most: u64 = 0
     let from: u64 = 0
     for i in 0..=p.text.len() { if i == p.text.len() || p.text.byte(i) == '\n' { most = std.num.max(most,i-from); from = i+1 } }
@@ -304,7 +298,7 @@ priv fn TextPane.widest(p: TextPane) -> f32 {
 }
 
 /// Scrolls as little as it takes to show the caret.
-fn TextPane.reveal(mut p: TextPane) {
+fn EditPane.reveal(mut p: EditPane) {
     let (row,number) = p.room.row_at(p.text,p.caret)
     let line = number.to_f32()
     if line < p.top { p.top = line }
@@ -315,14 +309,14 @@ fn TextPane.reveal(mut p: TextPane) {
     if column+1.0 > p.left+p.room.cols { p.left = std.num.max(column+5.0-p.room.cols,0.0) }
 }
 
-priv fn TextPane.key(mut p: TextPane, key: ui.KeyIn, mods: ui.Mods) {
+priv fn EditPane.key(mut p: EditPane, key: ui.KeyIn, mods: ui.Mods) {
     let command = mods.cmd || mods.ctrl
     let chosen = p.anchor != p.caret
     let line = line_around(p.text,p.caret)
     if !(key is .Up | .Down | .PageUp | .PageDown) { p.goal = .None }
     match key {
-        .Left => p.go(if command { line.0 } else if mods.opt { word_start(p.text,p.caret) } else if chosen && !mods.shift { p.from() } else { previous_char(p.text,p.caret) },mods.shift)
-        .Right => p.go(if command { line.1 } else if mods.opt { word_end(p.text,p.caret) } else if chosen && !mods.shift { p.to() } else { next_char(p.text,p.caret) },mods.shift)
+        .Left => p.go(if command { line.0 } else if mods.opt { word_starts(p.text,p.caret) } else if chosen && !mods.shift { p.from() } else { previous_char(p.text,p.caret) },mods.shift)
+        .Right => p.go(if command { line.1 } else if mods.opt { word_ends(p.text,p.caret) } else if chosen && !mods.shift { p.to() } else { next_char(p.text,p.caret) },mods.shift)
         .Up => if command { p.go(0,mods.shift) } else { p.by_rows(-1,mods.shift) }
         .Down => if command { p.go(p.text.len(),mods.shift) } else { p.by_rows(1,mods.shift) }
         .PageUp => p.by_rows(-p.room.rows.to_i64(),mods.shift)
@@ -330,7 +324,7 @@ priv fn TextPane.key(mut p: TextPane, key: ui.KeyIn, mods: ui.Mods) {
         .Home => p.go(if command { 0 } else { line.0 },mods.shift)
         .End => p.go(if command { p.text.len() } else { line.1 },mods.shift)
         .Backspace | .Delete => {
-            if !chosen { p.anchor = if key is .Delete { if mods.opt { word_end(p.text,p.caret) } else { next_char(p.text,p.caret) } } else if command { line.0 } else if mods.opt { word_start(p.text,p.caret) } else { previous_char(p.text,p.caret) } }
+            if !chosen { p.anchor = if key is .Delete { if mods.opt { word_ends(p.text,p.caret) } else { next_char(p.text,p.caret) } } else if command { line.0 } else if mods.opt { word_starts(p.text,p.caret) } else { previous_char(p.text,p.caret) } }
             if p.anchor != p.caret { p.insert("") }
         }
         .Enter => {

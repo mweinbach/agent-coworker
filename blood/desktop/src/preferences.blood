@@ -23,12 +23,14 @@ priv fn State.read_preferences(mut s: State, body: str) -> bool {
     if string(data,"format") != "desktop-1" { return false }
     s.persist_projects = get(data,"projectsEnabled").as_bool() ?? true
     s.auto_start = get(data,"autoStart").as_bool() ?? true
-    s.dark = get(data,"dark").as_bool() ?? true
+    s.pages.options = Options.read(get(data,"options"),get(data,"dark").as_bool() ?? true)
+    s.apply_look()
     s.contrast = get(data,"contrast").as_bool() ?? false
     for accent in ACCENTS { if string(data,"accent") == accent.id() { s.accent = accent } }
     s.notify = get(data,"notify").as_bool() ?? false
     s.tools = get(data,"tools").as_bool() ?? true
     s.trace = get(data,"trace").as_bool() ?? false
+    s.picker.restore(get(data,"efforts"))
     let provider = string(data,"provider")
     let model = string(data,"model")
     if provider.len() <= 128 && model.len() <= 256 && !provider.contains("\u{0}") && !model.contains("\u{0}") {
@@ -54,10 +56,10 @@ priv fn State.preference_body(s: State) -> str {
         for i in 0..std.num.min(MAX_PROJECTS,s.projects.len()) { paths.push(loose.text(s.projects[i])) }
     }
     loose.object([
-        ("setup",s.setup.saved()),("frame",s.chrome.saved()),("quickSpace",loose.text(s.chat_space_id)),
+        ("setup",s.setup.saved()),("frame",s.chrome.saved()),("options",s.pages.options.saved()),("quickSpace",loose.text(s.chat_space_id)),
         ("format",loose.text("desktop-1")), ("projectsEnabled",loose.flag(s.persist_projects)),
         ("projects",loose.list(paths)), ("dark",loose.flag(s.dark)), ("accent",loose.text(s.accent.id())), ("contrast",loose.flag(s.contrast)), ("tools",loose.flag(s.tools)),
-        ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)),
+        ("trace",loose.flag(s.trace)), ("model",loose.text(s.next_model)), ("provider",loose.text(s.next_provider)), ("efforts",s.picker.saved()),
         ("autoStart",loose.flag(s.auto_start)), ("notify",loose.flag(s.notify)),
     ]).encode()
 }
@@ -113,7 +115,8 @@ fn State.review_release(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
 }
 
 test "settings stay scoped, small and free of conversation or authentication data" {
-    let s = State { dark: false, tools: false, next_provider: "mock", next_model: "test", trace: true, accent: .KhakiSand, contrast: true }
+    let s = State { tools: false, next_provider: "mock", next_model: "test", trace: true, accent: .KhakiSand, contrast: true }
+    s.act(.Set(.Theme(.Light)))
     s.draft.set("Do not persist this private draft")
     s.answer.set("or this response")
     s.track_project("/home/example/Projects")
@@ -176,7 +179,7 @@ test "onboarding dismissal and completion survive launch even with an empty hist
         restored.prepare_project("/Unknown",false)
         assert restored.choosing_first_project && restored.root == "" && restored.screen == .Chat
         assert restored.setup.status == status
-        restored.act(.Settings(.General))
+        restored.act(.Navigate(.Settings))
         restored.act(.Navigate(.Onboarding))
         assert restored.screen == .Onboarding && restored.setup.step == 0 && restored.effects.len() == 1
         restored.act(.Setup(.Next))

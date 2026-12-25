@@ -31,7 +31,12 @@ struct Shots {
 
 struct PictureJob { key: str, what: PictureSource }
 
-enum PictureSource { File(Vec<u8>), Inline(str), Math { tex: str, display: bool, dark: bool } }
+enum PictureSource {
+    File(Vec<u8>), Inline(str), Math { tex: str, display: bool, dark: bool },
+    /// A checked SVG, and how large it wants to be.
+    Graphic { svg: str, width: f32, height: f32 },
+    Qr(str),
+}
 
 /// What came out of a [[PictureJob]]. Without pixels, the picture can't be shown.
 struct Drawn { key: str, image: Option<image.Image> = .None, width: f32 = 0.0, height: f32 = 0.0, base: f32 = 0.0 }
@@ -70,7 +75,7 @@ fn Shots.equation(t: Shots, tex: str, display: bool, dark: bool) -> Option<Shot>
 priv fn Shots.put(mut t: Shots, key: str, shot: Shot) { let _ = t.known.insert(key.clone(),shot) }
 
 /// Says that the page shows a picture. False when it is not known yet.
-priv fn Shots.touch(mut t: Shots, key: str) -> bool {
+fn Shots.touch(mut t: Shots, key: str) -> bool {
     let .Some(shot) = t.get(key) else { return false }
     if shot.used != t.clock { shot.used = t.clock; t.put(key,shot) }
     !(shot.stale && shot.state != .Asked)
@@ -205,6 +210,16 @@ priv fn Shots.release(mut t: Shots, shot: Shot) {
 
 fn Shots.receive(mut t: Shots, move drawn: Vec<Drawn>) {
     t.busy = false
+    t.take(move drawn)
+}
+
+/// Pictures that came without being asked for one by one.
+fn Shots.add(mut t: Shots, move drawn: Vec<Drawn>) {
+    for d in drawn { if t.get(d.key).is_none() { t.put(d.key,Shot { used: t.clock }) } }
+    t.take(move drawn)
+}
+
+priv fn Shots.take(mut t: Shots, move drawn: Vec<Drawn>) {
     for d in move drawn {
         let Drawn { key, image, width, height, base } = move d
         let .Some(old) = t.get(key) else { continue }
@@ -294,6 +309,10 @@ fn draw_pictures(move jobs: Vec<PictureJob>, mut kit: PictureFonts) -> Vec<Drawn
                 .File(bytes) => read_picture(bytes.view_of(),mut fonts)
                 .Inline(src) => if inline_bytes(src) is .Some(bytes) { read_picture(bytes.view_of(),mut fonts) } else { .None }
                 .Math { tex, display, dark } => draw_equation(mut fonts,tex,display,dark)
+                .Graphic { svg, width, height } => if read_picture(std.bytes.of_str(svg).view_of(),mut fonts) is .Some(d) { .Some(Drawn { key: "", image: d.image, width, height }) } else { .None }
+                .Qr(text) => if qr_pixels(text,1) is .Some((pixels,side)) {
+                    .Some(Drawn { key: "", image: .Some(image.Image { w: side.to_u32(), h: side.to_u32(), pixels }), width: side.to_f32(), height: side.to_f32() })
+                } else { .None }
             }
             if move drawn is .Some(d) { d.key = move key; out.push(move d) } else { out.push(Drawn { key }) }
         }

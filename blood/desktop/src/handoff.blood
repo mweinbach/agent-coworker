@@ -16,7 +16,7 @@ struct Handoff {
 /// The page that compares the options, in place of the transcript of `thread`.
 struct Comparison { thread: str, handoff: Handoff, differences: bool = false }
 
-priv fn file_ref(v: std.json.Value) -> FileRef {
+fn file_ref(v: std.json.Value) -> FileRef {
     let path = words_at(v,"path",1024)
     while path.starts_with("./") { path = path[2..].clone() }
     let usable = project_attachment(path) && !path.contains(":") && !path.contains("\\")
@@ -56,7 +56,7 @@ fn State.open_comparison(mut s: State, key: RowKey, part: u64) {
     }
 }
 
-priv fn file_line(mut v: ui.View<Msg>, p: Paint, key: str, f: FileRef, named: bool) {
+fn file_line(mut v: ui.View<Msg>, p: Paint, key: str, f: FileRef, named: bool) {
     let name = if f.label != "" && !named { f.label.clone() } else if f.path != "" { f.path.clone() } else { "File reference" }
     let below = if f.path == "" { "Preview unavailable: expected a workspace-relative file path." } else if name != f.path { f.path.clone() } else { "" }
     let style = v.style(ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 8.0 })
@@ -78,7 +78,7 @@ priv fn label(mut v: ui.View<Msg>, key: str, p: Paint, words: str) {
     passage(mut v,key,words,Type { size: 13.0, height: 18.0, face: ui.FACE_MEDIUM, ink: p.dim })
 }
 
-fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, how: Prose, at: u64) {
+fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, width: f32, open: Msg) {
     let style = card_style(mut v,p)
     let q = p.on(p.panel)
     let full = h.options.is_some() && !h.rows.is_empty()
@@ -100,7 +100,7 @@ fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, how: Prose, at: u64) 
                     passage(mut v,"options","$left vs. $right",Type { face: ui.FACE_SEMIBOLD, ..q.body() })
                     passage(mut v,"count","${h.rows.len()} ${if h.rows.len() == 1 { "criterion" } else { "criteria" }}",Type { size: 12.0, height: 16.0, ink: q.dim })
                 }
-                action(mut v,q,"open-comparison","Open comparison",.Primary,.Chat(.Compare { key: how.key.clone(), part: at }))
+                action(mut v,q,"open-comparison","Open comparison",.Primary,open.clone())
             }
             return
         }
@@ -115,7 +115,7 @@ fn handoff_card(mut v: ui.View<Msg>, p: Paint, h: Handoff, how: Prose, at: u64) 
             v.col("comparison",ui.Box { gap: 4.0 }) { mut v =>
                 label(mut v,"label",q,"Comparison")
                 if h.options.is_none() { passage(mut v,"missing","Comparison unavailable: two option names are needed.",Type { size: 12.0, height: 16.0, ink: q.dim }) }
-                else { criteria_table(mut v,q,h,false,how.width-34.0) }
+                else { criteria_table(mut v,q,h,false,width-34.0) }
             }
         }
         if !h.sources.is_empty() {

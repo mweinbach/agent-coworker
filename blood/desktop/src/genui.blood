@@ -1,0 +1,339 @@
+/// The programs in the `ui` blocks of a reply, drawn where they stand in the chat.
+///
+/// The worker of `jobs.blood` runs a program and `genui_read.blood` turns what it says into a tree of [[Node]]s. A
+/// program has a clock and nothing else. A press runs it again with the state that it had, and only the handlers of that
+/// run can be called. `genui_view.blood` draws the tree.
+namespace desktop
+
+/// A block of the chat with its program.
+struct Live {
+    key: str,
+    source: str = "",
+    /// Its fence is closed.
+    done: bool = false,
+    /// The program or the colours changed since it ran.
+    stale: bool = true,
+    look: Option<(bool,Accent,bool)> = .None,
+    /// The run that goes on, or 0.
+    stamp: u64 = 0,
+    state: protocol.genui.UiStateSnapshot,
+    view: Option<Node> = .None,
+    empty: bool = false,
+    error: str = "",
+    /// What was pressed while it ran.
+    events: Vec<protocol.genui.UiEvent> = [],
+    /// Text in fields that the program has not answered yet.
+    typed: Vec<TypedText> = [],
+    /// The pictures and equations inside, for [[Shots]], and the graphics that came with the tree.
+    drawings: Vec<Block> = [],
+    graphics: Vec<str> = [],
+    explained: bool = false,
+    /// Someone pressed something in it, so its state is worth keeping.
+    touched: bool = false,
+    used: u64 = 0,
+}
+
+struct TypedText { field: str, text: str, was: str }
+
+struct LiveBlocks {
+    blocks: Vec<Live> = [],
+    /// Blocks that were used and are no longer among `blocks`, with only their state.
+    kept: Vec<Live> = [],
+    clock: u64 = 0,
+}
+
+priv const LIVE_BLOCKS: u64 = 24
+priv const KEPT_STATES: u64 = 256
+priv const LIVE_EVENTS: u64 = 16
+
+/// What the worker needs for a run. `known` are the graphics that need no new picture.
+struct LiveRun {
+    source: str, done: bool, theme: protocol.genui.UiTheme, state: protocol.genui.UiStateSnapshot,
+    events: Vec<protocol.genui.UiEvent> = [], known: Vec<str> = [],
+}
+
+/// What it gives back.
+struct Rendered { view: Node, state: protocol.genui.UiStateSnapshot, drawings: Vec<Block>, graphics: Vec<str>, drawn: Vec<Drawn>, empty: bool }
+
+enum LiveEdit {
+    Do { block: str, handler: str, payload: std.json.Value },
+    Type { block: str, field: TypedText, handler: str },
+    /// A button, with all that it does at once.
+    Press { block: str, press: Press },
+    Compare(str,u64), Expand(str,u64),
+    Explain(str), Fix(str),
+}
+
+struct Press { handler: str = "", copy: str = "", mark: str = "", prompt: str = "", sends: bool = false, link: str = "" }
+
+fn LiveBlocks.at(b: LiveBlocks, key: str) -> Option<u64> {
+    for i in 0..b.blocks.len() { if b.blocks[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn LiveBlocks.waits(b: LiveBlocks) -> bool { b.blocks.any({ one => one.stamp != 0 }) }
+
+/// The name of a block. It is the same while the reply streams and when the chat is read again.
+fn State.live_key(s: State, key: RowKey, at: u64) -> str { "${s.active}/${copy_name(key,.Some(at))}" }
+
+/// Runs the programs of the rows that show, when they are new or have something to do. One runs at a time.
+fn State.ask_live(mut s: State) {
+    if !(s.screen is .Chat) { return }
+    s.live.clock += 1
+    let shown = s.feed.list.shown()
+    for i in shown.first..std.num.min(shown.end,s.feed.rows.len()) {
+        if s.feed.rows[i].is_step() { continue }
+        let settled = s.feed.rows[i].blocks.len()
+        let all = settled+s.feed.rows[i].tail.len()
+        for part in 0..all {
+            let row = s.feed.rows[i]
+            let b = if part < settled { row.blocks[part].clone_if_program() } else { row.tail[part-settled].clone_if_program() }
+            let .Some(source) = b else { continue }
+            let open = part >= settled && part+1 == all && !row.finalized
+            let key = s.live_key(RowKey { index: i, gen: s.generation, turn: row.turn.clone(), item: row.item.clone() },part)
+            s.live.keep(key,source,!open)
+        }
+    }
+    let look = (s.dark,s.accent,s.contrast)
+    for i in 0..s.live.blocks.len() {
+        if s.live.blocks[i].used != s.live.clock { continue }
+        if s.live.blocks[i].look != .Some(look) { s.live.blocks[i].stale = true }
+        s.shots.need_blocks(s.live.blocks[i].drawings,512,s.dark)
+        for name in s.live.blocks[i].graphics { if !s.shots.touch(name) { s.live.blocks[i].stale = true } }
+    }
+    s.run_live()
+}
+
+/// Its program, when the block has one.
+priv fn Block.clone_if_program(b: Block) -> Option<str> { if b.kind == .Gen && b.report.is_none() && !b.body.trim_view().starts_with("{") { .Some(b.body.clone()) } else { .None } }
+
+/// Finds or makes a block and gives it its newest text.
+priv fn LiveBlocks.keep(mut b: LiveBlocks, key: str, source: str, done: bool) {
+    if b.at(key).is_none() {
+        let made = Live { key: key.clone(), state: protocol.genui.UiStateSnapshot.new() }
+        for i in 0..b.kept.len() { if b.kept[i].key == key { made = b.kept.remove(i) ?? made; break } }
+        made.used = b.clock
+        b.blocks.push(move made)
+        b.make_room()
+    }
+    let .Some(at) = b.at(key) else { return }
+    b.blocks[at].used = b.clock
+    b.blocks[at].take(source,done)
+}
+
+priv fn Live.take(mut b: Live, source: str, done: bool) {
+    if b.source == source && b.done == done { return }
+    // Another program under the same name starts afresh.
+    if b.source != "" && !source.starts_with(b.source) {
+        b.state = protocol.genui.UiStateSnapshot.new()
+        b.typed.clear()
+        b.events.clear()
+        if b.done { b.view = .None }
+    }
+    b.source = source.clone()
+    b.done = done
+    b.stale = true
+}
+
+/// Lets the blocks go that were off the page for longest, and keeps the state of those that someone used.
+priv fn LiveBlocks.make_room(mut b: LiveBlocks) {
+    while b.blocks.len() > LIVE_BLOCKS {
+        let oldest: u64 = 0
+        for i in 0..b.blocks.len() { if b.blocks[i].used < b.blocks[oldest].used { oldest = i } }
+        if b.blocks[oldest].used == b.clock { return }
+        let gone = b.blocks.remove(oldest) ?? return
+        if gone.touched { b.kept.push(Live { key: gone.key.clone(), source: gone.source.clone(), done: gone.done, state: gone.state.clone(), touched: true }) }
+    }
+    if b.kept.len() > KEPT_STATES { let _ = try b.kept.remove(0) }
+}
+
+/// Starts the next run. A press goes before new text.
+priv fn State.run_live(mut s: State) {
+    if s.live.waits() || s.work.len() >= 2 { return }
+    let next: Option<u64> = .None
+    for i in 0..s.live.blocks.len() {
+        let b = s.live.blocks[i]
+        if b.used != s.live.clock || b.source.trim_view().is_empty() { continue }
+        if !b.events.is_empty() { next = .Some(i); break }
+        if b.stale && next.is_none() { next = .Some(i) }
+    }
+    let .Some(i) = next else { return }
+    let known: Vec<str> = []
+    for name in s.live.blocks[i].graphics { if s.shots.get(name).is_some() { known.push(name.clone()) } }
+    s.serial += 1
+    let run = LiveRun {
+        source: s.live.blocks[i].source.clone(), done: s.live.blocks[i].done, theme: s.paint().ui_theme(),
+        state: s.live.blocks[i].state.clone(), events: std.mem.take(mut s.live.blocks[i].events), known,
+    }
+    s.live.blocks[i].stale = false
+    s.live.blocks[i].look = .Some((s.dark,s.accent,s.contrast))
+    s.live.blocks[i].stamp = s.serial
+    s.work.push(.Generate { stamp: s.serial, run })
+}
+
+fn State.got_live(mut s: State, stamp: u64, move result: Result<Rendered,FileError>) {
+    let at: Option<u64> = .None
+    for i in 0..s.live.blocks.len() { if s.live.blocks[i].stamp == stamp { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    s.live.blocks[i].stamp = 0
+    match move result {
+        .Err(e) => if s.live.blocks[i].done { s.live.blocks[i].error = shorten(e.message,600) }
+        .Ok(r) => {
+            let Rendered { view, state, drawings, graphics, drawn, empty } = move r
+            s.shots.add(move drawn)
+            s.live.blocks[i].settle(view)
+            s.live.blocks[i].view = .Some(move view)
+            s.live.blocks[i].state = move state
+            s.live.blocks[i].drawings = move drawings
+            s.live.blocks[i].graphics = move graphics
+            s.live.blocks[i].empty = empty
+            s.live.blocks[i].error = ""
+        }
+    }
+}
+
+/// The worker was busy, so it runs later.
+fn LiveBlocks.put_back(mut b: LiveBlocks, stamp: u64, move run: LiveRun) {
+    for i in 0..b.blocks.len() {
+        if b.blocks[i].stamp != stamp { continue }
+        let events = std.mem.take(mut run.events)
+        for later in std.mem.take(mut b.blocks[i].events) { events.push(later.clone()) }
+        b.blocks[i].stamp = 0
+        b.blocks[i].stale = true
+        b.blocks[i].events = move events
+        return
+    }
+}
+
+/// Forgets typed text once the program has answered it.
+priv fn Live.settle(mut b: Live, view: Node) {
+    if b.typed.is_empty() || !b.events.is_empty() { return }
+    b.typed.retain { t => view.field_value(t.field) == .Some(t.was.clone()) && t.text != t.was }
+}
+
+/// The value that the program gives the field.
+priv fn Node.field_value(n: Node, field: str) -> Option<str> {
+    if n.field() == field { return .Some(n.word(n.text_prop())) }
+    for child in n.children { if child.field_value(field) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// The name of a text field: its handler, or its place.
+fn Node.field(n: Node) -> str {
+    let handler = n.handler(if n.tag == "Table" { "onSearch" } else { "onChange" })
+    if handler == "" { "#${n.id}" } else { handler }
+}
+
+/// The text of a field: what was typed, or what the program says.
+fn Live.text(b: Live, n: Node) -> str {
+    let field = n.field()
+    for t in b.typed { if t.field == field { return t.text.clone() } }
+    n.word(n.text_prop())
+}
+
+fn Node.text_prop(n: Node) -> str { if n.tag == "Table" { "query" } else { "value" } }
+
+priv fn Live.send(mut b: Live, handler: str, payload: std.json.Value) {
+    if handler == "" { return }
+    b.touched = true
+    let n = b.events.len()
+    // Only the last of several values matters.
+    if n > 0 && b.events[n-1].handler == handler && (handler.ends_with(":onChange") || handler.ends_with(":onSearch")) && !(payload is .Null | .Bool { .. }) {
+        b.events[n-1].payload = payload.clone()
+        return
+    }
+    if n < LIVE_EVENTS { b.events.push(protocol.genui.UiEvent { handler: handler.clone(), payload: payload.clone() }) }
+}
+
+fn State.live_action(mut s: State, move edit: LiveEdit) {
+    match move edit {
+        .Do { block, handler, payload } => {
+            if s.popup.card is .Date && !handler.ends_with(":onNavigate") { s.popup = Popup {} }
+            if s.live.at(block) is .Some(i) { s.live.blocks[i].send(handler,payload) }
+        }
+        .Type { block, field, handler } => if s.live.at(block) is .Some(i) {
+            s.live.blocks[i].typed.retain { t => t.field != field.field }
+            s.live.blocks[i].send(handler,loose.text(field.text))
+            s.live.blocks[i].typed.push(TypedText { text: shorten(field.text,4096), ..field })
+        }
+        .Press { block, press } => {
+            if press.copy != "" { s.copy_request = .Some(press.copy.clone()); s.chat.copied = press.mark.clone() }
+            if press.prompt != "" { s.take_prompt(press.prompt,press.sends) }
+            if press.link != "" { s.act(link_action(press.link)) }
+            if s.live.at(block) is .Some(i) { s.live.blocks[i].send(press.handler,.Null) }
+        }
+        .Compare(block,id) => if s.live_report(block,id) is .Some(.Handoff(h)) && h.options.is_some() {
+            s.chat.comparison = .Some(Comparison { thread: s.active.clone(), handoff: h })
+        }
+        .Expand(block,id) => if s.live_report(block,id) is .Some(.Chart(figure)) && s.reading.is_none() {
+            s.reading = .Some(ReadMessage { title: figure.title.clone(), text: figure.csv(), lines: [], figure: .Some(figure) })
+        }
+        .Explain(block) => if s.live.at(block) is .Some(i) { s.live.blocks[i].explained = !s.live.blocks[i].explained }
+        .Fix(block) => if s.live.at(block) is .Some(i) {
+            let why = shorten(s.live.blocks[i].error,600).replace("\n","\n> ")
+            s.take_prompt("The interactive view you sent (a `ui` block) failed with this error:\n\n> $why\n\nPlease fix it and send the corrected version.",true)
+        }
+    }
+}
+
+priv fn State.live_report(s: State, block: str, id: u64) -> Option<Report> {
+    let .Some(i) = s.live.at(block) else { return .None }
+    let .Some(view) = s.live.blocks[i].view else { return .None }
+    view.report_of(id)
+}
+
+priv fn Node.report_of(n: Node, id: u64) -> Option<Report> {
+    if n.id == id { return n.report.clone() }
+    for child in n.children { if child.report_of(id) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// Words of a button that go to the assistant. They are sent as the user's when nothing is in the way, and otherwise wait
+/// in the composer.
+priv fn State.take_prompt(mut s: State, prompt: str, sends: bool) {
+    let free = s.link is .Open && s.active != "" && !s.busy() && s.prompt.is_none() && !s.loading && !s.usage.stopped()
+    if sends && free && s.message_length() == 0 && s.attachments.is_empty() && !prompt.starts_with("/") {
+        s.set_draft(prompt)
+        s.send()
+        return
+    }
+    let typed = s.draft_text()
+    s.set_draft(if typed.trim_view().is_empty() { prompt.clone() } else { "${typed.trim_end()}\n\n$prompt" })
+}
+
+priv fn hex(c: ui.Color) -> str {
+    let out = "#"
+    for part in [c.r,c.g,c.b] { out.push(std.enc.hex_str([ui.linear_to_srgb_u8(part)])) }
+    out
+}
+
+/// The colours that programs draw with.
+fn Paint.ui_theme(p: Paint) -> protocol.genui.UiTheme {
+    protocol.genui.UiTheme {
+        dark: p.dark, bg: hex(p.bg), surface: hex(p.panel), well: hex(p.soft), border: hex(p.edge), text: hex(p.text), muted: hex(p.dim), faint: hex(p.faint),
+        accent: hex(p.accent), accent_soft: hex(p.accent_soft), success: hex(p.green), warning: hex(p.warning), danger: hex(p.danger), info: hex(p.info),
+        chart: [hex(series_ink(p,j)) for j in 0..6],
+    }
+}
+
+/// Runs a program on the worker, once for each press.
+fn run_program(move run: LiveRun, mut guard: visualization.RunawayGuard, mut kit: PictureFonts) -> Rendered needs { std.sys.Clock } fails { FileError } {
+    provide { visualization.SvgRasterizer.Unavailable } {
+        if run.source.len() > protocol.genui.MAX_GENUI_SOURCE_BYTES { fail FileError { message: "This view has more than 32 KiB of code." } }
+        let program = js_compile.compile_ui(run.source,run.done) catch { e => fail FileError { message: e.message } }
+        let events: Vec<Option<protocol.genui.UiEvent>> = [.Some(e.clone()) for e in run.events]
+        if events.is_empty() { events.push(.None) }
+        let state = run.state.clone()
+        let tree: Option<protocol.genui.UiNode> = .None
+        for event in events {
+            let graphics: Map<str,visualization.RenderedSvg> = Map.new()
+            let got = visualization.evaluate_with_guard(program,state,run.theme,768.0,event,mut graphics,mut guard) catch { e => fail FileError { message: e.message } }
+            state = got.state.clone()
+            tree = .Some(got.tree)
+        }
+        let .Some(top) = tree else { fail FileError { message: "The view returned nothing." } }
+        let made = TreeReader { known: run.known.clone() }
+        let view = made.read(top)
+        Rendered { view, state, drawings: made.drawings, graphics: made.graphics, drawn: draw_pictures(made.jobs,mut kit), empty: !visualization.has_visible_content(top) }
+    }
+}

@@ -22,7 +22,6 @@ approval
 activity
 streaming
 insights
-genui
 quick-chat
 thread-window
 utility
@@ -44,10 +43,7 @@ settings-models
 settings-tools
 settings-updates
 markdown
-genui-card
 reconnecting
-genui-toggle
-genui-svg
 preview-error
 editor-dirty
 sign-in
@@ -121,7 +117,7 @@ guided-setup
 
 fn scene_names() -> Vec<str> {
     let names: Vec<str> = []
-    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES,CHAT_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
+    for list in [SCENES,DESKTOP_PAGE_SCENES,SHELL_SCENES,CHAT_SCENES,GENUI_SCENES] { for name in list.lines() { if name != "" { names.push(name.clone()) } } }
     names
 }
 
@@ -191,7 +187,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
     let s = fixture(sel.scene)
     if sel.scene != "light" { s.dark = sel.dark }
     let kit = PictureFonts { letters: std.sys.Fs.read(math_font()) ?? [] }
-    s.resolve_fixture_jobs(mut kit)
+    let _ = s.resolve_fixture_jobs(mut kit)
     s.feed.settle()
     if sel.time { return benchmark(mut s,sel) }
     let width = sel.width.to_f32()
@@ -206,7 +202,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         let files = typeface_files(std.path.join(std.path.parent(sel.snap) ?? ".",".fonts"))
         for i in 0..files.len() { let _ = sh.font(FACE_INTER+i.to_u8(),files[i],0) }
         for _ in 0..sel.frames {
-            s.resolve_fixture_jobs(mut kit)
+            let _ = s.resolve_fixture_jobs(mut kit)
             s.images(mut sh)
             let kind = if sel.chrome { w.step_host_with(s,mut sh,draw_framed) } else { w.step_host_with(s,mut sh,draw) }
             if s.feed.measured(w) { w.invalidate() }
@@ -222,6 +218,7 @@ fn scenes(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, u
         let text = accessibility_tree(w)
         std.sys.Fs.write_atomic(sel.tree,std.bytes.of_str(text).view_of()) catch { _ => { std.sys.Stdio.eprintln("Could not write the accessibility tree."); return 3 } }
     }
+    for b in s.live.blocks { if b.error != "" { std.sys.Stdio.eprintln("The view failed. ${b.error}") } }
     std.sys.Stdio.eprintln("${sel.scene}  ${w.node_count()} nodes  ${w.a11y_count()} semantic nodes")
     0
 }
@@ -325,7 +322,7 @@ fn fixture(name: str) -> State {
     s.feed.record("turn","thought",.Reason,"Reasoning","Matched the dates and compared open decisions.","",true)
     let summary = "## The plan is nearly ready\n\nTwo milestones depend on a design decision scheduled for **Thursday**. If the review moves, testing would finish one day after the planned handoff.\n\n- Confirm the final copy with the design team.\n- Reserve a Friday morning slot for validation.\n\nI can put the dependencies in a comparison table and check the revised plan."
     s.feed.record("turn","response",.Agent,"Cowork",summary,"",true)
-    if s.desktop_page_scene(name) || s.shell_scene(name) || s.chat_scene(name) { return s }
+    if s.desktop_page_scene(name) || s.shell_scene(name) || s.chat_scene(name) || s.genui_scene(name) { return s }
     match name {
         "settings-chats" | "conversation-import" | "conversation-import-review" | "conversation-import-complete" =>
             s.import_fixture(name)
@@ -478,11 +475,6 @@ fn fixture(name: str) -> State {
             let report = "## Response times improved\n\nThe median fell by 22 ms. The smallest change was in the slowest requests.\n\n| Metric | Monday | Friday |\n|---|---|---|\n| Median | 92 ms | 70 ms |\n| 95th percentile | 243 ms | 225 ms |\n| Failed | 0.3% | 0.2% |\n\n- [x] Review latency\n- [ ] Verify the final canary before rollout"
             s.feed.record("turn","answer",.Agent,"Cowork",report,"",true)
         }
-        "genui-toggle" | "genui-svg" => {
-            let src = if name == "genui-svg" { SVG_EXAMPLE.clone() } else { TOGGLE_EXAMPLE.clone() }
-            s.feed.record("turn","widget",.Agent,"Cowork",src,"",true)
-            s.open_widget(s.feed.rows.len()-1,0)
-        }
         "preview-error" => {
             s.files_open = true
             s.browser.folder = s.root.clone()
@@ -518,7 +510,6 @@ fn fixture(name: str) -> State {
                 }
             }
         }
-        "genui-card" | "genui" => { s.feed.record("turn","chart",.Agent,"Cowork",GEN_EXAMPLE,"",true); s.open_widget(s.feed.rows.len()-1,0) }
         "streaming" => {
             s.running = "turn"
             s.feed.stream("turn","live",.Agent,"Checking the other two milestones now…")
@@ -530,11 +521,6 @@ fn fixture(name: str) -> State {
 
 /// Narrow-window example with long category labels and an all-zero baseline.
 const CHART_NARROW_FIXTURE: str = "```ui\n{\"type\":\"chart\",\"kind\":\"bar\",\"title\":\"Requests waiting for review\",\"unit\":\"requests\",\"labels\":[\"Waiting for team assignment\",\"Scheduled for compliance review\",\"Waiting for a project decision\"],\"series\":[{\"name\":\"Open requests by next action\",\"values\":[0,0,0]}],\"target\":0}\n```\n"
-
-const SVG_EXAMPLE: str = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"510\" height=\"154\" viewBox=\"0 0 510 154\"><rect x=\"20\" y=\"25\" width=\"430\" height=\"34\" rx=\"12\" fill=\"#67cfa0\"/><rect x=\"20\" y=\"83\" width=\"306\" height=\"34\" rx=\"12\" fill=\"#f58b56\"/></svg>\n```"
-const TOGGLE_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Review checklist</Heading><Checkbox checked={ready} onChange={setReady} label=\"Check the project dates\" /><Text>{ready ? 'Reviewed' : 'Not reviewed'}</Text></Card>\n```"
-
-const GEN_EXAMPLE: str = "```genui\nconst [ready,setReady] = useState(false)\n<Card><Heading>Launch readiness</Heading><Text>{ready ? 'Review complete' : 'Review before Friday'}</Text><Progress value={ready ? 100 : 82} max={100} /><Button onClick={() => setReady(!ready)}>{ready ? 'Reopen' : 'Mark reviewed'}</Button></Card>\n```"
 
 /// The same semantic nodes handed to the native screen reader, not an
 /// independent description of intended layout. Only explicit scene data is used.
@@ -595,27 +581,31 @@ fn benchmark(mut s: State, opts: Selection) -> u8 needs { std.sys.Stdio, std.sys
     std.sys.Stdio.eprintln("400 messages · 120 frames · 0 idle commits  p50 ${elapsed[60] / 1000} µs  p95 ${elapsed[114] / 1000} µs  p99 ${elapsed[118] / 1000} µs  nodes ${w.node_count()}")
     0
 }
-priv fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) needs { std.sys.Clock } {
-    let _ = s.resolve_pictures(mut kit)
-    provide { SafeSvg } {
-        let jobs = std.mem.take(mut s.work)
-        let guard = visualization.RunawayGuard.new()
-        for job in jobs {
-            let value = match job {
+/// Does all that the worker would do. True when something changed.
+fn State.resolve_fixture_jobs(mut s: State, mut kit: PictureFonts) -> bool needs { std.sys.Clock } {
+    let guard = visualization.RunawayGuard.new()
+    let changed = false
+    for _ in 0..64 {
+        if s.resolve_pictures(mut kit) { changed = true }
+        s.ask_live()
+        if s.work.is_empty() { break }
+        changed = true
+        for job in std.mem.take(mut s.work) {
+            s.accept_job(match job {
                 .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
                 .Inspect { stamp, path, bytes } => {
-                    let result = try inspect_asset(path,bytes.clone())
+                    let result = provide { SafeSvg } { try inspect_asset(path,bytes.clone()) }
                     Completion.Document { stamp, result }
                 }
-                .Generate { stamp, source, dark, state, event } => {
-                    let result = try evaluate_ui(source,dark,state,event,mut guard)
+                .Generate { stamp, run } => {
+                    let result = try run_program(run.clone(),mut guard,mut kit)
                     Completion.Generated { stamp, result }
                 }
                 .Pictures { .. } => continue
-            }
-            s.accept_job(move value)
+            })
         }
     }
+    changed
 }
 
 test "real list scroll keeps a stable anchor as text streams and jumps to the tail" {
@@ -659,13 +649,13 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         for narrow in [false,true] {
             let state = fixture(name)
             let kit = PictureFonts { letters: [] }
-            state.resolve_fixture_jobs(mut kit)
+            let _ = state.resolve_fixture_jobs(mut kit)
             state.feed.settle()
             let w = ui.Scene.open<Msg>(8192,if narrow { 520.0 } else { 1200.0 },if narrow { 680.0 } else { 800.0 })
             let host = ui.FakeShell {}
             let settled = for _ in 0..15 {
                 let _ = w.step_with(state,mut host,ui.OutlineText {},draw)
-                let grew = state.resolve_pictures(mut kit)
+                let grew = state.resolve_fixture_jobs(mut kit)
                 if !state.feed.measured(w) && !grew { break true }
                 w.invalidate()
             } else { false }
@@ -687,19 +677,8 @@ priv fn exercise_scenes() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
             if name is "word" | "sheet-editor" | "slides-editor" | "comparison-csv" | "word-editor" {
                 if state.preview.fields.is_empty() { std.sys.Stdio.eprintln("Empty document in $name."); return 1 }
             }
-            if name is "genui-card" | "genui" | "genui-toggle" | "genui-svg" {
-                if name == "genui-toggle" {
-                    let stamp = state.widget.stamp
-                    for i in 0..state.widget.controls.len() {
-                        if state.widget.controls[i].kind == .Toggle { state.widget_event(stamp,i); break }
-                    }
-                    state.resolve_fixture_jobs(mut kit)
-                    if !state.widget.controls.any(|c| c.kind == .Toggle && c.checked) {
-                        std.sys.Stdio.eprintln("Generated toggle did not update its state.")
-                        return 1
-                    }
-                }
-                if state.widget.controls.is_empty() || state.widget.error != "" { std.sys.Stdio.eprintln("Widget failed to render in $name."); return 1 }
+            if name.starts_with("genui") {
+                if state.live.blocks.is_empty() || state.live.blocks[0].view.is_none() != (name == "genui-broken") { std.sys.Stdio.eprintln("The view of $name did not run. ${if state.live.blocks.is_empty() { "" } else { state.live.blocks[0].error }}"); return 1 }
             }
             count += 1
         }

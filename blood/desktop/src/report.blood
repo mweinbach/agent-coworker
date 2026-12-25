@@ -147,7 +147,7 @@ fn report_view(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, how: 
             chart_view(s,mut v,p,figure,copy_name(how.key,.Some(at)),how.width,200.0,open)
         }
         .Pictures(pictures) => gallery(s,mut v,p,pictures,how.width)
-        .Handoff(h) => handoff_card(mut v,p,h,how,at)
+        .Handoff(h) => handoff_card(mut v,p,h,how.width,.Chat(.Compare { key: how.key.clone(), part: at }))
         .Broken { what, why } => {
             let style = v.style(ui.Style { bg: .Some(p.soft), radius: 8.0 })
             v.row("broken",ui.Box { style, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>

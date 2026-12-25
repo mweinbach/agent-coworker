@@ -252,7 +252,11 @@ priv fn block_body(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, at: u64, h
         .Math => display_equation(s,mut v,p,b.body,t,how.width)
         .Image => gallery(s,mut v,p,[Picture { src: b.tag.clone(), alt: b.body.clone() }],how.width)
         .Gen => {
-            if how.live && !(b.report is .Some(.Card { .. } | .Callout { .. } | .Stats(_) | .Chart(_) | .Pictures(_) | .Handoff(_))) { preparing(mut v,p) }
+            let source = b.body.trim_view()
+            if b.report.is_none() && !source.starts_with("{") && !source.is_empty() {
+                if how.key.item == "" { source_frame(s,mut v,p,b,at,how) } else { live_block(s,mut v,p,s.live_key(how.key,at),how.width) }
+            }
+            else if how.live && !(b.report is .Some(.Card { .. } | .Callout { .. } | .Stats(_) | .Chart(_) | .Pictures(_) | .Handoff(_))) { preparing(mut v,p) }
             else if b.report.is_some() { report_view(s,mut v,p,b,at,how) }
             else { source_frame(s,mut v,p,b,at,how) }
         }
@@ -343,7 +347,7 @@ fn table(s: State, mut v: ui.View<Msg>, p: Paint, b: Block, width: f32, t: Type)
     if b.cells.len() > rows { passage(mut v,"rest","${b.cells.len()-rows} more rows",p.small(p.dim)) }
 }
 
-priv fn cell_text(s: State, mut v: ui.View<Msg>, p: Paint, spans: Vec<Span>, side: markdown.Alignment, t: Type, width: f32) {
+fn cell_text(s: State, mut v: ui.View<Msg>, p: Paint, spans: Vec<Span>, side: markdown.Alignment, t: Type, width: f32) {
     if spans.len() == 1 && spans[0].link == "" && !spans[0].code && !spans[0].math && !spans[0].strike {
         let style = v.style(ui.Style { color: .Some(t.ink), font: Type { face: if spans[0].bold { ui.FACE_SEMIBOLD } else { 0 }, ..t }.font(), text_align: .Some(match side { .Right => .Right, .Center => .Center, _ => .Left }) })
         v.text_box("text",spans[0].text,.Fill,.Hug,style)

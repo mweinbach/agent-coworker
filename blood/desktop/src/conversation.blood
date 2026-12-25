@@ -32,6 +32,7 @@ enum ChatAction {
     Suggest(bool), PickSuggestion(u64), TakeSuggestion, HideSuggestions,
     Resend, DropUnsent,
     Look(LookAction,Stage),
+    Live(LiveEdit),
 }
 
 fn State.chat_action(mut s: State, move action: ChatAction) {
@@ -60,6 +61,7 @@ fn State.chat_action(mut s: State, move action: ChatAction) {
         .Resend => s.resend()
         .DropUnsent => s.chat.unsent = .None
         .Look(action,stage) => s.look(move action,stage)
+        .Live(edit) => s.live_action(move edit)
         .EndCompare => s.chat.comparison = .None
         .Differences => if s.chat.comparison is .Some(c) { let next = c.clone(); next.differences = !next.differences; s.chat.comparison = .Some(move next) }
     }

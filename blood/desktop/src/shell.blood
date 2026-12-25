@@ -45,7 +45,7 @@ priv fn workspace_shell(s: State, mut v: ui.View<Msg>, p: Paint) {
                     .Projects | .Workspace => projects(s,mut v,p)
                     .Settings | .Models => settings(s,mut v,p)
                     .Preview => file_pane(s,mut v,p)
-                    _ => if s.widget.source != "" { widget_screen(s,mut v,p) } else if f.file_fills { file_pane(s,mut v,p) } else { chat(s,mut v,p) }
+                    _ => if f.file_fills { file_pane(s,mut v,p) } else { chat(s,mut v,p) }
                 }
             }
         }

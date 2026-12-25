@@ -85,10 +85,8 @@ fn AllWindows.close(mut d: AllWindows, i: u64) {
         d.small[i].chrome.unseen = true
         d.small[i].chrome.asked = if s.prompt is .Some(q) { q.ticket } else { 0 }
         // The window takes its pictures with it.
-        d.small[i].widget = Widget {}
         d.small[i].shots = Shots {}
         d.small[i].texture = ui.ImageId.none()
-        d.small[i].generated_texture = ui.ImageId.none()
         return
     }
     let _ = d.small.try_remove(i)
@@ -295,7 +293,7 @@ fn AllWindows.pause(d: AllWindows) -> u64 {
 }
 
 priv fn State.pause(s: State) -> u64 {
-    if s.browser.busy || s.widget.busy || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 }
+    if s.browser.busy || s.live.waits() || s.saving.is_some() || s.preview.laying_out() || s.shots.waits() { 24 }
     else if s.link is .Offline { 750 } else if s.running != "" || s.waiting { 16 } else { 70 }
 }
 

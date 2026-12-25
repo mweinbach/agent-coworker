@@ -248,7 +248,7 @@ priv fn State.clipboard(mut s: State, mut win: ui.Window) -> bool needs { ui.Win
     let dirty = false
     if s.paste_requested {
         s.paste_requested = false
-        if s.screen == .Chat && s.prompt.is_none() && s.widget.source == "" {
+        if s.screen == .Chat && s.prompt.is_none() {
             if win.clipboard_read() is .Some(body) { s.insert_lines(body) }
             else { s.error = "The clipboard has no text." }
             dirty = true

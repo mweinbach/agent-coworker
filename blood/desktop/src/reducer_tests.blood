@@ -113,21 +113,6 @@ test "feeding malformed or oversized input cannot invent an action or exceed the
     assert !safe_link("file:///private/token")
 }
 
-test "declarative previews are inert until requested and discard stale results" {
-    let a = State { active: "thread", link: .Open }
-    a.feed.record("t","g",.Agent,"Cowork",GEN_EXAMPLE,"",true)
-    assert a.widget.source == "" && a.work.is_empty()
-    a.open_widget(1111,0)
-    assert a.work.is_empty()
-    a.open_widget(0,0)
-    assert a.widget.busy && a.work.len() == 1
-    let current = a.widget.stamp
-    a.accept_job(.Generated { stamp: current+1, result: .Err(FileError { message: "stale" }) })
-    assert a.widget.busy && a.widget.error == ""
-    a.widget_event(current+1,0)
-    assert a.work.len() == 1
-}
-
 test "provider catalog merges status in any order and bounds the offer list" {
     let s = State { link: .Open }
     s.statuses(std.json.Value.parse(r#"{"providers":[{"provider":"openai","authorized":true,"message":"Account is connected"}]}"#)?)

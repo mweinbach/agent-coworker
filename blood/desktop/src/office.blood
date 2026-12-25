@@ -235,6 +235,29 @@ priv fn Document.read_pdf(mut d: Document, bytes: [u8]) fails { FileError } {
         else { "PDF text view    ·    ${pages.len()} pages    ·    Layout and images omitted" }
 }
 
+/// Draws SVG files without fonts, styles, links or other files.
+layer SafeSvg: visualization.SvgRasterizer {
+    fn rasterize_validated(doc: visualization.ValidatedSvg) -> visualization.RenderedSvg fails { visualization.SvgError } {
+        if doc.source.len() > 65536 || doc.style_sheet.is_some() || doc.width == 0 || doc.height == 0
+            || doc.width > 2048 || doc.height > 2048 || doc.width.to_u64()*doc.height.to_u64() > 1000000 {
+            fail visualization.SvgError { message: "This graphic exceeds the static preview limits." }
+        }
+        let data = std.text.ascii_lower_str(doc.source)
+        for tag in ["<!","<image","<filter","<style","<text","<use","href","url(","<foreignobject","<script"] {
+            if data.contains(tag) { fail visualization.SvgError { message: "This graphic needs an unsupported SVG feature." } }
+        }
+        let picture = svg.render(std.bytes.of_str(doc.source).view_of(),doc.width.to_u64(),doc.height.to_u64()) catch {
+            _ => fail visualization.SvgError { message: "Unable to render this SVG." }
+        }
+        if picture.width != doc.width.to_u64() || picture.height != doc.height.to_u64() || picture.pixels.len() != picture.width*picture.height*4 {
+            fail visualization.SvgError { message: "The preview did not match its declared size." }
+        }
+        visualization.RenderedSvg { width: doc.width, height: doc.height, rgba: move picture.pixels }
+    }
+
+    fn rasterize_with_fonts(_source: str, _faces: [visualization.EmbeddedFontFace]) -> Option<visualization.RenderedSvg> { .None }
+}
+
 fn inspect_asset(path: str, move bytes: Vec<u8>) -> Document needs { visualization.SvgRasterizer } fails { FileError } {
     if file_extension(path) != "svg" { return document(path,move bytes)? }
     if bytes.len() > 65536 { fail FileError { message: "SVG preview is limited to 64 KiB." } }

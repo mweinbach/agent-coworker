@@ -17,7 +17,7 @@ struct Span {
 
 /// What a word of a program is, for its colour.
 @derive(Copy,Eq)
-enum Tint { None, Keyword, String, Number, Type, Call, Comment, Mark }
+enum Tint { None, Keyword, String, Number, Type, Call, Comment, Mark, Dim, Faint, Accent, Good, Warning, Bad, Info }
 
 @derive(Copy, Eq)
 enum Kind { Text, Heading, Item, Check, Code, Quote, Rule, Table, Gen, Diff, Image, Math }

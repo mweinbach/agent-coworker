@@ -8,7 +8,6 @@ priv fn chart_chat(finalized: bool = false) -> State {
     s.running = if finalized { "" } else { "run" }
     s.drawer = false
     s.side = false
-    s.widget = Widget {}
     s.error = ""
     s.info = ""
     if finalized { s.feed.record("run","answer",.Agent,"Cowork",REVIEW_FENCES,"",true) }
@@ -32,7 +31,7 @@ test "A streamed chart is a local read snapshot. Escape restores the composer wh
         if !finalized { s.feed.stream("run","answer",.Agent,"Later Markdown keeps arriving.") }
         let .Some(book) = s.reading else { assert false; return }
         assert book.figure.is_some() && book.text==source && book.lines.is_empty()
-        assert s.copy_request.is_none() && s.effects.is_empty() && s.widget.source == ""
+        assert s.copy_request.is_none() && s.effects.is_empty()
         let w = ui.Scene.open<Msg>(4096,390.0,720.0)
         let host = ui.FakeShell {}
         let _ = w.step_with(s,mut host,ui.OutlineText {},draw)
@@ -77,7 +76,7 @@ test "Chart action uses the exact fence and row, cannot follow a changed message
     s.link = .Offline
     s.act(.Select(""))
     assert s.reading.is_none()
-    assert s.widget.source == "" && s.copy_request.is_none()
+    assert s.copy_request.is_none()
 }
 
 test "Chart value labels, units and targets stay readable for zero scales, narrow widths and long series" {
@@ -145,7 +144,7 @@ test "Click the chart from a rendered, streaming report then read and return wit
         let toolbar = in_window("figure-reader").child("toolbar")
         click_figure_button(mut w,mut s,toolbar.child("back"),width,height)
         assert s.reading.is_none() && s.feed.list.offset()==at
-        assert s.effects.is_empty() && s.copy_request.is_none() && s.widget.source == ""
+        assert s.effects.is_empty() && s.copy_request.is_none()
     }
 }
 
@@ -160,7 +159,7 @@ test "An inline chart yields to an incoming question and a delayed click cannot 
     assert s.reading.is_none() && s.prompt.is_some()
     s.act(.InspectChart(move key))
     assert s.reading.is_none() && s.prompt.is_some() && s.effects.is_empty()
-    assert s.copy_request.is_none() && s.widget.source == ""
+    assert s.copy_request.is_none()
 }
 
 test "Named chart reader scenes open the actual validated report and a scrollable table at both widths" {
@@ -168,7 +167,7 @@ test "Named chart reader scenes open the actual validated report and a scrollabl
         let s = fixture(name)
         let .Some(book) = s.reading else { assert false; return }
         assert book.figure.is_some() && book.text.starts_with("{")
-        assert s.active == "review" && s.effects.is_empty() && s.widget.source == ""
+        assert s.active == "review" && s.effects.is_empty()
         for width in [360.0f32,1160.0f32] {
             let w = ui.Scene.open<Msg>(8192,width,740.0)
             let shell = ui.FakeShell {}

@@ -82,7 +82,7 @@ fn State.chat_scene(mut s: State, name: str) -> bool {
 const DEMO_APPROVAL: str = r#"{"id":"demo","method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"demo","itemId":"demo","command":"cargo test -p cowork-desktop","cwd":"/tmp/cowork-demo","reason":"Verify updated theme and reducer tests","riskCode":"low","dangerous":false}}"#
 
 /// One question and its answer.
-priv fn State.sample_chat(mut s: State, _project: str, title: str, question: str, answer: str) {
+fn State.sample_chat(mut s: State, _project: str, title: str, question: str, answer: str) {
     s.feed = Feed {}
     s.feed.record("a","q",.User,"You",question,"",true)
     s.feed.record("a","m",.Agent,"Cowork",answer,"",true)

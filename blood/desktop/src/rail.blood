@@ -36,7 +36,7 @@ fn State.frame(s: State, w: f32) -> Frame {
 }
 
 /// Whether there is anything for the right column. A chat without a project has only its context.
-fn State.has_rail(s: State) -> bool { s.mode == .Main && s.root != "" && !s.choosing_first_project && s.widget.source == "" && s.screen is .Chat | .Preview }
+fn State.has_rail(s: State) -> bool { s.mode == .Main && s.root != "" && !s.choosing_first_project && s.screen is .Chat | .Preview }
 
 /// The width that the open file has.
 fn State.file_width(s: State, w: f32) -> f32 {

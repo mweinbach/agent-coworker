@@ -136,7 +136,6 @@ fn State.question(mut s: State, id: protocol.FrameId, method: str, p: std.json.V
     s.drawer = false
     // The generated surface is a separate route above chat. Dismiss its
     // controls so a decision is immediately visible and no stale click survives.
-    if s.widget.source != "" { s.widget = Widget {} }
     if s.prompt.is_some() { s.questions.push(move decision) }
     else {
         s.prompt = .Some(move decision)
@@ -220,11 +219,10 @@ priv fn Decision.reply(d: Decision) -> std.json.Value {
 }
 
 test "decisions wait for receipts and advance without dropping sibling requests" {
-    let s = State { active: "thread", running: "turn", link: .Open, drawer: true,
-        widget: Widget { stamp: 27, source: "local preview" } }
+    let s = State { active: "thread", running: "turn", link: .Open, drawer: true }
     let q = r#"{"id":"first","method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","requestId":"ask","question":"Which file?"}}"#
     s.receive(q)
-    assert s.widget.source == "" && !s.drawer && s.screen == .Chat
+    assert !s.drawer && s.screen == .Chat
     s.receive(q)
     s.receive(r#"{"id":234,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"turn","requestId":"copy","dangerous":true,"title":"Write a file","detail":"Save the approved contents","command":"save a new work copy"}}"#)
     s.receive(r#"{"id":235,"method":"item/tool/requestUserInput","params":{"threadId":"thread","requestId":"obsolete","question":"When?"}}"#)

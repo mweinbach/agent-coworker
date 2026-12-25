@@ -84,7 +84,13 @@ priv fn word_at(text: str, at: u64) -> (u64,Tint) {
 fn Paint.tinted(p: Paint, t: Tint) -> ui.Color {
     match t {
         .None => p.text
-        .Mark => p.dim
+        .Mark | .Dim => p.dim
+        .Faint => p.faint
+        .Accent => p.accent
+        .Good => p.green
+        .Warning => p.warning
+        .Bad => p.danger
+        .Info => p.info
         .Comment => ui.Color.mix_srgb(p.dim,p.faint,0.4)
         .Keyword => color(if p.dark { 0xcfb0f4 } else { 0x7955a0 })
         .String => color(if p.dark { 0x97d198 } else { 0x357a3a })

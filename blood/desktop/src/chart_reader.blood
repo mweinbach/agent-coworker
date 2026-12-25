@@ -6,7 +6,7 @@ namespace desktop
 struct ChartKey { row: RowKey, part: u64, body: str }
 
 fn State.inspect_chart(mut s: State, key: ChartKey) {
-    if s.screen != .Chat || !s.same_row(key.row) || s.prompt.is_some() || s.widget.source != "" ||
+    if s.screen != .Chat || !s.same_row(key.row) || s.prompt.is_some() ||
         s.reading.is_some() || s.drawer || s.verifying_exit || s.discard_requested { return }
     let row = s.feed.rows[key.row.index]
     if row.role != .Agent { return }

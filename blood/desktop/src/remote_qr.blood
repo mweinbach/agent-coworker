@@ -1,23 +1,44 @@
 namespace desktop
 
-/// The server's single-host v1 invitation is about 660 ASCII bytes. A fixed QR
-/// Model 2 version 18-L in byte mode fits 718 bytes. Encoding and rasterization
-/// happen entirely in memory, without a URL service, helper process or clipboard.
+/// QR Model 2 in byte mode, versions 1 to 18 with error correction L. Encoding and rasterization happen entirely in
+/// memory, without a URL service, helper process or clipboard.
+///
+/// A pairing invitation of the server is about 660 ASCII bytes, which needs version 18. All of them use it, so that the
+/// picture never changes its size.
 const QR_SIZE: u64 = 291
-priv const QR_WIDTH: u64 = 89
-priv const QR_DATA: u64 = 721
 priv const QR_UNSET: u8 = 2
 
+/// The longest text that fits.
+const MAX_QR: u64 = 718
+
+/// Error correction symbols in a block, blocks, and all symbols, by version.
+priv const QR_FIX: [u64; 18] = [7,10,15,20,26,18,20,24,30,18,20,24,26,30,22,24,28,30]
+priv const QR_BLOCKS: [u64; 18] = [1,1,1,1,1,2,2,2,2,4,4,4,4,4,6,6,6,6]
+priv const QR_WORDS: [u64; 18] = [26,44,70,100,134,172,196,242,292,346,404,466,532,581,655,733,815,901]
+
+priv fn qr_room(version: u64) -> u64 { QR_WORDS[version-1]-QR_FIX[version-1]*QR_BLOCKS[version-1] }
+
 fn pairing_pixels(code: str) -> Option<Vec<u8>> {
-    if !code.starts_with("cowork-pair://") || code.len() <= 14 || code.len() > QR_DATA - 3 { return .None }
-    let modules = qr_matrix(code)
-    let rgba = Vec.filled(QR_SIZE * QR_SIZE * 4,255u8)
-    // A four-module white border and three physical pixels per module.
-    for y in 0..QR_WIDTH {
-        for x in 0..QR_WIDTH {
-            if modules[y*QR_WIDTH+x] == 0 { continue }
+    if !code.starts_with("cowork-pair://") || code.len() <= 14 { return .None }
+    let (pixels,_) = qr_pixels(code,18) ?? return .None
+    .Some(move pixels)
+}
+
+/// The code for a text in the smallest version from `least` that holds it, and how wide it is: three pixels for each
+/// module, and a white border of four modules.
+fn qr_pixels(text: str, least: u64) -> Option<(Vec<u8>,u64)> {
+    let version = least
+    while version <= 18 && text.len()+(if version < 10 { 2 } else { 3 }) > qr_room(version) { version += 1 }
+    if text == "" || version > 18 { return .None }
+    let wide = version*4+17
+    let modules = qr_matrix(text,version)
+    let size = (wide+8)*3
+    let rgba = Vec.filled(size*size*4,255u8)
+    for y in 0..wide {
+        for x in 0..wide {
+            if modules[y*wide+x] == 0 { continue }
             for dy in 0..3u64 {
-                let i = (((y+4)*3+dy)*QR_SIZE + (x+4)*3)*4
+                let i = (((y+4)*3+dy)*size + (x+4)*3)*4
                 for dx in 0..3u64 {
                     let at = i + dx * 4
                     rgba[at] = 0
@@ -27,7 +48,7 @@ fn pairing_pixels(code: str) -> Option<Vec<u8>> {
             }
         }
     }
-    .Some(move rgba)
+    .Some((move rgba,size))
 }
 
 /// Reed–Solomon over GF(256), with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1.
@@ -42,22 +63,26 @@ priv fn qr_mul(a: u8, b: u8) -> u8 {
     result.to_u8()
 }
 
-priv fn qr_words(input: str) -> Vec<u8> {
-    // Byte mode (0100), sixteen-bit length, payload and four zero terminator bits.
-    let data: Vec<u8> = [0x40,(input.len() >> 4).to_u8()]
-    let high = ((input.len() & 15) << 4).to_u8()
-    for b in std.bytes.of_str(input) {
+priv fn qr_words(input: str, version: u64) -> Vec<u8> {
+    // Byte mode (0100), the length in 8 bits up to version 9 and else in 16, the text and four zero bits.
+    let bytes: Vec<u8> = []
+    if version >= 10 { bytes.push((input.len() >> 8).to_u8()) }
+    bytes.push((input.len() & 255).to_u8())
+    for b in std.bytes.of_str(input) { bytes.push(b) }
+    let data: Vec<u8> = []
+    let high: u8 = 0x40
+    for b in bytes {
         data.push(high | (b >> 4))
         high = (b & 15) << 4
     }
     data.push(high)
-    for i in 0..QR_DATA-data.len() { data.push(if i % 2 == 0 { 0xec } else { 0x11 }) }
+    let room = qr_room(version)
+    for i in 0..room-data.len() { data.push(if i % 2 == 0 { 0xec } else { 0x11 }) }
 
-    // Six data blocks, five of length 120 and one of length 121, with 30
-    // error-correction symbols each. Interleave data, then the remainders.
+    let (fix,blocks) = (QR_FIX[version-1],QR_BLOCKS[version-1])
     let generator: Vec<u8> = [1]
     let root: u8 = 1
-    for degree in 1..=30u64 {
+    for degree in 1..=fix {
         generator.push(0)
         for k in 0..degree {
             let j = degree - k
@@ -65,25 +90,44 @@ priv fn qr_words(input: str) -> Vec<u8> {
         }
         root = qr_mul(root,2)
     }
-    let ecc = Vec.filled(180,0u8)
-    for block in 0..6u64 {
-        let at = block * 30
-        let end = if block == 5 { QR_DATA } else { (block + 1)*120 }
-        for i in block*120..end {
+    // The last blocks are one longer when the text doesn't divide evenly.
+    let short = room/blocks
+    let longer = blocks-room%blocks
+    let starts = [block*short+(if block > longer { block-longer } else { 0 }) for block in 0..=blocks]
+    let ecc = Vec.filled(fix*blocks,0u8)
+    for block in 0..blocks {
+        let at = block * fix
+        for i in starts[block]..starts[block+1] {
             let lead = data[i] ^ ecc[at]
-            for j in 0..29u64 { ecc[at+j] = ecc[at+j+1] ^ qr_mul(lead,generator[j+1]) }
-            ecc[at+29] = qr_mul(lead,generator[30])
+            for j in 0..fix-1 { ecc[at+j] = ecc[at+j+1] ^ qr_mul(lead,generator[j+1]) }
+            ecc[at+fix-1] = qr_mul(lead,generator[fix])
         }
     }
     let out: Vec<u8> = []
-    for column in 0..120u64 { for b in 0..6u64 { out.push(data[b*120+column]) } }
-    out.push(data[720])
-    for column in 0..30u64 { for b in 0..6u64 { out.push(ecc[b*30+column]) } }
+    for column in 0..=short { for b in 0..blocks { if starts[b]+column < starts[b+1] { out.push(data[starts[b]+column]) } } }
+    for column in 0..fix { for b in 0..blocks { out.push(ecc[b*fix+column]) } }
     out
 }
 
-priv fn qr_patterns(mut cells: Vec<u8>) {
-    let n = QR_WIDTH
+/// Where the small squares are, in both directions.
+priv fn qr_marks(version: u64) -> Vec<u64> {
+    if version == 1 { return [] }
+    let many = version/7+2
+    let step = (version*4+many*2+1)/(many*2-2)*2
+    let out: Vec<u64> = [6]
+    for i in 1..many { out.push(version*4+10-step*(many-1-i)) }
+    out
+}
+
+/// The version in the 18 bits that codes from version 7 carry.
+priv fn qr_version_bits(version: u64) -> u32 {
+    let rest = version.to_u32()
+    for _ in 0..12 { rest = (rest << 1) ^ ((rest >> 11)*0x1f25) }
+    (version.to_u32() << 12) | rest
+}
+
+priv fn qr_patterns(mut cells: Vec<u8>, version: u64) {
+    let n = version*4+17
     for i in 0..n {
         let timing: u8 = if i%2 == 0 { 1 } else { 0 }
         cells[6*n+i] = timing
@@ -99,9 +143,10 @@ priv fn qr_patterns(mut cells: Vec<u8>) {
             cells[y*n+n-1-x] = bit
         }
     }
-    for cy in [6u64,30,56,82] {
-        for cx in [6u64,30,56,82] {
-            if (cy == 6 && (cx == 6 || cx == 82)) || (cy == 82 && cx == 6) { continue }
+    let marks = qr_marks(version)
+    for cy in marks {
+        for cx in marks {
+            if (cy == 6 && (cx == 6 || cx == n-7)) || (cy == n-7 && cx == 6) { continue }
             for dy in 0..5u64 {
                 for dx in 0..5u64 {
                     let dark = dy == 0 || dy == 4 || dx == 0 || dx == 4 || (dy == 2 && dx == 2)
@@ -110,11 +155,12 @@ priv fn qr_patterns(mut cells: Vec<u8>) {
             }
         }
     }
-    // Version 18 BCH word, followed by the two copies of format L, mask 0.
-    for i in 0..18u64 {
+    // Two copies of the version, and two of the format L with mask 0.
+    let number = qr_version_bits(version)
+    for i in 0..(if version >= 7 { 18u64 } else { 0 }) {
         let x = n-11+i%3
         let y = i/3
-        let bit = ((0x12a17u32 >> i.to_u8()) & 1).to_u8()
+        let bit = ((number >> i.to_u8()) & 1).to_u8()
         cells[y*n+x] = bit
         cells[x*n+y] = bit
     }
@@ -128,11 +174,11 @@ priv fn qr_patterns(mut cells: Vec<u8>) {
     cells[(n-8)*n+8] = 1
 }
 
-priv fn qr_matrix(input: str) -> Vec<u8> {
-    let words = qr_words(input)
-    let n = QR_WIDTH
+priv fn qr_matrix(input: str, version: u64) -> Vec<u8> {
+    let words = qr_words(input,version)
+    let n = version*4+17
     let cells = Vec.filled(n*n,QR_UNSET)
-    qr_patterns(mut cells)
+    qr_patterns(mut cells,version)
     let bit: u64 = 0
     for stripe in 0..n/2 {
         let right = n-1-2*stripe

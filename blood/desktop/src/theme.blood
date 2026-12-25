@@ -216,7 +216,7 @@ fn nav_icon(mut v: ui.View<Msg>, p: Paint, key: str, name: str, label: str, chos
 @derive(Copy,Eq)
 enum Tone { Quiet, Soft, Primary, Danger, Border, Accent, Muted }
 
-priv fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
+fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
     match tone {
         .Primary => (p.strong,p.on_strong)
         .Danger => (p.soft,p.danger)
@@ -228,7 +228,7 @@ priv fn tone_colors(p: Paint, tone: Tone) -> (ui.Color,ui.Color) {
     }
 }
 
-priv fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
+fn tone_style(mut v: ui.View<Msg>, p: Paint, tone: Tone) -> ui.StyleId {
     let (bg,fg) = tone_colors(p,tone)
     v.style(ui.Style {
         bg: .Some(bg), color: .Some(fg), font: font(13.0,1), text_trim: .Cap,

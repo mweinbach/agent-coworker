@@ -6,7 +6,7 @@ namespace desktop
 enum Work {
     Export { stamp: u64, doc: Document },
     Inspect { stamp: u64, path: str, bytes: Vec<u8> },
-    Generate { stamp: u64, source: str, dark: bool, state: protocol.genui.UiStateSnapshot, event: Option<protocol.genui.UiEvent> },
+    Generate { stamp: u64, run: LiveRun },
     Pictures { stamp: u64, jobs: Vec<PictureJob> },
 }
 
@@ -18,7 +18,7 @@ enum Completion {
     Page { stamp: u64, result: Result<OfficeRaster,FileError> },
     Exported { stamp: u64, result: Result<Document,FileError> },
     Document { stamp: u64, result: Result<Document,FileError> },
-    Generated { stamp: u64, result: Result<Widget,FileError> },
+    Generated { stamp: u64, result: Result<Rendered,FileError> },
     Pictures { stamp: u64, drawn: Vec<Drawn> },
 }
 
@@ -28,32 +28,30 @@ fn Completion.stamp(c: Completion) -> u64 {
 
 /// `letters` is a font for equations. The worker reads no files.
 fn background(work: std.sync.Channel<WorkerInput>, results: std.sync.Channel<Completion>, move letters: Vec<u8>) needs { std.sys.Clock } {
-    provide { SafeSvg } {
-        let guard = visualization.RunawayGuard.new()
-        let kit = PictureFonts { letters: move letters }
-        while true {
-            let .Ok(w) = try work.recv() else { return }
-            let task = match move w {
-                .Page(request) => {
-                    // Supply the print header's date and time outside the pure renderer.
-                    let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
-                    finish_page(move request,workbooks.Clock { seconds })
-                }
-                .Job(job) => match move job {
-                    .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
-                    .Inspect { stamp, path, bytes } => {
-                        let result = try inspect_asset(path,move bytes)
-                        Completion.Document { stamp, result }
-                    }
-                    .Generate { stamp, source, dark, state, event } => {
-                        let result = try evaluate_ui(source,dark,state,event,mut guard)
-                        Completion.Generated { stamp, result }
-                    }
-                    .Pictures { stamp, jobs } => Completion.Pictures { stamp, drawn: draw_pictures(move jobs,mut kit) }
-                }
+    let guard = visualization.RunawayGuard.new()
+    let kit = PictureFonts { letters: move letters }
+    while true {
+        let .Ok(w) = try work.recv() else { return }
+        let task = match move w {
+            .Page(request) => {
+                // Supply the print header's date and time outside the pure renderer.
+                let seconds = std.sys.Clock.wall().ns.div_floor(1_000_000_000)
+                finish_page(move request,workbooks.Clock { seconds })
             }
-            if results.send(move task).is_err() { return }
+            .Job(job) => match move job {
+                .Export { stamp, doc } => Completion.Exported { stamp, result: try prepare_export_file(doc) }
+                .Inspect { stamp, path, bytes } => {
+                    let result = provide { SafeSvg } { try inspect_asset(path,move bytes) }
+                    Completion.Document { stamp, result }
+                }
+                .Generate { stamp, run } => {
+                    let result = try run_program(move run,mut guard,mut kit)
+                    Completion.Generated { stamp, result }
+                }
+                .Pictures { stamp, jobs } => Completion.Pictures { stamp, drawn: draw_pictures(move jobs,mut kit) }
+            }
         }
+        if results.send(move task).is_err() { return }
     }
 }
 
@@ -75,20 +73,13 @@ fn State.accept_job(mut s: State, move job: Completion) {
                 .Err(e) => { s.saving = .None; s.info = ""; s.error = shorten(e.message,320) }
             }
         }
-        .Generated { stamp, result } => {
-            if stamp != s.widget.stamp { return }
-            s.widget.busy = false
-            match move result {
-                .Ok(ui) => { ui.stamp = stamp; s.widget = move ui }
-                .Err(e) => s.widget.error = shorten(e.message,320)
-            }
-        }
+        .Generated { stamp, result } => s.got_live(stamp,move result)
         .Pictures { drawn, .. } => s.shots.receive(move drawn)
     }
 }
 
 fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
-    if !s.chrome.unseen { s.ask_pictures() }
+    if !s.chrome.unseen { s.ask_pictures(); s.ask_live() }
     // One batch of pictures at a time, so that a document never waits behind several.
     if !s.shots.busy && !s.shots.jobs.is_empty() {
         s.shots.busy = true
@@ -104,7 +95,7 @@ fn State.start_jobs(mut s: State, requests: std.sync.Channel<WorkerInput>) {
         match move task {
             .Export { .. } => { s.saving = .None; s.info = ""; s.error = "The document worker is busy. Try saving again." }
             .Inspect { .. } => { s.browser.busy = false; s.error = "A previous file is still opening. Try again." }
-            .Generate { .. } => { s.widget.busy = false; s.widget.error = "The renderer is busy. Try again in a moment." }
+            .Generate { stamp, run } => s.live.put_back(stamp,move run)
             .Pictures { jobs, .. } => { s.shots.busy = false; s.shots.jobs = move jobs }
         }
     }
@@ -136,16 +127,9 @@ fn State.images(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
         win.release_image(s.texture)
         s.texture = ui.ImageId.none()
     }
-    if s.widget.image_id.is_none() && !s.generated_texture.is_none() {
-        win.release_image(s.generated_texture)
-        s.generated_texture = ui.ImageId.none()
-    }
     s.shots.upload(mut win)
-    s.widget.images(mut win)
-    s.generated_texture = s.widget.image_id
 }
 
 fn State.has_images(s: State) -> bool {
-    s.shots.has_images() || s.preview.vector.is_some() || s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none()) || s.widget.bitmap.is_some()
-        || (s.widget.image_id.is_none() && !s.generated_texture.is_none())
+    s.shots.has_images() || s.preview.vector.is_some() || s.preview.image.is_some() || (s.preview.image_id.is_none() && !s.texture.is_none())
 }
